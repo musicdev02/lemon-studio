@@ -3688,6 +3688,11 @@ impl Engine {
     /// Takes a project edit in place (see [`LiveEdit`]), as a new engine for the edited project would have it.
     pub fn apply_edit(&mut self, edit: LiveEdit) {
         match edit {
+            LiveEdit::AutomationTempoRange { channel, range } => {
+                if let Some(curve) = self.curves.iter_mut().find(|curve| curve.channel == channel) {
+                    curve.tempo_range = range;
+                }
+            }
             // What a new start of playback puts back (`ChannelState::reset`, `MixTrack::restore`) changes with each.
             LiveEdit::AutomationRange { channel, pan, volume } => {
                 if let Some(curve) = self.curves.iter().position(|a| a.channel == channel) {
@@ -5876,6 +5881,8 @@ fn lock_busy<'a, T: ?Sized>(m: &'a Mutex<T>, until: &mut Option<Instant>, wait: 
 pub enum LiveEdit {
     /// Source channel index and its Min and Max controls in the Channel model's units.
     AutomationRange { channel: u16, pan: f64, volume: f64 },
+    /// The source channel's natural range for its Tempo links.
+    AutomationTempoRange { channel: u16, range: os_model::TempoRange },
     ChannelVolume(usize, f64),
     ChannelPan(usize, f64),
     ChannelPitch(usize, i32),
@@ -5905,6 +5912,11 @@ impl LiveEdit {
             }
         };
         match self {
+            LiveEdit::AutomationTempoRange { channel, range } => {
+                if let Some(source) = project.automation_mut(channel) {
+                    source.tempo_range = range;
+                }
+            }
             LiveEdit::AutomationRange { channel, pan, volume } => {
                 if let Some(ch) = project.channels.iter_mut().find(|ch| ch.index == channel && ch.kind == ChannelKind::Automation) {
                     (ch.pan, ch.volume) = (pan, volume);
@@ -5978,6 +5990,11 @@ pub fn live_edits(sent: &mut Project, new: &Project) -> Option<Vec<LiveEdit>> {
         return None;
     }
     let mut edits = Vec::new();
+    for (a, b) in sent.automations.iter().zip(&new.automations) {
+        if a.channel == b.channel && a.tempo_range != b.tempo_range {
+            edits.push(LiveEdit::AutomationTempoRange { channel: b.channel, range: b.tempo_range });
+        }
+    }
     for (c, (a, b)) in sent.channels.iter().zip(&new.channels).enumerate() {
         if b.kind == ChannelKind::Automation {
             if a.volume != b.volume || a.pan != b.pan {

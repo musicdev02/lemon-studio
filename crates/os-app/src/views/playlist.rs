@@ -1657,6 +1657,7 @@ pub fn paint_overlays(ui: &mut Ui, s: &State) {
         let width = if matches!(e.target, pl::EditTarget::InternalMapping(_)) { crate::automation_ui::MAPPING_FIELD_WIDTH } else { 150.0 };
         let r = Rect::new(e.at.0, e.at.1, width, 20.0);
         let hint = match e.target {
+            pl::EditTarget::AutomationTempoRange(_) => "Enter the Tempo limits in BPM, such as 10..600.",
             pl::EditTarget::InternalMapping(_) => "Mapping formula using Input, such as 1-Input. Enter applies, Esc cancels.",
             pl::EditTarget::PointValue(point) => match point.unit {
                 pl::PointUnit::Normalized => "Percentage or normalized value (0 to 1). Enter applies, Esc cancels.",

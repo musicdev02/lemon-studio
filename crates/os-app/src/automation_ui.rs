@@ -22,6 +22,7 @@ pub enum CmdLink {
     Clip { clip: u16, target: u32, edit: ClipLink },
     Controller { target: u32, source: Option<ControllerSource> },
     EditMapping(u32),
+    EditTempoRange(u32),
     Smoothing(u32, bool),
     ResetMapping(u32),
 }
@@ -129,10 +130,49 @@ pub fn target_items(s: &State, clip: u16) -> Vec<PItem> {
     }).collect()
 }
 
+fn tempo_range(s: &State, owner: u32) -> Option<os_model::TempoRange> {
+    let channel = s.session.project.channels.iter().find(|c| c.id.0 == owner)?;
+    let clip = s.session.project.automation(channel.index)?;
+    clip.targets.iter().any(|&target| same_target(target, os_model::target::TEMPO)).then_some(clip.tempo_range)
+}
+
+pub fn tempo_range_text(s: &State, owner: u32) -> String {
+    tempo_range(s, owner).map(|range| {
+        let (min, max) = range.bounds();
+        format!("{}..{}", f64::from(min) / 1000.0, f64::from(max) / 1000.0)
+    }).unwrap_or_default()
+}
+
+pub fn set_tempo_range(s: &mut State, owner: u32, text: &str) -> Result<(), String> {
+    let old = tempo_range(s, owner).ok_or("This clip no longer has a Tempo target")?;
+    let parse = |word: &str| {
+        let value = word.trim().parse::<f64>().ok()? * 1000.0;
+        let stored = value.round();
+        if !(1.0..=f64::from(i32::MAX)).contains(&stored) || (value - stored).abs() > 0.000_001 {
+            return None;
+        }
+        Some(stored as i32)
+    };
+    let range = text.split_once("..").and_then(|(min, max)| os_model::TempoRange::new(parse(min)?, parse(max)?));
+    let range = range.ok_or("Enter two increasing positive BPM values, such as 10..600, with up to three decimal places")?;
+    if range != old {
+        let (min, max) = range.bounds();
+        let command = Command::SetAutomationTempoRange { channel: owner, min, max };
+        crate::control_ui::command(s, command.name(), None, vec![command])?;
+    }
+    Ok(())
+}
+
 impl App {
     pub fn open_automation_targets(&mut self, clip: u16) {
+        crate::control_ui::settle_ids(&mut self.state);
         let mut items = vec![PItem::head("Automation targets")];
         items.extend(target_items(&self.state, clip));
+        if let Some(channel) = self.state.session.project.channel(clip)
+            && tempo_range(&self.state, channel.id.0).is_some()
+        {
+            items.push(PItem::new("Tempo range (BPM)...", Cmd::Automation(CmdLink::EditTempoRange(channel.id.0))));
+        }
         if let Some((target, name, _)) = self.state.tweaks.first().and_then(|t| self.tweak_automation(t)) {
             if has_target(&self.state.session.project, target)
                 && self.state.session.project.automation(clip).is_some_and(|a| !a.targets.iter().any(|&t| same_target(t, target)))
@@ -191,6 +231,16 @@ pub fn run(s: &mut State, cmd: CmdLink, at: (f32, f32)) -> Option<String> {
             let x = at.0.min((s.screen.0 - MAPPING_FIELD_WIDTH - 8.0).max(0.0));
             let y = at.1.min((s.screen.1 - 28.0).max(0.0));
             crate::playlist::start_edit(s, EditTarget::InternalMapping(target), (x, y));
+            if let Some(edit) = &mut s.playlist.edit {
+                edit.sel = true;
+            }
+            None
+        }
+        CmdLink::EditTempoRange(owner) => {
+            tempo_range(s, owner)?;
+            let x = at.0.min((s.screen.0 - 158.0).max(0.0));
+            let y = at.1.min((s.screen.1 - 28.0).max(0.0));
+            crate::playlist::start_edit(s, EditTarget::AutomationTempoRange(owner), (x, y));
             if let Some(edit) = &mut s.playlist.edit {
                 edit.sel = true;
             }
