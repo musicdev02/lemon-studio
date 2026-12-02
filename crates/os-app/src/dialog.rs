@@ -1,5 +1,6 @@
 // Copyright (C) 2026 ItsAlphaNeon
 // Copyright (C) 2026 thacer13
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -64,6 +65,8 @@ pub enum Then {
     /// The Export form's folder button (`App::export_folder_chosen`).
     ExportFolder,
     OpenProject,
+    OpenEventData(u16, u32),
+    SaveEventData(crate::events::EventFile),
     LoadTheme,
     /// VIEW ▸ Background ▸ Set image wallpaper... (`App::set_wallpaper`).
     Wallpaper,

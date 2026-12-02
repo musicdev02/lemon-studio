@@ -1,5 +1,6 @@
 // Copyright (C) 2026 ItsAlphaNeon
 // Copyright (C) 2026 thacer13
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -112,7 +113,7 @@ pub fn controls(s: &crate::session::Session) -> &[ControlPoint] {
 pub fn set_control(s: &mut crate::session::Session, channel: u16, param: u16, tick: u32, value: i32) {
     let point = ControlPoint::new(tick, channel, param, value);
     let p = pattern_mut(s);
-    match p.controls.iter_mut().find(|c| c.position == tick && c.kind == point.kind) {
+    match p.controls.iter_mut().rfind(|c| c.position == tick && os_model::target::same(c.kind, point.kind)) {
         Some(c) => c.value = value,
         None => {
             let at = p.controls.partition_point(|c| c.position <= tick);
@@ -127,7 +128,7 @@ pub fn erase_controls(s: &mut crate::session::Session, channel: u16, param: u16,
     let kind = ControlPoint::new(0, channel, param, 0).kind;
     let p = pattern_mut(s);
     let before = p.controls.len();
-    p.controls.retain(|c| !(c.kind == kind && (from..=to).contains(&c.position)));
+    p.controls.retain(|c| !((from..=to).contains(&c.position) && os_model::target::same(c.kind, kind)));
     let gone = before - p.controls.len();
     s.dirty = true;
     gone

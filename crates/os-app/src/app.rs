@@ -1310,6 +1310,7 @@ impl State {
                 let (_, (aw, ah)) = self.rack_area();
                 (views::rack::min_w(self) + (aw - self.rack_size.0).max(0.0), views::rack::MIN_H + (ah - self.rack_size.1).max(0.0))
             }
+            Win::Events => views::events::SIZE,
             w => w.min_size(),
         }
     }
@@ -2174,6 +2175,16 @@ impl App {
             Then::OpenProject => {
                 if let Some(p) = file {
                     self.open(p);
+                }
+            }
+            Then::OpenEventData(pattern, target) => {
+                if let Some(p) = file {
+                    self.open_event_data(&p, pattern, target);
+                }
+            }
+            Then::SaveEventData(events) => {
+                if let Some(p) = file {
+                    self.save_event_data(&p, events);
                 }
             }
             Then::LoadTheme => {
@@ -4216,7 +4227,7 @@ impl App {
             return;
         }
         if on {
-            let r = s.float_rect(w);
+            let r = if w == Win::Events { views::events::rect(s) } else { s.float_rect(w) };
             if let Some(i) = w.slot() {
                 s.wins[i].rect = r;
                 s.wins[i].maxed = false;
@@ -4252,6 +4263,7 @@ impl App {
                 let ((dx, dy), (aw, ah)) = s.rack_area();
                 Some(Rect::new(s.rack_pos.0 - dx, s.rack_pos.1 - dy, aw, ah))
             }
+            Win::Events => Some(views::events::rect(s)),
             w => w.slot().map(|i| s.wins[i].rect),
         }
     }
@@ -5633,10 +5645,12 @@ impl App {
         };
         Some(match *a {
             Action::Knob(crate::knobs::KnobId::ChanVol(row)) => {
-                (target::channel(chan(row)?.index, target::CHANNEL_VOLUME), format!("{} - Channel volume", chan_name(row)), chan(row)?.volume)
+                let ch = chan(row).filter(|ch| ch.kind != ChannelKind::Automation)?;
+                (target::channel(ch.index, target::CHANNEL_VOLUME), format!("{} - Channel volume", chan_name(row)), ch.volume)
             }
             Action::Knob(crate::knobs::KnobId::ChanPan(row)) => {
-                (target::channel(chan(row)?.index, target::CHANNEL_PAN), format!("{} - Channel panning", chan_name(row)), 0.5 + chan(row)?.pan / 2.0)
+                let ch = chan(row).filter(|ch| ch.kind != ChannelKind::Automation)?;
+                (target::channel(ch.index, target::CHANNEL_PAN), format!("{} - Channel panning", chan_name(row)), 0.5 + ch.pan / 2.0)
             }
             Action::Knob(crate::knobs::KnobId::MixPan(t)) => {
                 let pan = s.session.project.mixer.iter().find(|m| m.index == t).and_then(|m| m.pan).unwrap_or(0.0);
@@ -5655,9 +5669,15 @@ impl App {
                 };
                 (tgt, crate::init_ui::name(s, tgt), f64::from(s.knob(k)))
             }
-            // The toolbar's master pitch knob, "Master pitch" at its level (0 cents = 0.5). The main volume knob has no
-            // automation in the original (its menu is Reset, Copy value, Paste value, Type in value...).
+            // Main volume automation follows the monitor output level, using the same scale as the knob.
+            Action::Knob(k @ crate::knobs::KnobId::MasterVol) => (target::MAIN_VOLUME, "Main volume".into(), f64::from(s.knob(k))),
             Action::Knob(k @ crate::knobs::KnobId::MasterPitch) => (target::MAIN_PITCH, "Master pitch".into(), f64::from(s.knob(k))),
+            Action::Mix(crate::mixer::MHit::SlotLed(slot)) => {
+                let t = s.selected_mixer;
+                let on = *crate::mixer::track(&s.session, t)?.slot_on.get(usize::from(slot))?;
+                let id = target::slot(t, slot, target::SLOT_ON);
+                (id, crate::init_ui::name(s, id), if on { 1.0 } else { 0.0 })
+            }
             Action::Fader(t) => {
                 let v = s.session.project.mixer.iter().find(|m| m.index == t).and_then(|m| m.volume).unwrap_or(0.8);
                 (target::mixer(t, target::MIXER_VOLUME), format!("{} - Volume", mix_name(t)), v)
@@ -18547,7 +18567,7 @@ mod tests {
         typ(&mut app, "466.16");
         assert_eq!(app.state.knob_text(KnobId::MasterPitch), "Master pitch: +100 cents");
         frame(&mut app, &mut c, None);
-        open(&mut app, &mut c, Action::Knob(KnobId::MasterVol), false);
+        open(&mut app, &mut c, Action::Knob(KnobId::MasterVol), true);
         typ(&mut app, "-6");
         assert!(app.state.knob_text(KnobId::MasterVol).contains("-6.0dB"), "{}", app.state.knob_text(KnobId::MasterVol));
         // A mixer fader: dB through the fader law, clamped to its top.
@@ -18602,6 +18622,7 @@ mod tests {
             (KnobId::Send(3, 5), target::send(3, 5), "Delay - To Bus 5", 0.4),
             (KnobId::Send(3, 0), target::send(3, 0), "Delay - To Master", 0.8),
             (KnobId::MasterPitch, target::MAIN_PITCH, "Master pitch", 0.75),
+            (KnobId::MasterVol, target::MAIN_VOLUME, "Main volume", 0.8),
         ];
         for (k, tgt, name, v) in cases {
             let auto = app.automation_target(&Action::Knob(k)).unwrap_or_else(|| panic!("{k:?} has a target"));
@@ -18613,8 +18634,6 @@ mod tests {
             assert_eq!(clip.target(), Some(tgt));
             assert!((clip.points[0].value - v).abs() < 1e-6);
         }
-        // The main volume has no automation (its menu: Reset, Copy value, Paste value, Type in value...).
-        assert!(app.automation_target(&Action::Knob(KnobId::MasterVol)).is_none());
         // A right click on the slot's mix knob in the mixer offers the entry.
         frame(&mut app, &mut c, None);
         let r = hit_rect(&app, &Action::Knob(KnobId::SlotMix(3, 0)));

@@ -1127,6 +1127,7 @@ pub struct Engine {
     /// multiplies the master by it; an export does not (FL applies it after writing the tick), but the tail test sees it.
     main_gain: f32,
     main_glide: os_dsp::glide::Glide,
+    main_volume_start: u16,
     /// Set while rendering an export (`render_ticks`), cleared by live playback (`process`).
     exporting: bool,
     channels: Vec<ChannelState>,
@@ -1736,7 +1737,7 @@ impl Engine {
         };
 
         let main_volume = project.main_volume.unwrap_or(os_model::Project::MAIN_VOLUME_DEFAULT);
-        let main_gain = os_dsp::level::curve(f32::from(main_volume) * os_dsp::level::R12800);
+        let main_gain = main_gain(main_volume);
         // The markers act on a song played from the playlist (an empty playlist plays a pattern).
         let marks = match project.arrangement().filter(|a| mode == PlayMode::Song && !a.clips.is_empty()) {
             Some(a) => marks::Marks::new(&a.markers),
@@ -1747,6 +1748,7 @@ impl Engine {
         Engine {
             main_gain,
             main_glide: os_dsp::glide::Glide::new(main_gain),
+            main_volume_start: main_volume,
             exporting: false,
             params: param_auto::ParamAuto::new(autos.iter().flat_map(|a| &a.targets).any(|&t| param_auto::is_param(t))),
             // Seeded, one output taken, at every start of playback or of a render (spec: audio/channel-misc.md "FL's
@@ -2629,6 +2631,7 @@ impl Engine {
         self.auto_from = tick;
         self.next_ctl = 0;
         self.params.points.clear();
+        self.set_main_volume(self.main_volume_start, 0);
         self.chase_automation(tick);
         while let Some(&e) = self.controls.get(self.next_ctl) {
             if e.tick >= tick {
@@ -3075,12 +3078,24 @@ impl Engine {
             // the switch on from 0.5.
             Target::MainSwing => self.set_swing(os_model::target::swing_of(v)),
             Target::MainPitch => self.set_main_pitch(os_model::target::main_pitch_of(v)),
+            Target::MainVolume => {
+                let volume = (16000.0 * v).round_ties_even().clamp(0.0, 16000.0) as u16;
+                self.set_main_volume(volume, len);
+            }
             Target::ChannelMixerTrack(c) => {
                 let last = self.tracks.len().saturating_sub(2).max(1).min(self.tracks.len() - 1);
                 self.route_channel(usize::from(c), usize::from(os_model::target::mixer_track_of(v, last as u16)));
             }
             Target::ChannelOn(c) => self.switch_channel(usize::from(c), os_model::target::channel_on(v)),
             Target::ChannelParam(..) | Target::SlotParam(..) | Target::Other(_) => {}
+        }
+    }
+
+    fn set_main_volume(&mut self, volume: u16, len: u32) {
+        self.main_gain = main_gain(volume);
+        self.main_unity = volume == os_model::Project::MAIN_VOLUME_DEFAULT;
+        if len == 0 {
+            self.main_glide = Glide::new(self.main_gain);
         }
     }
 
@@ -5556,11 +5571,11 @@ fn ctl_to(kind: u32) -> CtlTo {
 
 /// The automation level (0..1) a point's value in its setting's own unit stands for: the inverse of what a clip's
 /// level becomes (`Engine::auto_value`; spec: audio/automation.md "Pattern control points"). `None` for the targets a
-/// point does not move (a send's unit is not measured).
+/// point does not move. Lemon Studio stores send events on the same fader scale as send start values.
 fn point_level(t: Target, value: i32) -> Option<f64> {
     let v = f64::from(value);
     Some(match t {
-        Target::MixerVolume(_) => v / 16000.0,
+        Target::MainVolume | Target::MixerVolume(_) | Target::MixerSend(..) => v / 16000.0,
         Target::MixerPan(_) => (v / 6400.0 + 1.0) / 2.0,
         Target::MixerSeparation(_) => (v / 64.0 + 1.0) / 2.0,
         Target::MixerEq(_, _, 0) => (v / 1800.0 + 1.0) / 2.0,
@@ -5575,6 +5590,10 @@ fn point_level(t: Target, value: i32) -> Option<f64> {
         Target::MainPitch => (v.clamp(-1200.0, 1200.0) + 1200.0) / 2400.0,
         _ => return None,
     })
+}
+
+fn main_gain(volume: u16) -> f32 {
+    os_dsp::level::curve(f32::from(volume) * os_dsp::level::R12800)
 }
 
 /// Gives the plugin-parameter points `mine` picks their level, from the parameter's range as the plugin states it
@@ -10342,6 +10361,60 @@ mod tests {
         let g = os_dsp::level::curve(6400.0 * os_dsp::level::R12800);
         assert!(peak(&a, 0) > 0.01);
         assert!(a.iter().zip(&b).all(|(x, y)| (x * g - y).abs() < 1e-6), "playback scaled by {g}");
+    }
+
+    #[test]
+    fn main_volume_clips_and_pattern_events_change_the_monitor_gain() {
+        use os_model::{target, Arrangement, Automation, AutoPoint, Clip, ClipSource};
+        let mut base = insert_project();
+        base.arrangements = vec![Arrangement { clips: vec![Clip::new(0, 384, 0, ClipSource::Pattern(1))], ..Default::default() }];
+        let live = |p: &Project| {
+            let mut e = Engine::new(p, &mut SampleLibrary::new(None), 44100, PlayMode::Song);
+            let mut buf = vec![0.0; 8192];
+            e.process(&mut buf);
+            buf
+        };
+        let unity = live(&base);
+        let quiet = live(&Project { main_volume: Some(6400), ..base.clone() });
+        assert!(peak(&quiet, 0) > 0.01 && peak(&quiet, 0) < peak(&unity, 0));
+        let mut events = base.clone();
+        events.patterns[0].controls.push(ControlPoint::new(0, (target::MAIN_VOLUME >> 16) as u16, target::MAIN_VOLUME as u16, 6400));
+        assert_eq!(live(&events), quiet, "pattern point uses the knob's gain law");
+
+        let mut clips = base.clone();
+        clips.automations.push(Automation {
+            channel: 1,
+            targets: vec![target::MAIN_VOLUME],
+            points: vec![AutoPoint::new(0.0, 0.4), AutoPoint::new(4.0, 0.4)],
+            header: vec![0; 21],
+            tail: Vec::new(),
+            lfo: Default::default(),
+        });
+        clips.arrangements[0].clips.push(Clip::new(0, 384, 1, ClipSource::Channel(1)));
+        assert_eq!(live(&clips), quiet, "clip uses the same gain law");
+
+        // Seeking back ahead of a point restores the knob's stored value.
+        events.patterns[0].controls[0].position = 24;
+        let mut e = Engine::new(&events, &mut SampleLibrary::new(None), 44100, PlayMode::Song);
+        e.seek_tick(25);
+        assert_eq!(e.main_gain, main_gain(6400));
+        e.seek_tick(0);
+        assert_eq!(e.main_gain, main_gain(os_model::Project::MAIN_VOLUME_DEFAULT));
+    }
+
+    #[test]
+    fn mixer_send_pattern_events_drive_the_existing_route() {
+        use os_model::target;
+        let base = insert_project();
+        let mut silent = base.clone();
+        silent.mixer[1].send_levels = vec![(0, 0.0)];
+        let want = render_with(&silent, false);
+        assert!(peak(&render_with(&base, false), 0) > 0.01);
+        for raw in [target::send(1, 0), target::mixer(1, 64)] {
+            let mut p = base.clone();
+            p.patterns[0].controls.push(ControlPoint::new(0, (raw >> 16) as u16, raw as u16, 0));
+            assert_eq!(render_with(&p, false), want, "send event {raw:#010x} uses the existing mixer route");
+        }
     }
 
     /// spec: audio/voice-levels.md "The channel's levels": the root note, fine tune and main pitch (when the channel

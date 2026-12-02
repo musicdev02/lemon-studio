@@ -23,32 +23,36 @@ const GRAPH: Rect = Rect::new(52.0, 82.0, 660.0, 230.0);
 
 /// The editor in front.
 pub fn rect(s: &State) -> Rect {
-    rect_of(&s.events)
+    rect_of(s, &s.events)
 }
 
-fn rect_of(e: &EventsUi) -> Rect {
-    Rect::new(e.pos.0, e.pos.1, SIZE.0, SIZE.1)
+fn rect_of(s: &State, e: &EventsUi) -> Rect {
+    if s.surface == Some(Win::Events) {
+        Rect::new(0.0, 0.0, s.screen.0.max(SIZE.0), s.screen.1.max(SIZE.1))
+    } else {
+        Rect::new(e.pos.0, e.pos.1, SIZE.0, SIZE.1)
+    }
 }
 
 /// What the window draws: the editor in front and the one behind it, if any.
 pub fn bounds(s: &State) -> Rect {
     let r = rect(s);
-    s.events_back.as_ref().map_or(r, |b| r.union(&rect_of(b))).outset(1.0)
+    s.events_back.as_ref().map_or(r, |b| r.union(&rect_of(s, b))).outset(1.0)
 }
 
 /// The front editor's graph on screen.
 pub fn graph(s: &State) -> Rect {
-    graph_of(&s.events)
+    graph_of(s, &s.events)
 }
 
-fn graph_of(e: &EventsUi) -> Rect {
-    let w = rect_of(e);
-    Rect::new(w.x + GRAPH.x, w.y + GRAPH.y, GRAPH.w, GRAPH.h)
+fn graph_of(s: &State, e: &EventsUi) -> Rect {
+    let w = rect_of(s, e);
+    Rect::new(w.x + GRAPH.x, w.y + GRAPH.y, GRAPH.w + (w.w - SIZE.0), GRAPH.h + (w.h - SIZE.1))
 }
 
-fn ruler_of(e: &EventsUi) -> Rect {
-    let w = rect_of(e);
-    Rect::new(w.x + RULER.x, w.y + RULER.y, RULER.w, RULER.h)
+fn ruler_of(s: &State, e: &EventsUi) -> Rect {
+    let w = rect_of(s, e);
+    Rect::new(w.x + RULER.x, w.y + RULER.y, RULER.w + (w.w - SIZE.0), RULER.h)
 }
 
 /// The front editor's title: the control's name.
@@ -74,7 +78,7 @@ pub fn x_of(s: &State, tick: f64) -> f32 {
 }
 
 fn x_in(s: &State, e: &EventsUi, tick: f64) -> f32 {
-    graph_of(e).x + ((tick - e.scroll) * f64::from(e.px_per_beat) / ppq(s)) as f32
+    graph_of(s, e).x + ((tick - e.scroll) * f64::from(e.px_per_beat) / ppq(s)) as f32
 }
 
 /// The level (0..1) under y.
@@ -114,7 +118,7 @@ fn button(ui: &mut Ui, live: bool, r: Rect, a: Action, hint: &'static str, face:
 
 pub fn paint(ui: &mut Ui, s: &State, _f: &FrameInfo) {
     // Edit automation in a window: the second editor, behind the first (spec: ui/event-editor.md §3a).
-    if let Some(back) = &s.events_back {
+    if let Some(back) = s.events_back.as_ref().filter(|_| s.surface != Some(Win::Events)) {
         paint_one(ui, s, back, false);
     }
     paint_one(ui, s, &s.events, true);
@@ -123,7 +127,7 @@ pub fn paint(ui: &mut Ui, s: &State, _f: &FrameInfo) {
 /// Editor `e`'s window. `front`: the editor edited; the one behind only takes a click, which brings it in front.
 fn paint_one(ui: &mut Ui, s: &State, e: &EventsUi, front: bool) {
     let t = ui.t;
-    let win = rect_of(e);
+    let win = rect_of(s, e);
     let (x0, y0) = (win.x, win.y);
     let at = |x: f32, y: f32, w: f32, h: f32| Rect::new(x0 + x, y0 + y, w, h);
     let lemon = super::lemon(ui);
@@ -134,10 +138,10 @@ fn paint_one(ui: &mut Ui, s: &State, e: &EventsUi, front: bool) {
         ui.c.fill_rect(win, line);
         ui.c.fill_rect(win.inset(1.0), bg);
     }
-    let close = at(SIZE.0 - 20.0, 10.0, 10.0, 10.0);
+    let close = at(win.w - 20.0, 10.0, 10.0, 10.0);
     let hov = if front {
         ui.hit(win, Action::Swallow, "");
-        ui.hit(at(1.0, 1.0, SIZE.0 - 2.0, 29.0), Action::WinDrag(Win::Events), "");
+        ui.hit(at(1.0, 1.0, win.w - 2.0, 29.0), Action::WinDrag(Win::Events), "");
         super::close_button(ui, close.outset(3.0), close.outset(3.0), Action::CloseWin(Win::Events), "Close")
     } else {
         ui.hit(win, Action::Events(EvAct::Front), "Event editor: click to bring it in front");
@@ -147,7 +151,7 @@ fn paint_one(ui: &mut Ui, s: &State, e: &EventsUi, front: bool) {
     icons::draw(ui.c, Icon::Close, close.outset(1.0), if hov { t.tx(0xffffff) } else { t.glyph });
 
     // The toolbar: the menu, then the tools.
-    button(ui, front, at(8.0, 34.0, 60.0, 24.0), Action::Events(EvAct::Menu), "Event editor menu", Ok("Edit"), false);
+    button(ui, front, at(8.0, 34.0, 60.0, 24.0), Action::Events(EvAct::Menu), "Event editor menu", Ok("Menu"), false);
     let tools = [
         (Tool::Draw, "Draw", "Draw (left: freehand, right: line)"),
         (Tool::Paint, "Paint", "Paint (draw ignoring the snap)"),
@@ -160,12 +164,11 @@ fn paint_one(ui: &mut Ui, s: &State, e: &EventsUi, front: bool) {
         button(ui, front, at(80.0 + 64.0 * i as f32, 34.0, 60.0, 24.0), Action::Events(EvAct::Tool(tool)), hint, Ok(text), e.tool == tool);
     }
 
-    let g = graph_of(e);
-    let r = ruler_of(e);
-    let ppq = ppq(s);
-    let bar = ppq * 4.0;
+    let g = graph_of(s, e);
+    let r = ruler_of(s, e);
     let len = f64::from(s.session.project.pattern_length(s.pattern()));
     let accent = if lemon { t.brand_lit(brand::MAIN) } else { Color::rgb(0x8fb35c) };
+    let lines = grid_lines(s, e);
 
     // The ruler: bar numbers.
     if front {
@@ -173,16 +176,23 @@ fn paint_one(ui: &mut Ui, s: &State, e: &EventsUi, front: bool) {
     }
     ui.c.fill_rect(r, t.s(0x2a2e30));
     ui.c.push_clip(r);
-    let first_bar = (e.scroll / bar).floor().max(0.0) as u32;
-    let mut b = first_bar;
-    loop {
-        let x = x_in(s, e, f64::from(b) * bar);
-        if x > r.right() {
-            break;
-        }
+    if let Some((a, b)) = e.sel {
+        let (xa, xb) = (x_in(s, e, f64::from(a)), x_in(s, e, f64::from(b)));
+        ui.c.fill_rect(Rect::new(xa, r.y, (xb - xa).max(1.0), r.h), accent.mix(t.s(0x2a2e30), 0.5));
+    }
+    for &(x, number) in &lines {
+        let Some(number) = number else { continue };
         ui.c.fill_rect(Rect::new(x.floor(), r.y + 9.0, 1.0, 9.0), t.text_dim);
-        label(ui, Font::new(12), x.floor() + 3.0, r.y + 6.0, false, t.text_dim, &(b + 1).to_string());
-        b += 1;
+        label(ui, Font::new(12), x.floor() + 3.0, r.y + 6.0, false, t.text_dim, &number.to_string());
+    }
+    if let Some(p) = s.session.project.pattern(s.pattern()) {
+        for m in &p.markers {
+            let x = x_in(s, e, f64::from(m.position));
+            if r.x <= x && x < r.right() {
+                ui.c.fill_rect(Rect::new(x, r.bottom() - 5.0, 5.0, 5.0), accent);
+                ui.c.text_clip(Font::new(12), x + 7.0, r.bottom() - 12.0, r.right() - x, accent, &m.name);
+            }
+        }
     }
     ui.c.pop_clip();
 
@@ -202,19 +212,12 @@ fn paint_one(ui: &mut Ui, s: &State, e: &EventsUi, front: bool) {
     if end_x < g.right() {
         ui.c.fill_rect(Rect::new(end_x.max(g.x), g.y, g.right() - end_x.max(g.x), g.h), beyond);
     }
-    let px_beat = f64::from(e.px_per_beat);
-    let beat_step = if px_beat >= 12.0 { ppq } else { bar };
-    let mut k = (e.scroll / beat_step).floor().max(0.0);
-    loop {
-        let tick = k * beat_step;
-        let x = x_in(s, e, tick).floor();
-        if x > g.right() {
-            break;
+    if e.grid {
+        for &(x, bar) in &lines {
+            let col = if bar.is_some() { bar_line } else { beat_line };
+            let bg = if x < end_x { grid } else { beyond };
+            ui.c.fill_rect(Rect::new(x, g.y, stroke, g.h), t.ee_line(bg, col));
         }
-        let col = if (tick / bar).fract() == 0.0 { bar_line } else { beat_line };
-        let bg = if x < end_x { grid } else { beyond };
-        ui.c.fill_rect(Rect::new(x, g.y, stroke, g.h), t.ee_line(bg, col));
-        k += 1.0;
     }
     // A bipolar control's centre.
     let bipolar = os_model::target::bipolar(e.target);
@@ -225,7 +228,21 @@ fn paint_one(ui: &mut Ui, s: &State, e: &EventsUi, front: bool) {
     if let Some((a, b)) = e.sel {
         let (xa, xb) = (x_in(s, e, f64::from(a)), x_in(s, e, f64::from(b)));
         ui.c.fill_rect(Rect::new(xa, g.y, (xb - xa).max(1.0), g.h), t.s(0x46525a));
-        ui.c.fill_rect(Rect::new(xa, r.y, (xb - xa).max(1.0), r.h), accent.mix(t.s(0x2a2e30), 0.5));
+    }
+    if e.note_starts {
+        if let Some(channel) = s.session.project.channels.get(s.selected_channel) {
+            let left = e.scroll.max(0.0) as u32;
+            let notes = crate::piano::notes(&s.session);
+            for note in &notes[notes.partition_point(|n| n.position < left)..] {
+                let x = x_in(s, e, f64::from(note.position));
+                if x > g.right() {
+                    break;
+                }
+                if note.channel == channel.index {
+                    ui.c.fill_rect(Rect::new(x, g.y, stroke, g.h), t.text_dim.mix(grid, 0.65));
+                }
+            }
+        }
     }
 
     // The events: each one's level held until the next.
@@ -260,4 +277,30 @@ fn paint_one(ui: &mut Ui, s: &State, e: &EventsUi, front: bool) {
         let w = ui.c.text_width(Font::new(14), msg);
         label(ui, Font::new(14), (g.cx() - w / 2.0).round(), g.cy(), false, t.text_dim, msg);
     }
+}
+
+/// Visible beat and numbered bar lines on the pattern's own time-signature grid.
+fn grid_lines(s: &State, e: &EventsUi) -> Vec<(f32, Option<u32>)> {
+    let regions = s.session.project.pattern_bars(s.pattern());
+    let g = graph_of(s, e);
+    let mut out = Vec::new();
+    let mut bars = 1u32;
+    for (i, &(start, bar, (beats, _))) in regions.iter().enumerate() {
+        let end = regions.get(i + 1).map_or(u32::MAX, |r| r.0);
+        let beat = (bar / u32::from(beats.max(1))).max(1);
+        let step = if e.px_per_beat >= 12.0 && bar % beat == 0 { beat } else { bar };
+        let first = ((e.scroll - f64::from(start)) / f64::from(step)).floor().max(0.0) as u32;
+        let mut tick = start.saturating_add(first.saturating_mul(step));
+        while tick < end {
+            let x = x_in(s, e, f64::from(tick)).floor();
+            if x > g.right() {
+                break;
+            }
+            let delta = tick - start;
+            out.push((x, (delta % bar == 0).then(|| bars.saturating_add(delta / bar))));
+            tick = tick.saturating_add(step);
+        }
+        bars = bars.saturating_add((end - start).div_ceil(bar));
+    }
+    out
 }

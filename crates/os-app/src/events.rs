@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -8,10 +9,13 @@
 // spec: ui/event-editor.md
 
 use os_model::{AutoMode, AutoPoint};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
 
 use crate::app::{App, State, Win};
 use crate::piano;
-use crate::playlist::{Cmd, PItem, Popup};
+use crate::playlist::{Cmd, Mark, PItem, Popup, Snap};
+use crate::snap::EditorSnap;
 
 /// The editing tools of the toolbar (§3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -76,6 +80,22 @@ pub enum EvCmd {
     /// Tools ▸ Scale levels and LFO: the piano roll's dialogs on the control's events.
     ScaleLevels,
     Lfo,
+    ImportEvents,
+    ExportEvents,
+    /// Move the selected levels around the center of the value range.
+    Center,
+    /// Remove this target's events outside the selected time range.
+    TrimSelection,
+    ToggleSmoothing,
+    ToggleNoteStarts,
+    ToggleGrid,
+    FitPattern,
+    OtherEditor,
+    Snap(EditorSnap),
+    Target(u32),
+    GotoMarker(u32),
+    AddMarker(u32),
+    ConversionSensitivity(u8),
     TurnIntoClip,
 }
 
@@ -103,6 +123,13 @@ pub struct EventsUi {
     pub clipboard: Option<(Vec<(u32, f64)>, u32)>,
     /// Relocate events (§4): Paste makes room for what it pastes, Cut and Delete pull the later events back.
     pub relocate: bool,
+    /// The editor's snap can follow the main setting or use its own grid.
+    pub snap: EditorSnap,
+    pub auto_smooth: bool,
+    pub note_starts: bool,
+    pub grid: bool,
+    /// Maximum deviation (in percent of the level range) when converting to a clip.
+    pub conversion_sensitivity: u8,
 }
 
 impl Default for EventsUi {
@@ -121,6 +148,11 @@ impl Default for EventsUi {
             line: None,
             clipboard: None,
             relocate: false,
+            snap: EditorSnap::Main,
+            auto_smooth: false,
+            note_starts: false,
+            grid: true,
+            conversion_sensitivity: (CLIP_TOLERANCE * 100.0) as u8,
         }
     }
 }
@@ -206,8 +238,7 @@ pub fn points(s: &State) -> Vec<(u32, i32)> {
 
 /// Control `target`'s events in the current pattern.
 pub fn points_of(s: &State, target: u32) -> Vec<(u32, i32)> {
-    let kind = target;
-    piano::controls(&s.session).iter().filter(|c| c.kind == kind).map(|c| (c.position, c.value)).collect()
+    piano::controls(&s.session).iter().filter(|c| os_model::target::same(c.kind, target)).map(|c| (c.position, c.value)).collect()
 }
 
 fn set(s: &mut State, tick: u32, level: f64) {
@@ -240,7 +271,7 @@ pub fn draw(s: &mut State, a: (u32, f64), b: (u32, f64), unit: u32) {
     let (first, last) = (t0 / unit * unit, t1 / unit * unit);
     let kind = s.events.target;
     let p = piano::pattern_mut(&mut s.session);
-    p.controls.retain(|c| !(c.kind == kind && (first..=last).contains(&c.position)));
+    p.controls.retain(|c| !((first..=last).contains(&c.position) && os_model::target::same(c.kind, kind)));
     let mut t = first;
     while t <= last {
         let level = if t1 == t0 { l1 } else { l0 + (l1 - l0) * (f64::from(t.clamp(t0, t1) - t0) / f64::from(t1 - t0)) };
@@ -338,11 +369,15 @@ pub const ZOOM_STEP: f32 = 1.5;
 /// Zoom ▸ on selection: the selection fills the graph's width.
 pub fn zoom_selection(s: &mut State) -> bool {
     let Some((a, b)) = s.events.sel.filter(|(a, b)| b > a) else { return false };
+    zoom_range(s, (a, b));
+    true
+}
+
+fn zoom_range(s: &mut State, (a, b): (u32, u32)) {
     let w = crate::views::events::graph(s).w;
     let ppq = f32::from(s.session.project.ppq.max(4));
     s.events.px_per_beat = (w * ppq / (b - a) as f32).clamp(ZOOM.0, ZOOM.1);
     s.events.scroll = f64::from(a);
-    true
 }
 
 /// The zoom's limits, pixels a beat.
@@ -370,14 +405,16 @@ pub fn select_all(s: &mut State) {
 
 /// Edit ▸ Copy: the selection's events (all of them without one) as levels, from the selection's start.
 pub fn copy(s: &mut State) -> bool {
+    let Some((events, len)) = copy_selection(s) else { return false };
+    s.events.clipboard = Some((events, len));
+    true
+}
+
+fn copy_selection(s: &State) -> Option<(Vec<(u32, f64)>, u32)> {
     let range = s.events.range;
     let (a, b) = s.events.sel.unwrap_or_else(|| whole(s));
     let events: Vec<(u32, f64)> = points(s).into_iter().filter(|p| (a..b).contains(&p.0)).map(|(t, v)| (t - a, level(range, v))).collect();
-    if events.is_empty() {
-        return false;
-    }
-    s.events.clipboard = Some((events, b - a));
-    true
+    (!events.is_empty()).then_some((events, b - a))
 }
 
 /// Edit ▸ Paste: the clipboard at the selection's start (the pattern's without one), the control's events in the
@@ -385,17 +422,58 @@ pub fn copy(s: &mut State) -> bool {
 /// move later by its length first, so none is replaced.
 pub fn paste(s: &mut State) -> bool {
     let Some((events, len)) = s.events.clipboard.clone() else { return false };
+    paste_events(s, &events, len);
+    true
+}
+
+fn paste_events(s: &mut State, events: &[(u32, f64)], len: u32) {
     let at = s.events.sel.map_or(0, |(a, _)| a);
     if s.events.relocate {
         s.events.sel = Some((at, at + len.max(1)));
         space(s, true);
     }
     erase(s, at, at + len.max(1) - 1);
-    for (t, l) in events {
+    for &(t, l) in events {
         set(s, at + t, l);
     }
     s.events.sel = Some((at, at + len.max(1)));
-    true
+}
+
+/// Lemon event data carries normalized levels so it can be loaded into a different control, plus
+/// the source tick resolution so it takes the same amount of musical time in another project.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EventFile {
+    version: u8,
+    ppq: u16,
+    length: u32,
+    points: Vec<(u32, f64)>,
+}
+
+impl EventFile {
+    fn from_selection(s: &State) -> Option<Self> {
+        let (points, length) = copy_selection(s)?;
+        Some(Self { version: 1, ppq: s.session.project.ppq.max(4), length, points })
+    }
+
+    fn scaled(mut self, ppq: u16, at: u32) -> Result<Self, String> {
+        let invalid = self.version != 1 || self.ppq == 0 || self.length == 0 || self.points.is_empty()
+            || self.points.iter().any(|&(tick, v)| tick >= self.length || !(0.0..=1.0).contains(&v));
+        if invalid {
+            return Err("Invalid Lemon event data".into());
+        }
+        let from = u64::from(self.ppq);
+        let to = u64::from(ppq.max(4));
+        let tick = |t: u32| (u64::from(t) * to + from / 2) / from;
+        let length = tick(self.length).max(1);
+        if u64::from(at) + length > 1 << 30 {
+            return Err("The event data extends past the last project tick".into());
+        }
+        self.length = length as u32;
+        for (t, _) in &mut self.points {
+            *t = tick(*t).min(length - 1) as u32;
+        }
+        Ok(self)
+    }
 }
 
 /// Edit ▸ Insert current controller value.
@@ -466,11 +544,41 @@ fn simplify(line: &[(f64, f64)], tol: f64) -> Vec<usize> {
     (0..n).filter(|&i| keep[i]).collect()
 }
 
+/// Center the minimum and maximum of the selected events without changing their distances.
+fn center(s: &mut State) {
+    let (start, end) = s.events.sel.unwrap_or_else(|| whole(s));
+    let points: Vec<_> = points(s).into_iter().filter(|p| (start..end).contains(&p.0)).collect();
+    let Some(min) = points.iter().map(|p| p.1).min() else { return };
+    let max = points.iter().map(|p| p.1).max().unwrap_or(min);
+    let range = s.events.range;
+    let offset = 0.5 - (level(range, min) + level(range, max)) * 0.5;
+    piano::snapshot_as(&mut s.session, EDIT);
+    for (at, v) in points {
+        set(s, at, level(range, v) + offset);
+    }
+}
+
+/// Smooth the interior of a stroke. Keep the endpoints and move each interior point halfway
+/// toward the line through its neighbors. Read the untouched stroke before writing any values.
+fn smooth_stroke(s: &mut State, span: (u32, u32)) {
+    let line: Vec<_> = points(s).into_iter().filter(|p| (span.0..=span.1).contains(&p.0)).collect();
+    for w in line.windows(3) {
+        let (a, lo) = w[0];
+        let (b, mid) = w[1];
+        let (c, hi) = w[2];
+        if c > a {
+            let k = f64::from(b - a) / f64::from(c - a);
+            let straight = f64::from(lo) * (1.0 - k) + f64::from(hi) * k;
+            set_value(s, b, ((f64::from(mid) + straight) * 0.5).round() as i32);
+        }
+    }
+}
+
 /// What a press on the graph or the ruler started.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Stroke {
     /// Drawing freehand; the previous mouse position (tick, level).
-    Draw((u32, f64)),
+    Draw { last: (u32, f64), span: (u32, u32) },
     /// Erasing; the previous mouse tick.
     Erase(u32),
     /// Selecting time from the anchor tick.
@@ -489,7 +597,7 @@ pub fn unit(s: &State, alt: bool) -> u32 {
         return 1;
     }
     let ppq = u32::from(s.session.project.ppq.max(4));
-    crate::piano_snap::unit_of(crate::snap::EditorSnap::Main, s.global_snap.now, ppq, s.events.px_per_beat).unwrap_or(1).max(1)
+    crate::piano_snap::unit_of(s.events.snap, s.global_snap.now, ppq, s.events.px_per_beat).unwrap_or(1).max(1)
 }
 
 /// `tick` on the snap.
@@ -500,10 +608,34 @@ fn snapped(s: &State, tick: f64, alt: bool) -> u32 {
 
 /// The editor's menu (§4).
 pub fn menu(s: &State, x: f32, y: f32) -> Popup {
-    let any = !points(s).is_empty();
+    let points = points(s);
+    let any = !points.is_empty();
+    let can_save = s.events.sel.map_or(any, |(a, b)| points.iter().any(|p| (a..b).contains(&p.0)));
     let turn = PItem::new("Turn into automation clip", Cmd::Events(EvCmd::TurnIntoClip));
     let on_sel = |p: PItem| if s.events.sel.is_some() { p } else { p.off() };
+    let check = |label, cmd, on| PItem::new(label, Cmd::Events(cmd)).mark(Mark::Check(on));
+    let detached = s.is_detached(Win::Events);
+    let mut view = vec![
+        PItem::new("Fit pattern", Cmd::Events(EvCmd::FitPattern)),
+        check("Show grid", EvCmd::ToggleGrid, s.events.grid),
+        PItem::new("Detached", Cmd::Detach(Win::Events, !detached)).mark(Mark::Check(detached)),
+    ];
+    if s.events_back.is_some() {
+        view.push(PItem::new("Show other event editor", Cmd::Events(EvCmd::OtherEditor)));
+    }
     let items = vec![
+        PItem::sub("File", vec![
+            PItem::new("Open event data...", Cmd::Events(EvCmd::ImportEvents)),
+            {
+                let item = PItem::new("Save event data as...", Cmd::Events(EvCmd::ExportEvents));
+                if can_save { item } else { item.off() }
+            },
+        ]),
+        PItem::sub("View", view),
+        PItem::sub("Helpers", vec![check("Show note starts", EvCmd::ToggleNoteStarts, s.events.note_starts)]),
+        PItem::sub("Snap", snap_items(s.events.snap)),
+        PItem::sub("Target", target_items(s)),
+        PItem::sub("Time markers", marker_items(s)),
         PItem::head("Edit"),
         PItem::new("Cut", Cmd::Events(EvCmd::Cut)).key("Ctrl+X"),
         PItem::new("Copy", Cmd::Events(EvCmd::Copy)).key("Ctrl+C"),
@@ -519,11 +651,21 @@ pub fn menu(s: &State, x: f32, y: f32) -> Popup {
         PItem::sep(),
         on_sel(PItem::new("Insert space", Cmd::Events(EvCmd::InsertSpace)).key("Ctrl+Ins")),
         on_sel(PItem::new("Delete space", Cmd::Events(EvCmd::DeleteSpace)).key("Ctrl+Del")),
+        on_sel(PItem::new("Trim selection", Cmd::Events(EvCmd::TrimSelection))),
         PItem::sep(),
         PItem::new("Insert current controller value", Cmd::Events(EvCmd::InsertValue)).key("Ctrl+I"),
         PItem::sep(),
         if any { turn } else { turn.off() },
+        PItem::sub("Conversion sensitivity", [0, 1, 2, 5, 10].map(|n| {
+            let label = if n == 0 { "Exact".into() } else { format!("{n}% maximum deviation") };
+            PItem::new(label, Cmd::Events(EvCmd::ConversionSensitivity(n))).mark(Mark::Radio(s.events.conversion_sensitivity == n))
+        }).into()),
         PItem::head("Tools"),
+        check("Auto smoothing", EvCmd::ToggleSmoothing, s.events.auto_smooth),
+        {
+            let item = PItem::new("Center", Cmd::Events(EvCmd::Center));
+            if any { item } else { item.off() }
+        },
         {
             let p = PItem::new("Scale levels...", Cmd::Events(EvCmd::ScaleLevels));
             if any { p } else { p.off() }
@@ -539,7 +681,122 @@ pub fn menu(s: &State, x: f32, y: f32) -> Popup {
     Popup { x, y, items, sub: None, scroll: [0; 2] }
 }
 
+fn snap_items(now: EditorSnap) -> Vec<PItem> {
+    std::iter::once(EditorSnap::Main).chain(Snap::MENU.map(EditorSnap::Grid)).map(|snap| {
+        PItem::new(snap.label(), Cmd::Events(EvCmd::Snap(snap))).mark(Mark::Radio(now == snap))
+    }).collect()
+}
+
+fn target_items(s: &State) -> Vec<PItem> {
+    use os_model::target::{self, Target};
+    let current = s.events.target;
+    let mut targets = vec![current];
+    // Recorded or imported lanes in this pattern can be opened without leaving the event editor.
+    for c in piano::controls(&s.session) {
+        let t = target::decode(c.kind);
+        let supported = target::point_range(t).is_some()
+            || matches!(t, Target::SlotParam(..) | Target::ChannelParam(..))
+                && crate::params::key_of(&s.session, t).is_some_and(|(key, index)| {
+                    s.session.params.lists.get(&key).is_some_and(|list| index < list.params.len())
+                });
+        if supported && !targets.iter().any(|&id| target::same(id, c.kind)) {
+            targets.push(c.kind);
+        }
+    }
+    let mut items: Vec<_> = targets.into_iter().map(|t| {
+        PItem::new(crate::init_ui::name(s, t), Cmd::Events(EvCmd::Target(t))).mark(Mark::Radio(t == current))
+    }).collect();
+    items.sort_by(|a, b| a.label.cmp(&b.label));
+    items
+}
+
+fn change_target(s: &mut State, id: u32) -> Option<String> {
+    use os_model::target;
+    if target::same(s.events.target, id) {
+        return None;
+    }
+    let t = target::decode(id);
+    let name = crate::init_ui::name(s, id);
+    let (v, range) = if let Some(range) = target::point_range(t) {
+        let start = crate::init::entry(&s.session, id).and_then(|c| c.unit());
+        let first = points_of(s, id).first().map(|&(_, v)| level(range, v));
+        (start.or(first).unwrap_or(0.5), None)
+    } else {
+        let (key, index) = crate::params::key_of(&s.session, t)?;
+        let range = s.session.params.plugin(key).and_then(|p| p.try_lock().ok()?.param_info(index)).map(|p| (p.min, p.max));
+        let value = crate::params_ui::param_value(s, key, index).unwrap_or(0.5);
+        (value, range)
+    };
+    open(s, id, &name, v, range).then(|| format!("Editing events for {name}"))
+}
+
+fn marker_items(s: &State) -> Vec<PItem> {
+    let mut items = vec![PItem::new("Pattern start", Cmd::Events(EvCmd::GotoMarker(0)))];
+    let position = s.events.sel.map_or(s.events.scroll as u32, |(a, _)| a);
+    if let Some(pattern) = s.session.project.pattern(s.pattern()) {
+        items.push(PItem::new("Add marker at selection", Cmd::Events(EvCmd::AddMarker(position))));
+        items.extend(pattern.markers.iter().map(|m| PItem::new(format!("{} · tick {}", m.name, m.position), Cmd::Events(EvCmd::GotoMarker(m.position)))));
+    }
+    items
+}
+
+fn add_marker(s: &mut State, position: u32) -> Option<String> {
+    use crate::control::command::{Command, MarkerIn};
+    crate::control_ui::settle_ids(s);
+    let pattern = s.session.project.pattern(s.pattern())?;
+    let mut markers: Vec<_> = pattern.markers.iter().map(MarkerIn::of).collect();
+    let name = (1..).map(|n| format!("Marker {n}")).find(|name| pattern.markers.iter().all(|m| m.name != *name))?;
+    markers.push(MarkerIn::of(&os_model::TimeMarker::new(position, &name)));
+    let cmd = Command::SetPatternMarkers { pattern: pattern.id.0, markers };
+    Some(crate::control_ui::command(s, cmd.name(), None, vec![cmd]).map_or_else(|err| err, |_| format!("Added {name}")))
+}
+
 impl App {
+    fn events_file_dialog(&mut self, saving: bool) {
+        use crate::{dialog::Then, filedlg::{FileDlg, Mode}};
+        let s = &self.state;
+        let start = s.session.path.as_deref().and_then(Path::parent);
+        let dlg = if saving {
+            let Some(data) = EventFile::from_selection(s) else { return };
+            let name = s.events.name.replace(['/', '\\', '\n', '\r'], "_");
+            FileDlg::new(Mode::Save, "Save event data", "event data", Then::SaveEventData(data)).name(&name)
+        } else {
+            FileDlg::new(Mode::Open, "Open event data", "event data", Then::OpenEventData(s.pattern(), s.events.target))
+        };
+        self.file_dialog(dlg.start(start).filter("Lemon event data", &["lemonevents"]));
+    }
+
+    pub fn save_event_data(&mut self, path: &Path, data: EventFile) {
+        let result = serde_json::to_vec_pretty(&data).map_err(|e| e.to_string())
+            .and_then(|bytes| std::fs::write(path, bytes).map_err(|e| e.to_string()));
+        self.say(result.map_or_else(|e| format!("Could not save event data: {e}"), |_| format!("Saved event data to {}", path.display())));
+    }
+
+    pub fn open_event_data(&mut self, path: &Path, pattern: u16, target: u32) {
+        let s = &mut self.state;
+        if s.pattern() != pattern || s.events.target != target {
+            return self.say("The event editor's pattern or target changed".into());
+        }
+        let at = s.events.sel.map_or(0, |(a, _)| a);
+        let result = std::fs::read(path).map_err(|e| e.to_string())
+            .and_then(|bytes| serde_json::from_slice::<EventFile>(&bytes).map_err(|e| e.to_string()))
+            .and_then(|data| data.scaled(s.session.project.ppq, at));
+        match result {
+            Ok(data) => {
+                // In Relocate mode, existing events after the selection move as if they were pasted.
+                let len = data.length;
+                if s.events.relocate && points(s).last().is_some_and(|p| u64::from(p.0) + u64::from(len) > 1 << 30) {
+                    return self.say("Relocating the event data would exceed the last project tick".into());
+                }
+                piano::snapshot_as(&mut s.session, EDIT);
+                paste_events(s, &data.points, len);
+                self.say(format!("Opened event data from {}", path.display()));
+            }
+            Err(e) => self.say(format!("Could not open event data: {e}")),
+        }
+        self.invalidate();
+    }
+
     /// Edit automation on a control's menu: the editor shows that control's events in the current pattern, centred over
     /// the main window the first time (then where it was left), in front (§1).
     pub fn edit_events(&mut self, target: u32, name: &str, value: f64, range: Option<(f64, f64)>) -> Option<String> {
@@ -571,7 +828,7 @@ impl App {
         }
         let s = &mut self.state;
         let first = &s.events;
-        let mut e = EventsUi { pos: (first.pos.0 + 30.0, first.pos.1 + 30.0), placed: true, tool: first.tool, px_per_beat: first.px_per_beat, relocate: first.relocate, ..EventsUi::default() };
+        let mut e = EventsUi { pos: (first.pos.0 + 30.0, first.pos.1 + 30.0), placed: true, scroll: 0.0, clipboard: None, ..first.clone() };
         if !open_in(&mut e, target, name, value, range) {
             return None;
         }
@@ -642,7 +899,7 @@ impl App {
             piano::snapshot_as(&mut s.session, EDIT);
             let u = unit(s, alt);
             draw(s, (tick, level), (tick, level), u);
-            Stroke::Draw((tick, level))
+            Stroke::Draw { last: (tick, level), span: (tick, tick) }
         };
         self.drag = Some(crate::app::Drag::Events(stroke));
         self.damage_win(Win::Events);
@@ -656,9 +913,9 @@ impl App {
         let level = crate::views::events::level_at(s, y);
         let u = unit(s, alt);
         let next = match stroke {
-            Stroke::Draw(last) => {
+            Stroke::Draw { last, span } => {
                 draw(s, last, (tick, level), u);
-                Stroke::Draw((tick, level))
+                Stroke::Draw { last: (tick, level), span: (span.0.min(tick), span.1.max(tick)) }
             }
             Stroke::Erase(last) => {
                 erase(s, last.min(tick), last.max(tick) + u - 1);
@@ -711,6 +968,11 @@ impl App {
         }
         let line = match stroke {
             Stroke::Line | Stroke::Interpolate(_) => s.events.line.take(),
+            Stroke::Draw { span, .. } if s.events.auto_smooth => {
+                smooth_stroke(s, span);
+                self.damage_win(Win::Events);
+                return;
+            }
             _ => return,
         };
         if let Some((a, b)) = line {
@@ -797,6 +1059,59 @@ impl App {
                 self.open_events_tool(tool);
                 None
             }
+            EvCmd::ImportEvents | EvCmd::ExportEvents => {
+                self.events_file_dialog(c == EvCmd::ExportEvents);
+                None
+            }
+            EvCmd::Center => {
+                center(s);
+                None
+            }
+            EvCmd::TrimSelection => {
+                if let Some((a, b)) = s.events.sel.filter(|(a, b)| b > a) {
+                    piano::snapshot_as(&mut s.session, EDIT);
+                    if a > 0 {
+                        erase(s, 0, a - 1);
+                    }
+                    erase(s, b, u32::MAX);
+                }
+                None
+            }
+            EvCmd::ToggleSmoothing => {
+                s.events.auto_smooth = !s.events.auto_smooth;
+                None
+            }
+            EvCmd::ToggleNoteStarts => {
+                s.events.note_starts = !s.events.note_starts;
+                None
+            }
+            EvCmd::ToggleGrid => {
+                s.events.grid = !s.events.grid;
+                None
+            }
+            EvCmd::FitPattern => {
+                let range = whole(s);
+                zoom_range(s, range);
+                None
+            }
+            EvCmd::OtherEditor => {
+                self.events_front();
+                None
+            }
+            EvCmd::Snap(snap) => {
+                s.events.snap = snap;
+                None
+            }
+            EvCmd::Target(t) => change_target(s, t),
+            EvCmd::GotoMarker(t) => {
+                s.events.scroll = f64::from(t);
+                None
+            }
+            EvCmd::AddMarker(t) => add_marker(s, t),
+            EvCmd::ConversionSensitivity(n) => {
+                s.events.conversion_sensitivity = n;
+                None
+            }
             EvCmd::TurnIntoClip => turn_into_clip(s),
         };
         self.invalidate();
@@ -881,7 +1196,8 @@ pub fn turn_into_clip(s: &mut State) -> Option<String> {
         return None;
     }
     let ppq = u32::from(s.session.project.ppq.max(4));
-    let clip = clip_points(&points, s.events.range, ppq, s.events.value, CLIP_TOLERANCE);
+    let tolerance = f64::from(s.events.conversion_sensitivity) / 100.0;
+    let clip = clip_points(&points, s.events.range, ppq, s.events.value, tolerance);
     let (target, name) = (s.events.target, s.events.name.clone());
     let row = crate::playlist::automation_channel(s, target, &name, clip);
     close(s);
@@ -904,6 +1220,98 @@ mod tests {
 
     fn hit_rect(app: &App, a: &Action) -> Rect {
         app.hits.iter().rev().find(|h| &h.action == a).map(|h| h.rect).unwrap_or_else(|| panic!("no hit for {a:?}"))
+    }
+
+    fn choose(app: &mut App, parent: Option<&str>, label: &str) {
+        app.act(Action::Events(EvAct::Menu));
+        let items = &app.state.playlist.popup.as_ref().unwrap().items;
+        if let Some(parent) = parent {
+            let i = items.iter().position(|it| it.label == parent).unwrap();
+            let j = items[i].children.iter().position(|it| it.label == label).unwrap_or_else(|| panic!("{parent} / {label}"));
+            assert!(items[i].children[j].enabled, "{label}");
+            app.act(Action::PlPopup(i));
+            app.act(Action::PlPopupSub(j));
+        } else {
+            let i = items.iter().position(|it| it.label == label).unwrap_or_else(|| panic!("{label}"));
+            assert!(items[i].enabled, "{label}");
+            app.act(Action::PlPopup(i));
+        }
+    }
+
+    #[test]
+    fn event_editor_tools_and_detached_view() {
+        use os_model::target;
+        let mut app = App::new(None);
+        app.state.session.project = crate::locked::Locked::new(test_project());
+        app.edit_events(target::MAIN_VOLUME, "Main volume", 0.8, None);
+        choose(&mut app, Some("Snap"), "1/4 beat");
+        choose(&mut app, None, "Auto smoothing");
+        let mut c = Canvas::new(1920, 1080, 1.0).unwrap();
+        app.paint(&mut c, None);
+        let g = hit_rect(&app, &Action::Events(EvAct::Graph));
+        let at = |app: &mut App, tick: f64, level| {
+            app.mouse_move(crate::views::events::x_of(&app.state, tick) + 0.01, g.bottom() - level * g.h);
+        };
+        at(&mut app, 0.0, 0.25);
+        app.mouse_down();
+        at(&mut app, 24.0, 0.75);
+        at(&mut app, 48.0, 0.25);
+        app.mouse_up();
+        assert_eq!(points(&app.state), [(0, 4000), (24, 8000), (48, 4000)]);
+        app.state.events.sel = Some((0, 25));
+        choose(&mut app, None, "Trim selection");
+        assert_eq!(points(&app.state), [(0, 4000), (24, 8000)]);
+        choose(&mut app, None, "Center");
+        assert_eq!(points(&app.state), [(0, 6000), (24, 10000)]);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(EDIT));
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(EDIT));
+        assert_eq!(points(&app.state), [(0, 4000), (24, 8000), (48, 4000)]);
+        app.state.events.sel = Some((24, 48));
+        choose(&mut app, Some("Time markers"), "Add marker at selection");
+        choose(&mut app, Some("Time markers"), "Marker 1 · tick 24");
+        assert_eq!(app.state.events.scroll, 24.0);
+
+        app.edit_events_window(target::MAIN_PITCH, "Main pitch", 0.5, None);
+        choose(&mut app, Some("View"), "Detached");
+        assert_eq!(app.detached_windows(), [Win::Events]);
+        let mut surface = Canvas::new(800, 350, 1.0).unwrap();
+        app.paint_detached(Win::Events, &mut surface);
+        app.on_surface(Win::Events, |app| {
+            let g = hit_rect(app, &Action::Events(EvAct::Graph));
+            assert_eq!((g.x, g.y, g.w), (52.0, 82.0, 740.0));
+            choose(app, Some("View"), "Show other event editor");
+            choose(app, Some("View"), "Detached");
+        });
+        assert!(app.detached_windows().is_empty());
+        assert_eq!(app.state.events.target, target::MAIN_VOLUME);
+    }
+
+    #[test]
+    fn event_editor_files_transfer_the_curve_to_another_control() {
+        use os_model::target;
+        let mut app = App::new(None);
+        app.state.session.project = crate::locked::Locked::new(test_project());
+        app.edit_events(target::MAIN_VOLUME, "Main volume", 0.8, None);
+        set(&mut app.state, 0, 0.25);
+        set(&mut app.state, 24, 0.75);
+        app.state.events.sel = Some((0, 48));
+        let path = std::env::temp_dir().join(format!("os_event_transfer_{}.lemonevents", std::process::id()));
+        crate::dialog::fake::answer(Some(path.clone()));
+        choose(&mut app, Some("File"), "Save event data as...");
+        assert!(path.is_file());
+
+        let send = target::send(1, 0);
+        app.edit_events(send, "Bus 1 - To Master", 0.8, None);
+        app.state.events.sel = Some((96, 120));
+        crate::dialog::fake::answer(Some(path.clone()));
+        choose(&mut app, Some("File"), "Open event data...");
+        let _ = std::fs::remove_file(path);
+        assert_eq!(points(&app.state), [(96, 4000), (120, 12000)]);
+        assert_eq!(app.state.events.sel, Some((96, 144)));
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(EDIT));
+        assert!(points(&app.state).is_empty());
+        choose(&mut app, Some("Target"), "Main volume");
+        assert_eq!(points(&app.state), [(0, 4000), (24, 12000)]);
     }
 
     /// A stroke puts an event on every snap unit between the mouse positions, on the straight line through them, in
@@ -944,7 +1352,9 @@ mod tests {
         assert!(open(s, os_model::target::mixer(1, os_model::target::MIXER_PAN), "Insert 1 - Pan", 0.5, None));
         draw(s, (0, 0.0), (0, 0.0), 24);
         assert_eq!(points(s), vec![(0, -6400)]);
-        assert!(!open(s, 0x4000_0000, "Main volume", 0.5, None), "no events for it");
+        assert!(open(s, os_model::target::MAIN_VOLUME, "Main volume", 0.5, None));
+        draw(s, (0, 0.4), (0, 0.4), 24);
+        assert_eq!(points(s), vec![(0, 6400)]);
     }
 
     /// Interpolate, Duplicate, Insert and Delete space (spec §1, §4).

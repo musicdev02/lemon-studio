@@ -1,5 +1,6 @@
 // Copyright (C) 2026 ItsAlphaNeon
 // Copyright (C) 2026 thacer13
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -36,7 +37,6 @@ pub fn name(s: &State, t: u32) -> String {
     };
     let mix = |t: u16| crate::edit::mixer::name(&s.session, t);
     match t {
-        InitControl::MAIN_VOLUME => return "Main volume".into(),
         InitControl::MAIN_SWING => return "Main swing".into(),
         InitControl::MAIN_PITCH => return "Main pitch".into(),
         _ => {}
@@ -47,6 +47,7 @@ pub fn name(s: &State, t: u32) -> String {
     }
     match target::decode(t) {
         Target::Tempo => "Tempo".into(),
+        Target::MainVolume => "Main volume".into(),
         Target::MainSwing => "Main swing".into(),
         Target::MainPitch => "Main pitch".into(),
         Target::ChannelVolume(ch) => format!("{} - Channel volume", channel(ch)),

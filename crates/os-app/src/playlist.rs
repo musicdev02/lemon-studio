@@ -496,6 +496,8 @@ pub enum Cmd {
     TrackMuteClips(u16, bool),
     /// "Create automation clip" on a control: target, name, current value 0..1.
     CreateAutomation(u32, String, f64),
+    /// Show the automation commands for a control that has no knob or fader menu.
+    OpenAutomationMenu(u32, String, f64),
     /// Edit an automation clip target or an internal controller link.
     Automation(crate::automation_ui::CmdLink),
     /// "Edit automation" on a control: target, name, current value 0..1, a plugin parameter's range (`crate::events`).
@@ -2019,8 +2021,8 @@ pub fn automation_channel(s: &mut State, target: u32, name: &str, points: Vec<os
         let Some(row) = s.session.project.channels.iter().position(|c| Some(c.id.0) == id) else { return Vec::new() };
         let mut v: Vec<Command> = crate::rack::join_group_cmd(s, row, "Automation").into_iter().collect();
         // The control's events leave the pattern: the clip drives it now.
-        if let Some(p) = s.session.project.pattern(n).filter(|p| p.controls.iter().any(|c| c.kind == target)) {
-            let kept = p.controls.iter().filter(|c| c.kind != target);
+        if let Some(p) = s.session.project.pattern(n).filter(|p| p.controls.iter().any(|c| os_model::target::same(c.kind, target))) {
+            let kept = p.controls.iter().filter(|c| !os_model::target::same(c.kind, target));
             let controls = kept.map(|c| crate::control::command::ControlIn { position: c.position, value: c.value, channel: None, param: None, kind: Some(c.kind), id: (c.id.0 != 0).then_some(c.id.0) }).collect();
             v.push(Command::SetControls { pattern: p.id.0, controls });
         }
@@ -2161,12 +2163,14 @@ pub fn value_text(s: &State, ch: u16, v: f64) -> String {
         Some(target::Target::Tempo) => format!("{:.3} BPM", auto_tempo(v)),
         Some(target::Target::ChannelPan(_) | target::Target::MixerPan(_)) => crate::knobs::pan_text(((v - 0.5) * 2.0) as f32),
         Some(target::Target::ChannelPitch(_)) => format!("{:+} cents", os_engine::laws::auto_pitch_cents(v)),
-        Some(target::Target::MixerVolume(_)) => crate::views::mixer::fader_db_text(v),
+        Some(target::Target::MainVolume | target::Target::MixerVolume(_) | target::Target::MixerSend(..)) => crate::views::mixer::fader_db_text(v),
+        Some(target::Target::MixerSeparation(_)) => crate::mixer::sep_text((2.0 * v - 1.0).clamp(-1.0, 1.0)),
         // The rack's swing knob, mixer box and LED as they show the value (spec: flp/events/automation.md "Targets").
         Some(target::Target::MainSwing) => format!("{:.0}%", f64::from(target::swing_of(v)) / 1.28),
         Some(target::Target::MainPitch) => format!("{:+} cents", target::main_pitch_of(v)),
         Some(target::Target::ChannelMixerTrack(_)) => crate::views::rack::insert_name(target::mixer_track_of(v, crate::mixer::max_insert(&s.session.project))),
         Some(target::Target::ChannelOn(_)) => (if target::channel_on(v) { "On" } else { "Off" }).into(),
+        Some(target::Target::SlotOn(..)) => (if v.round_ties_even() == 1.0 { "On" } else { "Off" }).into(),
         Some(t @ (target::Target::ChannelParam(..) | target::Target::SlotParam(..))) => {
             crate::params_ui::value_text(s, t, v).unwrap_or_else(|| format!("{:.0}%", v * 100.0))
         }
@@ -2534,6 +2538,7 @@ pub fn knob_menu(s: &State, auto: Option<(u32, String, f64)>, typein: Option<cra
     };
     let mut items: Vec<PItem> = reset.map(|c| PItem::new("Reset", Cmd::Reset(c))).into_iter().collect();
     let events = crate::events::menu_item(auto.as_ref(), None);
+    let event_window = crate::events::window_item(auto.as_ref(), None);
     let target = auto.as_ref().map(|a| a.0);
     if let Some((tgt, name, value)) = auto {
         let [init, delete] = crate::init_ui::items(s, Some((tgt, value)));
@@ -2543,6 +2548,7 @@ pub fn knob_menu(s: &State, auto: Option<(u32, String, f64)>, typein: Option<cra
             init,
             delete,
             events,
+            event_window,
         ]);
         if let Some(ch) = crate::params::driving_clip(&s.session, tgt) {
             items.push(PItem::new("Edit automation clip...", Cmd::Param(crate::params::PCmd::EditClip(ch))));
@@ -4016,6 +4022,12 @@ pub fn run(app: &mut App, cmd: Cmd) -> Option<String> {
             return m;
         }
         Cmd::Param(c) => return app.params_cmd(c),
+        Cmd::OpenAutomationMenu(target, name, value) => {
+            let (x, y) = app.mouse;
+            app.state.playlist.popup = Some(knob_menu(&app.state, Some((target, name, value)), None, x, y));
+            app.invalidate();
+            return None;
+        }
         Cmd::EditEvents(tgt, name, v, range) => return app.edit_events(tgt, &name, v, range),
         Cmd::EditEventsWindow(tgt, name, v, range) => return app.edit_events_window(tgt, &name, v, range),
         Cmd::Events(c) => return app.events_cmd(c),
@@ -4807,6 +4819,7 @@ pub fn run(app: &mut App, cmd: Cmd) -> Option<String> {
             Some(format!("Created automation clip \"{name}\""))
         }
         Cmd::Automation(c) => crate::automation_ui::run(s, c),
+        Cmd::OpenAutomationMenu(..) => None,
         // "Set as song start value": one undo step; "Remove start value": none (FL makes none). Nothing for a control
         // whose stored units aren't known (a plugin parameter).
         Cmd::InitControl(tgt, v) if os_model::InitControl::from_unit(tgt, v).is_some() => {

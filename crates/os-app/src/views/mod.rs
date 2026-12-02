@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -321,6 +322,7 @@ pub fn paint_detached(ui: &mut Ui, s: &State, f: &FrameInfo, w: Win) -> usize {
     match w {
         Win::Mixer => mixer::paint(ui, s, r, f),
         Win::ChannelRack => rack::paint(ui, s, f),
+        Win::Events => events::paint(ui, s, f),
         _ => {}
     }
     browser::paint_drop_glows(ui, s, w);

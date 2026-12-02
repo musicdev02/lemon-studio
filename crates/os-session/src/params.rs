@@ -1,5 +1,6 @@
 // Copyright (C) 2026 ItsAlphaNeon
 // Copyright (C) 2026 thacer13
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -180,7 +181,7 @@ pub fn owner_name(s: &crate::session::Session, key: usize) -> String {
 
 /// The automation clip channel that drives target `t`: the first in rack order whose clip is linked to it.
 pub fn driving_clip(s: &crate::session::Session, t: u32) -> Option<u16> {
-    s.project.channels.iter().map(|c| c.index).find(|&ch| s.project.automation(ch).is_some_and(|a| a.targets.contains(&t)))
+    s.project.channels.iter().map(|c| c.index).find(|&ch| s.project.automation(ch).is_some_and(|a| a.targets.iter().any(|&x| target::same(x, t))))
 }
 
 /// Stepped parameters with up to this many steps list every value under "Set..." (a Lemon Studio choice).

@@ -6,10 +6,7 @@ use os_model::target::{self, Target};
 use os_model::{ChannelKind, ControllerLink, Project};
 use serde::{Deserialize, Serialize};
 
-/// The two file encodings of a send level name the same control.
-pub fn same_target(a: u32, b: u32) -> bool {
-    target::decode(a) == target::decode(b)
-}
+pub use target::same as same_target;
 
 pub fn has_target(p: &Project, id: u32) -> bool {
     let channel = |ch| p.channel(ch).is_some_and(|c| c.kind != ChannelKind::Automation);
@@ -20,7 +17,7 @@ pub fn has_target(p: &Project, id: u32) -> bool {
         Target::MixerVolume(t) | Target::MixerPan(t) | Target::MixerSeparation(t) | Target::MixerEq(t, _, _) | Target::SlotOn(t, _) | Target::SlotMix(t, _) => mixer(t).is_some(),
         Target::MixerSend(t, d) => mixer(t).is_some_and(|m| m.routes.contains(&d)) && mixer(d).is_some(),
         Target::SlotParam(t, s, _) => mixer(t).and_then(|m| m.slots.get(usize::from(s))).is_some_and(Option::is_some),
-        Target::Tempo | Target::MainSwing | Target::MainPitch => true,
+        Target::Tempo | Target::MainVolume | Target::MainSwing | Target::MainPitch => true,
         Target::Other(_) => false,
     }
 }

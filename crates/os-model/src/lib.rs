@@ -228,7 +228,7 @@ impl InitControl {
 
     /// The project's main volume (stored 0..=16000), main swing (0..=128) and main pitch (cents) at the project's place
     /// (spec: flp/layouts.md "Parameter ids in an automation link").
-    pub const MAIN_VOLUME: u32 = 0x4000_0000;
+    pub const MAIN_VOLUME: u32 = target::MAIN_VOLUME;
     pub const MAIN_SWING: u32 = target::MAIN_SWING;
     pub const MAIN_PITCH: u32 = target::MAIN_PITCH;
 
@@ -261,7 +261,7 @@ impl InitControl {
             Target::ChannelOn(_) => f64::from(u8::from(target::channel_on(v))),
             Target::ChannelVolume(_) | Target::ChannelPan(_) | Target::SlotMix(..) => 12800.0 * v,
             Target::ChannelPitch(_) => 9600.0 * v - 4800.0,
-            Target::MixerVolume(_) | Target::MixerSend(..) => 16000.0 * v,
+            Target::MainVolume | Target::MixerVolume(_) | Target::MixerSend(..) => 16000.0 * v,
             Target::MixerPan(_) => 12800.0 * v - 6400.0,
             Target::MixerSeparation(_) => 128.0 * v - 64.0,
             Target::MixerEq(_, _, 0) => 3600.0 * v - 1800.0,
@@ -275,8 +275,7 @@ impl InitControl {
 
     /// The value as an automation clip hands it on (0..1), for the settings whose stored units are known: the inverse
     /// of [`InitControl::from_unit`] (spec: audio/voice-levels.md "Values from automation", audio/mixer.md "Changes
-    /// while the song plays", audio/timing.md "Tempo that changes"). Plugin parameters, a channel's other levels and
-    /// the project's main volume give `None`.
+    /// while the song plays", audio/timing.md "Tempo that changes"). Unsupported start values give `None`.
     pub fn unit(&self) -> Option<f64> {
         use target::Target;
         let v = f64::from(self.value);
@@ -287,7 +286,7 @@ impl InitControl {
             Target::ChannelOn(_) => f64::from(u8::from(self.value != 0)),
             Target::ChannelVolume(_) | Target::ChannelPan(_) | Target::SlotMix(..) => v / 12800.0,
             Target::ChannelPitch(_) => (v + 4800.0) / 9600.0,
-            Target::MixerVolume(_) | Target::MixerSend(..) => v / 16000.0,
+            Target::MainVolume | Target::MixerVolume(_) | Target::MixerSend(..) => v / 16000.0,
             Target::MixerPan(_) => (v + 6400.0) / 12800.0,
             Target::MixerSeparation(_) => (v + 64.0) / 128.0,
             Target::MixerEq(_, _, 0) => (v + 1800.0) / 3600.0,
@@ -2463,6 +2462,8 @@ pub mod target {
     pub const CHANNEL_ON: u16 = 7;
     pub const CHANNEL_MIXER_TRACK: u16 = 8;
     pub const TEMPO: u32 = 0x4000_0005;
+    /// The toolbar's main volume, stored in 0..16000 with 12800 at unity.
+    pub const MAIN_VOLUME: u32 = 0x4000_0000;
     /// The project's main swing, the channel rack's swing knob (event 11's unit 0..128).
     pub const MAIN_SWING: u32 = 0x4000_0001;
     /// The project's main pitch, the toolbar's master pitch knob (event 80's cents, -1200..1200).
@@ -2554,7 +2555,7 @@ pub mod target {
         Some(match t {
             Target::ChannelVolume(_) | Target::ChannelPan(_) | Target::SlotMix(..) => (0.0, 12800.0),
             Target::ChannelPitch(_) => (-4800.0, 4800.0),
-            Target::MixerVolume(_) => (0.0, 16000.0),
+            Target::MainVolume | Target::MixerVolume(_) | Target::MixerSend(..) => (0.0, 16000.0),
             Target::MixerPan(_) => (-6400.0, 6400.0),
             Target::MixerSeparation(_) => (-64.0, 64.0),
             Target::MixerEq(_, _, 0) => (-1800.0, 1800.0),
@@ -2630,6 +2631,8 @@ pub mod target {
         SlotOn(u16, u8),
         SlotMix(u16, u8),
         Tempo,
+        /// The main volume ([`MAIN_VOLUME`]).
+        MainVolume,
         /// The main swing ([`MAIN_SWING`]).
         MainSwing,
         /// The main pitch ([`MAIN_PITCH`]).
@@ -2644,6 +2647,9 @@ pub mod target {
     pub fn decode(t: u32) -> Target {
         if t == TEMPO {
             return Target::Tempo;
+        }
+        if t == MAIN_VOLUME {
+            return Target::MainVolume;
         }
         if t == MAIN_SWING {
             return Target::MainSwing;
@@ -2699,6 +2705,15 @@ pub mod target {
             };
         }
         Target::Other(t)
+    }
+
+    /// Compare target ids, accepting both file encodings of the same mixer send level.
+    pub fn same(a: u32, b: u32) -> bool {
+        if a == b {
+            return true;
+        }
+        let target = decode(a);
+        matches!(target, Target::MixerSend(..)) && target == decode(b)
     }
 
     /// Target `t` after mixer places moved: `track` gives a track's new index (its own settings: volume, pan, stereo
@@ -2890,6 +2905,7 @@ pub mod target {
                 (mixer(2, EQ_GAIN + 1), -900),
                 (mixer(2, EQ_FREQ), 33145),
                 (send(2, 5), 8000),
+                (MAIN_VOLUME, 12800),
                 (slot(1, 3, SLOT_ON), 0),
                 (slot(1, 3, SLOT_MIX), 6400),
                 (TEMPO, 140000),
@@ -2911,7 +2927,7 @@ pub mod target {
             }
             assert_eq!(InitControl { head: 0, target: channel(1, CHANNEL_MIXER_TRACK), value: 2 }.unit(), Some(0.004));
             // Units not known: kept, not converted.
-            for t in [channel_param(0, 4), slot_param(1, 0, 2), InitControl::MAIN_VOLUME, channel(0, CHANNEL_CUTOFF)] {
+            for t in [channel_param(0, 4), slot_param(1, 0, 2), channel(0, CHANNEL_CUTOFF)] {
                 assert_eq!(InitControl::from_unit(t, 0.5), None);
                 assert_eq!(InitControl { head: 0, target: t, value: 7 }.unit(), None);
             }
