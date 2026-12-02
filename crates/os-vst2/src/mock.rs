@@ -133,6 +133,12 @@ pub unsafe extern "C" fn gain_main(host: HostCallback) -> *mut Effect {
     create(host, GAIN_ID)
 }
 
+pub unsafe extern "C" fn multi_gain_main(host: HostCallback) -> *mut Effect {
+    let plugin = create(host, GAIN_ID);
+    unsafe { (*plugin).num_outputs = 4 };
+    plugin
+}
+
 /// The synth's file.
 pub unsafe extern "C" fn synth_main(host: HostCallback) -> *mut Effect {
     create(host, SYNTH_ID)
@@ -278,9 +284,10 @@ unsafe extern "C" fn process(e: *mut Effect, inputs: *const *const f32, outputs:
     let outs = m.effect.num_outputs as usize;
     let out: Vec<&mut [f32]> = (0..outs).map(|c| unsafe { std::slice::from_raw_parts_mut(*outputs.add(c), n) }).collect();
     if m.id == GAIN_ID {
-        let gain = m.params[0] * 2.0;
         for (c, o) in out.into_iter().enumerate() {
-            let input = unsafe { std::slice::from_raw_parts(*inputs.add(c.min(m.effect.num_inputs as usize - 1)), n) };
+            let gain = m.params[0] * if c < 2 { 2.0 } else { -1.0 };
+            let channel = (c % 2).min(m.effect.num_inputs as usize - 1);
+            let input = unsafe { std::slice::from_raw_parts(*inputs.add(channel), n) };
             o.iter_mut().zip(input).for_each(|(o, i)| *o = i * gain);
         }
         return;

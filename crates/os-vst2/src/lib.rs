@@ -878,8 +878,8 @@ impl Plugin {
                 self.run(&mut left[a..b], &mut right[a..b], Some((&il, &ir)));
             } else {
                 self.run(&mut left[a..b], &mut right[a..b], None);
-                self.take_extra(extra, left.len(), a, b - a);
             }
+            self.take_extra(extra, left.len(), a, b - a);
             at = end;
         }
         self.fx_in = (il, ir);
@@ -1241,13 +1241,23 @@ impl os_engine::Instrument for Plugin {
 // passes through unchanged.
 impl os_engine::HostedEffect for Plugin {
     fn process_fx(&mut self, rate: u32, left: &mut [f32], right: &mut [f32]) {
+        self.process_fx_extra(rate, left, right, None, &mut []);
+    }
+
+    fn extra_outputs_fx(&self) -> usize {
+        os_engine::Instrument::extra_outputs(self)
+    }
+
+    fn process_fx_extra(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], _key: Option<os_engine::EffectInput<'_>>, extra: &mut [f32]) -> bool {
+        extra.fill(0.0);
         if self.rate != rate {
             self.wanted_rate.store(rate, Ordering::Release);
             self.inst.shared.attention.raise();
             os_host::wake();
-            return;
+            return false;
         }
-        self.render(rate, left, right, true, &mut []);
+        self.render(rate, left, right, true, extra);
+        true
     }
 
     fn reset_fx(&mut self) {

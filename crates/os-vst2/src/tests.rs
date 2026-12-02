@@ -442,6 +442,42 @@ fn the_editor_opens_in_its_parent_reports_edits_and_follows_resizes() {
 }
 
 #[test]
+fn a_native_vst2_effect_sends_audio_to_its_extra_outputs() {
+    let module = if let Some(path) = std::env::var_os("OS_VST2_EFFECT_OUTPUT_FIXTURE") {
+        Module::load(Path::new(&path)).unwrap()
+    } else {
+        module(mock::multi_gain_main, "Mock Multi Gain.dll")
+    };
+    let shared = module.clone().create(&id_text(GAIN_ID)).unwrap();
+    let mut effect = shared.lock().unwrap();
+    assert!(effect.activate(48_000));
+    assert_eq!(effect.extra_output_names(), ["Output 2"]);
+    let split = MAX_FRAMES as usize;
+    let frames = split + 17;
+    let (mut left, mut right) = (vec![0.25; frames], vec![-0.125; frames]);
+    left[split..].fill(-0.5);
+    right[split..].fill(0.25);
+    let mut extra = vec![9.0; 2 * frames];
+    assert!(effect.process_fx_buses(48_000, &mut left, &mut right, &[], &mut extra));
+    let actual = (left[0], right[0], extra[0], extra[frames]);
+    eprintln!("VST2 effect main L/R and extra L/R {actual:?}");
+    assert_eq!(actual, (0.25, -0.125, -0.125, 0.0625));
+    assert_eq!(effect.extra_outputs_fx(), 1);
+    for (actual, expected) in [
+        (&left[..split], 0.25), (&right[..split], -0.125),
+        (&extra[..split], -0.125), (&extra[frames..frames + split], 0.0625),
+        (&left[split..], -0.5), (&right[split..], 0.25),
+        (&extra[split..frames], 0.25), (&extra[frames + split..], -0.125),
+    ] {
+        assert!(actual.iter().all(|&sample| sample == expected));
+    }
+
+    assert!(!effect.process_fx_buses(44_100, &mut left, &mut right, &[], &mut extra));
+    assert!(extra.iter().all(|&sample| sample == 0.0));
+    assert_eq!((left[0], right[0], left[split], right[split]), (0.25, -0.125, -0.5, 0.25));
+}
+
+#[test]
 fn a_change_of_outputs_and_latency_is_taken_on_idle() {
     let (_m, mut p) = gain();
     p.activate(48000);
