@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -916,7 +917,12 @@ impl Engine {
         });
     }
 
+    #[cfg(test)]
     pub fn note_off(&mut self, key: u8, b: &Block) {
+        self.note_release(key, 0.5, b);
+    }
+
+    pub fn note_release(&mut self, key: u8, velocity: f32, b: &Block) {
         self.retime(&b.records);
         let close = Close::new(&declick(b.declick), f64::from(self.rate));
         let vol_env = b.records[VOL].on;
@@ -927,7 +933,7 @@ impl Engine {
             // out; without it a looping voice closes at the note's end, and a one-shot voice ignores the end, its other
             // envelopes too (spec: audio/sampler.md "The end of a voice").
             if vol_env {
-                v.art.release(&b.records, &self.timing);
+                v.art.release_with_velocity(&b.records, &self.timing, velocity);
                 v.fades = true;
             } else if looped && v.close.is_none() {
                 v.close = Some(close);

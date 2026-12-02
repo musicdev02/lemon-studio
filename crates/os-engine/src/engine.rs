@@ -1,5 +1,6 @@
 // Copyright (C) 2026 ItsAlphaNeon
 // Copyright (C) 2026 thacer13
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -97,6 +98,7 @@ struct Trigger {
     end: Option<u64>,
     /// Note velocity byte (instrument channels get it as 0..=1).
     velocity: u8,
+    release_velocity: u8,
     /// The note's own pan and mod X / Y as instruments get them.
     levels: crate::NoteLevels,
     /// Sample position (source frames) the voice starts at.
@@ -128,6 +130,23 @@ struct Trigger {
 /// What a scheduled note or audio clip is known by when an edited project's engine takes over during playback
 /// (`Engine::continue_from`): its channel (a layer's child: the layer), its key, and the tick it starts at before swing.
 type Origin = (usize, u16, u64);
+
+/// A scheduled note release, an audio clip choke, or the end of a timed preview.
+#[derive(Debug, Clone, Copy)]
+struct InstrumentEnd {
+    tick: u64,
+    channel: usize,
+    key: u8,
+    voice: Option<u32>,
+    origin: Option<Origin>,
+    release_velocity: Option<u8>,
+}
+
+impl InstrumentEnd {
+    fn preview(tick: u64, channel: usize, key: u8) -> Self {
+        Self { tick, channel, key, voice: None, origin: None, release_velocity: None }
+    }
+}
 
 impl Trigger {
     fn origin(&self) -> Origin {
@@ -706,6 +725,7 @@ struct Voice {
     cut: Option<u64>,
     /// Tick at which the note is released (the envelopes' release starts); `None` = released with the song.
     release_at: Option<u64>,
+    release_velocity: u8,
     vel: f64,
     pan: f64,
     /// Gain applied at the end of the last span; ramps to the channel's current gain, so
@@ -1203,7 +1223,7 @@ pub struct Engine {
     /// Instrument channels: scheduled note ends (tick, channel, key, an audio clip's voice: choked at the clip's end;
     /// `None`: a note, which ends with a note off; the note or clip that started it, `None` for a live note), live
     /// notes waiting for the next tick (channel, key, velocity; negative = note off), this tick's events.
-    inst_offs: Vec<(u64, usize, u8, Option<u32>, Option<Origin>)>,
+    inst_offs: Vec<InstrumentEnd>,
     /// Audio clips with fades or gain playing on instrument channels, and a read-only channel index mirror for
     /// multicore dispatch without aliasing active `&mut InstClip`s.
     inst_shapes: Vec<InstClip>,
@@ -1587,6 +1607,7 @@ impl Engine {
                     key: n.key,
                     end: (n.len > 0).then_some(n.tick + n.len),
                     velocity: n.velocity,
+                    release_velocity: n.release_velocity,
                     levels: crate::NoteLevels::of_bytes(n.pan, n.mod_x, n.mod_y),
                     from,
                     start,
@@ -1990,7 +2011,7 @@ impl Engine {
         let k = key.min(127) as u8;
         let ticks = (frames as f64 / self.clock.samples_per_tick()).ceil().max(1.0) as u64;
         self.inst_live.push((channel, k, f32::from(velocity) / 128.0, 0));
-        self.inst_offs.push((self.tick + ticks, channel, k, None, None));
+        self.inst_offs.push(InstrumentEnd::preview(self.tick + ticks, channel, k));
         self.tail_done = false;
     }
 
@@ -2197,7 +2218,7 @@ impl Engine {
         // A note an instrument missed while busy would start after its note off: it never starts.
         self.inst_missed.retain(|m| !matches!(m.1, notes::Note::On { .. }));
         self.send_held_offs();
-        self.relaunch_clips |= self.inst_offs.iter().any(|o| o.3.is_some());
+        self.relaunch_clips |= self.inst_offs.iter().any(|o| o.voice.is_some());
         self.inst_offs.clear();
         self.inst_later.clear();
         let channels = &self.channels;
@@ -2260,6 +2281,7 @@ impl Engine {
             step,
             cut: None,
             release_at: None,
+            release_velocity: 64,
             vel,
             pan,
             gain,
@@ -2684,7 +2706,7 @@ impl Engine {
         (self.landed, self.punched, self.pause_at, self.marker_paused) = (old.landed, old.punched, old.pause_at, old.marker_paused.take());
         self.spans = std::mem::take(&mut old.spans);
         self.inst_offs = std::mem::take(&mut old.inst_offs);
-        self.inst_offs.retain(|o| o.1 < n);
+        self.inst_offs.retain(|o| o.channel < n);
         self.inst_shapes = std::mem::take(&mut old.inst_shapes);
         self.inst_shapes.retain(|s| s.channel < n);
         // An edit while the song plays (spec: audio/transport.md "Edits while playing"): an audio clip still sounding
@@ -2705,8 +2727,9 @@ impl Engine {
                 }
             }
             for o in &mut self.inst_offs {
-                if gone(o.4) {
-                    o.0 = o.0.min(tick);
+                if gone(o.origin) {
+                    o.tick = o.tick.min(tick);
+                    o.release_velocity = None;
                 }
             }
         }
@@ -3107,15 +3130,16 @@ impl Engine {
         if ch.vol_env.is_some() {
             for v in self.voices.iter_mut().filter(|v| v.channel == c && v.cut.is_none() && v.live.is_none() && v.off.is_none()) {
                 v.off = Some(v.age);
+                v.release_velocity = 64;
             }
         }
         // Its instrument's notes get their note offs now; its audio clips' voices play on.
         let events = &mut self.inst_events;
-        self.inst_offs.retain(|&(_, ch, key, voice, _)| {
-            if ch != c || voice.is_some() {
+        self.inst_offs.retain(|o| {
+            if o.channel != c || o.voice.is_some() {
                 return true;
             }
-            events.push(notes::Event::off(ch, 0, key));
+            events.push(notes::Event::off(o.channel, 0, o.key));
             false
         });
         self.sounding.retain(|s| s.0 != c || s.2 == u64::MAX);
@@ -3547,11 +3571,11 @@ impl Engine {
         // Instrument notes: their note offs and chokes, all of them at the song's end.
         let mut i = 0;
         while i < self.inst_offs.len() {
-            let (end, ch, key, voice, _) = self.inst_offs[i];
-            if end <= tick || (song_end && voice.is_none()) {
-                self.inst_events.push(match voice {
-                    Some(v) => notes::Event { voice: Some(v), ..notes::Event::choke(ch, 0, key) },
-                    None => notes::Event::off(ch, 0, key),
+            let o = self.inst_offs[i];
+            if o.tick <= tick || (song_end && o.voice.is_none()) {
+                self.inst_events.push(match o.voice {
+                    Some(v) => notes::Event { voice: Some(v), ..notes::Event::choke(o.channel, 0, o.key) },
+                    None => notes::Event { release_velocity: o.release_velocity, ..notes::Event::off(o.channel, 0, o.key) },
                 });
                 self.inst_offs.swap_remove(i);
             } else {
@@ -3562,7 +3586,7 @@ impl Engine {
         // still holds is released with the song (spec: audio/song-structure.md "A note").
         if song_end {
             for (c, v) in self.note_voices.iter().enumerate() {
-                self.inst_events.extend(v.ending_keys().into_iter().map(|key| notes::Event::off(c, 0, key)));
+                self.inst_events.extend(v.ending_notes().into_iter().map(|(key, release_velocity)| notes::Event { release_velocity, ..notes::Event::off(c, 0, key) }));
             }
         }
         self.sounding.retain(|&(_, _, end)| end == u64::MAX || (end > tick && !song_end));
@@ -3698,6 +3722,7 @@ impl Engine {
                     off: 0,
                     key: k,
                     vel: f32::from(t.velocity) / 128.0,
+                    release_velocity: (t.end.is_none() && t.cut.is_none()).then_some(t.release_velocity),
                     start: t.start,
                     end: t.stop,
                     fine: t.fine,
@@ -3724,18 +3749,20 @@ impl Engine {
                     && inst
                         .and_then(|i| lock_busy(i, &mut self.busy_until, self.busy_wait, self.exporting))
                         .is_some_and(|i| i.voice_ends());
-                match t.cut {
+                let end = match t.cut {
                     Some(_) if ends => {
                         let song = !self.looping && !self.live_only && self.end_tick > t.tick;
-                        self.inst_offs.push((if song { self.end_tick } else { u64::MAX }, t.channel, k, voice, Some(t.origin())));
+                        Some(if song { self.end_tick } else { u64::MAX })
                     }
-                    Some(c) => self.inst_offs.push((c, t.channel, k, voice, Some(t.origin()))),
+                    Some(c) => Some(c),
                     // A step has no end of its own: released with the song (`release_notes`).
-                    None => {
-                        if let Some(end) = t.end {
-                            self.inst_offs.push((end, t.channel, k, None, Some(t.origin())));
-                        }
-                    }
+                    None => t.end,
+                };
+                if let Some(tick) = end {
+                    self.inst_offs.push(InstrumentEnd {
+                        tick, channel: t.channel, key: k, voice, origin: Some(t.origin()),
+                        release_velocity: t.cut.is_none().then_some(t.release_velocity),
+                    });
                 }
             }
             return;
@@ -3749,6 +3776,7 @@ impl Engine {
             step: t.rate,
             cut: t.cut,
             release_at: t.end,
+            release_velocity: t.release_velocity,
             vel: t.vel,
             pan: t.pan,
             gain,
@@ -3827,7 +3855,7 @@ impl Engine {
             let due = from <= tick;
             if due {
                 live.push((ch, key, vel, 0));
-                offs.push((end, ch, key, None, None));
+                offs.push(InstrumentEnd::preview(end, ch, key));
             }
             !due
         });
@@ -3854,7 +3882,7 @@ impl Engine {
         let c = self.channels.len();
         self.inst_held.clear();
         self.inst_held.resize(c, false);
-        for ch in self.sounding.iter().map(|s| s.0).chain(self.inst_offs.iter().map(|o| o.1)) {
+        for ch in self.sounding.iter().map(|s| s.0).chain(self.inst_offs.iter().map(|o| o.channel)) {
             if let Some(h) = self.inst_held.get_mut(ch) {
                 *h = true;
             }
@@ -4072,13 +4100,13 @@ impl Engine {
         self.voices.retain(|v| v.cut.is_none());
         // So do audio clips a hosted instrument plays (their end is a choke of that voice).
         let events = &mut self.inst_events;
-        self.inst_offs.retain(|&(_, ch, key, voice, _)| {
-            let Some(v) = voice else { return true };
-            events.push(notes::Event { voice: Some(v), ..notes::Event::choke(ch, 0, key) });
+        self.inst_offs.retain(|o| {
+            let Some(v) = o.voice else { return true };
+            events.push(notes::Event { voice: Some(v), ..notes::Event::choke(o.channel, 0, o.key) });
             false
         });
         for o in &mut self.inst_offs {
-            o.0 = shift(o.0);
+            o.tick = shift(o.tick);
         }
         for v in &mut self.voices {
             v.cut = v.cut.map(shift);
@@ -4166,12 +4194,12 @@ impl Engine {
         let sent = |c: usize, key: u8| self.inst_tuning.get(c).map_or(key, |t| t.sent(key));
         // Audio clips a hosted instrument plays end with a choke of their voice: a note off would leave a sample
         // without a volume envelope playing on.
-        for &(_, c, key, voice, _) in &self.inst_offs {
-            if let (Some(v), Some(Ok(mut inst))) = (voice, self.channels.get(c).and_then(|ch| ch.instrument.0.as_ref()).map(|i| i.lock())) {
-                inst.voice_choke(0, sent(c, key), v);
+        for o in &self.inst_offs {
+            if let (Some(v), Some(Ok(mut inst))) = (o.voice, self.channels.get(o.channel).and_then(|ch| ch.instrument.0.as_ref()).map(|i| i.lock())) {
+                inst.voice_choke(0, sent(o.channel, o.key), v);
             }
         }
-        let mut notes: Vec<(usize, u8)> = self.inst_offs.iter().filter(|o| o.3.is_none()).map(|&(_, c, key, _, _)| (c, key)).collect();
+        let mut notes: Vec<(usize, u8)> = self.inst_offs.iter().filter(|o| o.voice.is_none()).map(|o| (o.channel, o.key)).collect();
         notes.extend(self.sounding.iter().filter(|s| s.2 == u64::MAX).map(|&(c, key, _)| (c, key.min(127) as u8)));
         // Voices whose notes have not ended (a mono voice sounds under its first key).
         let mut voices: Vec<(usize, u8)> = Vec::new();
@@ -4248,6 +4276,9 @@ fn render_voice_into(v: &mut Voice, channels: &[ChannelState], out: &mut [f32], 
     let exact = step == 1.0 && v.pos.fract() == 0.0 && ch.pitch_env.is_none();
     let mut scale = step.max(1.0);
     let off_s = v.off.map(|o| o as f64 * ch.frame_s);
+    let release_scale = off_s.map_or(1.0, |_| os_dsp::articulator::release_scale(f32::from(v.release_velocity) / 128.0));
+    let vol_env = ch.vol_env.map(|p| p.with_release_scale(release_scale));
+    let pitch_env = ch.pitch_env.map(|p| p.with_release_scale(release_scale));
     let mut pos = v.pos;
     for f in offset..end {
         if pos >= n as f64 {
@@ -4258,7 +4289,7 @@ fn render_voice_into(v: &mut Voice, channels: &[ChannelState], out: &mut [f32], 
         let t_s = v.age as f64 * ch.frame_s;
         let shape = v.shape.map_or(1.0, |s| s.at(v.age));
         v.age += 1;
-        let env_gain = match &ch.vol_env {
+        let env_gain = match &vol_env {
             None => 1.0,
             Some(p) => match p.level(t_s, off_s) {
                 Some(l) => l as f32,
@@ -4270,7 +4301,7 @@ fn render_voice_into(v: &mut Voice, channels: &[ChannelState], out: &mut [f32], 
                 }
             },
         };
-        if let Some(p) = &ch.pitch_env {
+        if let Some(p) = &pitch_env {
             step = base_step * 2f64.powf(p.level(t_s, off_s).unwrap_or(0.0) * p.amount / 1200.0);
             scale = step.max(1.0);
         }
@@ -4933,6 +4964,7 @@ fn send_note(inst: &mut dyn Instrument, off: u32, note: notes::Note, fines: &mut
         notes::Note::Choke(key, None) => inst.choke(off, fines.sent(key)),
         notes::Note::Choke(key, Some(voice)) => inst.voice_choke(off, fines.sent(key), voice),
         notes::Note::Off(key) => inst.note_off(off, fines.sent(key)),
+        notes::Note::Release(key, velocity) => inst.note_release(off, fines.sent(key), velocity),
         notes::Note::On { key, vel, start, end, fine, levels, voice } => {
             // An instrument that ignores a tuning plays the note's pitch to the nearest semitone on a moved key.
             let sent = match (fines.moves, fines.root_move) {
@@ -5172,6 +5204,7 @@ struct Sched {
     /// Note fine pitch byte, 120 = none.
     fine: u8,
     velocity: u8,
+    release_velocity: u8,
     /// Note pan byte, 64 = center.
     pan: u8,
     /// Note mod X / mod Y bytes, 128 = none.
@@ -5205,6 +5238,7 @@ impl Sched {
             key: n.key,
             fine: n.fine_pitch,
             velocity: n.velocity,
+            release_velocity: n.release.min(128),
             pan: n.pan,
             mod_x: n.mod_x,
             mod_y: n.mod_y,
@@ -5545,7 +5579,7 @@ fn schedule(project: &Project, mode: PlayMode, report: &mut EngineReport) -> (Ve
                         Some(ChannelKind::AudioClip | ChannelKind::Sampler) => {
                             let from_s = c.window.map_or(0.0, |w| w.0.max(0.0) / 1000.0);
                             let to_s = c.window.filter(|w| w.0 >= 0.0 && w.1 >= 0.0).map(|w| w.1 / 1000.0);
-                            out.push(Sched { tick: start, channel: usize::from(ch), key: 60, fine: 120, velocity: 100, pan: 64, mod_x: 128, mod_y: 128, cut: Some(start + len), len, from_s, to_s, clip: ClipFx::of(c, fx), slide: false, colour: 0, porta: false, swing: None });
+                            out.push(Sched { tick: start, channel: usize::from(ch), key: 60, fine: 120, velocity: 100, release_velocity: 64, pan: 64, mod_x: 128, mod_y: 128, cut: Some(start + len), len, from_s, to_s, clip: ClipFx::of(c, fx), slide: false, colour: 0, porta: false, swing: None });
                         }
                         Some(ChannelKind::Automation) => {}
                         _ => report.automation_clips_ignored += 1,
@@ -6551,6 +6585,50 @@ mod tests {
         // A release of 0.47 s lets the note ring on after its length.
         let rel = render(&with_envelope(os_model::Envelope::VOLUME, os_model::Envelope { release: 20000, ..off }));
         assert!(last_sound(&rel) > 44100 / 2 && last_sound(&rel) > end + 10_000);
+    }
+
+    #[test]
+    fn release_velocity_changes_the_rendered_sampler_envelope() {
+        let render_release = |release| {
+            let envelope = os_model::Envelope {
+                enabled: true, delay: 100, attack: 100, hold: 100, decay: 100, sustain: 128, release: 17000,
+                ..Default::default()
+            };
+            let mut p = with_envelope(os_model::Envelope::VOLUME, envelope);
+            p.patterns[0].notes[0].release = release;
+            render(&p)
+        };
+        let (slow, normal, fast) = (render_release(0), render_release(64), render_release(128));
+        assert_eq!(slow[..4000], normal[..4000]);
+        assert_eq!(normal[..4000], fast[..4000]);
+        assert!(last_sound(&slow) > last_sound(&normal) + 3000);
+        assert!(last_sound(&normal) > last_sound(&fast) + 3000);
+    }
+
+    #[test]
+    fn instruments_receive_scheduled_release_velocity() {
+        #[derive(Default)]
+        struct Released(Vec<(u8, u8)>);
+        impl Instrument for Released {
+            fn note_on(&mut self, _: u32, _: u8, _: f32) {}
+            fn note_off(&mut self, _: u32, _: u8) {}
+            fn note_release(&mut self, _: u32, key: u8, velocity: u8) {
+                self.0.push((key, velocity));
+            }
+            fn process(&mut self, _: u32, left: &mut [f32], right: &mut [f32]) {
+                left.fill(0.0);
+                right.fill(0.0);
+            }
+        }
+        let p = project(vec![
+            Note { release: 25, ..long_note(0, 24, 0) },
+            Note { release: 102, key: 72, ..Note::step(0, 96) },
+        ], vec![]);
+        let inst = std::sync::Arc::new(std::sync::Mutex::new(Released::default()));
+        let mut lib = SampleLibrary::new(None);
+        let mut e = Engine::with_instruments(&p, &mut lib, 44100, PlayMode::Pattern(1), &[(0, inst.clone())]);
+        e.render_ticks(2000, &mut Vec::new());
+        assert_eq!(inst.lock().unwrap().0, [(60, 25), (72, 102)]);
     }
 
     #[test]

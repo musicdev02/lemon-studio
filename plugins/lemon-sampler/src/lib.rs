@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -729,7 +730,7 @@ impl LemonSampler {
     fn event(&mut self, ev: NoteEvent<Levels>, blk: &mut dsp::Block, tempo: f64) {
         match ev {
             NoteEvent::NoteOn { note, velocity, voice_id, .. } => self.engine.note_on_id(note, velocity, voice_id, blk),
-            NoteEvent::NoteOff { note, .. } => self.engine.note_off(note, blk),
+            NoteEvent::NoteOff { note, velocity, .. } => self.engine.note_release(note, velocity, blk),
             NoteEvent::Choke { note, voice_id, .. } => self.engine.choke(voice_id, note, blk),
             // An audio clip's fades and gain, on its own voice.
             NoteEvent::PolyVolume { voice_id, note, gain, .. } => self.engine.volume(voice_id, note, gain),

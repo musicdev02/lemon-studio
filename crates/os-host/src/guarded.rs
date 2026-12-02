@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -76,6 +77,9 @@ impl<P: Plugin> Instrument for Guarded<P> {
     }
     fn note_off(&mut self, offset: u32, key: u8) {
         self.run((), |p| p.note_off(offset, key))
+    }
+    fn note_release(&mut self, offset: u32, key: u8, velocity: u8) {
+        self.run((), |p| p.note_release(offset, key, velocity))
     }
     fn note_on_from(&mut self, offset: u32, key: u8, velocity: f32, start: f32) {
         self.run((), |p| p.note_on_from(offset, key, velocity, start))

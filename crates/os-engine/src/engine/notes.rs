@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -103,6 +104,8 @@ pub(super) enum Note {
     On { key: u8, vel: f32, start: f32, end: f32, fine: f32, levels: crate::NoteLevels, voice: Option<u32> },
     /// The note's end: a plugin's own release, a sampler voice's envelope release.
     Off(u8),
+    /// A scheduled note's end with its recorded release velocity byte (0..=128).
+    Release(u8, u8),
     /// A sampler voice's closing fade: the voice named when it is an audio clip's, else the key's voices.
     Choke(u8, Option<u32>),
     /// Tuning of the voices of a key, semitones from the key's own pitch.
@@ -124,6 +127,8 @@ pub(super) struct Event {
     pub key: u8,
     /// Velocity 0..1, or [`OFF`] / [`CHOKE`].
     pub vel: f32,
+    /// Release velocity on an explicit note end. Forced note-offs leave this unset.
+    pub release_velocity: Option<u8>,
     /// Sample start (0..1 of the sample).
     pub start: f32,
     /// An audio clip's trimmed end (0..1 of the sample, 0 = none).
@@ -152,7 +157,7 @@ pub(super) struct Event {
 
 impl Event {
     pub fn on(ch: usize, off: u32, key: u8, vel: f32) -> Event {
-        Event { ch, off, key, vel, start: 0.0, end: 0.0, fine: 0.0, long: true, glide: 0, levels: crate::NoteLevels::default(), cuts: None, layer: None, porta: false, voice: None, colour: 0 }
+        Event { ch, off, key, vel, release_velocity: None, start: 0.0, end: 0.0, fine: 0.0, long: true, glide: 0, levels: crate::NoteLevels::default(), cuts: None, layer: None, porta: false, voice: None, colour: 0 }
     }
     /// A layer note's own cut group (spec: audio/note-rules.md "Layer channels": it acts before the note is handed on).
     pub fn cut(ch: usize, off: u32, group: u32) -> Event {
@@ -198,6 +203,8 @@ struct Voice {
     voice: Option<u32>,
     /// Its note's colour group.
     colour: u8,
+    /// A step's release velocity, for the natural song end.
+    step_release: Option<u8>,
 }
 
 /// A glide of the tuning of instrument key `key` (spec "Glides": `n + 1` equal steps, the first on the tick it
@@ -219,7 +226,7 @@ pub(super) struct Voices {
     pool: Vec<Voice>,
     /// Mono: the keys of the notes that started and have not ended, oldest first, and the sounding voice (its
     /// instrument key and its own note's key).
-    list: Vec<u8>,
+    list: Vec<(u8, Option<u8>)>,
     sounding: Option<(u8, u8)>,
     /// Portamento's last levels per colour group: the key of the last note of that colour that started, or the target
     /// of its last glide (spec: audio/note-rules.md "State and timing").
@@ -238,11 +245,11 @@ impl Voices {
     /// The keys whose note offs end every note that has not ended: the held voices' keys and a mono channel's
     /// listed notes (an off for a key with nothing left to end does nothing). Audio clips' voices are left out: they
     /// end with a choke of their own.
-    pub fn ending_keys(&self) -> Vec<u8> {
-        let held = self.pool.iter().filter(|v| v.state == State::Held && v.voice.is_none()).map(|v| v.sent);
-        let mut keys: Vec<u8> = self.list.iter().copied().chain(held).collect();
-        keys.sort_unstable();
-        keys
+    pub fn ending_notes(&self) -> Vec<(u8, Option<u8>)> {
+        let held = self.pool.iter().filter(|v| v.state == State::Held && v.voice.is_none()).map(|v| (v.sent, v.step_release));
+        let mut notes: Vec<_> = self.list.iter().copied().chain(held).collect();
+        notes.sort_by_key(|&(key, _)| key);
+        notes
     }
 
     /// Current tuning of instrument key `key`.
@@ -274,7 +281,7 @@ impl Voices {
         if let Some((s, own)) = self.sounding {
             if s == v.sent {
                 self.sounding = None;
-                if let Some(i) = self.list.iter().position(|&k| k == own) {
+                if let Some(i) = self.list.iter().position(|&(k, _)| k == own) {
                     self.list.remove(i);
                 }
             }
@@ -409,7 +416,7 @@ fn slide(v: &mut Voices, r: &Rules, e: &Event) {
     // The mono notes that only wait, when the sounding voice is of the slide's colour.
     let sounding = v.sounding.is_some_and(|(sent, _)| v.pool.iter().any(|p| p.sent == sent && mine(p)));
     if r.mono && sounding {
-        for &k in &v.list {
+        for &(k, _) in &v.list {
             top = Some(top.map_or(f32::from(k), |t| t.max(f32::from(k))));
         }
     }
@@ -437,7 +444,7 @@ fn choke(v: &mut Voices, r: &Rules, e: &Event, out: &mut Vec<(usize, u32, Note)>
 /// A note's end.
 fn note_end(v: &mut Voices, r: &Rules, e: &Event, out: &mut Vec<(usize, u32, Note)>) {
     if r.mono {
-        let Some(at) = v.list.iter().position(|&k| k == e.key) else { return };
+        let Some(at) = v.list.iter().position(|&(k, _)| k == e.key) else { return };
         let own = v.sounding.is_some_and(|(_, own)| own == e.key);
         // A one-shot voice has no note end: its own note stays listed while it sounds.
         if own && r.one_shot {
@@ -452,7 +459,7 @@ fn note_end(v: &mut Voices, r: &Rules, e: &Event, out: &mut Vec<(usize, u32, Not
                     end_voice(v, r, i, e, out);
                 }
             }
-            Some(newest) => {
+            Some((newest, _)) => {
                 if own {
                     v.sounding = Some((sent, newest));
                 }
@@ -472,12 +479,14 @@ fn note_end(v: &mut Voices, r: &Rules, e: &Event, out: &mut Vec<(usize, u32, Not
 
 /// Voice `i`'s note ends.
 fn end_voice(v: &mut Voices, r: &Rules, i: usize, e: &Event, out: &mut Vec<(usize, u32, Note)>) {
-    out.push((e.ch, e.off, Note::Off(v.pool[i].sent)));
+    let key = v.pool[i].sent;
+    out.push((e.ch, e.off, e.release_velocity.map_or(Note::Off(key), |velocity| Note::Release(key, velocity))));
     if r.plugin {
         v.pool.remove(i);
     } else {
         let p = &mut v.pool[i];
-        (p.state, p.left) = (State::Released, p.left.min(r.tail));
+        let scale = e.release_velocity.map_or(1.0, |velocity| os_dsp::articulator::release_scale(f32::from(velocity) / 128.0));
+        (p.state, p.left) = (State::Released, p.left.min(r.tail * f64::from(scale.max(1.0))));
     }
 }
 
@@ -493,7 +502,7 @@ fn note_start(v: &mut Voices, r: &Rules, e: &Event, out: &mut Vec<(usize, u32, N
     let key = e.key;
     if r.mono {
         let first = v.list.is_empty();
-        v.list.push(key);
+        v.list.push((key, e.release_velocity));
         if !first {
             // The note only waits for its end; the sounding voice glides to it.
             if let Some((sent, _)) = v.sounding {
@@ -547,7 +556,8 @@ fn note_start(v: &mut Voices, r: &Rules, e: &Event, out: &mut Vec<(usize, u32, N
     // A retriggered key: its old tuning ends with it.
     v.glides.retain(|g| g.key != key);
     out.push((e.ch, e.off, Note::On { key, vel: e.vel, start: e.start, end: e.end, fine: e.fine, levels: e.levels, voice: e.voice }));
-    v.pool.push(Voice { sent: key, born: v.tick, group, state: State::Held, left, layer: e.layer, voice: e.voice, colour: e.colour });
+    let step_release = if e.long { None } else { e.release_velocity };
+    v.pool.push(Voice { sent: key, born: v.tick, group, state: State::Held, left, layer: e.layer, voice: e.voice, colour: e.colour, step_release });
     if r.mono {
         v.sounding = Some((key, key));
     }

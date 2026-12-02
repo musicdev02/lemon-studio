@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -386,13 +387,12 @@ impl Plugin for CitrusPlugin {
                     self.held.push(Held { note, channel, voice_id, id, tune: 0.0 });
                 }
                 NoteEvent::NoteOff { note, voice_id, channel, velocity, .. } => {
-                    let _ = velocity;
                     if let Some(i) = self.held.iter().position(|h| match voice_id {
                         Some(v) => h.voice_id == Some(v),
                         None => h.note == note && h.channel == channel,
                     }) {
                         let h = self.held.remove(i);
-                        self.engine.note_off(h.id);
+                        self.engine.release_note(h.id, velocity);
                         if self.ringing.len() >= RINGING {
                             self.ringing.remove(0);
                         }

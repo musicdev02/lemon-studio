@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -1347,7 +1348,7 @@ impl NoteIds {
                 (NOTE_ON_EVENT, EventData { note_on: on })
             }
             NoteKind::Off => {
-                (NOTE_OFF_EVENT, EventData { note_off: NoteOffEvent { channel: i16::from(self.chs[key]), pitch: i16::from(n.key), velocity: 0.0, note_id: -1, tuning: 0.0 } })
+                (NOTE_OFF_EVENT, EventData { note_off: NoteOffEvent { channel: i16::from(self.chs[key]), pitch: i16::from(n.key), velocity: n.velocity, note_id: -1, tuning: 0.0 } })
             }
             NoteKind::Tune => {
                 let id = self.ids[key];
@@ -1589,6 +1590,11 @@ impl os_engine::Instrument for Plugin {
 
     fn note_off(&mut self, offset: u32, key: u8) {
         self.queue.push(Note { time: offset, kind: NoteKind::Off, key, velocity: 0.0, ch: 0 });
+    }
+
+    fn note_release(&mut self, offset: u32, key: u8, velocity: u8) {
+        let velocity = f32::from(velocity.min(128)) / 128.0;
+        self.queue.push(Note { time: offset, kind: NoteKind::Off, key, velocity, ch: 0 });
     }
 
     /// A controller message (spec: ui/midi-settings.md §4): VST3 takes controllers, channel pressure and pitch bend as

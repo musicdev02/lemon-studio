@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -225,6 +226,13 @@ pub struct Envelope {
     count: u32,
     lin: f32,
     out: f32,
+    release_scale: f32,
+}
+
+/// Time multiplier for a normalized release velocity. The center keeps the programmed time, a faster lift shortens
+/// the tail and the minimum multiplier preserves a fade at maximum velocity.
+pub fn release_scale(velocity: f32) -> f32 {
+    (2.0 * (1.0 - velocity.clamp(0.0, 1.0))).max(0.125)
 }
 
 impl Envelope {
@@ -232,13 +240,13 @@ impl Envelope {
     /// or at its top in the hold (or decay) stage with an instant attack or, switched off, with the flag of value 4.
     pub fn start(r: &Record, t: &Timing) -> Envelope {
         if r.on && t.delay >= 1 {
-            return Envelope { stage: Stage::Delay, count: 0, lin: 0.0, out: 0.0 };
+            return Envelope { stage: Stage::Delay, count: 0, lin: 0.0, out: 0.0, release_scale: 1.0 };
         }
         if t.instant || (!r.on && r.flags & Record::ONE_WHILE_OFF != 0) {
             let stage = if t.hold > 0 { Stage::Hold } else { Stage::Decay };
-            return Envelope { stage, count: 0, lin: 1.0, out: 1.0 };
+            return Envelope { stage, count: 0, lin: 1.0, out: 1.0, release_scale: 1.0 };
         }
-        Envelope { stage: Stage::Attack, count: 0, lin: 0.0, out: 0.0 }
+        Envelope { stage: Stage::Attack, count: 0, lin: 0.0, out: 0.0, release_scale: 1.0 }
     }
 
     /// One tick (only while the envelope is on).
@@ -268,7 +276,7 @@ impl Envelope {
             }
             Stage::Sustain => {}
             Stage::Release => {
-                self.lin -= t.release_step;
+                self.lin -= t.release_step / self.release_scale;
                 self.out = t.curves[2].shape(self.lin);
             }
             Stage::Finished => return,
@@ -404,8 +412,14 @@ impl Voice {
 
     /// The note is released: every envelope that is on goes into its release.
     pub fn release(&mut self, records: &[Record; 5], timing: &[Timing; 5]) {
+        self.release_with_velocity(records, timing, 0.5);
+    }
+
+    pub fn release_with_velocity(&mut self, records: &[Record; 5], timing: &[Timing; 5], velocity: f32) {
+        let scale = release_scale(velocity);
         for k in 0..5 {
             if records[k].on {
+                self.env[k].release_scale = scale;
                 self.env[k].release(&timing[k]);
             }
         }

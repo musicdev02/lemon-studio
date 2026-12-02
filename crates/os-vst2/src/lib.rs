@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -1169,8 +1170,12 @@ impl os_engine::Instrument for Plugin {
     }
 
     fn note_off(&mut self, offset: u32, key: u8) {
+        self.note_release(offset, key, 64);
+    }
+
+    fn note_release(&mut self, offset: u32, key: u8, velocity: u8) {
         let key = key.min(127);
-        self.queue(Note { time: offset, kind: NoteKind::Off, key, value: 64, ch: self.key_ch[usize::from(key)] });
+        self.queue(Note { time: offset, kind: NoteKind::Off, key, value: velocity.min(127), ch: self.key_ch[usize::from(key)] });
     }
 
     /// A glide step as pitch bend (`TuningBend`).

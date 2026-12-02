@@ -1,5 +1,6 @@
 // Copyright (C) 2026 ItsAlphaNeon
 // Copyright (C) 2026 thacer13
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -2232,7 +2233,11 @@ impl os_engine::Instrument for Plugin {
     }
 
     fn note_off(&mut self, offset: u32, key: u8) {
-        self.queue.push(Ev::new(offset, Kind::Off, key, 0.0));
+        self.note_release(offset, key, 64);
+    }
+
+    fn note_release(&mut self, offset: u32, key: u8, velocity: u8) {
+        self.queue.push(Ev::new(offset, Kind::Off, key, f32::from(velocity.min(128)) / 128.0));
     }
 
     fn midi(&mut self, offset: u32, bytes: [u8; 3]) {

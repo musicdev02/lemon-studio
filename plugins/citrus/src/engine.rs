@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -251,9 +252,20 @@ impl Citrus {
 
     /// Releases a note.
     pub fn note_off(&mut self, id: u64) {
+        self.end_note(id, None);
+    }
+
+    pub fn release_note(&mut self, id: u64, velocity: f32) {
+        self.end_note(id, Some(velocity.clamp(0.0, 1.0)));
+    }
+
+    fn end_note(&mut self, id: u64, velocity: Option<f32>) {
         let Some(p) = &self.patch else { return };
         for n in self.notes.iter_mut().filter(|n| n.id == id) {
             for v in n.voices.iter_mut() {
+                if let Some(velocity) = velocity {
+                    v.release_velocity = velocity;
+                }
                 v.release(p);
             }
         }

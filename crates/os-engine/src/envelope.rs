@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -69,6 +70,12 @@ impl Params {
     /// Seconds of the release stage.
     pub fn release_seconds(&self) -> f64 {
         self.release
+    }
+
+    /// Changes only the time the envelope takes to let go of the note.
+    pub fn with_release_scale(mut self, scale: f32) -> Self {
+        self.release *= f64::from(scale);
+        self
     }
 
     /// `None` when the record is switched off.

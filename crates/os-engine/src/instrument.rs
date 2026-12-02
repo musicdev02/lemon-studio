@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -21,6 +22,11 @@ pub trait Instrument: Send {
     fn note_on(&mut self, offset: u32, key: u8, velocity: f32);
     /// Ends a note `offset` frames into the next `process` call.
     fn note_off(&mut self, offset: u32, key: u8);
+    /// Ends a scheduled note with its release velocity (0..=128, 64 is neutral). Instruments without release
+    /// velocity support receive their usual note off.
+    fn note_release(&mut self, offset: u32, key: u8, _velocity: u8) {
+        self.note_off(offset, key);
+    }
     /// Starts a note `start` (0..1) of the way into the instrument's sample (a trimmed audio clip; spec:
     /// plugins/lemon-sampler.md §7). Instruments without a sample start position play it from the top.
     fn note_on_from(&mut self, offset: u32, key: u8, velocity: f32, start: f32) {

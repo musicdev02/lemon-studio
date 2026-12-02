@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -373,10 +374,14 @@ impl Instrument for MidiOutInstrument {
         self.held.push((ch, key & 0x7f, self.live.settings.port));
     }
 
-    fn note_off(&mut self, _offset: u32, key: u8) {
+    fn note_off(&mut self, offset: u32, key: u8) {
+        self.note_release(offset, key, 64);
+    }
+
+    fn note_release(&mut self, _offset: u32, key: u8, velocity: u8) {
         if let Some(i) = self.held.iter().position(|h| h.1 == key & 0x7f) {
             let (c, k, p) = self.held.remove(i);
-            self.push(p, [0x80 | c, k, 64], 3);
+            self.push(p, [0x80 | c, k, velocity.min(127)], 3);
         }
     }
 
