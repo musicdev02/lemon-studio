@@ -19809,12 +19809,13 @@ mod tests {
         let (quiet, untuned) = heard(&app);
         assert!(quiet > 0.01, "the first note renders audio: {quiet}");
         assert!((untuned - 240.0).abs() <= 1.0, "the generated reference tone has a 240-frame period: {untuned}");
+        let _ = app.state.session.transport.take_peaks();
         app.mouse_move(geom.x_of(144.0), y);
         current(&app, 1);
         let (loud, pitched) = heard(&app);
         assert!(loud > 1.8 * quiet, "the next note's velocity must render: {quiet} → {loud}");
         assert!((untuned / pitched - 2.0f32.powf(1.0 / 12.0)).abs() < 0.005, "fine pitch raises the tone one semitone: {untuned} → {pitched}");
-        let (left, right) = app.state.session.transport.peaks();
+        let (left, right) = app.state.session.transport.take_peaks();
         assert!(right > 1.5 * left, "the right-panned note must render off center: {left} / {right}");
         app.mouse_move(geom.x_of(204.0), y);
         current(&app, 1);
