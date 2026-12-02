@@ -128,7 +128,9 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut
     let relocated = match kind {
         WriteKind::Archive => Ok(Vec::new()),
         WriteKind::FolderRename(media) => media.apply(&mut proj),
-        WriteKind::Project | WriteKind::Copy => rebase_package_media(&mut proj, &ses.settings, ses.path.as_deref(), target),
+        WriteKind::Project | WriteKind::Copy => rebase_package_media(
+            &mut proj, &ses.settings, ses.path.as_deref().or(ses.template_source.as_deref()), target,
+        ),
     };
     let relocated = match relocated {
         Ok(relocated) => relocated,
@@ -189,6 +191,7 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut
         }
         if kind.is_project() {
             ses.backup.clear_recovery();
+            ses.template_source = None;
         }
         crate::history::protect_recorded_files(ses);
         // The saved file now holds the channels and mixer tracks in model order, and the plugins as written.
@@ -273,6 +276,7 @@ pub fn leave_in(ses: &mut Session) {
     ses.pat_pos = 0;
     ses.song_pos = 0;
     ses.history.reset();
+    ses.template_source = None;
     ses.project_midi_links.clear();
     ses.control.reset();
     ses.backup = Default::default();

@@ -2083,9 +2083,13 @@ impl App {
 
     /// Saves the active project with the selected media-path policy.
     pub(crate) fn save_to_kind(&mut self, target: PathBuf, edit: &mut dyn FnMut(&mut os_model::Project), kind: WriteKind<'_>) -> bool {
+        let from_template = self.state.session.template_source.is_some();
         let (result, message) = self.write_with(&target, edit, kind);
         self.state.message = Some(message);
         if let Ok(bytes) = result {
+            if from_template {
+                crate::missing_ui::apply(self);
+            }
             crate::templates::remember(&target);
             crate::recent::add(&target);
             self.size_notice(bytes);

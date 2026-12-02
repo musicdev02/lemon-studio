@@ -22,6 +22,8 @@ pub struct Session {
     pub control: crate::control::Control,
     pub file: Option<os_flp::FlpFile>,
     pub path: Option<PathBuf>,
+    /// The file that anchors relative media while a project made from a template is still untitled.
+    pub template_source: Option<PathBuf>,
     /// What playback reads outside the project changed since the playing engine last got it; `App::tick` sends it to
     /// the transport (a write to the project says so by itself: `crate::locked`).
     pub dirty: bool,
@@ -195,6 +197,7 @@ impl Session {
             control: Default::default(),
             file: None,
             path: None,
+            template_source: None,
             dirty: false,
             sample_loads: Vec::new(),
             retimed: false,
