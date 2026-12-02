@@ -463,8 +463,14 @@ pub fn run(app: &mut App, cmd: NCmd) -> Option<String> {
             done(apply(s, |_, ns| legato(ns, end)), "legato")
         }
         NCmd::QuickChop => {
-            let unit = crate::piano_snap::unit(s).unwrap_or(1);
-            done(apply(s, |_, ns| chop_from_start(ns, unit)), "chopped")
+            let bars = piano::bar_regions(&s.session.project, s.pattern());
+            let grid = crate::piano_snap::Grid::new(s, &bars);
+            let changed = apply(s, |_, ns| chop_from_start(ns, |tick| grid.map_or(1, |g| g.step_distance(tick, false))));
+            if changed {
+                crate::control_ui::settle_ids(s);
+                crate::history::done_with(&mut s.session);
+            }
+            done(changed, "chopped")
         },
         NCmd::Mute(on) => {
             let f = |ns: Vec<Note>| ns.into_iter().map(|mut n| { n.set_muted(on); n }).collect();
@@ -886,19 +892,21 @@ pub fn legato(notes: Vec<Note>, end: u32) -> Vec<Note> {
         .collect()
 }
 
-/// Cut every note into `size`-tick pieces counted from its own start, the last piece keeping what is left (spec:
-/// ui/piano-keys.md §4 rule 6).
-pub fn chop_from_start(notes: Vec<Note>, size: u32) -> Vec<Note> {
-    let size = size.max(1);
+/// Cut each gate from its own onset, taking the next piece's length from the grid at that tick.
+fn chop_from_start(notes: Vec<Note>, step_at: impl Fn(u32) -> u32) -> Vec<Note> {
     let mut out = Vec::new();
     for n in notes {
-        let end = n.position + n.length;
+        let Some(end) = n.position.checked_add(n.length).filter(|&end| end > n.position) else {
+            out.push(n);
+            continue;
+        };
         let mut at = n.position;
-        while at + size < end {
-            out.push(Note { position: at, length: size, ..n });
-            at += size;
+        while at < end {
+            let length = step_at(at).max(1).min(end - at);
+            let id = if at == n.position { n.id } else { os_model::Id::NONE };
+            out.push(Note { position: at, length, id, ..n });
+            at += length;
         }
-        out.push(Note { position: at, length: end.max(at) - at, ..n });
     }
     out
 }
@@ -969,7 +977,7 @@ mod tests {
         let l = legato(vec![note(0, 10, 60), note(0, 10, 64), note(48, 10, 62), note(96, 5, 60)], 384);
         assert_eq!(spans(&l), vec![(0, 48, 60), (0, 48, 64), (48, 48, 62), (96, 288, 60)], "the last note: to the pattern's end");
         // Ctrl+U counts from each note's start (FL 26: F5 581+30 -> 581+24, 605+6; D6 520+72 -> three of 24).
-        let c = chop_from_start(vec![note(581, 30, 65), note(520, 72, 74), note(0, 24, 62), note(48, 0, 60)], 24);
+        let c = chop_from_start(vec![note(581, 30, 65), note(520, 72, 74), note(0, 24, 62), note(48, 0, 60)], |_| 24);
         assert_eq!(spans(&c), vec![(581, 24, 65), (605, 6, 65), (520, 24, 74), (544, 24, 74), (568, 24, 74), (0, 24, 62), (48, 0, 60)]);
         let g = glue(vec![note(24, 24, 60), note(0, 24, 60), note(60, 10, 60), note(48, 10, 62)]);
         assert_eq!(spans(&g), vec![(0, 48, 60), (60, 10, 60), (48, 10, 62)]);

@@ -27,7 +27,7 @@ fn step(s: &State, at: Option<u32>, back: bool) -> u32 {
     let ppq = u32::from(s.session.project.ppq.max(4));
     if let Some(tick) = at.filter(|_| s.shown(Win::PianoRoll)) {
         let bars = crate::piano::bar_regions(&s.session.project, s.pattern());
-        return crate::piano_snap::Grid::new(s, &bars).map_or(ppq / 4, |g| g.step_input(tick, back));
+        return crate::piano_snap::Grid::new(s, &bars).map_or(ppq / 4, |g| g.step_distance(tick, back));
     }
     let unit = match s.global_snap.now {
         Snap::Line | Snap::Cell | Snap::None => Snap::Step,
