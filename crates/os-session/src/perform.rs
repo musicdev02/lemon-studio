@@ -91,7 +91,7 @@ pub struct Live {
     pub end: Option<u32>,
     /// Triggered while stopped: it starts with playback (§3).
     pub armed: bool,
-    next: Option<Plan>,
+    plan: Plan,
 }
 
 impl Live {
@@ -99,10 +99,10 @@ impl Live {
         s: &Session, passes: Vec<Clip>, col: usize, first: Clip, at: u32, skip: u32, motion: u8,
         armed: bool, slots: BTreeMap<usize, Clip>,
     ) -> Self {
-        let track = first.track;
         let occupied = slots.keys().copied().collect();
-        let plan = Plan { at, col, clip: first, skip: skip.min(first.length.saturating_sub(1)), motion, slots, occupied, rng: rng(at, track) };
-        let mut live = Self { passes, column: col, end: None, armed, next: Some(plan) };
+        let origin = Cursor { at, col, skip: skip.min(first.length.saturating_sub(1)), rng: rng(at, first.track), first: true };
+        let plan = Plan { first, motion, slots, occupied, origin, next: Some(origin), checkpoints: Vec::new() };
+        let mut live = Self { passes, column: col, end: None, armed, plan };
         live.fill(s, at, at.saturating_add(lead(s)));
         live
     }
@@ -110,26 +110,50 @@ impl Live {
     pub fn stop_at(&mut self, at: u32, passes: Vec<Clip>) {
         self.passes = passes;
         self.end = Some(at);
-        self.next = None;
+    }
+
+    fn next_at(&self) -> Option<u32> {
+        self.plan.next.map(|next| next.at).filter(|&at| self.end.is_none_or(|end| at < end))
     }
 
     fn fill(&mut self, s: &Session, now: u32, limit: u32) {
-        let Some(mut plan) = self.next.take() else { return };
-        while plan.at < limit {
-            let len = plan.clip.length - plan.skip;
-            // A transport jump can skip many identical repetitions. Jump by whole passes without building them.
-            if plan.motion == 0 && plan.skip == 0 && len > 0 && now > plan.at {
-                plan.at += (now - plan.at) / len * len;
+        let limit = self.end.map_or(limit, |end| end.min(limit));
+        let Some(mut next) = self.plan.next.take() else { return };
+        while next.at < limit {
+            let clip = if next.first || self.plan.motion == 0 { self.plan.first } else { self.plan.slots[&next.col] };
+            let len = clip.length - next.skip;
+            // Identical repeats can be located by whole passes without visiting the ones before the playhead.
+            if self.plan.motion == 0 && next.skip == 0 && len > 0 && now > next.at {
+                next.at += (now - next.at) / len * len;
+                if next.at >= limit {
+                    break;
+                }
             }
-            let end = plan.at.saturating_add(len);
+            let end = next.at.saturating_add(len);
             if end > now {
-                self.passes.push(place(s, &plan.clip, plan.at, plan.skip, end));
+                self.passes.push(place(s, &clip, next.at, next.skip, self.end.map_or(end, |stop| end.min(stop))));
             }
-            if !plan.advance(end) {
+            let last = self.plan.checkpoints.last().unwrap_or(&self.plan.origin);
+            if self.plan.motion > 1 && next.at.saturating_sub(last.at) >= 4 * lead(s) {
+                self.plan.checkpoints.push(next);
+            }
+            if !self.plan.advance(&mut next, end) {
                 return;
             }
         }
-        self.next = Some(plan);
+        self.plan.next = Some(next);
+    }
+
+    fn seek_back(&mut self, s: &Session, to: u32) {
+        if !self.passes.first().is_some_and(|first| to < first.position && self.plan.origin.at < first.position) {
+            return;
+        }
+        // Restore the pass overlapping the target and a fresh bounded window. The cursor retains the random state
+        // before that pass, so replay does not make another random selection.
+        let i = self.plan.checkpoints.partition_point(|cursor| cursor.at <= to);
+        self.plan.next = Some(if i == 0 { self.plan.origin } else { self.plan.checkpoints[i - 1] });
+        self.passes.clear();
+        self.fill(s, to, to.saturating_add(lead(s)));
     }
 
     pub fn start(&self) -> u32 {
@@ -151,30 +175,40 @@ impl Live {
 
 #[derive(Debug, Clone, PartialEq)]
 struct Plan {
-    at: u32,
-    col: usize,
-    clip: Clip,
-    skip: u32,
+    first: Clip,
     motion: u8,
     slots: BTreeMap<usize, Clip>,
     occupied: Vec<usize>,
+    origin: Cursor,
+    next: Option<Cursor>,
+    checkpoints: Vec<Cursor>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Cursor {
+    at: u32,
+    col: usize,
+    skip: u32,
     rng: Rng,
+    first: bool,
 }
 
 impl Plan {
-    fn advance(&mut self, end: u32) -> bool {
-        if end <= self.at || end == u32::MAX {
+    fn advance(&self, next: &mut Cursor, end: u32) -> bool {
+        if end <= next.at || end == u32::MAX {
             return false;
         }
-        self.at = end;
-        self.skip = 0;
+        next.at = end;
+        next.skip = 0;
+        next.first = false;
         if self.motion == 0 {
             return true;
         }
-        let Some(col) = step(self.motion, self.col, &self.occupied, &mut self.rng) else { return false };
-        let Some(&clip) = self.slots.get(&col) else { return false };
-        self.col = col;
-        self.clip = clip;
+        let Some(col) = step(self.motion, next.col, &self.occupied, &mut next.rng) else { return false };
+        if !self.slots.contains_key(&col) {
+            return false;
+        }
+        next.col = col;
         true
     }
 }
@@ -211,7 +245,7 @@ fn lead(s: &Session) -> u32 {
 pub fn replenish(s: &mut Session, now: u32) {
     let lead = lead(s);
     let refill = now.saturating_add(lead / 2);
-    if !s.perform.live.values().any(|l| !l.armed && l.next.as_ref().is_some_and(|next| next.at <= refill)) {
+    if !s.perform.live.values().any(|l| !l.armed && l.next_at().is_some_and(|next| next <= refill)) {
         return;
     }
     observe(s, now, true);
@@ -221,12 +255,30 @@ pub fn replenish(s: &mut Session, now: u32) {
     for l in live.values_mut().filter(|l| !l.armed) {
         let old = l.passes.partition_point(|c| c.end() <= keep_from);
         l.passes.drain(..old);
-        if l.next.as_ref().is_some_and(|next| next.at <= refill) {
+        if l.next_at().is_some_and(|next| next <= refill) {
             l.fill(s, now, now.saturating_add(lead));
         }
     }
     s.perform.live = live;
     s.dirty = true;
+}
+
+/// A manual song seek closes the currently heard span, then prepares active launches at the destination.
+pub fn seek(s: &mut Session, from: u32, to: u32) {
+    if s.perform.live.is_empty() {
+        return;
+    }
+    observe(s, from, true);
+    if let Some(capture) = &mut s.perform.capture {
+        (capture.from, capture.last) = (to, to);
+    }
+    if to < from {
+        let mut live = std::mem::take(&mut s.perform.live);
+        for launch in live.values_mut().filter(|l| !l.armed) {
+            launch.seek_back(s, to);
+        }
+        s.perform.live = live;
+    }
 }
 
 /// `zone` on the session.
@@ -249,7 +301,7 @@ pub fn sync_point(now: u32, z: u32, unit: u32, tolerant: bool) -> u32 {
 }
 
 /// A small generator for Random and Exclusive random, seeded by the trigger.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rng(pub u64);
 
 impl Rng {

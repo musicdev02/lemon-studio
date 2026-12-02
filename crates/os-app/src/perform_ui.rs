@@ -673,6 +673,97 @@ mod tests {
         assert_eq!(app.state.session.perform.live[&0].until(), START + 192);
     }
 
+    #[test]
+    fn manual_song_seek_replays_an_evicted_random_pad_without_rewriting_the_take() {
+        const START: u32 = 3072;
+        const PPQ: u32 = 96;
+        const RATE: u32 = 48_000;
+        let dir = std::env::temp_dir().join(format!("lemon-performance-seek-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = app();
+        let target = START + 68 * PPQ + 11;
+        let before_seek = START + 80 * PPQ + 10;
+        let s = &mut app.state;
+        s.set_song_mode(true);
+        s.set_tempo(120.0);
+        s.session.project.get_mut().auto_crossfades = Some(false);
+        arr_mut(&mut s.session).clips.clear();
+        for (index, (track, at, length, level)) in [(0, 0, 96, 0.1f32), (0, 1536, 192, 0.3),
+            (1, target - 24, 96, 0.04), (0, before_seek + 12, 96, 0.05)].into_iter().enumerate()
+        {
+            let path = dir.join(format!("Clip {index}.wav"));
+            let audio: Vec<_> = (0..RATE).flat_map(|i| [level + i as f32 / 1_000_000.0; 2]).collect();
+            let mut file = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+            os_engine::wav::write_f32_stereo(&mut file, RATE, &audio).unwrap();
+            std::io::Write::flush(&mut file).unwrap();
+            let i = crate::playlist::add_audio_clip(s, &path.to_string_lossy(), track, at).unwrap();
+            let clip = &mut arr_mut(&mut s.session).clips[i];
+            clip.length = length;
+            clip.window = Some((0.0, f64::from(length) * 500.0 / f64::from(PPQ)));
+        }
+        arr_mut(&mut s.session).tracks[0].perf.motion = 5;
+        crate::control_ui::settle_ids(s);
+        let before = clips(&s.session).to_vec();
+        let history = s.session.history.done();
+        let position = |app: &mut App, at| {
+            app.state.session.transport.pretend_at(f64::from(at), true);
+            app.record_tick();
+        };
+        app.state.session.rec.armed = true;
+        position(&mut app, START);
+        trigger(&mut app.state, 0, Some(START), true, false).unwrap();
+        for at in (START + 8 * PPQ..before_seek).step_by(8 * PPQ as usize) {
+            position(&mut app, at);
+        }
+        position(&mut app, before_seek);
+        assert!(app.state.session.perform.live[&0].start() > target, "the target was evicted");
+        let generation = app.state.session.transport.generation_for_tests();
+        app.set_song_pos(target, true);
+        assert!(app.state.session.transport.generation_for_tests() > generation);
+
+        let planned = &app.state.session.perform.live[&0];
+        assert!(planned.passes.len() <= AHEAD_BEATS as usize + 1);
+        let mut random = rng(START, 0);
+        let (mut tick, mut col) = (START, 0);
+        let mut seen = 0;
+        for pass in &planned.passes {
+            while tick + [96, 192][col] <= pass.position {
+                tick += [96, 192][col];
+                col = step(5, col, &[0, 1], &mut random).unwrap();
+            }
+            assert_eq!((pass.position, pass.source), (tick, before[col].source));
+            seen += 1;
+        }
+        assert!(seen > 5);
+        let first = planned.pass_at(target).unwrap();
+        let level = if first.source == before[0].source { 0.1 } else { 0.3 };
+        let expected = level + ((target + 1 - first.position) * 250) as f32 / 1_000_000.0;
+        let expected = expected + 0.04 + 25.0 * 250.0 / 1_000_000.0;
+        let project = crate::rack::play_project(&app.state);
+        let mut engine = os_engine::Engine::new(&project, &mut os_engine::SampleLibrary::default(), RATE, os_engine::PlayMode::Song);
+        engine.set_span(u64::from(target), u64::from(target + 16));
+        // The first tick contains the engine's 5 ms fade-in when starting inside a clip.
+        assert_eq!(engine.next_tick().unwrap().1, f64::from(target));
+        let (audio, tick, _, _, _) = engine.next_tick().unwrap();
+        assert_eq!(tick, f64::from(target + 1));
+        assert!((audio[0] - expected).abs() < 0.0001, "sample {} at tick {tick}, expected {expected}", audio[0]);
+
+        position(&mut app, target + 16);
+        app.act(crate::app::Action::Stop);
+        app.record_tick();
+        let after = clips(&app.state.session).to_vec();
+        assert_eq!(app.state.session.history.done(), history + 1);
+        assert!(after.iter().any(|c| c.track == 0 && c.end() == before_seek));
+        assert!(after.iter().filter(|c| c.track == 0 && c.position >= START && c.position < before_seek).all(|c| c.end() <= before_seek));
+        assert!(before[2..].iter().all(|clip| after.iter().any(|audible| audible.id.0 == clip.id.0 && audible == clip)));
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(crate::record::RECORDED));
+        assert_eq!(clips(&app.state.session), before);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(crate::record::RECORDED));
+        assert_eq!(clips(&app.state.session), after);
+        assert!(clips(&app.state.session).iter().zip(&after).all(|(a, b)| a.id.0 == b.id.0));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// §3: the Performance mode MIDI channel's notes trigger slots; their release ends Hold & stop.
     #[test]
     fn midi_notes_trigger_slots() {

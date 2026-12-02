@@ -4911,11 +4911,20 @@ impl App {
         }
         // The initial values first (spec: ui/settings-choices.md "Advanced: Initialize controls automatically").
         crate::init::apply(&mut self.state.session);
-        let mut p = self.state.session.project.clone();
-        p.tempo = Some(self.state.tempo());
-        self.state.session.transport.stop();
-        self.state.session.transport.set_loop(self.state.playlist.range);
-        self.state.session.transport.play(&p, PlayMode::Song, f64::from(tick));
+        let s = &mut self.state.session;
+        let moving_song = s.transport.playing() && s.transport.song();
+        if moving_song {
+            let from = s.transport.tick().max(0.0) as u32;
+            crate::perform::seek(s, from, tick);
+        }
+        let mut p = s.project.clone();
+        p.tempo = Some(s.tempo());
+        if moving_song {
+            crate::perform::apply(s, &mut p);
+        }
+        s.transport.stop();
+        s.transport.set_loop(self.state.playlist.range);
+        s.transport.play(&p, PlayMode::Song, f64::from(tick));
         self.invalidate();
     }
 
