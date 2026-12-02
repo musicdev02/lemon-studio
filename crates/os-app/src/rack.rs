@@ -2466,7 +2466,7 @@ fn burn(s: &mut State, all: bool) -> Option<String> {
     let looping = loop_rows(&s.session);
     let rows: Vec<usize> = if all { looping } else { s.rack.sel.iter().copied().filter(|r| looping.contains(r)).collect() };
     let mut p = s.session.project.clone();
-    expand_loops(&mut p, &s.session, Some(&rows));
+    expand_loops(&mut p, Some(&rows));
     let burnt = p.pattern(s.pattern()).map(|q| q.notes.clone()).unwrap_or_default();
     crate::mixer::track_ids(s);
     // Each row's notes as the loops played them, and its loop gone.
@@ -2474,7 +2474,9 @@ fn burn(s: &mut State, all: bool) -> Option<String> {
         .iter()
         .filter_map(|&r| {
             let ch = s.session.project.channels.get(r)?;
-            Some((ch.id.0, burnt.iter().filter(|n| n.channel == ch.index).copied().collect(), loop_put(&s.session, r, None)))
+            // A zero explicitly stops the automatic modes from looping the burnt notes a second time.
+            let stop = if advanced(&s.session) { loop_put(&s.session, r, None) } else { Some((ch.index, Some(0))) };
+            Some((ch.id.0, burnt.iter().filter(|n| n.channel == ch.index).copied().collect(), stop))
         })
         .collect();
     on_pattern(s, "Burn loops", None, false, |_, pattern| {
@@ -3427,6 +3429,33 @@ mod tests {
         assert_eq!(steps(&s.session.project), [0, 5, 8, 13]);
         assert!(loop_units(&s.session).is_empty());
         assert_eq!(loop_box_text(&s.session, 0), "···");
+    }
+
+    #[test]
+    fn default_rack_loop_modes_materialize_the_played_notes_and_can_be_burned() {
+        let mut app = App::new(None);
+        let s = &mut app.state;
+        let step = per_step(&s.session);
+        let n = s.pattern().max(1);
+        let p = crate::edit::patterns::pat_mut(&mut s.session, n);
+        p.notes = vec![Note::step(0, 0), Note { length: step * 2, ..Note::step(1, step) }];
+        p.length = Some(step * 12);
+        p.loop_mode = Some(1);
+        let positions = |project: &Project, ch| project.pattern(n).unwrap().notes.iter()
+            .filter(|note| note.channel == ch).map(|note| note.position / step).collect::<Vec<_>>();
+        assert_eq!(positions(&play_project(s), 0), (0..12).collect::<Vec<_>>());
+        assert_eq!(positions(&play_project(s), 1), [1]);
+        set_loop_type(&mut s.session, 1);
+        assert_eq!(positions(&play_project(s), 0), [0, 4, 8]);
+        assert_eq!(positions(&play_project(s), 1), [1, 5, 9]);
+        s.rack.sel = BTreeSet::from([1]);
+        run(&mut app, RCmd::Burn(false));
+        let s = &mut app.state;
+        assert_eq!(positions(&s.session.project, 1), [1, 5, 9]);
+        assert_eq!(loop_span(&s.session, 1), None);
+        assert!(crate::history_ui::undo(s).is_some());
+        assert_eq!(positions(&s.session.project, 1), [1]);
+        assert_eq!(positions(&play_project(s), 1), [1, 5, 9]);
     }
 
     /// Auto switch display filter: a newly selected channel the filter hides switches the filter to its group (else

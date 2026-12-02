@@ -15,6 +15,7 @@ pub mod chords;
 pub mod clip_lfo;
 pub mod crossfade;
 pub mod curve;
+pub mod pattern_loops;
 
 /// A stable identity for a channel, pattern, mixer track, arrangement, playlist clip or mixer slot's plugin: it stays
 /// with the thing through moves, renumbering and the deletion of others, so commands can name it (the control plane,

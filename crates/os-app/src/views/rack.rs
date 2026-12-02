@@ -77,12 +77,6 @@ pub fn snap_size(s: &State, w: f32, h: f32) -> (f32, f32) {
     (w.max(min_w(s)), h.max(MIN_H))
 }
 
-/// Whether every note of channel `ch` in the pattern is a plain step (§6: otherwise the row shows
-/// the mini piano roll even in step mode).
-fn plain_steps(notes: &[os_model::Note], ch: u16) -> bool {
-    notes.iter().filter(|n| n.channel == ch).all(|n| n.length == 0 && n.key == 60)
-}
-
 /// The window's outer rectangle.
 pub fn rect(s: &State) -> Rect {
     Rect::new(s.rack_pos.0, s.rack_pos.1, s.rack_size.0, s.rack_size.1)
@@ -440,7 +434,7 @@ pub fn paint(ui: &mut Ui, s: &State, f: &FrameInfo) {
         }
         // Steps (§3, §9), clipped to the step area.
         let step_area = Rect::span(step_x0 - 1.0, steps_right, rows_clip.y, rows_clip.bottom());
-        if s.rack_roll_view || !plain_steps(notes, ch.index) {
+        if s.rack_roll_view || !rk::step_channel(notes, ch.index) {
             let block = Rect::span(step_x0 - 2.0, steps_right + 2.0, ry - 2.0, ry + 28.0);
             // Show complete piano roll preview unticked: the preview follows the steps, showing the visible bars' notes.
             let grid = (!s.rack.opts.contains(rk::COMPLETE_PREVIEW)).then(|| (step_x0 - sx, STEP_W / per_step.max(1) as f32));
@@ -456,12 +450,20 @@ pub fn paint(ui: &mut Ui, s: &State, f: &FrameInfo) {
             }
         } else {
             let row_len = rk::row_len(&s.session, i);
+            let span = rk::loop_span(&s.session, i);
             ui.c.push_clip(step_area);
             for k in first_step..(first_step + steps_shown + 1) {
                 let sr = Rect::new(step_x0 + STEP_W * k as f32 - sx, ry + 4.0, 13.0, 19.0);
                 let on = rk::step_on(notes, ch.index, k, per_step);
-                let hov = ui.hit(sr.intersect(&step_area), Action::Step(i, k), "Step - click or drag to paint (left / right)");
-                step_button(ui, sr, (k / group) % 2 == 1, on, k >= row_len, hov, on && cur_step.is_some_and(|c| c % len.max(1) == k));
+                let tick = k.saturating_mul(per_step);
+                let ghost = !on && k < len && span.is_some_and(|cycle| looped_step(notes, ch.index, tick, per_step, cycle));
+                let active = cur_step.is_some_and(|c| c % len.max(1) == k);
+                let hint = if ghost { "Looped step" } else { "Step - click or drag to paint (left / right)" };
+                let hov = ui.hit(sr.intersect(&step_area), Action::Step(i, k), hint);
+                step_button(ui, sr, (k / group) % 2 == 1, on, k >= row_len, hov, on && active);
+                if ghost {
+                    ui.c.fill_rrect(sr.inset(3.0), 2.0, t.step_on.with_alpha(if active { 191 } else { 102 }));
+                }
             }
             ui.c.pop_clip();
         }
@@ -692,6 +694,15 @@ fn title_bar(ui: &mut Ui, s: &State, win: Rect, c: Cols, f: &FrameInfo) {
     let close = Rect::new(r - 22.0, y + 6.0, 16.0, 16.0);
     let hov = super::close_button(ui, close, close, Action::CloseWin(Win::ChannelRack), "Close");
     icons::draw(ui.c, Icon::Close, close.inset(1.5), if hov { ui.t.tx(0xffffff) } else { t.glyph });
+}
+
+/// Whether a repeated step falls in this column, including cycles that don't divide into sixteenths.
+fn looped_step(notes: &[os_model::Note], channel: u16, tick: u32, step: u32, cycle: u32) -> bool {
+    let last = tick.saturating_add(step - 1);
+    notes.iter().filter(|n| n.channel == channel && !n.muted() && n.position < cycle && n.position <= last).any(|n| {
+        let offset = (last - n.position) / cycle * cycle;
+        offset > 0 && n.position + offset >= tick
+    })
 }
 
 /// One step button (§3): bordered, lighter at the top, a dark dash below the top edge (red at the play position).

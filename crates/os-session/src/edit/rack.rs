@@ -166,22 +166,16 @@ pub fn len_value(s: &crate::session::Session) -> u32 {
     explicit_len(s).unwrap_or(0)
 }
 
-/// A row's own length in steps: its loop length in loop mode, else the pattern length (§15).
+/// A row's loop boundary in whole steps, or the pattern length when it doesn't loop.
 pub fn row_len(s: &crate::session::Session, r: usize) -> u32 {
-    if !loop_mode(s) {
-        return pattern_steps(s);
-    }
-    if advanced(s) {
-        return unit_len(s, r).unwrap_or_else(|| pattern_steps(s));
-    }
-    loop_box_len(s, r)
+    loop_span(s, r).map_or_else(|| pattern_steps(s), |ticks| ticks.div_ceil(per_step(s)))
 }
 
-/// Under Advanced looping, row `r`'s loop length in the current pattern (`None`: it does not loop there).
-pub fn unit_len(s: &crate::session::Session, r: usize) -> Option<u32> {
-    let notes = s.project.pattern(s.pattern()).map_or(&[][..], |p| &p.notes[..]);
-    // A loop point, else a length of steps (FL's Advanced looping takes both).
-    unit_steps(s, notes, ch_index(s, r)?, loop_unit_of(s, r)).or_else(|| loop_len_of(s, r))
+pub use os_model::pattern_loops::step_channel;
+
+/// The active loop boundary for a row in the visible pattern.
+pub fn loop_span(s: &crate::session::Session, r: usize) -> Option<u32> {
+    os_model::pattern_loops::span(&s.project, shown_pattern(s)?, ch_index(s, r)?)
 }
 
 /// Whether the loop type is Advanced looping.
@@ -189,18 +183,9 @@ pub fn advanced(s: &crate::session::Session) -> bool {
     loop_type(s) == 2
 }
 
-/// The loop length, in steps, of channel `ch` among `notes` with loop point `unit`: its last used step (a note covers
-/// the steps it lasts) rounded up to whole units. `None` without a unit or without notes.
-pub fn unit_steps(s: &crate::session::Session, notes: &[Note], ch: u16, unit: Option<LoopUnit>) -> Option<u32> {
-    let ps = per_step(s);
-    let u = unit?.steps(s).max(1);
-    let used = notes.iter().filter(|n| n.channel == ch && !n.muted()).map(|n| (n.position + n.length.max(ps) - 1) / ps + 1).max()?;
-    Some(used.div_ceil(u) * u)
-}
-
-/// The rows that loop: those with a loop point under Advanced looping, else those with a loop length.
+/// The rows with active automatic loops or explicit lengths/loop points in the current pattern.
 pub fn loop_rows(s: &crate::session::Session) -> Vec<usize> {
-    if advanced(s) { loop_units(s).into_keys().chain(loop_lens(s).into_keys()).collect::<BTreeSet<usize>>().into_iter().collect() } else { loop_lens(s).into_keys().collect() }
+    (0..s.project.channels.len()).filter(|&r| loop_span(s, r).is_some()).collect()
 }
 
 /// What row `r`'s loop box shows: the loop length, or under Advanced looping its loop point ("···" for none).
@@ -244,7 +229,7 @@ pub fn set_loop_box(s: &mut crate::session::Session, r: usize, v: i32) -> String
 /// What a row's loop box shows and its wheel and drag start from: the row's loop length, else the pattern length; also
 /// with loop mode off, where the boxes show while "Always show advanced controls" is ticked (§15).
 pub fn loop_box_len(s: &crate::session::Session, r: usize) -> u32 {
-    loop_len_of(s, r).unwrap_or_else(|| pattern_steps(s)).max(1)
+    loop_len_of(s, r).unwrap_or_else(|| row_len(s, r)).max(1)
 }
 
 /// Channel index (note `channel`) of row `r`.
@@ -692,43 +677,38 @@ pub fn play_project_in(s: &crate::session::Session) -> Project {
     // Playback reads nothing of the rack's locks and zips: without them, locking or zipping builds no new engine.
     for c in &mut p.channels {
         (c.rack.locked, c.rack.zipped) = (false, false);
-    c.rack.group = group_for_new_channel(&s.project, c.rack.group);
     }
     p.tempo = Some(s.tempo());
     // The pattern shown: a song with no clips plays it (os-engine), not the one the project was opened or saved on.
     p.current_pattern = Some(s.pattern().max(1));
     // Each pattern plays its own loops, in its own loop mode (FL keeps them per pattern).
-    expand_loops(&mut p, s, None);
+    expand_loops(&mut p, None);
     crate::perform::apply(s, &mut p);
     p
 }
 
-/// In each pattern in loop mode, a looping row repeats its first loop length's steps up to the end of the pattern (its
-/// length as played, §23); notes past the loop length go. The pattern's own loops (FL 24.1.1's form): a length, and
-/// under Advanced looping a loop point too, which is the row's notes there rounded up to the unit. `rows`: only those.
-pub fn expand_loops(p: &mut Project, s: &crate::session::Session, rows: Option<&[usize]>) {
-    let ps = per_step(s);
-    let ends: Vec<u32> = p.patterns.iter().map(|pat| p.pattern_length(pat.number)).collect();
-    let chans: Vec<u16> = p.channels.iter().enumerate().filter(|(r, _)| rows.is_none_or(|rs| rs.contains(r))).map(|(_, c)| c.index).collect();
-    for (pat, &end) in p.patterns.iter_mut().zip(&ends) {
-        let Some(code) = pat.loop_mode else { continue };
-        let advanced = loop_type_of(code) == 2;
-        for &ch in &chans {
-            let Some(v) = pat.loops.iter().find(|l| l.0 == ch).map(|l| l.1) else { continue };
-            let len = if advanced { unit_steps(s, &pat.notes, ch, unit_of(v)).or(length_of(v)) } else { length_of(v) };
-            let Some(len) = len else { continue };
-            let span = len.max(1) * ps;
-            let src: Vec<Note> = pat.notes.iter().filter(|n| n.channel == ch && n.position < span).copied().collect();
+/// Materializes the same loop boundaries used by the rack for transport playback and Burn Loops.
+pub fn expand_loops(project: &mut Project, rows: Option<&[usize]>) {
+    let channels: Vec<u16> = project.channels.iter().enumerate()
+        .filter(|(r, _)| rows.is_none_or(|rows| rows.contains(r))).map(|(_, c)| c.index).collect();
+    let plans: Vec<_> = project.patterns.iter().map(|pattern| {
+        let end = project.pattern_length(pattern.number);
+        let loops = channels.iter().filter_map(|&ch| Some((ch, os_model::pattern_loops::span(project, pattern, ch)?))).collect::<Vec<_>>();
+        (end, loops)
+    }).collect();
+    for (pattern, (end, loops)) in project.patterns.iter_mut().zip(plans) {
+        for (channel, span) in loops {
+            let src: Vec<Note> = pattern.notes.iter().filter(|n| n.channel == channel && n.position < span).copied().collect();
             if src.is_empty() {
                 continue;
             }
-            pat.notes.retain(|n| n.channel != ch);
-            let mut off = 0;
-            while off < end {
-                pat.notes.extend(src.iter().filter(|n| n.position + off < end).map(|n| Note { position: n.position + off, ..*n }));
-                off += span;
+            pattern.notes.retain(|n| n.channel != channel);
+            let mut offset = 0u32;
+            while offset < end {
+                pattern.notes.extend(src.iter().filter(|n| n.position < end - offset).map(|n| Note { position: n.position + offset, ..*n }));
+                offset = offset.saturating_add(span);
             }
-            pat.notes.sort_by_key(|n| (n.position, n.channel));
+            pattern.notes.sort_by_key(|n| (n.position, n.channel));
         }
     }
 }
@@ -820,14 +800,6 @@ impl LoopUnit {
         }
     }
 
-    /// Steps in one unit: a beat and a bar of the project's signature (§23).
-    pub fn steps(self, s: &crate::session::Session) -> u32 {
-        match self {
-            LoopUnit::Step => 1,
-            LoopUnit::Beat => beat_steps(s),
-            LoopUnit::Bar => bar_steps(s),
-        }
-    }
 }
 
 pub fn seed() -> u64 {
