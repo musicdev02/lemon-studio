@@ -153,11 +153,18 @@ fn first_in_slot(s: &State, cols: &[u32], track: u16, col: usize) -> Option<Clip
 /// `queue` (Shift) waits for the playing clip to end its pass. Returns the hint, `None` when `i` is not in the zone.
 pub fn trigger(s: &mut State, i: usize, now: Option<u32>, instant: bool, queue: bool) -> Option<String> {
     let (track, col) = slot_of(s, i)?;
-    trigger_slot(s, track, col, now, instant, queue)
+    trigger_slot(s, track, col, now, instant, queue, Launch::Mouse)
+}
+
+#[derive(Clone, Copy)]
+enum Launch {
+    Mouse,
+    Key(u8),
+    Scene,
 }
 
 /// `trigger` for slot (`track`, `col`); `None` when the slot has no clips.
-fn trigger_slot(s: &mut State, track: u16, col: usize, now: Option<u32>, instant: bool, queue: bool) -> Option<String> {
+fn trigger_slot(s: &mut State, track: u16, col: usize, now: Option<u32>, instant: bool, queue: bool, launch: Launch) -> Option<String> {
     let z = zone(s)?;
     let set = settings(s, track);
     let cols = columns(s);
@@ -167,6 +174,12 @@ fn trigger_slot(s: &mut State, track: u16, col: usize, now: Option<u32>, instant
         return Some(format!("{}: stopped", crate::playlist::track_name(&s.session, track)));
     }
     let first = next_in_slot(s, &cols, track, col)?;
+    if let Launch::Key(key) = launch
+        && let Some(former) = s.session.perform.keys.remove(&key).filter(|&former| former != track)
+    {
+        release_track(s, former, now);
+    }
+    s.session.perform.clear_hold(track);
     let p = ppq(s);
     let unit = sync_unit(s, set.trigger_sync, first.length);
     let at = match now {
@@ -192,7 +205,13 @@ fn trigger_slot(s: &mut State, track: u16, col: usize, now: Option<u32>, instant
     kept.append(&mut list);
     s.session.perform.live.insert(track, Live { passes: kept, column: col, end: None, armed: now.is_none() });
     if matches!(set.press, 1 | 2) {
-        s.session.perform.held = Some(track);
+        match launch {
+            Launch::Mouse => s.session.perform.held = Some(track),
+            Launch::Key(key) => {
+                s.session.perform.keys.insert(key, track);
+            }
+            Launch::Scene => {}
+        }
     }
     s.session.dirty = true;
     let (bar, step, _) = crate::views::toolbar::bst_ticks(f64::from(at) * 96.0 / f64::from(p));
@@ -271,12 +290,9 @@ fn play_scene(s: &mut State, slots: Vec<(u16, usize)>, name: &str, now: Option<u
             stop(s, t, now, instant);
         }
     }
-    // A scene holds no track (its Press acts on the slot alone).
-    let held = s.session.perform.held;
     for &(t, col) in &slots {
-        trigger_slot(s, t, col, now, instant, false);
+        trigger_slot(s, t, col, now, instant, false, Launch::Scene);
     }
-    s.session.perform.held = held;
     let n = slots.len();
     Some(format!("{} {name}: {n} track{}", if plus { "+Scene" } else { "Scene" }, if n == 1 { "" } else { "s" }))
 }
@@ -307,6 +323,7 @@ pub fn progress(s: &State, tick: u32) -> Vec<(usize, f32)> {
 
 /// Stop `track`'s clip (§3): at the next Trigger sync point after `now`, or at once with `instant` (or while stopped).
 pub fn stop(s: &mut State, track: u16, now: Option<u32>, instant: bool) -> bool {
+    s.session.perform.clear_hold(track);
     let Some(l) = s.session.perform.live.get(&track) else { return false };
     let Some(t) = now else {
         s.session.perform.live.remove(&track);
@@ -356,29 +373,23 @@ pub fn midi_note(s: &mut State, key: u8, vel: u8, down: bool, now: Option<u32>) 
             _ => None,
         };
     }
+    if !down {
+        if let Some(track) = s.session.perform.keys.remove(&key) {
+            release_track(s, track, now);
+        }
+        return None;
+    }
     let o = s.session.perform.origin;
     let (track, col) = (o.0 + u16::from(key / 12), o.1 + usize::from(key % 12));
     if let Some(plus) = s.session.perform.scene {
-        if !down {
-            return None;
-        }
         s.session.perform.vel = Some(vel);
         let hint = trigger_scene(s, col, now, false, plus);
         s.session.perform.vel = None;
         return hint;
     }
-    if !down {
-        if s.session.perform.live.get(&track).is_some_and(|l| l.column == col) {
-            release_track(s, track, now);
-        }
-        return None;
-    }
-    // The mouse's held slot is not this key's.
-    let held = s.session.perform.held;
     s.session.perform.vel = Some(vel);
-    let hint = trigger_slot(s, track, col, now, false, false);
+    let hint = trigger_slot(s, track, col, now, false, false, Launch::Key(key));
     s.session.perform.vel = None;
-    s.session.perform.held = held;
     hint
 }
 
@@ -642,6 +653,63 @@ mod tests {
         app.midi_notes(vec![note(0, true)]);
         assert!(app.state.session.perform.live.is_empty(), "off: nothing is triggered");
         prefs::set_number(&prefs::PERFORMANCE_CHANNEL, 0);
+    }
+
+    #[test]
+    fn performance_midi_releases_the_tracks_it_launched_after_scroll_and_scene() {
+        const RATE: u32 = 48_000;
+        const START: u32 = 3072;
+        let dir = std::env::temp_dir().join(format!("lemon-performing-midi-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = app();
+        prefs::set_number(&prefs::PERFORMANCE_CHANNEL, 6);
+        let note = |key, down| if down { Msg::On { ch: 5, key, vel: 100 } } else { Msg::Off { ch: 5, key, vel: 64 } };
+        let s = &mut app.state;
+        s.set_song_mode(true);
+        s.set_tempo(120.0);
+        arr_mut(&mut s.session).clips.clear();
+        for (row, value) in [(0, 0.2), (1, 0.4)] {
+            let path = dir.join(format!("Pad {row}.wav"));
+            os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&path).unwrap(), RATE, &vec![value; RATE as usize * 2]).unwrap();
+            crate::playlist::add_audio_clip(s, &path.to_string_lossy(), row, 0).unwrap();
+            arr_mut(&mut s.session).tracks[usize::from(row)].perf = PerfSettings { press: 1, trigger_sync: 3, tolerant: false, ..PerfSettings::default() };
+        }
+        s.playlist.sel = vec![0, 1];
+        let before = clips(&s.session).to_vec();
+        let history = s.session.history.newest_done().map(str::to_owned);
+        let render = |app: &App, tick: u32| {
+            let mut engine = os_engine::Engine::new(&crate::rack::play_project(&app.state), &mut os_engine::SampleLibrary::default(), RATE, os_engine::PlayMode::Song);
+            engine.set_span(u64::from(START), u64::from(tick + 12));
+            let frame = os_engine::laws::tick_to_frame(f64::from(tick - START), 96, 120.0, RATE) as usize;
+            engine.render_all(256)[frame * 2]
+        };
+
+        app.state.session.transport.pretend_at(f64::from(START + 24), true);
+        app.midi_notes(vec![note(0, true), note(12, true)]);
+        let launch = START + 96;
+        assert_eq!(app.state.session.perform.live.len(), 2);
+        assert!(app.state.session.perform.live.values().all(|l| l.start() == launch));
+        let both = render(&app, launch + 16);
+        assert!((both - 0.6).abs() < 0.002, "both pads sound after their beat sync: {both}");
+        let release = launch + 32;
+        app.state.session.transport.pretend_at(f64::from(release), true);
+        app.midi_notes(vec![note(121, true), note(0, false)]);
+        assert_eq!(app.state.session.perform.origin, (1, 0));
+        assert!(!app.state.session.perform.live.contains_key(&0), "releasing key 0 stops the track it launched before scrolling");
+        assert!((render(&app, release + 8) - 0.4).abs() < 0.002, "the other held key keeps playing");
+        app.midi_notes(vec![note(125, true), note(12, false)]);
+        assert_eq!(app.state.session.perform.scene, Some(false));
+        assert!(app.state.session.perform.live.is_empty(), "a scene modifier doesn't swallow a held slot's release");
+        assert_eq!(render(&app, release + 8), 0.0);
+        // A scene on the same tracks replaces the old launches on their own sync points.
+        app.midi_notes(vec![note(125, false), note(120, true), note(0, true), note(126, true), note(24, true), note(126, false)]);
+        app.midi_notes(vec![note(0, false)]);
+        assert!((render(&app, launch + 96 + 16) - 0.6).abs() < 0.002, "the prior key's release leaves the newer scene intact");
+        assert_eq!(app.state.playlist.sel, [0, 1]);
+        assert_eq!(app.state.session.history.newest_done(), history.as_deref());
+        assert_eq!(clips(&app.state.session), before);
+        prefs::set_number(&prefs::PERFORMANCE_CHANNEL, 0);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

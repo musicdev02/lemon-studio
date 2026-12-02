@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -27,6 +28,8 @@ pub struct Perform {
     pub turn: BTreeMap<(u16, usize), usize>,
     /// The track whose slot is held with the mouse (Press Hold & stop, Hold & motion).
     pub held: Option<u16>,
+    /// The track launched by each held MIDI or typing key, independent of the grid's scroll.
+    pub keys: BTreeMap<u8, u16>,
     /// The MIDI grid's first (track, column) (notes 120–123 scroll it) and whether it scrolls a page at a time (124).
     pub origin: (u16, usize),
     pub paging: bool,
@@ -36,6 +39,16 @@ pub struct Perform {
     pub snap: bool,
     /// The velocity of the MIDI note triggering, while it does: it picks the slot's sub-clip (§3a).
     pub vel: Option<u8>,
+}
+
+impl Perform {
+    /// A new launch or explicit stop supersedes the previous press on this track.
+    pub fn clear_hold(&mut self, track: u16) {
+        if self.held == Some(track) {
+            self.held = None;
+        }
+        self.keys.retain(|_, held| *held != track);
+    }
 }
 
 /// The MIDI grid (§3): notes 0–119 are this many tracks of this many columns.
@@ -172,6 +185,7 @@ pub fn record(s: &mut crate::session::Session, stop: u32) -> usize {
     crate::edit::playlist::snapshot_as(s, crate::record::RECORDED);
     arr_mut(s).clips = all;
     s.perform.live.retain(|_, l| l.armed);
+    s.perform.keys.retain(|_, track| s.perform.live.contains_key(track));
     s.dirty = true;
     made
 }
@@ -180,6 +194,7 @@ pub fn record(s: &mut crate::session::Session, stop: u32) -> usize {
 pub fn starting(s: &mut crate::session::Session) {
     let p = &mut s.perform;
     p.live.retain(|_, l| l.armed);
+    p.keys.retain(|_, track| p.live.contains_key(track));
     for l in p.live.values_mut() {
         l.armed = false;
     }
