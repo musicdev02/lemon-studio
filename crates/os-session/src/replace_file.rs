@@ -43,9 +43,8 @@ pub fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// The hidden file beside `target` the new bytes go into first: its name starts with a dot and does not end in the
 /// project's extension, so neither the browser nor a file dialog lists it.
 pub(crate) fn beside(target: &Path) -> PathBuf {
-    let name = target.file_name().map_or_else(|| "file".into(), |n| n.to_string_lossy().into_owned());
     let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
-    target.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()))
+    target.with_file_name(format!(".lemon-save.{}.{seq}.tmp", std::process::id()))
 }
 
 #[cfg(test)]
@@ -69,6 +68,20 @@ mod tests {
         assert_eq!(std::fs::read(&p).unwrap(), b"second, longer");
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1, "no file left beside it");
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_long_destination_keeps_a_short_temporary_name() {
+        let d = dir("long-name");
+        // Under common 255-character component limits, including NTFS, the destination is valid.
+        let p = d.join(format!("{}.lemon", "x".repeat(244)));
+        assert!(beside(&p).file_name().unwrap().len() < 64);
+        // An older host or a mount with shorter full-path limits may reject the destination itself.
+        if std::fs::write(&p, b"old").is_ok() {
+            replace(&p, b"new").unwrap();
+            assert_eq!(std::fs::read(&p).unwrap(), b"new");
+        }
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     /// A write that cannot be made leaves the old file as it was, and no file beside it.

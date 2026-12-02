@@ -45,16 +45,15 @@ fn executable(path: &Path) -> Result<(), String> {
 }
 
 fn store(st: &SettingsStore, path: Option<&Path>) -> Result<(), String> {
-    let Some(path) = path else {
-        st.write(KEY, "");
-        return Ok(());
+    let text = if let Some(path) = path {
+        executable(path)?;
+        path.to_str()
+            .filter(|t| !t.contains(['\r', '\n']) && t.trim() == *t)
+            .ok_or_else(|| "The audio editor path cannot be saved in settings.".to_owned())?
+    } else {
+        ""
     };
-    executable(path)?;
-    let text = path.to_str()
-        .filter(|t| !t.contains(['\r', '\n']) && t.trim() == *t)
-        .ok_or_else(|| "The audio editor path cannot be saved in settings.".to_owned())?;
-    st.write(KEY, text);
-    Ok(())
+    st.write_checked(KEY, text).map_err(|e| format!("Could not save the external audio editor setting: {e}"))
 }
 
 fn command(st: &SettingsStore, file: &Path) -> Result<Command, String> {
@@ -138,8 +137,24 @@ mod tests {
         assert_eq!(configured(&saved).as_deref(), Some(editor.as_path()));
         crate::dialog::fake::answer(None);
         app.settings_act(crate::views::settings::SAct::Button(CHOOSE));
-        assert_eq!(configured(&app.state.session.settings), Some(editor));
+        assert_eq!(configured(&app.state.session.settings).as_deref(), Some(editor.as_path()));
+
+        let file = folder.join("settings.txt");
+        let prior = folder.join("settings.previous");
+        std::fs::rename(&file, &prior).unwrap();
+        std::fs::create_dir(&file).unwrap();
         app.settings_act(crate::views::settings::SAct::Button(CLEAR));
+        assert!(app.state.message.as_deref().unwrap().starts_with("Could not save the external audio editor setting"));
+        let still_configured = &app.state.session.settings;
+        assert_eq!(configured(still_configured).as_deref(), Some(editor.as_path()));
+        let result = command(still_configured, &sample).unwrap().output().unwrap();
+        assert!(result.status.success());
+        assert_eq!(String::from_utf8(result.stdout).unwrap(), format!("1\n{}", sample.display()));
+
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(prior, file).unwrap();
+        app.settings_act(crate::views::settings::SAct::Button(CLEAR));
+        assert_eq!(app.state.message.as_deref(), Some("External audio editor cleared"));
         assert!(configured(&SettingsStore::at(&folder)).is_none());
         std::fs::remove_dir_all(folder).unwrap();
     }

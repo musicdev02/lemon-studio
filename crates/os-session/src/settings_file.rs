@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -97,8 +98,23 @@ impl SettingsStore {
         let mut s = self.store.lock().unwrap_or_else(|e| e.into_inner());
         if s.get(key) != Some(value.as_str()) {
             s.set(key, &value);
-            self.keep(&s);
+            let _ = self.keep(&s);
         }
+    }
+
+    /// Keeps a setting only after it reaches the settings file. Used when the user explicitly saves a path and
+    /// expects to know whether the next launch will use it. A memory-only store updates immediately.
+    pub fn write_checked(&self, key: &str, value: &str) -> std::io::Result<()> {
+        let value = value.replace(['\r', '\n'], " ");
+        let mut s = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        if s.get(key) == Some(value.as_str()) {
+            return self.keep(&s);
+        }
+        let mut next = s.clone();
+        next.set(key, &value);
+        self.keep(&next)?;
+        *s = next;
+        Ok(())
     }
 
     /// Sets each key to its value as `write` does, keeping the file once. A key without a line stays without one when
@@ -114,7 +130,7 @@ impl SettingsStore {
             }
         }
         if changed {
-            self.keep(&s);
+            let _ = self.keep(&s);
         }
     }
 
@@ -139,15 +155,12 @@ impl SettingsStore {
 
     /// Writes a whole new file beside the old one and then puts it in its place, so a crash part-way leaves the old
     /// file.
-    fn keep(&self, s: &Store) {
-        let Some(file) = &self.file else { return };
+    fn keep(&self, s: &Store) -> std::io::Result<()> {
+        let Some(file) = &self.file else { return Ok(()) };
         if let Some(dir) = file.parent() {
-            let _ = std::fs::create_dir_all(dir);
+            std::fs::create_dir_all(dir)?;
         }
-        let tmp = file.with_extension("txt.tmp");
-        if std::fs::write(&tmp, s.text()).is_ok() && std::fs::rename(&tmp, file).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
+        crate::replace_file::replace(file, s.text().as_bytes())
     }
 }
 
@@ -191,11 +204,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("settings.txt"), "future_key=x\n").unwrap();
+        let sibling = dir.join("settings.txt.tmp");
+        std::fs::write(&sibling, "unrelated").unwrap();
         let st = SettingsStore::at(&dir);
         assert_eq!(st.get("future_key").as_deref(), Some("x"));
         st.set_flag("toolbar_hint_bar", true);
         assert_eq!(std::fs::read_to_string(dir.join("settings.txt")).unwrap(), "future_key=x\ntoolbar_hint_bar=1\n");
         assert!(SettingsStore::at(&dir).flag("toolbar_hint_bar", false));
+        assert_eq!(std::fs::read_to_string(sibling).unwrap(), "unrelated");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checked_settings_write_can_retry_after_destination_conflict() {
+        let dir = std::env::temp_dir().join(format!("lemon-settings-conflict-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("settings.txt");
+        let prior = dir.join("settings.previous");
+        let st = SettingsStore::at(&dir);
+        st.write_checked("external_audio_editor", "original").unwrap();
+        std::fs::rename(&file, &prior).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let marker = file.join("marker");
+        std::fs::write(&marker, "keep this").unwrap();
+
+        assert!(st.write_checked("external_audio_editor", "replacement").is_err());
+        assert_eq!(st.get("external_audio_editor").as_deref(), Some("original"));
+        assert_eq!(std::fs::read_to_string(&prior).unwrap(), "external_audio_editor=original\n");
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "keep this");
+        st.set_flag("toolbar_hint_bar", true);
+        assert!(st.flag("toolbar_hint_bar", false));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+
+        std::fs::remove_file(marker).unwrap();
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(prior, &file).unwrap();
+        st.write_checked("external_audio_editor", "replacement").unwrap();
+        let reloaded = SettingsStore::at(&dir);
+        assert_eq!(reloaded.get("external_audio_editor").as_deref(), Some("replacement"));
+        assert!(reloaded.flag("toolbar_hint_bar", false));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
