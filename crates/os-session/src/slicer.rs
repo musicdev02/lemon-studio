@@ -234,6 +234,73 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+    #[test]
+    fn reopened_slicer_plays_the_last_frame_before_each_imported_marker() {
+        use crate::{project_io, session::Session};
+        use lemon_slicer::state::{H_DECAY, T_AUTO_FIT, T_DECLICK};
+
+        let dir = std::env::temp_dir().join(format!("lemon-slicer-marker-edge-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wave = dir.join("Marker edges.wav");
+        let mut pcm = [0.0f32; 128];
+        pcm[62..68].copy_from_slice(&[0.25, -0.5, -0.375, 0.625, 0.75, 0.875]);
+        let mut wav = Vec::new();
+        os_engine::wav::write_f32_stereo(&mut wav, 48000, &pcm).unwrap();
+        wav.extend(b"cue ");
+        wav.extend((4u32 + 3 * 24).to_le_bytes());
+        wav.extend(3u32.to_le_bytes());
+        for (id, frame) in [0u32, 32, 33].into_iter().enumerate() {
+            wav.extend((id as u32).to_le_bytes());
+            wav.extend(frame.to_le_bytes());
+            wav.extend(b"data");
+            wav.extend([0; 8]);
+            wav.extend(frame.to_le_bytes());
+        }
+        let riff_size = (wav.len() - 8) as u32;
+        wav[4..8].copy_from_slice(&riff_size.to_le_bytes());
+        std::fs::write(&wave, wav).unwrap();
+        let (mut state, _) = lemon_slicer::file_state(wave.to_str().unwrap(), State::default()).unwrap();
+        assert_eq!(state.slices.iter().map(|slice| slice.start).collect::<Vec<_>>(), [0, 32, 33]);
+        state.set_i32(H_DECAY, 0);
+        state.set_switch(T_DECLICK, false);
+        state.set_switch(T_AUTO_FIT, false);
+
+        let session = |project| {
+            let mut s = Session::new(project, crate::transport::Transport::new(None), crate::settings_file::SettingsStore::memory());
+            s.plugins = Plugins::builtins();
+            s.plugins.set_rate(48000);
+            s
+        };
+        let mut original = session(crate::projects::test_project());
+        let data = state.to_bytes();
+        let row = crate::projects::add_plugin_channel_in(&mut original, FILE_NAME, "Marker edges".into(), data.clone());
+        let native = dir.join("Marker edges.lemon");
+        let snapshot = original.project.clone();
+        project_io::write_in(&mut original, &native, snapshot, Vec::new(), project_io::WriteKind::Project, &mut |_| {}).0.unwrap();
+        let (_, project, _) = project_io::read(&native).unwrap();
+        let mut reopened = session(project);
+        sync_slicer(&mut reopened);
+        assert_eq!(reopened.plugins.slicer_file_state(row), Some(data));
+
+        let notes = {
+            let mut player = reopened.plugins.hosted[&row].plugin.lock().unwrap();
+            [60, 61, 62].map(|key| {
+                let (mut left, mut right) = ([0.0; 40], [0.0; 40]);
+                player.scheduled_note_start(0, key, 1.0, 0.0, Default::default(), u32::from(key));
+                player.process(48000, &mut left, &mut right);
+                left.into_iter().zip(right).enumerate().filter_map(|(frame, (l, r))| {
+                    (l != 0.0 || r != 0.0).then_some((frame, l, r))
+                }).collect::<Vec<_>>()
+            })
+        };
+        drop(reopened);
+        drop(original);
+        crate::plugins::sweep_retired();
+        std::fs::remove_dir_all(dir).unwrap();
+        eprintln!("Hosted marker-defined stereo frames: {notes:?}");
+        assert_eq!(notes, [vec![(31, 0.25, -0.5)], vec![(0, -0.375, 0.625)], vec![(0, 0.75, 0.875)]]);
+    }
+
     /// `OS_SLICER_FLP=<a.flp>;<b.flp> cargo test -p os-session corpus_slicer -- --ignored`: every Fruity Slicer channel of
     /// the projects comes back byte for byte through Lemon Slicer, and its loop is found.
     #[test]

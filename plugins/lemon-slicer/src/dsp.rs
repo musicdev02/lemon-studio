@@ -340,7 +340,7 @@ impl Engine {
                 v.grains = Some(Grains::new(v.pos, rate, len, pitch, kit.profile));
             }
             for (l, r) in left.iter_mut().zip(right.iter_mut()) {
-                if v.pos >= len - 1.0 {
+                if v.pos >= len {
                     v.pos = len;
                     break;
                 }
@@ -372,7 +372,7 @@ impl Engine {
         let ended = &mut self.ended;
         self.voices.retain(|v| {
             let len = kit.spans.get(v.slice).map_or(0.0, |sp| ((if b.to_end { frames } else { sp.next }).saturating_sub(sp.start)) as f64);
-            let done = v.pos >= len - 1.0 || v.release.is_some_and(|(n, _)| n == 0);
+            let done = v.pos >= len || v.release.is_some_and(|(n, _)| n == 0);
             if done {
                 ended.push((v.key, v.id));
             }
@@ -414,8 +414,8 @@ mod tests {
         e.note_on(Some(&k), 61, 1.0, None);
         let out = play(&mut e, &k, 250, &plain());
         assert!((out[0] - 0.1).abs() < 1e-6 && (out[10] - 0.11).abs() < 1e-6);
-        // Frames 100..300, the last one excepted (the interpolation needs the next frame): 199 output samples.
-        assert!(out[198] > 0.29 && out[199] == 0.0, "{} {}", out[198], out[199]);
+        // The frame before the next marker still belongs to this slice.
+        assert_eq!((out[199], out[200]), (0.299, 0.0));
         assert!(!e.has_voices());
         assert_eq!(e.take_ended(), vec![(61, None)]);
         // Keys without a slice are silent.
@@ -434,6 +434,31 @@ mod tests {
         e.note_on(Some(&k), 60, 1.0, None);
         let out = play(&mut e, &k, 4, &Block { cents: 1200.0, ..plain() });
         assert!((out[1] - 0.002).abs() < 1e-6 && (out[2] - 0.004).abs() < 1e-6, "an octave up reads two frames a sample");
+    }
+
+    #[test]
+    fn marker_boundaries_are_exclusive_when_resampled_reversed_or_played_to_end() {
+        let mut state = State::default();
+        state.slices = vec![Slice { flags: 1, ..Slice::at(0) }, Slice::at(2), Slice::at(3)];
+        let left = vec![0.25, 0.75, 0.625, 0.5];
+        let kit = Kit::new(Arc::new(Sample { rate: 1000, right: left.clone(), left }), &state);
+
+        let mut e = Engine::new(2000.0);
+        e.note_on(Some(&kit), 60, 1.0, Some(7));
+        assert_eq!(play(&mut e, &kit, 3, &plain()), [0.75, 0.5, 0.25]);
+        assert!(e.take_ended().is_empty());
+        assert_eq!(play(&mut e, &kit, 2, &plain()), [0.25, 0.0]);
+        assert_eq!(e.take_ended(), [(60, Some(7))]);
+
+        e.set_rate(1000.0);
+        e.note_on(Some(&kit), 61, 1.0, Some(8));
+        assert_eq!(play(&mut e, &kit, 1, &plain()), [0.625]);
+        assert_eq!(e.take_ended(), [(61, Some(8))]);
+
+        e.note_on(Some(&kit), 61, 1.0, Some(9));
+        let to_end = Block { to_end: true, ..plain() };
+        assert_eq!(play(&mut e, &kit, 3, &to_end), [0.625, 0.5, 0.0]);
+        assert_eq!(e.take_ended(), [(61, Some(9))]);
     }
 
     #[test]
