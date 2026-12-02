@@ -799,6 +799,10 @@ impl Transport {
             return Export::Done(r);
         }
         if self.shared.exporting.load(Ordering::Acquire) {
+            if self.thread.as_ref().is_some_and(std::thread::JoinHandle::is_finished) {
+                self.shared.exporting.store(false, Ordering::Release);
+                return Export::Done(Err("The audio renderer stopped".into()));
+            }
             return Export::Running(self.shared.export_permille.load(Ordering::Relaxed) as f32 / 1000.0);
         }
         Export::Idle
