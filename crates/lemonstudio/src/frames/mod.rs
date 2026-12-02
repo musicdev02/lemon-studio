@@ -27,7 +27,8 @@ mod x11;
 mod hyprland;
 #[cfg(target_os = "linux")]
 pub use x11::{
-    busy, default_position, exposed, first_position, focus_main, in_keymap, keys_down, lift_hide, lift_show, main_focused, paint_dirty, pointer, pointer_in_docked, pump, screen_to_main,
+    busy, default_position, exposed, first_position, focus_main, in_keymap, keys_down, lift_hide, lift_show,
+    main_focused, paint_dirty, pointer, pointer_in_docked, pump, row_window_at, screen_to_main,
     set_transient, stack, take_exposed, take_lift_input, unpinned, FrameWindow as NativeFrame,
 };
 
@@ -111,7 +112,7 @@ impl Frames for NativeFrames {
     fn pointer_in_docked(&self) -> bool {
         pointer_in_docked()
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn row_window_at(&self, x: i32, y: i32) -> Option<isize> {
         row_window_at(x, y)
     }

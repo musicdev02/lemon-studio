@@ -410,7 +410,7 @@ impl EditorHost {
     }
 
     /// The hosted row whose plugin window is at screen point (x, y).
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", all(target_os = "linux", plugin_windows)))]
     pub fn row_at_screen(&self, x: i32, y: i32) -> Option<usize> {
         #[cfg(not(plugin_windows))]
         return {

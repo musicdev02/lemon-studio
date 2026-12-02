@@ -634,6 +634,14 @@ impl App {
                 return;
             }
         }
+        #[cfg(all(target_os = "linux", plugin_windows))]
+        if self.state.editor_host.editor_open()
+            && let Item::Sample(path) = &item
+            && let Some(row) = self.plugin_window_under_cursor()
+            && self.sample_to_osc3(row, path)
+        {
+            return;
+        }
         let (x, y) = self.mouse;
         let win = self.top_hit(x, y).and_then(|h| h.win);
         let grid = self.pl_grid().filter(|g| g.contains(x, y) && win == Some(Win::Playlist));

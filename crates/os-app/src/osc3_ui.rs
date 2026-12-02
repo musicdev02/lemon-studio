@@ -82,6 +82,66 @@ mod tests {
         pl.hosted[&row].plugin.clone() as SharedInstrument
     }
 
+    #[cfg(all(target_os = "linux", plugin_windows))]
+    #[test]
+    fn linux_browser_drop_finds_the_trio_frame_and_undo_restores_its_shape() {
+        use crate::editor_host::test_frames::Recording;
+        use crate::plugin_window::{ChannelInfo, FrameWindow, Frames, LinkMsg};
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct HitFrame(Rc<Cell<isize>>);
+        impl Frames for HitFrame {
+            fn open(&self, _: isize, _: ChannelInfo, _: (f32, f32), _: f32, _: (i32, i32), _: bool) -> Result<FrameWindow, String> {
+                Err("test frames are opened before the drop".into())
+            }
+            fn default_position(&self, _: isize, _: f32) -> (i32, i32) { (0, 0) }
+            fn stack(&self, _: isize, _: &[isize]) {}
+            fn take_exposed(&self) -> bool { false }
+            fn take_link(&self) -> Vec<(isize, LinkMsg)> { Vec::new() }
+            fn pointer(&self) -> Option<(i32, i32)> { Some((410, 320)) }
+            fn row_window_at(&self, x: i32, y: i32) -> Option<isize> {
+                ((x, y) == (410, 320)).then(|| self.0.get())
+            }
+        }
+
+        let mut app = App::new(None);
+        app.state.session.project = crate::locked::Locked::new(crate::projects::test_project());
+        app.state.session.plugins.available = crate::plugins::builtin();
+        let first = crate::projects::add_plugin_channel(app.state.session.project.get_mut(), LEMON_TRIO);
+        let second = crate::projects::add_plugin_channel(app.state.session.project.get_mut(), LEMON_TRIO);
+        app.sync_osc3();
+        app.state.selected_channel = first;
+        let record = Recording(Default::default());
+        for (i, row) in [first, second].into_iter().enumerate() {
+            let info = ChannelInfo {
+                name: LEMON_TRIO.into(), icon: None, target: "Master".into(), enabled: true, volume: 0.8,
+                pan: 0.0, pitch_cents: 0, range: 2, track: 0, max_track: 125, misc: None,
+            };
+            let frame = record.open(1, info, (440.0, 310.0), 1.0, (190, 120), i == 1).unwrap();
+            app.state.editor_host.editors.entry(row).or_default().window = Some(frame);
+        }
+        let hit = Rc::new(Cell::new(99));
+        app.state.editor_host.frames = Box::new(HitFrame(hit.clone()));
+        assert_eq!(app.plugin_window_under_cursor(), None);
+        hit.set(2);
+        assert_eq!(app.plugin_window_under_cursor(), Some(second));
+
+        let path = std::env::temp_dir().join(format!("lemon-linux-trio-drop-{}.wav", std::process::id()));
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&path).unwrap(), 44100, &[0.5, 0.5, -0.5, -0.5, 0.25, 0.25]).unwrap();
+        let path_text = path.to_string_lossy().into_owned();
+        app.browser_drop(crate::views::browser::Item::Sample(path_text.clone()), true);
+        app.host_commands();
+        assert_eq!(app.state.session.plugins.osc3_sample(first, true), None);
+        assert_eq!(app.state.session.plugins.osc3_sample(second, true).as_deref(), Some(path_text.as_str()));
+        assert_eq!(app.state.session.history.newest_done(), Some(crate::control::command::PLUGIN_STATE));
+
+        crate::history_ui::undo(&mut app.state);
+        app.host_commands();
+        assert_eq!(app.state.session.plugins.osc3_sample(second, true), None);
+        std::fs::remove_file(path).unwrap();
+    }
+
     /// A 3x Osc channel added in the app is saved as the file's 3x Osc with its settings; the reopened project hosts it
     /// again, and a file's 3x Osc channel is hosted from its own state and written back unchanged.
     #[test]

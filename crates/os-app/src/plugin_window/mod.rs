@@ -125,7 +125,7 @@ pub trait Frames {
     fn pointer_in_docked(&self) -> bool {
         false
     }
-    /// The frame of the rack row under a screen point (macOS).
+    /// The hosted frame under a screen point (X11 or macOS).
     fn row_window_at(&self, _x: i32, _y: i32) -> Option<isize> {
         None
     }

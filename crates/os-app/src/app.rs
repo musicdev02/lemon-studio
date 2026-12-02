@@ -4903,7 +4903,7 @@ impl App {
     }
 
     /// The mouse pointer's screen position (physical px).
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", all(target_os = "linux", plugin_windows)))]
     fn pointer_on_screen(&self) -> Option<(i32, i32)> {
         #[cfg(windows)]
         {
@@ -4911,14 +4911,14 @@ impl App {
             let mut pt = POINT { x: 0, y: 0 };
             (unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) } != 0).then_some((pt.x, pt.y))
         }
-        #[cfg(all(target_os = "macos", plugin_windows))]
+        #[cfg(all(any(target_os = "macos", target_os = "linux"), plugin_windows))]
         return self.state.editor_host.frames.pointer();
         #[cfg(all(target_os = "macos", not(plugin_windows)))]
         None
     }
 
     /// The hosted key whose plugin window is under the mouse pointer (docked or detached).
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", all(target_os = "linux", plugin_windows)))]
     pub fn plugin_window_under_cursor(&self) -> Option<usize> {
         let (x, y) = self.pointer_on_screen()?;
         self.state.editor_host.row_at_screen(x, y)

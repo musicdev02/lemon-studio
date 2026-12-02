@@ -1026,6 +1026,21 @@ pub fn pointer() -> Option<(i32, i32)> {
     Some((i32::from(r.root_x), i32::from(r.root_y)))
 }
 
+/// The topmost hosted frame at a screen point, including docked editors and window-manager decorations.
+pub fn row_window_at(x: i32, y: i32) -> Option<isize> {
+    let conn = CONN.with(|c| c.borrow().clone())?;
+    let (x, y) = (i16::try_from(x).ok()?, i16::try_from(y).ok()?);
+    let mut window = conn.root;
+    while window != x11rb::NONE {
+        if conn.frames.borrow().get(&window).and_then(Weak::upgrade).is_some() {
+            return Some(window as isize);
+        }
+        // TranslateCoordinates returns the topmost mapped child at the translated point.
+        window = conn.c.translate_coordinates(conn.root, window, x, y).ok()?.reply().ok()?.child;
+    }
+    None
+}
+
 /// Whether the pointer is over a docked frame or its editor. A wheel turn there reaches the main window as well: it also
 /// comes as XInput 2 motion carrying only scroll values, which has no core form, so the frame and editors reading the
 /// wheel as buttons 4 and 5 leave it to their parent. The main window has to get it all the same (its toolkit counts
