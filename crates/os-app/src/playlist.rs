@@ -5649,17 +5649,19 @@ pub fn key(app: &mut App, key: &crate::keys::Key, ctrl: bool, alt: bool) -> bool
         app.invalidate();
         return true;
     }
+    let ctrl_only = ctrl && !alt && !shift;
+    let shift_only = shift && !ctrl && !alt;
     let cmd = match key {
         // Shift+4 and Shift+5 by the key, whatever the layout types with it (a Turkish Shift+4 is "+").
         _ if shift && !ctrl && !alt && app.shift_digit(key, 4) => Cmd::ZoomAll,
         _ if shift && !ctrl && !alt && app.shift_digit(key, 5) => Cmd::ZoomSelection,
-        Key::Character(c) if ctrl && alt && c.eq_ignore_ascii_case("c") => Cmd::Consolidate,
-        Key::Character(c) if ctrl && shift && c.eq_ignore_ascii_case("c") => Cmd::MakeUnique,
+        Key::Character(c) if ctrl && alt && !shift && c.eq_ignore_ascii_case("c") => Cmd::Consolidate,
+        Key::Character(c) if ctrl && shift && !alt && c.eq_ignore_ascii_case("c") => Cmd::MakeUnique,
         // Performance mode, also with Shift (spec: ui/playlist.md, ui/performance-mode.md §1).
         Key::Character(c) if ctrl && !alt && c.eq_ignore_ascii_case("p") => Cmd::PerfToggle,
         Key::Character(c) if ctrl && c.eq_ignore_ascii_case("a") => Cmd::SelectAll,
         Key::Character(c) if ctrl && c.eq_ignore_ascii_case("d") => Cmd::Deselect,
-        Key::Character(c) if ctrl && c.eq_ignore_ascii_case("c") => Cmd::Copy,
+        Key::Character(c) if ctrl_only && c.eq_ignore_ascii_case("c") => Cmd::Copy,
         Key::Character(c) if ctrl && c.eq_ignore_ascii_case("x") => Cmd::Cut,
         Key::Character(c) if ctrl && c.eq_ignore_ascii_case("v") => Cmd::Paste,
         Key::Character(c) if ctrl && c.eq_ignore_ascii_case("b") => Cmd::Duplicate,
@@ -5687,22 +5689,22 @@ pub fn key(app: &mut App, key: &crate::keys::Key, ctrl: bool, alt: bool) -> bool
         Key::Character(c) if !ctrl && !alt && (shift || !app.typing_on()) && PlTool::from_letter(c).is_some() => {
             Cmd::Tool(PlTool::from_letter(c).expect("checked"))
         }
-        Key::Named(NamedKey::Delete) if ctrl => Cmd::DeleteSpace,
-        Key::Named(NamedKey::Insert) if ctrl => Cmd::InsertSpace,
-        Key::Named(NamedKey::Delete) => Cmd::Delete,
+        Key::Named(NamedKey::Delete) if ctrl_only => Cmd::DeleteSpace,
+        Key::Named(NamedKey::Insert) if ctrl_only => Cmd::InsertSpace,
+        Key::Named(NamedKey::Delete) if !ctrl && !alt && !shift => Cmd::Delete,
         Key::Named(NamedKey::PageUp) => Cmd::ZoomIn,
         Key::Named(NamedKey::PageDown) => Cmd::ZoomOut,
-        Key::Named(NamedKey::ArrowLeft) if shift => Cmd::ShiftTime(-1),
-        Key::Named(NamedKey::ArrowRight) if shift => Cmd::ShiftTime(1),
-        Key::Named(NamedKey::ArrowUp) if shift => Cmd::ShiftTracks(-1),
-        Key::Named(NamedKey::ArrowDown) if shift => Cmd::ShiftTracks(1),
-        Key::Named(NamedKey::ArrowUp) if ctrl => {
+        Key::Named(NamedKey::ArrowLeft) if shift_only => Cmd::ShiftTime(-1),
+        Key::Named(NamedKey::ArrowRight) if shift_only => Cmd::ShiftTime(1),
+        Key::Named(NamedKey::ArrowUp) if shift_only => Cmd::ShiftTracks(-1),
+        Key::Named(NamedKey::ArrowDown) if shift_only => Cmd::ShiftTracks(1),
+        Key::Named(NamedKey::ArrowUp) if ctrl_only => {
             let s = &mut app.state;
             s.playlist.track = s.playlist.track.saturating_sub(1);
             app.invalidate();
             return true;
         }
-        Key::Named(NamedKey::ArrowDown) if ctrl => {
+        Key::Named(NamedKey::ArrowDown) if ctrl_only => {
             let s = &mut app.state;
             s.playlist.track = (s.playlist.track + 1).min(TRACKS - 1);
             app.invalidate();
@@ -6205,6 +6207,33 @@ mod tests {
         let mut app = App::new(None);
         app.state.session.project = crate::locked::Locked::new(crate::projects::test_project());
         app
+    }
+
+    #[test]
+    fn playlist_space_and_track_keys_leave_pattern_shortcuts_available() {
+        use crate::app::Win;
+        use crate::keys::{Key, NamedKey};
+
+        let mut app = app();
+        app.state.z = vec![Win::Playlist];
+        arr_mut(&mut app.state.session).clips.push(Clip::new(384, 384, 2, ClipSource::Pattern(1)));
+        app.state.playlist.sel = vec![0];
+
+        app.key_on(None, &Key::Named(NamedKey::Insert), true, false);
+        assert_eq!(clips(&app.state.session)[0].position, 768);
+        assert_eq!(clips(&app.state.session)[0].source, ClipSource::Pattern(1));
+        app.shift = true;
+        app.key_on(None, &Key::Named(NamedKey::ArrowDown), false, false);
+        assert_eq!(clips(&app.state.session)[0].track, 3);
+
+        // The same physical keys have separate, advertised Pattern commands with both modifiers held.
+        for named in [NamedKey::Insert, NamedKey::Delete, NamedKey::ArrowUp, NamedKey::ArrowDown] {
+            assert!(!key(&mut app, &Key::Named(named), true, false), "Ctrl+Shift+{named:?}");
+        }
+        assert!(!key(&mut app, &Key::Character("c".into()), true, true));
+        app.key_on(None, &Key::Named(NamedKey::Insert), true, false);
+        let after = clips(&app.state.session)[0];
+        assert_eq!((after.position, after.track, after.source), (768, 3, ClipSource::Pattern(2)));
     }
 
     #[test]
