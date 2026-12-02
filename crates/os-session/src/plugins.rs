@@ -2171,6 +2171,63 @@ mod slot_tests {
         assert_eq!(std::fs::read(source).unwrap(), wav);
     }
 
+    #[test]
+    fn sampler_reverb_keeps_a_quiet_sustain_loop_after_reopen() {
+        use crate::{project_io, session::Session, settings_file::SettingsStore};
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("Quiet sustain.wav");
+        let pcm: Vec<_> = (1..=32).flat_map(|frame| {
+            let value = frame as f32 / 65536.0;
+            [value, -value * 2.0]
+        }).collect();
+        let mut wav = Vec::new();
+        os_engine::wav::write_f32_stereo(&mut wav, 48000, &pcm).unwrap();
+        std::fs::write(&source, &wav).unwrap();
+
+        let settings = SettingsStore::memory();
+        let mut model = crate::projects::test_project();
+        let channel = &mut model.channels[0];
+        channel.sample_path = Some(source.to_string_lossy().into_owned());
+        channel.sound.loop_points = Some([8, 11]);
+        channel.sound.sampler_flags = Some(os_model::ChannelSound::USE_LOOP);
+        let original = sampler_state(&settings, channel);
+        let reverb = lemon_sampler::params::unit::REVERB.knob(256);
+        let edit = with_params(&original, &[("fx_reverb", serde_json::json!({ "f32": reverb }))]).unwrap();
+        store_sampler(&settings, channel, &edit);
+        assert_eq!(channel.sound.fx.reverb, 256);
+        let authored = channel.sound;
+
+        let mut saved = Session::new(model, crate::transport::Transport::new(None), SettingsStore::memory());
+        let project = dir.path().join("Quiet sustain.lemon");
+        let snapshot = saved.project.clone();
+        project_io::write_in(&mut saved, &project, snapshot, Vec::new(), project_io::WriteKind::Project, &mut |_| {}).0.unwrap();
+        let (_, reopened, _) = project_io::read(&project).unwrap();
+        let channel = &reopened.channels[0];
+        assert_eq!(channel.sound, authored);
+
+        let mut plugins = Plugins::builtins();
+        plugins.set_rate(48000);
+        let index = plugins.index_of(LEMON_SAMPLER).unwrap();
+        let state = sampler_state(&settings, channel);
+        plugins.create_with(0, index, Some(&state)).unwrap();
+        let audio = {
+            let mut player = plugins.hosted[&0].plugin.lock().unwrap();
+            let (mut left, mut right) = ([0.0; 20], [0.0; 20]);
+            player.scheduled_note_start(0, channel.misc.root, 100.0 / 128.0, 0.0, Default::default(), 1);
+            player.process(48000, &mut left, &mut right);
+            left.into_iter().zip(right).collect::<Vec<_>>()
+        };
+        drop(plugins);
+        sweep_retired();
+        eprintln!("Reopened Sampler quiet Reverb loop: {:?}", &audio[8..]);
+        let cycle = &audio[8..12];
+        assert!(cycle.iter().all(|(left, right)| *left > 0.0 && *right < 0.0));
+        assert_eq!(&audio[12..16], cycle);
+        assert_eq!(&audio[16..20], cycle);
+        assert_eq!(std::fs::read(source).unwrap(), wav);
+    }
+
     /// An instance whose holds are short is taken at once, or skipped; those with long holds wait, all of them together
     /// no longer than the budget: a project with many instances keeps its frame rate during playback.
     #[test]

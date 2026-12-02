@@ -544,7 +544,7 @@ const G7: f32 = 0.7;
 const G3: f32 = 0.3;
 
 /// The reverb: the sample becomes stereo, 22050 zero frames are appended, the wet signal is mixed in, and the quiet
-/// end is dropped again (not below the loop's end frame number, nor below 1 frame).
+/// end is dropped again while keeping the loop's inclusive end frame and at least one frame.
 fn reverb(s: &mut Sides, lp: Option<(usize, usize)>, amount: u16, kind: u16) {
     let n = s[0].len();
     for side in s.iter_mut() {
@@ -598,7 +598,7 @@ fn reverb(s: &mut Sides, lp: Option<(usize, usize)>, amount: u16, kind: u16) {
             }
         }
     }
-    let floor = lp.map_or(1, |(_, b)| b.max(1));
+    let floor = lp.map_or(1, |(_, end)| end + 1);
     let quiet = 1.0 / 512.0;
     let mut len = s[0].len();
     while len > floor && s[0][len - 1].abs() < quiet && s[1][len - 1].abs() < quiet {
@@ -856,11 +856,12 @@ mod tests {
             // Type 1's right side has its own last all-pass; type 0 treats both sides alike.
             assert_eq!(b.sample.left[2500] == b.sample.right[2500], kind == 0, "type {kind}");
         }
-        // Silence keeps one frame (not below 1), or the loop's end frame number.
+        // Silence keeps one frame, or enough frames to include the loop's last frame.
         let z = Sample { rate: 44100, left: vec![0.0; 2000], right: vec![0.0; 2000] };
         assert_eq!(build(&z, &Source::default(), &key(SampleFx { reverb: 128, ..SampleFx::default() })).sample.frames(), 1);
         let src = Source { file_loop: Some((10, 1500)), ..Source::default() };
-        assert_eq!(build(&z, &src, &key(SampleFx { reverb: 128, ..SampleFx::default() })).sample.frames(), 1500);
+        let b = build(&z, &src, &key(SampleFx { reverb: 128, ..SampleFx::default() }));
+        assert_eq!((b.sample.frames(), b.looped), (1501, Some((10, 1500))));
     }
 
     // spec "Files below 8000 Hz": converted to the output rate; the loop points move with the frames.
