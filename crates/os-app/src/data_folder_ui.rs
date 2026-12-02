@@ -115,6 +115,9 @@ impl SampleCopies {
     fn retarget_folder(s: &State, old: &Path, new: &Path) -> Self {
         let mut moved = Self::default();
         for (row, channel) in s.session.project.channels.iter().enumerate() {
+            if crate::osc3::is_osc3(channel) {
+                continue; // FolderMedia also reads custom shapes from live Trio instances.
+            }
             let hosted = s.session.plugins.sampler_path(row);
             let listed = channel.sample_path.as_deref().filter(|p| !p.is_empty())
                 .map(|p| crate::plugins::resolve_sample(&s.session.settings, p));
@@ -295,6 +298,11 @@ impl App {
         if target_now != file && std::fs::symlink_metadata(&target_now).is_ok() {
             return self.rename_refused(&target_now);
         }
+        let media = match folder_move.as_ref().map(|(old, new)| crate::project_files::FolderMedia::plan(&self.state.session, old, new)).transpose() {
+            Ok(media) => media,
+            Err(e) => return self.tell(Kind::Error, "Rename project", spans(&[e])),
+        };
+        let kind = media.as_ref().map_or(crate::project_io::WriteKind::Project, crate::project_io::WriteKind::FolderRename);
         let samples = folder_move.as_ref().map_or_else(SampleCopies::default, |(old, new)| SampleCopies::retarget_folder(&self.state, old, new));
         let moved_folder = folder_move.as_ref().map(|(_, new)| folder_text(new));
         if let Some((old, new)) = &folder_move {
@@ -309,7 +317,7 @@ impl App {
             }
             samples.write_paths(p);
         };
-        if rename_error.is_some() || !self.save_to_with(target.clone(), &mut write_paths) {
+        if rename_error.is_some() || !self.save_to_kind(target.clone(), &mut write_paths, kind) {
             let mut current = if rename_error.is_some() { file_after.clone() } else { target };
             let mut problem = match rename_error {
                 Some(e) => format!("Could not rename {} ({e})", file_after.display()),
@@ -333,6 +341,9 @@ impl App {
             put(&mut self.state, None, Some(folder));
         }
         crate::missing_ui::apply(self);
+        if let Some(media) = &media {
+            media.reload(&mut self.state.session);
+        }
         reread(&self.state);
     }
 
@@ -729,6 +740,145 @@ mod tests {
         assert!(!dir.join("After").exists());
         app.state.session.file = Some(file);
         check_rename_retry(&mut app, &dir, &first, &second);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(all(feature = "stock-drum-sampler", feature = "stock-slicer", feature = "stock-soundfont", feature = "stock-trio"))]
+    fn folder_rename_preserves_recognized_plugin_media() {
+        use lemon_drum_sampler::state::{Node, PAD, new_layer};
+
+        let dir = scratch("rename-plugin-media");
+        let old = dir.join("Before");
+        let new = dir.join("After");
+        let mut app = saved_with_folder(&dir, "Before", "lemon");
+        let assets = ["Samples/Beat.wav", "Layer.wav", "Samples/Loop.wav", "Loop.wav", "Samples/Shape.wav", "Shape.wav"];
+        let before: Vec<_> = assets.iter().enumerate().map(|(i, leaf)| {
+            let path = old.join(leaf);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let frames = vec![(i + 1) as f32 / 16.0; 1024 + 146 * i];
+            os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&path).unwrap(), 44_100, &frames).unwrap();
+            os_engine::sample::load(&path).unwrap()
+        }).collect();
+        let font = old.join("Samples/Instrument.sf2");
+        let font_bytes = b"SoundFont media fixture payload";
+        std::fs::write(&font, font_bytes).unwrap();
+        std::fs::write(old.join("Instrument.sf2"), b"Different SoundFont media fixture").unwrap();
+        let outside = dir.join("Layer.wav");
+        let outside_bytes = crate::missing_ui::tests::wav(1200);
+        std::fs::write(&outside, &outside_bytes).unwrap();
+        let unknown = vec![1, 36, 0, 42, 255, 0];
+
+        let project = app.state.session.project.get_mut();
+        let mut drums = lemon_drum_sampler::state::State::default();
+        drums.set_sample(0, old.join(assets[0]).to_str().unwrap());
+        let Node::Tree(_, layers) = drums.nodes.iter_mut().find(|n| matches!(n, Node::Tree(id, _) if *id == PAD)).unwrap() else { unreachable!() };
+        layers.push(new_layer("./Layer.wav"));
+        layers.push(new_layer(outside.to_str().unwrap()));
+        let missing = dir.join("missing/Layer.wav");
+        layers.push(new_layer(missing.to_str().unwrap()));
+        layers.push(new_layer("Z:\\missing\\Layer.wav"));
+        let drum_row = crate::projects::add_plugin_channel(project, os_session::drums::FILE_NAME);
+        project.channels[drum_row].plugin_state = Some(drums.to_bytes());
+
+        let mut slicer_rows = Vec::new();
+        let mut font_rows = Vec::new();
+        let mut trio_rows = Vec::new();
+        for (slicer_path, font_path, trio_path) in [
+            (old.join(assets[2]), font, old.join(assets[4])),
+            (PathBuf::from("./Loop.wav"), PathBuf::from("./Instrument.sf2"), PathBuf::from("./Shape.wav")),
+        ] {
+            let mut slicer = lemon_slicer::state::State::default();
+            slicer.set_path(slicer_path.to_str().unwrap());
+            let row = crate::projects::add_plugin_channel(project, os_session::slicer::FILE_NAME);
+            project.channels[row].plugin_state = Some(slicer.to_bytes());
+            slicer_rows.push(row);
+
+            let mut font = lemon_soundfont::state::State::default();
+            font.set_path(font_path.to_str().unwrap());
+            let row = crate::projects::add_plugin_channel(project, os_session::soundfont::FILE_NAME);
+            let mut raw = font.to_bytes();
+            raw.extend([0, 0x9d, 0xaf, 0x55]);
+            project.channels[row].plugin_state = Some(raw);
+            font_rows.push(row);
+
+            let row = crate::projects::add_plugin_channel(project, os_session::osc3::FILE_NAME);
+            project.channels[row].sample_path = Some(trio_path.to_str().unwrap().into());
+            trio_rows.push(row);
+        }
+        let unknown_row = crate::projects::add_plugin_channel(project, "Opaque fixture plugin");
+        project.channels[unknown_row].plugin_state = Some(unknown.clone());
+        let original = old.join("Before.lemon");
+        app.save_to(original.clone());
+        let mut app = App::new(Some(original.clone()));
+        app.state.session.plugins.available = crate::plugins::builtin();
+        app.sync_drums();
+        app.sync_osc3();
+        assert!(app.state.session.hosted_rows.contains(&drum_row));
+        assert!(app.state.session.hosted_rows.contains(&trio_rows[1]));
+        drums.set_sample(1, old.join(assets[0]).to_str().unwrap());
+        let drum_state = os_session::drums::plugin_state(&app.state.session.settings, &drums.to_bytes());
+        assert!(app.state.session.plugins.set_state(drum_row, &drum_state));
+
+        #[cfg(unix)]
+        {
+            let long = "X".repeat(240);
+            let original_bytes = std::fs::read(&original).unwrap();
+            app.rename_project("Renamed", Some(&long));
+            assert!(top_msg(&app).is_some_and(|m| m.1.contains("Slicer sample path must fit")));
+            assert_eq!(std::fs::read(&original).unwrap(), original_bytes);
+            assert!(!dir.join(long).exists());
+            assert_eq!(app.state.session.path.as_deref(), Some(original.as_path()));
+            app.state.dialogs.clear();
+        }
+
+        app.rename_project("Renamed", Some("After"));
+
+        let file = new.join("Renamed.lemon");
+        assert_eq!(app.state.session.path.as_deref(), Some(file.as_path()));
+        assert!(!app.unsaved());
+        assert_eq!(app.state.session.plugins.osc3_sample(trio_rows[1], true).as_deref(), new.join(assets[5]).to_str());
+        app.save_to(file.clone());
+        let settings = crate::settings_file::SettingsStore::memory();
+        let mut opened = crate::session::Session::new(
+            crate::projects::default_project(&settings), crate::transport::Transport::new(None), settings,
+        );
+        crate::project_io::open_headless(&mut opened, &file).unwrap();
+        let channels = &opened.project.channels;
+        let raw = |row: usize| channels[row].plugin_state.as_deref().unwrap();
+        let drums = lemon_drum_sampler::state::State::parse(raw(drum_row)).unwrap();
+        let parts = drums.pad(0).unwrap().layers;
+        assert_eq!(parts[0].path, new.join(assets[0]).to_str().unwrap());
+        assert_eq!(parts[1].path, "./Layer.wav");
+        assert_eq!(parts[2].path, outside.to_str().unwrap());
+        assert_eq!(parts[3].path, missing.to_str().unwrap());
+        assert_eq!(parts[4].path, "Z:\\missing\\Layer.wav");
+        assert_eq!(drums.pad(1).unwrap().layers[0].path, new.join(assets[0]).to_str().unwrap());
+        assert_eq!(std::fs::read(&outside).unwrap(), outside_bytes);
+        let resolve = |stored: &str| PathBuf::from(crate::plugins::resolve_sample(&opened.settings, stored));
+        let slicer_path = |row| lemon_slicer::state::State::parse(raw(row)).unwrap().path();
+        let font_path = |row| lemon_soundfont::state::State::parse(raw(row)).unwrap().path();
+        assert_eq!(slicer_path(slicer_rows[0]), new.join(assets[2]).to_str().unwrap());
+        assert_eq!(slicer_path(slicer_rows[1]), "./Loop.wav");
+        assert_eq!(font_path(font_rows[0]), new.join("Samples/Instrument.sf2").to_str().unwrap());
+        assert_eq!(font_path(font_rows[1]), "./Instrument.sf2");
+        for &row in &font_rows {
+            assert!(raw(row).ends_with(&[0, 0x9d, 0xaf, 0x55]));
+        }
+        assert_eq!(std::fs::read(resolve(&font_path(font_rows[0]))).unwrap(), font_bytes);
+        assert_eq!(std::fs::read(resolve(&font_path(font_rows[1]))).unwrap(), b"Different SoundFont media fixture");
+        let paths = [
+            parts[0].path.clone(), parts[1].path.clone(), slicer_path(slicer_rows[0]), slicer_path(slicer_rows[1]),
+            channels[trio_rows[0]].sample_path.clone().unwrap(), channels[trio_rows[1]].sample_path.clone().unwrap(),
+        ];
+        assert_eq!(paths[4], new.join(assets[4]).to_str().unwrap());
+        assert_eq!(paths[5], "./Shape.wav");
+        for (stored, expected) in paths.iter().zip(before) {
+            assert_eq!(os_engine::sample::load(&resolve(stored)).unwrap(), expected, "{stored}");
+        }
+        assert_eq!(raw(unknown_row), unknown);
+        assert!(!old.exists());
+        os_engine::sample::set_thread_search_folders(Vec::new());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

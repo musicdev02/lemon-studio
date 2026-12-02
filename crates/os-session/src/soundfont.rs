@@ -108,7 +108,7 @@ pub fn plugin_state(st: &crate::settings_file::SettingsStore, fl: &[u8]) -> Vec<
     plugin_state_with_quality(st, fl, None)
 }
 
-fn plugin_state_with_quality(st: &crate::settings_file::SettingsStore, fl: &[u8], quality: Option<u8>) -> Vec<u8> {
+pub(crate) fn plugin_state_with_quality(st: &crate::settings_file::SettingsStore, fl: &[u8], quality: Option<u8>) -> Vec<u8> {
     #[cfg(feature = "stock-soundfont")]
     {
         let stored = lemon_soundfont::params::stored_path(fl);

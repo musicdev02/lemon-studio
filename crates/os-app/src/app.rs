@@ -2054,30 +2054,27 @@ impl App {
     }
 
     pub(crate) fn save_to_with(&mut self, target: PathBuf, edit: &mut dyn FnMut(&mut os_model::Project)) -> bool {
-        if let Some(bytes) = self.write_project(target, edit) {
+        self.save_to_kind(target, edit, WriteKind::Project)
+    }
+
+    /// Saves the active project with the selected media-path policy.
+    pub(crate) fn save_to_kind(&mut self, target: PathBuf, edit: &mut dyn FnMut(&mut os_model::Project), kind: WriteKind<'_>) -> bool {
+        let (result, message) = self.write_with(&target, edit, kind);
+        self.state.message = Some(message);
+        if let Ok(bytes) = result {
+            crate::templates::remember(&target);
+            crate::recent::add(&target);
             self.size_notice(bytes);
             return true;
         }
         false
     }
 
-    /// Writes the project to `target`: the size of the file written, None when the save failed. `edit` changes what is
-    /// written (not the project), once the project's state is gathered.
-    fn write_project(&mut self, target: PathBuf, edit: &mut dyn FnMut(&mut os_model::Project)) -> Option<u64> {
-        let (result, message) = self.write_with(&target, edit, WriteKind::Project);
-        self.state.message = Some(message);
-        if result.is_ok() {
-            crate::templates::remember(&target);
-            crate::recent::add(&target);
-        }
-        result.ok()
-    }
-
     /// The interface's part of a save or copy (`project_io::write_in`): the playlist's view, its own state, the time
     /// spent and the data folder.
     // The temporary committed-note projection is not a project edit and must not mark the audition as written.
     #[allow(deprecated)]
-    fn write_with(&mut self, target: &std::path::Path, edit: &mut dyn FnMut(&mut os_model::Project), kind: WriteKind) -> (Result<u64, String>, String) {
+    fn write_with(&mut self, target: &std::path::Path, edit: &mut dyn FnMut(&mut os_model::Project), kind: WriteKind<'_>) -> (Result<u64, String>, String) {
         let s = &mut self.state;
         let mut preview = s.piano_dlg.committed_pattern(&s.session.project);
         if let Some(pattern) = &mut preview {
@@ -2104,7 +2101,7 @@ impl App {
             edit(p);
         };
         let out = crate::project_io::write_in(&mut s.session, target, before, extra, kind, &mut stamp);
-        if kind != WriteKind::Project || out.0.is_err() {
+        if !kind.is_project() || out.0.is_err() {
             kept.put(&mut s.session);
         } else {
             self.mark_saved();
@@ -2131,7 +2128,7 @@ impl App {
         self.write_copy(target, edit, WriteKind::Archive)
     }
 
-    fn write_copy(&mut self, target: PathBuf, edit: &mut dyn FnMut(&mut os_model::Project), kind: WriteKind) -> Option<Result<(), String>> {
+    fn write_copy(&mut self, target: PathBuf, edit: &mut dyn FnMut(&mut os_model::Project), kind: WriteKind<'_>) -> Option<Result<(), String>> {
         if self.state.session.loading.is_some() || self.state.session.export.is_some() {
             return None;
         }

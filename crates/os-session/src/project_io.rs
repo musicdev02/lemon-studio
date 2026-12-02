@@ -67,17 +67,24 @@ pub fn store_builtin_states(ses: &mut Session) {
 }
 
 /// The write's purpose. The ZIP packer supplies its own names for packaged media.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum WriteKind {
+#[derive(Clone, Copy)]
+pub enum WriteKind<'a> {
     Project,
+    FolderRename(&'a crate::project_files::FolderMedia),
     Copy,
     Archive,
+}
+
+impl WriteKind<'_> {
+    pub fn is_project(self) -> bool {
+        matches!(self, Self::Project | Self::FolderRename(_))
+    }
 }
 
 /// Writes the project to `target`; `before` is the project before the interface stored its part, `extra` Lemon
 /// Studio's own events (`lemon_state::events`) and `edit` the interface's change to the copy written. Returns the size
 /// written, or why not, and what the status bar says.
-pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut extra: Vec<os_flp::Event>, kind: WriteKind, edit: &mut dyn FnMut(&mut os_model::Project)) -> (Result<u64, String>, String) {
+pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut extra: Vec<os_flp::Event>, kind: WriteKind<'_>, edit: &mut dyn FnMut(&mut os_model::Project)) -> (Result<u64, String>, String) {
     store_builtin_states(ses);
     let tempo = ses.tempo();
     ses.project.write_if(|p| p.tempo.replace(tempo) != Some(tempo));
@@ -116,13 +123,14 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut
     let mut proj = ses.project.clone();
     crate::edit::rack::as_saved(&mut proj);
     crate::project_plugins::store_hosted(&mut proj, &ses.plugins);
-    let relocated = if kind == WriteKind::Archive {
-        Vec::new()
-    } else {
-        match rebase_package_media(&mut proj, &ses.settings, ses.path.as_deref(), target) {
-            Ok(relocated) => relocated,
-            Err(e) => return (Err(e.into()), format!("Save failed: {e}")),
-        }
+    let relocated = match kind {
+        WriteKind::Archive => Ok(Vec::new()),
+        WriteKind::FolderRename(media) => media.apply(&mut proj),
+        WriteKind::Project | WriteKind::Copy => rebase_package_media(&mut proj, &ses.settings, ses.path.as_deref(), target),
+    };
+    let relocated = match relocated {
+        Ok(relocated) => relocated,
+        Err(e) => return (Err(e.into()), format!("Save failed: {e}")),
     };
     edit(&mut proj);
     if let Err(e) = os_flp::project::complete_layout(&proj, &mut file) {
@@ -158,7 +166,7 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut
         })
         .and_then(|()| file.to_bytes().map_err(|e| e.to_string()))
         .and_then(|b| {
-            if kind != WriteKind::Archive {
+            if !matches!(kind, WriteKind::Archive) {
                 backup_error = crate::backup::keep_overwritten(
                     target, crate::data_folder::backup_folder_for(&ses.settings, &proj, Some(target)),
                 ).err();
@@ -174,7 +182,7 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut
         if let Some(error) = backup_error {
             message.push_str(&format!(". Could not keep the previous version ({error})"));
         }
-        if kind == WriteKind::Project {
+        if kind.is_project() {
             ses.backup.clear_recovery();
         }
         crate::history::protect_recorded_files(ses);
