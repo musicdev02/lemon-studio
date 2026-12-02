@@ -294,11 +294,42 @@ struct Session {
     shown: bool,
 }
 
+/// The committed contents behind an audible preview. Saving swaps this in before collecting file metadata.
+pub(crate) struct CommittedPattern {
+    number: u16,
+    notes: Vec<Note>,
+    controls: Vec<ControlPoint>,
+}
+
+impl CommittedPattern {
+    pub(crate) fn swap(&mut self, project: &mut os_model::Project) {
+        if let Some(pattern) = project.patterns.iter_mut().find(|p| p.number == self.number) {
+            std::mem::swap(&mut self.notes, &mut pattern.notes);
+            std::mem::swap(&mut self.controls, &mut pattern.controls);
+        }
+    }
+}
+
 fn pct(v: f32) -> i64 {
     (f64::from(v) * 100.0).round() as i64
 }
 
 impl Ui {
+    pub(crate) fn committed_pattern(&self, project: &os_model::Project) -> Option<CommittedPattern> {
+        let se = self.session.as_ref()?;
+        let pattern = project.pattern(se.pattern)?;
+        (se.shown && pattern.notes == se.last && pattern.controls == se.last_ctl).then(|| CommittedPattern {
+            number: se.pattern, notes: se.base.clone(), controls: se.base_ctl.clone(),
+        })
+    }
+
+    pub(crate) fn committed_project<'a>(&self, project: &'a os_model::Project) -> std::borrow::Cow<'a, os_model::Project> {
+        let Some(mut pattern) = self.committed_pattern(project) else { return std::borrow::Cow::Borrowed(project) };
+        let mut committed = project.clone();
+        pattern.swap(&mut committed);
+        std::borrow::Cow::Owned(committed)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn pos_of(k: Knob, f: &flam::Settings, l: &levels::Settings, c: &claw::Settings, o: &lfo::Settings, q: &quantize::Settings, ch: &chop::Settings, r: &randomize::Settings) -> f32 {
         match k {
@@ -445,6 +476,7 @@ pub fn options_menu() -> Vec<PItem> {
 /// §5).
 pub fn open(s: &mut State, tool: Tool) {
     cancel(s);
+    crate::control_ui::settle_ids(s);
     let span = limit::span(&target_notes(s));
     let riff_place = if tool == Tool::Riff { RiffPlace::of(s) } else { None };
     let d = &mut s.piano_dlg;
@@ -790,12 +822,12 @@ fn restore(s: &mut State) -> bool {
     let (base, base_ctl, sel, ch, number) = (se.base.clone(), se.base_ctl.clone(), se.base_sel.clone(), se.channel, se.pattern);
     let range = se.base_range;
     crate::edit::notes::put_pattern(&mut s.session, number, base, base_ctl);
-    if sel.is_empty() {
-        s.piano.clear_selection();
-    } else {
-        s.piano.select(number, ch, sel);
-    }
     if s.pattern() == number && piano::channel(s) == Some(ch) {
+        if sel.is_empty() {
+            s.piano.clear_selection();
+        } else {
+            s.piano.select(number, ch, sel);
+        }
         s.piano.range = range;
     }
     s.session.dirty = true;
@@ -809,8 +841,10 @@ pub fn accept(s: &mut State) -> String {
         return s.piano_dlg.properties.take().map_or("Note properties unchanged", |draft| draft.apply(s)).into();
     }
     let who = if on_events { "Event editor" } else { "Piano roll" };
-    // Accept applies what was previewed: after a switch to another pattern, the previewed one only gets its notes back.
-    let here = s.piano_dlg.session.as_ref().is_some_and(|se| se.pattern == s.pattern());
+    // Accept applies to the preview's pattern and channel. A switch only restores the original notes.
+    let here = s.piano_dlg.session.as_ref().is_some_and(|se| {
+        se.pattern == s.pattern() && (on_events || piano::channel(s) == Some(se.channel))
+    });
     if !restore(s) || !here {
         s.piano_dlg.session = None;
         return format!("{who}: nothing to change");

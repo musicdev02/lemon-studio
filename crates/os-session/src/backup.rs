@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -133,7 +134,12 @@ pub fn rearm(b: &mut Backup, now: Instant) {
 
 /// Whether the project changed since it was last backed up; `unsaved`: since it was last saved (or opened, or made).
 pub fn changed_since(ses: &crate::session::Session, unsaved: bool) -> bool {
-    unsaved && ses.backup.last.as_ref().is_none_or(|(p, t)| *p != ses.project || *t != ses.tempo())
+    changed_since_project(ses, unsaved, &ses.project)
+}
+
+/// Compares the project that will be backed up, which can omit an interface's audible preview.
+pub fn changed_since_project(ses: &crate::session::Session, unsaved: bool, project: &Project) -> bool {
+    unsaved && ses.backup.last.as_ref().is_none_or(|(p, t)| p != project || *t != ses.tempo())
 }
 
 /// Where a backup named for local time `t` goes (`place`).

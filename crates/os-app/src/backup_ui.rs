@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -37,20 +38,25 @@ impl App {
 
     /// Whether the project changed since it was last backed up, and since it was last saved (or opened, or created).
     pub fn changed_since_backup(&self) -> bool {
-        changed_since(&self.state.session, self.unsaved())
+        let s = &self.state;
+        let project = s.piano_dlg.committed_project(&s.session.project);
+        changed_since_project(&s.session, self.unsaved_project(&project), &project)
     }
 
     /// Writes a backup of the project as it is now, named for local time `t`, then deletes its oldest autosaves beyond
     /// Maximum (`prefs::BACKUP_MAXIMUM`). Returns the file (one already written in the same minute is not
     /// overwritten); None while the project cannot be written now.
     pub fn write_backup(&mut self, t: NaiveDateTime) -> Option<Result<PathBuf, String>> {
-        let (target, snap) = match place(&self.state.session, t) {
+        let (target, mut snap) = match place(&self.state.session, t) {
             Ok(Place::Write(target, snap)) => (target, snap),
             Ok(Place::Done(target)) => return Some(Ok(target)),
             Err(e) => return Some(Err(e)),
         };
         let done = self.save_copy(target.clone())?;
         if done.is_ok() {
+            if let Some(mut pattern) = self.state.piano_dlg.committed_pattern(&snap.0) {
+                pattern.swap(&mut snap.0);
+            }
             wrote(&mut self.state.session, &target, snap);
         }
         Some(done.map(|()| target))

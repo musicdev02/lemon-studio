@@ -2006,7 +2006,6 @@ impl App {
         if result.is_ok() {
             crate::templates::remember(&target);
             crate::recent::add(&target);
-            self.mark_saved();
         }
         result.ok()
     }
@@ -2014,6 +2013,11 @@ impl App {
     /// The interface's part of a save (`project_io::write_in`) or, with `copy`, of a copy (`project_io::copy_in`): what
     /// it stores into the project and the file (the playlist's view, its own state, the time spent, the data folder).
     fn write_with(&mut self, target: &std::path::Path, edit: &mut dyn FnMut(&mut os_model::Project), copy: bool) -> (Result<u64, String>, String) {
+        let s = &mut self.state;
+        let mut preview = s.piano_dlg.committed_pattern(&s.session.project);
+        if let Some(pattern) = &mut preview {
+            s.session.project.write_if(|p| { pattern.swap(p); false });
+        }
         let kept = copy.then(|| crate::project_io::Kept::of(&self.state.session));
         // A file saved over is kept as an "overwritten on" backup (spec: ui/settings-choices.md "Backup files").
         crate::backup::keep_overwritten(target, crate::data_folder::backup_folder(&self.state.session, Some(target)));
@@ -2039,6 +2043,11 @@ impl App {
         let out = crate::project_io::write_in(&mut s.session, target, before, extra, &mut stamp);
         if let Some(k) = kept {
             k.put(&mut s.session);
+        } else if out.0.is_ok() {
+            self.mark_saved();
+        }
+        if let Some(pattern) = &mut preview {
+            self.state.session.project.write_if(|p| { pattern.swap(p); false });
         }
         out
     }
@@ -2068,7 +2077,12 @@ impl App {
 
     /// Whether the project changed since it was last opened, saved or created, a hosted plugin's settings included.
     pub fn unsaved(&self) -> bool {
-        !same_as_saved(&self.state.session.saved.0, &self.state.session.project)
+        let project = self.state.piano_dlg.committed_project(&self.state.session.project);
+        self.unsaved_project(&project)
+    }
+
+    pub(crate) fn unsaved_project(&self, project: &os_model::Project) -> bool {
+        !same_as_saved(&self.state.session.saved.0, project)
             || self.state.session.saved.1 != self.state.tempo()
             || self.state.session.saved.2 != crate::lemon_state_ui::saved_form(&self.state, &self.state.session.plugins)
             || self.state.session.plugin_edited
@@ -17026,6 +17040,135 @@ mod tests {
         assert_eq!(draft(&app), first);
         app.undo_key(false);
         assert_eq!(piano::notes(&app.state.session), [original]);
+    }
+
+    #[test]
+    fn piano_phrasing_preview_and_apply_stay_on_the_selected_channel() {
+        use crate::piano_dlg::{Act, Tool as Dialog};
+        use crate::piano_tools::NCmd;
+        use crate::playlist::{self as pl, Cmd};
+        use os_model::{Clip, ClipSource};
+
+        let (mut app, mut canvas) = piano_with_note(100);
+        let pattern = app.state.pattern();
+        let ch = piano::channel(&app.state).unwrap();
+        let other_row = 0;
+        let other_ch = app.state.session.project.channels[other_row].index;
+        let selected = Note { key: 60, length: 48, ..Note::step(ch, 0) };
+        let untouched = Note { key: 62, length: 48, ..Note::step(ch, 96) };
+        let other = Note { key: 71, length: 48, ..Note::step(other_ch, 48) };
+        piano::pattern_mut(&mut app.state.session).notes = vec![selected, other, untouched];
+        pl::arr_mut(&mut app.state.session).clips = vec![Clip::new(384, 384, 0, ClipSource::Pattern(pattern))];
+        crate::history::settle(&mut app.state.session);
+        app.mark_saved();
+        app.state.piano.select(pattern, ch, vec![0]);
+        let rows = |app: &App| piano::notes(&app.state.session).iter().map(|n| (*n, n.id.0)).collect::<Vec<_>>();
+        let base = rows(&app);
+        let clips = pl::clips(&app.state.session).to_vec();
+        let history = app.state.session.history.done;
+        let run = |app: &mut App, cmd| pl::run(app, Cmd::Piano(cmd));
+        let accept = |app: &mut App, canvas: &mut Canvas| {
+            frame(app, canvas, None);
+            let button = hit_rect(app, &Action::PianoDlg(Act::Accept));
+            click(app, canvas, button);
+        };
+        for tool in [Dialog::Riff, Dialog::Articulate] {
+            run(&mut app, NCmd::Dialog(tool));
+            assert_ne!(rows(&app), base, "the preview updates playback");
+            assert_eq!(pl::clips(&app.state.session), clips);
+            assert_eq!(app.state.session.history.done, history);
+            app.act(Action::CloseWin(Win::PianoDlg));
+            assert_eq!(rows(&app), base);
+            assert_eq!(app.state.piano.selection(pattern, Some(ch)), [0]);
+            assert!(!app.unsaved());
+
+            run(&mut app, NCmd::Dialog(tool));
+            accept(&mut app, &mut canvas);
+            assert_eq!(app.state.session.history.done, history + 1);
+            assert_ne!(rows(&app), base);
+            for &note in &base[1..] {
+                assert!(rows(&app).contains(&note), "unrelated note and ID survive {tool:?}");
+            }
+            assert_eq!(pl::clips(&app.state.session), clips);
+            app.undo_key(false);
+            assert_eq!(rows(&app), base);
+            app.state.piano.select(pattern, ch, vec![0]);
+        }
+
+        run(&mut app, NCmd::Dialog(Dialog::Articulate));
+        app.act(Action::RackSelect(other_row));
+        assert_eq!(piano::channel(&app.state), Some(other_ch));
+        accept(&mut app, &mut canvas);
+        assert_eq!(rows(&app), base, "Accept cannot transfer a preview to another channel");
+        assert_eq!(app.state.session.history.done, history);
+        assert!(app.state.piano.selection(pattern, Some(other_ch)).is_empty());
+
+        for cmd in [NCmd::ScaleRoot(2), NCmd::Scale(crate::chords::FIRST_SCALE), NCmd::Stamp(1)] {
+            run(&mut app, cmd);
+        }
+        frame(&mut app, &mut canvas, None);
+        let geom = app.piano_geom().unwrap();
+        let root = geom.key_at(500.0) as u16;
+        app.mouse_move(800.0, 500.0);
+        app.mouse_down();
+        app.mouse_up();
+        let notes = piano::notes(&app.state.session);
+        let stamped = app.state.piano.selection(pattern, Some(other_ch));
+        assert_eq!(stamped.iter().map(|&i| (notes[i].channel, notes[i].key)).collect::<Vec<_>>(),
+            [(other_ch, root), (other_ch, root + 4), (other_ch, root + 7)]);
+        assert_eq!((app.state.piano.scale_root, app.state.piano.scale), (2, crate::chords::FIRST_SCALE));
+        assert_eq!(pl::clips(&app.state.session), clips);
+    }
+
+    #[test]
+    fn piano_phrasing_saves_and_backups_exclude_the_live_preview() {
+        use crate::piano_dlg::{Act, Tool as Dialog};
+        use crate::piano_tools::NCmd;
+        use crate::playlist::{self as pl, Cmd};
+        use os_model::{Clip, ClipSource};
+
+        let (mut app, _) = piano_with_note(100);
+        let pattern = app.state.pattern();
+        pl::arr_mut(&mut app.state.session).clips = vec![Clip::new(384, 384, 0, ClipSource::Pattern(pattern))];
+        app.mark_saved();
+        let original = piano::notes(&app.state.session)[0];
+        app.state.piano.select(pattern, original.channel, vec![0]);
+        let dir = std::env::temp_dir().join(format!("lemon-phrasing-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::backup::TEST_DIR.with(|d| *d.borrow_mut() = Some(dir.clone()));
+        for (i, tool) in [Dialog::Riff, Dialog::Articulate].into_iter().enumerate() {
+            pl::run(&mut app, Cmd::Piano(NCmd::Dialog(tool)));
+            let preview = piano::notes(&app.state.session).to_vec();
+            assert_ne!(preview, [original]);
+            let save = dir.join(format!("project-{i}.lemon"));
+            app.save_to(save.clone());
+            assert!(!app.unsaved());
+            let tempo = app.state.tempo();
+            app.state.set_tempo(tempo + 4.0 + i as f64);
+            assert!(app.changed_since_backup());
+            let now = chrono::NaiveDate::from_ymd_opt(2026, 12, 2).unwrap().and_hms_opt(14, 0, 0).unwrap();
+            let copy = app.write_backup(now).unwrap().unwrap();
+            assert!(!app.changed_since_backup());
+            app.state.set_tempo(tempo);
+            assert_eq!(piano::notes(&app.state.session), preview);
+            for path in [save, copy] {
+                let mut reopened = App::new(None);
+                reopened.open(path.clone());
+                std::fs::remove_file(path).unwrap();
+                reopened.state.set_pattern(pattern);
+                assert_eq!(piano::notes(&reopened.state.session), [original], "the saved project contains the committed note");
+                assert_eq!(piano::notes(&reopened.state.session)[0].id.0, original.id.0);
+            }
+            assert!(!app.unsaved());
+            app.act(Action::PianoDlg(Act::Accept));
+            assert_eq!(piano::notes(&app.state.session), preview);
+            assert!(app.unsaved());
+            app.undo_key(false);
+            assert_eq!(piano::notes(&app.state.session), [original]);
+            app.state.piano.select(pattern, original.channel, vec![0]);
+        }
+        crate::backup::TEST_DIR.with(|d| *d.borrow_mut() = None);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A clicked note sounds at its own velocity, and keeps it when dragged to other keys (issue #384).
