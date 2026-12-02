@@ -151,6 +151,8 @@ pub struct Shared {
     sounding: Mutex<Vec<(u16, u16)>>,
     /// The last samples that left the stream that plays, for the toolbar monitor and meter.
     tap: Mutex<Tap>,
+    #[cfg(test)]
+    inline_feeder: AtomicBool,
     /// The playback's last block: how the position moves through it while the device plays it (`Transport::tick`).
     pace: Mutex<Option<Pace>>,
     /// Peaks per mixer track (L, R) since the mixer meters last read them (`TrackPeaks`).
@@ -1791,6 +1793,7 @@ impl Drop for Transport {
 }
 
 /// A stream's feeder thread: woken by the device callback after each block; stopped and joined when dropped.
+#[derive(Default)]
 struct FeedThread {
     stop: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -3166,8 +3169,17 @@ impl Stream {
         let slot = Arc::new(Mutex::new(Slot { engine: None, generation: None, epoch: 0, fade_in: false, reset: 0 }));
         let mut feeder = Feeder::new(slot.clone(), queue.clone(), shared.clone(), ctl.clone(), rate, inst.clone());
         feeder.meters = !preview;
-        let feed = FeedThread::spawn(feeder);
         let mut r = Renderer::new(queue, ctl.clone(), shared.clone(), rate);
+        #[cfg(test)]
+        let inline = !preview && shared.inline_feeder.load(Ordering::Relaxed);
+        #[cfg(not(test))]
+        let inline = false;
+        let feed = if inline {
+            r.inline = Some(feeder);
+            FeedThread::default()
+        } else {
+            FeedThread::spawn(feeder)
+        };
         r.tap = !preview;
         r.wake = feed.thread();
         r.gain = 0.0;
@@ -3306,8 +3318,14 @@ impl Renderer {
     /// Renders one block (see `render_block`) and copies it to the monitor tap, unless it played nothing.
     fn render(&mut self, stereo: &mut [f32]) {
         let played = self.render_block(stereo);
-        if self.tap && played {
-            if let Ok(mut t) = self.shared.tap.try_lock() {
+        // The inline transport fixture checks every output frame, including wholly silent callbacks.
+        #[cfg(test)]
+        let capture_all = self.shared.inline_feeder.load(Ordering::Relaxed);
+        #[cfg(not(test))]
+        let capture_all = false;
+        if self.tap && (played || capture_all) {
+            let tap = if capture_all { self.shared.tap.lock().ok() } else { self.shared.tap.try_lock().ok() };
+            if let Some(mut t) = tap {
                 t.push(stereo, self.queue.w, crate::device::blocks(), Instant::now(), self.shared.sample_rate.load(Ordering::Relaxed));
             }
         }
@@ -4921,6 +4939,9 @@ mod tests {
         let (keys, resets) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
         let inst = Arc::new(Mutex::new(Releaser { level: 0.0, on: false, keys: keys.clone(), resets: resets.clone() }));
         let t = Transport::new(None);
+        // Keep the real Stop command, stream and renderer, with the feeder driven by the device's callback so OS
+        // scheduling of two normal-priority threads cannot add a gap unrelated to the Stop transition.
+        t.shared.inline_feeder.store(true, Ordering::Relaxed);
         t.settings().set_check(&RESET_PLUGINS_ON_TRANSPORT, false);
         t.set_instruments(vec![(0, inst.clone() as SharedInstrument)]);
         // An editor is open: the live engine would take the instruments over whenever nothing holds the stream.
@@ -4928,18 +4949,22 @@ mod tests {
         t.play(&project, PlayMode::Pattern(1), 0.0);
         wait_for(|| t.peaks().0 > 0.05);
         let before = resets.load(Ordering::Relaxed);
-        crate::device::sim::capture_audio(true);
+        let start = t.shared.tap.lock().unwrap().total;
         t.stop();
-        std::thread::sleep(Duration::from_millis(400));
-        let heard = crate::device::sim::take_audio();
-        crate::device::sim::capture_audio(false);
-        // From the release's start: every frame sounds, and none jumps (it only falls, a little at a time).
-        let left: Vec<f32> = heard.chunks_exact(2).map(|f| f[0]).collect();
-        let from = left.iter().position(|&v| v > 0.0 && v < 0.29).expect("the release");
-        let rest = &left[from..left.len() - 256];
-        assert!(rest.iter().all(|&v| v > 0.0), "no silent frame while it rings");
-        let jump = rest.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+        let end = start + 19_200; // 400 ms of actual device callback output at 48 kHz.
+        wait_for(|| t.shared.tap.lock().unwrap().total >= end);
+        let left: Vec<f32> = {
+            let tap = t.shared.tap.lock().unwrap();
+            assert!(tap.total >= end && tap.total - start <= TAP_FRAMES as u64, "the full output span");
+            (start..end).map(|f| tap.l[f as usize % TAP_FRAMES]).collect()
+        };
+        assert!(left.iter().all(|&v| v > 0.0), "no silent frame after Stop");
+        let jump = left.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
         assert!(jump < 1e-3, "no fade or gap: a jump of {jump}");
+        let release = left.windows(2).position(|w| w[0] - w[1] > 1e-5).expect("the release");
+        assert!(release < 4_800, "notes are released within 100 ms of Stop");
+        let decay = 0.5f32.powf(1.0 / 2400.0);
+        assert!(left[release..].windows(2).all(|w| (w[1] - w[0] * decay).abs() < 1e-6), "the tail follows the instrument's release without a stream fade");
         // A key typed now plays on the stopped playback; held, the plugins are not reset, however long it is quiet.
         let k0 = keys.load(Ordering::Relaxed);
         std::thread::sleep(Duration::from_millis(3000));
