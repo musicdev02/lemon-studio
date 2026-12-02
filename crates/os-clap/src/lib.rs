@@ -1633,8 +1633,13 @@ impl Plugin {
 
     /// Restores a saved state (UI thread).
     pub fn load_state(&mut self, data: &[u8]) -> bool {
-        if self.state.is_null() {
-            return false;
+        let Some(load) = unsafe { self.state.as_ref() }.and_then(|state| state.load) else { return false };
+        // Let the processor accept earlier editor edits before the newer preset replaces them. Requests made
+        // during load belong to the new state, so consume the pending request only before calling load.
+        if unsafe { self.params.as_ref() }.is_some_and(|params| params.flush.is_some())
+            && self.host_data.flush.swap(false, Ordering::AcqRel)
+        {
+            self.flush_params();
         }
         struct Reader<'a>(&'a [u8], usize);
         unsafe extern "C" fn read(s: *const clap_istream, buf: *mut c_void, size: u64) -> i64 {
@@ -1668,7 +1673,7 @@ impl Plugin {
         };
         let mut r = Reader(data, 0);
         let stream = clap_istream { ctx: &mut r as *mut Reader as *mut c_void, read: Some(read) };
-        let restored = unsafe { (*self.state).load.is_some_and(|f| f(self.plugin, &stream)) };
+        let restored = unsafe { load(self.plugin, &stream) };
         if restored {
             // The restored state supersedes pending edits and reports from before the load. Keep gesture boundaries
             // so the UI can close an open edit, and leave scheduled timeline automation in its own queue.
@@ -3079,16 +3084,20 @@ mod tests {
         assert_eq!(render(&mut *plugin, 64), (0.125, -0.0625));
     }
 
-    #[test]
-    fn a_clap_save_includes_edits_requested_by_its_native_editor() {
-        use os_engine::HostedEffect as _;
-        use os_host::{ParamEvent, Plugin as _};
-        let lib = if let Some(path) = std::env::var_os("OS_CLAP_EDITOR_FLUSH_FIXTURE") {
+    fn editor_flush_fixture() -> Arc<Library> {
+        if let Some(path) = std::env::var_os("OS_CLAP_EDITOR_FLUSH_FIXTURE") {
             Library::load(Path::new(&path)).unwrap()
         } else {
             let entry = (&multi_mock::ENTRY as *const clap_plugin_entry).cast();
             unsafe { Library::from_entry(entry, Path::new("Editor Flush Test.clap")) }.unwrap()
-        };
+        }
+    }
+
+    #[test]
+    fn a_clap_save_includes_edits_requested_by_its_native_editor() {
+        use os_engine::HostedEffect as _;
+        use os_host::{ParamEvent, Plugin as _};
+        let lib = editor_flush_fixture();
         let id = multi_mock::ERROR_ID.to_str().unwrap();
         let mut plugin = Plugin::new(&lib, id).unwrap();
         assert!(plugin.activate(48_000));
@@ -3121,6 +3130,52 @@ mod tests {
         assert_eq!(plugin.take_param_events(), expected(0.25));
         plugin.idle();
         assert!(plugin.take_param_events().is_empty());
+    }
+
+    #[test]
+    fn a_clap_preset_takes_priority_over_an_earlier_pending_editor_flush() {
+        use os_engine::HostedEffect as _;
+        use os_host::{ParamEvent, Plugin as _};
+        let lib = editor_flush_fixture();
+        let id = multi_mock::ERROR_ID.to_str().unwrap();
+        let gain = multi_mock::GAIN;
+        let parent = std::ptr::dangling_mut::<u8>().cast();
+        let instance = || {
+            let mut p = Plugin::new(&lib, id).unwrap();
+            assert!(p.activate(48_000));
+            p
+        };
+        let mut preset = instance();
+        assert!(preset.set_param(gain, 0.375));
+        let state = preset.save_state_now().unwrap();
+        let render = |p: &mut Plugin| {
+            let (mut left, mut right) = ([0.25; 64], [-0.125; 64]);
+            p.process_fx(48_000, &mut left, &mut right);
+            (left[0], right[63])
+        };
+
+        let mut plugin = instance();
+        assert!(plugin.open_editor(parent, 1.0).is_ok());
+        assert!(plugin.host_data.flush.load(Ordering::Acquire) && plugin.param_queue.is_empty());
+        assert!(plugin.load_state(&state));
+        plugin.idle();
+        let audio = render(&mut plugin);
+        let edits = plugin.take_param_events();
+        eprintln!("CLAP audio after loading the newer preset, before user edits {audio:?}, native gestures {edits:?}");
+        assert_eq!(audio, (0.1875, -0.09375));
+        assert_eq!(edits, [ParamEvent::Begin(gain), ParamEvent::End(gain)]);
+
+        plugin.close_editor();
+        plugin.idle();
+        assert_eq!(render(&mut plugin), (0.125, -0.0625));
+        assert_eq!(plugin.take_param_events(), [ParamEvent::Begin(gain), ParamEvent::Value(gain, 0.25), ParamEvent::End(gain)]);
+
+        let mut refused = instance();
+        assert!(refused.open_editor(parent, 1.0).is_ok());
+        assert!(!refused.load_state(b"truncated"));
+        refused.idle();
+        assert_eq!(render(&mut refused), (0.375, -0.1875));
+        assert_eq!(refused.take_param_events(), [ParamEvent::Begin(gain), ParamEvent::Value(gain, 0.75), ParamEvent::End(gain)]);
     }
 
     #[test]
