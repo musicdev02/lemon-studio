@@ -120,8 +120,8 @@ impl Kaiser {
 /// The classic mode's pitch-up kernel: a sinc at the output's Nyquist under a Hann window 32 source frames each side.
 const HANN_HALF: f64 = 32.0;
 
-fn interpolation_tail(mode: Mode, quality: Quality, step: f64) -> f64 {
-    if (step - 1.0).abs() > 1e-9 {
+fn interpolation_tail(mode: Mode, quality: Quality, step: f64, transposed: bool) -> f64 {
+    if transposed {
         if let Some(half) = quality.hann_half() {
             return half;
         }
@@ -649,7 +649,7 @@ impl Voice {
 
     fn interpolate(&self, step: f64, quality: Quality) -> f64 {
         let p = self.pos;
-        let transposed = (step - 1.0).abs() > 1e-9;
+        let transposed = self.transposed(step);
         if let Some(half) = quality.hann_half().filter(|_| transposed) {
             return self.hann(step, half);
         }
@@ -674,6 +674,10 @@ impl Voice {
                 acc
             }
         }
+    }
+
+    fn transposed(&self, step: f64) -> bool {
+        (step - self.inc).abs() > self.inc * 1e-9
     }
 
     /// Windowed-sinc interpolation, with a low-pass at the output's Nyquist when pitching up.
@@ -773,7 +777,7 @@ impl Voice {
                 while self.pos >= self.loop_end as f64 {
                     self.pos -= len;
                 }
-            } else if self.pos >= self.end as f64 + interpolation_tail(self.mode, quality, step) {
+            } else if self.pos >= self.end as f64 + interpolation_tail(self.mode, quality, step, self.transposed(step)) {
                 return false;
             }
         }
@@ -1064,6 +1068,13 @@ mod tests {
         let classic_up = Quality::ALL.map(|quality| voice.interpolate(1.7, quality));
         for (i, value) in classic_up.iter().enumerate() {
             assert!(!classic_up[..i].contains(value));
+        }
+
+        voice.inc = 0.5;
+        voice.pos = 2047.25;
+        let converted = voice.interpolate(0.5, Quality::Standard);
+        for quality in Quality::ALL {
+            assert_eq!(voice.interpolate(0.5, quality), converted, "the host sample rate does not transpose the note");
         }
     }
 
