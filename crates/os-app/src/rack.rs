@@ -2733,7 +2733,7 @@ impl GraphStroke {
         let point = (step, value);
         let first = *self.first.get_or_insert(point);
         let previous = self.last.replace(point).unwrap_or(point);
-        let (row, _, tab) = self.target;
+        let (row, number, tab) = self.target;
         let ps = per_step(&s.session);
         let channel = ch_id(s, row)?;
         let notes = row_notes(&s.session, row);
@@ -2791,7 +2791,36 @@ impl GraphStroke {
                 Tab::Rep => "Graph editor change repeat",
             };
             let set = move |_: &State, pattern| vec![Command::SetNotes { pattern, channel: Some(channel), notes: edited.iter().map(|n| crate::control::command::NoteIn::of(n, channel)).collect() }];
-            if let Some(e) = on_pattern(s, name, Some(crate::history::Run::Graph), false, set) {
+            let run = crate::history::Run::Graph;
+            let refit = tab == Tab::Shift && s.session.project.pattern(number).is_some_and(|p| p.length.is_none_or(|l| l == 0))
+                && !s.session.project.arrangements.is_empty();
+            let old = refit.then(|| s.session.project.pattern_length(number)).filter(|&old| {
+                s.session.project.arrangements.iter().flat_map(|a| &a.clips).any(|c|
+                    c.source == os_model::ClipSource::Pattern(number) && c.window.is_none() && c.length == old)
+            });
+            let error = if let Some(old) = old {
+                use crate::control::command::{Region, Taken};
+                let pattern = shown_id(s)?;
+                let before = if s.session.history.joins(run) {
+                    None
+                } else {
+                    crate::history::settle(&mut s.session);
+                    Taken::of(&s.session, Region::Project)
+                };
+                let commands = set(s, pattern);
+                crate::control_ui::run(s, commands).map(|_| {
+                    if s.session.project.pattern_length(number) != old {
+                        crate::edit::playlist::refit_pattern_clips(&mut s.session, number, old);
+                    }
+                    if let Some(before) = before {
+                        crate::control::record_edit(&mut s.session, name, before);
+                        s.session.history.set_run(run);
+                    }
+                }).err()
+            } else {
+                on_pattern(s, name, Some(run), false, set)
+            };
+            if let Some(e) = error {
                 s.message = Some(e);
             }
         }
@@ -3989,6 +4018,56 @@ mod tests {
         assert_eq!(n.position / 24, 4, "time shift stays inside its step");
         assert_eq!(Tab::Vel.text(&Note::step(0, 0), 24), "Velocity 78%");
         assert_eq!(key_name(60), "C5");
+    }
+
+    #[test]
+    fn step_graph_shift_refits_uncut_clips_through_one_undo() {
+        use os_model::{Clip, ClipSource, TimeMarker};
+
+        let mut app = App::new(None);
+        let s = &mut app.state;
+        s.selected_channel = 0;
+        s.rack.graph_tab = Tab::Shift;
+        let pattern = s.pattern();
+        let index = s.session.project.channels[0].index;
+        let step = per_step(&s.session);
+        let boundary = step * 2 + step / 2;
+        let pat = crate::edit::patterns::pat_mut(&mut s.session, pattern);
+        pat.notes = vec![Note::step(index, 2 * step)];
+        pat.markers = vec![TimeMarker { kind: TimeMarker::SIGNATURE, numerator: 7, denominator: 8, ..TimeMarker::new(boundary, "7/8") }];
+        let source = ClipSource::Pattern(pattern);
+        let cut = Clip { window: Some((12.0, 36.0)), ..Clip::new(500, 24, 0, source) };
+        crate::edit::playlist::arr_mut(&mut s.session).clips = vec![Clip::new(240, boundary, 0, source), cut];
+        let shape = |p: &Project| (
+            p.pattern(pattern).unwrap().notes[0].position,
+            p.arrangement().unwrap().clips[0].length,
+            p.arrangement().unwrap().clips[1],
+        );
+        let initial = (2 * step, boundary, cut);
+        let edited = (3 * step - 1, boundary + 14 * step, cut);
+        assert_eq!(s.session.project.pattern_length(pattern), boundary);
+        assert_eq!(shape(&s.session.project), initial);
+        let count = s.session.history.done();
+
+        let mut ramp = GraphStroke::start(s, true, false, false);
+        ramp.set(s, (2, 0.25));
+        assert_eq!(s.session.project.pattern_length(pattern), boundary);
+        ramp.set(s, (2, 1.0));
+        crate::history::settle(&mut s.session);
+        assert_eq!(s.session.history.done(), count + 1);
+        assert_eq!(shape(&s.session.project), edited);
+        assert!(crate::history_ui::undo(s).is_some());
+        assert_eq!(shape(&s.session.project), initial);
+        assert!(crate::history_ui::redo(s).is_some());
+        assert_eq!(shape(&s.session.project), edited);
+
+        let path = std::env::temp_dir().join(format!("lemon-graph-refit-{}.lemon", std::process::id()));
+        app.save_copy(path.clone()).unwrap().unwrap();
+        let (_, reopened, _) = crate::project_io::read(&path).unwrap();
+        let _ = std::fs::remove_file(path);
+        let (position, length, windowed) = shape(&reopened);
+        assert_eq!((position, length), (edited.0, edited.1));
+        assert_eq!((windowed.position, windowed.length, windowed.window), (cut.position, cut.length, cut.window));
     }
 
     /// "Restore previous state after solo" (spec: ui/settings-choices.md "Miscellaneous"), as measured in the channel
