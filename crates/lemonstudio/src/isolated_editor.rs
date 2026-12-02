@@ -79,6 +79,7 @@ fn editor(args: &mut impl Iterator<Item = OsString>) -> Result<(), String> {
         None
     };
 
+    os_clap::set_main_thread();
     let library = os_session::plugins::load_file(&path, format)?;
     let plugin = library.create(&id)?;
     let name = plugin.lock().map_err(|e| e.to_string())?.desc().name.clone();

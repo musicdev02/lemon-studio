@@ -516,6 +516,26 @@ static HOST_VOICE_INFO: clap_host_voice_info = clap_host_voice_info { changed: S
 /// `set_main_thread` named, or, before that, any thread that is not an audio thread.
 static HOST_THREAD_CHECK: clap_host_thread_check = clap_host_thread_check { is_main_thread: Some(host_is_main_thread), is_audio_thread: Some(host_is_audio_thread) };
 static MAIN_THREAD: std::sync::OnceLock<std::thread::ThreadId> = std::sync::OnceLock::new();
+thread_local! {
+    static AUDIO_CALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// An exclusive host call can serve as CLAP's symbolic audio thread, including on the main OS thread.
+/// The Unix fault guard resets this role if a plugin fault skips the scope's destructor.
+struct AudioCallback(bool);
+
+impl AudioCallback {
+    fn enter() -> Self {
+        Self(AUDIO_CALLBACK.replace(true))
+    }
+}
+
+impl Drop for AudioCallback {
+    fn drop(&mut self) {
+        AUDIO_CALLBACK.set(self.0);
+    }
+}
+
 /// Names the calling thread the main thread (the app's UI thread) for plugins that ask.
 pub fn set_main_thread() {
     let _ = MAIN_THREAD.set(std::thread::current().id());
@@ -527,7 +547,7 @@ unsafe extern "C" fn host_is_main_thread(_host: *const clap_host) -> bool {
     }
 }
 unsafe extern "C" fn host_is_audio_thread(_host: *const clap_host) -> bool {
-    os_engine::parallel::on_audio_thread()
+    os_engine::parallel::on_audio_thread() || AUDIO_CALLBACK.get()
 }
 unsafe extern "C" fn host_voice_info_changed(host: *const clap_host) {
     let Some(d) = (unsafe { host_data(host) }) else { return };
@@ -926,6 +946,11 @@ impl Plugin {
     /// [`Plugin::new`] for an instance called under `guard` ([`Library::create`]): the run loop's callbacks into it
     /// run under the same guard (Linux).
     fn with_guard(lib: &Arc<Library>, id: &str, guard: Arc<os_host::guard::Module>) -> Result<Plugin, String> {
+        #[cfg(unix)]
+        {
+            static RESET: std::sync::Once = std::sync::Once::new();
+            RESET.call_once(|| os_host::guard::after_crash(|| AUDIO_CALLBACK.set(false)));
+        }
         #[cfg(not(all(unix, not(target_os = "macos"))))]
         drop(guard);
         let desc = lib.plugins.iter().find(|d| d.id == id).cloned().ok_or_else(|| format!("{}: no plugin {id}", lib.path.display()))?;
@@ -1195,6 +1220,7 @@ impl Plugin {
         unsafe {
             if self.processing {
                 if let Some(s) = (*self.plugin).stop_processing {
+                    let _audio = AudioCallback::enter();
                     s(self.plugin);
                 }
                 self.processing = false;
@@ -1229,6 +1255,7 @@ impl Plugin {
         let before = self.param_out.len();
         unsafe {
             if let Some(f) = (*self.params).flush {
+                let _audio = (self.rate != 0).then(AudioCallback::enter);
                 f(self.plugin, &ins, &outs);
             }
         }
@@ -2229,6 +2256,7 @@ impl os_engine::Instrument for Plugin {
             return;
         }
         // CLAP: stop processing, then `reset` clears the plugin's voices and tails; processing restarts on the next block.
+        let _audio = AudioCallback::enter();
         unsafe {
             if self.processing {
                 if let Some(s) = (*self.plugin).stop_processing {
@@ -2659,6 +2687,31 @@ mod tests {
         }
         assert_eq!(*seen.lock().unwrap(), [(true, false); 4]);
         assert!(unsafe { !audio(host) && main(host) });
+    }
+
+    #[test]
+    fn active_flush_and_restart_deliver_the_new_latency() {
+        use os_host::Plugin as _;
+        let entry = (&mono_mock::ENTRY as *const clap_plugin_entry).cast();
+        let lib = unsafe { Library::from_entry(entry, Path::new("Mono Test.clap")) }.unwrap();
+        let mut p = Plugin::new(&lib, &lib.plugins[0].id).unwrap();
+        assert!(p.activate(48_000));
+        for delay in [64, 0] {
+            let start = unsafe { (*p.plugin).start_processing.unwrap() };
+            {
+                let _scope = os_engine::parallel::AudioScope::enter();
+                p.processing = unsafe { start(p.plugin) };
+            }
+            assert!(p.processing);
+            // The native callback queues a flush; normal UI idle hands it over and services its restart.
+            unsafe { mono_mock::edit_latency(p.plugin, delay) };
+            p.idle();
+            assert_eq!(p.latency(), delay);
+            assert_eq!(p.rate, 48_000);
+            assert!(!p.processing);
+            assert!(!os_engine::parallel::on_audio_thread());
+            assert!(!unsafe { host_is_audio_thread(p._host.as_ref()) });
+        }
     }
 
     /// A plugin whose main ports are mono (DPF's Kars has a mono output) gets one channel each way: its output is
