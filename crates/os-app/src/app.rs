@@ -1431,8 +1431,7 @@ enum ScrubSource {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PianoAudition {
     row: usize,
-    key: u16,
-    velocity: u8,
+    note: Note,
     source: Option<ScrubSource>,
 }
 
@@ -7853,8 +7852,7 @@ impl App {
             .into_iter()
             .filter_map(|(index, n)| Some(PianoAudition {
                 row: channels.iter().position(|x| x.index == n.channel)?,
-                key: n.key,
-                velocity: n.velocity,
+                note: *n,
                 source: Some(if n.id.is_none() { ScrubSource::Unassigned(pattern, index) } else { ScrubSource::Note(n.id.0) }),
             }))
             .collect();
@@ -7866,7 +7864,7 @@ impl App {
         self.scrub_notes.retain(|held| {
             let keep = want.contains(held);
             if !keep {
-                transport.note_off(held.row, held.key);
+                transport.note_off_midi(held.row, held.note.key, held.note.colour());
             }
             keep
         });
@@ -7875,7 +7873,7 @@ impl App {
             self.sync_live();
         }
         for n in new {
-            self.state.session.live(crate::session::Live::NoteOn { row: n.row, key: n.key, velocity: n.velocity, midi: 0 });
+            self.state.session.transport.audition_note(n.row, n.note);
             self.scrub_notes.push(n);
         }
     }
@@ -7883,7 +7881,7 @@ impl App {
     /// The Playback tool's notes stop with the button.
     fn scrub_release(&mut self) {
         for n in std::mem::take(&mut self.scrub_notes) {
-            self.state.session.live(crate::session::Live::NoteOff { row: n.row, key: n.key });
+            self.state.session.transport.note_off_midi(n.row, n.note.key, n.note.colour());
         }
     }
 
@@ -9176,7 +9174,7 @@ impl App {
                 let row = s.selected_channel;
                 if !added.is_empty() && self.audition() {
                     self.preview_piano_notes(added.iter().filter(|n| piano::auditionable(n)).map(|n| PianoAudition {
-                        row, key: n.key, velocity: n.velocity, source: None,
+                        row, note: *n, source: None,
                     }).collect());
                 }
                 self.damage_piano();
@@ -19728,7 +19726,7 @@ mod tests {
         let r = app.piano_geom().unwrap().note_rect(&n).unwrap();
         app.mouse_move(r.cx(), r.cy());
         app.mouse_down();
-        let mut held: Vec<(u16, u8)> = app.scrub_notes.iter().map(|n| (n.key, n.velocity)).collect();
+        let mut held: Vec<(u16, u8)> = app.scrub_notes.iter().map(|n| (n.note.key, n.note.velocity)).collect();
         held.sort_unstable();
         assert_eq!(held, [(n.key, 37), (other.key, 90)], "the whole chord sounds, each at its velocity");
         app.mouse_move(r.cx(), r.cy() - 100.0);
@@ -19742,7 +19740,7 @@ mod tests {
     }
 
     fn scrub_levels(app: &App) -> Vec<(usize, u16, u8)> {
-        app.scrub_notes.iter().map(|n| (n.row, n.key, n.velocity)).collect()
+        app.scrub_notes.iter().map(|n| (n.row, n.note.key, n.note.velocity)).collect()
     }
 
     #[test]
@@ -19763,11 +19761,15 @@ mod tests {
         let row = app.state.selected_channel;
         let ch = piano::channel(&app.state).unwrap();
         let path = std::env::temp_dir().join(format!("lemon-piano-scrub-{}.wav", std::process::id()));
-        let wave = vec![0.4; 48000 * 2 * 3];
+        let wave: Vec<f32> = (0..48000 * 3)
+            .flat_map(|i| [0.4 * (std::f32::consts::TAU * (i % 240) as f32 / 240.0).sin(); 2])
+            .collect();
         os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&path).unwrap(), 48000, &wave).unwrap();
         app.state.session.project.get_mut().channels[row].sample_path = Some(path.to_string_lossy().into_owned());
         let note = |position, length, velocity| Note { key: 60, length, velocity, ..Note::step(ch, position) };
-        piano::pattern_mut(&mut app.state.session).notes = vec![note(24, 96, 32), note(120, 96, 100), note(192, 96, 100)];
+        let tuned = Note { fine_pitch: 130, pan: 96, group: 3, ..note(120, 96, 100) };
+        let overlap = Note { position: 192, ..tuned };
+        piano::pattern_mut(&mut app.state.session).notes = vec![note(24, 96, 32), tuned, overlap];
         app.mark_saved();
         let notes = |app: &App| piano::notes(&app.state.session).iter().map(|n| (*n, n.id.0)).collect::<Vec<_>>();
         let before = notes(&app);
@@ -19778,12 +19780,16 @@ mod tests {
         let y = geom.note_rect(&before[0].0).unwrap().cy();
         let heard = |app: &App| {
             let transport = &app.state.session.transport;
-            let mut pcm = [0.0f32; 512];
+            let mut pcm = [0.0f32; 4096];
             let start = transport.tap(&mut pcm);
             let until = Instant::now() + Duration::from_secs(2);
             while Instant::now() < until {
                 if transport.tap(&mut pcm).saturating_sub(start) >= 12_000 {
-                    return pcm.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+                    let crossings: Vec<_> = pcm.windows(2).enumerate().filter_map(|(i, p)| (p[0] <= 0.0 && p[1] > 0.0).then_some(i)).collect();
+                    assert!(crossings.len() > 5, "the sample's tone must render");
+                    let period = (crossings.last().unwrap() - crossings[0]) as f32 / (crossings.len() - 1) as f32;
+                    let amplitude = pcm.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+                    return (amplitude, period);
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -19797,20 +19803,24 @@ mod tests {
         app.mouse_move(geom.x_of(48.0), y);
         app.mouse_down();
         current(&app, 0);
-        let quiet = heard(&app);
+        let (quiet, untuned) = heard(&app);
         assert!(quiet > 0.01, "the first note renders audio: {quiet}");
         app.mouse_move(geom.x_of(144.0), y);
         current(&app, 1);
-        let loud = heard(&app);
+        let (loud, pitched) = heard(&app);
         assert!(loud > 1.8 * quiet, "the next note's velocity must render: {quiet} → {loud}");
+        assert!((untuned / pitched - 2.0f32.powf(1.0 / 12.0)).abs() < 0.005, "fine pitch raises the tone one semitone: {untuned} → {pitched}");
+        let (left, right) = app.state.session.transport.peaks();
+        assert!(right > 1.5 * left, "the right-panned note must render off center: {left} / {right}");
         app.mouse_move(geom.x_of(204.0), y);
         current(&app, 1);
         app.mouse_move(geom.x_of(240.0), y);
         current(&app, 2);
         app.mouse_move(geom.x_of(48.0), y);
         current(&app, 0);
-        let back = heard(&app);
+        let (back, restored_pitch) = heard(&app);
         assert!((back - quiet).abs() < quiet * 0.05, "a fast backward jump uses the note under the line: {quiet} → {back}");
+        assert!((restored_pitch - untuned).abs() < 0.2);
         app.mouse_up();
         assert!(app.scrub_notes.is_empty());
         assert_eq!(notes(&app), before);
@@ -19872,7 +19882,7 @@ mod tests {
         app.mouse_move(r.cx(), r.cy());
         app.alt = true;
         app.mouse_down_right();
-        assert_eq!(app.scrub_notes.iter().map(|m| m.key).collect::<Vec<_>>(), [n.key]);
+        assert_eq!(app.scrub_notes.iter().map(|m| m.note.key).collect::<Vec<_>>(), [n.key]);
         app.mouse_up();
         app.alt = false;
         assert!(app.scrub_notes.is_empty());

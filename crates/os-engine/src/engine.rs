@@ -2498,16 +2498,30 @@ impl Engine {
     /// `note_on` on MIDI channel `midi` (0..15): an instrument channel's plugin gets the note, and its end, on it (MIDI
     /// channel through, spec: ui/channel-rack.md §18); other channels ignore it.
     pub fn note_on_midi(&mut self, channel: usize, key: u16, velocity: u8, midi: u8) {
+        let note = os_model::Note { key, velocity, group: midi & 15, ..os_model::Note::step(channel as u16, 0) };
+        self.start_live_note(channel, note, false);
+    }
+
+    /// Audition a score note through the live instrument with its own pitch and levels. The caller releases the note
+    /// with `note_off_midi` on the note's color channel when its audition ends.
+    pub fn audition_note(&mut self, channel: usize, note: os_model::Note) {
+        if !note.muted() && !note.slide() {
+            self.start_live_note(channel, note, true);
+        }
+    }
+
+    fn start_live_note(&mut self, channel: usize, note: os_model::Note, audition: bool) {
         if channel >= self.channels.len() {
             return;
         }
+        let os_model::Note { key, velocity, .. } = note;
+        let midi = note.colour();
         // A second press retriggers the same input key. Note-addressable hosts can hold that key independently on
         // several MIDI channels, even when the rack processors turn it into other keys.
         self.note_off_midi(channel, key, midi);
         let Some(ch) = self.channels.get(channel).filter(|ch| channel_notes::key_in_range(&ch.misc, key)) else { return };
         let input_channel = self.live_key_channel(channel, midi);
         self.tail_done = false;
-        let note = os_model::Note { key, velocity, group: midi & 15, ..os_model::Note::step(channel as u16, 0) };
         let is_layer = ch.layer.is_some();
         if (is_layer || ch.instrument.0.is_some() || ch.sample.is_some())
             && self.rack_live.start(channel, note, input_channel, &ch.misc, ch.pan as f32, self.ppq, is_layer) {
@@ -2519,7 +2533,12 @@ impl Engine {
             self.inst_keys.insert((channel, key, input_channel), id);
             let mut event = notes::Event::on(channel, 0, key.min(127) as u8, f32::from(velocity) / 128.0);
             event.scheduled = Some(id);
-            event.levels.channel = midi & 15;
+            if audition {
+                event.levels = channel_notes::tracked_levels(&ch.misc.tracking, key, velocity, crate::NoteLevels::of_bytes(note.pan, note.mod_x, note.mod_y));
+                event.fine = laws::fine_pitch_cents(note.fine_pitch) as f32 / 100.0;
+                event.porta = note.porta();
+            }
+            event.levels.channel = midi;
             event.colour = input_channel;
             self.inst_live.push(event);
             if !self.sounding.contains(&(channel, key, u64::MAX)) {
@@ -8179,14 +8198,16 @@ mod tests {
     #[test]
     fn live_notes_carry_their_midi_channel() {
         #[derive(Default)]
-        struct Log(Vec<(u8, u8)>);
+        struct Log(Vec<(u8, crate::NoteLevels)>, Vec<u8>);
         impl crate::Instrument for Log {
             fn note_on(&mut self, _o: u32, _k: u8, _v: f32) {
                 panic!("notes start with their levels");
             }
-            fn note_off(&mut self, _o: u32, _k: u8) {}
+            fn note_off(&mut self, _o: u32, key: u8) {
+                self.1.push(key);
+            }
             fn note_start(&mut self, _o: u32, key: u8, _v: f32, _start: f32, levels: crate::NoteLevels) {
-                self.0.push((key, levels.channel));
+                self.0.push((key, levels));
             }
             fn process(&mut self, _rate: u32, _l: &mut [f32], _r: &mut [f32]) {}
         }
@@ -8198,9 +8219,16 @@ mod tests {
         e.note_on_midi(0, 64, 100, 5);
         e.note_on(0, 67, 100);
         e.note_on_midi(0, 69, 100, 0x13);
+        let note = Note { key: 72, pan: 32, mod_x: 160, mod_y: 64, group: 9, ..Note::step(0, 0) };
+        e.audition_note(0, note);
         let mut out = vec![0.0f32; 256];
         e.process(&mut out);
-        assert_eq!(log.lock().unwrap().0, [(64, 5), (67, 0), (69, 3)], "the channel's low nibble");
+        let levels = |channel| crate::NoteLevels { channel, ..Default::default() };
+        let score = crate::NoteLevels { channel: 9, pan: -0.5, mod_x: 0.25, mod_y: -0.5 };
+        assert_eq!(log.lock().unwrap().0, [(64, levels(5)), (67, levels(0)), (69, levels(3)), (72, score)]);
+        e.note_off_midi(0, 72, 9);
+        e.process(&mut out);
+        assert_eq!(log.lock().unwrap().1, [72]);
     }
 
     /// A pattern note reaches a hosted instrument on the MIDI channel of its colour group, as FL sends it (measured on
