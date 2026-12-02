@@ -730,6 +730,7 @@ pub enum EditTarget {
     MarkerBase(u32),
     /// Add two...: the base name of the markers at the time selection's start and end (§7a).
     MarkerTwo(u32, u32),
+    InternalMapping(u32),
     PointValue(u16, usize),
     ClipHandleValue(u32, Handle),
     PatternName(u16),
@@ -3935,6 +3936,7 @@ pub fn start_edit(s: &mut State, target: EditTarget, at: (f32, f32)) {
         EditTarget::ArrangementName => arrangement_name(&s.session),
         EditTarget::MarkerName(i) => markers(&s.session).get(i).map(|m| m.name.clone()).unwrap_or_default(),
         EditTarget::NewMarker(_) | EditTarget::MarkerBase(_) | EditTarget::MarkerTwo(..) => String::new(),
+        EditTarget::InternalMapping(target) => crate::automation_ui::mapping_text(s, target),
         EditTarget::PointValue(ch, i) => {
             let v = s.session.project.automation(ch).and_then(|a| a.points.get(i)).map_or(0.0, |p| p.value);
             match s.session.project.automation(ch).and_then(|a| a.target()).map(target::decode) {
@@ -4002,7 +4004,7 @@ pub fn commit_edit(s: &mut State) {
             return;
         }
     }
-    if !matches!(e.target, EditTarget::NoteProperty(_) | EditTarget::ScriptNumber(_)) {
+    if !matches!(e.target, EditTarget::NoteProperty(_) | EditTarget::ScriptNumber(_) | EditTarget::InternalMapping(_)) {
         snapshot(&mut s.session);
     }
     let text = e.text.trim().to_string();
@@ -4053,6 +4055,9 @@ pub fn commit_edit(s: &mut State) {
             // FL's names, two spaces included: "Sec -  start", "Sec -  end" (measured).
             let base = if text.is_empty() { "Marker".to_string() } else { text };
             add_markers(s, vec![TimeMarker::new(a, &format!("{base} -  start")), TimeMarker::new(b, &format!("{base} -  end"))]);
+        }
+        EditTarget::InternalMapping(target) => {
+            s.message = crate::automation_ui::set_mapping(s, target, Some(e.text), None);
         }
         EditTarget::PointValue(ch, i) => {
             if let Some(v) = parse_value(&s.session, ch, &text) {
@@ -4982,7 +4987,7 @@ pub fn run(app: &mut App, cmd: Cmd) -> Option<String> {
             s.raise(crate::app::Win::Playlist);
             Some(format!("Created automation clip \"{name}\""))
         }
-        Cmd::Automation(c) => crate::automation_ui::run(s, c),
+        Cmd::Automation(c) => crate::automation_ui::run(s, c, app.mouse),
         Cmd::OpenAutomationMenu(..) => None,
         // "Set as song start value": one undo step; "Remove start value": none (FL makes none). Nothing for a control
         // whose stored units aren't known (a plugin parameter).
@@ -5658,7 +5663,7 @@ pub fn key(app: &mut App, key: &crate::keys::Key, ctrl: bool, alt: bool) -> bool
                 }
                 e.text.push_str(if let Key::Character(c) = key { c } else { " " });
             }
-            Key::Character(c) if c.eq_ignore_ascii_case("a") && matches!(e.target, EditTarget::TypeIn(..)) => e.sel = !e.text.is_empty(),
+            Key::Character(c) if c.eq_ignore_ascii_case("a") && matches!(e.target, EditTarget::TypeIn(..) | EditTarget::InternalMapping(_)) => e.sel = !e.text.is_empty(),
             _ => {}
         }
         app.invalidate();

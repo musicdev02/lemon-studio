@@ -570,6 +570,8 @@ pub enum Command {
         #[serde(default)]
         source: Option<crate::edit::automation::ControllerSource>,
     },
+    /// Configure an existing internal route. An empty formula restores the unmodified input.
+    SetControllerMapping { target: u32, formula: Option<String>, smoothing: Option<bool> },
     /// Edit a Control Surface output by its mixer-slot owner and stable output ID. Kind is fader, knob, switch, or momentary.
     SetSurfaceControl {
         owner: u32,
@@ -1655,6 +1657,7 @@ impl Command {
             Command::SetPoints { .. } => crate::edit::playlist::ARRANGER_EDIT,
             Command::SetAutomationTargets { .. } => "Automation clip targets",
             Command::SetControllerLink { .. } => "Internal controller link",
+            Command::SetControllerMapping { .. } => "Internal controller mapping",
             Command::SetSurfaceControl { .. } => "Edit surface control",
             Command::EditSurfaceLayout { edit, .. } => {
                 use crate::edit::automation::SurfaceLayout;
@@ -1847,7 +1850,7 @@ impl Command {
             Command::SetArrangement { arrangement, .. } => Taken::Arrangement(Box::new(arrangement_of(p, *arrangement)?.clone())),
             Command::SetPoints { channel, .. } => Taken::Points(*channel, auto_of(p, *channel)?.points.clone()),
             Command::SetAutomationTargets { channel, .. } => Taken::AutomationTargets(*channel, auto_of(p, *channel)?.targets.clone()),
-            Command::SetControllerLink { .. } => Taken::ControllerLinks(p.controller_links.clone()),
+            Command::SetControllerLink { .. } | Command::SetControllerMapping { .. } => Taken::ControllerLinks(p.controller_links.clone()),
             Command::SetSurfaceControl { owner, .. } => {
                 let (track, _) = crate::edit::automation::surface_slot(p, *owner).ok_or("the Control Surface slot is gone")?;
                 Taken::Track(Box::new(p.mixer[track].clone()))
@@ -3371,6 +3374,32 @@ impl Command {
                 }
                 crate::edit::automation::set_controller_link(&mut s.project.get_mut().controller_links, target, source);
                 s.touched.repaint = true;
+                none
+            }
+            Command::SetControllerMapping { target, formula, smoothing } => {
+                let links = &s.project.controller_links;
+                let index = links.iter().rposition(|link| os_model::target::same(link.target(), target))
+                    .ok_or("No internal controller is linked to this control")?;
+                let mut link = links[index].clone();
+                if let Some(text) = formula.filter(|text| link.formula.as_deref() != Some(text.as_str())) {
+                    let text = text.trim();
+                    if text.len() > 512 {
+                        return Err("Enter a mapping formula of up to 512 bytes".into());
+                    }
+                    link.formula = if text.is_empty() {
+                        None
+                    } else {
+                        let mapping = os_engine::formula::Formula::compile(text).map_err(|error| format!("Mapping formula: {error}"))?;
+                        (!mapping.is_identity()).then(|| text.to_owned())
+                    };
+                }
+                if let Some(enabled) = smoothing {
+                    link.set_smoothing(enabled);
+                }
+                if link != links[index] {
+                    s.project.get_mut().controller_links[index] = link;
+                    s.touched.repaint = true;
+                }
                 none
             }
             Command::SetSurfaceControl { owner, output, name, level, kind, position } => {

@@ -5,8 +5,10 @@
 use crate::app::{App, State};
 use crate::control::command::Command;
 use crate::edit::automation::{slot_outputs, has_target, same_target, ControllerSource};
-use crate::playlist::{Cmd, Mark, PItem, Popup};
+use crate::playlist::{Cmd, EditTarget, Mark, PItem, Popup};
 use os_model::ClipSource;
+
+pub const MAPPING_FIELD_WIDTH: f32 = 264.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClipLink {
@@ -19,6 +21,9 @@ pub enum ClipLink {
 pub enum CmdLink {
     Clip { clip: u16, target: u32, edit: ClipLink },
     Controller { target: u32, source: Option<ControllerSource> },
+    EditMapping(u32),
+    Smoothing(u32, bool),
+    ResetMapping(u32),
 }
 
 /// Routes to edit from a control's context menu.
@@ -53,14 +58,28 @@ pub fn clip_items(s: &State, target: u32) -> Vec<PItem> {
     items
 }
 
+fn current_link(s: &State, target: u32) -> Option<&os_model::ControllerLink> {
+    s.session.project.controller_links.iter().rev().find(|link| same_target(link.target(), target))
+}
+
+pub fn mapping_text(s: &State, target: u32) -> String {
+    current_link(s, target).and_then(|link| link.formula.clone()).unwrap_or_else(|| "Input".into())
+}
+
+pub fn set_mapping(s: &mut State, target: u32, formula: Option<String>, smoothing: Option<bool>) -> Option<String> {
+    let command = Command::SetControllerMapping { target, formula, smoothing };
+    crate::control_ui::command(s, command.name(), None, vec![command]).err()
+        .map(|error| error.trim_start_matches("command 0: ").to_owned())
+}
+
 /// The built-in mixer-slot outputs that playback can route to a control.
 pub fn controller_items(s: &State, target: u32) -> Vec<PItem> {
     let p = &s.session.project;
-    let current = p.controller_links.iter().rev().find(|link| same_target(link.target(), target));
+    let current = current_link(s, target);
     let selected = current.and_then(ControllerSource::of);
     let mut items = Vec::new();
     if has_target(p, target) {
-        for track in p.mixer.iter().filter(|track| track.index < 128) {
+        for track in p.mixer.iter().filter(|track| track.index <= os_model::MAX_MIXER_INSERTS) {
             for (slot, effect) in track.slots.iter().enumerate() {
                 let Some(effect) = effect else { continue };
                 let outputs = slot_outputs(effect);
@@ -81,7 +100,16 @@ pub fn controller_items(s: &State, target: u32) -> Vec<PItem> {
     if items.is_empty() && current.is_none() {
         return Vec::new();
     }
-    if current.is_some() {
+    if let Some(link) = current {
+        let smooth = link.smoothing();
+        let reset = PItem::new("Reset mapping", Cmd::Automation(CmdLink::ResetMapping(target)));
+        let reset = if smooth || link.formula.is_some() { reset } else { reset.off() };
+        items.splice(..0, [
+            PItem::new("Edit mapping formula...", Cmd::Automation(CmdLink::EditMapping(target))),
+            PItem::new("Smoothing", Cmd::Automation(CmdLink::Smoothing(target, !smooth))).mark(Mark::Check(smooth)),
+            reset,
+            PItem::sep(),
+        ]);
         items.push(PItem::new("Remove internal controller link", Cmd::Automation(CmdLink::Controller { target, source: None })));
     }
     vec![PItem::sub("Link internal controller", items)]
@@ -119,7 +147,7 @@ impl App {
     }
 }
 
-pub fn run(s: &mut State, cmd: CmdLink) -> Option<String> {
+pub fn run(s: &mut State, cmd: CmdLink, at: (f32, f32)) -> Option<String> {
     match cmd {
         CmdLink::Clip { clip, target, edit } => {
             crate::control_ui::settle_ids(s);
@@ -158,6 +186,18 @@ pub fn run(s: &mut State, cmd: CmdLink) -> Option<String> {
             };
             Some(crate::control_ui::command(s, command_name, None, commands).map_or_else(|error| error, |_| message))
         }
+        CmdLink::EditMapping(target) => {
+            current_link(s, target)?;
+            let x = at.0.min((s.screen.0 - MAPPING_FIELD_WIDTH - 8.0).max(0.0));
+            let y = at.1.min((s.screen.1 - 28.0).max(0.0));
+            crate::playlist::start_edit(s, EditTarget::InternalMapping(target), (x, y));
+            if let Some(edit) = &mut s.playlist.edit {
+                edit.sel = true;
+            }
+            None
+        }
+        CmdLink::Smoothing(target, enabled) => set_mapping(s, target, None, Some(enabled)),
+        CmdLink::ResetMapping(target) => set_mapping(s, target, Some(String::new()), Some(false)),
         CmdLink::Controller { target, source } => {
             let name = crate::init_ui::name(s, target);
             let message = match source {

@@ -26370,6 +26370,115 @@ mod tests {
         assert_eq!(app.state.session.project.controller_links[0].source_slot(), Some((1, 3)));
     }
 
+    #[test]
+    fn internal_mapping_edits_round_trip_and_mix_with_tempo_automation() {
+        use crate::keys::{Key, NamedKey};
+        use crate::playlist::EditTarget;
+        use os_model::{Id, MixerTrack, SlotPlugin, target};
+
+        let mut app = App::new(None);
+        let mut p = test_project();
+        p.mixer.extend((18..=131).map(MixerTrack::new));
+        let source = os_engine::effects::formula_ctrl::Settings { formula: "0.25".into(), ..Default::default() };
+        p.mixer[130].slots[2] = Some(SlotPlugin { id: Id::NONE, name: "Fruity Formula Controller".into(), state: source.to_state() });
+        app.state.session.project = crate::locked::Locked::new(p);
+        let mut c = Canvas::new(1920, 1080, 1.0).unwrap();
+        let top = |app: &mut App, c: &mut Canvas, label: &str| {
+            frame(app, c, None);
+            let r = hit_rect(app, &Action::Tempo);
+            app.mouse_move(r.cx(), r.cy());
+            app.mouse_down_right();
+            app.mouse_up();
+            let i = app.state.playlist.popup.as_ref().unwrap().items.iter().position(|item| item.label == label && item.enabled).unwrap();
+            app.act(Action::PlPopup(i));
+        };
+        let mapping = |app: &mut App, c: &mut Canvas, choice| tempo_menu_pick(app, c, "Link internal controller", choice);
+        let enter = |app: &mut App, text: &str| {
+            assert!(app.state.playlist.edit.is_some());
+            for ch in text.chars() {
+                app.key(&Key::Character(ch.to_string()), false, false);
+            }
+            app.key(&Key::Named(NamedKey::Enter), false, false);
+        };
+
+        top(&mut app, &mut c, "Enter value...");
+        enter(&mut app, "180 BPM");
+        assert_eq!(app.state.tempo(), 180.0);
+        top(&mut app, &mut c, "Create automation clip");
+        assert_eq!(first_tempo(&app.state.session.project), 180.0);
+        mapping(&mut app, &mut c, "Bus 130 / Slot 3");
+        let original = &mut app.state.session.project.get_mut().controller_links[0];
+        assert_eq!(original.source_slot(), Some((130, 2)));
+        original.bytes[12] |= 0x80;
+        let original = original.clone();
+        assert_eq!(first_tempo(&app.state.session.project), 138.0);
+
+        let count = app.state.session.history.done();
+        mapping(&mut app, &mut c, "Edit mapping formula...");
+        let edit = app.state.playlist.edit.as_ref().unwrap();
+        assert_eq!(edit.target, EditTarget::InternalMapping(target::TEMPO));
+        assert_eq!(edit.text, "Input");
+        enter(&mut app, "Input");
+        mapping(&mut app, &mut c, "Edit mapping formula...");
+        enter(&mut app, "Input +");
+        assert!(app.state.message.as_deref().is_some_and(|m| m.starts_with("Mapping formula:")), "{:?}", app.state.message);
+        assert_eq!(app.state.session.history.done(), count);
+        assert_eq!(app.state.session.project.controller_links, [original.clone()]);
+
+        mapping(&mut app, &mut c, "Edit mapping formula...");
+        enter(&mut app, "1-Input");
+        assert_eq!(first_tempo(&app.state.session.project), 394.0);
+        mapping(&mut app, &mut c, "Smoothing");
+        let adjusted = app.state.session.project.controller_links[0].clone();
+        assert_eq!(adjusted.formula.as_deref(), Some("1-Input"));
+        let mut expected = original.bytes;
+        expected[12] |= 0x02;
+        assert_eq!(adjusted.bytes, expected);
+
+        mapping(&mut app, &mut c, "Reset mapping");
+        assert_eq!(app.state.session.project.controller_links, [original]);
+        assert_eq!(first_tempo(&app.state.session.project), 138.0);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Internal controller mapping"));
+        assert_eq!(app.state.session.project.controller_links, [adjusted.clone()]);
+
+        let remote_in = "Tempo controller";
+        crate::midi_cfg::set_input(&app.state.session.settings, remote_in, crate::midi_cfg::InCfg { enabled: true, port: Some(7) });
+        crate::midi_cfg::Switch::Remote.set(&app.state.session.settings, true);
+        crate::prefs::set_check(&crate::prefs::PICKUP, false);
+        let cc = |app: &mut App, value| {
+            use crate::midi_in::{self, Ev};
+            app.midi_events(vec![Ev { dev: std::sync::Arc::from(remote_in), msg: midi_in::parse(&[0xb1, 74, value]).unwrap(), at: std::time::Instant::now() }]);
+        };
+        top(&mut app, &mut c, "MIDI learn...");
+        cc(&mut app, 20);
+        if app.state.link_box.is_some() {
+            app.act(Action::Remote(crate::remote::RAct::Accept));
+        }
+        cc(&mut app, 127);
+        assert_eq!(app.state.tempo(), 522.0);
+        assert_eq!(first_tempo(&app.state.session.project), 394.0, "the adjusted internal source wins after clip automation");
+
+        let path = std::env::temp_dir().join(format!("os_controller_mapping_{}.lemon", std::process::id()));
+        assert!(app.save_to_result(path.clone()));
+        app.open(path.clone());
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(app.state.session.project.controller_links, [adjusted]);
+        assert_eq!(first_tempo(&app.state.session.project), 394.0);
+        cc(&mut app, 0);
+        assert_eq!(app.state.tempo(), 10.0);
+        assert_eq!(first_tempo(&app.state.session.project), 394.0);
+        let start = std::time::Instant::now();
+        while app.loading() {
+            app.plugin_tick();
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        mapping(&mut app, &mut c, "Remove internal controller link");
+        assert_eq!(first_tempo(&app.state.session.project), 180.0, "the unchanged arranged clip now drives tempo");
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Internal controller link"));
+        assert_eq!(first_tempo(&app.state.session.project), 394.0);
+    }
+
     /// An automation clip's channel window (spec: audio/automation.md "Range", "The LFO"): a new clip's range is 0..1
     /// (its pan knob the minimum at 0, its volume knob the maximum at 1); the LFO's switch and mode flip on a click and
     /// its knobs turn, each an undo step; everything saves into the project and loads back.

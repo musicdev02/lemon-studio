@@ -1662,8 +1662,10 @@ pub fn paint_overlays(ui: &mut Ui, s: &State) {
         super::typein::paint(ui, s, e, t, norm);
     } else if let Some(e) = &s.playlist.edit {
         let t = ui.t;
-        let r = Rect::new(e.at.0, e.at.1, 150.0, 20.0);
+        let width = if matches!(e.target, pl::EditTarget::InternalMapping(_)) { crate::automation_ui::MAPPING_FIELD_WIDTH } else { 150.0 };
+        let r = Rect::new(e.at.0, e.at.1, width, 20.0);
         let hint = match e.target {
+            pl::EditTarget::InternalMapping(_) => "Mapping formula using Input, such as 1-Input. Enter applies, Esc cancels.",
             pl::EditTarget::TrackHeight(_) => "Height in pixels. Enter applies, Esc cancels",
             pl::EditTarget::MixerInsert(_) => "How many mixer tracks to insert: type a number, Enter inserts, Esc cancels",
             pl::EditTarget::MixerGroup(_) => "Group name: type, Enter creates the group, Esc cancels",
