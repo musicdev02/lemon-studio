@@ -100,6 +100,9 @@ pub enum Then {
     DeleteToolbarPreset(PathBuf),
     /// Load sample... for this rack row.
     RackSample(usize),
+    /// Write a bank from a detached source, then add it as a rack instrument.
+    #[cfg(feature = "stock-soundfont")]
+    CaptureInstrument(crate::instrument_capture_ui::Form),
     /// The replace question of the Save dialog under it: Yes answers that dialog with this path.
     Replace(PathBuf),
     /// File ▸ Browser extra search folders: the folder for this row (`App::search_folder_chosen`).

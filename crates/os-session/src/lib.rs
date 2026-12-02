@@ -26,6 +26,10 @@ pub mod device;
 pub mod dropout_log;
 pub mod drums;
 pub mod soundfont;
+#[cfg(feature = "stock-soundfont")]
+mod capture_font;
+#[cfg(feature = "stock-soundfont")]
+pub mod instrument_capture;
 pub mod edit;
 pub mod effect_ports;
 pub mod enable_groups;

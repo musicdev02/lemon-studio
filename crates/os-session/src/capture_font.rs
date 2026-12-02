@@ -1,0 +1,121 @@
+// Copyright (C) 2026 OpenAI
+// SPDX-License-Identifier: GPL-3.0-or-later
+// This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
+
+//! The SoundFont produced by Create instrument. One preset with non-overlapping, rooted key zones.
+
+use lemon_soundfont::sf2::g;
+
+pub(super) struct Zone {
+    pub low: u8,
+    pub high: u8,
+    pub root: u8,
+    pub left: Vec<f32>,
+    pub right: Vec<f32>,
+}
+
+/// A 16-bit stereo SF2. Two panned sample zones share each pitch range and root.
+pub(super) fn encode(name: &str, rate: u32, zones: &[Zone]) -> Vec<u8> {
+    let peak = zones.iter().flat_map(|z| z.left.iter().chain(&z.right)).fold(1.0f32, |p, x| p.max(x.abs()));
+
+    let mut info = b"INFO".to_vec();
+    chunk(&mut info, b"ifil", &[2, 0, 1, 0]);
+    chunk(&mut info, b"isng", b"EMU8000\0");
+    let mut bank_name = label(name).to_vec();
+    bank_name.resize(bank_name.iter().position(|&n| n == 0).unwrap_or(bank_name.len()) + 1, 0);
+    // SF2's INFO strings count their zero padding in the chunk size.
+    if bank_name.len() % 2 != 0 {
+        bank_name.push(0);
+    }
+    chunk(&mut info, b"INAM", &bank_name);
+
+    let mut sample_data = Vec::new();
+    let mut headers = Vec::new();
+    let mut bags = Vec::new();
+    let mut generators = Vec::new();
+    let mut offset = 0;
+    for (n, zone) in zones.iter().enumerate() {
+        for (side, samples) in [&zone.left, &zone.right].into_iter().enumerate() {
+            let index = (n * 2 + side) as u16;
+            let end = offset + samples.len() as u32;
+            headers.extend(label(&format!("Key {} {}", zone.root, if side == 0 { "L" } else { "R" })));
+            for value in [offset, end, offset, end, rate] {
+                headers.extend(value.to_le_bytes());
+            }
+            headers.extend([zone.root, 0]);
+            headers.extend((index ^ 1).to_le_bytes());
+            headers.extend((if side == 0 { 4u16 } else { 2u16 }).to_le_bytes());
+            for sample in samples {
+                sample_data.extend(((*sample / peak * f32::from(i16::MAX)).round() as i16).to_le_bytes());
+            }
+            // SF2 sample data has at least 46 zero frames after each sample.
+            sample_data.extend([0; 92]);
+            offset = end + 46;
+
+            word(&mut bags, (generators.len() / 4) as u16, 0);
+            let range = u16::from_le_bytes([zone.low, zone.high]);
+            word(&mut generators, g::KEY_RANGE as u16, range);
+            word(&mut generators, g::PAN as u16, if side == 0 { -500i16 as u16 } else { 500 });
+            word(&mut generators, g::SAMPLE_ID as u16, index);
+        }
+    }
+    word(&mut bags, (generators.len() / 4) as u16, 0);
+    word(&mut generators, 0, 0);
+    headers.extend(label("EOS"));
+    headers.extend([0; 26]);
+
+    let mut sample_list = b"sdta".to_vec();
+    chunk(&mut sample_list, b"smpl", &sample_data);
+    let mut instrument = label(name).to_vec();
+    instrument.extend(0u16.to_le_bytes());
+    instrument.extend(label("EOI"));
+    instrument.extend((zones.len() as u16 * 2).to_le_bytes());
+    let mut preset = Vec::new();
+    for (name, bag) in [(name, 0u16), ("EOP", 1)] {
+        preset.extend(label(name));
+        word(&mut preset, 0, 0); // program and bank
+        preset.extend(bag.to_le_bytes());
+        preset.extend([0; 12]);
+    }
+    let mut preset_generators = Vec::new();
+    word(&mut preset_generators, g::INSTRUMENT as u16, 0);
+    word(&mut preset_generators, 0, 0);
+
+    let mut tables = b"pdta".to_vec();
+    for (tag, data) in [
+        (b"phdr", preset.as_slice()), (b"pbag", &[0, 0, 0, 0, 1, 0, 0, 0]), (b"pmod", &[0; 10]),
+        (b"pgen", &preset_generators), (b"inst", &instrument), (b"ibag", &bags), (b"imod", &[0; 10]),
+        (b"igen", &generators), (b"shdr", &headers),
+    ] {
+        chunk(&mut tables, tag, data);
+    }
+    let mut contents = b"sfbk".to_vec();
+    for list in [info, sample_list, tables] {
+        chunk(&mut contents, b"LIST", &list);
+    }
+    let mut font = Vec::new();
+    chunk(&mut font, b"RIFF", &contents);
+    font
+}
+
+fn word(buffer: &mut Vec<u8>, first: u16, second: u16) {
+    buffer.extend(first.to_le_bytes());
+    buffer.extend(second.to_le_bytes());
+}
+
+fn chunk(buffer: &mut Vec<u8>, tag: &[u8; 4], body: &[u8]) {
+    buffer.extend(tag);
+    buffer.extend((body.len() as u32).to_le_bytes());
+    buffer.extend(body);
+    if body.len() % 2 != 0 {
+        buffer.push(0);
+    }
+}
+
+fn label(value: &str) -> [u8; 20] {
+    let mut label = [0; 20];
+    for (byte, ch) in label[..19].iter_mut().zip(value.chars()) {
+        *byte = u8::try_from(ch).ok().filter(|b| *b >= 32).unwrap_or(b'_');
+    }
+    label
+}

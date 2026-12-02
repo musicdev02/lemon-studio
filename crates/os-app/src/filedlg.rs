@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -114,6 +115,8 @@ pub struct FileDlg {
     pub filter: usize,
     /// Where the dialog starts (the caller's folder), set before `opened`.
     start: Option<PathBuf>,
+    /// A save must create a new file (for example a bank that another channel may already use).
+    new_file: bool,
     pub dir: PathBuf,
     pub entries: Vec<Entry>,
     /// Why the folder could not be read.
@@ -155,6 +158,7 @@ impl FileDlg {
             filters: Vec::new(),
             filter: 0,
             start: None,
+            new_file: false,
             dir: PathBuf::new(),
             entries: Vec::new(),
             error: None,
@@ -192,6 +196,11 @@ impl FileDlg {
     pub fn name(mut self, name: &str) -> FileDlg {
         self.name.set(name);
         self.name.select_all();
+        self
+    }
+
+    pub fn new_file(mut self) -> FileDlg {
+        self.new_file = true;
         self
     }
 
@@ -493,7 +502,16 @@ impl FileDlg {
                     self.go(p);
                     return Outcome::Stay;
                 }
-                if p.exists() { Outcome::Replace(p) } else { Outcome::Done(p) }
+                if p.exists() {
+                    if self.new_file {
+                        self.status = Some("Choose a new file name".into());
+                        Outcome::Stay
+                    } else {
+                        Outcome::Replace(p)
+                    }
+                } else {
+                    Outcome::Done(p)
+                }
             }
         }
     }

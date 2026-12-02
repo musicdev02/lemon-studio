@@ -25,6 +25,9 @@ pub enum Form {
     Export(Box<crate::export_form::ExportForm>),
     /// Import MIDI data (`crate::midi_file`).
     Midi(Box<crate::midi_file::MidiForm>),
+    /// Rack > Create instrument.
+    #[cfg(feature = "stock-soundfont")]
+    Capture(crate::instrument_capture_ui::Form),
 }
 
 /// The parts of a form that take clicks (`dialog::DHit::Form`); Cancel and the caption's × are the dialog's own.
@@ -156,6 +159,16 @@ impl App {
         if matches!(top(self), Some(Form::Midi(_))) {
             return self.midi_form_click(h);
         }
+        #[cfg(feature = "stock-soundfont")]
+        if let Some(Form::Capture(f)) = top(self) {
+            match h {
+                FHit::Field(i) => f.focus(usize::from(i)),
+                FHit::Main => return self.form_accept(),
+                _ => {}
+            }
+            self.invalidate();
+            return None;
+        }
         if let Some(Form::Clip(f)) = top(self) {
             match h {
                 FHit::Field(i) if usize::from(i) < f.fields.len() => {
@@ -195,6 +208,16 @@ impl App {
 
     /// The form's main button (or Enter): its answer once its fields are right, else a message over it.
     fn form_accept(&mut self) -> Option<Reply> {
+        #[cfg(feature = "stock-soundfont")]
+        if let Some(Form::Capture(f)) = top(self) {
+            return match f.settings() {
+                Ok(_) => Some(Reply::Button(Answer::Ok)),
+                Err(problem) => {
+                    self.tell(Kind::Warning, crate::instrument_capture_ui::TITLE, spans(&[&problem]));
+                    None
+                }
+            };
+        }
         if let Some(Form::Clip(f)) = top(self) {
             return match f.playback() {
                 Ok(_) => Some(Reply::Button(Answer::Ok)),
@@ -230,6 +253,16 @@ impl App {
             Key::Named(NamedKey::Enter) => return self.form_accept(),
             _ => {}
         }
+        #[cfg(feature = "stock-soundfont")]
+        if let Some(Form::Capture(f)) = top(self) {
+            if *key == Key::Named(NamedKey::Tab) {
+                f.focus((f.focus + 1) % f.fields.len());
+            } else {
+                f.fields[f.focus].key(key, ctrl, alt);
+            }
+            self.invalidate();
+            return None;
+        }
         if let Some(Form::Clip(f)) = top(self) {
             if *key == Key::Named(NamedKey::Tab) {
                 f.focus = (f.focus + 1) % f.fields.len();
@@ -263,6 +296,12 @@ impl App {
             Form::Save(f) => self.save_form_closed(*f, reply),
             Form::Export(f) => self.export_form_closed(*f, reply),
             Form::Midi(f) => self.midi_form_closed(*f, reply),
+            #[cfg(feature = "stock-soundfont")]
+            Form::Capture(f) => {
+                if reply == Reply::Button(Answer::Ok) {
+                    crate::instrument_capture_ui::choose_file(self, f);
+                }
+            }
             Form::Clip(f) => {
                 if reply == Reply::Button(Answer::Ok) && let Ok(playback) = f.playback() {
                     if let Err(e) = crate::playlist::edit_clip_playback(&mut self.state, f.clip, playback) {

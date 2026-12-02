@@ -2373,6 +2373,12 @@ impl App {
                     crate::rack::sample_chosen(self, row, p);
                 }
             }
+            #[cfg(feature = "stock-soundfont")]
+            Then::CaptureInstrument(form) => {
+                if let Some(p) = file {
+                    crate::instrument_capture_ui::save_chosen(self, form, p);
+                }
+            }
             // Cancel and the caption's × change nothing.
             Then::StretchClips(rows, method) => {
                 if reply == Reply::Button(Answer::Ok) {

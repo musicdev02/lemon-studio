@@ -1429,6 +1429,8 @@ pub enum RCmd {
     PasteSel,
     Fill(usize, u32),
     AdvancedFill(usize),
+    #[cfg(feature = "stock-soundfont")]
+    CreateInstrument(usize),
     Rotate(usize, i32),
     // LED menu (§10).
     Solo(usize),
@@ -1780,7 +1782,15 @@ pub fn channel_menu(s: &State, r: usize, x: f32, y: f32) -> Popup {
         PItem::sep(),
         it("MIDI channel through", RCmd::Through(r)).mark(Mark::Check(through(s, r))),
         PItem::sub("Receive notes from", receive_items(s, r)),
-        PItem::not_yet("Create instrument..."),
+        {
+            #[cfg(feature = "stock-soundfont")]
+            {
+                let item = it("Create instrument...", RCmd::CreateInstrument(r));
+                if os_session::instrument_capture::available(&s.session, r) { item } else { item.off() }
+            }
+            #[cfg(not(feature = "stock-soundfont"))]
+            PItem::new("Create instrument...", Cmd::Nothing).off()
+        },
         // Burn MIDI to (§18; Lemon Studio's design, `burn_midi`): the notes the channel's arpeggiator, echo delay or
         // plugin generates, into the current pattern or a new one.
         {
@@ -2071,6 +2081,11 @@ fn run_now(app: &mut App, c: RCmd) -> Option<String> {
     }
     if let RCmd::BurnMidi(r, new) = c {
         return app.burn_midi(r, new);
+    }
+    #[cfg(feature = "stock-soundfont")]
+    if let RCmd::CreateInstrument(r) = c {
+        crate::instrument_capture_ui::open(app, r);
+        return None;
     }
     if let RCmd::Output(r, k, port) = c {
         return set_output(app, r, k, port);
@@ -2411,6 +2426,8 @@ fn run_now(app: &mut App, c: RCmd) -> Option<String> {
         | RCmd::BurnMidi(..)
         | RCmd::Output(..)
         | RCmd::AutoMapOutputs(_) => None,
+        #[cfg(feature = "stock-soundfont")]
+        RCmd::CreateInstrument(_) => None,
     };
     // Channels let go without asking (`ask_delete`) are deleted now.
     let msg = match app.state.rack.delete_now.take() {
