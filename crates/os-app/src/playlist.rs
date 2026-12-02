@@ -6893,6 +6893,84 @@ mod tests {
     }
 
     #[test]
+    fn slipping_a_recording_moves_the_source_by_captured_ticks() {
+        const RATE: u32 = 48_000;
+        const START: u32 = 192;
+        let dir = std::env::temp_dir().join(format!("lemon-clocked-slip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("Take.wav");
+        write_measured_take(&source, RATE);
+        let mut app = app();
+        app.state.set_tempo(120.0);
+        app.state.session.project.get_mut().ppq = 96;
+        app.state.session.project.get_mut().auto_crossfades = Some(false);
+        let i = add_audio_clip(&mut app.state, &source.to_string_lossy(), 0, START).unwrap();
+        assert!(preserve_timeline_length(&mut app.state.session, i, 96));
+        let clip = &mut arr_mut(&mut app.state.session).clips[i];
+        clip.recording = Some(os_model::RecordingTake { group: 11, lane: 2 });
+        clip.window = Some((250.0, 625.0));
+        crate::control_ui::settle_ids(&mut app.state);
+        let before = clips(&app.state.session)[i];
+        let steps = app.state.session.history.done();
+
+        run(&mut app, Cmd::Tool(PlTool::Slip));
+        let grid = Rect::new(150.0, 100.0, 850.0, 360.0);
+        let geom = PGeom::new(&app.state, grid);
+        let rect = geom.clip_rect(&before);
+        app.alt = true;
+        let x = rect.x + rect.w * 0.4;
+        app.mouse = (x, rect.y + rect.h * 0.6);
+        press_grid(&mut app, grid, false);
+        let Drag::Pl(drag @ PlDrag::Slip { .. }) = app.drag.take().unwrap() else { panic!("Slip tool drag") };
+        let delta = geom.x_of(24.0) - geom.x_of(0.0);
+        app.mouse.0 = x - 4.0 * delta;
+        drag_move(&mut app, drag.clone(), grid);
+        assert_eq!(clips(&app.state.session)[i].window, Some((500.0, 750.0)));
+        app.mouse.0 = x + 4.0 * delta;
+        drag_move(&mut app, drag.clone(), grid);
+        assert_eq!(clips(&app.state.session)[i].window, Some((0.0, 500.0)));
+        app.mouse.0 = x - delta;
+        drag_move(&mut app, drag.clone(), grid);
+        drag_end(&mut app, drag, grid);
+        let changed = clips(&app.state.session)[i];
+        assert_eq!(changed.window, Some((375.0, 687.5)), "move from captured ticks 48–144 to 72–168");
+        assert_eq!((changed.id.0, changed.position, changed.length, changed.timeline_length, changed.recording),
+            (before.id.0, START, 96, Some(96), before.recording));
+        assert_eq!(app.state.session.history.done(), steps + 1);
+
+        let play = |state: &State| {
+            let project = crate::rack::play_project(state);
+            let mut engine = os_engine::Engine::new(&project, &mut os_engine::SampleLibrary::default(), RATE, os_engine::PlayMode::Song);
+            engine.set_span(0, 288);
+            engine.render_all(512)
+        };
+        let onset = START as usize * 250 * 2;
+        let slipped = play(&app.state);
+        assert_eq!(slipped[onset - 2], 0.0);
+        assert!((slipped[onset] - 0.28).abs() < 1e-5);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(ARRANGER_EDIT));
+        assert_eq!(clips(&app.state.session)[i], before);
+        assert!((play(&app.state)[onset] - 0.22).abs() < 1e-5);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(ARRANGER_EDIT));
+        assert_eq!(clips(&app.state.session)[i], changed);
+        let path = dir.join("Slipped take.lemon");
+        crate::project_io::save(&mut app.state.session, &path).0.unwrap();
+        let mut reopened = self::app();
+        crate::project_io::open_headless(&mut reopened.state.session, &path).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while reopened.state.session.loading.is_some() && std::time::Instant::now() < deadline {
+            crate::project_io::host_tick(&mut reopened.state.session);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(reopened.state.session.loading.is_none());
+        let saved = clips(&reopened.state.session)[i];
+        assert_eq!((saved.id.0, saved.position, saved.length, saved.timeline_length, saved.window, saved.recording),
+            (changed.id.0, changed.position, changed.length, changed.timeline_length, changed.window, changed.recording));
+        assert_eq!(play(&reopened.state), slipped);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn trimming_a_recording_keeps_its_measured_source_and_playlist_span() {
         use crate::app::Win;
 

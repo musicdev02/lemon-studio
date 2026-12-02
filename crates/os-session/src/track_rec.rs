@@ -519,12 +519,22 @@ pub(crate) fn take_timing(s: &Session, index: u16) -> Option<std::rc::Rc<TakeTim
     wave.take_timing(&s.settings, path)
 }
 
+fn take_reversed(s: &Session, source: ClipSource) -> bool {
+    match source {
+        ClipSource::Channel(ch) => s.project.channel(ch).is_some_and(|channel| channel.sound.fx.flags & os_model::SampleFx::REVERSE != 0),
+        ClipSource::Pattern(_) => false,
+    }
+}
+
+pub(crate) fn slip_take_window(s: &Session, clip: &Clip, shift: f64) -> Option<(f64, f64)> {
+    let ClipSource::Channel(ch) = clip.source else { return None };
+    let timing = take_timing(s, ch)?;
+    let (start, _) = playlist::window(s, clip);
+    timing.slipped_window(start, shift, clip.length, s.project.ppq, take_reversed(s, clip.source))
+}
+
 pub(crate) fn take_window(s: &Session, original: &Clip, start: u32, end: u32, timing: Option<&TakeTiming>) -> (f64, f64) {
-    let reversed = timing.is_some()
-        && match original.source {
-            ClipSource::Channel(ch) => s.project.channel(ch).is_some_and(|channel| channel.sound.fx.flags & os_model::SampleFx::REVERSE != 0),
-            ClipSource::Pattern(_) => false,
-        };
+    let reversed = timing.is_some() && take_reversed(s, original.source);
     let (source_start, source_end) = playlist::window(s, original);
     let source_at = |tick| {
         if tick == original.position {

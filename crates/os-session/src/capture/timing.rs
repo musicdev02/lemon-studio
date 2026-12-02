@@ -131,12 +131,34 @@ impl TakeTiming {
     }
 
     fn move_source_ms(&self, start_ms: f64, ticks: f64, project_ppq: u16) -> f64 {
+        let stride = f64::from(self.ppq) / f64::from(project_ppq.max(1));
+        self.ms_at_tick(self.tick_at_ms(start_ms) + ticks * stride)
+    }
+
+    /// Move a window by the requested captured ticks, keeping the whole selection inside the recorded file.
+    pub fn slipped_window(&self, start_ms: f64, shift: f64, length: u32, project_ppq: u16, reversed: bool) -> Option<(f64, f64)> {
+        let last = (self.frames.len() - 1) as f64;
+        let stride = f64::from(self.ppq) / f64::from(project_ppq.max(1));
+        let span = f64::from(length) * stride;
+        if span > last || !start_ms.is_finite() {
+            return None;
+        }
+        let duration = self.ms_at_tick(last);
+        let original = if reversed { last - self.tick_at_ms(duration - start_ms) } else { self.tick_at_ms(start_ms) };
+        let start = (original + shift * stride).clamp(0.0, last - span);
+        let at = |tick| if reversed { duration - self.ms_at_tick(last - tick) } else { self.ms_at_tick(tick) };
+        Some((at(start), at(start + span)))
+    }
+
+    fn tick_at_ms(&self, start_ms: f64) -> f64 {
         let frame = (start_ms * f64::from(self.rate) / 1000.0).round().max(0.0) as u32;
         let hi = self.frames.partition_point(|&p| p < frame).clamp(1, self.frames.len() - 1);
         let (a, b) = (self.frames[hi - 1], self.frames[hi]);
-        let origin = (hi - 1) as f64 + f64::from(frame.saturating_sub(a)) / f64::from(b - a);
-        let tick = (origin + ticks * f64::from(self.ppq) / f64::from(project_ppq.max(1)))
-            .clamp(0.0, (self.frames.len() - 1) as f64);
+        (hi - 1) as f64 + f64::from(frame.clamp(a, b) - a) / f64::from(b - a)
+    }
+
+    fn ms_at_tick(&self, tick: f64) -> f64 {
+        let tick = tick.clamp(0.0, (self.frames.len() - 1) as f64);
         let left = tick.floor() as usize;
         let a = f64::from(self.frames[left]);
         let b = f64::from(self.frames[(left + 1).min(self.frames.len() - 1)]);
