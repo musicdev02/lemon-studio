@@ -6306,7 +6306,7 @@ fn pattern_plays(project: &Project, clips: &[os_model::Clip]) -> Vec<PatternPlay
 
 /// Control points as (tick, target word, value): a pattern's own, or those of every pattern clip of the playlist
 /// (spec: audio/pattern-controls.md, audio/song-structure.md "Control points").
-fn schedule_controls(project: &Project, mode: PlayMode) -> Vec<(u64, u32, i32)> {
+pub fn schedule_controls(project: &Project, mode: PlayMode) -> Vec<(u64, u32, i32)> {
     let points = |n: u16| project.patterns.iter().find(|p| p.number == n).map(|p| p.controls.as_slice()).unwrap_or(&[]);
     let place = |out: &mut Vec<_>, n: u16| {
         for c in points(n) {
