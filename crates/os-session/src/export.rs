@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -8,6 +9,9 @@
 // spec: audio/export.md
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
+
+use crate::export_files::Batch;
 
 
 /// The formats, in the form's order.
@@ -291,15 +295,56 @@ impl Job {
 /// Below this (-96 dB) a split track is silent and not written.
 const SILENT: f32 = 1.584_893_1e-5;
 
+pub const CANCELLED: &str = "Export cancelled";
+
+/// Cancellation can win until the batch is ready to publish. A batch already publishing finishes or rolls back.
+#[derive(Default)]
+pub(crate) struct Cancellation(AtomicU8);
+
+impl Cancellation {
+    const ACTIVE: u8 = 0;
+    const CANCELLED: u8 = 1;
+    const PUBLISHING: u8 = 2;
+
+    pub(crate) fn reset(&self) {
+        self.0.store(Self::ACTIVE, Ordering::Release);
+    }
+
+    pub(crate) fn request(&self) -> bool {
+        self.0.compare_exchange(Self::ACTIVE, Self::CANCELLED, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
+    pub(crate) fn check(&self) -> Result<(), String> {
+        if self.0.load(Ordering::Acquire) == Self::CANCELLED { Err(CANCELLED.into()) } else { Ok(()) }
+    }
+
+    fn begin_publication(&self) -> Result<(), String> {
+        self.0.compare_exchange(Self::ACTIVE, Self::PUBLISHING, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| ()).map_err(|_| CANCELLED.to_owned())
+    }
+}
+
 /// Writes the files of `job` from the render at `rate`: `mix` and the mixer tracks' outputs (interleaved stereo, by
 /// track number; empty unless Split mixer tracks), `song` frames long before the tail. Returns the files written.
 pub fn write(job: &Job, rate: u32, mix: Vec<f32>, tracks: Vec<Vec<f32>>, song: u64) -> Result<Vec<PathBuf>, String> {
+    write_cancellable(job, rate, mix, tracks, song, &Cancellation::default())
+}
+
+pub(crate) fn write_cancellable(job: &Job, rate: u32, mix: Vec<f32>, tracks: Vec<Vec<f32>>, song: u64, cancel: &Cancellation) -> Result<Vec<PathBuf>, String> {
+    cancel.check()?;
+    let mut batch = Batch::default();
+    if job.tracks.is_empty() {
+        stage_mix(&mut batch, job, rate, mix, tracks, song, cancel)?;
+    } else {
+        stage_tracks(&mut batch, job, rate, tracks, song, cancel)?;
+    }
+    cancel.begin_publication()?;
+    batch.publish()
+}
+
+fn stage_mix(batch: &mut Batch, job: &Job, rate: u32, mix: Vec<f32>, tracks: Vec<Vec<f32>>, song: u64, cancel: &Cancellation) -> Result<(), String> {
     let o = &job.options;
     let out_rate = if o.rate == 0 { rate } else { o.rate };
-    let mut written = Vec::new();
-    if !job.tracks.is_empty() {
-        return write_tracks(job, rate, tracks, song);
-    }
     let mix = shape(o, mix, song, rate, out_rate);
     let scale = f64::from(out_rate) / f64::from(rate);
     let meta = Meta {
@@ -308,42 +353,46 @@ pub fn write(job: &Job, rate: u32, mix: Vec<f32>, tracks: Vec<Vec<f32>>, song: u
         tempo: job.tempo,
     };
     for f in o.ticked() {
-        let path = job.file(f);
-        encode(o, f, &path, &mix, out_rate, &meta)?;
-        written.push(path);
+        cancel.check()?;
+        encode(batch, o, f, &job.file(f), &mix, out_rate, &meta)?;
     }
     if o.split {
         let dir = job.stems_folder();
         let mut made = false;
         for (t, audio) in tracks.into_iter().enumerate() {
+            cancel.check()?;
             if (t == 0 && !o.split_master) || audio.iter().all(|s| s.abs() < SILENT) {
                 continue;
             }
+            let formats = [WAV, FLAC].into_iter().filter(|&f| o.formats[f]);
+            if formats.clone().next().is_none() {
+                break;
+            }
             if !made {
-                std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+                batch.create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
                 made = true;
             }
             let audio = shape(o, audio, song, rate, out_rate);
             let name = job.track_name(t);
             // As FL, only WAV and FLAC (spec §3 "Split mixer tracks").
-            for f in o.ticked().filter(|&f| f == WAV || f == FLAC) {
+            for f in formats {
+                cancel.check()?;
                 let path = dir.join(format!("{t:02} {name}.{}", EXTENSIONS[f]));
-                encode(o, f, &path, &audio, out_rate, &Meta::default())?;
-                written.push(path);
+                encode(batch, o, f, &path, &audio, out_rate, &Meta::default())?;
             }
         }
     }
-    Ok(written)
+    Ok(())
 }
 
 /// Render to wave file... (the mixer track menu's File ▸): the outputs of `job.tracks` (from `tracks`, by track number),
 /// each in every format ticked, silent ones too. One track's file is named as the form's name; several are
 /// "<name> - <NN> <track name>". Lemon Studio's choice: the original's own naming and form were not looked at.
-fn write_tracks(job: &Job, rate: u32, mut tracks: Vec<Vec<f32>>, song: u64) -> Result<Vec<PathBuf>, String> {
+fn stage_tracks(batch: &mut Batch, job: &Job, rate: u32, mut tracks: Vec<Vec<f32>>, song: u64, cancel: &Cancellation) -> Result<(), String> {
     let o = &job.options;
     let out_rate = if o.rate == 0 { rate } else { o.rate };
-    let mut written = Vec::new();
     for &t in &job.tracks {
+        cancel.check()?;
         let audio = tracks.get_mut(usize::from(t)).map(std::mem::take).unwrap_or_default();
         let audio = shape(o, audio, song, rate, out_rate);
         let stem = match job.tracks.len() {
@@ -351,12 +400,12 @@ fn write_tracks(job: &Job, rate: u32, mut tracks: Vec<Vec<f32>>, song: u64) -> R
             _ => format!("{} - {t:02} {}", job.name, job.track_name(usize::from(t))),
         };
         for f in o.ticked() {
+            cancel.check()?;
             let path = job.folder.join(format!("{stem}.{}", EXTENSIONS[f]));
-            encode(o, f, &path, &audio, out_rate, &Meta::default())?;
-            written.push(path);
+            encode(batch, o, f, &path, &audio, out_rate, &Meta::default())?;
         }
     }
-    Ok(written)
+    Ok(())
 }
 
 /// The tail, the sample rate and the channels applied to interleaved stereo `audio`: interleaved, in the file's
@@ -489,8 +538,8 @@ struct Meta {
     tempo: (f64, f64),
 }
 
-/// Writes `audio` (interleaved, in the options' channel count) at `rate` as format `f` to `path`.
-fn encode(o: &Options, f: usize, path: &Path, audio: &[f32], rate: u32, meta: &Meta) -> Result<(), String> {
+/// Encodes one output into the batch before any final filenames are published.
+fn encode(batch: &mut Batch, o: &Options, f: usize, path: &Path, audio: &[f32], rate: u32, meta: &Meta) -> Result<(), String> {
     let ch = o.channel_count();
     let err = |e: String| format!("{}: {e}", path.display());
     let bytes = match f {
@@ -522,16 +571,7 @@ fn encode(o: &Options, f: usize, path: &Path, audio: &[f32], rate: u32, meta: &M
         }
         _ => ogg_bytes(audio, ch, rate, o.ogg_kbps).map_err(err)?,
     };
-    if !o.create_new {
-        return std::fs::write(path, bytes).map_err(|e| err(e.to_string()));
-    }
-    let mut file = std::fs::File::create_new(path).map_err(|e| err(e.to_string()))?;
-    if let Err(e) = std::io::Write::write_all(&mut file, &bytes) {
-        drop(file);
-        let _ = std::fs::remove_file(path);
-        return Err(err(e.to_string()));
-    }
-    Ok(())
+    batch.stage(path, &bytes, o.create_new).map_err(|e| err(e.to_string()))
 }
 
 /// A WAV file: PCM at 16 or 24 bits (dithered when `dither`), IEEE float at 32; with `cue `, `LIST`/`adtl`, `smpl` and

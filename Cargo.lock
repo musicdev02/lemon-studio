@@ -3317,6 +3317,7 @@ dependencies = [
  "press",
  "pulp-filter",
  "pulseaudio",
+ "same-file",
  "serde",
  "serde_json",
  "sha2",

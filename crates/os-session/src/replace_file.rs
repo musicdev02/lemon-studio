@@ -69,7 +69,7 @@ pub(crate) fn write_new<T>(target: &Path, write: impl FnOnce(&mut File) -> io::R
 }
 
 /// Flush the directory entry after publication where the platform allows a directory handle.
-fn sync_parent(target: &Path) {
+pub(crate) fn sync_parent(target: &Path) {
     #[cfg(unix)]
     if let Some(dir) = target.parent().and_then(|d| std::fs::File::open(if d.as_os_str().is_empty() { Path::new(".") } else { d }).ok()) {
         let _ = dir.sync_all();

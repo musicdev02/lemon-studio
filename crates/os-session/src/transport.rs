@@ -135,6 +135,7 @@ pub struct Shared {
     /// An export is running, its progress in 1/1000 of the song, and its outcome once done.
     exporting: AtomicBool,
     export_permille: AtomicU32,
+    export_cancel: crate::export::Cancellation,
     export_result: Mutex<Option<Result<(f64, Vec<PathBuf>), String>>>,
     /// Peak of the last block, f32 bits, per side.
     peak_l: AtomicU32,
@@ -843,6 +844,7 @@ impl Transport {
         self.forget_sent();
         self.shared.generation.fetch_add(1, Ordering::AcqRel);
         self.shared.state.store(STOPPED, Ordering::Release);
+        self.shared.export_cancel.reset();
         self.shared.export_permille.store(0, Ordering::Relaxed);
         self.shared.exporting.store(true, Ordering::Release);
         if self.tx.send(Cmd::Export(Box::new(project.clone()), mode, rate, Box::new(job))).is_err() {
@@ -851,6 +853,11 @@ impl Transport {
             }
             self.shared.exporting.store(false, Ordering::Release);
         }
+    }
+
+    /// Requests cancellation before the worker starts publishing the batch.
+    pub fn cancel_export(&self) -> bool {
+        self.shared.exporting.load(Ordering::Acquire) && self.shared.export_cancel.request()
     }
 
     /// The running export's progress, or its outcome once (then `Idle` again).
@@ -1695,6 +1702,7 @@ impl Feeder {
 /// app crashed on close.
 impl Drop for Transport {
     fn drop(&mut self) {
+        self.cancel_export();
         // The audio thread ends when its command channel closes.
         drop(std::mem::replace(&mut self.tx, mpsc::channel().0));
         if let Some(t) = self.thread.take() {
@@ -1849,6 +1857,7 @@ fn bar_start(project: &Project, number: u16, tick: u64) -> u64 {
 /// `job`; returns the written length in seconds and the files. Runs on the audio thread with no stream open.
 // spec: audio/export.md
 fn export(project: &Project, mode: PlayMode, rate: u32, job: &crate::export::Job, library: &mut SampleLibrary, inst: &Instruments, shared: &Shared) -> Result<(f64, Vec<PathBuf>), String> {
+    shared.export_cancel.check()?;
     let o = &job.options;
     let mut e = engine(project, library, rate, mode, inst, true);
     e.set_interpolation(o.points);
@@ -1865,6 +1874,7 @@ fn export(project: &Project, mode: PlayMode, rate: u32, job: &crate::export::Job
     let tail = if o.tail == crate::export::Tail::Cut { 0 } else { u64::from(rate) * EXPORT_TAIL_MAX_SECS };
     let mut audio: Vec<f32> = Vec::with_capacity(2 * (estimate as usize + rate as usize));
     let song = loop {
+        shared.export_cancel.check()?;
         let done = e.render_ticks(32, &mut audio);
         let frames = audio.len() as u64 / 2;
         shared.export_permille.store((frames * 1000 / estimate).min(999) as u32, Ordering::Relaxed);
@@ -1878,7 +1888,7 @@ fn export(project: &Project, mode: PlayMode, rate: u32, job: &crate::export::Job
     drop(e);
     // The file's length: the song, plus the tail when it rings out.
     let frames = if o.tail == crate::export::Tail::Ring { audio.len() as u64 / 2 } else { song };
-    let files = crate::export::write(job, rate, audio, tracks, song)?;
+    let files = crate::export::write_cancellable(job, rate, audio, tracks, song, &shared.export_cancel)?;
     Ok((frames as f64 / f64::from(rate), files))
 }
 
@@ -2680,9 +2690,9 @@ impl Audio {
         reset_instruments(&self.inst);
         self.dirty = false;
         if let Ok(mut slot) = self.shared.export_result.lock() {
+            self.shared.exporting.store(false, Ordering::Release);
             *slot = Some(result);
         }
-        self.shared.exporting.store(false, Ordering::Release);
         self.listen_retry = true;
     }
 

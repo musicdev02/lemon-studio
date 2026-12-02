@@ -2013,6 +2013,13 @@ impl App {
         self.invalidate();
     }
 
+    pub fn cancel_export(&mut self) {
+        if self.state.session.export.is_some() && self.state.session.transport.cancel_export() {
+            self.state.message = Some("Cancelling export…".into());
+            self.invalidate();
+        }
+    }
+
     /// Follows a running export: moves the progress bar, then reports the result (a pattern render's goes to
     /// `pattern_render_done`).
     pub fn export_tick(&mut self) {
@@ -2038,6 +2045,7 @@ impl App {
                         let more = if files.len() > 1 { format!(" + {} more", files.len() - 1) } else { String::new() };
                         format!("Exported {}:{:02} to {name}{more}", (secs / 60.0) as u32, (secs % 60.0) as u32)
                     }
+                    Err(e) if e == crate::export::CANCELLED => e,
                     Err(e) => format!("Export failed: {e}"),
                 });
                 self.invalidate();
@@ -4839,7 +4847,7 @@ impl App {
         }
         if let Some((name, p)) = &self.state.session.export {
             let status = format!("Rendering {name}   {:.0} %", p * 100.0);
-            crate::loading_ui::panel(canvas, &self.theme.colors, "Exporting", &status, *p);
+            crate::loading_ui::panel(canvas, &self.theme.colors, "Exporting (Esc to cancel)", &status, *p);
         }
     }
 
@@ -8295,6 +8303,9 @@ impl App {
     pub fn key(&mut self, key: &crate::keys::Key, ctrl: bool, alt: bool) {
         use crate::keys::{Key, NamedKey};
         self.invalidate();
+        if self.state.session.export.is_some() && matches!(key, Key::Named(NamedKey::Escape)) {
+            return self.cancel_export();
+        }
         if matches!(key, Key::Named(NamedKey::Escape)) {
             self.finish_rack_graph();
         }
@@ -22238,6 +22249,64 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         app.state.message.clone().unwrap_or_default()
+    }
+
+    #[test]
+    fn mixer_stems_preserve_existing_outputs_when_the_second_destination_is_blocked() {
+        let (mut app, _) = plugin_clip_app();
+        app.state.session.project.get_mut().channels.last_mut().unwrap().mixer_track = 2;
+        let dir = std::env::temp_dir().join(format!("lemon-mixer-stem-rollback-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let first = dir.join("Chosen - 01 Bus 1.wav");
+        let second = dir.join("Chosen - 02 Bus 2.wav");
+        let original = crate::missing_ui::tests::wav(456);
+        std::fs::write(&first, &original).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        let start = |app: &mut App| {
+            app.state.set_song_mode(true);
+            app.open_track_render(vec![1, 2]);
+            let Some(crate::dialog::Modal { body: crate::dialog::Body::Project(crate::project_forms::Form::Export(form)), .. }) = app.state.dialogs.last_mut()
+            else { panic!("the mixer render form is shown"); };
+            form.folder = dir.clone();
+            form.name.set("Chosen");
+            form.o.tail = crate::export::Tail::Cut;
+            form.o.reveal = false;
+            app.dialog_click(crate::dialog::DHit::Form(crate::project_forms::FHit::Main));
+            assert!(app.state.session.export.is_some());
+        };
+
+        start(&mut app);
+        let failed = finish_playlist_render(&mut app);
+        assert!(failed.starts_with("Export failed:") && failed.contains("Chosen - 02 Bus 2.wav"), "{failed}");
+        assert!(std::fs::read(&first).unwrap() == original, "a valid earlier WAV was replaced by the failed export");
+        assert!(second.is_dir());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+
+        std::fs::remove_dir(&second).unwrap();
+        // The audio worker resets the installed instruments before rendering. Hold one extra instance so the
+        // Escape event always reaches the running operation before it can finish.
+        let gate = std::sync::Arc::new(std::sync::Mutex::new(os_engine::chain::Chain::new(Vec::new())));
+        let guard = gate.lock().unwrap();
+        let mut instruments = app.state.session.plugins.instruments();
+        instruments.push((999, gate.clone()));
+        app.state.session.transport.set_instruments(instruments);
+        start(&mut app);
+        app.key(&crate::keys::Key::Named(crate::keys::NamedKey::Escape), false, false);
+        drop(guard);
+        assert_eq!(finish_playlist_render(&mut app), "Export cancelled");
+        assert!(std::fs::read(&first).unwrap() == original && !second.exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+        start(&mut app);
+        let message = finish_playlist_render(&mut app);
+        assert!(message.starts_with("Exported "), "{message}");
+        let first = os_engine::sample::load(&first).unwrap();
+        let second = os_engine::sample::load(&second).unwrap();
+        assert_eq!(first.frames(), second.frames());
+        assert!(first.frames() > 456);
+        assert!(second.left.iter().any(|sample| sample.abs() > 0.01));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// An app whose rack has a hosted plugin channel (Lemon Trio) playing a note in pattern 1, which one playlist clip

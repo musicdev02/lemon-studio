@@ -801,6 +801,11 @@ impl ApplicationHandler for Shell {
             _ => false,
         };
         if press && self.app.loading() {
+            if matches!(&event, WindowEvent::KeyboardInput { event, .. }
+                if event.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape))
+            {
+                self.app.cancel_export();
+            }
             return;
         }
         // Linux: a wheel turn over a docked plugin window is the plugin window's alone; nothing behind it scrolls

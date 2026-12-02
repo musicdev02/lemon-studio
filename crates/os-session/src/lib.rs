@@ -38,6 +38,7 @@ pub mod editor_process;
 pub mod effect_ports;
 pub mod enable_groups;
 pub mod export;
+mod export_files;
 pub mod factory_folder;
 pub mod flam;
 pub mod flip;
