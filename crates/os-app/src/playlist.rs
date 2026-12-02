@@ -10,7 +10,6 @@
 mod render_context;
 
 use std::borrow::Cow;
-#[cfg(test)]
 use std::collections::HashMap;
 pub use crate::edit::playlist::*;
 pub use crate::icon::ICONS;
@@ -75,19 +74,12 @@ pub fn arr_begin(s: &mut State, name: &'static str) {
     s.playlist.arr_before = Some((name, clips(&s.session).to_vec(), markers(&s.session).to_vec()));
 }
 
-/// `arr_commit` with `first` applied before the clips' and markers' commands.
-fn arr_commit_first(s: &mut State, first: Vec<Command>) -> bool {
-    s.playlist.arr_first = first;
-    arr_commit(s, Vec::new())
-}
-
 /// The edit begun by `arr_begin` applied as commands: what it made of the clips and markers goes in by `set_clips` and
 /// `set_markers`, with `extra` (what else the edit changes, as commands), as one undo step; the arrangement is put
 /// back first, so the step holds the commands' undo. The selection the edit left is kept (the commands give the clips
 /// their order). False when nothing changed (no step, none of `extra` applied).
 pub fn arr_commit(s: &mut State, extra: Vec<Command>) -> bool {
     let Some((name, clips0, markers0)) = s.playlist.arr_before.take() else {
-        s.playlist.arr_first.clear();
         return false;
     };
     let (clips1, markers1) = (clips(&s.session).to_vec(), markers(&s.session).to_vec());
@@ -95,12 +87,11 @@ pub fn arr_commit(s: &mut State, extra: Vec<Command>) -> bool {
     let clips_changed = !same(&clips0, &clips1);
     let markers_changed = markers0 != markers1;
     if !clips_changed && !markers_changed {
-        s.playlist.arr_first.clear();
         return false;
     }
     let sel = s.playlist.sel.clone();
     let p = &s.session.project;
-    let mut commands = std::mem::take(&mut s.playlist.arr_first);
+    let mut commands = Vec::new();
     if clips_changed {
         commands.push(Command::SetClips { clips: clips1.iter().map(|c| crate::control::command::ClipIn::of(c, p)).collect() });
     }
@@ -773,8 +764,6 @@ pub struct TextEdit {
 pub struct PlaylistState {
     /// The automation points' edit or drag under way (`auto_begin`): its step's name, the channel and its points before.
     pub auto_before: Option<(&'static str, u16, Vec<AutoPoint>)>,
-    /// Commands `arr_commit` applies before the clips' (`arr_commit_first`).
-    pub arr_first: Vec<Command>,
     /// The edit or drag under way (`arr_begin`): its step's name and the shown arrangement's clips and markers before.
     pub arr_before: Option<(&'static str, Vec<Clip>, Vec<TimeMarker>)>,
     pub tool: PlTool,
@@ -902,7 +891,6 @@ impl Default for PlaylistState {
     fn default() -> Self {
         PlaylistState {
             auto_before: None,
-            arr_first: Vec::new(),
             arr_before: None,
             tool: PlTool::Draw,
             snap: EditorSnap::Main,
@@ -1682,33 +1670,75 @@ fn end_solo(s: &mut State) -> Vec<bool> {
     }
 }
 
-/// Make unique: a pattern clip gets its own copy of the pattern (§5).
-pub fn make_unique(s: &mut State, idx: &[usize]) -> Vec<u16> {
-    // Each pattern clip gets a copy of its pattern, numbered after the last; one step.
-    arr_begin(s, ARRANGER_EDIT);
-    let mut top = s.session.project.patterns.iter().map(|p| p.number).max().unwrap_or(0);
-    let (mut made, mut copies) = (Vec::new(), Vec::new());
+/// Make selected pattern and automation clips independent of the clips outside the selection.
+fn make_unique(s: &mut State, idx: &[usize]) -> Result<Option<ClipSource>, String> {
+    use crate::control::command::ClipIn;
+
+    enum NewSource {
+        Pattern(u16),
+        Channel(usize),
+    }
+
+    clip_ids(s);
+    let p = &s.session.project;
+    let mut top = p.patterns.iter().map(|p| p.number).max().unwrap_or(0);
+    let mut automation_copies = HashMap::new();
+    let mut replacements = HashMap::new();
+    let mut copies = Vec::new();
+    let (mut last, mut last_pattern) = (None, None);
     for &i in idx {
-        let Some(c) = clips(&s.session).get(i).copied() else { continue };
-        let ClipSource::Pattern(n) = c.source else { continue };
-        let next = top.max(n) + 1;
-        top = next;
-        let base = s.session.project.pattern(n).and_then(|p| p.name.clone()).unwrap_or_else(|| format!("Pattern {n}"));
-        copies.push(Command::CopyPattern { from: n, to: next, name: Some(format!("{base} #2")) });
-        if let Some(cl) = arr_mut(&mut s.session).clips.get_mut(i) {
-            cl.source = ClipSource::Pattern(next);
+        let Some(clip) = clips(&s.session).get(i) else { continue };
+        let id = clip.id.0;
+        if replacements.contains_key(&id) {
+            continue;
         }
-        made.push(next);
+        let source = match clip.source {
+            ClipSource::Pattern(n) => {
+                top = top.max(n).checked_add(1).filter(|&n| n <= crate::edit::patterns::MAX)
+                    .ok_or("Make unique: no room for another pattern")?;
+                let base = p.pattern(n).and_then(|p| p.name.clone()).unwrap_or_else(|| format!("Pattern {n}"));
+                copies.push(Command::CopyPattern { from: n, to: top, name: Some(format!("{base} #2")) });
+                last_pattern = Some(top);
+                NewSource::Pattern(top)
+            }
+            ClipSource::Channel(ch) => {
+                let Some(channel) = p.channel(ch).filter(|ch| ch.kind == ChannelKind::Automation) else { continue };
+                // Selected instances of one automation channel continue to share an editable curve.
+                let result = *automation_copies.entry(channel.id.0).or_insert_with(|| {
+                    let result = copies.len();
+                    copies.push(Command::CloneChannel { channel: channel.id.0, at_end: true });
+                    result
+                });
+                NewSource::Channel(result)
+            }
+        };
+        replacements.insert(id, source);
+        last = Some(id);
     }
-    // The copies first, so the clips name patterns the project holds.
-    if !arr_commit_first(s, copies) {
-        return Vec::new();
-    }
-    if let Some(&next) = made.last() {
-        s.playlist.source = Some(ClipSource::Pattern(next));
+    let Some(last) = last else { return Ok(None) };
+
+    let sel = s.playlist.sel.clone();
+    let result = crate::control_ui::command_then(s, "Make unique", copies, |s, results| {
+        let clips = clips(&s.session).iter().map(|clip| {
+            let mut record = ClipIn::of(clip, &s.session.project);
+            match replacements.get(&clip.id.0) {
+                Some(NewSource::Pattern(n)) => record.pattern = Some(*n),
+                Some(NewSource::Channel(i)) => record.channel = Some(results[*i]["channel"].as_u64().unwrap_or_default() as u32),
+                None => {}
+            }
+            record
+        }).collect();
+        vec![Command::SetClips { clips }]
+    });
+    // The operation leaves playlist order alone. Cloning a rack channel can clear the selection.
+    s.playlist.sel = sel;
+    result?;
+    let source = clips(&s.session).iter().find(|clip| clip.id.0 == last).map(|clip| clip.source);
+    s.playlist.source = source;
+    if let Some(next) = last_pattern {
         s.set_pattern(next);
     }
-    made
+    Ok(source)
 }
 
 fn change_clip_source(s: &State, clip: u32, channel: Option<u32>, window: Option<(f64, f64)>) -> Command {
@@ -1747,7 +1777,7 @@ fn clone_clip_source(
     Ok(r[0]["channel"].as_u64().unwrap_or_default() as u32)
 }
 
-/// Make unique on an audio or automation clip: copy its source channel and attach this clip to the copy.
+/// Make unique on an audio clip: copy its source channel and attach this clip to the copy.
 pub fn make_unique_audio(s: &mut State, i: usize) -> Option<String> {
     clip_ids(s);
     let c = clips(&s.session).get(i)?;
@@ -4492,8 +4522,11 @@ pub fn run(app: &mut App, cmd: Cmd) -> Option<String> {
         }
         Cmd::MakeUnique => {
             let sel = s.playlist.sel.clone();
-            let made = make_unique(s, &sel);
-            if made.is_empty() { Some("Make unique: select a pattern clip".into()) } else { None }
+            match make_unique(s, &sel) {
+                Ok(Some(_)) => None,
+                Ok(None) => Some("Make unique: select a pattern or automation clip".into()),
+                Err(error) => Some(error),
+            }
         }
         Cmd::InsertSpace => {
             arr_edit(s, ARRANGER_EDIT, insert_space);
@@ -4702,9 +4735,14 @@ pub fn run(app: &mut App, cmd: Cmd) -> Option<String> {
             arr_edit(s, ARRANGER_EDIT, |s| delete(s, vec![i]));
             None
         }
-        Cmd::ClipUnique(i) if clips(&s.session).get(i).is_some_and(|c| source_kind(&s.session, c.source) != PickKind::Pattern) => make_unique_audio(s, i),
+        Cmd::ClipUnique(i) if clips(&s.session).get(i).is_some_and(|c| source_kind(&s.session, c.source) == PickKind::Audio) => make_unique_audio(s, i),
         Cmd::ClipUnique(i) => {
-            make_unique(s, &[i]).first().map(|n| format!("Made unique: pattern {n}"))
+            match make_unique(s, &[i]) {
+                Ok(Some(ClipSource::Pattern(n))) => Some(format!("Made unique: pattern {n}")),
+                Ok(Some(ClipSource::Channel(ch))) => s.session.project.channel(ch).map(|c| format!("Made unique: {}", c.name.as_deref().unwrap_or_default())),
+                Ok(None) => None,
+                Err(error) => Some(error),
+            }
         }
         Cmd::ClipUniqueSample(i) => Some(make_unique_sample(s, i)),
         Cmd::OpenExternalAudioEditor(channel) => {
@@ -6166,6 +6204,74 @@ mod tests {
         let mut app = App::new(None);
         app.state.session.project = crate::locked::Locked::new(crate::projects::test_project());
         app
+    }
+
+    #[test]
+    fn make_unique_groups_selected_automation_and_patterns_in_one_step() {
+        use crate::app::Win;
+        use crate::keys::Key;
+
+        let mut app = app();
+        let target = target::mixer(1, target::MIXER_VOLUME);
+        let points = vec![AutoPoint::new(0.0, 0.5), AutoPoint::new(2.0, 0.75), AutoPoint::new(4.0, 1.0)];
+        let row = automation_channel(&mut app.state, target, "Volume", points);
+        let ch = app.state.session.project.channels[row].index;
+        let source = ClipSource::Channel(ch);
+        let mut left = Clip::new(0, 192, 0, source);
+        left.window = Some((1.0, 3.0));
+        let mut right = Clip::new(768, 96, 2, source);
+        right.window = Some((0.5, 1.5));
+        arr_mut(&mut app.state.session).clips = vec![
+            left,
+            Clip::new(192, 192, 1, ClipSource::Pattern(1)),
+            Clip::new(384, 384, 0, source),
+            right,
+            Clip::new(960, 96, 1, ClipSource::Pattern(1)),
+            Clip::new(1152, 96, 1, ClipSource::Pattern(1)),
+        ];
+        clip_ids(&mut app.state);
+        let before = clips(&app.state.session).to_vec();
+        let original = app.state.session.project.automation(ch).unwrap().clone();
+        let selected = vec![0, 1, 3, 4];
+        app.state.playlist.sel = selected.clone();
+        app.state.z = vec![Win::Playlist];
+        app.shift = true;
+        let steps = app.state.session.history.at();
+        app.key_on(None, &Key::Character("c".into()), true, false);
+
+        assert_eq!(app.state.session.history.at(), steps + 1);
+        assert_eq!(app.state.playlist.sel, selected);
+        let after = clips(&app.state.session).to_vec();
+        let ClipSource::Channel(unique) = after[0].source else { panic!("automation clone") };
+        assert_ne!(unique, ch);
+        assert_eq!(after[3].source, ClipSource::Channel(unique));
+        assert_eq!(after[2].source, source);
+        assert_eq!(after[5].source, ClipSource::Pattern(1));
+        assert_eq!(after[1].source, ClipSource::Pattern(2));
+        assert_eq!(after[4].source, ClipSource::Pattern(3));
+        for (old, new) in before.iter().zip(&after) {
+            assert_eq!(old.id.0, new.id.0);
+            assert_eq!(*old, Clip { source: old.source, ..*new }, "clip settings and trims");
+        }
+        let made = app.state.session.project.automation(unique).unwrap();
+        assert_eq!(made.targets, [target]);
+        assert_eq!(made.points, original.points);
+        assert!(made.points.iter().zip(&original.points).all(|(a, b)| a.id.0 != b.id.0));
+
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Make unique"));
+        assert_eq!(clips(&app.state.session), before);
+        assert!(app.state.session.project.automation(unique).is_none());
+        assert!(app.state.session.project.pattern(2).is_none());
+        assert!(app.state.session.project.pattern(3).is_none());
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some("Make unique"));
+        assert_eq!(clips(&app.state.session), after);
+
+        app.state.value_clip = Some(0.25);
+        run(&mut app, Cmd::PointPaste(unique, 1));
+        let p = &app.state.session.project;
+        assert_eq!(p.automation(unique).unwrap().points[1].value, 0.25);
+        assert_eq!(p.automation(ch), Some(&original));
+        assert_eq!(clips(&app.state.session)[2], before[2]);
     }
 
     /// A solo belongs to the arrangement it was made in: shown another one, soloing there starts afresh rather than
