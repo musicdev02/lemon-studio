@@ -385,15 +385,11 @@ pub const TRANSPARENT_MENUS: Check = Check { key: "transparent_menus", label: "T
 /// ui/animations.md §4.9.
 pub const TRANSPARENT_WINDOWS: Combo = Combo { key: "transparent_windows", label: "Transparent windows", choices: &["Off", "On"], default: 0 };
 
-/// General ▸ Input: stored and shown only. Lemon Studio has no pen or touch input yet; when it does, these choices are
-/// where it starts. Spec: ui/settings-choices.md "Input: Optimize for (2026-10-16)".
+/// General ▸ Input: Pencil enables the optional secondary drawing gesture for pen contacts reported as touch.
 pub const OPTIMIZE_FOR: Combo =
     Combo { key: "optimize_for", label: "Optimize for", choices: &["Multi-button mouse", "Pencil", "Multi-touch monitor"], default: 0 };
 
-/// General ▸ Input: stored and shown only. The windowing system hands Lemon Studio a pen's tip and barrel button as the
-/// mouse's left and right buttons, so there is nothing to swap yet; when Lemon Studio reads pen input, on swaps what the
-/// tip and the barrel button do. Spec: ui/settings-choices.md "Input: Optimize for (2026-10-16)" (Invert pencil
-/// buttons).
+/// General ▸ Input: a pen contact reported as touch uses the secondary gesture on drawing areas in Pencil mode.
 pub const INVERT_PENCIL_BUTTONS: Check = Check { key: "invert_pencil_buttons", label: "Swap mouse buttons for drawing", default: false };
 
 /// Audio ▸ Input / output: while another program is in front, the audio output closes and a playing transport pauses;

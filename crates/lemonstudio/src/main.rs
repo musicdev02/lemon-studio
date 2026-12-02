@@ -94,9 +94,8 @@ struct Shell {
     detached: Vec<detached_win::DetWin>,
     /// The key event being handled came to this detached window: it goes to the app on that window's surface.
     key_on: Option<app::Win>,
-    /// The finger or pen that stands in for the mouse, and where it last was (physical pixels in its window). The window
-    /// system reports a touch apart from the mouse and sends no mouse events for it (`touch_event`).
-    touch: Option<(u64, (f64, f64))>,
+    /// The finger or pen that stands in for the mouse, where it last was, and which button it pressed.
+    touch: Option<(u64, (f64, f64), MouseButton)>,
 }
 
 /// Frame timing for tuning (`OS_FRAMES=<file>`): per frame the time, what was repainted (`full` or the number of
@@ -362,30 +361,31 @@ impl Shell {
         self.pending = true;
     }
 
-    /// A touch screen's finger or pen plays the left mouse button: the first one down moves the pointer there and
-    /// presses, its moves move the pointer, and lifting it (or the system cancelling it) releases. Other fingers down at
-    /// the same time do nothing. While a knob or scroll-bar drag holds the cursor (`lock`), the finger's moves drive it
-    /// as the mouse's raw motion would.
+    /// The first finger or pen contact moves the pointer and presses a mouse button. Its end or cancellation
+    /// releases the same button. Pencil mode can use the secondary button on drawing surfaces.
     fn touch_event(&mut self, el: &ActiveEventLoop, id: WindowId, touch: Touch) {
         let Touch { device_id, phase, location, id: finger, .. } = touch;
         let at = (location.x, location.y);
         let moved = WindowEvent::CursorMoved { device_id, position: location };
-        let button = |state| WindowEvent::MouseInput { device_id, state, button: MouseButton::Left };
+        let input = |state, button| WindowEvent::MouseInput { device_id, state, button };
         match phase {
             TouchPhase::Started => {
                 if self.touch.is_some() {
                     return;
                 }
-                self.touch = Some((finger, at));
                 self.window_event(el, id, moved);
-                self.window_event(el, id, button(ElementState::Pressed));
+                let surface = self.detached_of(id).map(|i| self.detached[i].win);
+                let secondary = self.app.on(surface, |app| app.pencil_uses_secondary_button());
+                let button = if secondary { MouseButton::Right } else { MouseButton::Left };
+                self.touch = Some((finger, at, button));
+                self.window_event(el, id, input(ElementState::Pressed, button));
             }
             TouchPhase::Moved => {
-                let Some((held, last)) = self.touch else { return };
+                let Some((held, last, button)) = self.touch else { return };
                 if held != finger {
                     return;
                 }
-                self.touch = Some((finger, at));
+                self.touch = Some((finger, at, button));
                 if self.lock.is_some() {
                     self.held_motion((at.0 - last.0, at.1 - last.1));
                 } else {
@@ -393,14 +393,12 @@ impl Shell {
                 }
             }
             TouchPhase::Ended | TouchPhase::Cancelled => {
-                if self.touch.is_none_or(|(held, _)| held != finger) {
-                    return;
-                }
+                let Some((_, _, button)) = self.touch.filter(|(held, ..)| *held == finger) else { return };
                 self.touch = None;
                 if self.lock.is_none() {
                     self.window_event(el, id, moved);
                 }
-                self.window_event(el, id, button(ElementState::Released));
+                self.window_event(el, id, input(ElementState::Released, button));
             }
         }
     }

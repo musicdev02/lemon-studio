@@ -5795,6 +5795,21 @@ impl App {
         self.hits.iter().rev().find(|h| h.rect.contains(x, y))
     }
 
+    /// A contact in Pencil mode can start the drawing area's secondary gesture.
+    pub fn pencil_uses_secondary_button(&self) -> bool {
+        use crate::{events, playlist::PlTool};
+        let settings = &self.state.session.settings;
+        if settings.choice(&crate::prefs::OPTIMIZE_FOR) != "Pencil" || !settings.check(&crate::prefs::INVERT_PENCIL_BUTTONS) {
+            return false;
+        }
+        match self.top_hit(self.mouse.0, self.mouse.1).map(|h| &h.action) {
+            Some(Action::PianoGrid | Action::PianoNote(_)) => matches!(self.state.piano.tool, piano::Tool::Draw | piano::Tool::Paint),
+            Some(Action::PlaylistArea) => matches!(self.state.playlist.tool, PlTool::Draw | PlTool::Paint),
+            Some(Action::Events(events::EvAct::Graph)) => matches!(self.state.events.tool, events::Tool::Draw | events::Tool::Paint | events::Tool::Interpolate),
+            _ => false,
+        }
+    }
+
     /// Mouse moved; returns whether a repaint is needed.
     pub fn mouse_move(&mut self, x: f32, y: f32) -> bool {
         self.mouse = (x, y);

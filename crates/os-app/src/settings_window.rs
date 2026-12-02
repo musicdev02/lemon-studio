@@ -751,7 +751,7 @@ mod tests {
     }
 
     /// "Swap mouse buttons for drawing" (General ▸ Input; spec: ui/settings-choices.md "Input: Optimize for"): off by default,
-    /// ticked and unticked on the page, kept for the next start; nothing reads it yet (pens arrive as the mouse).
+    /// ticked and unticked on the page and kept for the next start.
     #[test]
     fn invert_pencil_buttons_is_stored_and_shown() {
         assert!(!check(&INVERT_PENCIL_BUTTONS));
@@ -775,6 +775,30 @@ mod tests {
         click(&mut app, &mut c, r);
         assert!(!check(&INVERT_PENCIL_BUTTONS));
         assert_eq!(app.state.message.as_deref(), Some("Swap mouse buttons for drawing: off"));
+    }
+
+    #[test]
+    fn pencil_secondary_gesture_is_limited_to_drawing_and_pencil_mode() {
+        let mut app = App::new(None);
+        app.mouse = (10.0, 10.0);
+        app.hits.push(crate::app::Hit {
+            rect: Rect::new(0.0, 0.0, 20.0, 20.0),
+            action: Action::PianoGrid,
+            hint: "".into(),
+            win: Some(crate::app::Win::PianoRoll),
+            menu: 0,
+            reveal: None,
+        });
+        set_check(&INVERT_PENCIL_BUTTONS, true);
+        assert!(!app.pencil_uses_secondary_button(), "the mouse profile leaves touch alone");
+        set_choice(&OPTIMIZE_FOR, 1);
+        assert!(app.pencil_uses_secondary_button());
+        app.state.piano.tool = crate::piano::Tool::Select;
+        assert!(!app.pencil_uses_secondary_button(), "selection keeps the primary button");
+        app.state.piano.tool = crate::piano::Tool::Draw;
+        set_check(&INVERT_PENCIL_BUTTONS, false);
+        assert!(!app.pencil_uses_secondary_button());
+        set_choice(&OPTIMIZE_FOR, 0);
     }
 
     /// Settings ▸ Recording (spec: ui/settings.md "Recording"): every control works, and each is the setting the Record
