@@ -197,6 +197,103 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+    #[test]
+    fn authored_pad_velocity_layers_follow_host_undo_and_native_reopen() {
+        use crate::{history, presets::{WindowEdit, window_edit_in}, project_io, session::Session};
+        use lemon_drum_sampler::state::{L_VEL_HI, L_VEL_LO};
+
+        let dir = std::env::temp_dir().join(format!("lemon-pad-layers-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let files: Vec<_> = [440.0f32, 660.0, 880.0].into_iter().enumerate().map(|(i, hz)| {
+            let path = dir.join(format!("Take {i}.wav"));
+            let audio: Vec<_> = (0..4096).flat_map(|frame| {
+                let v = (std::f32::consts::TAU * hz * frame as f32 / 48000.0).sin() * 0.5;
+                [v, v]
+            }).collect();
+            os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&path).unwrap(), 48000, &audio).unwrap();
+            path
+        }).collect();
+        let play = |s: &Session, row: usize, velocity: u8, want: Option<f32>| {
+            let mut p = s.plugins.hosted[&row].plugin.lock().unwrap();
+            let (mut left, mut right) = (vec![0.0; 4800], vec![0.0; 4800]);
+            os_engine::Instrument::note_on(&mut *p, 0, 37, f32::from(velocity) / 128.0);
+            os_engine::Instrument::process(&mut *p, 48000, &mut left, &mut right);
+            if let Some(want) = want {
+                let window = &left[512..3584];
+                assert!(window.iter().any(|x| x.abs() > 0.03), "no pad output at velocity {velocity}");
+                let cycles = window.windows(2).filter(|v| v[0] <= 0.0 && v[1] > 0.0).count();
+                let actual = cycles as f32 * 48000.0 / window.len() as f32;
+                assert!((want - actual).abs() < 18.0, "velocity {velocity}: wanted {want} Hz, heard {actual} Hz");
+            } else {
+                assert!(left.iter().chain(&right).all(|x| x.abs() < 1e-6), "velocity {velocity} should sit in the original gap");
+            }
+        };
+        let settings = crate::settings_file::SettingsStore::memory();
+        let mut state = State::default();
+        assert!(state.load_layer(0, 0, files[0].to_str().unwrap()));
+        assert!(state.load_layer(0, 1, files[1].to_str().unwrap()));
+        state.set_layer(0, 0, L_VEL_HI, 63);
+        state.set_layer(0, 1, L_VEL_LO, 64);
+        let mut s = Session::new(crate::projects::test_project(), crate::transport::Transport::new(None), settings);
+        s.plugins = Plugins::builtins();
+        s.plugins.set_rate(48000);
+        let row = crate::projects::add_plugin_channel_in(&mut s, FILE_NAME, "Velocity kit".into(), state.to_bytes());
+        crate::control::settle_in(&mut s);
+        sync_drums(&mut s);
+        play(&s, row, 62, Some(440.0));
+        play(&s, row, 63, None);
+        play(&s, row, 64, Some(660.0));
+
+        let initial = s.plugins.state(row).unwrap();
+        assert!(state.load_layer(0, 1, files[2].to_str().unwrap()));
+        assert!(s.plugins.set_state(row, &plugin_state(&s.settings, &state.to_bytes())));
+        window_edit_in(&mut s, row, WindowEdit::From(initial));
+        play(&s, row, 62, Some(440.0));
+        play(&s, row, 64, Some(880.0));
+
+        let before_spread = s.plugins.state(row).unwrap();
+        let steps = s.history.done;
+        assert!(state.spread_even(0));
+        assert!(s.plugins.set_state(row, &plugin_state(&s.settings, &state.to_bytes())));
+        window_edit_in(&mut s, row, WindowEdit::From(before_spread));
+        assert_eq!(s.history.done, steps + 1);
+        play(&s, row, 63, Some(440.0));
+        play(&s, row, 64, Some(880.0));
+
+        assert_eq!(history::undo_in(&mut s).as_deref(), Some("Plugin edit"));
+        crate::control::host::host_commands(&mut s);
+        play(&s, row, 63, None);
+        play(&s, row, 64, Some(880.0));
+        assert_eq!(history::undo_in(&mut s).as_deref(), Some("Plugin edit"));
+        crate::control::host::host_commands(&mut s);
+        play(&s, row, 64, Some(660.0));
+        assert_eq!(history::redo_in(&mut s).as_deref(), Some("Plugin edit"));
+        crate::control::host::host_commands(&mut s);
+        play(&s, row, 64, Some(880.0));
+        assert_eq!(history::redo_in(&mut s).as_deref(), Some("Plugin edit"));
+        crate::control::host::host_commands(&mut s);
+
+        let path = dir.join("Velocity kit.lemon");
+        let p = s.project.clone();
+        project_io::write_in(&mut s, &path, p, Vec::new(), project_io::WriteKind::Project, &mut |_| {}).0.unwrap();
+        let (_, reopened, _) = project_io::read(&path).unwrap();
+        let restored = State::parse(reopened.channels[row].plugin_state.as_deref().unwrap()).unwrap();
+        let pad = restored.pad(0).unwrap();
+        assert_eq!(pad.layers.iter().map(|l| (l.path.as_str(), l.vel_lo, l.vel_hi)).collect::<Vec<_>>(), [
+            (files[0].to_str().unwrap(), 0, 64), (files[2].to_str().unwrap(), 64, 127),
+        ]);
+        let mut loaded = Session::new(reopened, crate::transport::Transport::new(None), crate::settings_file::SettingsStore::memory());
+        loaded.plugins = Plugins::builtins();
+        loaded.plugins.set_rate(48000);
+        sync_drums(&mut loaded);
+        play(&loaded, row, 63, Some(440.0));
+        play(&loaded, row, 64, Some(880.0));
+        drop(loaded);
+        drop(s);
+        crate::plugins::sweep_retired();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// The built-in Lemon Drum Sampler starts from a channel's state, opens its pad's sample, plays it on the pad's key
     /// (and nothing on another key) and gives the same bytes back.
     #[test]

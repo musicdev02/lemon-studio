@@ -109,17 +109,20 @@ impl Shared {
         self.rebuild(params);
     }
 
-    /// Puts sample file `path` on pad `i` (the editor's load, a file dropped on a pad).
-    pub fn load(&self, params: &DrumParams, i: usize, path: &str) -> Result<(), String> {
-        os_engine::sample::load_shared(Path::new(path)).map_err(|e| format!("{path}: {e}"))?;
-        if let Ok(mut c) = self.cache.lock() {
-            c.remove(path);
-        }
+    /// Loads a selected layer, or adds a new one. An unreadable file does not edit the pad.
+    pub fn load(&self, params: &DrumParams, pad: usize, layer: usize, path: &str) -> Result<(), String> {
         let mut st = params.state();
-        st.set_sample(i, path);
+        if !st.load_layer(pad, layer, path) {
+            return Err("This pad cannot add or replace that sample layer".into());
+        }
+        let sample = os_engine::sample::load_shared(Path::new(path)).map_err(|e| format!("{path}: {e}"))?;
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.insert(path.to_owned(), Some(sample));
+        }
         self.set_state(params, &st);
         Ok(())
     }
+
 }
 
 pub struct LemonDrumSampler {
@@ -319,7 +322,7 @@ pub(crate) mod tests {
         let p = wav("kick", 0.5);
         let params = DrumParams::default();
         let sh = Shared::default();
-        sh.load(&params, 1, &p.to_string_lossy()).unwrap();
+        sh.load(&params, 1, 0, &p.to_string_lossy()).unwrap();
         let st = params.state();
         assert_eq!(st.pad(1).unwrap().layers[0].path, p.to_string_lossy());
         assert!(sh.loaded(1, 0));
@@ -332,7 +335,7 @@ pub(crate) mod tests {
         let (mut l, mut r) = (vec![0.0; 256], vec![0.0; 256]);
         e.render(&mut l, &mut r);
         assert!(l.iter().any(|v| v.abs() > 0.2));
-        assert!(sh.load(&params, 2, "Z:\\nowhere.wav").is_err());
+        assert!(sh.load(&params, 2, 0, "Z:\\nowhere.wav").is_err());
         let _ = std::fs::remove_file(p);
     }
 

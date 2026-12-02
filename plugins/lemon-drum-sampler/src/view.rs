@@ -60,6 +60,7 @@ pub const NAME: Rect = edges(COL.0 + 8.0, COL.1 - 8.0, HEAD.1 + GAP + BAND + 6.0
 pub const PREV: Rect = edges(COL.0 + 6.0, COL.0 + 30.0, 199.0, 198.0 + BAND);
 pub const NEXT: Rect = edges(COL.1 - 30.0, COL.1 - 6.0, 199.0, 198.0 + BAND);
 pub const SAMPLE: Rect = edges(COL.0 + 8.0, 534.0, 198.0 + BAND + 6.0, 198.0 + BAND + 24.0);
+pub const LAYER_ACTIONS: Rect = edges(530.0, 598.0, 248.0, 268.0);
 pub const LOAD: Rect = edges(540.0, COL.1 - 8.0, 198.0 + BAND + 5.0, 198.0 + BAND + 25.0);
 
 const SMALL: Font = Font::new(10);
@@ -157,6 +158,7 @@ pub enum Target {
     Prev,
     Next,
     Load,
+    LayerActions,
     Logo,
 }
 
@@ -420,6 +422,12 @@ fn layer_card(ui: &mut Ui, pad: Option<&Pad>, layer: usize, loaded: bool) {
     let v = |f: Field| pad.and_then(|p| value(p, layer, f));
     value_box(ui, BOX_X[0], LAYER_BOX_Y, Field::VelLo, v(Field::VelLo), "VEL LOW");
     value_box(ui, BOX_X[1], LAYER_BOX_Y, Field::VelHi, v(Field::VelHi), "VEL HIGH");
+    if pad.is_some() {
+        let kst = ui.state(LAYER_ACTIONS, &Target::LayerActions);
+        let ink = lemon::plug_button(ui.c, LAYER_ACTIONS, 6.0, kst);
+        ui.c.text_center(PILL, LAYER_ACTIONS, ink, "LAYERS");
+        ui.hit(LAYER_ACTIONS, Target::LayerActions);
+    }
     knob(ui, KNOB_X[0], LAYER_KNOB_Y, Field::LayerVolume, v(Field::LayerVolume), "VOLUME");
     knob(ui, KNOB_X[1], LAYER_KNOB_Y, Field::LayerPan, v(Field::LayerPan), "PAN");
     knob(ui, KNOB_X[2], LAYER_KNOB_Y, Field::LayerTune, v(Field::LayerTune), "TUNE");
