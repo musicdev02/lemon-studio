@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -68,15 +69,19 @@ pub fn store(proj: &mut Project, plugins: &Plugins) {
 /// The plugin state for a channel's state: the stored font path resolved for the plugin to open (placeholders made
 /// real), the stored path kept in the state.
 pub fn plugin_state(st: &crate::settings_file::SettingsStore, fl: &[u8]) -> Vec<u8> {
+    plugin_state_with_quality(st, fl, None)
+}
+
+fn plugin_state_with_quality(st: &crate::settings_file::SettingsStore, fl: &[u8], quality: Option<u8>) -> Vec<u8> {
     #[cfg(feature = "stock-soundfont")]
     {
         let stored = lemon_soundfont::params::stored_path(fl);
         let path = if stored.is_empty() { String::new() } else { crate::plugins::resolve_sample(st, &lemon_soundfont::resolve(&stored)) };
-        lemon_soundfont::params::plugin_state_from_fl(fl, &path)
+        lemon_soundfont::params::plugin_state_with_quality(fl, &path, quality)
     }
     #[cfg(not(feature = "stock-soundfont"))]
     {
-        let _ = st;
+        let _ = (st, quality);
         fl.to_vec()
     }
 }
@@ -102,8 +107,10 @@ pub fn sync_soundfont(s: &mut crate::session::Session) {
         if s.plugins.past_deadline() {
             break;
         }
-        let fl = s.project.channels[row].plugin_state.clone().unwrap_or_default();
-        match s.plugins.create_with(row, index, Some(&plugin_state(&s.settings, &fl))) {
+        let channel = &s.project.channels[row];
+        let fl = channel.plugin_state.as_deref().unwrap_or_default();
+        let quality = s.soundfont_quality.get(&channel.id.0).copied();
+        match s.plugins.create_with(row, index, Some(&plugin_state_with_quality(&s.settings, fl, quality))) {
             Ok(_) => {
                 s.hosted_rows.push(row);
                 added = true;

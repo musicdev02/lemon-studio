@@ -129,6 +129,9 @@ pub(crate) fn load_pattern_groups(file: &FlpFile, patterns: &mut Vec<os_model::P
     patterns.sort_by_key(|p| p.number);
 }
 
+/// `LMex` event: Lemon SoundFont Player's separate Live and Render resampling choices.
+pub const SOUNDFONT_QUALITY: u8 = 209;
+
 /// Whether `file` is a `.lemon` file (its first chunk is `LMhd`).
 pub fn is_lemon(file: &FlpFile) -> bool {
     file.chunks.first().is_some_and(|c| c.tag == HEADER)

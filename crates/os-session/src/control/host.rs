@@ -1,4 +1,5 @@
 // Copyright (C) 2026 thacer13
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -200,6 +201,7 @@ pub fn host_commands(ses: &mut crate::session::Session) {
         if set {
             ses.plugins.mark_edited(key);
             ses.params.set_by_host(key, param, v);
+            crate::effect_ports::refresh_port_state(ses, key);
         }
     }
     // Plugin states an undo or redo put back (`Taken::Plugin`): the state and preset each one replaces become the
@@ -219,6 +221,7 @@ pub fn host_commands(ses: &mut crate::session::Session) {
             continue;
         }
         ses.plugins.set_preset(key, side.preset.clone());
+        crate::effect_ports::refresh_port_state(ses, key);
         // The parameters as the state left them: what the window's next edit and a parameter's undo move from.
         ses.params.reread(key);
         for info in ses.plugins.param_infos(key) {

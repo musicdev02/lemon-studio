@@ -121,11 +121,12 @@ pub fn events_in(s: &crate::session::Session, plugins: &Plugins, looks: &Looks) 
     #[cfg(any(windows, target_os = "macos"))]
     v.push(Event::new(lemon::KEY_FOCUS, Value::var([LAYOUT, u8::from(looks.editor_keys)])));
     v.push(track_locks(s));
-    v.push(playlist_heights(s));
     v.push(note_locks(looks));
     v.push(features(s));
     v.push(lemon::full_porta_event(&s.project));
+    v.push(playlist_heights(s));
     v.push(lemon::pattern_groups_event(&s.project));
+    v.push(soundfont_quality(s));
     v
 }
 
@@ -137,6 +138,20 @@ pub fn saved_form_in(s: &crate::session::Session, plugins: &Plugins, looks: &Loo
         b.extend_from_slice(e.data().unwrap_or_default());
     }
     b
+}
+
+/// Channel row (u16) and the packed Live/Render choices for each customized SoundFont player.
+fn soundfont_quality(s: &crate::session::Session) -> Event {
+    let entries: Vec<_> = s.project.channels.iter().enumerate().filter_map(|(row, channel)| {
+        let value = s.soundfont_quality.get(&channel.id.0)?;
+        crate::soundfont::is_soundfont(channel).then_some((u16::try_from(row).ok()?, *value))
+    }).collect();
+    let mut payload = start(entries.len());
+    for (row, value) in entries {
+        payload.extend_from_slice(&row.to_le_bytes());
+        payload.push(value);
+    }
+    Event::new(lemon::SOUNDFONT_QUALITY, Value::var(payload))
 }
 
 /// `apply`, the session's half: what of a `.lemon` file's own state belongs to the project and its plugins (plugin
@@ -154,6 +169,17 @@ pub fn apply_session(s: &mut crate::session::Session, file: &FlpFile) {
     }
     if let Some(d) = read(lemon::RECORDING_TAKES) {
         read_recording_takes(s, &d[1..]);
+    }
+    if let Some(data) = read(lemon::SOUNDFONT_QUALITY) {
+        let mut input = Reader(&data[1..]);
+        for _ in 0..input.u32().unwrap_or(0) {
+            let (Some(row), Some(value)) = (input.u16(), input.u8()) else { break };
+            if let Some(channel) = s.project.channels.get(usize::from(row)).filter(|c| crate::soundfont::is_soundfont(c))
+                && (value & 0x0f) < 4 && (value >> 4) < 4
+            {
+                s.soundfont_quality.insert(channel.id.0, value);
+            }
+        }
     }
     if let Some(&flags) = read(lemon::MIXER).as_deref().and_then(|d| d.get(1)) {
         s.project.get_mut().pdc_off = flags & PDC_AUTO == 0;
@@ -801,5 +827,32 @@ mod tests {
         super::write_ordered_ids(&mut bytes, &source, &source, |p| p.0, |p| os_model::Id(p.1));
         let mut reader = super::Reader(&bytes);
         assert_eq!([reader.u32(), reader.u32(), reader.u32(), reader.u32()], [Some(3), Some(17), Some(18), Some(19)]);
+    }
+
+    #[cfg(feature = "stock-soundfont")]
+    #[test]
+    fn soundfont_quality_survives_lemon_save_without_changing_the_original_state() {
+        let d = dir("soundfont_quality");
+        let path = d.join("song.lemon");
+        let settings = crate::settings_file::SettingsStore::memory();
+        let mut s = crate::session::Session::new(crate::projects::default_project(&settings), crate::transport::Transport::new(None), settings);
+        let raw = lemon_soundfont::params::default_state();
+        let channel = &mut s.project.get_mut().channels[0];
+        channel.id = os_model::Id(77);
+        channel.kind = os_model::ChannelKind::Plugin;
+        channel.plugin = Some(crate::soundfont::FILE_NAME.into());
+        channel.plugin_state = Some(raw.clone());
+        s.soundfont_quality.insert(77, 0x32);
+        let (result, message) = crate::project_io::save(&mut s, &path);
+        assert!(result.is_ok(), "{message}");
+
+        let (file, project, _) = crate::project_io::read(&path).unwrap();
+        let settings = crate::settings_file::SettingsStore::memory();
+        let mut reopened = crate::session::Session::new(crate::projects::default_project(&settings), crate::transport::Transport::new(None), settings);
+        crate::project_io::open_in(&mut reopened, file.clone(), project, path);
+        super::apply_session(&mut reopened, &file);
+        assert_eq!(reopened.project.channels[0].plugin_state.as_deref(), Some(raw.as_slice()));
+        assert_eq!(reopened.soundfont_quality.get(&77), Some(&0x32));
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

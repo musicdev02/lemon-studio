@@ -963,6 +963,17 @@ pub struct Routing {
 }
 
 impl Routing {
+    /// Reads the native selectors without preparing the band's DSP mappings.
+    pub fn from_state(state: &[u8]) -> Option<Self> {
+        let at = settings_at(state)?;
+        let read = |index| i32::from_le_bytes(state[at + index * 4..at + index * 4 + 4].try_into().unwrap());
+        Some(Self {
+            modulator: read(MOD_INPUT).max(0),
+            carrier: read(CAR_INPUT).max(-1),
+            lr: state.get(at + INTS * 4 + LR_BYTE).is_some_and(|v| v & 1 != 0),
+        })
+    }
+
     /// The input a single sidechain feed should carry: the carrier's when it names one, else the modulator's (0: none).
     pub fn key_input(&self) -> usize {
         if self.lr {

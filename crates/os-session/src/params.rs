@@ -336,8 +336,11 @@ pub fn params_in(ses: &mut crate::session::Session) -> Tick {
         crate::control::param_edit(ses, owner, &changed, run);
     }
     // A knob moved in a plugin's own window is the user's edit (`Plugins::mark_edited`).
+    edited.sort_unstable();
+    edited.dedup();
     for key in edited {
         ses.plugins.mark_edited(key);
+        crate::effect_ports::refresh_port_state(ses, key);
     }
     // Lemon Sampler's time-stretch knobs are the channel's own settings: the channel takes the editor's edits, so
     // its audio clips get their new length (`playlist::fit_audio`), playback and saving follow (ui/playlist.md §9c).

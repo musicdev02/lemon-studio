@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -9,17 +10,19 @@
 // spec: plugins/lemon-soundfont.md §1, §4
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::RwLock;
 
 use nih_plug::prelude::*;
 
-use crate::profile::Mode;
+use crate::profile::{Mode, Quality};
 use crate::state::State;
 
 pub const STATE_FIELD: &str = "state";
 pub const PATH_FIELD: &str = "font-path";
 pub const MODE_FIELD: &str = "mode";
+pub const QUALITY_FIELD: &str = "quality";
+const DEFAULT_QUALITY: u8 = (Quality::Standard as u8) << 4 | Quality::Standard as u8;
 
 pub struct FontParams {
     pub raw: RwLock<Vec<u8>>,
@@ -28,11 +31,12 @@ pub struct FontParams {
     pub path: RwLock<String>,
     /// The chosen mode; `None` = the stored state's.
     pub mode: RwLock<Option<Mode>>,
+    quality: [AtomicU8; 2],
 }
 
 impl Default for FontParams {
     fn default() -> Self {
-        FontParams { raw: RwLock::new(default_state()), raw_version: AtomicU64::new(0), path: RwLock::default(), mode: RwLock::new(None) }
+        FontParams { raw: RwLock::new(default_state()), raw_version: AtomicU64::new(0), path: RwLock::default(), mode: RwLock::new(None), quality: std::array::from_fn(|_| AtomicU8::new(Quality::Standard as u8)) }
     }
 }
 
@@ -65,6 +69,7 @@ unsafe impl Params for FontParams {
             (STATE_FIELD.to_string(), format!("\"{hex}\"")),
             (PATH_FIELD.to_string(), path),
             (MODE_FIELD.to_string(), format!("\"{mode}\"")),
+            (QUALITY_FIELD.to_string(), ((self.quality(true) as u8) << 4 | self.quality(false) as u8).to_string()),
         ])
     }
 
@@ -78,6 +83,9 @@ unsafe impl Params for FontParams {
         if let (Some(m), Ok(mut sm)) = (serialized.get(MODE_FIELD), self.mode.write()) {
             *sm = mode_of(m.trim_matches('"'));
         }
+        let q = serialized.get(QUALITY_FIELD).and_then(|text| text.parse().ok()).unwrap_or(DEFAULT_QUALITY);
+        self.quality[0].store(q & 0x0f, Ordering::Relaxed);
+        self.quality[1].store(q >> 4, Ordering::Relaxed);
     }
 }
 
@@ -110,6 +118,14 @@ impl FontParams {
         self.raw_version.fetch_add(1, Ordering::AcqRel);
     }
 
+    pub fn quality(&self, offline: bool) -> Quality {
+        Quality::from_index(self.quality[usize::from(offline)].load(Ordering::Relaxed))
+    }
+
+    pub fn set_quality(&self, offline: bool, quality: Quality) {
+        self.quality[usize::from(offline)].store(quality as u8, Ordering::Relaxed);
+    }
+
     /// The font file to open: the given one, else the stored path.
     pub fn font_file(&self) -> String {
         let given = self.path.read().map(|p| p.clone()).unwrap_or_default();
@@ -130,13 +146,27 @@ pub fn default_state() -> Vec<u8> {
     State::default().to_bytes()
 }
 
+/// Live (low nibble) and render (high nibble) quality, when explicitly set by Lemon Studio.
+pub fn quality_from_plugin_state(blob: &[u8]) -> Option<u8> {
+    let (_, json) = os_hostlink::state::json(blob);
+    let v: serde_json::Value = serde_json::from_slice(json).ok()?;
+    v.get("fields")?.get(QUALITY_FIELD)?.as_str()?.parse::<u8>().ok().filter(|&q| {
+        q != DEFAULT_QUALITY && (q & 0x0f) < 4 && (q >> 4) < 4
+    })
+}
+
 /// The plugin's own saved state (nih-plug JSON with the u64 length prefix of its CLAP state) for a channel's saved
 /// state `fl` (a new instance's when empty) and the font file to open for it.
 pub fn plugin_state_from_fl(fl: &[u8], path: &str) -> Vec<u8> {
+    plugin_state_with_quality(fl, path, None)
+}
+
+pub fn plugin_state_with_quality(fl: &[u8], path: &str, quality: Option<u8>) -> Vec<u8> {
+    let quality = quality.unwrap_or(DEFAULT_QUALITY);
     let b = if fl.is_empty() { default_state() } else { fl.to_vec() };
     let path = serde_json::to_string(&serde_json::to_string(path).unwrap_or_else(|_| "\"\"".into())).unwrap_or_default();
     let state = format!(
-        "{{\"version\":\"{}\",\"params\":{{}},\"fields\":{{\"{STATE_FIELD}\":\"\\\"{}\\\"\",\"{PATH_FIELD}\":{path},\"{MODE_FIELD}\":\"\\\"\\\"\"}}}}",
+        "{{\"version\":\"{}\",\"params\":{{}},\"fields\":{{\"{STATE_FIELD}\":\"\\\"{}\\\"\",\"{PATH_FIELD}\":{path},\"{MODE_FIELD}\":\"\\\"\\\"\",\"{QUALITY_FIELD}\":\"{quality}\"}}}}",
         env!("CARGO_PKG_VERSION"),
         hex(&b)
     );
@@ -160,6 +190,22 @@ pub fn stored_path(fl: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quality_is_independent_for_live_and_offline_playback() {
+        let raw = default_state();
+        let blob = plugin_state_with_quality(&raw, "", Some(0x32));
+        assert_eq!(quality_from_plugin_state(&blob), Some(0x32));
+        assert_eq!(fl_from_plugin_state(&blob), Some(raw));
+        let (_, json) = os_hostlink::state::json(&blob);
+        let root: serde_json::Value = serde_json::from_slice(json).unwrap();
+        let fields = serde_json::from_value(root["fields"].clone()).unwrap();
+        let p = FontParams::default();
+        p.deserialize_fields(&fields);
+        assert_eq!((p.quality(false), p.quality(true)), (Quality::High, Quality::Extreme));
+        p.set_quality(false, Quality::Crunchy);
+        assert_eq!((p.quality(false), p.quality(true)), (Quality::Crunchy, Quality::Extreme));
+    }
 
     #[test]
     fn the_state_path_and_mode_survive_the_plugin_state() {

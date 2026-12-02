@@ -379,9 +379,8 @@ struct ChannelState {
     /// never moved, `InstTuning::moves`).
     own_tuning: bool,
     instrument: Slot,
-    /// Where each extra output of the instrument goes: the port of output k + 1, the number of mixer tracks after the
-    /// channel's own it plays into, 0 for none (`Engine::set_channel_outputs`; spec: audio/multi-output.md).
-    outputs: Vec<usize>,
+    /// Where each extra instrument bus goes, as a relative port or an absolute mixer destination.
+    outputs: Vec<Option<OutputRoute>>,
     /// Polyphony, mono, portamento and cut group rules for the instrument's notes (spec: audio/channel-voices.md).
     rules: notes::Rules,
     misc: os_model::ChannelMisc,
@@ -510,12 +509,20 @@ fn stretched_frames(frames: usize, factor: f64) -> usize {
     (frames as f64 * factor).round().max(1.0) as usize
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OutputRoute {
+    Offset(usize),
+    Track(usize),
+}
+
 impl ChannelState {
-    /// The mixer track extra output `k` plays into, of `tracks`: `outputs[k]` tracks after the channel's own; `None` for
-    /// none or one past the last track (spec: audio/multi-output.md).
+    /// The mixer track receiving extra output `k`, if the destination exists.
     fn output_track(&self, k: usize, tracks: usize) -> Option<usize> {
-        let port = *self.outputs.get(k)?;
-        (port > 0).then_some(self.insert + port).filter(|&t| t < tracks)
+        let track = match self.outputs.get(k).copied().flatten()? {
+            OutputRoute::Offset(offset) => self.insert.saturating_add(offset),
+            OutputRoute::Track(track) => track,
+        };
+        (track < tracks).then_some(track)
     }
 
     /// The buffer a voice plays (`Trigger::buf`).
@@ -1984,16 +1991,21 @@ impl Engine {
     /// extra output `k` (the plugin's output bus `k + 2`), the number of mixer tracks after the channel's own track it
     /// plays into, 0 for none. An output past the last track goes nowhere.
     pub fn set_channel_outputs(&mut self, channel: usize, ports: Vec<usize>) {
+        self.set_output_routes(channel, ports.into_iter().map(|p| (p > 0).then_some(OutputRoute::Offset(p))).collect());
+    }
+
+    /// Routes a native instrument's extra outputs to absolute mixer destinations, including the master track.
+    pub fn set_channel_output_tracks(&mut self, channel: usize, tracks: Vec<Option<usize>>) {
+        self.set_output_routes(channel, tracks.into_iter().map(|t| t.map(OutputRoute::Track)).collect());
+    }
+
+    fn set_output_routes(&mut self, channel: usize, mut routes: Vec<Option<OutputRoute>>) {
         let Some(ch) = self.channels.get_mut(channel) else { return };
-        let ports = {
-            let mut p = ports;
-            while p.last() == Some(&0) {
-                p.pop();
-            }
-            p
-        };
-        if ch.outputs != ports {
-            ch.outputs = ports;
+        while routes.last() == Some(&None) {
+            routes.pop();
+        }
+        if ch.outputs != routes {
+            ch.outputs = routes;
             self.pdc.due = true;
         }
     }
@@ -4931,8 +4943,8 @@ fn instrument_job(cx: &InstCx, lane: InstLane, sc: &mut multicore::MixScratch) {
     // choice: spec audio/multi-output.md §3).
     out.extra.resize_with(out.extra.len().max(extras), Vec::new);
     let mut loud_extra = false;
-    for (k, &port) in ch.outputs.iter().enumerate() {
-        if port == 0 {
+    for (k, port) in ch.outputs.iter().enumerate() {
+        if port.is_none() {
             continue;
         }
         let side = |s: usize| &out.planar[(2 * k + s) * n..(2 * k + s + 1) * n];
@@ -11121,6 +11133,18 @@ mod tests {
         let mut peaks = Vec::new();
         e.take_track_peaks(&mut peaks);
         peaks.iter().map(|p| p[0]).collect()
+    }
+
+    #[test]
+    fn native_auxiliary_buses_can_send_to_an_absolute_track() {
+        let (mut engine, _insts) = outs_engine(1, 0);
+        engine.set_channel_output_tracks(0, vec![Some(4), None]);
+        assert_eq!(engine.channels[0].output_track(0, 5), Some(4));
+        assert_eq!(engine.channels[0].output_track(1, 5), None);
+        let peaks = track_peaks(&mut engine);
+        assert!((peaks[4] / peaks[1] - 2.0).abs() < 1e-3);
+        engine.set_channel_output_tracks(0, vec![Some(0)]);
+        assert_eq!(engine.channels[0].output_track(0, 5), Some(0));
     }
 
     /// spec: audio/multi-output.md: an instrument's extra output with port N plays into the mixer track N after the

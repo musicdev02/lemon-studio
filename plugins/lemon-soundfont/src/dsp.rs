@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -11,7 +12,7 @@
 use std::f64::consts::PI;
 use std::sync::{Arc, OnceLock};
 
-use crate::profile::{CutoffSetting, Mode};
+use crate::profile::{CutoffSetting, Mode, Quality};
 use crate::sf2::{g, Font, Modulator, VoiceSpec};
 
 const MAX_VOICES: usize = 128;
@@ -45,6 +46,8 @@ pub struct Overrides {
     pub chorus_on: bool,
     pub reverb_level: i32,
     pub chorus_level: i32,
+    /// The reverb and chorus external mixer destinations.
+    pub sends: [Option<u16>; 2],
 }
 
 fn timecents_to_secs(tc: i32) -> f64 {
@@ -116,6 +119,18 @@ impl Kaiser {
 
 /// The classic mode's pitch-up kernel: a sinc at the output's Nyquist under a Hann window 32 source frames each side.
 const HANN_HALF: f64 = 32.0;
+
+fn interpolation_tail(mode: Mode, quality: Quality, step: f64) -> f64 {
+    if (step - 1.0).abs() > 1e-9 {
+        if let Some(half) = quality.hann_half() {
+            return half;
+        }
+        if quality == Quality::Crunchy {
+            return 1.0;
+        }
+    }
+    KAISER_HALF + if mode == Mode::Classic && step > 1.0 { HANN_HALF } else { 0.0 }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Stage {
@@ -632,43 +647,20 @@ impl Voice {
         if k < self.start || k >= self.end { 0.0 } else { f32::from(self.data[k as usize]) / 32768.0 }
     }
 
-    fn interpolate(&self, step: f64) -> f64 {
+    fn interpolate(&self, step: f64, quality: Quality) -> f64 {
         let p = self.pos;
+        let transposed = (step - 1.0).abs() > 1e-9;
+        if let Some(half) = quality.hann_half().filter(|_| transposed) {
+            return self.hann(step, half);
+        }
         match self.mode {
-            Mode::Classic if step <= 1.0 => {
+            _ if quality == Quality::Crunchy && transposed || self.mode == Mode::Classic && step <= 1.0 => {
                 let i = p.floor();
                 let f = p - i;
                 let i = i as i64;
                 f64::from(self.sample(i)) * (1.0 - f) + f64::from(self.sample(i + 1)) * f
             }
-            Mode::Classic => {
-                // Pitching up: band-limited to the output's Nyquist, `c * sinc(c * x)` under a Hann window. The taps
-                // are a frame apart, so the sinc's sine and the window's cosine turn by fixed angles from tap to tap:
-                // they are rotated rather than worked out again (64 taps a frame on every voice pitched up).
-                let c = 1.0 / step;
-                let lo = (p - HANN_HALF).ceil() as i64;
-                let hi = (p + HANN_HALF).floor() as i64;
-                let x0 = p - lo as f64;
-                let (a, b) = (PI * c, PI / HANN_HALF);
-                let (mut sn, mut cs) = (a * x0).sin_cos();
-                let (mut wsn, mut wcs) = (b * x0).sin_cos();
-                let (da_s, da_c) = a.sin_cos();
-                let (db_s, db_c) = b.sin_cos();
-                let plain = self.plain(lo, hi);
-                let mut acc = 0.0;
-                for k in lo..=hi {
-                    let s = if plain { f32::from(self.data[k as usize]) / 32768.0 } else { self.sample(k) };
-                    if s != 0.0 {
-                        let ax = a * (p - k as f64);
-                        let si = if ax.abs() < 1e-12 * PI { 1.0 } else { sn / ax };
-                        acc += f64::from(s) * c * si * (0.5 + 0.5 * wcs);
-                    }
-                    // x goes down by 1: both angles turn back by their step.
-                    (sn, cs) = (sn * da_c - cs * da_s, cs * da_c + sn * da_s);
-                    (wsn, wcs) = (wsn * db_c - wcs * db_s, wcs * db_c + wsn * db_s);
-                }
-                acc
-            }
+            Mode::Classic => self.hann(step, HANN_HALF),
             Mode::Modern => {
                 let k = Kaiser::get();
                 let lo = (p - KAISER_HALF).ceil() as i64;
@@ -682,6 +674,35 @@ impl Voice {
                 acc
             }
         }
+    }
+
+    /// Windowed-sinc interpolation, with a low-pass at the output's Nyquist when pitching up.
+    fn hann(&self, step: f64, half: f64) -> f64 {
+        let p = self.pos;
+        // The taps are a frame apart, so turn the sinc and window angles by fixed steps for each tap.
+        let c = step.recip().min(1.0);
+        let lo = (p - half).ceil() as i64;
+        let hi = (p + half).floor() as i64;
+        let x0 = p - lo as f64;
+        let (a, b) = (PI * c, PI / half);
+        let (mut sn, mut cs) = (a * x0).sin_cos();
+        let (mut wsn, mut wcs) = (b * x0).sin_cos();
+        let (da_s, da_c) = a.sin_cos();
+        let (db_s, db_c) = b.sin_cos();
+        let plain = self.plain(lo, hi);
+        let mut acc = 0.0;
+        for k in lo..=hi {
+            let s = if plain { f32::from(self.data[k as usize]) / 32768.0 } else { self.sample(k) };
+            if s != 0.0 {
+                let ax = a * (p - k as f64);
+                let si = if ax.abs() < 1e-12 * PI { 1.0 } else { sn / ax };
+                acc += f64::from(s) * c * si * (0.5 + 0.5 * wcs);
+            }
+            // x goes down by 1: both angles turn back by their step.
+            (sn, cs) = (sn * da_c - cs * da_s, cs * da_c + sn * da_s);
+            (wsn, wcs) = (wsn * db_c - wcs * db_s, wcs * db_c + wsn * db_s);
+        }
+        acc
     }
 
     /// Works out the modulated pitch, filter and level for the next block.
@@ -726,7 +747,7 @@ impl Voice {
     }
 
     /// Adds `l.len()` frames to the outputs; false once the voice has ended.
-    fn render(&mut self, l: &mut [f32], r: &mut [f32], rate: f64, c: &Controls, tuning: f64) -> bool {
+    fn render(&mut self, l: &mut [f32], r: &mut [f32], rate: f64, c: &Controls, tuning: f64, quality: Quality) -> bool {
         for i in 0..l.len() {
             if self.block_left == 0 {
                 self.update(rate, c, tuning);
@@ -738,7 +759,7 @@ impl Voice {
                 return false;
             }
             let step = self.inc * self.factor;
-            let mut x = self.interpolate(step);
+            let mut x = self.interpolate(step, quality);
             if self.filter.on {
                 x = self.filter.run(x);
             }
@@ -752,7 +773,7 @@ impl Voice {
                 while self.pos >= self.loop_end as f64 {
                     self.pos -= len;
                 }
-            } else if self.pos >= self.end as f64 + KAISER_HALF.max(1.0) + if self.mode == Mode::Classic && step > 1.0 { HANN_HALF } else { 0.0 } {
+            } else if self.pos >= self.end as f64 + interpolation_tail(self.mode, quality, step) {
                 return false;
             }
         }
@@ -779,6 +800,7 @@ impl Voice {
 pub struct Engine {
     rate: f64,
     pub mode: Mode,
+    pub quality: Quality,
     patch: Option<Arc<Patch>>,
     pub overrides: Overrides,
     pub controls: Controls,
@@ -799,6 +821,7 @@ impl Engine {
         Engine {
             rate: f64::from(rate),
             mode: Mode::Classic,
+            quality: Quality::Standard,
             patch: None,
             overrides: Overrides::default(),
             controls: Controls::default(),
@@ -929,12 +952,17 @@ impl Engine {
     }
 
     pub fn render(&mut self, l: &mut [f32], r: &mut [f32]) {
+        self.render_with_sends(l, r, [None, None]);
+    }
+
+    /// Renders dry voices to main and the chosen auxiliary sends before inserting the built-in effects.
+    pub fn render_with_sends(&mut self, l: &mut [f32], r: &mut [f32], buses: [Option<(&mut [f32], &mut [f32])>; 2]) {
         let (rate, c) = (self.rate, self.controls);
         let sounding = !self.voices.is_empty();
         let mut i = 0;
         while i < self.voices.len() {
             let tune = self.tuning_of(&self.voices[i]);
-            if self.voices[i].render(l, r, rate, &c, tune) {
+            if self.voices[i].render(l, r, rate, &c, tune, self.quality) {
                 i += 1;
             } else {
                 let v = self.voices.remove(i);
@@ -944,6 +972,21 @@ impl Engine {
                 }
                 if !self.voices.iter().any(|o| o.key == v.key) {
                     self.tunings.retain(|t| !(t.0.is_none() && t.1 == v.key));
+                }
+            }
+        }
+        let o = self.overrides;
+        let modes = [(o.reverb_on, o.reverb_level), (o.chorus_on, o.chorus_level)];
+        for ((send, bus), (internal, level)) in o.sends.into_iter().zip(buses).zip(modes) {
+            if let Some((send_l, send_r)) = bus
+                && send.is_some() && !internal && level > 0
+            {
+                let gain = level as f32 / 128.0;
+                for (out, dry) in send_l.iter_mut().zip(l.iter()) {
+                    *out += dry * gain;
+                }
+                for (out, dry) in send_r.iter_mut().zip(r.iter()) {
+                    *out += dry * gain;
                 }
             }
         }
@@ -1001,6 +1044,44 @@ mod tests {
         (l, r)
     }
 
+    #[test]
+    fn resampling_quality_only_changes_transposed_samples() {
+        let mut data = vec![0i16; 8000];
+        data[2048] = 16384;
+        let mut eng = engine(&data, 44100, &[], Mode::Modern);
+        eng.note_on(60, 100.0 / 128.0, None);
+        let voice = &mut eng.voices[0];
+        voice.pos = 2047.25;
+        let reference = voice.interpolate(1.0, Quality::Standard);
+        for quality in Quality::ALL {
+            assert_eq!(voice.interpolate(1.0, quality), reference);
+        }
+        voice.pos = 2046.5;
+        assert_eq!(voice.interpolate(0.5, Quality::Crunchy), 0.0);
+        assert!(voice.interpolate(0.5, Quality::High).abs() > 0.01);
+        assert_ne!(voice.interpolate(0.5, Quality::High), voice.interpolate(0.5, Quality::Extreme));
+    }
+
+    #[test]
+    fn mixer_sends_copy_the_dry_voices_at_each_effect_level() {
+        let mut eng = engine(&[16384; 8000], 44100, &[], Mode::Classic);
+        eng.overrides.sends = [Some(0), Some(12)];
+        eng.overrides.reverb_level = 64;
+        eng.overrides.chorus_level = 128;
+        eng.overrides.chorus_on = true;
+        eng.note_on(60, 100.0 / 128.0, None);
+        let mut main = [[0.0; 256]; 2];
+        let mut rv = [[0.0; 256]; 2];
+        let mut ch = [[0.0; 256]; 2];
+        let [l, r] = &mut main;
+        let [rv_l, rv_r] = &mut rv;
+        let [ch_l, ch_r] = &mut ch;
+        eng.render_with_sends(l, r, [Some((rv_l, rv_r)), Some((ch_l, ch_r))]);
+        assert!(rv.iter().flatten().any(|v| v.abs() > 0.01));
+        assert!(rv.iter().flatten().zip(main.iter().flatten()).all(|(a, b)| *a == *b * 0.5));
+        assert!(ch.iter().flatten().all(|v| *v == 0.0));
+    }
+
     /// Classic: a full-scale DC sample at its own rate and key plays at the measured gain after an 88-frame ramp.
     #[test]
     fn classic_plays_dc_at_its_gain() {
@@ -1023,7 +1104,7 @@ mod tests {
         let mut v = Voice::new(&font, &s[0], 60, 100.0 / 128.0, None, 44100.0, Mode::Classic, &Overrides::default(), &Controls::default(), 1);
         for &(pos, step) in &[(1000.3, 1.7), (2480.75, 2.3), (2499.0, 1.01), (10.5, 3.9), (1500.0, 1.25), (2520.2, 5.0)] {
             v.pos = pos;
-            let got = v.interpolate(step);
+            let got = v.interpolate(step, Quality::Standard);
             let c = 1.0 / step;
             let mut want = 0.0;
             for k in (pos - HANN_HALF).ceil() as i64..=(pos + HANN_HALF).floor() as i64 {

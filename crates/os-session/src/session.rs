@@ -32,6 +32,8 @@ pub struct Session {
     /// A setting inside a hosted plugin changed since the project was opened or saved (its knobs, its own window): the
     /// project counts as unsaved, as the plugin's state is saved with it.
     pub plugin_edited: bool,
+    /// Lemon SoundFont Player's resampling choices by stable channel ID.
+    pub soundfont_quality: std::collections::BTreeMap<u32, u8>,
     /// The loop type last chosen while loop mode was off, and the pattern it was chosen in (FL keeps it in memory, not
     /// in the file: `rack::loop_type`).
     pub loop_type: u8,
@@ -192,6 +194,7 @@ impl Session {
             sample_loads: Vec::new(),
             retimed: false,
             plugin_edited: false,
+            soundfont_quality: Default::default(),
             loop_type: 0,
             loop_type_of: 0,
             touched: Touched::default(),

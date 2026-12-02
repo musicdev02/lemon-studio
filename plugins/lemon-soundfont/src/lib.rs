@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -186,15 +187,27 @@ pub struct LemonSoundfont {
     shared: Arc<Shared>,
     engine: dsp::Engine,
     patch_seen: u64,
+    offline: bool,
 }
 
 impl Default for LemonSoundfont {
     fn default() -> Self {
-        LemonSoundfont { params: Arc::new(FontParams::default()), shared: Arc::new(Shared::default()), engine: dsp::Engine::new(44100.0), patch_seen: u64::MAX }
+        LemonSoundfont { params: Arc::new(FontParams::default()), shared: Arc::new(Shared::default()), engine: dsp::Engine::new(44100.0), patch_seen: u64::MAX, offline: false }
     }
 }
 
 impl LemonSoundfont {
+    fn render_span(&mut self, main: &mut [&mut [f32]], aux: &mut [Buffer<'_>], at: usize, end: usize) {
+        let [left, right, ..] = main else { return };
+        let mut sends = [None, None];
+        for (send, buffer) in sends.iter_mut().zip(aux.iter_mut()) {
+            if let [l, r, ..] = buffer.as_slice() {
+                *send = Some((&mut l[at..end], &mut r[at..end]));
+            }
+        }
+        self.engine.render_with_sends(&mut left[at..end], &mut right[at..end], sends);
+    }
+
     /// The voices take the patch last built (never waits: a busy lock is tried again next block).
     fn take_patch(&mut self) {
         let v = self.shared.patch_version.load(Ordering::Acquire);
@@ -220,6 +233,8 @@ impl Plugin for LemonSoundfont {
     const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[AudioIOLayout {
         main_input_channels: None,
         main_output_channels: NonZeroU32::new(2),
+        aux_output_ports: &[new_nonzero_u32(2); 2],
+        names: PortNames { aux_outputs: &["Reverb send", "Chorus send"], ..PortNames::const_default() },
         ..AudioIOLayout::const_default()
     }];
     const MIDI_INPUT: MidiConfig = MidiConfig::MidiCCs;
@@ -239,6 +254,7 @@ impl Plugin for LemonSoundfont {
 
     fn initialize(&mut self, _layout: &AudioIOLayout, config: &BufferConfig, _ctx: &mut impl InitContext<Self>) -> bool {
         self.engine.set_rate(config.sample_rate);
+        self.offline = config.process_mode == ProcessMode::Offline;
         // A restored state names its font: open it now (initialize may block).
         self.shared.rebuild(&self.params);
         self.take_patch();
@@ -249,8 +265,9 @@ impl Plugin for LemonSoundfont {
         self.engine.reset();
     }
 
-    fn process(&mut self, buffer: &mut Buffer, _aux: &mut AuxiliaryBuffers, ctx: &mut impl ProcessContext<Self>) -> ProcessStatus {
+    fn process(&mut self, buffer: &mut Buffer, aux: &mut AuxiliaryBuffers, ctx: &mut impl ProcessContext<Self>) -> ProcessStatus {
         self.take_patch();
+        self.engine.quality = self.params.quality(self.offline);
         if let Ok(mut q) = self.shared.previews.try_lock() {
             for (key, vel, on) in q.drain(..) {
                 if on {
@@ -268,13 +285,17 @@ impl Plugin for LemonSoundfont {
         if out.len() < 2 {
             return ProcessStatus::Normal;
         }
+        for port in aux.outputs.iter_mut() {
+            for channel in port.as_slice() {
+                channel.fill(0.0);
+            }
+        }
         let mut at = 0;
         let mut ended = Vec::new();
         while let Some(ev) = ctx.next_event() {
             let t = (ev.timing() as usize).min(len);
             if t > at {
-                let (left, right) = out.split_at_mut(1);
-                self.engine.render(&mut left[0][at..t], &mut right[0][at..t]);
+                self.render_span(out, aux.outputs, at, t);
                 at = t;
             }
             match ev {
@@ -290,8 +311,7 @@ impl Plugin for LemonSoundfont {
             ended.extend(self.engine.take_ended());
         }
         if at < len {
-            let (left, right) = out.split_at_mut(1);
-            self.engine.render(&mut left[0][at..len], &mut right[0][at..len]);
+            self.render_span(out, aux.outputs, at, len);
         }
         ended.extend(self.engine.take_ended());
         // Voice ends go back to the host, at the end of the block (spec: audio/voices.md §4).

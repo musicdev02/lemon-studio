@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -26,6 +27,34 @@ pub enum CutoffSetting {
     Hz(f64),
     /// A SoundFont cutoff.
     Cents(f64),
+}
+
+/// Resampling quality for transposed samples, independently selected for live playback and offline renders.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Quality {
+    Crunchy,
+    #[default]
+    Standard,
+    High,
+    Extreme,
+}
+
+impl Quality {
+    pub const ALL: [Self; 4] = [Self::Crunchy, Self::Standard, Self::High, Self::Extreme];
+    pub const NAMES: [&'static str; 4] = ["Crunchy", "Standard", "HQ", "Extreme HQ"];
+
+    pub fn from_index(index: u8) -> Self {
+        Self::ALL.get(usize::from(index)).copied().unwrap_or_default()
+    }
+
+    pub fn hann_half(self) -> Option<f64> {
+        match self {
+            Self::High => Some(32.0),
+            Self::Extreme => Some(64.0),
+            _ => None,
+        }
+    }
 }
 
 pub fn db_to_gain(db: f32) -> f32 {

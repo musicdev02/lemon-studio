@@ -22,7 +22,7 @@ pub fn slot_ports(project: &Project, track: usize, slot: usize) -> (usize, usize
         return (0, 0);
     };
     if s.name.eq_ignore_ascii_case(VOCODEX_FILE_NAME) {
-        let routing = os_engine::effects::vocoder::Settings::from_state(&s.state).unwrap_or_default().routing();
+        let routing = os_engine::effects::vocoder::Routing::from_state(&s.state).unwrap_or_else(|| os_engine::effects::vocoder::Settings::default().routing());
         return (0, routing.key_input());
     }
     if s.name != WRAPPER {
@@ -61,10 +61,72 @@ pub fn attach_outputs(e: &mut os_engine::Engine, project: &Project) {
             e.set_channel_outputs(c, (1..=max).collect());
             continue;
         }
+        #[cfg(feature = "stock-soundfont")]
+        if crate::soundfont::is_soundfont(ch) && !crate::project_plugins::native_first() {
+            let sends = soundfont_sends(ch.plugin_state.as_deref().unwrap_or_default());
+            e.set_channel_output_tracks(c, sends.to_vec());
+            continue;
+        }
         let ports = channel_outputs(ch);
         if !ports.is_empty() {
             e.set_channel_outputs(c, ports);
         }
+    }
+}
+
+#[cfg(feature = "stock-soundfont")]
+fn soundfont_sends(raw: &[u8]) -> [Option<usize>; 2] {
+    let Some(state) = lemon_soundfont::state::State::parse(raw) else { return [None, None] };
+    state.send_tracks().map(|track| track.map(usize::from))
+}
+
+/// Sends edited stock-plugin routes to playback on the same host tick as the editor or undo.
+pub(crate) fn refresh_port_state(ses: &mut crate::session::Session, key: usize) {
+    let changed = if let Some((track, slot)) = crate::plugins::fx_of(key) {
+        let Some(current) = ses.project.mixer.iter().find(|m| m.index == track).and_then(|m| m.slots[usize::from(slot)].as_ref()) else { return };
+        if !current.name.eq_ignore_ascii_case(VOCODEX_FILE_NAME) {
+            return;
+        }
+        let Some(now) = ses.plugins.recreation_file_state(key, VOCODEX_FILE_NAME) else { return };
+        let input = |raw: &[u8]| {
+            os_engine::effects::vocoder::Routing::from_state(raw).map_or(1, |route| route.key_input())
+        };
+        if input(&current.state) == input(&now) {
+            return;
+        }
+        ses.project.write_if(|project| {
+            let Some(slot) = project.mixer.iter_mut().find(|m| m.index == track).and_then(|m| m.slots[usize::from(slot)].as_mut()) else { return false };
+            slot.state = now;
+            true
+        })
+    } else {
+        #[cfg(feature = "stock-soundfont")]
+        {
+            let Some(channel) = ses.project.channels.get(key).filter(|ch| crate::soundfont::is_soundfont(ch)) else { return };
+            let Some(desc) = ses.plugins.descriptor(key).filter(crate::project_plugins::is_builtin) else { return };
+            if desc.name != crate::soundfont::LEMON_SOUNDFONT {
+                return;
+            }
+            let Some(blob) = ses.plugins.state(key) else { return };
+            let Some(now) = lemon_soundfont::params::fl_from_plugin_state(&blob) else { return };
+            if let Some(quality) = lemon_soundfont::params::quality_from_plugin_state(&blob) {
+                ses.soundfont_quality.insert(channel.id.0, quality);
+            } else {
+                ses.soundfont_quality.remove(&channel.id.0);
+            }
+            if soundfont_sends(channel.plugin_state.as_deref().unwrap_or_default()) == soundfont_sends(&now) {
+                return;
+            }
+            ses.project.write_if(|project| {
+                project.channels[key].plugin_state = Some(now);
+                true
+            })
+        }
+        #[cfg(not(feature = "stock-soundfont"))]
+        false
+    };
+    if changed {
+        ses.transport.update(&ses.project);
     }
 }
 

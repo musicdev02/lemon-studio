@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -477,6 +478,7 @@ pub fn window_edit_in(ses: &mut crate::session::Session, key: usize, edit: Windo
     }
     ses.plugins.mark_edited(key);
     ses.plugin_edited = true;
+    crate::effect_ports::refresh_port_state(ses, key);
     if let (WindowEdit::From(state), true) = (edit, ses.settings.check(&crate::prefs::UNDO_KNOB_TWEAKS)) {
         let Some(mut before) = side(ses, key) else { return };
         before.state = state;
@@ -537,10 +539,14 @@ pub fn flip_spare(ses: &mut crate::session::Session, key: usize) -> Option<Strin
 /// Puts `body` into the instance under `key`: the names of listed parameters it does not have, `None` when it did
 /// not take it.
 fn apply(ses: &mut crate::session::Session, key: usize, body: &Body) -> Option<Vec<String>> {
-    match body {
+    let changed = match body {
         Body::State(s) => ses.plugins.set_state(key, s).then(Vec::new),
         Body::Params(p) => ses.plugins.apply_params(key, p),
+    };
+    if changed.is_some() {
+        crate::effect_ports::refresh_port_state(ses, key);
     }
+    changed
 }
 
 /// A preset at `path` went into the instance under `key` (the ◀ ▶ arrows or the Presets lists): while "Auto name

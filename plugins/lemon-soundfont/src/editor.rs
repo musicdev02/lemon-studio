@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -19,7 +20,7 @@ use os_plugkit::MenuDef;
 use os_ui::kit::menu::{MenuItem, MenuStyle};
 
 use crate::params::FontParams;
-use crate::profile::Mode;
+use crate::profile::{Mode, Quality};
 use crate::state::{Control, State};
 use crate::view::{self, Target, ViewState};
 use crate::Shared;
@@ -103,6 +104,7 @@ pub enum Cmd {
     Off(Control),
     Preset(usize),
     Send(usize, i32),
+    Quality(bool, Quality),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -259,14 +261,15 @@ impl Logic {
             Some(Target::Name) => "Preset\tclick: the font's presets".into(),
             Some(Target::Prev) => "Previous preset".into(),
             Some(Target::Next) => "Next preset".into(),
-            Some(Target::Value(c @ (Control::ReverbLevel | Control::ChorusLevel))) if mode == Mode::Classic => {
+            Some(Target::Value(c @ (Control::ReverbLevel | Control::ChorusLevel)))
+                if mode == Mode::Classic && st.built_in(usize::from(*c == Control::ChorusLevel)) => {
                 format!("{}: {}	Classic plays no built-in effects", view::name(*c), view::text(*c, st.control(*c), mode))
             }
             Some(Target::Value(c)) => format!("{}: {}", view::name(*c), view::text(*c, st.control(*c), mode)),
             Some(Target::Send(fx)) => {
                 let tr = st.send(*fx);
                 let what = if *fx == 0 { "Reverb" } else { "Chorus" };
-                if tr < 0 { format!("{what} send: none") } else { format!("{what} send: mixer track {tr}	kept in the project, not played") }
+                if tr < 0 { format!("{what} send: none") } else { format!("{what} send: mixer track {tr}") }
             }
             Some(Target::BuiltIn(fx)) => {
                 let s = format!("{} built-in: {}", if *fx == 0 { "Reverb" } else { "Chorus" }, if st.built_in(*fx) { "on" } else { "off" });
@@ -416,6 +419,14 @@ impl Logic {
             }
             MenuReq::About => {
                 m.head("Lemon SoundFont Player", Cmd::None);
+                for (offline, label) in [(false, "Live resampling"), (true, "Render resampling")] {
+                    let mut choices = MenuDef::new(MenuStyle::Context);
+                    let current = self.params.quality(offline);
+                    for (quality, name) in Quality::ALL.into_iter().zip(Quality::NAMES) {
+                        choices.add(MenuItem::item(name).mark(os_ui::kit::menu::Mark::Radio(current == quality)), Cmd::Quality(offline, quality));
+                    }
+                    m.submenu(label, choices, Cmd::None);
+                }
                 m.add(MenuItem::item(&format!("Version {}", env!("CARGO_PKG_VERSION"))).enabled(false), Cmd::None);
             }
         }
@@ -428,6 +439,7 @@ impl Logic {
             Cmd::TypeIn(c) => return vec![Act::TypeIn(c, x, y)],
             Cmd::Off(c) => self.set_raw(c, c.off()),
             Cmd::Preset(i) => self.choose(i),
+            Cmd::Quality(offline, q) => self.raw().set_quality(offline, q),
             Cmd::Send(fx, t) => {
                 let mut st = self.state();
                 st.set_send(fx, t);

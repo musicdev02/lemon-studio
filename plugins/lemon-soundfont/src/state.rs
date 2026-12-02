@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -169,7 +170,12 @@ impl State {
 
     /// The mixer track effect `fx` (0 reverb, 1 chorus) sends to (−1 = none).
     pub fn send(&self, fx: usize) -> i32 {
-        self.u32_at(self.path_end() + 5 * fx) as i32
+        let at = self.path_end() + 5 * fx;
+        self.raw.get(at..at + 4).map_or(-1, |b| i32::from_le_bytes(b.try_into().unwrap()))
+    }
+
+    pub fn send_tracks(&self) -> [Option<u16>; 2] {
+        [self.send(0), self.send(1)].map(|track| u16::try_from(track).ok().filter(|&track| track <= 125))
     }
 
     pub fn set_send(&mut self, fx: usize, track: i32) {
@@ -201,6 +207,7 @@ impl State {
             lfo_speed: self.control(Control::LfoSpeed),
             cutoff: self.control(Control::Cutoff),
             mod_wheel: self.control(Control::Mod).unwrap_or(0),
+            sends: self.send_tracks(),
             reverb_on: self.built_in(0),
             chorus_on: self.built_in(1),
             reverb_level: self.control(Control::ReverbLevel).unwrap_or(128),
