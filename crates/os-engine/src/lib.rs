@@ -17,6 +17,7 @@
 //! - [`wav`]: writing renders to disk.
 
 pub mod chain;
+pub mod channel_notes;
 pub mod clock;
 pub mod effects;
 pub mod engine;

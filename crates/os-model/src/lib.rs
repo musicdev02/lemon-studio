@@ -11,6 +11,7 @@
 //! Units are the project's own: positions and lengths in ticks (see [`Project::ppq`]),
 //! levels as normalized `f64`s. File encodings live in `os-flp`, not here.
 
+pub mod chords;
 pub mod clip_lfo;
 pub mod crossfade;
 pub mod curve;

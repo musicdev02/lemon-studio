@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -42,16 +43,12 @@ pub fn chord_name(k: i32) -> String {
 }
 
 
-/// Whether value `m` reaches the sound today: the level adjustments; polyphony, slide, porta / mono, swing and cut
-/// groups (the engine's note rules); root note, fine tuning and main pitch (the channel's pitch); "Add to key" when
-/// `v.sampler`. The others (gate, shift, full porta, tracking, arpeggiator, echo delay) are drawn greyed out.
+/// Whether a Misc value reaches playback.
 pub fn works(m: M, v: &MiscVals) -> bool {
     match m {
-        M::LevelPan | M::LevelVol | M::LevelModX | M::LevelModY => true,
-        M::PolyMax | M::PolySlide | M::Porta | M::Mono | M::TimeSwing | M::Cut | M::CutBy => true,
-        M::Root | M::Fine | M::MainPitch => true,
         M::AddKey => v.sampler,
-        _ => false,
+        M::FullPorta => false,
+        _ => true,
     }
 }
 
@@ -60,10 +57,8 @@ pub fn works(m: M, v: &MiscVals) -> bool {
 pub fn off_name(h: Hit, v: &MiscVals) -> Option<&'static str> {
     match h {
         Hit::Value(m) | Hit::Step(m, _) => (!works(m, v)).then(|| m.label()),
-        Hit::ArpDir(_) => Some("Arpeggiator"),
-        Hit::TrackTab(_) => Some("Tracking"),
         Hit::Touch => Some("Multi-touch keyboard"),
-        Hit::CutSelf | Hit::Reset | Hit::Key(_) | Hit::Keyboard | Hit::ScrollBar => None,
+        Hit::ArpDir(_) | Hit::TrackTab(_) | Hit::CutSelf | Hit::Reset | Hit::Key(_) | Hit::Keyboard | Hit::ScrollBar => None,
     }
 }
 
@@ -473,25 +468,12 @@ fn hi(t: &Palette, hex: u32) -> Color {
     }
 }
 
-/// Veils over what is greyed out: whole panels with nothing working, as Lemon Sampler greys out its panels in the
-/// Lemon design. The single controls (`works`) draw their disabled look; Classic veils them too (FL px rects).
+/// Classic uses a veil for individual unavailable controls. The Lemon widgets draw their own disabled state.
 fn veil_off(c: &mut Canvas, t: &Palette, v: &MiscVals) {
-    let veil = t.s(0x222525).with_alpha(crate::app::OFF_VEIL);
-    let lemon = t.style.lemon();
-    // Tracking, arpeggiator, echo delay.
-    for i in [3, 5, 6] {
-        let (x0, x1, y0, y1, _, _) = PANELS[i];
-        if lemon {
-            lk::plug_veil(c, rect(x0, x1, y0, y1));
-        } else {
-            c.fill_rect(rect(x0, x1, y0, y1), veil);
-        }
-    }
-    if lemon {
+    if t.style.lemon() {
         return;
     }
-    // Time: gate, shift and full porta (swing works).
-    c.fill_rect(rect(329.0, 396.0, 104.0, 150.0), veil);
+    let veil = t.s(0x222525).with_alpha(crate::app::OFF_VEIL);
     c.fill_rect(rect(328.0, 410.0, 153.0, 171.0), veil);
     // The multi-touch hand, and "Add to key" on a channel that is not a sampler.
     c.fill_rect(rect(TOUCH.0 - 10.0, TOUCH.0 + 10.0, TOUCH.1 - 10.0, TOUCH.1 + 10.0), veil);
@@ -1012,10 +994,13 @@ mod tests {
         assert_eq!(off_name(Hit::Value(M::LevelVol), &v), None, "the engine plays the level adjustments");
         assert_eq!(off_name(Hit::Value(M::MainPitch), &v), None, "the main pitch switch moves the channel's pitch");
         assert_eq!(off_name(Hit::Value(M::AddKey), &v), None);
-        assert_eq!(off_name(Hit::Value(M::EchoFeed), &v), Some("Echo feedback"));
-        assert_eq!(off_name(Hit::Value(M::TimeGate), &v), Some("Note gate"));
+        assert_eq!(off_name(Hit::Value(M::EchoFeed), &v), None);
+        assert_eq!(off_name(Hit::Value(M::TimeGate), &v), None);
+        assert_eq!(off_name(Hit::Value(M::TimeShift), &v), None);
         assert_eq!(off_name(Hit::Value(M::FullPorta), &v), Some("Always glide"));
-        assert_eq!(off_name(Hit::ArpDir(2), &v), Some("Arpeggiator"));
+        assert_eq!(off_name(Hit::ArpDir(2), &v), None);
+        assert_eq!(off_name(Hit::TrackTab(true), &v), None);
+        assert_eq!(off_name(Hit::Value(M::KeyModX), &v), None);
         assert_eq!(off_name(Hit::Touch, &v), Some("Multi-touch keyboard"));
         // Not a sampler: root note and fine tuning still tune the channel; only "Add to key" does nothing.
         v.sampler = false;

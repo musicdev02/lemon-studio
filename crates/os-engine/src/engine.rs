@@ -15,12 +15,15 @@
 //       flp/events/mixer.md (routing), audio/pattern-controls.md (repeat, control points),
 //       audio/channel-envelopes.md (volume and pitch envelopes), audio/time-stretch.md
 
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 use os_model::target::Target;
 use os_model::{ChannelKind, ClipSource, ControlPoint, Project, Stretching};
 
+use crate::channel_notes;
 use crate::clock::Clock;
 use os_dsp::glide::Glide;
 use crate::effects::Effect;
@@ -373,6 +376,7 @@ struct ChannelState {
     outputs: Vec<usize>,
     /// Polyphony, mono, portamento and cut group rules for the instrument's notes (spec: audio/channel-voices.md).
     rules: notes::Rules,
+    tracking: [os_model::Tracking; 2],
     /// Trim positions (source frames) times this are positions in what the channel plays: the stretch factor when
     /// that is a stretched copy.
     from_scale: f64,
@@ -1469,6 +1473,7 @@ impl Engine {
                     instrument: Slot::default(),
                     outputs: Vec::new(),
                     rules: notes::Rules::new(&ch.misc, ppq),
+                    tracking: ch.misc.tracking,
                     from_scale,
                     realtime,
                     keyed: Vec::new(),
@@ -1592,6 +1597,10 @@ impl Engine {
                     }
                     _ => (0.0, 0.0, 0.0),
                 };
+                let mut levels = crate::NoteLevels::of_bytes(n.pan, n.mod_x, n.mod_y);
+                if n.cut.is_none() {
+                    levels = channel_notes::tracked_levels(&state.tracking, n.key, n.velocity, levels);
+                }
                 Some(Trigger {
                     tick: n.tick,
                     at: n.tick,
@@ -1603,12 +1612,12 @@ impl Engine {
                     // A playlist audio clip's voice has its own volume in place of a velocity: unity through a channel at
                     // its default volume, centred (spec: audio/audio-clips.md "Level").
                     vel: if n.cut.is_some() { f64::from(os_dsp::level::audio_clip_level()) } else { laws::velocity_gain(n.velocity) },
-                    pan: laws::note_pan(n.pan),
+                    pan: f64::from(levels.pan),
                     key: n.key,
                     end: (n.len > 0).then_some(n.tick + n.len),
                     velocity: n.velocity,
                     release_velocity: n.release_velocity,
-                    levels: crate::NoteLevels::of_bytes(n.pan, n.mod_x, n.mod_y),
+                    levels,
                     from,
                     start,
                     stop,
@@ -2267,7 +2276,8 @@ impl Engine {
         if ch.sample.is_none() {
             return;
         }
-        let (vel, pan) = (laws::velocity_gain(velocity), 0.0);
+        let levels = channel_notes::tracked_levels(&ch.tracking, key, velocity, crate::NoteLevels::default());
+        let (vel, pan) = (laws::velocity_gain(velocity), f64::from(levels.pan));
         let gain = ch.start_gain(vel, pan);
         let serial = ch.serial;
         // A realtime stretch copy made for this key plays as it is.
@@ -3864,7 +3874,8 @@ impl Engine {
                 notes::Event::off(ch, 0, key)
             } else {
                 let on = notes::Event::on(ch, 0, key, vel);
-                notes::Event { levels: crate::NoteLevels { channel: midi, ..on.levels }, ..on }
+                let levels = channel_notes::tracked_levels(&self.channels[ch].tracking, u16::from(key), (vel * 128.0).round() as u8, on.levels);
+                notes::Event { levels: crate::NoteLevels { channel: midi, ..levels }, ..on }
             });
         }
         self.inst_events.sort_by_key(|e| e.off);
@@ -5277,17 +5288,22 @@ fn swing_share(project: &Project, channel: u16) -> u16 {
     project.channels.get(usize::from(channel)).map_or(128, |c| (c.misc.swing.clamp(0.0, 1.0) * 128.0).round() as u16)
 }
 
+fn note_shift(project: &Project, channel: u16) -> u32 {
+    project.channels.get(usize::from(channel)).map_or(0, |ch| channel_notes::shift_ticks(&ch.misc, project.ppq))
+}
+
 /// Schedules a note whose pattern starts at tick `start` (may be negative: a clip that begins inside its pattern).
 /// With `swing` the note's start moves by its position inside the pattern; `cap` is the tick at which a note with a
 /// length is released at the latest (a clip's end with "play truncated notes"; steps keep their own release). A
 /// repeating note is retriggered at every multiple of its interval inside its length (spec:
 /// audio/pattern-controls.md, note repeat); a plain step counts as one step long for that. A note the swing can move
 /// keeps what `Engine::set_swing` needs to move it again ([`Swung`]); its repeats keep their number.
-fn push_note(out: &mut Vec<Sched>, start: i64, n: &os_model::Note, project: &Project, swing: bool, cap: Option<u64>) {
+fn push_note(out: &mut Vec<Sched>, start: i64, n: &os_model::Note, project: &Project, swing: bool, cap: Option<u64>, starts_until: u64) {
     let ppq = project.ppq.max(1);
     let share = swing_share(project, n.channel);
     let delay = if swing { swing_delay(n.position, ppq, project.swing.unwrap_or(0), share) } else { 0 };
-    let first = start + i64::from(n.position) + i64::from(delay);
+    let shift = note_shift(project, n.channel);
+    let first = start + i64::from(n.position) + i64::from(delay) + i64::from(shift);
     if first < 0 {
         return;
     }
@@ -5321,7 +5337,7 @@ fn push_note(out: &mut Vec<Sched>, start: i64, n: &os_model::Note, project: &Pro
             while off < span {
                 let len = if n.length > 0 { first.len - off } else { 0 };
                 let s = capped(Sched { tick: first.tick + off, len, swing: swung(off), ..first });
-                if n.length == 0 || s.len > 0 {
+                if (n.length == 0 || s.len > 0) && (shift == 0 || s.tick < starts_until) {
                     out.push(s);
                 }
                 off += u64::from(interval.max(1));
@@ -5329,7 +5345,7 @@ fn push_note(out: &mut Vec<Sched>, start: i64, n: &os_model::Note, project: &Pro
         }
         None => {
             let s = capped(Sched { swing: swung(0), ..first });
-            if n.length == 0 || s.len > 0 {
+            if (n.length == 0 || s.len > 0) && (shift == 0 || s.tick < starts_until) {
                 out.push(s);
             }
         }
@@ -5516,14 +5532,41 @@ pub fn scheduled_notes(project: &Project, mode: PlayMode) -> Vec<(u64, u64, usiz
         .collect()
 }
 
+/// Prepares a pattern's arpeggios, note echoes and gates once, before placing it on the song timeline.
+fn pattern_note_stream<'a>(project: &Project, notes: &'a [os_model::Note], before: u64) -> Cow<'a, [os_model::Note]> {
+    if !project.channels.iter().any(channel_notes::transforms) {
+        return Cow::Borrowed(notes);
+    }
+    let mut affected = HashMap::new();
+    let mut out = Vec::new();
+    for note in notes {
+        if project.channels.get(usize::from(note.channel)).is_some_and(channel_notes::transforms) {
+            affected.entry(note.channel).or_insert_with(Vec::new).push(*note);
+        } else {
+            out.push(*note);
+        }
+    }
+    if affected.is_empty() {
+        return Cow::Borrowed(notes);
+    }
+    // Generate simultaneous notes in deterministic channel order, preserving the order of unaffected notes.
+    let mut affected: Vec<_> = affected.into_iter().collect();
+    affected.sort_by_key(|&(channel, _)| channel);
+    for (channel, notes) in affected {
+        out.extend(channel_notes::transform(&project.channels[usize::from(channel)], &notes, project.ppq, before.min(u64::from(u32::MAX)) as u32));
+    }
+    out.sort_by_key(|note| note.position);
+    Cow::Owned(out)
+}
+
 fn schedule(project: &Project, mode: PlayMode, report: &mut EngineReport) -> (Vec<Sched>, u64) {
-    let pattern_notes = |n: u16| project.patterns.iter().find(|p| p.number == n).map(|p| p.notes.as_slice()).unwrap_or(&[]);
+    let pattern_notes = |n: u16, before| pattern_note_stream(project, project.pattern(n).map_or(&[], |p| p.notes.as_slice()), before);
     let one_pattern = |n: u16| {
         // Muted notes are silent (spec: ui/piano-roll.md Â§9); notes past an explicit length are not played.
         let end = pattern_length(project, n);
         let mut t = Vec::new();
-        for x in pattern_notes(n).iter().filter(|x| !x.muted() && u64::from(x.position) < end) {
-            push_note(&mut t, 0, x, project, true, None);
+        for x in pattern_notes(n, end).iter().filter(|x| !x.muted() && u64::from(x.position) < end) {
+            push_note(&mut t, 0, x, project, true, None, end);
         }
         (t, end)
     };
@@ -5537,22 +5580,31 @@ fn schedule(project: &Project, mode: PlayMode, report: &mut EngineReport) -> (Ve
             let mut out = Vec::new();
             let mut end: u64 = 0;
             let truncated = project.play_truncated;
-            for play in pattern_plays(project, clips) {
-                for note in pattern_notes(play.pattern).iter().filter(|x| !x.muted()) {
-                    let p = u64::from(note.position);
+            let plays = pattern_plays(project, clips);
+            let mut horizons = HashMap::new();
+            for play in &plays {
+                let before = horizons.entry(play.pattern).or_insert(0);
+                *before = (*before).max(play.from + play.len);
+            }
+            let mut prepared = HashMap::new();
+            for play in plays {
+                let notes = prepared.entry(play.pattern).or_insert_with(|| pattern_notes(play.pattern, horizons[&play.pattern]));
+                for note in notes.iter().filter(|x| !x.muted()) {
+                    let shift = note_shift(project, note.channel);
+                    let p = u64::from(note.position) + u64::from(shift);
                     let cap = truncated.then_some(play.end);
                     if p >= play.from && p < play.from + play.len {
                         // Starts inside the window: from its place in the clip, unless the pattern was taken over.
                         if play.origin + (p as i64) < play.starts_until as i64 {
-                            push_note(&mut out, play.origin, note, project, true, cap);
+                            push_note(&mut out, play.origin, note, project, true, cap, play.starts_until);
                         }
                     } else if truncated && p < play.from && note.length > 0 && p + u64::from(note.length) > play.from {
                         // Began before the window and reaches into it: starts at the clip's position, for the part
                         // inside the window.
                         let inside = (p + u64::from(note.length)).min(play.from + play.len) - play.from;
-                        let cut = os_model::Note { position: play.from as u32, length: inside as u32, ..*note };
+                        let cut = os_model::Note { position: (play.from - u64::from(shift)) as u32, length: inside as u32, ..*note };
                         if play.origin + (play.from as i64) < play.starts_until as i64 {
-                            push_note(&mut out, play.origin, &cut, project, false, cap);
+                            push_note(&mut out, play.origin, &cut, project, false, cap, play.starts_until);
                         }
                     }
                 }
@@ -9663,6 +9715,83 @@ mod tests {
         p.ppq = 96;
         let notes = scheduled_notes(&p, PlayMode::Song);
         assert_eq!(notes.iter().map(|n| (n.0, n.1)).collect::<Vec<_>>(), [(192, 24), (288, 960)]);
+    }
+
+    #[test]
+    fn rack_note_processors_feed_pattern_and_song_schedules() {
+        use os_model::Clip;
+        let note = long_note(0, 96, 0);
+        let mut p = song(vec![note], vec![Clip::new(192, 384, 0, ClipSource::Pattern(1))]);
+        let misc = &mut p.channels[0].misc;
+        misc.arp.direction = 1;
+        misc.arp.chord = 1;
+        misc.arp.time = os_model::Arpeggio::TIME_DEFAULT;
+        misc.shift = 1.0;
+        let notes = |p: &Project, mode| scheduled_notes(p, mode).into_iter().map(|(tick, len, _, key, _)| (tick, len, key)).collect::<Vec<_>>();
+        assert_eq!(notes(&p, PlayMode::Pattern(1)), [(24, 24, 60), (48, 24, 64), (72, 24, 67), (96, 24, 60)]);
+        assert_eq!(notes(&p, PlayMode::Song), [(216, 24, 60), (240, 24, 64), (264, 24, 67), (288, 24, 60)]);
+
+        let misc = &mut p.channels[0].misc;
+        misc.arp.direction = 0;
+        misc.echo.feed = 0.25;
+        misc.echo.echoes = 2;
+        misc.echo.time = 0.125;
+        misc.echo.pitch = 0.25;
+        misc.gate = 574.0 / 997.0; // stored 1024, one step
+        assert_eq!(notes(&p, PlayMode::Pattern(1)), [(24, 24, 60), (48, 24, 63), (72, 24, 66)]);
+        let velocity: Vec<_> = scheduled_notes(&p, PlayMode::Song).into_iter().map(|n| n.4).collect();
+        assert!(velocity.windows(2).all(|v| v[0] > v[1]));
+        p.channels[0].misc.mono = true;
+        assert_eq!(notes(&p, PlayMode::Song), [(216, 24, 60)]);
+    }
+
+    #[test]
+    fn delayed_notes_respect_the_pattern_window_and_gate_repeated_steps() {
+        use os_model::Clip;
+        let step = Note { repeat: 14, ..Note::step(0, 0) };
+        let mut p = song(vec![step, Note::step(0, 24)], vec![Clip::new(100, 48, 0, ClipSource::Pattern(1))]);
+        p.patterns[0].length = Some(48);
+        p.channels[0].misc.shift = 1.0;
+        p.channels[0].misc.gate = 0.0;
+        let notes = scheduled_notes(&p, PlayMode::Song);
+        assert!(notes.len() > 1 && notes.iter().all(|n| (124..148).contains(&n.0) && n.1 > 0 && n.1 < 24));
+        p.play_truncated = true;
+        let clip = &mut p.arrangements[0].clips[0];
+        clip.window = Some((24.0, 48.0));
+        clip.length = 1;
+        let notes = scheduled_notes(&p, PlayMode::Song);
+        assert_eq!(notes.iter().map(|n| (n.0, n.1)).collect::<Vec<_>>(), [(100, 1)], "a shifted note begins inside the clip window");
+        p.patterns[0].notes.remove(0);
+        assert!(scheduled_notes(&p, PlayMode::Song).is_empty(), "a shifted note past the clip does not play");
+    }
+
+    #[test]
+    fn rack_tracking_reaches_scheduled_instrument_voices() {
+        #[derive(Default)]
+        struct Probe(Vec<(u8, crate::NoteLevels)>);
+        impl Instrument for Probe {
+            fn note_on(&mut self, _: u32, _: u8, _: f32) {}
+            fn note_start(&mut self, _: u32, key: u8, _: f32, _: f32, levels: crate::NoteLevels) {
+                self.0.push((key, levels));
+            }
+            fn note_off(&mut self, _: u32, _: u8) {}
+            fn process(&mut self, _: u32, _: &mut [f32], _: &mut [f32]) {}
+        }
+        let notes = vec![
+            Note { key: 0, velocity: 128, ..long_note(0, 24, 0) },
+            long_note(48, 24, 0),
+        ];
+        let mut p = song(notes, vec![]);
+        p.channels[0].kind = ChannelKind::Plugin;
+        p.channels[0].misc.tracking[0].pan = 0.75;
+        p.channels[0].misc.tracking[1].mod_x = -0.5;
+        p.channels[0].misc.tracking[1].mod_y = 0.25;
+        let trace = Arc::new(Mutex::new(Probe::default()));
+        let mut e = Engine::with_instruments(&p, &mut SampleLibrary::default(), 48000, PlayMode::Pattern(1), &[(0, trace.clone())]);
+        let _ = e.render_all(512);
+        let trace = &trace.lock().unwrap().0;
+        assert_eq!(trace[0], (0, crate::NoteLevels { pan: 0.75, mod_x: 0.5, mod_y: -0.25, channel: 0 }));
+        assert_eq!(trace[1], (60, crate::NoteLevels::default()));
     }
 
     /// spec: audio/auto-bypass.md "Instruments": a plugin channel with Auto-bypass when silent on stops running its
