@@ -792,6 +792,7 @@ pub fn page(tab: usize, s: &State) -> Vec<Group> {
                 Check("Silent startup", false),
                 Check2("Monophonic painting in piano roll", false,
                     crate::prefs::PIANO_PREVIEW_DURING_PLAYBACK.label, crate::prefs::PIANO_PREVIEW_DURING_PLAYBACK.default),
+                Check(crate::prefs::PIANO_RESIZE_FROM_LEFT.label, crate::prefs::PIANO_RESIZE_FROM_LEFT.default),
                 Check("Create automation clips at the playback position", true),
                 Check("Select first channel with notes when the pattern changes", false),
                 Check("Limit the number of open plugin editors", true),

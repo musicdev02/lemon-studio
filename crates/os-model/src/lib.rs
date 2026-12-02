@@ -1071,8 +1071,8 @@ pub struct ChannelMisc {
     pub key_range: [i32; 2],
     /// How a layer channel hands its notes to its children (stored with every channel; only a layer uses it).
     pub layer: LayerSettings,
-    /// The pitch knob's range, semitones either way (1..=48; the plugin window's RANGE box). Not saved: where the file
-    /// keeps it is not mapped yet (flp/events/channels.md).
+    /// The pitch knob's range, semitones either way (1..=48; the plugin window's RANGE box).
+    /// Saved in native projects. FLP files retain their original wrapper settings.
     pub pitch_range: u8,
     /// The channel plugin's CPU switches (its window menu's CPU entries).
     pub cpu: PluginCpu,

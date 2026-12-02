@@ -880,6 +880,7 @@ pub fn load(file: &FlpFile) -> Result<Project, ProjectError> {
         p.channels.push(ch);
     }
     crate::lemon::load_full_porta(file, &mut p.channels);
+    crate::lemon::load_channel_pitch_ranges(file, &mut p.channels);
     crate::lemon::load_automation_tempo_ranges(file, &mut p.automations);
     crate::lemon::load_arp_templates(file, &mut p.channels);
     for &i in &l.links {

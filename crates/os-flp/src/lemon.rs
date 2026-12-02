@@ -145,6 +145,42 @@ pub const PROJECT_MIDI_LINKS: u8 = 214;
 pub const PROJECT_EXPRESSIVE_MIDI_LINKS: u8 = 215;
 /// Native Tempo ranges for automation sources, keyed by the same channel number as their links.
 pub const AUTOMATION_TEMPO_RANGES: u8 = 216;
+/// Native pitch ranges for the channel pitch control, in semitones.
+pub const CHANNEL_PITCH_RANGES: u8 = 218;
+
+/// Version 1 followed by pairs of channel index (u16) and pitch range (u8).
+pub fn channel_pitch_ranges_event(project: &os_model::Project) -> Event {
+    let mut payload = vec![1];
+    for channel in &project.channels {
+        let range = channel.misc.pitch_range;
+        if range == 2 || !(1..=48).contains(&range) {
+            continue;
+        }
+        payload.extend_from_slice(&channel.index.to_le_bytes());
+        payload.push(range);
+    }
+    Event::new(CHANNEL_PITCH_RANGES, Value::var(payload))
+}
+
+pub(crate) fn load_channel_pitch_ranges(file: &FlpFile, channels: &mut [os_model::Channel]) {
+    if !is_lemon(file) {
+        return;
+    }
+    let Some(bytes) = data(file, CHANNEL_PITCH_RANGES) else { return };
+    let [1, rows @ ..] = bytes.as_slice() else { return };
+    if rows.len() % 3 != 0 {
+        return;
+    }
+    for row in rows.chunks_exact(3) {
+        let index = u16::from_le_bytes([row[0], row[1]]);
+        let range = row[2];
+        if (1..=48).contains(&range) {
+            if let Some(channel) = channels.iter_mut().find(|channel| channel.index == index) {
+                channel.misc.pitch_range = range;
+            }
+        }
+    }
+}
 
 /// Version 1 followed by channel (u16), minimum and maximum thousandths of a BPM (i32).
 pub fn automation_tempo_ranges_event(project: &os_model::Project) -> Event {

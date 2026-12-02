@@ -639,15 +639,21 @@ def apply(form):
         let (_, excerpt) = app.top_message().unwrap();
         assert!(excerpt.contains("[Output truncated]") && !excerpt.contains("Output line 49"));
         app.state.dialogs.clear();
-        let menu = (0..).map_while(|i| menus::item_at(menus::VIEW, i).map(|item| (i, item)))
-            .find(|(_, item)| item.label == "Script output").unwrap().0;
-        app.act(Action::MenuItem(menus::VIEW, menu));
+        let mut canvas = os_ui::Canvas::new(1280, 720, 1.0).unwrap();
+        let open_output = |app: &mut App, canvas: &mut os_ui::Canvas| {
+            app.act(Action::Menu(menus::VIEW));
+            app.paint(canvas, None);
+            let hit = app.hits.iter().rev().find(|h| h.action == Action::ToggleWin(Win::ScriptOutput)).unwrap().rect;
+            app.mouse_move(hit.cx(), hit.cy());
+            app.mouse_down();
+            app.mouse_up();
+        };
+        open_output(&mut app, &mut canvas);
         assert!(app.state.shown(Win::ScriptOutput));
         let visible = script_output::rows(&app.state);
         let newest = "Output line 49 ♫";
         assert_eq!(app.state.script_output.page(visible).last(), Some(newest));
 
-        let mut canvas = os_ui::Canvas::new(1280, 720, 1.0).unwrap();
         app.paint(&mut canvas, None);
         let hit = app.hits.iter().rev().find(|h| h.action == Action::ScriptOutputText).unwrap().rect;
         app.mouse_move(hit.cx(), hit.cy());
@@ -661,7 +667,7 @@ def apply(form):
             app.mouse_up();
         }
         assert!(!app.state.shown(Win::ScriptOutput));
-        app.act(Action::MenuItem(menus::VIEW, menu));
+        open_output(&mut app, &mut canvas);
         assert_eq!(app.state.script_output.page(visible).last(), Some(newest));
         let saved = script.0.with_extension("txt");
         dialog::fake::answer(Some(saved.clone()));

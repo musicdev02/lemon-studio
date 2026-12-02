@@ -757,7 +757,7 @@ and Touch controller. Kept with the program's settings, not the project. Which w
 - FILE ▸ Export MIDI... (Shift+Ctrl+M): the current pattern, or the song's pattern clips, with a track per channel.
   MIDI Out tracks use their saved MIDI channel or Piano Roll color channels. Each track starts with the bank,
   program and controller messages enabled in its On reset settings. Piano Roll MIDI export uses the same note
-  channel mapping for the selected channel.
+  channel mapping for the selected channel. Native projects retain each channel's pitch-bend range.
 - Lemon MIDI Out (ADD ▸ MIDI Out, and a project's MIDI Out channels): a channel's notes go to the MIDI output devices
   whose Port (Settings ▸ MIDI) is the channel's port, on its MIDI channel, while Enable MIDI output is on; starting
   playback sends its pan, volume, pitch-bend range, bank and program, as its On reset settings say. Its window sets
