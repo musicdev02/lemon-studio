@@ -6689,7 +6689,7 @@ impl App {
         }
         if let (Some(Action::PianoKeys), Some(g)) = (&hover, self.piano_geom()) {
             // The key under the cursor: "C5 / 60" (spec: ui/settings-choices.md "Note names and Black notes").
-            let key = crate::note_names::key_hint(&self.state.session.settings, g.key_at(y).clamp(0, crate::piano::TOP_KEY));
+            let key = views::piano::key_hint(&self.state, g.key_at(y).clamp(0, crate::piano::TOP_KEY));
             hint = Cow::Owned(if self.ctrl { format!("{key} · Drag to select a pitch range") } else { key });
         }
         if let (Some(Action::Mix(crate::mixer::MHit::EqGraph)), Some(g)) = (&hover, rect) {

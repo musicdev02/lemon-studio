@@ -764,6 +764,7 @@ and Touch controller. Kept with the program's settings, not the project. Which w
   playback sends its pan, volume, pitch-bend range, bank and program, as its On reset settings say. Its window sets
   the channel, port, patch (with the General MIDI names), bank and its two checks. **Map note color to MIDI
   channel** sends each Piano Roll color on its corresponding channel, including same-pitch notes that overlap.
+  The Piano Roll shows General MIDI percussion names on MIDI channel 10, including notes mapped there by color.
   With **Send pan, volume and pitch** enabled, fine pitch is sent before the note starts. Each MIDI channel has
   an independent bend, and stopping playback centers used bends when the pitch reset is enabled.
   **On reset** edits the six reset options. **Send current values** applies the enabled choices immediately.
