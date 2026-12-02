@@ -3099,7 +3099,7 @@ impl Command {
                     if !before.contains(&target) && !crate::edit::automation::has_target(&s.project, target) {
                         return Err(format!("no automatable control for target {target:#010x}"));
                     }
-                    let same = |&&other| crate::edit::automation::same_target(target, other);
+                    let same = |other: &&u32| crate::edit::automation::same_target(target, **other);
                     let previous_count = before.iter().filter(same).count().max(1);
                     if targets[..i].iter().filter(same).count() >= previous_count {
                         return Err(format!("target {target:#010x} is already linked"));
