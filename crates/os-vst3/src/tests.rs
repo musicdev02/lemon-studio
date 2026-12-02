@@ -701,6 +701,31 @@ mod separate {
     }
 
     #[test]
+    fn activates_vst3_event_output_before_processing() {
+        let module = if let Some(path) = std::env::var_os("OS_VST3_EVENT_OUTPUT_FIXTURE") {
+            Module::load(Path::new(&path)).unwrap()
+        } else {
+            let probe = Arc::new(Probe::default());
+            probe.event_output.store(true, Ordering::Release);
+            test_module(&probe)
+        };
+        let mut plugin = Plugin::new(&module, &module.plugins()[0].id).unwrap();
+        assert!(plugin.activate(48000) && plugin.capture_note_output(true));
+        let levels = os_engine::NoteLevels { channel: 4, ..Default::default() };
+        plugin.scheduled_note_start(7, 62, 0.75, 0.0, levels, 11);
+        plugin.scheduled_note_off(19, 62, Some(64), 11);
+        let (mut left, mut right) = (vec![0.0; 32], vec![0.0; 32]);
+        plugin.process(48000, &mut left, &mut right);
+        let mut notes = Vec::new();
+        assert!(plugin.drain_note_output(&mut notes));
+        let events: Vec<_> = notes.iter().map(|n| (n.offset, n.key, n.channel, n.on)).collect();
+        eprintln!("VST3 output event bus delivered {events:?}");
+        assert_eq!(events, [(7, 62, 4, true), (19, 62, 4, false)]);
+        assert!(notes[0].voice.is_some() && notes[1].releases(&notes[0]));
+        assert!(left.iter().chain(&right).all(|&s| s == 0.0));
+    }
+
+    #[test]
     fn a_refused_idle_flush_keeps_edits_for_the_next_audio_block() {
         let module = if let Some(path) = std::env::var_os("OS_VST3_PROCESS_ERROR_FIXTURE") {
             Module::load(Path::new(&path)).unwrap()

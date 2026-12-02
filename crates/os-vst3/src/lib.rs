@@ -723,7 +723,7 @@ impl Plugin {
     }
 
     /// Bus arrangements and activation (spec §4.5): stereo main buses, independent auxiliary audio inputs, and the
-    /// first event input. Unavailable auxiliary buses still occupy their physical index.
+    /// first event input and output. Unavailable auxiliary audio buses still occupy their physical index.
     fn setup_buses(&mut self) {
         unsafe {
             let c = &self.component;
@@ -752,6 +752,9 @@ impl Plugin {
             self.note_outputs = c.get_bus_count(EVENT, OUTPUT) > 0;
             if self.takes_notes {
                 c.activate_bus(EVENT, INPUT, 0, 1);
+            }
+            if self.note_outputs {
+                c.activate_bus(EVENT, OUTPUT, 0, 1);
             }
             let channels = |dir: i32, n: usize| -> Vec<usize> {
                 (0..n)
