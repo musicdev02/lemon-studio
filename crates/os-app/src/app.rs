@@ -5297,26 +5297,24 @@ impl App {
         };
         match loaded {
             Ok((t, text)) => {
-                self.theme_mark(crate::theme_library::Step::Other);
                 let to_citrus = !fl && self.design() != Design::Citrus;
+                if remember && to_citrus && let Err(e) = save_design(Design::Citrus) {
+                    self.state.message = Some(format!("Could not save skin: {e}"));
+                    return self.invalidate();
+                }
+                if remember && fl {
+                    if !self.save_theme_change(text.as_deref()) {
+                        return;
+                    }
+                } else {
+                    self.theme_mark(crate::theme_library::Step::Other);
+                }
                 self.theme = t;
-                // Theme ▸ Options read and rewrite the applied .flstheme (spec: ui/settings-choices.md "Light mode and
-                // clip note colours").
+                // Theme ▸ Options read and rewrite the applied .flstheme.
                 self.state.theme_base = text.clone();
                 self.state.fl_text = text;
                 os_theme::set_current(&self.theme.colors);
                 crate::wallpaper::forget();
-                if remember && to_citrus {
-                    save_design(Design::Citrus);
-                }
-                // Kept as the text taken in: its picture names made absolute.
-                if remember && fl && let (Some(d), Some(text)) = (theme_dir(), &self.state.fl_text) {
-                    let _ = std::fs::create_dir_all(&d);
-                    let keep = d.join("current.flstheme");
-                    if keep.as_path() != path {
-                        let _ = std::fs::write(keep, text);
-                    }
-                }
                 self.sync_preset();
                 self.state.message = Some(if to_citrus { format!("Theme: {name} (Citrus skin)") } else { format!("Theme: {name}") });
             }
@@ -5333,14 +5331,15 @@ impl App {
     /// Switch to skin `d`, keeping the applied theme (a `.flstheme` colours either skin; with none, Citrus may load the
     /// saved `theme.txt`). `remember` = keep the choice for the next start (`design.txt` in the user folder).
     pub fn set_design(&mut self, d: Design, remember: bool) {
+        if remember && let Err(e) = save_design(d) {
+            self.state.message = Some(format!("Could not save skin: {e}"));
+            return self.invalidate();
+        }
         self.theme = match &self.state.fl_text {
             Some(text) => skin_theme(d, &self.theme.name.clone(), Some(text)),
             None => design_theme(d, remember),
         };
         os_theme::set_current(&self.theme.colors);
-        if remember {
-            save_design(d);
-        }
         self.sync_preset();
         self.state.message = Some(format!("Skin: {}", d.name()));
         self.invalidate();
@@ -5350,17 +5349,15 @@ impl App {
     /// stock Dark theme's text when no `.flstheme` is applied, and keeps it as `current.flstheme` for the next start
     /// (spec: ui/settings-choices.md "Light mode and clip note colours").
     pub fn toggle_theme_option(&mut self, label: &str) {
-        self.theme_mark(crate::theme_library::Step::Other);
         let on = !self.state.fl_theme().override_clips;
         let text = self.state.fl_text.as_deref().unwrap_or(os_theme::fl::DARK_TEXT);
         let text = os_theme::fl::set_key(text, "OverrideClips", if on { "1" } else { "0" });
+        if !self.save_theme_change(Some(&text)) {
+            return;
+        }
         let palette = os_theme::design::palette(self.design(), Some(&os_theme::FlTheme::parse(&text)));
         self.theme = os_theme::Theme::new(&self.theme.name.clone(), palette, self.theme.adjust);
         os_theme::set_current(&self.theme.colors);
-        if let Some(d) = theme_dir() {
-            let _ = std::fs::create_dir_all(&d);
-            let _ = std::fs::write(d.join("current.flstheme"), &text);
-        }
         self.state.fl_text = Some(text);
         self.sync_preset();
         self.state.message = Some(format!("{label}: {}", if on { "on" } else { "off" }));
@@ -5912,16 +5909,14 @@ impl App {
             SAct::Skin(i) => {
                 if let Some(d) = Design::ALL.get(i).copied() {
                     self.set_design(d, true);
-                    self.state.message = Some(format!("Skin: {}", d.name()));
                 }
             }
             SAct::Button("Reset") => {
-                self.theme_mark(crate::theme_library::Step::Other);
+                if !self.save_theme_change(None) {
+                    return;
+                }
                 self.theme = design_theme(self.design(), false);
                 os_theme::set_current(&self.theme.colors);
-                if let Some(d) = theme_dir() {
-                    let _ = std::fs::remove_file(d.join("current.flstheme"));
-                }
                 self.state.fl_text = None;
                 self.state.theme_base = None;
                 self.sync_preset();
@@ -5929,16 +5924,13 @@ impl App {
             }
             SAct::Preset(i) => {
                 if let Some((name, text)) = st.themes.get(i).cloned() {
-                    self.theme_mark(crate::theme_library::Step::Other);
+                    if !self.save_theme_change(Some(&text)) {
+                        return;
+                    }
                     self.theme = skin_theme(self.design(), &name, Some(&text));
                     os_theme::set_current(&self.theme.colors);
                     self.state.fl_text = Some(text.clone());
-                    self.state.theme_base = Some(text.clone());
-                    // Remembered like an imported theme (loaded at the next start).
-                    if let Some(d) = theme_dir() {
-                        let _ = std::fs::create_dir_all(&d);
-                        let _ = std::fs::write(d.join("current.flstheme"), &text);
-                    }
+                    self.state.theme_base = Some(text);
                     self.sync_preset();
                     self.state.message = Some(format!("Theme: {name}"));
                 }
@@ -10661,11 +10653,10 @@ pub fn saved_design() -> Design {
         .unwrap_or(if cfg!(test) { Design::Citrus } else { Design::Lemon })
 }
 
-fn save_design(d: Design) {
-    if let Some(dir) = theme_dir() {
-        let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(dir.join("design.txt"), d.name());
-    }
+fn save_design(d: Design) -> std::io::Result<()> {
+    let Some(dir) = theme_dir() else { return Ok(()) };
+    std::fs::create_dir_all(&dir)?;
+    os_session::replace_file::replace(&dir.join("design.txt"), d.name().as_bytes())
 }
 
 /// The saved `current.flstheme` colors either skin. Citrus falls back to the legacy token file when no FL theme is
@@ -11607,6 +11598,69 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(&legacy_file).unwrap(), legacy);
         assert!(std::fs::read_to_string(dir.join("current.flstheme")).unwrap().contains("OverrideClips=1"));
+        THEME_DIR.with(|d| *d.borrow_mut() = None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_theme_import_or_undo_keeps_the_active_theme_and_history() {
+        use crate::views::settings::{NOTE_COLORS_CHECK, SAct, THEME};
+        let dir = std::env::temp_dir().join(format!("lemon-theme-commit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        THEME_DIR.with(|d| *d.borrow_mut() = Some(dir.clone()));
+        let original = "Option=255\nOverrideClips=0\n";
+        let replacement = "Option=16711680\nOverrideClips=0\n";
+        let current = dir.join("current.flstheme");
+        let saved = dir.join("earlier.flstheme");
+        let imported = dir.join("Indigo.flstheme");
+        std::fs::write(&current, original).unwrap();
+        std::fs::write(&imported, replacement).unwrap();
+        let mut app = App::new(None);
+        app.open_settings(THEME);
+        let old_palette = app.theme.colors.clone();
+        let load = |app: &mut App| {
+            crate::dialog::fake::answer(Some(imported.clone()));
+            app.settings_act(SAct::Button("Load theme..."));
+        };
+        let block = || {
+            std::fs::rename(&current, &saved).unwrap();
+            std::fs::create_dir(&current).unwrap();
+        };
+        let unblock = || {
+            std::fs::remove_dir(&current).unwrap();
+            std::fs::rename(&saved, &current).unwrap();
+        };
+        block();
+        load(&mut app);
+        assert!(app.state.message.as_deref().unwrap().contains("Could not save"));
+        assert_eq!(app.theme.colors, old_palette);
+        assert_eq!(app.state.fl_text.as_deref(), Some(original));
+        assert!(app.state.settings.history.undo.is_empty());
+        app.settings_act(SAct::Preset(3));
+        app.settings_act(SAct::Check(NOTE_COLORS_CHECK));
+        app.settings_act(SAct::Button("Reset"));
+        assert_eq!(app.theme.colors, old_palette);
+        assert!(app.state.settings.history.undo.is_empty());
+        assert_eq!(std::fs::read_to_string(&saved).unwrap(), original);
+        unblock();
+
+        load(&mut app);
+        assert_eq!(app.state.fl_text.as_deref(), Some(replacement));
+        assert_ne!(app.theme.colors, old_palette);
+        assert_eq!(app.state.settings.history.undo.len(), 1);
+        assert_eq!(App::new(None).state.fl_text.as_deref(), Some(replacement));
+        block();
+        assert!(app.theme_undo(false).contains("Could not save"));
+        assert_eq!(app.state.fl_text.as_deref(), Some(replacement));
+        assert_eq!(app.state.settings.history.undo.len(), 1);
+        assert!(app.state.settings.history.redo.is_empty());
+        unblock();
+
+        assert!(app.theme_undo(false).starts_with("Undo:"));
+        assert_eq!(App::new(None).theme.colors, old_palette);
+        assert!(app.theme_undo(true).starts_with("Redo:"));
+        assert_eq!(App::new(None).state.fl_text.as_deref(), Some(replacement));
+        assert_eq!(std::fs::read_to_string(imported).unwrap(), replacement);
         THEME_DIR.with(|d| *d.borrow_mut() = None);
         std::fs::remove_dir_all(dir).unwrap();
     }
