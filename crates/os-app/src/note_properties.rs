@@ -7,6 +7,7 @@
 use os_model::Note;
 
 use crate::app::State;
+use crate::control::command::{Region, Taken};
 use crate::piano::{self, Lane};
 
 const MAX_TICK: u32 = 1 << 30;
@@ -144,8 +145,21 @@ impl Draft {
         if self.note == self.original {
             return "Note properties unchanged";
         }
-        piano::snapshot_as(&mut s.session, "Piano roll note properties");
+        let step = "Piano roll note properties";
+        let old_length = piano::pattern_length(&s.session, self.pattern);
+        let timing_changed = self.note.position != self.original.position || self.note.length != self.original.length;
+        let refit = timing_changed && s.session.project.arrangements.iter().flat_map(|a| a.clips.iter()).any(|clip| {
+            clip.source == os_model::ClipSource::Pattern(self.pattern) && clip.window.is_none() && clip.length == old_length
+        });
+        let before = refit.then(|| Taken::of(&s.session, Region::Project)).flatten();
+        if before.is_none() {
+            piano::snapshot_as(&mut s.session, step);
+        }
         piano::pattern_mut(&mut s.session).notes[self.index] = self.note;
+        if let Some(before) = before {
+            crate::playlist::refit_pattern_clips(&mut s.session, self.pattern, old_length);
+            crate::control::record_edit(&mut s.session, step, before);
+        }
         s.piano.select(self.pattern, self.note.channel, vec![self.index]);
         s.piano.last_controls = Some(self.note);
         piano::finish_edit(s);

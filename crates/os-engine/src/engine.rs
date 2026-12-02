@@ -5805,7 +5805,10 @@ fn schedule(project: &Project, mode: PlayMode, report: &mut EngineReport) -> (Ve
             let fades = os_model::crossfade::playing(project, clips, project.tempo.unwrap_or(140.0));
             for (c, &fx) in clips.iter().zip(&fades) {
                 let start = u64::from(c.position);
-                let len = u64::from(c.length);
+                let len = match c.source {
+                    ClipSource::Pattern(n) if c.window.is_none() => pattern_length(project, n),
+                    _ => u64::from(c.length),
+                };
                 if !c.muted {
                     end = end.max(start + len);
                 }

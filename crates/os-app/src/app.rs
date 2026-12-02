@@ -16622,6 +16622,82 @@ mod tests {
     }
 
     #[test]
+    fn piano_properties_on_an_arranged_pattern_survive_native_roundtrip() {
+        use crate::keys::{Key, NamedKey};
+        use crate::note_properties::Field;
+        use crate::piano_dlg::Act;
+        use os_model::{ChannelKind, Clip, ClipSource};
+        let (mut app, mut canvas) = piano_with_note(100);
+        let p = app.state.pattern();
+        let channel = &mut app.state.session.project.get_mut().channels[app.state.selected_channel];
+        channel.kind = ChannelKind::Sampler;
+        channel.sample_path = None;
+        channel.plugin = None;
+        channel.plugin_state = None;
+        channel.enabled = true;
+        channel.mixer_track = 0;
+        let ch = channel.index;
+        let mut original = Note { length: 48, unk14: 9, ..Note::step(ch, 0) };
+        original.set_colour(7);
+        original.set_porta(true);
+        let mut slide = Note { key: 72, position: 16, ..original };
+        slide.set_slide(true);
+        piano::pattern_mut(&mut app.state.session).notes = vec![original, slide];
+
+        let bar = piano::pattern_length(&app.state.session, p);
+        let clip_start = bar * 2;
+        let source = ClipSource::Pattern(p);
+        crate::playlist::arr_mut(&mut app.state.session).clips = vec![Clip::new(clip_start, bar, 0, source)];
+        app.state.piano.select(p, ch, vec![0]);
+        let button = hit_rect(&app, &Action::PianoProperties);
+        click(&mut app, &mut canvas, button);
+        let moved_to = bar + 24;
+        for (field, text) in [(Field::Position, moved_to.to_string()), (Field::Level(piano::Lane::Release), "109".into())] {
+            let value = hit_rect(&app, &Action::PianoDlg(Act::PropertyField(field)));
+            click(&mut app, &mut canvas, value);
+            app.key(&Key::Character(text), false, false);
+            app.key(&Key::Named(NamedKey::Enter), false, false);
+        }
+        app.key(&Key::Named(NamedKey::Enter), false, false);
+        let edited = Note { position: moved_to, release: 109, ..original };
+        let selected = app.state.piano.selection(p, Some(ch));
+        assert_eq!(selected, [1], "the selection follows the edited note after it passes the slide note");
+        assert_eq!(piano::notes(&app.state.session), [slide, edited]);
+        let new_length = piano::pattern_length(&app.state.session, p);
+        assert_eq!(crate::playlist::clips(&app.state.session)[0].length, new_length);
+        app.undo_key(false);
+        assert_eq!(piano::notes(&app.state.session), [original, slide]);
+        assert_eq!(crate::playlist::clips(&app.state.session)[0].length, bar);
+        crate::history_ui::ctrl_shift_z(&mut app.state);
+
+        let path = std::env::temp_dir().join(format!("lemon-piano-arranged-note-{}.lemon", std::process::id()));
+        app.save_to(path.clone());
+        app.open(path.clone());
+        std::fs::remove_file(path).unwrap();
+        app.state.set_pattern(p);
+        let s = &app.state.session;
+        assert_eq!(piano::notes(s), [slide, edited]);
+        let clip = &crate::playlist::clips(s)[0];
+        assert_eq!((clip.source, clip.position, clip.length, clip.window), (source, clip_start, new_length, None));
+        let song_tick = clip_start + moved_to;
+        assert_eq!(piano::song_tick_of(s, moved_to, clip_start), Some(song_tick));
+
+        let rate = 44100;
+        let due = os_engine::Clock::frame_of_tick(rate, s.project.ppq, app.state.tempo(), u64::from(song_tick)) as usize;
+        // Even a project saved with the clip's old cached length must finish playing the whole uncut pattern.
+        let mut project = (*s.project).clone();
+        let cached = project.arrangements.iter_mut().flat_map(|a| a.clips.iter_mut())
+            .find(|clip| clip.source == source && clip.position == clip_start).unwrap();
+        cached.length = bar;
+        let mut lib = os_engine::SampleLibrary::new(None);
+        let mut engine = os_engine::Engine::new(&project, &mut lib, rate, os_engine::PlayMode::Song);
+        let mut audio = Vec::new();
+        engine.render_ticks((song_tick + 64) as usize, &mut audio);
+        let first_loud = audio.chunks_exact(2).position(|frame| frame[0].abs().max(frame[1].abs()) > 1e-4).expect("the edited note plays");
+        assert!((due..due + 2048).contains(&first_loud), "the first sound is at frame {first_loud}, expected after {due}");
+    }
+
+    #[test]
     fn piano_options_note_groups_use_the_saved_group_id() {
         use crate::piano_tools::NCmd;
         use crate::playlist::Cmd;
