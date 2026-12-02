@@ -33,6 +33,7 @@ pub const EFFECT_ID: &CStr = c"org.lemonstudio.test.multi-effect";
 pub const AUX_ONLY_ID: &CStr = c"org.lemonstudio.test.aux-only";
 pub const ERROR_ID: &CStr = c"org.lemonstudio.test.process-error";
 pub const LAYOUT_ID: &CStr = c"org.lemonstudio.test.dynamic-layout";
+pub const AUX_OUTPUT_ONLY_ID: &CStr = c"org.lemonstudio.test.auxiliary-outputs-only";
 pub const GAIN: u32 = 7;
 
 struct Shared<T>(T);
@@ -80,11 +81,17 @@ static LAYOUT_DESC: Shared<clap_plugin_descriptor> = Shared(clap_plugin_descript
     ..EFFECT_DESC.0
 });
 
+static AUX_OUTPUT_ONLY_DESC: Shared<clap_plugin_descriptor> = Shared(clap_plugin_descriptor {
+    id: AUX_OUTPUT_ONLY_ID.as_ptr(),
+    name: c"Auxiliary Outputs Test".as_ptr(),
+    ..EFFECT_DESC.0
+});
+
 unsafe extern "C" fn port_count(p: *const clap_plugin, is_input: bool) -> u32 {
     match (is_input, unsafe { (*p).desc }) {
         (false, d) if ptr::eq(d, &LAYOUT_DESC.0) => 1 + u32::from(unsafe { gain_state(p) }.extra_output),
         (false, _) => 2,
-        (true, d) if ptr::eq(d, &LAYOUT_DESC.0) => 1,
+        (true, d) if ptr::eq(d, &LAYOUT_DESC.0) || ptr::eq(d, &AUX_OUTPUT_ONLY_DESC.0) => 1,
         (true, d) if std::ptr::eq(d, &EFFECT_DESC.0) || std::ptr::eq(d, &ERROR_DESC.0) => 4,
         (true, d) if std::ptr::eq(d, &AUX_ONLY_DESC.0) => 2,
         _ => 0,
@@ -99,9 +106,12 @@ unsafe extern "C" fn port_get(p: *const clap_plugin, index: u32, is_input: bool,
     i.id = index;
     i.name = [0; 256];
     let aux_only = is_input && std::ptr::eq(unsafe { (*p).desc }, &AUX_ONLY_DESC.0);
+    let aux_outputs_only = !is_input && ptr::eq(unsafe { (*p).desc }, &AUX_OUTPUT_ONLY_DESC.0);
     let name: &[u8] = match (is_input, index) {
         (true, 0) if aux_only => b"External",
         (true, 1) if aux_only => b"Ambience",
+        (false, 0) if aux_outputs_only => b"Send",
+        (false, 1) if aux_outputs_only => b"Cue",
         (_, 0) => b"Main",
         (true, 1) => b"Key",
         (true, 2) => b"Reserved",
@@ -111,8 +121,13 @@ unsafe extern "C" fn port_get(p: *const clap_plugin, index: u32, is_input: bool,
     for (d, &s) in i.name.iter_mut().zip(name) {
         *d = s as c_char;
     }
-    i.flags = if index == 0 && !aux_only { CLAP_AUDIO_PORT_IS_MAIN } else { 0 };
-    i.channel_count = match (is_input, index) { (true, 2) => 0, (true, 3) => 1, _ => 2 };
+    i.flags = if index == 0 && !aux_only && !aux_outputs_only { CLAP_AUDIO_PORT_IS_MAIN } else { 0 };
+    i.channel_count = match (is_input, index) {
+        (true, 2) => 0,
+        (true, 3) => 1,
+        (false, 1) if aux_outputs_only => 1,
+        _ => 2,
+    };
     i.port_type = match i.channel_count { 0 => ptr::null(), 1 => CLAP_PORT_MONO.as_ptr(), _ => CLAP_PORT_STEREO.as_ptr() };
     i.in_place_pair = CLAP_INVALID_ID;
     true
@@ -387,7 +402,7 @@ unsafe extern "C" fn get_extension(plugin: *const clap_plugin, id: *const c_char
 }
 
 unsafe extern "C" fn count(_: *const clap_plugin_factory) -> u32 {
-    5
+    6
 }
 
 unsafe extern "C" fn descriptor(_: *const clap_plugin_factory, i: u32) -> *const clap_plugin_descriptor {
@@ -397,6 +412,7 @@ unsafe extern "C" fn descriptor(_: *const clap_plugin_factory, i: u32) -> *const
         2 => &AUX_ONLY_DESC.0,
         3 => &ERROR_DESC.0,
         4 => &LAYOUT_DESC.0,
+        5 => &AUX_OUTPUT_ONLY_DESC.0,
         _ => ptr::null(),
     }
 }
@@ -408,6 +424,7 @@ unsafe extern "C" fn create(_: *const clap_plugin_factory, host: *const clap_hos
         id if id == AUX_ONLY_ID => &AUX_ONLY_DESC.0,
         id if id == ERROR_ID => &ERROR_DESC.0,
         id if id == LAYOUT_ID => &LAYOUT_DESC.0,
+        id if id == AUX_OUTPUT_ONLY_ID => &AUX_OUTPUT_ONLY_DESC.0,
         _ => return ptr::null(),
     };
     let dynamic_layout = ptr::eq(desc, &LAYOUT_DESC.0);
