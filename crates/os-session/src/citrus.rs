@@ -384,6 +384,67 @@ mod tests {
         assert!(offset.0 < -0.5 && offset.1.abs() < 0.01, "offset held note should move from left to centre: {offset:?}");
     }
 
+    #[test]
+    fn global_citrus_operator_envelopes_retrigger_held_notes() {
+        use citrus::state::OP_VOLUME;
+        use os_dsp::curve::{GLOBAL, Point};
+        use os_engine::NoteLevels;
+
+        let run = |global| {
+            let mut patch = citrus::preset::default_patch();
+            // Match the local envelope's master attack and release scales to the global envelope's.
+            (patch.s[0], patch.s[3]) = (128, 128);
+            let art = &mut patch.modules[0].arts[OP_VOLUME];
+            art.env_amount = 1.0;
+            art.env.enabled = true;
+            art.env.flags = if global { GLOBAL } else { 0 };
+            art.env.decay = 1;
+            art.env.sustain = 1;
+            art.env.points = vec![
+                Point { level: 0.0, ..Point::default() },
+                Point { dist: 0.45, level: 1.0, ..Point::default() },
+                Point { dist: 0.2, level: 0.0, ..Point::default() },
+            ];
+            art.env.keep_sytrus();
+            let mut s = session_at_48k(crate::projects::test_project());
+            let bytes = patch.to_bytes(None);
+            let row = crate::projects::add_plugin_channel_in(&mut s, FILE_NAME, "Citrus gated sine".into(), bytes.clone());
+            sync_citrus(&mut s);
+            assert_eq!(s.plugins.sytrus_file_state(row), Some(bytes));
+            let host = s.plugins.hosted[&row].plugin.clone() as SharedInstrument;
+            let attack = |id, pan| {
+                host.lock().unwrap().scheduled_note_start(0, 60, 100.0 / 128.0, 0.0, NoteLevels { pan, ..Default::default() }, id);
+            };
+            let peak = |frames| {
+                let (mut l, mut r) = (vec![0.0f32; frames], vec![0.0f32; frames]);
+                host.lock().unwrap().process(48000, &mut l, &mut r);
+                [&l[frames - 1024..], &r[frames - 1024..]].map(|side| side.iter().fold(0.0f32, |p, v| p.max(v.abs())))
+            };
+
+            attack(1, -1.0);
+            let held = peak(14000);
+            attack(2, 1.0);
+            let overlap = peak(2048);
+            let settled = peak(14000);
+            host.lock().unwrap().scheduled_note_off(0, 60, None, 1);
+            attack(3, 1.0);
+            let after_release = peak(8000);
+            eprintln!("Citrus with shared envelopes {global}: held {held:?}, reattacked {overlap:?}, sustained {settled:?}, released left {after_release:?}");
+            assert!(after_release[0] < 0.01 && after_release[1] > 0.1, "release should finish under the next attack: {after_release:?}");
+            drop(host);
+            drop(s);
+            crate::plugins::sweep_retired();
+            (held, overlap, settled)
+        };
+        let (held, local, local_sustain) = run(false);
+        let (global_held, global, global_sustain) = run(true);
+        assert!(held[0] > 0.1 && held[1] < 1e-5 && (held[0] - global_held[0]).abs() < 0.01);
+        assert!(local[0] > held[0] * 0.95 && (0.02..0.4).contains(&(local[1] / held[0])) && local_sustain[1] > held[0] * 0.95);
+        assert!(global[0] < global_held[0] * 0.4 && (global[1] - global[0]).abs() < global_held[0] * 0.04,
+            "held notes should share the second attack: {global:?} after {global_held:?}");
+        assert!(global_sustain.iter().all(|p| *p > held[0] * 0.95), "both notes should reach sustain: {global_sustain:?}");
+    }
+
     /// A state Citrus cannot read is played as the default patch and still saved as it came.
     #[test]
     fn unreadable_sytrus_states_are_kept() {

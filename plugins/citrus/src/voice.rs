@@ -523,17 +523,9 @@ impl Voice {
         r.pluck = Some(Pluck { ring, damp, keep, tune, first: true, damp_value: d, inc: -1.0, last, ..Pluck::default() });
     }
 
-    /// Global envelopes (flag 0x02) take over the walks of a voice still held, keeping their own time scales.
-    pub fn adopt_globals(&mut self, patch: &Patch, other: &Voice) {
-        for (m, module) in patch.st.modules.iter().enumerate() {
-            for (a, art) in module.arts.iter().enumerate() {
-                if art.env.enabled && art.env.flags & GLOBAL != 0 {
-                    let scales = self.arts[m][a].env.scales;
-                    self.arts[m][a].env = other.arts[m][a].env.clone();
-                    self.arts[m][a].env.scales = scales;
-                }
-            }
-        }
+    /// Retrigger one shared envelope, using the new note's initial walk.
+    pub fn restart_envelope(&mut self, m: usize, a: usize, source: &Voice) {
+        self.arts[m][a].env.clone_from(&source.arts[m][a].env);
     }
 
     /// The host changed the final levels.

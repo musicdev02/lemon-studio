@@ -231,14 +231,20 @@ impl Citrus {
         for (j, u) in unis.into_iter().enumerate() {
             let leader = shared && j == 0;
             let follower = shared && j > 0;
-            let mut v = Voice::new(&ctx, &note, u, id, leader, follower, &mut random, &self.global_lfo);
-            // Global envelopes follow the first held voice's walks.
-            if let Some(other) = self.notes.iter().flat_map(|p| p.voices.iter()).find(|v| !v.released) {
-                v.adopt_globals(ctx.patch, other);
-            }
-            voices.push(v);
+            voices.push(Voice::new(&ctx, &note, u, id, leader, follower, &mut random, &self.global_lfo));
         }
         let sends = ctx.patch.sends;
+        // A new note retriggers shared envelopes on held voices. Released voices finish their own tails.
+        if let Some(source) = voices.first() {
+            let st = &self.patch.as_ref().unwrap().st;
+            for (m, module) in st.modules.iter().enumerate() {
+                for (a, _) in module.arts.iter().enumerate().filter(|(_, art)| art.env.enabled && art.env.flags & GLOBAL != 0) {
+                    for v in self.notes.iter_mut().flat_map(|p| &mut p.voices).filter(|v| !v.released) {
+                        v.restart_envelope(m, a, source);
+                    }
+                }
+            }
+        }
         self.random = random;
         self.previous = Some(n.levels.pitch);
         if sends {
