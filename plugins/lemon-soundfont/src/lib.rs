@@ -306,7 +306,7 @@ impl Plugin for LemonSoundfont {
                 NoteEvent::MidiPitchBend { value, .. } => self.engine.edit_controls(|c| c.bend = value * 2.0 - 1.0),
                 NoteEvent::MidiChannelPressure { pressure, .. } => self.engine.edit_controls(|c| c.pressure = pressure),
                 NoteEvent::MidiCC { cc: 120 | 123, .. } | NoteEvent::Choke { .. } => self.engine.all_off(),
-                NoteEvent::MidiCC { cc: cc @ (7 | 10 | 11), value, channel, .. } => self.engine.set_channel_level(channel, cc, value),
+                NoteEvent::MidiCC { cc: cc @ (7 | 10 | 11 | 74), value, channel, .. } => self.engine.set_channel_control(channel, cc, value),
                 NoteEvent::MidiCC { cc, value, channel, .. } if (cc as usize) < 128 => {
                     match cc {
                         64 => self.engine.set_sustain(channel, value >= 0.5),

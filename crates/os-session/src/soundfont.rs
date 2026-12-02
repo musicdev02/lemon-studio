@@ -507,6 +507,67 @@ mod tests {
 
     #[cfg(feature = "stock-soundfont")]
     #[test]
+    fn reopened_soundfont_applies_its_cutoff_controller_to_a_held_note() {
+        use crate::capture_font::{self, Zone};
+        use crate::{project_io, session::Session};
+        use lemon_soundfont::{sf2::g, state::State};
+
+        let dir = std::env::temp_dir().join(format!("lemon-sf2-held-filter-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Brightness.sf2");
+        let tone = |period: f32| (0..16384).map(|i| (i as f32 * std::f32::consts::TAU / period).sin() * 0.25).collect();
+        let zone = Zone { low: 60, high: 60, root: 60, rate: 48000, loop_frames: None, velocity: [1, 127],
+            cycle_group: 0, tone: Default::default(), left: tone(96.0), right: tone(8.0) };
+        let mut bank = capture_font::encode("Brightness", &[zone]).unwrap();
+        let imod = bank.windows(4).rposition(|tag| tag == b"imod").unwrap() + 8;
+        assert_eq!(&bank[imod + 10..imod + 14], &[0x02, 0x01, g::FILTER_FC as u8, 0]);
+        // This bank closes the filter by five octaves at full CC74.
+        bank[imod + 10..imod + 12].copy_from_slice(&(0x80u16 | 74).to_le_bytes());
+        bank[imod + 14..imod + 16].copy_from_slice(&(-6000i16).to_le_bytes());
+        std::fs::write(&path, bank).unwrap();
+
+        let session = |project| {
+            let mut s = Session::new(project, crate::transport::Transport::new(None), crate::settings_file::SettingsStore::memory());
+            s.plugins = Plugins::builtins();
+            s.plugins.set_rate(48000);
+            s
+        };
+        let mut state = State::default();
+        state.set_path(path.to_str().unwrap());
+        let mut s = session(crate::projects::test_project());
+        let row = crate::projects::add_plugin_channel_in(&mut s, FILE_NAME, "Brightness".into(), state.to_bytes());
+        let native = dir.join("Brightness.lemon");
+        let snapshot = s.project.clone();
+        project_io::write_in(&mut s, &native, snapshot, Vec::new(), project_io::WriteKind::Project, &mut |_| {}).0.unwrap();
+        let (_, reopened, _) = project_io::read(&native).unwrap();
+        let mut loaded = session(reopened);
+        sync_soundfont(&mut loaded);
+        let levels = {
+            let mut p = loaded.plugins.hosted[&row].plugin.lock().unwrap();
+            p.midi(0, [0x90, 60, 100]);
+            [0, 127, 0].map(|cc| {
+                let (mut left, mut right) = (vec![0.0; 4096], vec![0.0; 4096]);
+                p.midi(0, [0xb0, 74, cc]);
+                p.process(48000, &mut left, &mut right);
+                [left, right].map(|samples| {
+                    let steady = &samples[1024..];
+                    (steady.iter().map(|sample| sample * sample).sum::<f32>() / steady.len() as f32).sqrt()
+                })
+            })
+        };
+        drop(loaded);
+        drop(s);
+        crate::plugins::sweep_retired();
+        std::fs::remove_dir_all(dir).unwrap();
+        eprintln!("Held SoundFont stereo RMS for CC74 0, 127, 0: {levels:?}");
+        let [open, closed, reopened] = levels;
+        assert!(open.iter().all(|v| *v > 0.04));
+        assert!(closed[0] > open[0] * 0.8 && closed[1] < open[1] * 0.05);
+        assert!((reopened[0] - open[0]).abs() < 1e-4 && (reopened[1] - open[1]).abs() < 1e-4);
+    }
+
+    #[cfg(feature = "stock-soundfont")]
+    #[test]
     fn reopened_soundfont_pedals_hold_only_their_notes() {
         use crate::capture_font::{self, Zone};
         use crate::{project_io, session::Session};
