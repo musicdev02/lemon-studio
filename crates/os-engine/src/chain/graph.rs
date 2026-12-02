@@ -13,6 +13,8 @@ use crate::{EffectInput, MAX_HOSTED_AUX_INPUTS};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AudioEndpoint {
     Input,
+    /// An auxiliary stereo pair entering the container, numbered from zero after its main pair.
+    InputAux(u8),
     Member(u32),
     /// The member's auxiliary input or output, numbered from zero after its main stereo pair.
     MemberAux(u32, u8),
@@ -25,7 +27,7 @@ impl AudioEndpoint {
     pub fn member(self) -> Option<u32> {
         match self {
             Self::Member(id) | Self::MemberAux(id, _) => Some(id),
-            Self::Input | Self::Output | Self::OutputAux(_) => None,
+            Self::Input | Self::InputAux(_) | Self::Output | Self::OutputAux(_) => None,
         }
     }
 }
@@ -107,6 +109,7 @@ pub(super) struct Graph {
     signals: Vec<Signal>,
     input_buses: Vec<AuxInputs>,
     output_counts: Vec<usize>,
+    explicit_key: bool,
     leaving: Vec<u32>,
     output: usize,
 }
@@ -128,6 +131,7 @@ impl Graph {
         let count = output + 1;
         let lookup = |endpoint| {
             let (base, bus) = match endpoint {
+                AudioEndpoint::InputAux(bus) => (AudioEndpoint::Input, usize::from(bus) + 1),
                 AudioEndpoint::MemberAux(id, bus) => (AudioEndpoint::Member(id), usize::from(bus) + 1),
                 AudioEndpoint::OutputAux(bus) => (AudioEndpoint::Output, usize::from(bus) + 1),
                 other => (other, 0),
@@ -143,9 +147,12 @@ impl Graph {
         let mut outgoing = vec![Vec::new(); count];
         let mut input_buses: Vec<AuxInputs> = vec![Vec::new(); count];
         let mut output_counts = vec![0; count];
+        let mut explicit_key = false;
         let mut needed = vec![0usize; count];
         for route in routes {
-            if matches!(route.from, AudioEndpoint::Output | AudioEndpoint::OutputAux(_)) || route.to == AudioEndpoint::Input {
+            if matches!(route.from, AudioEndpoint::Output | AudioEndpoint::OutputAux(_))
+                || matches!(route.to, AudioEndpoint::Input | AudioEndpoint::InputAux(_))
+            {
                 return Err("Connect audio from an output to an input");
             }
             if !(0.0..=1.0).contains(&route.gain) {
@@ -158,6 +165,7 @@ impl Graph {
             }
             incoming[dest].push(Route { source, source_bus, dest_bus, gain: route.gain, pad: Vec::new(), cursor: 0 });
             output_counts[source] = output_counts[source].max(source_bus);
+            explicit_key |= route.from == AudioEndpoint::InputAux(0);
             if dest_bus > 0 {
                 let inputs = &mut input_buses[dest];
                 if inputs.len() < dest_bus {
@@ -205,6 +213,7 @@ impl Graph {
             signals: vec![Signal::default(); count],
             input_buses,
             output_counts,
+            explicit_key,
             leaving: vec![0; count],
             output,
         })
@@ -269,16 +278,30 @@ impl Graph {
         rate: u32,
         left: &mut [f32],
         right: &mut [f32],
-        mut key: Option<(&[f32], &[f32])>,
+        inputs: &[Option<EffectInput<'_>>],
         outputs: &mut [f32],
     ) {
         let frames = left.len().min(right.len());
         let auto = crate::engine::auto_bypass::enabled();
-        for (signal, input) in self.signals[0].main.iter_mut().zip([&left[..frames], &right[..frames]]) {
+        let source = &mut self.signals[0];
+        for (signal, input) in source.main.iter_mut().zip([&left[..frames], &right[..frames]]) {
             signal.clear();
             signal.extend_from_slice(input);
         }
+        source.auxiliary.resize(self.output_counts[0] * 2 * frames, 0.0);
+        source.auxiliary.fill(0.0);
+        if frames > 0 {
+            for (dest, input) in source.auxiliary.chunks_exact_mut(2 * frames).zip(inputs) {
+                if let Some((l, r)) = input {
+                    let (left, right) = dest.split_at_mut(frames);
+                    let (left_frames, right_frames) = (frames.min(l.len()), frames.min(r.len()));
+                    left[..left_frames].copy_from_slice(&l[..left_frames]);
+                    right[..right_frames].copy_from_slice(&r[..right_frames]);
+                }
+            }
+        }
         // Keep the existing slot sidechain assignment when a serial container is converted.
+        let mut key = if self.explicit_key { None } else { inputs.first().copied().flatten() };
         let keyed = members.iter().position(|member| matches!(member.node, super::Node::Fx(_)));
         for &node in &self.order {
             let mut signal = std::mem::take(&mut self.signals[node]);
