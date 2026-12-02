@@ -207,7 +207,10 @@ pub fn tick_in(s: &mut Session, lock_len: Option<(os_model::ClipSource, u32)>) -
                     let _ = std::fs::remove_file(take.path);
                 } else {
                     let position = take.tick.and_then(|t| u32::try_from(t).ok()).unwrap_or(r.start_tick);
-                    made.push(crate::track_rec::Placement { path: take.path, frames: take.frames, position, region: take.region });
+                    made.push(crate::track_rec::Placement {
+                        path: take.path, frames: take.frames, position, region: take.region,
+                        timeline_ticks: take.timeline_ticks,
+                    });
                 }
             }
             match made.len() {
@@ -215,7 +218,7 @@ pub fn tick_in(s: &mut Session, lock_len: Option<(os_model::ClipSource, u32)>) -
                 1 if r.editor => return made.pop().map(|take| (take.path, r.dropped)),
                 1 => {
                     let take = &made[0];
-                    with_lost(place_take(s, &take.path, take.frames, rate, take.position, lock_len), r.dropped)
+                    with_lost(place_take(s, take, rate, lock_len), r.dropped)
                 }
                 n => {
                     let placed = crate::track_rec::place_recording(s, [(None, made.as_slice())], rate, None);
@@ -240,11 +243,16 @@ pub fn tick_in(s: &mut Session, lock_len: Option<(os_model::ClipSource, u32)>) -
 
 /// The take's audio clip channel and clip at `start`, on the first track free over it, which becomes an audio track
 /// on the take's mixer track: one undo step.
-fn place_take(s: &mut Session, path: &std::path::Path, frames: u64, rate: u32, start: u32, lock_len: Option<(os_model::ClipSource, u32)>) -> String {
+fn place_take(s: &mut Session, take: &crate::track_rec::Placement, rate: u32, lock_len: Option<(os_model::ClipSource, u32)>) -> String {
+    let path = &take.path;
+    let start = take.position;
+    let timeline_ticks = take.timeline_ticks;
     let p = &s.project;
     let tempo = p.tick_tempo(s.tempo().max(1.0));
-    let len = (frames as f64 / f64::from(rate) * tempo / 60.0 * f64::from(p.ppq.max(1))).ceil() as u32;
-    let track = crate::edit::playlist::free_track(s, 0, start, start + len.max(1));
+    let len = timeline_ticks.unwrap_or_else(|| {
+        (take.frames as f64 / f64::from(rate) * tempo / 60.0 * f64::from(p.ppq.max(1))).ceil() as u32
+    });
+    let track = crate::edit::playlist::free_track(s, 0, start, start.saturating_add(len.max(1)));
     let text = path.to_string_lossy().into_owned();
     if s.samples.wave(&s.settings, &text).is_none() {
         return format!("{text} could not be read");
@@ -257,14 +265,19 @@ fn place_take(s: &mut Session, path: &std::path::Path, frames: u64, rate: u32, s
         let clip = r.first().and_then(|v| v["clip"].as_u64()).unwrap_or(0) as u32;
         let Some(c) = crate::edit::playlist::clips(s).iter().find(|c| c.id.0 == clip).copied() else { return Vec::new() };
         let mut cmds = Vec::new();
-        if let Some((_, n)) = lock_len.filter(|&(l, n)| l == c.source && n != c.length) {
+        let locked = lock_len.filter(|&(source, n)| source == c.source && n != c.length);
+        if locked.is_some() || timeline_ticks.is_some() {
             let p = &s.project;
             let list = crate::edit::playlist::clips(s)
                 .iter()
                 .map(|x| {
                     let mut ci = ClipIn::of(x, p);
                     if x.id.0 == clip {
-                        ci.length = n;
+                        if let Some((_, n)) = locked {
+                            ci.length = n;
+                        } else if let Some(ticks) = timeline_ticks {
+                            ci.preserve_timeline_length(ticks);
+                        }
                     }
                     ci
                 })

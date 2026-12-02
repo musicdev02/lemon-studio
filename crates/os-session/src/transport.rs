@@ -437,6 +437,7 @@ impl Pace {
 #[derive(Clone, Copy)]
 struct InputPass {
     tick: u64,
+    previous_end: Option<u64>,
     region: Option<u32>,
     output_frame: u64,
     input_frame: u64,
@@ -479,7 +480,8 @@ impl InputRecordingClock {
         let delta = (i128::from(frame) - i128::from(block_start)) as f64;
         let rate = f64::from(self.input_rate.unwrap_or(output_rate));
         let input_frame = (frames.saturating_sub(dropped) as f64 + delta * rate / f64::from(output_rate.max(1))).round().max(0.0) as u64;
-        self.passes.push(InputPass { tick, region, output_frame: frame, input_frame, output_rate, dropped });
+        let previous_end = previous.and_then(|(_, tick)| tick.checked_add(1));
+        self.passes.push(InputPass { tick, previous_end, region, output_frame: frame, input_frame, output_rate, dropped });
     }
 
     pub fn boundaries(&self, rate: u32) -> Option<(i64, Vec<crate::capture::TakeStart>)> {
@@ -494,7 +496,7 @@ impl InputRecordingClock {
                 pass.input_frame.saturating_sub(first.input_frame)
             };
             frame = frame.max(estimate);
-            crate::capture::TakeStart { frame, tick: Some(pass.tick), region: pass.region }
+            crate::capture::TakeStart { frame, tick: Some(pass.tick), previous_end: pass.previous_end, region: pass.region }
         }).collect();
         Some((first.input_frame as i64, starts))
     }

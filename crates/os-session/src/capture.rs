@@ -383,13 +383,15 @@ impl PunchRanges {
 pub(crate) struct TakeStart {
     pub frame: u64,
     pub tick: Option<u64>,
+    /// Exclusive song or pattern tick of the previous pass when the audio clock reached this boundary.
+    pub previous_end: Option<u64>,
     /// None skips the audio until the next boundary. Active sections are grouped separately.
     pub region: Option<u32>,
 }
 
 impl Default for TakeStart {
     fn default() -> Self {
-        Self { frame: 0, tick: None, region: Some(0) }
+        Self { frame: 0, tick: None, previous_end: None, region: Some(0) }
     }
 }
 
@@ -398,6 +400,7 @@ pub(crate) struct RecordedTake {
     pub frames: u64,
     pub tick: Option<u64>,
     pub region: u32,
+    pub timeline_ticks: Option<u32>,
 }
 
 #[derive(Default)]
@@ -559,8 +562,14 @@ fn finish_takes(part: &Path, name: &Path, rate: u32, head: i64, frames: u64, sta
         let Some(region) = start.region else { continue };
         // Align both ends of each pass with the input latency. The final one only has samples up to Stop.
         let from = (start.frame as i64).saturating_add(head).min(frames);
-        let to = starts.get(i + 1).map_or(frames, |next| (next.frame as i64).saturating_add(head).min(frames));
+        let next = starts.get(i + 1);
+        let boundary = next.map_or(frames, |next| (next.frame as i64).saturating_add(head));
+        let to = boundary.min(frames);
         let n = to.saturating_sub(from).max(0) as u64;
+        let timeline_ticks = next.filter(|_| to == boundary).and_then(|next| {
+            let ticks = next.previous_end?.checked_sub(start.tick?)?;
+            u32::try_from(ticks).ok().filter(|&ticks| ticks > 0)
+        });
         if n == 0 && starts.len() > 1 {
             continue;
         }
@@ -571,7 +580,7 @@ fn finish_takes(part: &Path, name: &Path, rate: u32, head: i64, frames: u64, sta
             let _ = std::fs::remove_file(&path);
             return Err(e);
         }
-        takes.push(RecordedTake { path, frames: n, tick: start.tick, region });
+        takes.push(RecordedTake { path, frames: n, tick: start.tick, region, timeline_ticks });
     }
     Ok(takes)
 }
@@ -648,12 +657,15 @@ mod tests {
         std::fs::write(&part, raw).unwrap();
 
         let starts = [
-            TakeStart { frame: 0, tick: Some(0), region: Some(0) },
-            TakeStart { frame: 2, tick: Some(2), region: None },
-            TakeStart { frame: 5, tick: Some(5), region: Some(5) },
+            TakeStart { frame: 0, tick: Some(0), ..TakeStart::default() },
+            TakeStart { frame: 2, tick: Some(2), previous_end: Some(2), region: None },
+            TakeStart { frame: 5, tick: Some(5), previous_end: None, region: Some(5) },
         ];
         let takes = finish_takes(&part, &dir.join("take.wav"), 48000, 1, 8, &starts).unwrap();
-        assert_eq!(takes.iter().map(|t| (t.frames, t.tick, t.region)).collect::<Vec<_>>(), [(2, Some(0), 0), (2, Some(5), 5)]);
+        assert_eq!(
+            takes.iter().map(|t| (t.frames, t.tick, t.region, t.timeline_ticks)).collect::<Vec<_>>(),
+            [(2, Some(0), 0, Some(2)), (2, Some(5), 5, None)],
+        );
         let samples = |path: &Path| {
             std::fs::read(path).unwrap()[44..].chunks_exact(4)
                 .map(|value| f32::from_le_bytes(value.try_into().unwrap())).collect::<Vec<_>>()
@@ -671,10 +683,13 @@ mod tests {
         std::fs::write(&part, &raw).unwrap();
         let starts = [
             TakeStart { frame: 0, tick: Some(20), ..TakeStart::default() },
-            TakeStart { frame: 4, tick: Some(16), ..TakeStart::default() },
+            TakeStart { frame: 4, tick: Some(16), previous_end: Some(24), ..TakeStart::default() },
         ];
         let takes = finish_takes(&part, &dir.join("take.wav"), 48000, 1, 8, &starts).unwrap();
-        assert_eq!(takes.iter().map(|t| (t.frames, t.tick)).collect::<Vec<_>>(), [(4, Some(20)), (3, Some(16))]);
+        assert_eq!(
+            takes.iter().map(|t| (t.frames, t.tick, t.timeline_ticks)).collect::<Vec<_>>(),
+            [(4, Some(20), Some(4)), (3, Some(16), None)],
+        );
         for (take, samples) in takes.iter().zip([2..10, 10..16]) {
             let bytes = std::fs::read(&take.path).unwrap();
             assert_eq!(&bytes[44..], &raw[samples.start * 4..samples.end * 4]);

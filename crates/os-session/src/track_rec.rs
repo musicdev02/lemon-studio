@@ -50,6 +50,7 @@ pub(crate) struct Placement {
     pub frames: u64,
     pub position: u32,
     pub region: u32,
+    pub timeline_ticks: Option<u32>,
 }
 
 impl TrackRing {
@@ -68,7 +69,12 @@ impl TrackRing {
         let last = self.last_tick.load(Ordering::Relaxed);
         let region = punches.at(tick);
         if last == u64::MAX || punches.at(last) != region || (looping && region.is_some() && tick <= last) {
-            let start = TakeStart { frame: (self.ring.written() / 2) as u64, tick: Some(tick), region };
+            let start = TakeStart {
+                frame: (self.ring.written() / 2) as u64,
+                tick: Some(tick),
+                previous_end: last.checked_add(1),
+                region,
+            };
             if self.starts.push_with(1, |_| start) == 0 {
                 self.dropped.fetch_add((frames.len() / 2) as u64, Ordering::Relaxed);
                 return;
@@ -275,7 +281,10 @@ fn place(s: &mut Session, r: TrackRec, brush: Option<Brush>) {
                         let _ = std::fs::remove_file(take.path);
                     } else {
                         let position = r.song_pos.or_else(|| take.tick.and_then(|tick| u32::try_from(tick).ok())).unwrap_or(0);
-                        made.entry(t).or_default().push(Placement { path: take.path, frames: take.frames, position, region: take.region });
+                        made.entry(t).or_default().push(Placement {
+                            path: take.path, frames: take.frames, position, region: take.region,
+                            timeline_ticks: take.timeline_ticks,
+                        });
                     }
                 }
             }
@@ -329,7 +338,7 @@ pub(crate) fn place_recording<'a>(
         let mut regions = BTreeMap::<u32, Vec<(usize, u64)>>::new();
         for take in takes {
             let clips = regions.entry(take.region).or_default();
-            let length = (take.frames as f64 * ticks_per_frame).ceil().max(1.0) as u32;
+            let length = take.timeline_ticks.unwrap_or_else(|| (take.frames as f64 * ticks_per_frame).ceil().max(1.0) as u32);
             let end = take.position.saturating_add(length);
             let next_row = clips.last().map(|&(i, _)| (playlist::clips(s)[i].track + 1) % TRACKS);
             let preferred = next_row.unwrap_or_else(|| match mixer {
@@ -347,6 +356,9 @@ pub(crate) fn place_recording<'a>(
                 (link.is_none() || (mixer.is_some() && mixer == link.audio_mixer())) && playable && free
             }) else { continue };
             if let Some(index) = playlist::add_audio_clip_on(s, &take.path.to_string_lossy(), row, take.position, mixer, brush) {
+                if let Some(ticks) = take.timeline_ticks {
+                    playlist::preserve_timeline_length(s, index, ticks);
+                }
                 clips.push((index, take.frames));
                 files.push(take.path.clone());
             }
