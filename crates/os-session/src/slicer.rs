@@ -355,12 +355,18 @@ mod tests {
         wav.extend(b"cue ");
         wav.extend((4u32 + 3 * 24).to_le_bytes());
         wav.extend(3u32.to_le_bytes());
-        for (id, frame) in [0u32, 32, 33].into_iter().enumerate() {
+        for (id, (frame, playlist_position)) in [(0u32, 32u32), (32, 31), (33, 0)].into_iter().enumerate() {
             wav.extend((id as u32).to_le_bytes());
-            wav.extend(frame.to_le_bytes());
+            wav.extend(playlist_position.to_le_bytes());
             wav.extend(b"data");
             wav.extend([0; 8]);
             wav.extend(frame.to_le_bytes());
+        }
+        // Playback order differs from the location of each cue in the decoded source.
+        wav.extend(b"plst");
+        wav.extend(40u32.to_le_bytes());
+        for value in [3u32, 2, 31, 0, 1, 1, 0, 0, 32, 0] {
+            wav.extend(value.to_le_bytes());
         }
         let riff_size = (wav.len() - 8) as u32;
         wav[4..8].copy_from_slice(&riff_size.to_le_bytes());

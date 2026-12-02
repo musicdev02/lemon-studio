@@ -1422,6 +1422,48 @@ mod tests {
     }
 
     #[test]
+    fn built_in_slicing_uses_source_cues_when_playlist_orders_them_differently() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Playlist cues.wav");
+        let mut extra = crate::slicing::tests_support::cue_chunks(&[(0, "Kick"), (32, "Tone")]);
+        // The playlist plays 64 frames from Tone before Kick. The source offsets remain 0 and 32.
+        extra[0][16..20].copy_from_slice(&64u32.to_le_bytes());
+        extra[0][40..44].copy_from_slice(&0u32.to_le_bytes());
+        let mut playlist = b"plst".to_vec();
+        playlist.extend(28u32.to_le_bytes());
+        for value in [2u32, 2, 64, 0, 1, 32, 0] {
+            playlist.extend(value.to_le_bytes());
+        }
+        extra.push(playlist);
+        let mut wav = crate::slicing::tests_support::wav(128, &extra);
+        let data = wav.windows(4).position(|tag| tag == b"data").unwrap() + 8;
+        wav[data..data + 2].copy_from_slice(&8192i16.to_le_bytes());
+        wav[data + 72..data + 74].copy_from_slice(&16384i16.to_le_bytes());
+        std::fs::write(&path, &wav).unwrap();
+
+        let mut l = logic();
+        l.load(path.to_str().unwrap());
+        let cmd = l.menu(&MenuReq::Slicing).find("Use sample built-in slicing").unwrap();
+        l.pick(&MenuReq::Slicing, cmd, 10.0, 10.0);
+        let kit = l.shared.kit.lock().unwrap().clone().unwrap();
+        let render = |key| {
+            let mut engine = crate::dsp::Engine::new(44100.0);
+            let (mut left, mut right) = ([0.0; 16], [0.0; 16]);
+            let settings = crate::dsp::Block { decay_ms: 0.0, declick: false, ..Default::default() };
+            engine.note_on(Some(&kit), Some(0), key, 1.0, None);
+            engine.render(Some(&kit), &mut left, &mut right, &settings);
+            left.into_iter().enumerate().find(|(_, gain)| *gain != 0.0)
+        };
+        let played = [render(60), render(61)];
+        eprintln!("Editor built-in cue playback (first frame, amplitude): {played:?}");
+        assert_eq!(played, [Some((0, 0.25)), Some((4, 0.5))]);
+        let state = l.state();
+        assert_eq!((state.slices[0].start, state.slices[0].name().as_str()), (0, "Kick"));
+        assert_eq!((state.slices[1].start, state.slices[1].name().as_str()), (32, "Tone"));
+        assert_eq!(std::fs::read(path).unwrap(), wav);
+    }
+
+    #[test]
     fn the_waveform_menu_exports_only_the_selected_slice_as_a_new_file() {
         let (mut l, source) = loaded("export-slice");
         assert!(l.take_edit()); // The source load was an editor change.
