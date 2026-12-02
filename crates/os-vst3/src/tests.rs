@@ -726,6 +726,48 @@ mod separate {
     }
 
     #[test]
+    fn vst3_auxiliary_output_zero_does_not_replace_main_audio() {
+        let probe = Arc::new(Probe::default());
+        probe.aux_outputs_only.store(true, Ordering::Release);
+        let native = std::env::var_os("OS_VST3_AUX_OUTPUT_ONLY_FIXTURE");
+        let module = if let Some(path) = &native {
+            Module::load(Path::new(path)).unwrap()
+        } else {
+            test_module(&probe)
+        };
+        let plugin = module.clone().create(&module.plugins()[0].id).unwrap();
+        let mut plugin = plugin.lock().unwrap();
+        assert!(plugin.activate(48_000));
+        let names = plugin.extra_output_names();
+        let split = MAX_FRAMES as usize;
+        let n = split + 8;
+        let (mut left, mut right) = (vec![0.25; n], vec![-0.125; n]);
+        left[split..].fill(-0.25);
+        right[split..].fill(0.125);
+        let (dry_l, dry_r) = (left.clone(), right.clone());
+        let mut extra = vec![9.0; 4 * n];
+        plugin.param_fx(0, 0, 1.0);
+        assert!(plugin.process_fx_buses(48_000, &mut left, &mut right, &[], &mut extra));
+        eprintln!(
+            "VST3 auxiliary-only names {names:?}, main {:?}, aux {:?}",
+            (left[0], right[0]),
+            (extra[0], extra[n], extra[2 * n], extra[3 * n]),
+        );
+        assert!(left == dry_l && right == dry_r, "the plugin's auxiliary audio changed the dry stream");
+        assert_eq!(names, ["Send", "Cue"]);
+        for side in [&extra[..n], &extra[n..2 * n]] {
+            assert!(side.iter().zip(&dry_l).all(|(&out, &input)| out == 2.0 * input));
+        }
+        assert!(extra[2 * n..3 * n].iter().all(|&out| out == 0.5));
+        assert!(extra[3 * n..].iter().all(|&out| out == -0.5));
+        plugin.process_fx(48_000, &mut left, &mut right);
+        assert_eq!((left[0], right[0]), (0.25, -0.125));
+        if native.is_none() {
+            assert!(probe.log.lock().unwrap().iter().any(|call| call == "comp.set_bus_arrangements true"));
+        }
+    }
+
+    #[test]
     fn a_vst3_mono_effect_hears_both_sides_of_stereo_input() {
         let module = if let Some(path) = std::env::var_os("OS_VST3_MONO_INPUT_FIXTURE") {
             Module::load(Path::new(&path)).unwrap()

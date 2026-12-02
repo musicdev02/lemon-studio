@@ -53,6 +53,7 @@ pub struct Probe {
     /// The controller has the extra parameter.
     pub extra: AtomicBool,
     pub aux_output: AtomicBool,
+    pub aux_outputs_only: AtomicBool,
     pub aux_inputs: AtomicBool,
     pub mono_main: AtomicBool,
     /// Exposes a note output that sends events only after the host activates it.
@@ -297,7 +298,7 @@ impl IComponent for Component {
     unsafe fn get_bus_count(&self, type_: MediaType, dir: BusDirection) -> i32 {
         match (type_, dir) {
             (0, 0) if self.probe.aux_inputs.load(Ordering::Acquire) => 4,
-            (0, 1) => 1 + i32::from(self.probe.aux_output.load(Ordering::Acquire)),
+            (0, 1) => 1 + i32::from(self.probe.aux_output.load(Ordering::Acquire) || self.probe.aux_outputs_only.load(Ordering::Acquire)),
             (0, _) => 1,
             (1, 0 | 1) => i32::from(self.probe.event_output.load(Ordering::Acquire)),
             _ => 0,
@@ -318,18 +319,21 @@ impl IComponent for Component {
             info.flags = 0;
             return kResultOk;
         }
-        let mono = (index == 0 && self.probe.mono_main.load(Ordering::Acquire)) || (dir == 0 && index == 3);
+        let aux_outputs_only = dir == 1 && self.probe.aux_outputs_only.load(Ordering::Acquire);
+        let mono = (index == 0 && (self.probe.mono_main.load(Ordering::Acquire) || aux_outputs_only)) || (dir == 0 && index == 3);
         info.channel_count = if mono { 1 } else { 2 };
         let name = match (dir, index) {
             (0, 0) => "In",
             (0, 1) => "Key",
             (0, 2) => "Disabled",
             (0, _) => "Room",
+            (1, 0) if aux_outputs_only => "Send",
+            (1, 1) if aux_outputs_only => "Cue",
             (_, 0) => "Out",
             _ => "Aux",
         };
         copy_w(&mut info.name, name);
-        info.bus_type = index;
+        info.bus_type = i32::from(index != 0 || aux_outputs_only);
         info.flags = 1;
         kResultOk
     }
@@ -373,7 +377,11 @@ impl IComponent for Component {
 impl IAudioProcessor for Component {
     unsafe fn set_bus_arrangements(&self, inputs: *mut SpeakerArrangement, num_ins: i32, outputs: *mut SpeakerArrangement, num_outs: i32) -> tresult {
         let main = if self.probe.mono_main.load(Ordering::Acquire) { 1 << 19 } else { 3 };
-        let ok = num_ins == 1 && num_outs == 1 && unsafe { *inputs == main && *outputs == main };
+        let ok = if self.probe.aux_outputs_only.load(Ordering::Acquire) {
+            num_ins == 1 && num_outs == 2 && unsafe { *inputs == 3 && *outputs == 1 << 19 && *outputs.add(1) == 3 }
+        } else {
+            num_ins == 1 && num_outs == 1 && unsafe { *inputs == main && *outputs == main }
+        };
         self.probe.log(format!("comp.set_bus_arrangements {ok}"));
         if ok { kResultOk } else { kResultFalse }
     }
@@ -382,7 +390,8 @@ impl IAudioProcessor for Component {
         if index < 0 || index >= unsafe { self.get_bus_count(0, dir) } {
             return kInvalidArgument;
         }
-        let mono = (index == 0 && self.probe.mono_main.load(Ordering::Acquire)) || (dir == 0 && index == 3);
+        let mono = (index == 0 && (self.probe.mono_main.load(Ordering::Acquire)
+            || (dir == 1 && self.probe.aux_outputs_only.load(Ordering::Acquire)))) || (dir == 0 && index == 3);
         unsafe { *arr = if mono { 1 << 19 } else { 3 } };
         kResultOk
     }
@@ -464,11 +473,12 @@ impl IAudioProcessor for Component {
             let transport_gain = if before_beat && self.probe.transport_gate.load(Ordering::Acquire) { 0.0 } else { 1.0 };
             unsafe {
                 let (ib, ob) = (&*d.inputs, &*d.outputs);
-                let channels = if self.probe.mono_main.load(Ordering::Acquire) { 1 } else { 2 };
-                if ib.num_channels != channels || ob.num_channels != channels {
+                let input_channels = if self.probe.mono_main.load(Ordering::Acquire) { 1 } else { 2 };
+                let output_channels = if self.probe.aux_outputs_only.load(Ordering::Acquire) { 1 } else { input_channels };
+                if ib.num_channels != input_channels || ob.num_channels != output_channels {
                     return kResultFalse;
                 }
-                for c in 0..channels as usize {
+                for c in 0..output_channels as usize {
                     let i = std::slice::from_raw_parts(*(ib.buffers as *mut *mut f32).add(c), n);
                     let o = std::slice::from_raw_parts_mut(*(ob.buffers as *mut *mut f32).add(c), n);
                     let (mut gc, mut p) = (self.gain.get(), 0);
