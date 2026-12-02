@@ -11,7 +11,7 @@ limits. Disabled controls show their availability in the hint panel. [Project ro
   processors too. Arpeggiator slide requires instrument pitch support.
 - The graph editor groups each stroke into an undo step. Named pattern picker groups are saved with the project.
   New and cloned channels join the active editable rack group.
-- Layer channels support choosing and showing children, random and sequential selection, and velocity crossfade.
+- Layer channels support choosing and showing children, random and sequential selection, and the Fade knob's crossfade.
   Layer gain on a hosted child applies to its channel output when the child also receives direct notes.
 - Channel rack with steps and mini piano rolls
 - Swing and per-channel loops
