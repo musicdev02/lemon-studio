@@ -246,6 +246,40 @@ impl App {
         self.invalidate();
     }
 
+    /// Save a project in the picked folder before adopting the folder or copies of its media.
+    fn save_to_data_folder(&mut self, dir: &Path) {
+        use crate::project_io::WriteKind;
+
+        let source = self.state.session.path.as_deref();
+        let name = crate::backup::project_name(source);
+        let target = dir.join(format!("{name}.{}", crate::project_files::EXT));
+        let in_place = target.is_file() && source.filter(|path| !crate::project_files::is_flp(path))
+            .and_then(|path| path.canonicalize().ok()).zip(target.canonicalize().ok())
+            .is_some_and(|(source, target)| source == target);
+        if !in_place && target.symlink_metadata().is_ok() {
+            return self.tell(Kind::Warning, ATTENTION, spans(&[&format!("{} already exists. Choose a different data folder.", target.display())]));
+        }
+
+        let copies = if crate::prefs::check(&crate::prefs::COPY_USED_SAMPLES) {
+            SampleCopies::prepare(&mut self.state, dir)
+        } else {
+            SampleCopies::default()
+        };
+        let data_folder = DataFolder { choice: DataFolder::SPECIFIED, folder: folder_text(dir) };
+        let mut apply = |project: &mut Project| {
+            project.data_folder = Some(data_folder.clone());
+            copies.write_paths(project);
+        };
+        let kind = if in_place { WriteKind::Project } else { WriteKind::NewProject };
+        if self.save_to_kind(target, &mut apply, kind) {
+            copies.adopt(&mut self.state);
+            self.set_data_folder(dir);
+            apply(&mut self.state.session.saved.0);
+            crate::missing_ui::apply(self);
+            reread(&self.state);
+        }
+    }
+
     /// One of the data folder's dialogs was answered (`Then::DataFolder`).
     pub fn data_folder_done(&mut self, then: DThen, reply: Reply) {
         let yes = reply == Reply::Button(Answer::Yes);
@@ -261,18 +295,12 @@ impl App {
                 self.show_msg(m.labelled(&CHANGED_LABELS));
             }
             (DThen::Picked, _) => {}
-            // Save to the folder: the project goes to `<folder>/<name>.flp`, its samples to `<folder>/Samples` while Copy
-            // is ticked; the old folder and file stay. Don't save to the folder: the folder only (Lemon Studio rule).
             (DThen::Changed(dir), _) => {
-                self.set_data_folder(&dir);
-                self.state.message = Some(format!("Data folder: {}", dir.display()));
                 if yes {
-                    if crate::prefs::check(&crate::prefs::COPY_USED_SAMPLES) {
-                        self.copy_used_samples();
-                    }
-                    let name = crate::backup::project_name(self.state.session.path.as_deref());
-                    self.save_to(dir.join(format!("{name}.{}", crate::project_files::EXT)));
-                    reread(&self.state);
+                    self.save_to_data_folder(&dir);
+                } else {
+                    self.set_data_folder(&dir);
+                    self.state.message = Some(format!("Data folder: {}", dir.display()));
                 }
             }
             (DThen::Rename { name, folder }, _) => {
@@ -618,7 +646,7 @@ mod tests {
     }
 
     /// The folder button: a picker titled "Select a directory", then Attention. Save to the folder saves the project as
-    /// `<folder>/<name>.flp` with the specified folder (and copies the samples while Copy is ticked); the old file stays.
+    /// `<folder>/<name>.lemon` with the specified folder (and copies the samples while Copy is ticked); the old file stays.
     /// Don't save to the folder only sets the folder.
     #[test]
     fn the_folder_button() {
@@ -652,6 +680,82 @@ mod tests {
         assert_eq!(opened.state.session.project.channels[0].sample_path.as_deref(), Some(copy.to_string_lossy().as_ref()));
         assert!(dir.join("song").join("song.flp").is_file(), "the old file stays");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saving_to_the_picked_data_folder_keeps_another_project_and_its_audio() {
+        let dir = scratch("pick-occupied-project");
+        let old = dir.join("Current");
+        let occupied = dir.join("Other project");
+        let fresh = dir.join("New project");
+        for folder in [&old, &occupied, &fresh] { std::fs::create_dir(folder).unwrap(); }
+        let seed = |folder: &Path, level: f32| {
+            let audio = folder.join("Take.wav");
+            os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&audio).unwrap(), 44_100, &[level; 512]).unwrap();
+            let mut app = App::new(None);
+            app.state.session.project.get_mut().channels[0].sample_path = Some(audio.to_str().unwrap().into());
+            app.set_data_folder(folder);
+            assert!(app.save_to_result(folder.join("Song.lemon")));
+            app
+        };
+        drop(seed(&occupied, -0.25));
+        let other_project = occupied.join("Song.lemon");
+        let other_bytes = std::fs::read(&other_project).unwrap();
+        let other_audio = std::fs::read(occupied.join("Take.wav")).unwrap();
+        let mut app = seed(&old, 0.25);
+        let source = old.join("Song.lemon");
+        let source_bytes = std::fs::read(&source).unwrap();
+        let source_audio = std::fs::read(old.join("Take.wav")).unwrap();
+        app.state.set_tempo(147.0);
+        let model = app.state.session.project.clone();
+        let history = app.state.session.history.changes();
+
+        let pick = |app: &mut App, folder: &Path| {
+            app.data_folder_pick();
+            let crate::dialog::Body::File(file) = &mut app.state.dialogs.last_mut().unwrap().body else { panic!("folder picker") };
+            file.name.set(folder.to_str().unwrap());
+            app.dialog_click(crate::dialog::DHit::Accept);
+            assert_eq!(top_msg(app), Some((ATTENTION.into(), CHANGED_QUESTION.into(), CHANGED_LABELS.to_vec())));
+            app.dialog_click(crate::dialog::DHit::Button(0));
+        };
+        crate::dialog::fake::live(true);
+        let copy_samples = crate::prefs::check(&crate::prefs::COPY_USED_SAMPLES);
+        crate::prefs::set_check(&crate::prefs::COPY_USED_SAMPLES, true);
+        pick(&mut app, &occupied);
+        assert!(std::fs::read(&other_project).unwrap() == other_bytes, "the picked folder's project is independent");
+        assert_eq!(app.state.session.path.as_deref(), Some(source.as_path()));
+        assert_eq!(app.state.session.project, model);
+        assert_eq!(app.state.session.history.changes(), history);
+        assert!(app.unsaved());
+        assert!(!occupied.join(SAMPLES_DIR).exists());
+        app.dialog_click(crate::dialog::DHit::Button(0));
+
+        pick(&mut app, &fresh);
+        let target = fresh.join("Song.lemon");
+        assert_eq!(app.state.session.path.as_deref(), Some(target.as_path()));
+        assert!(!app.unsaved());
+        let opened = App::new(Some(target.clone()));
+        assert_eq!(opened.state.tempo(), 147.0);
+        assert_eq!(folder(&opened.state), Some(fresh.clone()));
+        let stored = opened.state.session.project.channels[0].sample_path.as_deref().unwrap();
+        let copied = fresh.join(SAMPLES_DIR).join("Take.wav");
+        assert_eq!(Path::new(stored), copied);
+        assert_eq!(std::fs::read(&copied).unwrap(), source_audio);
+        assert_eq!(os_engine::sample::load_shared(&copied).unwrap().left[0], 0.25);
+        assert_eq!(os_engine::sample::load_shared(&occupied.join("Take.wav")).unwrap().left[0], -0.25);
+        assert!(std::fs::read(&other_project).unwrap() == other_bytes);
+        assert!(std::fs::read(&source).unwrap() == source_bytes);
+        assert_eq!(std::fs::read(occupied.join("Take.wav")).unwrap(), other_audio);
+        assert_eq!(std::fs::read(old.join("Take.wav")).unwrap(), source_audio);
+        app.state.set_tempo(148.0);
+        pick(&mut app, &fresh);
+        assert_eq!(crate::project_io::read(&target).unwrap().1.tempo, Some(148.0));
+        assert!(!app.unsaved());
+        assert_eq!(std::fs::read(&copied).unwrap(), source_audio);
+        crate::prefs::set_check(&crate::prefs::COPY_USED_SAMPLES, copy_samples);
+        crate::dialog::fake::live(false);
+        os_engine::sample::set_thread_search_folders(Vec::new());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
