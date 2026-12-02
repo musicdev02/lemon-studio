@@ -621,7 +621,7 @@ mod tests {
         file.chunks.push(file.chunks[0].clone());
         app.state.session.file = Some(file.clone());
 
-        app.open_save_form(None);
+        app.open_save_form(Some(Next::Close));
         type_text(&mut app, "First");
         click(&mut app, FHit::Check(1));
         click(&mut app, FHit::Fold);
@@ -639,6 +639,7 @@ mod tests {
         assert_eq!((app.unsaved(), app.state.session.dirty), dirty);
         assert_eq!(app.state.session.file.as_ref(), Some(&file));
         assert!(app.state.session.path.is_none());
+        assert!(!app.want_exit);
         assert!(!target.exists());
         // Copying did finish before serialization failed. Originals stay in place, and the copy is reusable.
         assert_eq!(std::fs::read(&copy).unwrap(), bytes);
@@ -649,6 +650,7 @@ mod tests {
         app.state.session.file = None;
         click(&mut app, FHit::Main);
         assert!(app.state.dialogs.is_empty());
+        assert!(app.want_exit);
         assert_eq!(app.state.session.path.as_ref(), Some(&target));
         assert!(!app.unsaved());
         assert_eq!(app.state.session.history.steps.len(), history.0 + 1);
