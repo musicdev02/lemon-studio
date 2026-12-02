@@ -1831,11 +1831,15 @@ mod tests {
         engine.render(&mut left[..1000], &mut right[..1000], &block);
         let two = left[999];
         engine.note_release(60, Some(8), 1.0, &block);
+        left.fill(0.0);
+        right.fill(0.0);
         engine.render(&mut left, &mut right, &block);
         let one = left[9999];
         assert!(two > 0.05 && (two - 2.0 * one).abs() < 1e-5, "{two} then {one}");
         assert!(engine.voices.iter().any(|v| v.id == Some(7) && !v.released));
         engine.note_release(60, Some(7), 0.0, &block);
+        left.fill(0.0);
+        right.fill(0.0);
         engine.render(&mut left, &mut right, &block);
         assert!(left[9999] > 1e-4, "the slow release still sounds");
     }
