@@ -109,6 +109,51 @@ mod tests {
     }
 
     #[test]
+    fn a_new_mixer_take_starts_before_the_previous_files_are_ready() {
+        let mut app = App::new(None);
+        app.state.set_song_mode(true);
+        app.arm_tracks(&[1], true);
+        app.state.session.rec.armed = true;
+        app.state.session.transport.pretend_at(96.0, true);
+        app.track_rec_tick();
+        let channels = app.state.session.project.channels.len();
+        let first = app.state.session.track_rec.as_ref().unwrap().takes.clone();
+        first.push(1, 96, &[0.1; 2400]);
+
+        let s = &mut app.state.session;
+        s.transport.stop();
+        crate::track_rec::prepare(s, 0);
+        let second = s.track_rec.as_ref().unwrap().takes.clone();
+        assert!(!Arc::ptr_eq(&first, &second));
+        s.transport.pretend_at(0.0, true);
+        first.push(1, 97, &[0.2; 2400]);
+        second.push(1, 0, &[0.3; 2400]);
+        app.track_rec_tick();
+        assert_eq!(app.state.session.project.channels.len(), channels, "the earlier audio stays off the live mixer");
+
+        app.state.session.transport.stop();
+        for _ in 0..500 {
+            app.track_rec_tick();
+            if !crate::track_rec::busy(&app.state.session) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!crate::track_rec::busy(&app.state.session));
+        let s = &app.state.session;
+        let clips = crate::playlist::clips(s);
+        assert_eq!(clips.iter().map(|clip| clip.position).collect::<Vec<_>>(), [96, 0]);
+        assert_eq!(s.project.channels.len(), channels + 2);
+        for (channel, expected) in s.project.channels[channels..].iter().zip([0.1_f32, 0.3]) {
+            let path = channel.sample_path.as_ref().unwrap();
+            let bytes = std::fs::read(path).unwrap();
+            assert_eq!(bytes.len(), 44 + 2400 * 4);
+            assert_eq!(&bytes[44..48], &expected.to_le_bytes());
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
     fn looping_audio_recording_places_alternate_takes_with_undo_and_redo() {
         let mut app = App::new(None);
         app.state.session.project = crate::locked::Locked::new(crate::projects::test_project());

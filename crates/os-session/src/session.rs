@@ -110,6 +110,7 @@ pub struct Session {
     pub audio_rec: Option<crate::one_click::AudioRec>,
     /// Disk recording into the armed mixer tracks under way (spec: audio/track-io.md §2.5).
     pub track_rec: Option<crate::track_rec::TrackRec>,
+    pub(crate) track_rec_finishing: std::collections::VecDeque<crate::track_rec::TrackRec>,
     /// Playback: the audio thread and what it plays (`crate::transport`). Last, so it goes after the plugins it plays.
     pub transport: crate::transport::Transport,
 }
@@ -232,6 +233,7 @@ impl Session {
             rec: Default::default(),
             audio_rec: None,
             track_rec: None,
+            track_rec_finishing: Default::default(),
             transport,
         }
     }

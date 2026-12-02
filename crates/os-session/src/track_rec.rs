@@ -127,22 +127,46 @@ pub fn armed_to_record(s: &Session) -> bool {
 /// Open the writers before the feeder starts. The engine only taps playing ticks, so the same
 /// tap can already be attached during count-in without recording the count.
 pub fn prepare(s: &mut Session, song_position: u32) {
-    if s.track_rec.is_none() && armed_to_record(s) {
+    if !armed_to_record(s) {
+        return;
+    }
+    if !s.transport.playing() || s.transport.paused() {
+        end(s);
+    }
+    if s.track_rec.as_ref().is_some_and(|r| r.ending) {
+        s.track_rec_finishing.push_back(s.track_rec.take().unwrap());
+    }
+    if s.track_rec.is_none() {
         begin(s, song_position);
     }
 }
 
-/// Every tick: starts a take when the armed tracks start recording, ends it when they stop, and places its files
-/// once they are made.
-/// `pos` is the song position (a take in PAT mode goes there), `brush` the playlist's clip brush
-/// (`playlist::place_in`).
-pub fn tick_in(s: &mut Session, pos: u32, brush: Option<crate::edit::playlist::Brush>) {
-    let live = enabled(s) && s.transport.playing() && !s.transport.paused();
-    match &s.track_rec {
-        None if live => begin(s, pos),
-        Some(r) if !r.ending && !live => end(s),
-        Some(r) if r.ending && r.recs.iter().all(|(_, w)| w.as_ref().is_none_or(Recorder::done)) => place(s, brush),
-        _ => {}
+/// A mixer recording or its WAVs are still in progress.
+pub fn busy(s: &Session) -> bool {
+    s.track_rec.is_some() || !s.track_rec_finishing.is_empty()
+}
+
+fn complete(r: &TrackRec) -> bool {
+    r.ending && r.recs.iter().all(|(_, writer)| writer.as_ref().is_none_or(Recorder::done))
+}
+
+/// Follow the transport and place completed recording sessions in order. Defer placement during another
+/// recording so the newly placed audio cannot feed into the next take.
+pub fn tick_in(s: &mut Session, pos: u32, brush: Option<Brush>) {
+    if enabled(s) && s.transport.playing() && !s.transport.paused() {
+        if s.track_rec.as_ref().is_none_or(|r| r.ending) {
+            prepare(s, pos);
+        }
+        return;
+    }
+    end(s);
+    let finished = match s.track_rec_finishing.front() {
+        Some(previous) if complete(previous) => s.track_rec_finishing.pop_front(),
+        None if s.track_rec.as_ref().is_some_and(complete) => s.track_rec.take(),
+        _ => None,
+    };
+    if let Some(take) = finished {
+        place(s, take, brush);
     }
 }
 
@@ -194,6 +218,9 @@ fn begin(s: &mut Session, pos: u32) {
 /// The take ends: the engine stops handing over, and each writer makes its file, the input's delay left out of a
 /// track that records an input (spec: audio/track-io.md §2.5 "Where the take goes").
 fn end(s: &mut Session) {
+    if s.track_rec.as_ref().is_none_or(|r| r.ending) {
+        return;
+    }
     s.transport.record_tracks(None);
     let p = &s.project;
     let tempo = p.tick_tempo(s.tempo().max(1.0));
@@ -217,18 +244,21 @@ fn end(s: &mut Session) {
     s.touched.repaint = true;
 }
 
-/// Finish an in-progress recording to disk without attaching its files to a different project.
-pub fn finish_without_placing(s: &mut Session) {
-    if s.track_rec.as_ref().is_some_and(|r| !r.ending) {
-        end(s);
-    }
+/// Finish the current recording to disk without placing it.
+pub fn cancel_in(s: &mut Session) {
+    end(s);
     s.track_rec = None;
+}
+
+/// Finish in-progress recordings to disk before replacing the project.
+pub fn finish_without_placing(s: &mut Session) {
+    cancel_in(s);
+    s.track_rec_finishing.clear();
 }
 
 /// The take's files as audio clips where it started, each on the first playlist track free there, its channel on
 /// the mixer track it was recorded on: one undo step (or, with Auto-create audio clips off, only the files).
-fn place(s: &mut Session, brush: Option<crate::edit::playlist::Brush>) {
-    let Some(r) = s.track_rec.take() else { return };
+fn place(s: &mut Session, r: TrackRec, brush: Option<Brush>) {
     let auto = s.settings.check(&crate::prefs::AUTO_AUDIO_CLIPS);
     let mut made = BTreeMap::<u16, Vec<Placement>>::new();
     let mut errors = Vec::new();
