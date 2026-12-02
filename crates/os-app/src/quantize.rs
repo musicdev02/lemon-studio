@@ -1,15 +1,16 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
 //! The piano roll's Quantize tool (Tools ▸ Quantize…, Alt+Q): its settings, its templates and the quantizer itself, free
-//! of any window. Each note is matched to the nearest note of a template that repeats over the pattern, and moves a
-//! share of the way to it. The dialog's session is `piano_dlg.rs`, the window `views/piano_dlg.rs`.
+//! of any window. Notes move toward the nearest hit of a repeating score or the selected Snap grid in the pattern's
+//! meter. The dialog's session is `piano_dlg.rs`, the window `views/piano_dlg.rs`.
 // spec: ui/piano-quantize.md
 
 use std::path::{Path, PathBuf};
 
-use os_model::Note;
+use os_model::{Note, Project};
 
 use crate::arpeggiate::{self, Pattern, Row};
 use crate::playlist::{Cmd, Mark, PItem};
@@ -112,32 +113,54 @@ impl Settings {
 
 // ---------------------------------------------------------------- templates (§2)
 
-/// The dialog's template: a pattern file read as Arpeggiate reads its patterns (§2), or the built-in Default.
+/// The dialog's template: a cyclic score or one of the current pattern's musical grids.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Template(pub Pattern);
+pub enum Template {
+    Score(Pattern),
+    Snap(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Grid {
+    Bar,
+    Beat(u32),
+    Step(u32),
+}
+
+const SNAPS: [(&str, Grid); 8] = [
+    ("Bar", Grid::Bar),
+    ("Beat", Grid::Beat(1)),
+    ("Half-beat", Grid::Beat(2)),
+    ("Half-step", Grid::Step(2)),
+    ("Quarter-step", Grid::Step(4)),
+    ("Sixth-beat", Grid::Beat(6)),
+    ("Step", Grid::Step(1)),
+    ("Third-beat", Grid::Beat(3)),
+];
 
 impl Default for Template {
-    /// FL's Default template: sixteen one-step notes, one on every step of a bar, with neutral levels.
     fn default() -> Self {
-        Template::grid("Default", 24)
+        Self::Score(default_score())
     }
 }
 
-/// The ▸ menu's Snap entries (§2): their names and grids in ticks at PPQ 96.
-pub const SNAPS: [(&str, u32); 8] = [("Bar", 384), ("Beat", 96), ("Half-beat", 48), ("Half-step", 12), ("Quarter-step", 6), ("Sixth-beat", 16), ("Step", 24), ("Third-beat", 32)];
-
 impl Template {
-    /// A bar of notes every `step` ticks at PPQ 96, each `step` long, with neutral levels.
-    fn grid(name: &str, step: u32) -> Self {
-        let rows = (0..384 / step).map(|i| Row { pos: step * i, len: step, key: 60, colour: 0, slide: false, fine: 120, rel: 64, pan: 64, vel: 100, mod_x: 128, mod_y: 128 }).collect();
-        Template(Pattern { name: name.into(), path: None, ppq: 96, rows })
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Score(score) => &score.name,
+            Self::Snap(i) => snap(*i).0,
+        }
     }
+}
 
-    /// The Snap entry `i` of `SNAPS`.
-    pub fn snap(i: usize) -> Self {
-        let (name, step) = SNAPS[i.min(SNAPS.len() - 1)];
-        Template::grid(name, step)
-    }
+fn snap(i: usize) -> (&'static str, Grid) {
+    SNAPS[i.min(SNAPS.len() - 1)]
+}
+
+/// FL's Default template: sixteen one-step notes, one on every step of a bar, with neutral levels.
+fn default_score() -> Pattern {
+    let rows = (0..16).map(|i| Row { pos: 24 * i, len: 24, key: 60, colour: 0, slide: false, fine: 120, rel: 64, pan: 64, vel: 100, mod_x: 128, mod_y: 128 }).collect();
+    Pattern { name: "Default".into(), path: None, ppq: 96, rows }
 }
 
 /// FL's Quantization folder (read in place when FL Studio is installed).
@@ -158,11 +181,12 @@ pub enum QCmd {
 /// The ▸ menu (§2): the folder's templates, then each sub-folder under its name as a heading with its templates, deeper
 /// folders as submenus, then the Snap grids under their heading. Entries named as the current template are ticked (FL
 /// marks every "Default" when it is current). Without a Default file in the folder the built-in one comes first.
-pub fn template_menu(cur: &Pattern, root: &Path) -> Vec<PItem> {
-    let mut items = score_items(cur, root, |p| Cmd::Quant(QCmd::Template(p)));
+pub fn template_menu(cur: &Template, root: &Path) -> Vec<PItem> {
+    let current_score = match cur { Template::Score(score) => &score.name, Template::Snap(_) => "" };
+    let mut items = score_items(current_score, root, |p| Cmd::Quant(QCmd::Template(p)));
     items.push(PItem::head("Snap"));
     for (i, &(name, _)) in SNAPS.iter().enumerate() {
-        let on = cur.path.is_none() && cur.name == name;
+        let on = matches!(cur, Template::Snap(current) if *current == i);
         items.push(PItem::new(name, Cmd::Quant(QCmd::Snap(i as u8))).mark(Mark::Radio(on)));
     }
     columns(&mut items);
@@ -172,9 +196,9 @@ pub fn template_menu(cur: &Pattern, root: &Path) -> Vec<PItem> {
 /// A score folder as FL's Quantize and Chop menus list it (§2): its files, then each sub-folder under its name as a
 /// heading with its files, deeper folders as submenus. `pick` makes an entry's command (None: the built-in Default,
 /// listed first when the folder has no Default file). Entries named as the current pattern are ticked.
-pub fn score_items(cur: &Pattern, root: &Path, pick: impl Fn(Option<PathBuf>) -> Cmd) -> Vec<PItem> {
+pub fn score_items(cur: &str, root: &Path, pick: impl Fn(Option<PathBuf>) -> Cmd) -> Vec<PItem> {
     let item = |name: String, path: Option<PathBuf>| {
-        let on = cur.name == name;
+        let on = cur == name;
         PItem::new(name, pick(path)).mark(Mark::Radio(on))
     };
     let stem = |p: &Path| p.file_stem().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
@@ -231,8 +255,12 @@ struct TNote {
 /// (§2). Times are rounded to the nearest tick, halves to the even one; a length is the rounded end less the rounded start.
 fn marks(tpl: &Pattern, ppq: u32) -> (Vec<TNote>, i64) {
     let k = f64::from(ppq.max(1)) / f64::from(tpl.ppq.max(1));
-    let at = |t: u32| (f64::from(t) * k).round_ties_even() as i64;
-    let ms: Vec<TNote> = tpl.rows.iter().map(|r| TNote { start: at(r.pos), end: at(r.pos + r.len), len: at(r.pos + r.len) - at(r.pos), row: *r }).collect();
+    let at = |t: u64| (t as f64 * k).round_ties_even() as i64;
+    let ms: Vec<TNote> = tpl.rows.iter().map(|row| {
+        let start = at(u64::from(row.pos));
+        let end = at(u64::from(row.pos) + u64::from(row.len));
+        TNote { start, end, len: end - start, row: *row }
+    }).collect();
     let beat = i64::from(ppq.max(1));
     let last = ms.iter().map(|m| m.end).max().unwrap_or(0).max(1);
     (ms, (last + beat - 1) / beat * beat)
@@ -275,19 +303,80 @@ pub fn quantize(notes: Vec<Note>, tpl: &Pattern, set: &Settings, ppq: u32) -> Ve
     if ms.is_empty() {
         return notes;
     }
+    apply_grid(notes, set, ppq, |x, end| {
+        let (at, i) = nearest(x, ms.iter().map(|m| if end { m.end } else { m.start }), period)?;
+        Some(Hit { at, length: ms[i].len, levels: Some(ms[i].row) })
+    })
+}
+
+/// Apply the selected Snap grid to the same meter regions as the piano roll. Imported scores keep their own cycle.
+pub fn in_pattern(notes: Vec<Note>, template: &Template, set: &Settings, project: &Project, pattern: u16) -> Vec<Note> {
+    let ppq = u32::from(project.ppq.max(4));
+    let grid = match template {
+        Template::Score(score) => return quantize(notes, score, set, ppq),
+        Template::Snap(i) => snap(*i).1,
+    };
+    let regions = project.pattern_bars(pattern);
+    apply_grid(notes, set, ppq, |x, _| Some(grid_nearest(x, grid, ppq, &regions)))
+}
+
+#[derive(Clone, Copy)]
+struct Hit {
+    at: i64,
+    length: i64,
+    levels: Option<Row>,
+}
+
+/// Nearest grid line, with ties toward the earlier line. A meter marker ends one region and anchors the next.
+fn grid_nearest(x: i64, grid: Grid, ppq: u32, regions: &[(u32, u32, (u16, u16))]) -> Hit {
+    let i = regions.partition_point(|&(start, _, _)| i64::from(start) <= x).saturating_sub(1);
+    let (start, bar, (beats, _)) = regions[i];
+    let (pulse, parts) = grid_spacing(grid, ppq, bar, beats);
+    let start = i64::from(start);
+    let index = (x - start) * parts / pulse;
+    let end = regions.get(i + 1).map_or(i64::MAX, |r| i64::from(r.0));
+    let at = |i| (start + rounded_grid_offset(i, pulse, parts)).min(end);
+    let (lo, hi) = (at(index), at(index + 1));
+    let (nearest, next) = if x - lo <= hi - x { (lo, hi) } else { (hi, at(index + 2)) };
+    let length = if nearest == end {
+        let (_, bar, (beats, _)) = regions[i + 1];
+        let (pulse, parts) = grid_spacing(grid, ppq, bar, beats);
+        let full = rounded_grid_offset(1, pulse, parts);
+        regions.get(i + 2).map_or(full, |r| full.min(i64::from(r.0) - end))
+    } else {
+        next - nearest
+    };
+    Hit { at: nearest, length, levels: None }
+}
+
+fn grid_spacing(grid: Grid, ppq: u32, bar: u32, beats: u16) -> (i64, i64) {
+    let (pulse, parts) = match grid {
+        Grid::Bar => (bar, 1),
+        Grid::Beat(parts) => ((bar / u32::from(beats.max(1))).max(1), parts),
+        // The editor's step is a sixteenth, even when a beat is an eighth.
+        Grid::Step(parts) => (ppq, 4 * parts),
+    };
+    (i64::from(pulse), i64::from(parts.min(pulse)))
+}
+
+fn rounded_grid_offset(index: i64, pulse: i64, parts: i64) -> i64 {
+    let ticks = index * pulse;
+    let (whole, rest) = (ticks / parts, ticks % parts);
+    whole + i64::from(2 * rest > parts || (2 * rest == parts && whole % 2 != 0))
+}
+
+fn apply_grid(notes: Vec<Note>, set: &Settings, ppq: u32, nearest: impl Fn(i64, bool) -> Option<Hit>) -> Vec<Note> {
     let sens = set.sens_ticks(ppq);
     let min = i64::from((ppq / 24).max(1));
+    let near = |x, end| nearest(x, end).filter(|p| ((p.at - x).abs() as f64) < sens);
     notes
         .into_iter()
         .map(|mut n| {
             let (s, len) = (i64::from(n.position), i64::from(n.length));
             let e = s + len;
-            let hit = nearest(s, ms.iter().map(|m| m.start), period).filter(|&(t, _)| ((t - s).abs() as f64) < sens);
-            let mut s2 = s;
-            if let Some((t, i)) = hit {
-                // Lemon Studio keeps starts at or after tick 0 (§7).
-                s2 = toward(s, t as f64, set.start).max(0);
-                let row = ms[i].row;
+            let hit = near(s, false);
+            let s2 = hit.map_or(s, |p| toward(s, p.at as f64, set.start)).clamp(0, i64::from(u32::MAX));
+            if let Some(row) = hit.and_then(|p| p.levels) {
                 let levels = [row.pan, row.vel, row.rel, row.mod_x, row.mod_y, row.fine];
                 let mine = [&mut n.pan, &mut n.velocity, &mut n.release, &mut n.mod_x, &mut n.mod_y, &mut n.fine_pitch];
                 for (j, x) in mine.into_iter().enumerate() {
@@ -297,14 +386,14 @@ pub fn quantize(notes: Vec<Note>, tpl: &Pattern, set: &Settings, ppq: u32) -> Ve
             let len2 = match set.mode {
                 Mode::LeaveDuration => len,
                 Mode::LeaveEnd => (e - s2).max(min),
-                Mode::QuantizeDuration => hit.map_or(len, |(_, i)| toward(len, ms[i].len as f64, set.dur)),
+                Mode::QuantizeDuration => hit.map_or(len, |p| toward(len, p.length as f64, set.dur)),
                 Mode::QuantizeEnd => {
-                    let e2 = nearest(e, ms.iter().map(|m| m.end), period).filter(|&(t, _)| ((t - e).abs() as f64) < sens).map_or(e, |(t, _)| toward(e, t as f64, set.dur));
+                    let e2 = near(e, true).map_or(e, |p| toward(e, p.at as f64, set.dur));
                     (e2 - s2).max(min)
                 }
             };
             n.position = s2 as u32;
-            n.length = len2.max(0) as u32;
+            n.length = len2.clamp(0, i64::from(u32::MAX)) as u32;
             n
         })
         .collect()
@@ -324,7 +413,7 @@ mod tests {
 
     /// A template of (pos, len) rows with neutral levels at `ppq`.
     fn tpl(rows: &[(u32, u32)], ppq: u32) -> Pattern {
-        let mut p = Template::default().0;
+        let mut p = default_score();
         let base = p.rows[0];
         p.rows = rows.iter().map(|&(pos, len)| Row { pos, len, ..base }).collect();
         p.ppq = ppq;
@@ -343,7 +432,7 @@ mod tests {
     /// §3, §5: Reset's settings on the Default template (Start 50 %, Duration 50 %, Quantize end time, 0:18).
     #[test]
     fn reset_matches_fl() {
-        let got = run(notes(&QN), &Template::default().0, 96, |_| {});
+        let got = run(notes(&QN), &default_score(), 96, |_| {});
         let fl = [(3, 22), (27, 27), (49, 5), (71, 44), (98, 24), (125, 49), (196, 15), (245, 110), (306, 7), (342, 65), (390, 12), (414, 42)];
         assert_eq!(got, fl);
     }
@@ -351,7 +440,7 @@ mod tests {
     /// §5: Leave end time keeps the end, at least a 24th of a beat; Quantize duration takes the template's length.
     #[test]
     fn duration_modes_match_fl() {
-        let d = Template::default().0;
+        let d = default_score();
         let leave_end = run(notes(&QN), &d, 96, |s| (s.start, s.mode) = (1.0, Mode::LeaveEnd));
         assert_eq!(leave_end, [(0, 25), (24, 36), (48, 12), (72, 38), (96, 28), (120, 60), (192, 15), (240, 110), (312, 4), (336, 71), (384, 13), (408, 48)]);
         let q_dur = run(notes(&QN), &d, 96, |s| (s.start, s.dur, s.mode) = (1.0, 1.0, Mode::QuantizeDuration));
@@ -367,7 +456,7 @@ mod tests {
     /// §3: only notes nearer than Sensitivity move; at its least (0:06) most stay.
     #[test]
     fn sensitivity_matches_fl() {
-        let got = run(notes(&QN), &Template::default().0, 96, |s| (s.start, s.sens) = (1.0, SENS_MIN));
+        let got = run(notes(&QN), &default_score(), 96, |s| (s.start, s.sens) = (1.0, SENS_MIN));
         assert_eq!(got, [(0, 25), (30, 30), (48, 12), (72, 38), (96, 26), (130, 50), (200, 7), (250, 100), (301, 12), (347, 60), (395, 4), (420, 36)]);
         assert_eq!(Settings::default().sens_text(96), "0:18");
         assert_eq!(Settings::default().sens_ticks(192), 36.0);
@@ -384,7 +473,7 @@ mod tests {
     /// §3: on a tie the earlier template note wins.
     #[test]
     fn ties_go_to_the_earlier() {
-        let got = run(notes(&[(0, 36), (96, 60), (200, 16), (300, 2), (420, 1)]), &Template::default().0, 96, |s| (s.start, s.dur) = (1.0, 1.0));
+        let got = run(notes(&[(0, 36), (96, 60), (200, 16), (300, 2), (420, 1)]), &default_score(), 96, |s| (s.start, s.dur) = (1.0, 1.0));
         assert_eq!(got, [(0, 24), (96, 48), (192, 24), (288, 24), (408, 24)]);
     }
 
@@ -455,7 +544,7 @@ mod tests {
         let go = |i: usize| {
             let set = Settings { start: 1.0, dur: 1.0, sens: SENS_MAX, mode: Mode::QuantizeDuration, ..Settings::default() };
             let ns = probes.iter().map(|&p| note(p, 10)).collect();
-            quantize(ns, &Template::snap(i).0, &set, 96).iter().map(|n| (n.position, n.length)).collect::<Vec<_>>()
+            in_pattern(ns, &Template::Snap(i), &set, &Project { ppq: 96, ..Project::default() }, 1).iter().map(|n| (n.position, n.length)).collect::<Vec<_>>()
         };
         let starts = |i: usize| go(i).iter().map(|n| n.0).collect::<Vec<_>>();
         assert_eq!(starts(5), [0, 16, 16, 32, 32, 48, 64, 96, 128, 192, 256, 304, 352, 400, 416], "Sixth-beat");
@@ -466,14 +555,42 @@ mod tests {
         assert!(go(3).iter().all(|n| n.1 == 12));
     }
 
+    #[test]
+    fn snap_fractional_ticks_and_meter_boundary_lengths() {
+        // A third of 97 ticks rounds to alternating lengths. A marker can end a grid cell partway through it.
+        let regions = [(0, 388, (4, 4)), (69, 485, (5, 4))];
+        let hit = |x| {
+            let hit = grid_nearest(x, Grid::Beat(3), 97, &regions);
+            (hit.at, hit.length)
+        };
+        assert_eq!(hit(31), (32, 33));
+        assert_eq!(hit(61), (65, 4));
+        assert_eq!(hit(67), (65, 4), "ties go to the earlier tick");
+        assert_eq!(hit(68), (69, 32));
+        assert_eq!(hit(69), (69, 32));
+
+        // Several subdivisions of a short beat can land on one tick. Every tick is then a valid start.
+        let hit = grid_nearest(100, Grid::Step(4), 4, &[(0, 12, (6, 8))]);
+        assert_eq!((hit.at, hit.length), (100, 1));
+
+        let compound = [(0, 288, (6, 8)), (335, 480, (5, 4))];
+        let hit = |x, grid| {
+            let hit = grid_nearest(x, grid, 96, &compound);
+            (hit.at, hit.length)
+        };
+        assert_eq!(hit(142, Grid::Beat(1)), (144, 48));
+        assert_eq!(hit(13, Grid::Step(1)), (24, 24));
+        assert_eq!(hit(338, Grid::Beat(1)), (335, 96));
+    }
+
     /// §2: the menu ends with the Snap grids; a missing folder still gives the built-in Default.
     #[test]
     fn template_menu_without_fl() {
-        let items = template_menu(&Template::default().0, Path::new("/nonexistent"));
+        let items = template_menu(&Template::default(), Path::new("/nonexistent"));
         let labels: Vec<_> = items.iter().map(|i| i.label.as_ref()).collect();
         assert_eq!(labels, ["Default", "Snap", "Bar", "Beat", "Half-beat", "Half-step", "Quarter-step", "Sixth-beat", "Step", "Third-beat"]);
         assert!(items[0].mark == Mark::Radio(true) && items[3].mark == Mark::Radio(false));
-        let beat = template_menu(&Template::snap(1).0, Path::new("/nonexistent"));
+        let beat = template_menu(&Template::Snap(1), Path::new("/nonexistent"));
         assert!(beat[3].mark == Mark::Radio(true) && beat[0].mark == Mark::Radio(false));
     }
 

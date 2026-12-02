@@ -690,8 +690,8 @@ fn run(s: &mut State, step: Option<&'static str>) -> bool {
             )
         }
         Tool::Quantize => {
-            let (set, tpl, ppq) = (d.quant, d.quant_tpl.clone(), u32::from(s.session.project.ppq.max(4)));
-            crate::piano_tools::apply_as(s, |_, ns| quantize::quantize(ns, &tpl.0, &set, ppq), step)
+            let (set, tpl) = (d.quant, d.quant_tpl.clone());
+            crate::piano_tools::apply_as(s, |s, ns| quantize::in_pattern(ns, &tpl, &set, &s.session.project, s.pattern()), step)
         }
         // The new groups skip the numbers in use (piano-chop.md §6).
         Tool::Chop => {
@@ -1147,10 +1147,10 @@ pub fn quant_cmd(s: &mut State, c: quantize::QCmd) -> Option<String> {
     match c {
         quantize::QCmd::Template(None) => s.piano_dlg.quant_tpl = quantize::Template::default(),
         quantize::QCmd::Template(Some(p)) => match crate::arpeggiate::load(&p) {
-            Ok(pat) => s.piano_dlg.quant_tpl = quantize::Template(pat),
+            Ok(pat) => s.piano_dlg.quant_tpl = quantize::Template::Score(pat),
             Err(e) => msg = Some(format!("Quantizer: {e}")),
         },
-        quantize::QCmd::Snap(i) => s.piano_dlg.quant_tpl = quantize::Template::snap(usize::from(i)),
+        quantize::QCmd::Snap(i) => s.piano_dlg.quant_tpl = quantize::Template::Snap(usize::from(i)),
         quantize::QCmd::Mode(m) => s.piano_dlg.quant.mode = m,
     }
     preview(s);

@@ -75,7 +75,7 @@ pub fn folder() -> PathBuf {
 
 /// The ▸ menu (§1): the folder as Quantize lists its templates, the current pattern ticked.
 pub fn pattern_menu(cur: &Pattern, root: &Path) -> Vec<PItem> {
-    let mut items = crate::quantize::score_items(cur, root, Cmd::ChopPattern);
+    let mut items = crate::quantize::score_items(&cur.name, root, Cmd::ChopPattern);
     crate::quantize::columns(&mut items);
     items
 }

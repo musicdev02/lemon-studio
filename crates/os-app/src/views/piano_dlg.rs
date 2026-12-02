@@ -380,7 +380,7 @@ fn quant(ui: &mut Ui, s: &State, x0: f32, y0: f32) {
             ui.c.fill_rect(r.inset(1.0), panel);
         }
     }
-    score_box(ui, x0, y0, "Template", 70.0, &d.quant_tpl.0.name, ["Load a quantize template", "Pick a template"]);
+    score_box(ui, x0, y0, "Template", 70.0, d.quant_tpl.name(), ["Load a quantize template", "Pick a template"]);
 
     // Strength: Start time, Sensitivity, Duration and its mode box.
     label(ui, lf, x0 + 12.0, y0 + 73.0, -1, t.text, "Strength");

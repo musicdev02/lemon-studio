@@ -3832,7 +3832,7 @@ impl App {
                     Act::TrashMenu => dlg::trash_menu(&s.piano_dlg.claw),
                     Act::ShapeMenu => dlg::shape_menu(&s.piano_dlg.lfo),
                     Act::TemplateMenu if s.piano_dlg.tool == dlg::Tool::Chop => crate::chop::pattern_menu(&s.piano_dlg.chop_pat.0, &crate::chop::folder()),
-                    Act::TemplateMenu => crate::quantize::template_menu(&s.piano_dlg.quant_tpl.0, &crate::quantize::folder()),
+                    Act::TemplateMenu => crate::quantize::template_menu(&s.piano_dlg.quant_tpl, &crate::quantize::folder()),
                     Act::DurMenu => crate::quantize::mode_menu(&s.piano_dlg.quant),
                     Act::GateMenu => dlg::gate_menu(&s.piano_dlg.articulation),
                     Act::RiffStyle | Act::RiffBars | Act::RiffOctave => dlg::riff_menu(s.piano_dlg.riff, a),
@@ -3842,7 +3842,7 @@ impl App {
             }
             Act::TemplateFolder => {
                 let chop = s.piano_dlg.tool == dlg::Tool::Chop;
-                let (cur, home) = if chop { (&s.piano_dlg.chop_pat.0, crate::chop::folder()) } else { (&s.piano_dlg.quant_tpl.0, crate::quantize::folder()) };
+                let (cur, home) = if chop { (&s.piano_dlg.chop_pat.0, crate::chop::folder()) } else { (&s.piano_dlg.quant_tpl, crate::quantize::folder()) };
                 let dir = cur.path.as_ref().and_then(|p| p.parent().map(std::path::Path::to_path_buf)).unwrap_or(home);
                 let (title, key, then) = if chop { ("Load chopping pattern", "chopper", crate::dialog::Then::ChopPattern) } else { ("Load quantize template", "quantizer", crate::dialog::Then::QuantTemplate) };
                 let dlg = crate::filedlg::FileDlg::new(crate::filedlg::Mode::Open, title, key, then).filter("Score", &["fsc"]).start(Some(&dir));
@@ -17345,6 +17345,104 @@ mod tests {
     }
 
     #[test]
+    fn piano_quantize_snap_uses_pattern_meter_and_preserves_legacy_scores() {
+        use crate::piano_dlg::{Act, Tool as Dialog};
+        use crate::piano_tools::NCmd;
+        use crate::playlist::Cmd;
+        use crate::quantize::{Mode, QCmd};
+        use os_model::TimeMarker;
+
+        let (mut app, mut canvas) = piano_with_note(100);
+        let (pattern, ch) = (app.state.pattern(), piano::channel(&app.state).unwrap());
+        assert_eq!(app.state.session.project.ppq, 96);
+        let sig = |position, numerator, denominator| TimeMarker {
+            kind: TimeMarker::SIGNATURE, numerator, denominator, ..TimeMarker::new(position, "Meter")
+        };
+        let data = piano::pattern_mut(&mut app.state.session);
+        data.markers = vec![sig(0, 6, 8), sig(336, 5, 4)];
+        let mut note = Note {
+            key: 60, length: 19, velocity: 100, release: 37, pan: 81, fine_pitch: 133,
+            ..Note::step(ch, 279)
+        };
+        note.set_colour(6);
+        note.set_porta(true);
+        data.notes = vec![
+            note, Note { position: 329, key: 64, ..note },
+            Note { position: 374, key: 67, ..note }, Note::step(ch, 500),
+        ];
+        crate::history::settle(&mut app.state.session);
+        app.mark_saved();
+        app.state.piano.select(pattern, ch, vec![0, 1, 2]);
+
+        let choose = |app: &mut App, canvas: &mut Canvas, button, entry| {
+            frame(app, canvas, None);
+            let button = hit_rect(app, &button);
+            click(app, canvas, button);
+            let popup = app.state.playlist.popup.as_ref().unwrap();
+            let index = popup.items.iter().position(|item| item.cmd == entry).unwrap();
+            let item = hit_rect(app, &Action::PlPopup(index));
+            click(app, canvas, item);
+        };
+        let open = |app: &mut App, canvas: &mut Canvas| choose(
+            app, canvas, Action::PianoToolsMenu, Cmd::Piano(NCmd::Dialog(Dialog::Quantize)),
+        );
+        let rows = |app: &App| piano::notes(&app.state.session).iter().map(|n| (*n, n.id.0)).collect::<Vec<_>>();
+        let original = rows(&app);
+        let history = app.state.session.history.done;
+        open(&mut app, &mut canvas);
+        choose(&mut app, &mut canvas, Action::PianoDlg(Act::DurMenu), Cmd::Quant(QCmd::Mode(Mode::LeaveDuration)));
+        choose(&mut app, &mut canvas, Action::PianoDlg(Act::TemplateMenu), Cmd::Quant(QCmd::Snap(0)));
+        let mut snapped = original.clone();
+        snapped[0].0.position = 283;
+        snapped[1].0.position = 332;
+        assert_eq!(rows(&app), snapped);
+        assert_eq!(app.state.session.history.done, history);
+        assert!(!app.unsaved());
+        app.act(Action::CloseWin(Win::PianoDlg));
+        assert_eq!(rows(&app), original);
+
+        open(&mut app, &mut canvas);
+        choose(&mut app, &mut canvas, Action::PianoDlg(Act::DurMenu), Cmd::Quant(QCmd::Mode(Mode::LeaveDuration)));
+        choose(&mut app, &mut canvas, Action::PianoDlg(Act::TemplateMenu), Cmd::Quant(QCmd::Snap(0)));
+        frame(&mut app, &mut canvas, None);
+        let accept = hit_rect(&app, &Action::PianoDlg(Act::Accept));
+        click(&mut app, &mut canvas, accept);
+        assert_eq!(rows(&app), snapped);
+        assert_eq!(app.state.session.history.done, history + 1);
+        app.undo_key(false);
+        assert_eq!(rows(&app), original);
+
+        let path = std::env::temp_dir().join(format!("lemon-meter-legacy-{}.fsc", std::process::id()));
+        let mut row = [0u8; 20];
+        (row[0], row[8], row[12], row[13], row[16], row[17], row[18], row[19]) =
+            (82, 14, 60, 120, 64, 80, 128, 128);
+        let mut events = vec![199, 6];
+        events.extend_from_slice(b"4.5.2\0");
+        events.extend_from_slice(&[65, 0, 0, 224, row.len() as u8]);
+        events.extend_from_slice(&row);
+        let mut file = b"FLhd".to_vec();
+        file.extend_from_slice(&6u32.to_le_bytes());
+        file.extend_from_slice(&[0, 0, 1, 0, 96, 0]);
+        file.extend_from_slice(b"FLdt");
+        file.extend_from_slice(&(events.len() as u32).to_le_bytes());
+        file.extend_from_slice(&events);
+        std::fs::write(&path, file).unwrap();
+
+        app.state.piano.select(pattern, ch, vec![0, 1, 2]);
+        open(&mut app, &mut canvas);
+        app.quant_command(QCmd::Template(Some(path.clone())));
+        std::fs::remove_file(path).unwrap();
+        let mut groove = original.clone();
+        groove[0].0.position = 277;
+        groove[0].0.velocity = 80;
+        groove[2].0.position = 372;
+        groove[2].0.velocity = 80;
+        assert_eq!(rows(&app), groove, "the imported 96-tick score cycles across the pattern's meter changes");
+        app.act(Action::CloseWin(Win::PianoDlg));
+        assert_eq!(rows(&app), original);
+    }
+
+    #[test]
     fn piano_articulate_previews_gates_and_undoes_after_accept() {
         use crate::piano_dlg::{Act, Tool as Dialog};
         use crate::piano_tools::NCmd;
@@ -20935,14 +21033,14 @@ mod tests {
             assert!(pop.items.iter().any(|i| i.label == "Default" && i.mark == crate::playlist::Mark::Radio(true)), "Default ticked");
             assert!(matches!(pop.items.last().map(|i| &i.cmd), Some(Cmd::Quant(QCmd::Snap(7)))), "the Snap grids last");
             crate::playlist::run(&mut app, Cmd::Quant(QCmd::Snap(1)));
-            assert_eq!(app.state.piano_dlg.quant_tpl.0.name, "Beat");
+            assert_eq!(app.state.piano_dlg.quant_tpl.name(), "Beat");
             frame(&mut app, &mut c, None);
             click(&mut app, Action::PianoDlg(DAct::Accept));
             assert!(!app.state.shown(Win::PianoDlg));
             assert!(piano::undo(&mut app.state));
             assert_eq!(mine(&app), before, "one undo step");
             key(&mut app, "q", false, true, false);
-            assert_eq!((app.state.piano_dlg.quant.mode, app.state.piano_dlg.quant_tpl.0.name.as_str()), (Mode::LeaveDuration, "Beat"), "kept");
+            assert_eq!((app.state.piano_dlg.quant.mode, app.state.piano_dlg.quant_tpl.name()), (Mode::LeaveDuration, "Beat"), "kept");
             assert_ne!(mine(&app), before);
             app.act(Action::CloseWin(Win::PianoDlg));
             assert_eq!(mine(&app), before, "× puts the notes back");
