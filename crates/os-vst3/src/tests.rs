@@ -229,7 +229,7 @@ fn component_handler_reports_gestures() {
         h.get().restart_component(LATENCY_CHANGED);
     }
     assert_eq!(
-        *shared.events.lock().unwrap(),
+        shared.take_param_events(),
         vec![os_host::ParamEvent::Begin(7), os_host::ParamEvent::Value(7, 0.5), os_host::ParamEvent::Value(7, 0.75), os_host::ParamEvent::End(7)]
     );
     assert_eq!(*shared.to_processor.lock().unwrap(), vec![(7, 0.75)], "the processor gets the newest value once");
@@ -785,6 +785,41 @@ mod separate {
         (left, right) = ones(64);
         stopped.process_fx(48_000, &mut left, &mut right);
         assert!(left.iter().chain(&right).all(|&sample| sample == 0.5));
+    }
+
+    #[test]
+    fn closing_a_native_editor_finishes_its_open_gesture_once() {
+        let module = if let Some(path) = std::env::var_os("OS_VST3_EDITOR_GESTURE_FIXTURE") {
+            Module::load(Path::new(&path)).unwrap()
+        } else {
+            let probe = Arc::new(Probe::default());
+            probe.editor_gesture.store(true, Ordering::Release);
+            test_module(&probe)
+        };
+        let mut plugin = Plugin::new(&module, &module.plugins()[0].id).unwrap();
+        assert!(plugin.activate(48_000));
+        let parent = std::ptr::dangling_mut::<u8>().cast();
+
+        assert_eq!(plugin.open_editor(parent, 1.0).unwrap(), (200, 100));
+        let begin = plugin.take_param_events();
+        assert_eq!(begin, [Begin(GAIN), Value(GAIN, 0.75)]);
+        let (mut left, mut right) = ones(64);
+        plugin.process_fx(48_000, &mut left, &mut right);
+        assert_eq!((left[0], right[63]), (1.5, 1.5));
+        plugin.close_editor();
+        let closed = plugin.take_param_events();
+        eprintln!("native VST3 editor gesture {begin:?}, events after removing the view {closed:?}");
+        assert_eq!(closed, [End(GAIN)]);
+
+        // On this reopen the plug-in sends its own End from removed. Keep exactly one End in order.
+        assert_eq!(plugin.open_editor(parent, 1.0).unwrap(), (200, 100));
+        plugin.close_editor();
+        assert_eq!(plugin.take_param_events(), [Begin(GAIN), Value(GAIN, 0.25), End(GAIN)]);
+        plugin.close_editor();
+        assert!(plugin.take_param_events().is_empty());
+        (left, right) = ones(64);
+        plugin.process_fx(48_000, &mut left, &mut right);
+        assert_eq!((left[0], right[63]), (0.5, 0.5));
     }
 
     #[test]
