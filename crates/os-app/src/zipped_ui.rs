@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -67,7 +68,8 @@ fn prepare(app: &mut App, zip: &Path) -> Result<(Vec<u8>, Pack), String> {
     let mut pack = Pack { project, ..Default::default() };
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let temp = std::env::temp_dir().join(format!("lemon-zip-{}-{nanos}.{ext}", std::process::id()));
-    let saved = app.save_copy_with(temp.clone(), &mut |p| pack.gather(&crate::settings_file::store(), p));
+    let settings = app.state.session.settings.clone();
+    let saved = app.save_copy_with(temp.clone(), &mut |p| pack.gather(&settings, p));
     let bytes = std::fs::read(&temp);
     let _ = std::fs::remove_file(&temp);
     match saved {
@@ -158,48 +160,74 @@ mod tests {
         d
     }
 
-    /// Export, then open the zip: every sample is in it, the project is unchanged, and the unzipped project finds its
-    /// samples beside it, a renamed one too.
+    /// Two equal-length samples of the same name keep their identities through native save and archive reopen,
+    /// including when a missing source shares that name and the original folders are still reachable.
     #[test]
     fn export_then_open() {
         let d = temp("roundtrip");
-        std::fs::create_dir_all(d.join("one")).unwrap();
-        std::fs::create_dir_all(d.join("two")).unwrap();
-        let wav = crate::missing_ui::tests::wav(441);
-        std::fs::write(d.join("one/Kick.wav"), &wav).unwrap();
-        std::fs::write(d.join("two/Kick.wav"), &wav[..wav.len() - 2]).unwrap();
+        let sources = ["one/Kick.wav", "two/Kick.wav", "missing/Kick.wav"].map(|p| d.join(p));
+        for (i, file) in sources.iter().enumerate() {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let wave = vec![0.2 * (i + 1) as f32; 882];
+            os_engine::wav::write_f32_stereo(&mut File::create(file).unwrap(), 44_100, &wave).unwrap();
+        }
+        let [first, second, _] = sources.each_ref().map(|p| std::fs::read(p).unwrap());
+        assert_eq!(first.len(), second.len());
+        assert_ne!(first, second);
+        std::fs::write(d.join("one/Kick_2.wav"), &second).unwrap();
+        std::fs::write(d.join("two/Kick_3.wav"), &first).unwrap();
         let mut app = App::new(None);
-        app.state.session.project = crate::locked::Locked::new(crate::projects::default_project(&crate::settings_file::store()));
-        let rows: Vec<usize> = (0..4).map(|_| crate::projects::add_channel(app.state.session.project.get_mut())).collect();
-        let one = d.join("one/Kick.wav").to_string_lossy().into_owned();
-        let two = d.join("two/Kick.wav").to_string_lossy().into_owned();
-        app.state.session.project.get_mut().channels[rows[0]].sample_path = Some(one.clone());
-        app.state.session.project.get_mut().channels[rows[1]].sample_path = Some(two.clone());
-        app.state.session.project.get_mut().channels[rows[2]].sample_path = Some(one.clone());
-        app.state.session.project.get_mut().channels[rows[3]].sample_path = Some(d.join("Gone.wav").to_string_lossy().into_owned());
+        let settings = app.state.session.settings.clone();
+        app.state.session.project = crate::locked::Locked::new(crate::projects::empty_project(&settings));
         app.state.session.file = None;
-        app.save_to(d.join("Song.flp"));
+        let mut rows = Vec::new();
+        for (i, p) in sources.iter().enumerate() {
+            rows.push(app.state.session.project.channels.len());
+            crate::control::command::Command::AddAudioClip {
+                path: p.to_string_lossy().into_owned(), track: 1, position: i as u32 * 96, mixer: None,
+            }.apply(&mut app.state.session).unwrap();
+        }
+        std::fs::remove_file(&sources[2]).unwrap();
+        let native = d.join("Song.lemon");
+        app.save_to(native.clone());
+        let unknown = os_flp::Chunk { tag: os_flp::Tag(*b"Xtra"), body: os_flp::ChunkBody::Raw(vec![11, 22, 33]) };
+        app.state.session.file.as_mut().unwrap().chunks.push(unknown.clone());
+        app.save_to(native.clone());
+        let native_bytes = std::fs::read(&native).unwrap();
+        let original = os_flp::FlpFile::parse(&native_bytes).unwrap();
+        assert!(original.chunks.contains(&unknown));
+        let saved = os_flp::project::load(&original).unwrap();
+        assert_eq!(saved.arrangements[0].clips.len(), 3);
+        for (&row, source) in rows.iter().zip(&sources) {
+            assert_eq!(saved.channels[row].sample_path.as_deref(), source.to_str());
+        }
         let before = app.state.session.project.clone();
         let zip = d.join("out").join("Song.zip");
         std::fs::create_dir_all(d.join("out")).unwrap();
         let (flp, pack) = prepare(&mut app, &zip).unwrap();
         assert_eq!(app.state.session.project, before, "the project is not changed");
-        assert_eq!(app.state.session.path.as_deref(), Some(d.join("Song.flp").as_path()));
-        assert_eq!(pack.missing, vec!["Gone.wav".to_string()]);
+        assert_eq!(app.state.session.path.as_deref(), Some(native.as_path()));
+        assert_eq!(std::fs::read(&native).unwrap(), native_bytes);
+        assert_eq!(pack.missing, vec!["Kick.wav".to_string()]);
+        let archived = os_flp::FlpFile::parse(&flp).unwrap();
+        assert!(archived.chunks.contains(&unknown));
+        let archived = os_flp::project::load(&archived).unwrap();
+        assert_eq!(archived.channels[rows[0]].sample_path.as_deref(), Some("./Kick_2.wav"));
+        assert_eq!(archived.channels[rows[1]].sample_path.as_deref(), Some("./Kick_3.wav"));
+        assert_eq!(archived.channels[rows[2]].sample_path.as_deref(), sources[2].to_str());
         let (done, total) = (AtomicU64::new(0), AtomicU64::new(0));
         write_zip(&zip, &flp, &pack, &done, &total).unwrap();
-        assert_eq!(names(&zip), vec!["Song.lemon", "Kick.wav", "Kick_2.wav"], "the project goes in as a .lemon file");
+        assert_eq!(names(&zip), vec!["Song.lemon", "Kick_2.wav", "Kick_3.wav"]);
         assert!(!d.join("out").join("Song.zip.part").exists());
-        // On another computer: the original folders are gone.
-        std::fs::remove_dir_all(d.join("one")).unwrap();
-        std::fs::remove_dir_all(d.join("two")).unwrap();
         let project = unzip(&zip, None, &done, &total).unwrap();
         app.open(project);
-        let resolved = |row: usize| crate::plugins::resolve_sample(&crate::settings_file::store(), app.state.session.project.channels[row].sample_path.as_deref().unwrap());
+        let resolved = |row: usize| PathBuf::from(crate::plugins::resolve_sample(&settings, app.state.session.project.channels[row].sample_path.as_deref().unwrap()));
         let unzipped = d.join("out").join("Song");
-        assert_eq!(resolved(rows[0]), unzipped.join("Kick.wav").to_string_lossy());
-        assert_eq!(resolved(rows[1]), unzipped.join("Kick_2.wav").to_string_lossy());
-        assert_eq!(resolved(rows[2]), unzipped.join("Kick.wav").to_string_lossy());
+        assert_eq!(resolved(rows[0]), unzipped.join("Kick_2.wav"));
+        assert_eq!(resolved(rows[1]), unzipped.join("Kick_3.wav"));
+        assert_eq!(std::fs::read(resolved(rows[0])).unwrap(), first);
+        assert_eq!(std::fs::read(resolved(rows[1])).unwrap(), second);
+        assert_eq!(crate::missing_ui::missing_samples(&app.state), [(rows[2], sources[2].to_string_lossy().into_owned())]);
         os_engine::sample::set_search_folders(Vec::new());
         let _ = std::fs::remove_dir_all(&d);
     }

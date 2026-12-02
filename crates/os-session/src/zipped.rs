@@ -1,10 +1,11 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
 //! Zipped projects: a project file and its samples in one .zip, as FL's zipped loop packages are (the project file and
 //! the samples side by side at the top of the zip). Opening a .zip unzips it into a folder beside it, then opens its
-//! project file: the samples are found by name in the project's folder (`crate::missing`). FILE > Export zipped
+//! project file with sample paths relative to that folder. FILE > Export zipped
 //! project... writes the project and every sample it uses into a .zip. Both run on a thread of their own behind a
 //! progress panel.
 //!
@@ -84,7 +85,7 @@ fn unzip_with_limits(
         if f.is_dir() {
             continue;
         }
-        if let Some(rel) = f.enclosed_name() {
+        if let Some(rel) = f.enclosed_name().filter(|p| p.components().all(|c| matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir))) {
             let size = f.size();
             declared_total = declared_total.checked_add(size).ok_or_else(|| "the zip is too large to unzip".to_string())?;
             if declared_total > max_bytes {
@@ -100,11 +101,12 @@ fn unzip_with_limits(
         .map(|e| e.1.clone())
         .ok_or_else(|| "it holds no FLP project".to_string())?;
     total.store(declared_total, Ordering::Relaxed);
-    let stem = zip.file_stem().map_or_else(|| "Project".to_string(), |s| s.to_string_lossy().into_owned());
+    let name = zip.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+    let stem = if portable_name(name) { name } else { "Project" };
     let beside = zip.parent().map(|d| if d.as_os_str().is_empty() { Path::new(".") } else { d });
     let mut first_error = None;
     for base in beside.into_iter().chain(fallback) {
-        let Some(dest) = folder_for(base, &stem, &entries, &project) else { continue };
+        let Some(dest) = folder_for(&mut a, base, stem, &entries, &project) else { continue };
         done.store(0, Ordering::Relaxed);
         match unzip_into(&mut a, &entries, &dest, done, max_bytes) {
             Ok(()) => return Ok(dest.join(&project)),
@@ -117,19 +119,45 @@ fn unzip_with_limits(
 }
 
 /// The folder under `base` the zip goes into: `<stem>`, else `<stem> (2)` and on. One that exists is used again when
-/// it is this zip unzipped before (it has the project file, and no file of the zip's with another size).
-fn folder_for(base: &Path, stem: &str, entries: &[Entry], project: &Path) -> Option<PathBuf> {
+/// it has this project and all its existing files match the archive byte for byte.
+fn folder_for<R: Read + io::Seek>(archive: &mut zip::ZipArchive<R>, base: &Path, stem: &str, entries: &[Entry], project: &Path) -> Option<PathBuf> {
     (1..100).map(|n| if n == 1 { base.join(stem) } else { base.join(format!("{stem} ({n})")) }).find(|d| {
-        if !d.exists() {
-            return true;
+        match std::fs::symlink_metadata(d) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return true,
+            Ok(m) if m.is_dir() => {}
+            _ => return false,
         }
-        let same = |rel: &Path, size: u64| std::fs::metadata(d.join(rel)).is_ok_and(|m| m.is_file() && m.len() == size);
-        let unzipped = entries.iter().any(|e| e.1 == project && same(&e.1, e.2));
-        unzipped && entries.iter().all(|(_, rel, size)| !d.join(rel).exists() || same(rel, *size))
+        entries.iter().all(|entry| {
+            let Some(out) = destination(d, &entry.1) else { return false };
+            match std::fs::symlink_metadata(&out) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => entry.1 != project,
+                Ok(m) if m.is_file() && m.len() == entry.2 => same_entry(archive, entry.0, &out),
+                _ => false,
+            }
+        })
     })
 }
 
-/// Writes the zip's files into `dest`; a file already there with the same size is kept. Each file is written beside
+/// Archive components are relative. An existing symlink in the destination may point outside it.
+fn destination(dest: &Path, rel: &Path) -> Option<PathBuf> {
+    let mut path = dest.to_path_buf();
+    for part in rel.components() {
+        path.push(part.as_os_str());
+        match std::fs::symlink_metadata(&path) {
+            Ok(m) if m.file_type().is_symlink() => return None,
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return None,
+            _ => {}
+        }
+    }
+    Some(path)
+}
+
+fn same_entry<R: Read + io::Seek>(archive: &mut zip::ZipArchive<R>, index: usize, path: &Path) -> bool {
+    let (Ok(entry), Ok(existing)) = (archive.by_index(index), File::open(path)) else { return false };
+    crate::data_folder::same_contents(entry, existing).unwrap_or(false)
+}
+
+/// Writes the zip's files into `dest`; a file already there with the same contents is kept. Each file is written beside
 /// its place, then moved in, so a stopped unzip leaves no part file under a real name.
 fn unzip_into<R: Read + io::Seek>(
     a: &mut zip::ZipArchive<R>,
@@ -142,25 +170,24 @@ fn unzip_into<R: Read + io::Seek>(
     std::fs::create_dir_all(dest).map_err(|e| err(dest, &e))?;
     let mut extracted: u64 = 0;
     for (i, rel, size) in entries {
-        let out = dest.join(rel);
-        if std::fs::metadata(&out).is_ok_and(|m| m.is_file() && m.len() == *size) {
-            extracted = extracted.checked_add(*size).ok_or_else(|| err(&out, &"unzipped data exceeds size limit"))?;
-            if extracted > max_bytes {
-                return Err(err(&out, &"unzipped data exceeds size limit"));
+        let out = destination(dest, rel).ok_or_else(|| err(rel, &"unsafe extraction destination"))?;
+        if let Ok(m) = std::fs::symlink_metadata(&out) {
+            if !m.is_file() || m.len() != *size || !same_entry(a, *i, &out) {
+                return Err(err(&out, &"a different file already exists"));
             }
+            extracted = extracted.checked_add(*size).filter(|n| *n <= max_bytes)
+                .ok_or_else(|| err(&out, &"unzipped data exceeds size limit"))?;
             done.fetch_add(*size, Ordering::Relaxed);
             continue;
         }
         if let Some(d) = out.parent() {
             std::fs::create_dir_all(d).map_err(|e| err(d, &e))?;
         }
-        let mut part = out.clone().into_os_string();
-        part.push(".part");
-        let part = PathBuf::from(part);
+        let part = crate::replace_file::beside(&out);
         let remaining = max_bytes.saturating_sub(extracted);
         let mut f = a.by_index(*i).map_err(|e| err(rel, &e))?;
-        let written = File::create(&part)
-            .and_then(|w| copy_limited(&mut f, io::BufWriter::new(w), done, remaining))
+        let part_file = File::create_new(&part).map_err(|e| err(&part, &e))?;
+        let written = copy_limited(&mut f, io::BufWriter::new(part_file), done, remaining)
             .and_then(|n| std::fs::rename(&part, &out).map(|()| n));
         match written {
             Ok(n) => extracted = extracted.saturating_add(n),
@@ -226,16 +253,20 @@ pub struct Pack {
 }
 
 impl Pack {
-    /// Takes the samples of the project being written; a sample renamed in the zip (two files of one name) gets that
-    /// name in the project file too, so it is found by name once unzipped.
+    /// The archived model uses paths relative to itself; the normal project keeps its original paths. Reserve the
+    /// names of missing sources so opening the archive cannot replace a missing source with a packaged namesake.
     pub fn gather(&mut self, st: &crate::settings_file::SettingsStore, p: &mut os_model::Project) {
-        for ch in &mut p.channels {
-            let Some(stored) = ch.sample_path.clone().filter(|s| !s.trim().is_empty()) else { continue };
-            let real = PathBuf::from(crate::plugins::resolve_sample(st, &stored));
-            if !real.is_file() {
-                self.missing.push(file_name(&stored).to_string());
-                continue;
+        let mut available = Vec::new();
+        for (row, ch) in p.channels.iter().enumerate() {
+            let Some(stored) = ch.sample_path.as_deref().filter(|s| !s.trim().is_empty()) else { continue };
+            let real = PathBuf::from(crate::plugins::resolve_sample(st, stored));
+            if real.is_file() {
+                available.push((row, real));
+            } else {
+                self.missing.push(file_name(stored).to_string());
             }
+        }
+        for (row, real) in available {
             let name = match self.files.iter().find(|(f, _)| *f == real) {
                 Some((_, n)) => n.clone(),
                 None => {
@@ -244,16 +275,18 @@ impl Pack {
                     n
                 }
             };
-            let old = file_name(&stored);
-            if old != name {
-                ch.sample_path = Some(format!("{}{name}", &stored[..stored.len() - old.len()]));
-            }
+            p.channels[row].sample_path = Some(format!("./{name}"));
         }
     }
 
     /// `name`, else `<stem>_2.<ext>` and on, so no two files in the zip share a name (case does not count).
     fn free_name(&self, name: &str) -> String {
-        let taken = |n: &str| n.eq_ignore_ascii_case(&self.project) || self.files.iter().any(|(_, f)| f.eq_ignore_ascii_case(n));
+        let taken = |n: &str| {
+            let lower = n.to_lowercase();
+            self.project.to_lowercase() == lower
+                || self.files.iter().any(|(_, f)| f.to_lowercase() == lower)
+                || self.missing.iter().any(|f| f.to_lowercase() == lower)
+        };
         if !taken(name) {
             return name.to_string();
         }
@@ -265,10 +298,23 @@ impl Pack {
     }
 }
 
+fn portable_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or_default().to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4 && matches!(&stem.as_bytes()[..3], b"COM" | b"LPT") && matches!(stem.as_bytes()[3], b'1'..=b'9'));
+    crate::data_folder::valid_name(name) && name.trim() == name && !name.ends_with('.') && !reserved
+}
+
 /// Writes the zip: the project file, then the samples, side by side at its top. Written beside `zip`, then moved in.
 pub fn write_zip(zip: &Path, flp: &[u8], pack: &Pack, done: &AtomicU64, total: &AtomicU64) -> Result<(), String> {
     use zip::write::SimpleFileOptions;
     use zip::CompressionMethod;
+    let mut names = std::collections::HashSet::new();
+    for name in std::iter::once(&pack.project).chain(pack.files.iter().map(|(_, name)| name)) {
+        if !portable_name(name) || !names.insert(name.to_lowercase()) {
+            return Err(format!("Cannot store {name:?} as a unique portable archive filename"));
+        }
+    }
     let sizes: Vec<u64> = pack.files.iter().map(|(f, _)| std::fs::metadata(f).map_or(0, |m| m.len())).collect();
     total.store(flp.len() as u64 + sizes.iter().sum::<u64>(), Ordering::Relaxed);
     let options = |name: &str, size: u64| {
@@ -277,11 +323,10 @@ pub fn write_zip(zip: &Path, flp: &[u8], pack: &Pack, done: &AtomicU64, total: &
             .compression_method(if stored { CompressionMethod::Stored } else { CompressionMethod::Deflated })
             .large_file(size >= u64::from(u32::MAX))
     };
-    let mut part = zip.as_os_str().to_owned();
-    part.push(".part");
-    let part = PathBuf::from(part);
+    let part = crate::replace_file::beside(zip);
+    let part_file = File::create_new(&part).map_err(|e| format!("{}: {e}", part.display()))?;
     let write = || -> Result<(), String> {
-        let mut w = zip::ZipWriter::new(io::BufWriter::new(File::create(&part).map_err(|e| e.to_string())?));
+        let mut w = zip::ZipWriter::new(io::BufWriter::new(part_file));
         w.start_file(pack.project.as_str(), options(&pack.project, flp.len() as u64)).map_err(|e| e.to_string())?;
         w.write_all(flp).map_err(|e| e.to_string())?;
         done.fetch_add(flp.len() as u64, Ordering::Relaxed);
@@ -341,8 +386,10 @@ mod tests {
         assert!(!d.join("evil.txt").exists());
         assert_eq!(done.load(Ordering::Relaxed), total.load(Ordering::Relaxed));
         assert_eq!(unzip(&zip, None, &done, &total).unwrap(), project, "unzipped before: the same folder");
-        std::fs::write(d.join("Song pack/Kick.wav"), b"another kick").unwrap();
+        std::fs::write(d.join("Song pack/Kick.wav"), b"KICK").unwrap();
         assert_eq!(unzip(&zip, None, &done, &total).unwrap(), d.join("Song pack (2)").join("Song.flp"));
+        assert_eq!(std::fs::read(d.join("Song pack/Kick.wav")).unwrap(), b"KICK");
+        assert_eq!(std::fs::read(d.join("Song pack (2)/Kick.wav")).unwrap(), b"kick");
         make_zip(&d.join("empty.zip"), &[("a.wav", b"a")]);
         assert!(unzip(&d.join("empty.zip"), None, &done, &total).is_err());
         let _ = std::fs::remove_dir_all(&d);
@@ -356,6 +403,25 @@ mod tests {
         assert_eq!(p.free_name("kick.WAV"), "kick_2.WAV");
         assert_eq!(p.free_name("Song.flp"), "Song_2.flp");
         assert_eq!(p.free_name("Snare.wav"), "Snare.wav");
+    }
+
+    #[test]
+    fn export_rejects_nonportable_names_without_clobbering_a_partial_destination() {
+        let d = temp("export-name");
+        let zip = d.join("Song.zip");
+        let part = d.join("Song.zip.part");
+        let (done, total) = (AtomicU64::new(0), AtomicU64::new(0));
+        for name in ["../Song.lemon", "CON.lemon", "Song.lemon."] {
+            let pack = Pack { project: name.into(), ..Default::default() };
+            assert!(write_zip(&zip, b"song", &pack, &done, &total).is_err());
+            assert!(!part.exists());
+        }
+        std::fs::write(&part, b"already here").unwrap();
+        let pack = Pack { project: "Song.lemon".into(), ..Default::default() };
+        write_zip(&zip, b"song", &pack, &done, &total).unwrap();
+        assert_eq!(std::fs::read(&part).unwrap(), b"already here");
+        assert_eq!(names(&zip), ["Song.lemon"]);
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     /// Rejects archives with too many entries, huge declared sizes, or spoofed headers whose actual decompressed

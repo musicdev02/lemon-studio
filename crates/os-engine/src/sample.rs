@@ -767,6 +767,15 @@ impl SampleLibrary {
     /// (spec: flp/layouts.md "Older files", flp/sample-paths.md): where the path as written does not exist, each part
     /// is looked for ignoring case.
     pub fn resolve(&self, project_path: &str) -> Option<PathBuf> {
+        // Zipped projects store sample references as "./name" beside the project. Resolve those before the process's
+        // working directory or environment so the packaged sample is used on reopen.
+        if let Some(name) = project_path.strip_prefix("./").or_else(|| project_path.strip_prefix(".\\"))
+            && !name.is_empty() && !name.contains(['/', '\\']) && name != "." && name != ".."
+        {
+            let name = Path::new(name);
+            return by_name(name).or_else(|| search_folders().first().map(|folder| folder.join(name)))
+                .or_else(|| Some(PathBuf::from(project_path)));
+        }
         let rel = |rest: &str| rest.trim_start_matches(['\\', '/']).replace(['\\', '/'], std::path::MAIN_SEPARATOR_STR);
         let path = if let Some(rest) = strip_prefix_ignoring_case(project_path, FACTORY) {
             self.factory_dir.as_ref()?.join(rel(rest))

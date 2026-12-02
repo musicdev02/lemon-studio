@@ -298,6 +298,10 @@ pub fn mark_saved(ses: &mut Session, looks: &crate::lemon_state::Looks) {
 pub fn open_headless(ses: &mut Session, path: &Path) -> Result<String, String> {
     let (file, project, _) = read(path).map_err(|(e, _)| format!("Could not open {}: {e}", path.display()))?;
     open_in(ses, file, project, path.to_path_buf());
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let data = crate::data_folder::resolve(&ses.project, Some(path));
+    let samples = data.as_ref().map(|d| d.join(crate::data_folder::SAMPLES_DIR));
+    os_engine::sample::set_search_folders(std::iter::once(parent.to_path_buf()).chain(data).chain(samples).collect());
     if let Some(f) = ses.file.take() {
         crate::lemon_state::apply_session(ses, &f);
         ses.file = Some(f);

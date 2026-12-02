@@ -41,7 +41,7 @@ pub fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// The hidden file beside `target` the new bytes go into first: its name starts with a dot and does not end in the
 /// project's extension, so neither the browser nor a file dialog lists it.
-fn beside(target: &Path) -> PathBuf {
+pub(crate) fn beside(target: &Path) -> PathBuf {
     let name = target.file_name().map_or_else(|| "file".into(), |n| n.to_string_lossy().into_owned());
     let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
     target.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()))
