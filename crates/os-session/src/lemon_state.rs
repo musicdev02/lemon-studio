@@ -125,6 +125,7 @@ pub fn events_in(s: &crate::session::Session, plugins: &Plugins, looks: &Looks) 
     v.push(features(s));
     v.push(object_ids(s));
     v.push(recording_takes(s));
+    v.push(lemon::full_porta_event(&s.project));
     v
 }
 

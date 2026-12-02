@@ -47,7 +47,6 @@ pub fn chord_name(k: i32) -> String {
 pub fn works(m: M, v: &MiscVals) -> bool {
     match m {
         M::AddKey => v.sampler,
-        M::FullPorta => false,
         _ => true,
     }
 }
@@ -161,7 +160,7 @@ const KNOBS: [(M, f32, f32, f32, f32, u32, &str, f32); 19] = [
 const RADIOS: [(M, f32, f32, &str, bool); 8] = [
     (M::Porta, 209.5, 161.5, "Porta", false),
     (M::Mono, 264.5, 161.5, "Mono", false),
-    (M::FullPorta, 337.5, 162.0, "Always glide", false),
+    (M::FullPorta, 337.5, 162.0, "Full porta", false),
     (M::ArpSlide, 99.5, 281.5, "Slide", false),
     (M::PingPong, 542.0, 272.0, "Ping pong", true),
     (M::FatMode, 542.0, 292.0, "Thicken", true),
@@ -474,7 +473,6 @@ fn veil_off(c: &mut Canvas, t: &Palette, v: &MiscVals) {
         return;
     }
     let veil = t.s(0x222525).with_alpha(crate::app::OFF_VEIL);
-    c.fill_rect(rect(328.0, 410.0, 153.0, 171.0), veil);
     // The multi-touch hand, and "Add to key" on a channel that is not a sampler.
     c.fill_rect(rect(TOUCH.0 - 10.0, TOUCH.0 + 10.0, TOUCH.1 - 10.0, TOUCH.1 + 10.0), veil);
     if !v.sampler {
@@ -997,7 +995,7 @@ mod tests {
         assert_eq!(off_name(Hit::Value(M::EchoFeed), &v), None);
         assert_eq!(off_name(Hit::Value(M::TimeGate), &v), None);
         assert_eq!(off_name(Hit::Value(M::TimeShift), &v), None);
-        assert_eq!(off_name(Hit::Value(M::FullPorta), &v), Some("Always glide"));
+        assert_eq!(off_name(Hit::Value(M::FullPorta), &v), None);
         assert_eq!(off_name(Hit::ArpDir(2), &v), None);
         assert_eq!(off_name(Hit::TrackTab(true), &v), None);
         assert_eq!(off_name(Hit::Value(M::KeyModX), &v), None);

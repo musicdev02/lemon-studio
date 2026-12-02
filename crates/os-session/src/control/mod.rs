@@ -274,6 +274,7 @@ fn op_name(c: &Command) -> &'static str {
         Command::LoadSample { .. } => "load_sample",
         Command::LoadChannelState { .. } => "load_channel_state",
         Command::SetMisc { .. } => "set_misc",
+        Command::SetLayer { .. } => "set_layer",
         Command::SetStartValue { .. } => "set_start_value",
         Command::AddTrack { .. } => "add_track",
         Command::DeleteTrack { .. } => "delete_track",

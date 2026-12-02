@@ -350,6 +350,7 @@ pub enum Action {
     RackGraphArea,
     RackGraphTab(usize),
     RackFill(crate::rack::FillHit),
+    Layer(usize, crate::rack::LayerHit),
     /// Pattern name box, suggestions, swatches, delete confirmation (spec: ui/pattern-menu.md).
     Pat(crate::patterns::Hit),
     /// A message box or the file dialog (spec: ui/dialogs.md).
@@ -9015,6 +9016,7 @@ impl App {
             | Action::RackGraphArea
             | Action::RackGraphTab(_)
             | Action::RackFill(_) => {}
+            Action::Layer(row, hit) => crate::rack::layer_hit(s, row, hit, self.mouse),
             Action::WinDrag(win) => {
                 // Double-click on the title bar toggles maximized / floating (like the max button).
                 let now = crate::anim::now();
@@ -16019,18 +16021,17 @@ mod tests {
 
     /// The Misc tab's values are saved with the channel and come back on open (spec: audio/channel-misc.md
     /// "Settings", audio/voice-levels.md, audio/swing.md, audio/note-rules.md), tracking, the arpeggiator and the echo
-    /// delay included: the first save adds their events, a later one patches them. (Full portamento is not saved yet:
-    /// OpenStudio-specs REQUESTS.md #5.)
+    /// delay included: the first save adds their events, a later one patches them.
     #[test]
     fn channel_misc_save_and_reopen() {
         use crate::misc_page::M;
         let flp = std::env::temp_dir().join(format!("os_channel_misc_{}.flp", std::process::id()));
-        let reopen = |a: &mut App| {
-            a.save_to(flp.clone());
+        let reopen = |a: &mut App, path: &std::path::Path| {
+            a.save_to(path.to_owned());
             assert!(a.state.message.as_deref().is_some_and(|m| m.starts_with("Saved")), "{:?}", a.state.message);
             let mut b = App::new(None);
             b.state.session.plugins = crate::plugins::Plugins::default();
-            b.open(flp.clone());
+            b.open(path.to_owned());
             b
         };
         let mut a = App::new(None);
@@ -16085,7 +16086,7 @@ mod tests {
         }
         let want = a.state.session.project.channels[row].misc;
         assert_ne!(want, untouched);
-        let mut b = reopen(&mut a);
+        let mut b = reopen(&mut a, &flp);
         assert_eq!(b.state.session.project.channels[row].misc, want);
 
         let second = [
@@ -16113,9 +16114,52 @@ mod tests {
             crate::misc_ui::set(&mut b, row, m, v);
         }
         let want = b.state.session.project.channels[row].misc;
-        let c = reopen(&mut b);
+        let c = reopen(&mut b, &flp);
         let _ = std::fs::remove_file(&flp);
         assert_eq!(c.state.session.project.channels[row].misc, want);
+
+        let mut c = c;
+        crate::misc_ui::set(&mut c, row, M::FullPorta, 0.0);
+        let native = flp.with_extension("lemon");
+        let d = reopen(&mut c, &native);
+        assert_eq!(d.state.session.project.channels[row].misc, c.state.session.project.channels[row].misc);
+        let _ = std::fs::remove_file(native);
+    }
+
+    #[test]
+    fn layer_window_edits_routing_and_mode_and_saves_an_existing_channel() {
+        use crate::rack::{LayerHit, RBox};
+        use os_model::LayerSettings;
+        let path = std::env::temp_dir().join(format!("os_layer_edit_{}.lemon", std::process::id()));
+        let mut app = App::new(None);
+        app.state.rack.sel = [0, 1].into();
+        let row = crate::playlist::add_layer_channel(&mut app.state);
+        app.save_to(path.clone());
+        let mut reopened = App::new(None);
+        reopened.open(path.clone());
+        assert_eq!(reopened.state.session.project.channels[row].layer_children, [0, 1]);
+        reopened.open_channel_window(row);
+        reopened.state.rack.sel = [2, 3].into();
+        reopened.act(Action::Layer(row, LayerHit::SetChildren));
+        assert_eq!(reopened.state.session.project.channels[row].layer_children, [2, 3]);
+        assert!(crate::history_ui::undo(&mut reopened.state).is_some());
+        assert_eq!(reopened.state.session.project.channels[row].layer_children, [0, 1]);
+        assert!(crate::history_ui::redo(&mut reopened.state).is_some());
+        reopened.act(Action::Layer(row, LayerHit::Mode(LayerSettings::CROSSFADE)));
+        reopened.act(Action::Layer(row, LayerHit::Fade));
+        let fade = reopened.state.pat_ui.name_box.take().expect("the layer's fade entry");
+        let crate::patterns::BoxTarget::Rack(target @ RBox::LayerFade(_)) = fade.target else { panic!("layer fade entry") };
+        crate::rack::box_accept(&mut reopened.state, target, "80%");
+        reopened.state.rack.sel.clear();
+        reopened.act(Action::Layer(row, LayerHit::ShowChildren));
+        assert_eq!(reopened.state.rack.sel, [2, 3].into());
+        reopened.save_to(path.clone());
+        let mut loaded = App::new(None);
+        loaded.open(path.clone());
+        let layer = &loaded.state.session.project.channels[row];
+        assert_eq!(layer.layer_children, [2, 3]);
+        assert_eq!((layer.misc.layer.flags, layer.misc.layer.crossfade), (LayerSettings::CROSSFADE, 205));
+        let _ = std::fs::remove_file(path);
     }
 
     /// Opening, loading and saving leave no unsaved changes; an edit does; "Save new version" numbers the file.

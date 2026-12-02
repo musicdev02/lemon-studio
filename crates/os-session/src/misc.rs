@@ -305,7 +305,7 @@ impl M {
             M::TimeGate => "Note gate",
             M::TimeShift => "Note time shift",
             M::TimeSwing => "Note time swing",
-            M::FullPorta => "Always glide",
+            M::FullPorta => "Full portamento",
             M::VolMid | M::KeyMid => "Tracking middle point",
             M::VolPan | M::KeyPan => "Tracking to panning",
             M::VolModX | M::KeyModX => "Tracking to Mod A",

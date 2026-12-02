@@ -1033,7 +1033,7 @@ pub struct ChannelMisc {
     /// Truncate swing notes: a swung note keeps its end, so it gets shorter (channel event 48; the rule is Lemon
     /// Studio's design, spec: audio/swing.md "Truncate swing notes").
     pub truncate_swing: bool,
-    /// Full portamento. Not saved: where the file keeps it is an open question (OpenStudio-specs REQUESTS.md #5).
+    /// Portamento notes keep their duration through the channel gate. Saved in Lemon Studio projects.
     pub full_porta: bool,
     /// Tracking by volume (0) and by key (1) (spec: audio/channel-misc.md "Tracking").
     pub tracking: [Tracking; 2],

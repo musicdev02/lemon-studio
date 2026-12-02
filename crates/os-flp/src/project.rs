@@ -1,6 +1,7 @@
 // Copyright (C) 2026 ItsAlphaNeon
 // Copyright (C) 2026 OpenAI
 // Copyright (C) 2026 thacer13
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -878,6 +879,7 @@ pub fn load(file: &FlpFile) -> Result<Project, ProjectError> {
         }
         p.channels.push(ch);
     }
+    crate::lemon::load_full_porta(file, &mut p.channels);
     for &i in &l.links {
         let d = events[i].data().unwrap_or(&[]);
         let ch = u16::from_le_bytes([d[2], d[3]]);
@@ -3005,6 +3007,16 @@ pub fn apply(project: &Project, file: &mut FlpFile) -> Result<(), ProjectError> 
                 set_int(&mut events[i], ch.mixer_track.into());
             }
         }
+        if ch.layer_children != old.layer_children {
+            let children: Vec<_> = (loc.start + 1..=loc.end).filter(|&i| events[i].id == id::CH_LAYER_CHILD).collect();
+            for (&i, &child) in children.iter().zip(&ch.layer_children) {
+                set_int(&mut events[i], u32::from(child));
+            }
+            let at = children.last().copied().or(loc.target).map_or(loc.end, |i| i + 1);
+            let add = ch.layer_children.iter().skip(children.len()).rev().map(|&child| (at, Event::new(id::CH_LAYER_CHILD, Value::U16(child))));
+            inserts.extend(add);
+            removals.extend(children.into_iter().skip(ch.layer_children.len()));
+        }
         // Rack state (spec: flp/events/channels.md, events 15 / 32 / 145).
         if ch.rack.locked != old.rack.locked {
             match loc.locked {
@@ -4811,6 +4823,36 @@ mod tests {
         assert_eq!((l.flags, l.crossfade), (os_model::LayerSettings::CROSSFADE | os_model::LayerSettings::IN_TURN, 160));
         let plain = load(&create(&new_project()).unwrap()).unwrap();
         assert_eq!(plain.channels[0].misc.layer.flags, 0);
+    }
+
+    #[test]
+    fn an_existing_layer_can_gain_reorder_and_remove_children() {
+        let mut p = new_project();
+        let mut layer = sampler(2, "Layer", 0);
+        layer.kind = ChannelKind::Layer;
+        layer.layer_children = vec![0];
+        p.channels.push(layer);
+        let mut file = create(&p).unwrap();
+        let mut p = load(&file).unwrap();
+        for children in [vec![1, 0], vec![0, 1], vec![1], Vec::new()] {
+            p.channels[2].layer_children = children.clone();
+            apply(&p, &mut file).unwrap();
+            assert_eq!(load(&file).unwrap().channels[2].layer_children, children);
+        }
+    }
+
+    #[test]
+    fn full_portamento_override_is_native_and_backwards_compatible() {
+        let mut p = new_project();
+        p.channels[1].misc.full_porta = false;
+        let mut file = create(&p).unwrap();
+        let porta = |file: &FlpFile| load(file).unwrap().channels.iter().map(|c| c.misc.full_porta).collect::<Vec<_>>();
+        assert_eq!(porta(&file), [true, true]);
+        crate::lemon::to_lemon(&mut file, &[crate::lemon::full_porta_event(&p)]).unwrap();
+        assert_eq!(porta(&file), [true, false]);
+        p.channels[1].misc.full_porta = true;
+        crate::lemon::to_lemon(&mut file, &[crate::lemon::full_porta_event(&p)]).unwrap();
+        assert_eq!(porta(&file), [true, true]);
     }
 
     /// A Misc tab with every value away from its default (values the file's units hold exactly).

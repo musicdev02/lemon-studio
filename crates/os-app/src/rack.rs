@@ -378,6 +378,7 @@ pub enum RBox {
     Transpose,
     /// Set swing mix for selected ▸ Custom...: percent.
     SwingMix,
+    LayerFade(u32),
     /// Color selected ▸ All...: the palette, a swatch colours every selected channel.
     ColorSel,
     /// Channel button width ▸ Custom: the width in percent (Lemon Studio's design).
@@ -1265,6 +1266,44 @@ pub fn sort(app: &mut App, by: SortBy) -> Option<String> {
 // ---------------------------------------------------------------------------------------------------------
 // Name boxes
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayerHit {
+    SetChildren,
+    ShowChildren,
+    Mode(u32),
+    Fade,
+}
+
+/// Layer controls in the channel window. The public Layer Channels manual describes child selection and play modes.
+pub fn layer_hit(s: &mut State, row: usize, hit: LayerHit, mouse: (f32, f32)) {
+    crate::mixer::track_ids(s);
+    let Some(layer) = s.session.project.channels.get(row).filter(|ch| ch.kind == os_model::ChannelKind::Layer) else { return };
+    let channel = layer.id.0;
+    match hit {
+        LayerHit::SetChildren => {
+            let children = s.rack.sel.iter().filter_map(|&r| s.session.project.channels.get(r))
+                .filter(|ch| ch.kind.is_sampler() || ch.kind == os_model::ChannelKind::Plugin).map(|c| c.id.0).collect();
+            if let Some(e) = apply(s, "Set layer children", vec![Command::SetLayer { channel, children: Some(children), flags: None, crossfade: None }]) {
+                s.message = Some(e);
+            }
+        }
+        LayerHit::ShowChildren => {
+            let children: BTreeSet<_> = s.session.project.channels.iter().enumerate().filter(|(_, c)| layer.layer_children.contains(&c.index)).map(|(r, _)| r).collect();
+            if children.iter().any(|&r| !in_filter(&s.session, r)) {
+                show_filter(s, Filter::All);
+            }
+            s.rack.sel = children;
+            s.raise(Win::ChannelRack);
+        }
+        LayerHit::Mode(flags) => {
+            if let Some(e) = apply(s, "Set layer mode", vec![Command::SetLayer { channel, children: None, flags: Some(flags), crossfade: None }]) {
+                s.message = Some(e);
+            }
+        }
+        LayerHit::Fade => open_box(s, RBox::LayerFade(channel), crate::patterns::box_at_mouse(mouse)),
+    }
+}
+
 pub fn box_text(s: &State, b: RBox) -> String {
     match b {
         RBox::Channel(r) => channel_name(&s.session, r),
@@ -1272,6 +1311,8 @@ pub fn box_text(s: &State, b: RBox) -> String {
         RBox::RenameGroup(g) => groups(&s.session.project).get(g).map(|g| g.name.clone()).unwrap_or_default(),
         RBox::Transpose | RBox::ColorSel => String::new(),
         RBox::NameWidth => s.rack.name_pct.to_string(),
+        RBox::LayerFade(channel) => s.session.project.channels.iter().find(|ch| ch.id.0 == channel)
+            .map_or(String::new(), |ch| format!("{:.1}", f32::from(ch.misc.layer.crossfade as i16) * 100.0 / 256.0)),
         RBox::SwingMix => {
             let r = s.rack.sel.first().copied().unwrap_or(s.selected_channel);
             s.session.project.channels.get(r).map_or(String::new(), |c| format!("{}", (c.misc.swing * 100.0).round()))
@@ -1285,6 +1326,7 @@ pub fn box_caption(s: &State, b: RBox) -> String {
         RBox::GroupSel | RBox::NewGroup | RBox::RenameGroup(_) => "Filter group name".into(),
         RBox::Transpose => "Semitones".into(),
         RBox::SwingMix => "Swing mix (%)".into(),
+        RBox::LayerFade(_) => "Layer crossfade (%)".into(),
         RBox::NameWidth => "Channel button width (%)".into(),
         RBox::ColorSel => format!("Color of {} channel(s)", s.rack.sel.len()),
     }
@@ -1316,6 +1358,16 @@ pub fn box_accept(s: &mut State, b: RBox, text: &str) {
         RBox::SwingMix => {
             if let Ok(v) = text.trim_end_matches('%').trim().parse::<f32>() {
                 s.message = swing_selected(s, v / 100.0).or(s.message.take());
+            }
+        }
+        RBox::LayerFade(channel) => {
+            if let Ok(v) = text.trim_end_matches('%').trim().parse::<f32>() {
+                if v.is_finite() {
+                    let fade = (v.clamp(0.0, 100.0) * 256.0 / 100.0).round() as i32;
+                    if let Some(e) = apply(s, "Set layer crossfade", vec![Command::SetLayer { channel, children: None, flags: None, crossfade: Some(fade) }]) {
+                        s.message = Some(e);
+                    }
+                }
             }
         }
         // The range the dots drag gives.

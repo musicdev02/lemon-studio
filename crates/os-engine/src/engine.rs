@@ -9766,6 +9766,21 @@ mod tests {
     }
 
     #[test]
+    fn full_portamento_keeps_the_original_duration_through_the_gate() {
+        let mut porta = long_note(0, 96, 0);
+        porta.set_porta(true);
+        let mut p = project(vec![porta, long_note(120, 96, 0)], vec![]);
+        p.channels[0].misc.gate = os_model::Arpeggio::TIME_DEFAULT;
+        let durations = |p: &Project| scheduled_notes(p, PlayMode::Pattern(1)).iter().map(|n| n.1).collect::<Vec<_>>();
+        assert_eq!(durations(&p), [96, 24]);
+        p.channels[0].misc.full_porta = false;
+        assert_eq!(durations(&p), [24, 24]);
+        p.channels[0].misc.full_porta = true;
+        p.channels[0].misc.porta = true;
+        assert_eq!(durations(&p), [24, 96], "a note's porta switch inverts its channel's setting");
+    }
+
+    #[test]
     fn rack_tracking_reaches_scheduled_instrument_voices() {
         #[derive(Default)]
         struct Probe(Vec<(u8, crate::NoteLevels)>);

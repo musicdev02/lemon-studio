@@ -216,6 +216,16 @@ pub enum Command {
     },
     /// Values of the channel's Misc tab, by name (`level_pan`, `arp_dir`, `echo_feed`...), each clamped to its range.
     SetMisc { channel: u32, values: std::collections::BTreeMap<String, f32> },
+    /// Set a layer's routed children (channel ids, in playback order), mode flags or crossfade (0..=256).
+    SetLayer {
+        channel: u32,
+        #[serde(default)]
+        children: Option<Vec<u32>>,
+        #[serde(default)]
+        flags: Option<u32>,
+        #[serde(default)]
+        crossfade: Option<i32>,
+    },
 
     // ----- The mixer
     /// A new insert track at number `at` (later ones move right), else after the last one in use. The result names
@@ -1480,6 +1490,7 @@ impl Command {
             Command::LoadSample { .. } => crate::history::LOAD_SAMPLE,
             Command::LoadChannelState { .. } => "Load channel state",
             Command::SetMisc { .. } => "Channel settings",
+            Command::SetLayer { .. } => "Layer settings",
             Command::SetStartValue { .. } => crate::init::INITIALIZED,
             Command::AddTrack { .. } => "Insert mixer track",
             Command::DeleteTrack { .. } => "Delete mixer track",
@@ -1638,7 +1649,7 @@ impl Command {
             | Command::SetTimeSignature { .. }
             | Command::SetInfo { .. }
             | Command::SetProject { .. } => Taken::Settings(Box::new(Settings::of(s))),
-            Command::SetChannel { channel, .. } | Command::LoadSample { channel, .. } | Command::SetMisc { channel, .. } => Taken::Channel(Box::new(p.channels[channel_row(p, *channel)?].clone())),
+            Command::SetChannel { channel, .. } | Command::LoadSample { channel, .. } | Command::SetMisc { channel, .. } | Command::SetLayer { channel, .. } => Taken::Channel(Box::new(p.channels[channel_row(p, *channel)?].clone())),
             Command::SetStartValue { target, .. } => Taken::Start(*target, crate::init::placed(s, *target)),
             Command::SetTrack { track, name: None, color: None, volume: None, pan: None, stereo: None, enabled: Some(_), polarity: None, swap: None, effects_enabled: None, separator: None, dock: None, threaded: None, latency_in: None, latency_out: None, audio_in: None, audio_out: None, rec_source: None, monitor: None, armed: None } => {
                 Taken::Track(Box::new(p.mixer[track_place_muted(p, *track)?].clone()))
@@ -2469,6 +2480,42 @@ impl Command {
                     crate::misc::put(misc, m, *v);
                 }
                 crate::misc::sync(s, row, &ms);
+                none
+            }
+            Command::SetLayer { channel, children, flags, crossfade } => {
+                let row = channel_row(&s.project, channel)?;
+                if s.project.channels[row].kind != ChannelKind::Layer {
+                    return Err("the channel is not a layer".into());
+                }
+                if crossfade.is_some_and(|v| !(0..=256).contains(&v)) {
+                    return Err("layer crossfade must be 0..=256".into());
+                }
+                let children = children.map(|children| {
+                    let mut ordered = Vec::new();
+                    let mut seen = std::collections::HashSet::new();
+                    for id in children {
+                        let child = &s.project.channels[channel_row(&s.project, id)?];
+                        if !child.kind.is_sampler() && child.kind != ChannelKind::Plugin {
+                            return Err("a layer child must play notes".into());
+                        }
+                        if seen.insert(child.index) {
+                            ordered.push(child.index);
+                        }
+                    }
+                    Ok::<_, Error>(ordered)
+                }).transpose()?;
+                let layer = &mut s.project.get_mut().channels[row];
+                if let Some(children) = children {
+                    layer.layer_children = children;
+                }
+                if let Some(flags) = flags {
+                    // Preserve any bits this version of Lemon Studio does not assign.
+                    let known = os_model::LayerSettings::RANDOM | os_model::LayerSettings::CROSSFADE | os_model::LayerSettings::IN_TURN;
+                    layer.misc.layer.flags = (layer.misc.layer.flags & !known) | (flags & known);
+                }
+                if let Some(crossfade) = crossfade {
+                    layer.misc.layer.crossfade = crossfade;
+                }
                 none
             }
             Command::LoadChannelState { path, name } => {

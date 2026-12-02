@@ -64,6 +64,9 @@ pub fn paint(ui: &mut Ui, s: &State, _f: &FrameInfo) {
         (None, ChannelKind::Sampler) => "(empty - plays the built-in pluck)".into(),
         (None, _) => "-".into(),
     };
+    if ch.kind == ChannelKind::Layer {
+        return paint_layer(ui, s, body, ch);
+    }
     if ch.kind == ChannelKind::Automation {
         return paint_clip(ui, s, body, kind);
     }
@@ -91,6 +94,38 @@ pub fn paint(ui: &mut Ui, s: &State, _f: &FrameInfo) {
     ball_knob(ui, body.right() - 54.0, body.y + 84.0, 12.0, s.knob_at(pan, body.right() - 54.0, body.y + 84.0, 14.0));
     ui.c.text_center(Font::new(13), Rect::new(body.right() - 84.0, body.y + 48.0, 60.0, 14.0), t.text_dim, "VOL");
     ui.c.text_center(Font::new(13), Rect::new(body.right() - 84.0, body.y + 98.0, 60.0, 14.0), t.text_dim, "PAN");
+}
+
+/// A layer's children, play order and crossfade fit alongside its two channel level controls.
+fn paint_layer(ui: &mut Ui, s: &State, body: Rect, ch: &os_model::Channel) {
+    use crate::rack::LayerHit;
+    use os_model::LayerSettings;
+    use os_ui::kit;
+    let row = s.plugin_channel;
+    let t = ui.t;
+    let font = Font::new(14);
+    let count = ch.layer_children.len();
+    ui.c.text(font, body.x + 12.0, body.y + 12.0, t.text, &format!("{count} child channels"));
+    let mut button = |r: Rect, label: &str, hint, hit, on| {
+        let hover = ui.hit(r, Action::Layer(row, hit), hint);
+        kit::button(ui.c, t, r, kit::State::hover(hover).with_on(on));
+        ui.c.text_center(font, r, t.text, label);
+    };
+    button(Rect::new(body.x + 12.0, body.y + 36.0, 96.0, 24.0), "Set children", "Use the selected instrument channels as children", LayerHit::SetChildren, false);
+    button(Rect::new(body.x + 116.0, body.y + 36.0, 104.0, 24.0), "Show children", "Select this layer's children in the rack", LayerHit::ShowChildren, false);
+    let modes = [(0, "All", "Play every child"), (LayerSettings::RANDOM, "Random", "Play one randomly selected child"),
+        (LayerSettings::IN_TURN, "Sequential", "Play one child per note in rack order"), (LayerSettings::CROSSFADE, "Crossfade", "Blend adjacent children")];
+    let flags = ch.misc.layer.flags & (LayerSettings::RANDOM | LayerSettings::IN_TURN | LayerSettings::CROSSFADE);
+    for (i, (mode, label, hint)) in modes.into_iter().enumerate() {
+        let r = Rect::new(body.x + 12.0 + i as f32 * 78.0, body.y + 77.0, 74.0, 24.0);
+        button(r, label, hint, LayerHit::Mode(mode), flags == mode);
+    }
+    if flags & LayerSettings::CROSSFADE != 0 {
+        let value = format!("Fade {:.1}%", ch.misc.layer.crossfade as f32 * 100.0 / 256.0);
+        button(Rect::new(body.x + 12.0, body.y + 113.0, 100.0, 24.0), &value, "Enter the layer's crossfade position", LayerHit::Fade, false);
+    }
+    knob(ui, s, KnobId::ChanVol(row), body.right() - 90.0, body.y + 32.0, "VOL");
+    knob(ui, s, KnobId::ChanPan(row), body.right() - 38.0, body.y + 32.0, "PAN");
 }
 
 /// A knob with its hit area, hint and caption below it.

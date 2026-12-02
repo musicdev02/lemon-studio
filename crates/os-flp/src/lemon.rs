@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -46,6 +47,35 @@ pub const FEATURES: u8 = 203;
 pub const OBJECT_IDS: u8 = 204;
 /// `LMex` event: audio recording take groups and lanes, keyed by arrangement and file-order clip.
 pub const RECORDING_TAKES: u8 = 205;
+
+/// `LMex` event: channel rows with Full portamento turned off.
+pub const FULL_PORTA_OFF: u8 = 206;
+
+/// The Full portamento override, as a version byte, u32 count and a u16 row per disabled channel.
+pub fn full_porta_event(project: &os_model::Project) -> Event {
+    let rows: Vec<u16> = project.channels.iter().enumerate().filter(|(_, c)| !c.misc.full_porta).map(|(i, _)| i as u16).collect();
+    let mut payload = vec![1];
+    payload.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+    for row in rows {
+        payload.extend_from_slice(&row.to_le_bytes());
+    }
+    Event::new(FULL_PORTA_OFF, Value::var(payload))
+}
+
+pub(crate) fn load_full_porta(file: &FlpFile, channels: &mut [os_model::Channel]) {
+    if !is_lemon(file) {
+        return;
+    }
+    let Some(bytes) = data(file, FULL_PORTA_OFF) else { return };
+    let [1, a, b, c, d, rest @ ..] = bytes.as_slice() else { return };
+    let count = u32::from_le_bytes([*a, *b, *c, *d]) as usize;
+    for row in rest.chunks_exact(2).take(count) {
+        let index = u16::from_le_bytes([row[0], row[1]]);
+        if let Some(channel) = channels.get_mut(usize::from(index)) {
+            channel.misc.full_porta = false;
+        }
+    }
+}
 
 /// Whether `file` is a `.lemon` file (its first chunk is `LMhd`).
 pub fn is_lemon(file: &FlpFile) -> bool {

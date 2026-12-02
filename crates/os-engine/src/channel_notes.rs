@@ -24,7 +24,7 @@ fn time_stored(knob: f32) -> i32 {
 /// The value a stored time of 1447 or more means: the gate off, the arpeggio held.
 const TIME_OFF: i32 = 1447;
 
-fn gate_ticks(misc: &ChannelMisc, ppq: u16) -> Option<u32> {
+pub(crate) fn gate_ticks(misc: &ChannelMisc, ppq: u16) -> Option<u32> {
     let gate = time_stored(misc.gate);
     (gate < TIME_OFF).then(|| law_ticks(gate, ppq).max(1))
 }
@@ -179,6 +179,9 @@ pub(crate) fn transform(ch: &Channel, notes: &[Note], ppq: u16, before: u32) -> 
     plays.sort_by_key(|p| p.start);
     if let Some(g) = gate {
         for p in &mut plays {
+            if m.full_porta && m.porta != p.src.porta() {
+                continue;
+            }
             let gated = p.start.saturating_add(g);
             p.end = if p.step && m.arp.direction == 0 { gated } else { p.end.min(gated) };
             p.step = false;
@@ -308,6 +311,7 @@ struct Arps {
     slide: bool,
     /// The channel's gate time, which the arpeggio's notes pass too.
     gate: Option<u32>,
+    full_porta: Option<bool>,
     rng: crate::engine::Mt19937,
 }
 
@@ -327,6 +331,7 @@ impl Arps {
             hold: time >= TIME_OFF,
             slide: a.slide,
             gate,
+            full_porta: ch.misc.full_porta.then_some(ch.misc.porta),
             rng: crate::engine::Mt19937::for_playback(),
         }
     }
@@ -410,7 +415,7 @@ impl Arps {
     fn close(&self, lead: &mut Lead, at: u32, out: &mut Vec<Play>) {
         if let Some(mut p) = lead.sounding.take() {
             p.end = at.max(p.start.saturating_add(1));
-            if let Some(g) = self.gate {
+            if let Some(g) = self.gate.filter(|_| self.full_porta.is_none_or(|porta| porta == p.src.porta())) {
                 p.end = p.end.min(p.start.saturating_add(g));
             }
             out.push(p);
