@@ -1245,19 +1245,18 @@ pub struct Engine {
     out_len: u64,
     /// Playing on a device (`set_device`): `out` holds its output pairs instead of the master.
     io: Option<DeviceIo>,
-    /// Instrument channels: scheduled note ends (tick, channel, key, an audio clip's voice: choked at the clip's end;
-    /// `None`: a note, which ends with a note off; the note or clip that started it, `None` for a live note), live
-    /// notes waiting for the next tick (channel, key, velocity; negative = note off), this tick's events.
+    /// Scheduled ends on instrument channels, including audio clips choked at their end.
     inst_offs: Vec<InstrumentEnd>,
     /// Audio clips with fades or gain playing on instrument channels, and a read-only channel index mirror for
     /// multicore dispatch without aliasing active `&mut InstClip`s.
     inst_shapes: Vec<InstClip>,
     inst_shape_channels: Vec<usize>,
-    /// The name the next audio clip voice on an instrument gets (`Instrument::voice_start`).
+    /// The next voice ID for a hosted note or audio clip.
     next_voice: u32,
-    /// Live notes for instrument channels waiting for the next tick (channel, key, velocity or -1 for an end, MIDI
-    /// channel).
-    inst_live: Vec<(usize, u8, f32, u8)>,
+    /// Live events for instrument channels waiting for the next tick.
+    inst_live: Vec<notes::Event>,
+    /// The voice ID of each held direct key on an instrument channel.
+    inst_keys: HashMap<(usize, u16), u32>,
     rack_live: channel_notes::LiveNotes,
     rack_events: Vec<channel_notes::LiveEvent>,
     /// The children that received a live layer note (layer, source ID, start tick and sounding key).
@@ -1846,6 +1845,7 @@ impl Engine {
             inst_shape_channels: Vec::new(),
             next_voice: 0,
             inst_live: Vec::with_capacity(64),
+            inst_keys: HashMap::new(),
             rack_live: channel_notes::LiveNotes::default(),
             rack_events: Vec::new(),
             rack_live_children: HashMap::new(),
@@ -2063,7 +2063,7 @@ impl Engine {
         }
         let k = key.min(127) as u8;
         let ticks = (frames as f64 / self.clock.samples_per_tick()).ceil().max(1.0) as u64;
-        self.inst_live.push((channel, k, f32::from(velocity) / 128.0, 0));
+        self.inst_live.push(notes::Event::on(channel, 0, k, f32::from(velocity) / 128.0));
         self.inst_offs.push(InstrumentEnd::preview(self.tick + ticks, channel, k));
         self.tail_done = false;
     }
@@ -2274,6 +2274,8 @@ impl Engine {
         self.relaunch_clips |= self.inst_offs.iter().any(|o| o.voice.is_some());
         self.inst_offs.clear();
         self.inst_later.clear();
+        self.inst_live.retain(|e| e.scheduled.is_none());
+        self.inst_keys.clear();
         self.rack_live_hosted.clear();
         let channels = &self.channels;
         self.sounding.retain(|&(c, _, _)| channels.get(c).is_none_or(|ch| ch.instrument.0.is_none()));
@@ -2320,7 +2322,13 @@ impl Engine {
             return;
         }
         if ch.instrument.0.is_some() {
-            self.inst_live.push((channel, key.min(127) as u8, f32::from(velocity) / 128.0, midi & 15));
+            let id = self.next_voice;
+            self.next_voice = id.wrapping_add(1);
+            self.inst_keys.insert((channel, key), id);
+            let mut event = notes::Event::on(channel, 0, key.min(127) as u8, f32::from(velocity) / 128.0);
+            event.scheduled = Some(id);
+            event.levels.channel = midi & 15;
+            self.inst_live.push(event);
             self.sounding.push((channel, key, u64::MAX));
             return;
         }
@@ -2376,8 +2384,9 @@ impl Engine {
     /// Release a live note with a short fade.
     pub fn note_off(&mut self, channel: usize, key: u16) {
         self.rack_live.release(channel, key);
-        if self.has_instrument(channel) && self.sounding.iter().any(|&(c, k, end)| c == channel && k == key && end == u64::MAX) {
-            self.inst_live.push((channel, key.min(127) as u8, -1.0, 0));
+        if let Some(id) = self.inst_keys.remove(&(channel, key)) {
+            let event = notes::Event::off(channel, 0, key.min(127) as u8);
+            self.inst_live.push(notes::Event { scheduled: Some(id), ..event });
         }
         let fade = (f64::from(self.rate) * RELEASE_SECONDS) as u32;
         let vol_env = self.channels.get(channel).is_some_and(|c| c.vol_env.is_some());
@@ -2760,6 +2769,9 @@ impl Engine {
         }
         self.sounding = std::mem::take(&mut old.sounding);
         self.inst_live = std::mem::take(&mut old.inst_live);
+        self.inst_live.retain(|e| e.ch < n);
+        self.inst_keys = std::mem::take(&mut old.inst_keys);
+        self.inst_keys.retain(|&(channel, _), _| channel < n);
         self.rack_live = std::mem::take(&mut old.rack_live);
         self.rack_live.retain_channels(self.channels.len());
         self.rack_live_children = std::mem::take(&mut old.rack_live_children);
@@ -4038,19 +4050,17 @@ impl Engine {
         self.inst_later.retain(|&(from, ch, key, vel, end)| {
             let due = from <= tick;
             if due {
-                live.push((ch, key, vel, 0));
+                live.push(notes::Event::on(ch, 0, key, vel));
                 offs.push(InstrumentEnd::preview(end, ch, key));
             }
             !due
         });
-        for (ch, key, vel, midi) in self.inst_live.drain(..) {
-            self.inst_events.push(if vel < 0.0 {
-                notes::Event::off(ch, 0, key)
-            } else {
-                let on = notes::Event::on(ch, 0, key, vel);
-                let levels = channel_notes::tracked_levels(&self.channels[ch].misc.tracking, u16::from(key), (vel * 128.0).round() as u8, on.levels);
-                notes::Event { levels: crate::NoteLevels { channel: midi, ..levels }, ..on }
-            });
+        for mut event in self.inst_live.drain(..) {
+            if event.vel >= 0.0 {
+                let tracking = &self.channels[event.ch].misc.tracking;
+                event.levels = channel_notes::tracked_levels(tracking, u16::from(event.key), (event.vel * 128.0).round() as u8, event.levels);
+            }
+            self.inst_events.push(event);
         }
         self.inst_events.sort_by_key(|e| e.off);
         self.note_rules.clear();
@@ -4388,8 +4398,7 @@ impl Engine {
                 inst.voice_choke(0, sent(o.channel, o.key), v);
             }
         }
-        let mut notes: Vec<(usize, u8)> = self.inst_offs.iter().filter(|o| o.voice.is_none() && o.scheduled.is_none()).map(|o| (o.channel, o.key)).collect();
-        notes.extend(self.sounding.iter().filter(|s| s.2 == u64::MAX).map(|&(c, key, _)| (c, key.min(127) as u8)));
+        let notes: Vec<(usize, u8)> = self.inst_offs.iter().filter(|o| o.voice.is_none() && o.scheduled.is_none()).map(|o| (o.channel, o.key)).collect();
         // Voices whose notes have not ended (a mono voice sounds under its first key).
         let mut voices: Vec<(usize, u8)> = Vec::new();
         for (c, v) in self.note_voices.iter().enumerate() {
@@ -10100,6 +10109,96 @@ mod tests {
         };
         assert_eq!(got(&a), [(true, 60), (false, 60), (true, 64), (false, 64)]);
         assert_eq!(got(&b), [(true, 67), (false, 67)]);
+    }
+
+    #[test]
+    fn direct_and_layer_keys_release_independent_hosted_voices() {
+        #[derive(Default)]
+        struct HostTrace {
+            frame: u64,
+            events: Vec<(u64, bool, u8, Option<u32>)>,
+        }
+        impl Instrument for HostTrace {
+            fn note_on(&mut self, offset: u32, key: u8, _: f32) {
+                self.events.push((self.frame + u64::from(offset), true, key, None));
+            }
+            fn note_off(&mut self, offset: u32, key: u8) {
+                self.events.push((self.frame + u64::from(offset), false, key, None));
+            }
+            fn scheduled_note_start(&mut self, offset: u32, key: u8, _: f32, _: f32, levels: crate::NoteLevels, id: u32) {
+                assert_eq!(levels.channel, 4);
+                self.events.push((self.frame + u64::from(offset), true, key, Some(id)));
+            }
+            fn scheduled_note_off(&mut self, offset: u32, key: u8, _: Option<u8>, id: u32) {
+                self.events.push((self.frame + u64::from(offset), false, key, Some(id)));
+            }
+            fn transport(&mut self, song: &TransportInfo) {
+                self.frame = song.frame;
+            }
+            fn process(&mut self, _: u32, _: &mut [f32], _: &mut [f32]) {}
+        }
+
+        use os_model::LayerSettings;
+        for flags in [LayerSettings::IN_TURN, LayerSettings::RANDOM] {
+            let mut p = layered(flags, Vec::new(), &[ChannelKind::Plugin, ChannelKind::Plugin]);
+            p.tempo = Some(120.0);
+            let trace = || Arc::new(Mutex::new(HostTrace::default()));
+            let (a, b) = (trace(), trace());
+            let make = || Engine::with_instruments(&p, &mut SampleLibrary::default(), 48000, PlayMode::Pattern(1), &[(1, a.clone()), (2, b.clone())]);
+            let mut e = make();
+            let mut rng = Mt19937::for_playback();
+            let picks = [0, 1].map(|turn| if flags == LayerSettings::RANDOM { layers::place(rng.next_u32(), 2) } else { turn });
+
+            e.note_on_midi(0, 60, 96, 4);
+            e.render_tick();
+            for child in [1, 2] {
+                e.note_on_midi(child, 60, 96, 4);
+            }
+            e.render_tick();
+            let mut next = make();
+            next.continue_from(&mut e);
+            e = next;
+            for child in [1, 2] {
+                e.note_off(child, 60);
+            }
+            e.render_tick();
+            e.note_off(0, 60);
+            e.render_tick();
+
+            for child in [1, 2] {
+                e.note_on_midi(child, 60, 96, 4);
+            }
+            e.render_tick();
+            e.note_on_midi(0, 60, 96, 4);
+            e.render_tick();
+            e.note_off(0, 60);
+            e.render_tick();
+            for child in [1, 2] {
+                e.note_off(child, 60);
+            }
+            e.render_tick();
+
+            for (child, host) in [a, b].into_iter().enumerate() {
+                let host = host.lock().unwrap();
+                let mut windows = vec![(250, 500), (1000, 1750)];
+                if picks[0] == child {
+                    windows.push((0, 750));
+                }
+                if picks[1] == child {
+                    windows.push((1250, 1500));
+                }
+                let mut expected = Vec::new();
+                let mut ids = std::collections::BTreeSet::new();
+                for (start, end) in windows {
+                    let id = host.events.iter().find_map(|&(frame, on, _, id)| if frame == start && on { id } else { None });
+                    let id = id.unwrap_or_else(|| panic!("no identified start at {start}: {:?}", host.events));
+                    assert!(ids.insert(id), "shared voice ID {id}: {:?}", host.events);
+                    expected.extend([(start, true, 60, Some(id)), (end, false, 60, Some(id))]);
+                }
+                expected.sort_by_key(|e| e.0);
+                assert_eq!(host.events, expected, "child {child}, Layer flags {flags}");
+            }
+        }
     }
 
     #[test]
