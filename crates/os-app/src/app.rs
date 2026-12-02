@@ -3842,8 +3842,12 @@ impl App {
             }
             Act::TemplateFolder => {
                 let chop = s.piano_dlg.tool == dlg::Tool::Chop;
-                let (cur, home) = if chop { (&s.piano_dlg.chop_pat.0, crate::chop::folder()) } else { (&s.piano_dlg.quant_tpl, crate::quantize::folder()) };
-                let dir = cur.path.as_ref().and_then(|p| p.parent().map(std::path::Path::to_path_buf)).unwrap_or(home);
+                let (path, home) = if chop {
+                    (s.piano_dlg.chop_pat.0.path.as_deref(), crate::chop::folder())
+                } else {
+                    (s.piano_dlg.quant_tpl.path(), crate::quantize::folder())
+                };
+                let dir = path.and_then(std::path::Path::parent).map(std::path::Path::to_path_buf).unwrap_or(home);
                 let (title, key, then) = if chop { ("Load chopping pattern", "chopper", crate::dialog::Then::ChopPattern) } else { ("Load quantize template", "quantizer", crate::dialog::Then::QuantTemplate) };
                 let dlg = crate::filedlg::FileDlg::new(crate::filedlg::Mode::Open, title, key, then).filter("Score", &["fsc"]).start(Some(&dir));
                 self.file_dialog(dlg);

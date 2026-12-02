@@ -151,6 +151,13 @@ impl Template {
             Self::Snap(i) => snap(*i).0,
         }
     }
+
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            Self::Score(score) => score.path.as_deref(),
+            Self::Snap(_) => None,
+        }
+    }
 }
 
 fn snap(i: usize) -> (&'static str, Grid) {
