@@ -33,6 +33,8 @@ pub struct AudioRec {
     pub ending: bool,
     /// The take goes into Tesla on the master track instead of the playlist.
     editor: bool,
+    /// Canceled takes still finish on disk, but do not edit the project or the audio editor.
+    place: bool,
     unmarked_passes: usize,
     dropped: u64,
 }
@@ -99,7 +101,7 @@ pub fn begin_in(s: &mut Session, input: Input, stream: Option<InputStream>, edit
     }
     s.audio_rec = Some(AudioRec {
         stream, recorder: Some(recorder), rate, start_tick, ppq, start_secs, est: (0.0, 0), ending: false,
-        editor, unmarked_passes: 0, dropped: 0,
+        editor, place: true, unmarked_passes: 0, dropped: 0,
     });
     Ok(())
 }
@@ -153,7 +155,7 @@ pub fn finish_if_stopped(s: &mut Session) {
     }
 }
 
-/// An input is open or a finished take is waiting to be placed.
+/// An input is open or a take is still being finalized or placed.
 pub fn busy(s: &Session) -> bool {
     s.audio_rec.is_some() || !s.audio_rec_finishing.is_empty()
 }
@@ -161,13 +163,18 @@ pub fn busy(s: &Session) -> bool {
 /// Finish the current input to disk without placing it.
 pub fn cancel_in(s: &mut Session) {
     finish_in(s);
-    s.audio_rec = None;
+    if let Some(mut take) = s.audio_rec.take() {
+        take.place = false;
+        s.audio_rec_finishing.push_back(take);
+    }
 }
 
 /// Keep the captured files on disk when the project is replaced.
 pub fn finish_without_placing(s: &mut Session) {
     cancel_in(s);
-    s.audio_rec_finishing.clear();
+    for take in &mut s.audio_rec_finishing {
+        take.place = false;
+    }
 }
 
 fn complete(r: &AudioRec) -> bool {
@@ -204,6 +211,7 @@ pub fn tick_in(s: &mut Session, lock_len: Option<(os_model::ClipSource, u32)>) -
     let r = finished?;
     let rate = r.rate.unwrap_or(48000).max(1);
     let message = match r.recorder.map_or(Err("no recorder".into()), Recorder::join_takes) {
+        Ok(_) if !r.place => return None,
         Ok(takes) => {
             let mut made = Vec::new();
             for take in takes {

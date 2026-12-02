@@ -465,6 +465,67 @@ mod tests {
     }
 
     #[test]
+    fn closing_waits_for_canceled_quick_recordings_without_placing_them() {
+        use std::time::{Duration, Instant};
+
+        let _one = RECORDING.lock().unwrap_or_else(|e| e.into_inner());
+        for reopen in [false, true] {
+            let dir = std::env::temp_dir().join(format!("lemon-cancel-input-{}-{reopen}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("Before recording.lemon");
+            let mut app = app();
+            app.state.set_song_mode(true);
+            let session = &mut app.state.session;
+            session.project.get_mut().ppq = 96;
+            session.project.get_mut().tempo = Some(120.0);
+            session.project.get_mut().data_folder = Some(os_model::DataFolder { choice: os_model::DataFolder::RELATIVE, folder: String::new() });
+            crate::project_io::save(session, &path).0.unwrap();
+            let channels = session.project.channels.len();
+            let history = session.history.done();
+            app.one_click_begin(Input { device: "Test ASIO".into(), asio: true, first: 0, stereo: true }, None, false).unwrap();
+            app.state.session.transport.pretend_at(0.0, true);
+            app.state.session.rec.armed = true;
+            capture().push(17, |_, _| 0.99);
+            for tick in 0..16 {
+                app.state.session.transport.pretend_input_tick(tick, tick * 250, 48_000);
+                capture().push(250, |channel, _| if channel == 0 { 0.2 } else { -0.4 });
+            }
+            assert!(app.cancel_recording().contains("Captured audio is kept"));
+            assert!(!capture().on());
+            if reopen {
+                crate::project_io::open_headless(&mut app.state.session, &path).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while app.state.session.loading.is_some() && Instant::now() < deadline {
+                    crate::project_io::host_tick(&mut app.state.session);
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                assert!(app.state.session.loading.is_none());
+            }
+            app.ask_discard("closing", crate::dialog::Next::Close);
+            assert!(!app.want_exit, "Cancel must still send its WAV writer through the close gate");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !app.want_exit && Instant::now() < deadline {
+                app.tick();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(app.want_exit);
+            let session = &app.state.session;
+            assert!(!crate::one_click::busy(session));
+            assert_eq!(session.project.channels.len(), channels);
+            assert!(crate::playlist::clips(session).is_empty());
+            assert_eq!(session.history.done(), history);
+            let files: Vec<_> = std::fs::read_dir(dir.join("Recorded")).unwrap().map(|entry| entry.unwrap().path()).collect();
+            assert_eq!(files.len(), 1, "the capture has been finalized with no part file");
+            assert_eq!(files[0].extension().unwrap(), "wav");
+            let pcm = os_engine::sample::load(&files[0]).unwrap();
+            assert_eq!(pcm.frames(), 4000);
+            assert!(pcm.left.iter().all(|&v| v == 0.2));
+            assert!(pcm.right.iter().all(|&v| v == -0.4));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
     fn closing_finishes_quick_record_before_asking_to_save() {
         let _one = RECORDING.lock().unwrap_or_else(|e| e.into_inner());
         let mut app = app();
