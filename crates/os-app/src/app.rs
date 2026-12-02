@@ -28718,6 +28718,126 @@ mod tests {
     }
 
     #[test]
+    fn hosted_automation_holds_the_visible_trim_endpoint_before_and_after_seek() {
+        use crate::playlist::{self as pl, PGeom, PlDrag, PlTool};
+        use os_model::{target, AutoPoint, Clip, ClipSource, Id, SlotPlugin};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct GainProbe {
+            frame: u64,
+            gain: f32,
+            pending: Vec<(usize, f32)>,
+            events: Vec<(u64, f64)>,
+        }
+
+        impl os_engine::HostedEffect for GainProbe {
+            fn param_fx(&mut self, offset: u32, index: u32, value: f64) {
+                if index == 7 {
+                    self.events.push((self.frame + u64::from(offset), value));
+                    self.pending.push((offset as usize, value as f32));
+                }
+            }
+
+            fn process_fx(&mut self, _: u32, left: &mut [f32], right: &mut [f32]) {
+                let mut changes = self.pending.drain(..).peekable();
+                for (frame, (l, r)) in left.iter_mut().zip(right).enumerate() {
+                    while let Some((_, gain)) = changes.next_if(|&(offset, _)| offset == frame) {
+                        self.gain = gain;
+                    }
+                    *l *= self.gain;
+                    *r *= self.gain;
+                }
+                self.frame += left.len() as u64;
+            }
+        }
+
+        let mut app = App::new(None);
+        app.state.session.project = crate::locked::Locked::new(test_project());
+        app.state.set_tempo(120.0);
+        let dir = std::env::temp_dir().join(format!("lemon-hosted-trim-seek-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wave = dir.join("Constant.wav");
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&wave).unwrap(), 48_000, &vec![0.25; 192_000]).unwrap();
+        pl::add_audio_clip_in(&mut app.state, wave.to_str().unwrap(), 1, 0, Some(1)).unwrap();
+        let row = pl::automation_channel(&mut app.state, target::slot_param(1, 3, 7), "Trimmed gain ramp", vec![
+            AutoPoint::new(0.0, 0.0), AutoPoint::new(2.0, 1.0),
+        ]);
+        let ch = app.state.session.project.channels[row].index;
+        app.state.session.project.get_mut().mixer[1].slots[3] = Some(SlotPlugin {
+            id: Id::NONE, name: crate::plugins::PULP_FILTER.into(), state: Vec::new(),
+        });
+        let placed = Clip::new(0, 192, 0, ClipSource::Channel(ch));
+        pl::arr_mut(&mut app.state.session).clips.push(placed);
+
+        let run = |p: &os_model::Project, from| {
+            let probe = Arc::new(Mutex::new(GainProbe::default()));
+            let mut engine = os_engine::Engine::new(p, &mut os_engine::SampleLibrary::default(), 48_000, os_engine::PlayMode::Song);
+            engine.set_effect(1, 3, probe.clone());
+            if from != 0 {
+                engine.seek_tick(from);
+            }
+            let audible: Vec<_> = (from..101).map(|_| {
+                let (audio, _, start, length_held, length) = engine.next_tick().unwrap();
+                assert!(!length_held);
+                (start, length, audio.to_vec())
+            }).collect();
+            let events = std::mem::take(&mut probe.lock().unwrap().events);
+            (events, audible)
+        };
+        let original = run(&app.state.session.project, 0);
+        assert!(original.0.last().unwrap().1 > 0.5);
+
+        app.state.z = vec![Win::Playlist];
+        app.state.playlist_bar_w = 384.0;
+        app.state.playlist.snap = crate::snap::EditorSnap::Grid(pl::Snap::None);
+        let mut canvas = Canvas::new(1920, 1080, 1.0).unwrap();
+        frame(&mut app, &mut canvas, None);
+        let g = PGeom::new(&app.state, app.pl_grid().unwrap());
+        app.act(Action::PlTool(PlTool::Slice));
+        app.mouse_move(g.x_of(96.0), g.body(&placed).cy());
+        app.mouse_down();
+        app.mouse_up();
+        assert_eq!(pl::clips(&app.state.session).iter().filter(|c| c.source == ClipSource::Channel(ch)).count(), 2);
+        assert_eq!(run(&app.state.session.project, 0), original, "a contiguous slice must keep its inter-tick ramp");
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(pl::ARRANGER_EDIT));
+        app.act(Action::PlTool(PlTool::Draw));
+        let body = g.body(&placed);
+        let (x, y) = (body.right() - 1.0, body.bottom() - 3.0);
+        app.mouse_move(x, y);
+        app.mouse_down();
+        assert!(matches!(app.drag, Some(Drag::Pl(PlDrag::ResizeR { .. }))));
+        app.mouse_move(x - 96.0 * g.ppt, y);
+        app.mouse_up();
+        let length = |app: &App| pl::clips(&app.state.session).iter().find(|c| c.source == ClipSource::Channel(ch)).unwrap().length;
+        assert_eq!(length(&app), 96);
+
+        let verify = |p: &os_model::Project| {
+            let after = run(p, 0);
+            let sought = run(p, 96);
+            assert_eq!(sought.0, [(0, 0.5)]);
+            assert_eq!(after.0.last(), Some(&(23_750, 0.5)));
+            assert_eq!(after.1[96].0, 24_000);
+            assert!(after.1[99].2.iter().any(|&v| v != 0.0), "sample reaches the hosted gain stage");
+            // The late-start fade is over, so matching gain also matches every output sample.
+            assert_eq!(sought.1[3], after.1[99]);
+            after
+        };
+        let trimmed = verify(&app.state.session.project);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(pl::ARRANGER_EDIT));
+        assert_eq!(length(&app), 192);
+        assert_eq!(run(&app.state.session.project, 0), original);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(pl::ARRANGER_EDIT));
+
+        let path = dir.join("Trimmed.lemon");
+        assert!(app.save_to_result(path.clone()));
+        app.open(path);
+        assert_eq!(length(&app), 96);
+        assert_eq!(verify(&app.state.session.project), trimmed);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn internal_controller_wins_over_hosted_clip_events_at_every_frame() {
         use os_engine::effects::formula_ctrl::Settings;
         use os_model::{AutoPoint, Clip, ClipSource, Id, SlotPlugin, target};

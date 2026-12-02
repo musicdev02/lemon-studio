@@ -12,7 +12,7 @@
 
 use os_model::target::Target;
 
-use super::{Engine, Fx, FxSlot};
+use super::{AutoClip, Engine, Fx, FxSlot};
 
 /// Frames between two samples of a parameter curve (a Lemon Studio choice).
 pub const PARAM_STEP: usize = 64;
@@ -220,6 +220,20 @@ pub(super) fn is_param(t: Target) -> bool {
     matches!(t, Target::ChannelParam(..) | Target::SlotParam(..))
 }
 
+/// A contiguous slice can keep reading the same source through its seam.
+fn continues_at_right_edge(autos: &[AutoClip], clip: &AutoClip, target: Target, ppq: f64) -> bool {
+    let at = autos.partition_point(|other| other.start < clip.end);
+    let next = autos[at..].iter().take_while(|other| other.start == clip.end)
+        .filter(|other| other.targets.contains(&target)).last();
+    let Some(next) = next else { return false };
+    let span = clip.end - clip.start;
+    let edge = clip.from_beat + span as f64 / ppq;
+    // The stored source offset is a single after reopening a file.
+    let tolerance = f64::from(f32::EPSILON) * edge.abs().max(1.0);
+    next.curve == clip.curve && (next.from_beat - edge).abs() <= tolerance
+        && (!clip.out.has_lfo() || next.lfo_start == clip.lfo_start + span)
+}
+
 impl Engine {
     /// Samples every plugin-parameter clip over the `frames` frames of the tick starting now into `self.params.events`.
     pub(super) fn run_param_automation(&mut self, frames: usize) {
@@ -252,17 +266,21 @@ impl Engine {
                         continue;
                     }
                     pa.done.push(target);
-                    // One tick ahead, as every automation target (spec: audio/automation.md "When a clip acts").
+                    // One tick ahead, as every automation target. Stop at a visible right trim unless
+                    // the same source continues at the next tick.
+                    let end = a.end as f64;
+                    let next = g + 1.0;
+                    let ticks = if next > end && !continues_at_right_edge(&self.autos, a, target, ppq) { end } else { next }
+                        - a.start as f64;
                     let v = match value {
-                        Some((at, v)) if at == g => v,
+                        Some((at, v)) if at == ticks => v,
                         _ => {
                             // Put into the clip's range and moved by its LFO (spec: audio/automation.md "What a clip
                             // hands on"), between ticks at the share of the tick reached.
-                            let ticks = g + 1.0 - a.start as f64;
                             let v = self.curves[a.curve]
                                 .value_at(a.from_beat + ticks / ppq)
                                 .map(|v| f64::from(a.out.out_between(v as f32, a.lfo_start as f64 + ticks, self.ppq)).clamp(0.0, 1.0));
-                            value = Some((g, v));
+                            value = Some((ticks, v));
                             v
                         }
                     };
