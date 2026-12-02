@@ -997,6 +997,7 @@ pub enum Drag {
     NoteMute { on: bool },
     /// Paint tool: notes back to back on `key` from `start`, `len` apart (§9).
     NotePaint { key: i32, start: u32, len: u32 },
+    NotePaintDrums { last: (u32, i32) },
     /// Select tool marquee from (x0, y0); `base` = selection kept (Ctrl adds).
     Marquee { x0: f32, y0: f32, base: Vec<usize> },
     /// Slice tool line, Zoom tool box, Playback scrub.
@@ -5846,6 +5847,7 @@ impl App {
                 Drag::NoteErase => self.erase_at(x, y),
                 Drag::NoteMute { on } => self.mute_at(x, y, on),
                 Drag::NotePaint { key, start, len } => self.paint_notes(key, start, len),
+                Drag::NotePaintDrums { last } => self.paint_drum_trail(Some(last)),
                 Drag::Marquee { x0, y0, base } => {
                     let r = Rect::span(x0.min(x), x0.max(x), y0.min(y), y0.max(y));
                     self.state.piano.overlay = Some(Overlay::Marquee(r));
@@ -7099,7 +7101,7 @@ impl App {
         if had_overlay {
             self.damage_piano();
         }
-        if matches!(self.drag, Some(Drag::NoteMove { .. } | Drag::NoteResize { .. } | Drag::NoteErase | Drag::NoteMute { .. } | Drag::NotePaint { .. })) {
+        if matches!(self.drag, Some(Drag::NoteMove { .. } | Drag::NoteResize { .. } | Drag::NoteErase | Drag::NoteMute { .. } | Drag::NotePaint { .. } | Drag::NotePaintDrums { .. })) {
             piano::finish_edit(&mut self.state);
             self.state.session.dirty = true;
             self.damage_piano();
@@ -7295,6 +7297,39 @@ impl App {
             self.state.session.dirty = true;
             let rects: Vec<Rect> = added.iter().filter_map(|n| g.note_rect(n)).collect();
             self.damage_notes(&rects);
+        }
+    }
+
+    fn paint_drum_trail(&mut self, last: Option<(u32, i32)>) {
+        let (Some(g), Some(ch)) = (self.piano_geom(), piano::channel(&self.state)) else { return };
+        let (x, y) = self.mouse;
+        if !g.grid.contains(x, y) {
+            return;
+        }
+        let s = &mut self.state;
+        let tick = crate::piano_snap::place(s, &g, g.tick_at(x), self.alt);
+        let key = g.key_at(y).clamp(0, piano::TOP_KEY);
+        let (start, initial_key) = last.unwrap_or((tick, key));
+        let step = crate::piano_snap::unit(s).unwrap_or(g.step).max(1);
+        let length = step.min(g.step);
+        let count = start.abs_diff(tick).div_ceil(step).max(initial_key.abs_diff(key)).max(1);
+        let mut latest = None;
+        for i in 1..=count {
+            let fraction = f64::from(i) / f64::from(count);
+            let position = f64::from(start) + (f64::from(tick) - f64::from(start)) * fraction;
+            let pitch = f64::from(initial_key) + f64::from(key - initial_key) * fraction;
+            let at = if i == count { tick } else { crate::piano_snap::place(s, &g, position as f32, self.alt) };
+            if let Some(note) = piano::add_drum_hit(s, ch, at, pitch.round() as i32, length) {
+                latest = Some(note);
+            }
+        }
+        self.drag = Some(Drag::NotePaintDrums { last: (tick, key) });
+        if let Some(note) = latest {
+            s.session.dirty = true;
+            self.key_velocity = note.velocity;
+            let play = self.audition();
+            self.hold_key(Some(i32::from(note.key)), play);
+            self.damage_piano();
         }
     }
 
@@ -8425,7 +8460,7 @@ impl App {
         }
         // Ctrl in the Draw and Paint tools selects without switching tools (issue #315): a Ctrl+drag draws the Select
         // tool's marquee, and a Ctrl+click on a note selects that note only (spec: ui/piano-keys.md "Selecting").
-        if self.ctrl && matches!(tool, Tool::Draw | Tool::Paint) && matches!(a, Action::PianoGrid | Action::PianoNote(_)) {
+        if self.ctrl && matches!(tool, Tool::Draw | Tool::Paint | Tool::PaintDrum) && matches!(a, Action::PianoGrid | Action::PianoNote(_)) {
             let s = &mut self.state;
             let base = if let Action::PianoNote(i) = *a { vec![i] } else { Vec::new() };
             s.piano.select(s.pattern(), ch, base.clone());
@@ -8466,6 +8501,12 @@ impl App {
                     let play = self.audition();
                     self.hold_key(Some(key), play);
                     self.damage_piano();
+                    return;
+                }
+                Tool::PaintDrum => {
+                    piano::snapshot_as(&mut s.session, "Piano roll paint drum hits");
+                    s.piano.clear_selection();
+                    self.paint_drum_trail(None);
                     return;
                 }
                 Tool::Slice => {
@@ -16472,6 +16513,35 @@ mod tests {
         assert_eq!(piano::notes(&app.state.session).iter().map(|n| n.unk14).collect::<Vec<_>>(), [0, 0, 1]);
         app.undo_key(false);
         assert_eq!(piano::notes(&app.state.session).iter().map(|n| n.unk14).collect::<Vec<_>>(), [2, 2, 1]);
+    }
+
+    #[test]
+    fn piano_paint_drums_fills_short_hits_across_rows_in_one_gesture() {
+        let (mut app, mut c) = piano_with_note(100);
+        piano::pattern_mut(&mut app.state.session).notes.clear();
+        app.state.piano.snap = crate::snap::EditorSnap::Grid(crate::playlist::Snap::Step);
+        app.state.piano.last_len = 384;
+        let tool = hit_rect(&app, &Action::PianoTool(Tool::PaintDrum));
+        click(&mut app, &mut c, tool);
+        assert_eq!(app.state.piano.tool, Tool::PaintDrum);
+        let g = app.piano_geom().unwrap();
+        let key = g.key_at(500.0);
+        let point = |tick, key| (g.x_of(tick as f32) + 0.1, g.y_of(key) + g.row / 2.0);
+        let start = crate::piano_snap::place(&app.state, &g, g.tick_at(600.0), false);
+        let (x0, y0) = point(start, key);
+        let (x1, y1) = point(start + 2 * g.step, key + 1);
+        app.mouse_move(x0, y0);
+        app.mouse_down();
+        app.mouse_move(x1, y1);
+        app.mouse_up();
+        let hits = |app: &App| piano::notes(&app.state.session).iter().map(|n| (n.position, i32::from(n.key), n.length)).collect::<Vec<_>>();
+        assert_eq!(hits(&app), [(start, key, g.step), (start + g.step, key + 1, g.step), (start + 2 * g.step, key + 1, g.step)]);
+        frame(&mut app, &mut c, None);
+        app.mouse_down();
+        app.mouse_up();
+        assert_eq!(hits(&app).len(), 3);
+        app.undo_key(false);
+        assert!(hits(&app).is_empty());
     }
 
     /// A clicked note sounds at its own velocity, and keeps it when dragged to other keys (issue #384).

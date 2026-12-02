@@ -24,6 +24,7 @@ pub enum Tool {
     #[default]
     Draw,
     Paint,
+    PaintDrum,
     Delete,
     Mute,
     Slice,
@@ -34,7 +35,7 @@ pub enum Tool {
 
 impl Tool {
     /// The tools in the title bar's order.
-    pub const ALL: [Tool; 8] = [Tool::Draw, Tool::Paint, Tool::Delete, Tool::Mute, Tool::Slice, Tool::Select, Tool::Zoom, Tool::Playback];
+    pub const ALL: [Tool; 9] = [Tool::Draw, Tool::Paint, Tool::PaintDrum, Tool::Delete, Tool::Mute, Tool::Slice, Tool::Select, Tool::Zoom, Tool::Playback];
 
     pub fn from_letter(c: &str) -> Option<Tool> {
         Some(match c.to_ascii_lowercase().as_str() {
@@ -526,6 +527,17 @@ pub fn add_note(s: &mut State, channel: u16, tick: u32, key: i32) -> usize {
     let p = pattern_mut(&mut s.session);
     p.notes.push(note);
     p.notes.len() - 1
+}
+
+/// Paint a short hit once per pitch and time cell, using the current default controls.
+pub fn add_drum_hit(s: &mut State, channel: u16, tick: u32, key: i32, length: u32) -> Option<Note> {
+    if notes(&s.session).iter().any(|n| n.channel == channel && n.position == tick && i32::from(n.key) == key) {
+        return None;
+    }
+    let i = add_note(s, channel, tick, key);
+    pattern_mut(&mut s.session).notes[i].length = length;
+    let i = paint_mono(s, i);
+    Some(notes(&s.session)[i])
 }
 
 /// Place a chord rooted at `key`, skipping pitches already present at the snapped start.

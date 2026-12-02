@@ -380,36 +380,30 @@ fn corner_button(ui: &mut Ui, b: Rect) {
     ui.veil(b, ui.t.scrollbar);
 }
 
-/// Toolbar icons in the title bar (§2): the editing tools and undo; the menus and helpers that are not available yet
-/// are greyed out. `shift` moves the icons (the floating window draws them 4 px further left, §1a).
+/// Toolbar controls. The floating window draws them 4 px further left.
 fn toolbar(ui: &mut Ui, s: &State, r: Rect, shift: f32) {
     let t = ui.t;
     let active = s.piano.tool;
     let ox = r.x - 209.0 + shift;
-    let items: [(f32, Icon, &'static str, Option<Action>); 15] = [
-        (222.0, Icon::ArrowRight, "Piano roll options", Some(Action::PianoOptionsMenu)),
-        (242.0, Icon::MidiControl, "Piano roll tools: quantize, chop, glue, strum, arpeggiate, randomize...", Some(Action::PianoToolsMenu)),
-        (263.0, Icon::Magnet, "", Some(Action::PianoSnapMenu)),
-        (283.0, Icon::Note, "Note properties", Some(Action::PianoProperties)),
-        (305.0, Icon::Blend, "Scale and chord helpers", Some(Action::PianoHelpersMenu)),
-        (327.0, Icon::Undo, "Undo (Ctrl+Z)", Some(Action::PianoUndo)),
-        (360.0, Icon::Pencil, "Draw (P)", Some(Action::PianoTool(Tool::Draw))),
-        (380.0, Icon::Brush, "Paint (B): drag to paint notes along the row", Some(Action::PianoTool(Tool::Paint))),
-        (402.0, Icon::Plus, "Paint and add", None),
-        (422.0, Icon::Delete, "Delete (D): click or swipe to delete notes", Some(Action::PianoTool(Tool::Delete))),
-        (442.0, Icon::Mute, "Mute (T): click or swipe to mute / unmute notes", Some(Action::PianoTool(Tool::Mute))),
-        (463.0, Icon::Slice, "Slice (C): drag a line to cut notes", Some(Action::PianoTool(Tool::Slice))),
-        (485.0, Icon::Select, "Select (E): drag a box to select notes, Ctrl adds", Some(Action::PianoTool(Tool::Select))),
-        (507.0, Icon::Zoom, "Zoom (Z): drag a box to zoom, right-click zooms out / back", Some(Action::PianoTool(Tool::Zoom))),
-        (527.0, Icon::Speaker, "Playback (Y): drag to hear the notes under the line", Some(Action::PianoTool(Tool::Playback))),
+    let items: [(f32, Icon, &'static str, Action); 15] = [
+        (222.0, Icon::ArrowRight, "Piano roll options", Action::PianoOptionsMenu),
+        (242.0, Icon::MidiControl, "Piano roll tools: quantize, chop, glue, strum, arpeggiate, randomize...", Action::PianoToolsMenu)),
+        (263.0, Icon::Magnet, "", Action::PianoSnapMenu),
+        (283.0, Icon::Note, "Note properties", Action::PianoProperties),
+        (305.0, Icon::Blend, "Scale and chord helpers", Action::PianoHelpersMenu),
+        (327.0, Icon::Undo, "Undo (Ctrl+Z)", Action::PianoUndo),
+        (360.0, Icon::Pencil, "Draw (P)", Action::PianoTool(Tool::Draw)),
+        (380.0, Icon::Brush, "Paint (B): drag to paint notes along the row", Action::PianoTool(Tool::Paint)),
+        (402.0, Icon::Plus, "Paint drum hits: drag across pitches and time cells", Action::PianoTool(Tool::PaintDrum)),
+        (422.0, Icon::Delete, "Delete (D): click or swipe to delete notes", Action::PianoTool(Tool::Delete)),
+        (442.0, Icon::Mute, "Mute (T): click or swipe to mute / unmute notes", Action::PianoTool(Tool::Mute)),
+        (463.0, Icon::Slice, "Slice (C): drag a line to cut notes", Action::PianoTool(Tool::Slice)),
+        (485.0, Icon::Select, "Select (E): drag a box to select notes, Ctrl adds", Action::PianoTool(Tool::Select)),
+        (507.0, Icon::Zoom, "Zoom (Z): drag a box to zoom, right-click zooms out / back", Action::PianoTool(Tool::Zoom)),
+        (527.0, Icon::Speaker, "Playback (Y): drag to hear the notes under the line", Action::PianoTool(Tool::Playback)),
     ];
     for (x, icon, hint, action) in items {
         let b = Rect::new(ox + x - 9.0, r.y + 2.0, 18.0, 18.0);
-        let Some(action) = action else {
-            ui.off(b, hint);
-            icons::draw(ui.c, icon, b, t.text_faint);
-            continue;
-        };
         let on = action == Action::PianoTool(active) || action == Action::PianoHelpersMenu && (s.piano.scale != 0 || s.piano.stamp != 0);
         // The magnet's hint names the current snap (spec: ui/piano-snap.md §8).
         let hint: std::borrow::Cow<'static, str> = if action == Action::PianoSnapMenu { crate::piano_snap::hint(s).into() } else { hint.into() };
