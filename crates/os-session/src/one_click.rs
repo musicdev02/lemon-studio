@@ -85,7 +85,8 @@ pub fn begin_in(s: &mut Session, input: Input, stream: Option<InputStream>, edit
     let start_secs = os_engine::laws::tick_to_frame(f64::from(start_tick), p.ppq.max(1), tempo, 48000) as f64 / 48000.0;
     s.rec.audio = true;
     let split = !editor && crate::record::Opt::Loop.on(&s.settings);
-    s.transport.begin_input_recording(split, rate);
+    let punches = if editor { Default::default() } else { crate::capture::PunchRanges::of(&s.project) };
+    s.transport.begin_input_recording(split, rate, punches);
     s.audio_rec = Some(AudioRec { stream, recorder: Some(recorder), rate, start_tick, start_secs, est: (0.0, 0), ending: false, editor, unmarked_passes: 0 });
     Ok(())
 }
@@ -169,7 +170,7 @@ pub fn tick_in(s: &mut Session, lock_len: Option<(os_model::ClipSource, u32)>) -
                     let _ = std::fs::remove_file(take.path);
                 } else {
                     let position = take.tick.and_then(|t| u32::try_from(t).ok()).unwrap_or(r.start_tick);
-                    made.push(crate::track_rec::Placement { path: take.path, frames: take.frames, position });
+                    made.push(crate::track_rec::Placement { path: take.path, frames: take.frames, position, region: take.region });
                 }
             }
             match made.len() {

@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
-use crate::capture::{Recorder, Ring, TakeStart};
+use crate::capture::{PunchRanges, Recorder, Ring, TakeStart};
 use crate::edit::playlist::{self, Brush, TRACKS};
 use crate::record::Opt;
 use crate::session::{Session, View};
@@ -29,6 +29,7 @@ const RING: usize = 1 << 21;
 pub struct Takes {
     on: AtomicBool,
     looping: bool,
+    punches: PunchRanges,
     tracks: Vec<TrackRing>,
 }
 
@@ -48,6 +49,7 @@ pub(crate) struct Placement {
     pub path: PathBuf,
     pub frames: u64,
     pub position: u32,
+    pub region: u32,
 }
 
 impl TrackRing {
@@ -62,10 +64,11 @@ impl TrackRing {
         }
     }
 
-    fn push(&self, tick: u64, frames: &[f32], looping: bool) {
+    fn push(&self, tick: u64, frames: &[f32], looping: bool, punches: &PunchRanges) {
         let last = self.last_tick.load(Ordering::Relaxed);
-        if last == u64::MAX || (looping && tick <= last) {
-            let start = TakeStart { frame: (self.ring.written() / 2) as u64, tick: Some(tick) };
+        let region = punches.at(tick);
+        if last == u64::MAX || punches.at(last) != region || (looping && region.is_some() && tick <= last) {
+            let start = TakeStart { frame: (self.ring.written() / 2) as u64, tick: Some(tick), region };
             if self.starts.push_with(1, |_| start) == 0 {
                 self.dropped.fetch_add((frames.len() / 2) as u64, Ordering::Relaxed);
                 return;
@@ -85,7 +88,7 @@ impl os_engine::RecordTap for Takes {
         let Some(r) = self.tracks.iter().find(|r| r.track == track) else { return };
         r.writing.store(true, Ordering::SeqCst);
         if self.on.load(Ordering::SeqCst) {
-            r.push(tick, frames, self.looping);
+            r.push(tick, frames, self.looping, &self.punches);
         }
         r.writing.store(false, Ordering::SeqCst);
     }
@@ -154,7 +157,8 @@ fn begin(s: &mut Session, pos: u32) {
     let now = chrono::Local::now().naive_local();
     let project = crate::backup::project_name(s.path.as_deref());
     let tracks = armed.iter().map(|&t| TrackRing::new(usize::from(t), RING)).collect();
-    let takes = Arc::new(Takes { on: AtomicBool::new(true), looping: Opt::Loop.on(&s.settings), tracks });
+    let punches = if s.song_mode() { PunchRanges::of(&s.project) } else { PunchRanges::default() };
+    let takes = Arc::new(Takes { on: AtomicBool::new(true), looping: Opt::Loop.on(&s.settings), punches, tracks });
     let mut names: Vec<String> = Vec::new();
     for &t in &armed {
         // Two tracks of one name get files of their own.
@@ -241,7 +245,7 @@ fn place(s: &mut Session, brush: Option<crate::edit::playlist::Brush>) {
                         let _ = std::fs::remove_file(take.path);
                     } else {
                         let position = r.song_pos.or_else(|| take.tick.and_then(|tick| u32::try_from(tick).ok())).unwrap_or(0);
-                        made.entry(t).or_default().push(Placement { path: take.path, frames: take.frames, position });
+                        made.entry(t).or_default().push(Placement { path: take.path, frames: take.frames, position, region: take.region });
                     }
                 }
             }
@@ -292,11 +296,12 @@ pub(crate) fn place_recording<'a>(
             let next = s.project.channels.iter().map(|c| c.mixer_track).max().unwrap_or(0).saturating_add(1);
             Some(next.min(crate::edit::mixer::max_insert(&s.project)))
         });
-        let mut clips = Vec::new();
-        let mut next_row = None;
+        let mut regions = BTreeMap::<u32, Vec<(usize, u64)>>::new();
         for take in takes {
+            let clips = regions.entry(take.region).or_default();
             let length = (take.frames as f64 * ticks_per_frame).ceil().max(1.0) as u32;
             let end = take.position.saturating_add(length);
+            let next_row = clips.last().map(|&(i, _)| (playlist::clips(s)[i].track + 1) % TRACKS);
             let preferred = next_row.unwrap_or_else(|| match mixer {
                 Some(m) => crate::track_links::record_track(s, m, take.position, end),
                 None => playlist::free_track(s, 0, take.position, end),
@@ -314,10 +319,13 @@ pub(crate) fn place_recording<'a>(
             if let Some(index) = playlist::add_audio_clip_on(s, &take.path.to_string_lossy(), row, take.position, mixer, brush) {
                 clips.push((index, take.frames));
                 files.push(take.path.clone());
-                next_row = Some((row + 1) % TRACKS);
             }
         }
-        if clips.len() > 1 {
+        for clips in regions.values() {
+            placed += clips.len();
+            if clips.len() < 2 {
+                continue;
+            }
             // Choose a complete pass over a short pass at the beginning or at Stop. The last wins ties.
             let active = clips.iter().max_by_key(|(_, frames)| *frames).unwrap().0;
             let group = (1..).find(|g| used_groups.insert(*g)).unwrap();
@@ -327,7 +335,6 @@ pub(crate) fn place_recording<'a>(
                 arrangement.clips[i].muted = i != active;
             }
         }
-        placed += clips.len();
     }
     if placed > 0 {
         crate::control::settle_in(s);
@@ -373,7 +380,7 @@ mod tests {
     #[test]
     fn the_tap_fills_each_tracks_ring() {
         let tr = |t| TrackRing::new(t, 8);
-        let takes = Takes { on: AtomicBool::new(true), looping: false, tracks: vec![tr(1), tr(3)] };
+        let takes = Takes { on: AtomicBool::new(true), looping: false, punches: PunchRanges::default(), tracks: vec![tr(1), tr(3)] };
         takes.push(3, 40, &[0.5, 0.25]);
         takes.push(1, 41, &[0.1, 0.2, 0.3, 0.4]);
         takes.push(2, 41, &[1.0, 1.0]);
@@ -396,7 +403,7 @@ mod tests {
 
     #[test]
     fn a_loop_boundary_is_stamped_at_the_first_frame_of_the_next_pass() {
-        let takes = Takes { on: AtomicBool::new(true), looping: true, tracks: vec![TrackRing::new(1, 32)] };
+        let takes = Takes { on: AtomicBool::new(true), looping: true, punches: PunchRanges::default(), tracks: vec![TrackRing::new(1, 32)] };
         takes.push(1, 64, &[0.1; 4]);
         takes.push(1, 65, &[0.2; 6]);
         takes.push(1, 64, &[0.3; 8]);

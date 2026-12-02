@@ -342,17 +342,62 @@ pub fn file_name(project: &str, now: chrono::NaiveDateTime) -> String {
     format!("{project}_{}_REC.wav", now.format("%Y-%m-%d %H-%M-%S"))
 }
 
-/// A pass starts at this offset in the captured stream and at this position in the project.
-#[derive(Clone, Copy, Default)]
+/// The recording state at an arranger tick. A Start marker also identifies its section across loop passes.
+#[derive(Default)]
+pub(crate) struct PunchRanges(Vec<(u64, Option<u32>)>);
+
+impl PunchRanges {
+    pub fn of(project: &os_model::Project) -> Self {
+        use os_model::TimeMarker;
+        let mut marks: Vec<_> = project.arrangement().into_iter().flat_map(|a| &a.markers).filter_map(|marker| {
+            let region = match marker.kind {
+                TimeMarker::PUNCH_IN => Some(marker.position),
+                TimeMarker::PUNCH_OUT => None,
+                _ => return None,
+            };
+            Some((u64::from(marker.position), region))
+        }).collect();
+        marks.sort_by_key(|mark| mark.0);
+        let mut recording = true;
+        marks.retain(|&(_, region)| {
+            let next = region.is_some();
+            let changed = recording != next;
+            recording = next;
+            changed
+        });
+        Self(marks)
+    }
+
+    pub fn at(&self, tick: u64) -> Option<u32> {
+        let next = self.0.partition_point(|&(at, _)| at <= tick);
+        if next == 0 { Some(0) } else { self.0[next - 1].1 }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// A change of recording state at an offset in the captured stream.
+#[derive(Clone, Copy)]
 pub(crate) struct TakeStart {
     pub frame: u64,
     pub tick: Option<u64>,
+    /// None skips the audio until the next boundary. Active sections are grouped separately.
+    pub region: Option<u32>,
+}
+
+impl Default for TakeStart {
+    fn default() -> Self {
+        Self { frame: 0, tick: None, region: Some(0) }
+    }
 }
 
 pub(crate) struct RecordedTake {
     pub path: PathBuf,
     pub frames: u64,
     pub tick: Option<u64>,
+    pub region: u32,
 }
 
 #[derive(Default)]
@@ -511,6 +556,7 @@ fn finish_takes(part: &Path, name: &Path, rate: u32, head: i64, frames: u64, sta
     let mut raw = File::open(part)?;
     let mut takes = Vec::new();
     for (i, start) in starts.iter().enumerate() {
+        let Some(region) = start.region else { continue };
         // Align both ends of each pass with the input latency. The final one only has samples up to Stop.
         let from = (start.frame as i64).saturating_add(head).min(frames);
         let to = starts.get(i + 1).map_or(frames, |next| (next.frame as i64).saturating_add(head).min(frames));
@@ -518,13 +564,14 @@ fn finish_takes(part: &Path, name: &Path, rate: u32, head: i64, frames: u64, sta
         if n == 0 && starts.len() > 1 {
             continue;
         }
-        let wav = if i == 0 { name.to_path_buf() } else { suffixed(name, &format!(" - Take {}", i + 1)) };
+        let number = takes.len() + 1;
+        let wav = if number == 1 { name.to_path_buf() } else { suffixed(name, &format!(" - Take {number}")) };
         let (path, out) = create_unique(&wav)?;
         if let Err(e) = write_take(&mut raw, BufWriter::new(out), rate, from, to.max(from)) {
             let _ = std::fs::remove_file(&path);
             return Err(e);
         }
-        takes.push(RecordedTake { path, frames: n, tick: start.tick });
+        takes.push(RecordedTake { path, frames: n, tick: start.tick, region });
     }
     Ok(takes)
 }
@@ -593,14 +640,38 @@ mod tests {
     }
 
     #[test]
+    fn punched_out_samples_do_not_appear_in_either_recorded_section() {
+        let dir = std::env::temp_dir().join(format!("lemon_punch_recording_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("sample.raw");
+        let raw: Vec<_> = (0..16).flat_map(|i| (i as f32).to_le_bytes()).collect();
+        std::fs::write(&part, raw).unwrap();
+
+        let starts = [
+            TakeStart { frame: 0, tick: Some(0), region: Some(0) },
+            TakeStart { frame: 2, tick: Some(2), region: None },
+            TakeStart { frame: 5, tick: Some(5), region: Some(5) },
+        ];
+        let takes = finish_takes(&part, &dir.join("take.wav"), 48000, 1, 8, &starts).unwrap();
+        assert_eq!(takes.iter().map(|t| (t.frames, t.tick, t.region)).collect::<Vec<_>>(), [(2, Some(0), 0), (2, Some(5), 5)]);
+        let samples = |path: &Path| {
+            std::fs::read(path).unwrap()[44..].chunks_exact(4)
+                .map(|value| f32::from_le_bytes(value.try_into().unwrap())).collect::<Vec<_>>()
+        };
+        assert_eq!(samples(&takes[0].path), [2.0, 3.0, 4.0, 5.0]);
+        assert_eq!(samples(&takes[1].path), [12.0, 13.0, 14.0, 15.0]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn splits_the_wave_at_loop_boundaries_with_input_latency() {
         let dir = tempfile_for_recording("loop");
         let part = dir.join("take.raw");
         let raw: Vec<u8> = (0..16).flat_map(|i| (i as f32).to_le_bytes()).collect();
         std::fs::write(&part, &raw).unwrap();
         let starts = [
-            TakeStart { frame: 0, tick: Some(20) },
-            TakeStart { frame: 4, tick: Some(16) },
+            TakeStart { frame: 0, tick: Some(20), ..TakeStart::default() },
+            TakeStart { frame: 4, tick: Some(16), ..TakeStart::default() },
         ];
         let takes = finish_takes(&part, &dir.join("take.wav"), 48000, 1, 8, &starts).unwrap();
         assert_eq!(takes.iter().map(|t| (t.frames, t.tick)).collect::<Vec<_>>(), [(4, Some(20)), (3, Some(16))]);
