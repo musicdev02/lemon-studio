@@ -6,7 +6,7 @@
 //! Playlist window: tools, picker, track headers, ruler, markers, clips, overlays and popup menus.
 // spec: ui/main-window.md §5–6; ui/playlist.md
 
-use os_model::{AutoMode, Clip, ClipSource, TimeMarker};
+use os_model::{Clip, ClipSource, TimeMarker};
 use os_ui::kit::lemon as lk;
 use os_theme::waves::Waves;
 use os_ui::{Color, Font, Rect};
@@ -1489,21 +1489,13 @@ fn curve(ui: &mut Ui, s: &State, g: &PGeom, i: usize, c: &Clip, ch: u16, edges: 
     if s.playlist.hover_clip == Some(i) {
         for (k, p) in a.points.iter().enumerate() {
             let px = pl::point_x(&s.session, g, c, p.beat);
-            if px < body.x - 4.0 || px > body.right() + 4.0 {
-                continue;
+            if px >= body.x - 4.0 && px <= body.right() + 4.0 {
+                let py = pl::value_y(body, p.value);
+                ui.c.fill_circle(px, py, 4.0, bg.with_alpha(255));
+                ui.c.stroke_circle(px, py, 4.0, 1.5, col);
             }
-            let py = pl::value_y(body, p.value);
-            ui.c.fill_circle(px, py, 4.0, bg.with_alpha(255));
-            ui.c.stroke_circle(px, py, 4.0, 1.5, col);
-            if k > 0 {
-                let q = a.points[k - 1];
-                let x_a = pl::point_x(&s.session, g, c, q.beat);
-                if p.mode.has_tension() && p.mode != AutoMode::Hold && px - x_a > 16.0 {
-                    let mid = (q.beat + p.beat) / 2.0;
-                    let hx = pl::point_x(&s.session, g, c, mid);
-                    let hy = pl::value_y(body, a.value_at(mid).unwrap_or(0.0));
-                    ui.c.stroke_circle(hx, hy, 2.5, 1.0, col.with_alpha(200));
-                }
+            if let Some((hx, hy)) = pl::tension_handle(&s.session, g, c, a, k) {
+                ui.c.stroke_circle(hx, hy, 2.5, 1.0, col.with_alpha(200));
             }
         }
     }

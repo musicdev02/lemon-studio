@@ -2758,7 +2758,7 @@ pub enum PlDrag {
     TimeSel { t0: u32 },
     Marker { i: usize, dt: i64, t0: u32 },
     Point { ch: u16, clip: usize, i: usize, x0: f32, y0: f32, beat0: f64, v0: f64, lock: Option<bool> },
-    Tension { ch: u16, i: usize, y0: f32, t0: f32 },
+    Tension { ch: u16, i: usize, last_y: f32, tension: f32 },
     /// An audio clip's fade-in (`out` false) or fade-out handle (§9a).
     Fade { clip: usize, out: bool },
     FadeTension { clip: usize, out: bool, y0: f32, t0: f32 },
@@ -3062,9 +3062,9 @@ pub fn press_grid(app: &mut App, grid: Rect, right: bool) {
             }
         }
         let auto_clip = matches!(c.source, ClipSource::Channel(ch) if s.session.project.automation(ch).is_some());
-        if auto_clip && matches!(tool, PlTool::Draw | PlTool::Paint | PlTool::Select) && !app.ctrl && g.body(&c).contains(x, y) {
+        if auto_clip && matches!(tool, PlTool::Draw | PlTool::Paint | PlTool::Select) && g.body(&c).contains(x, y) {
             let ClipSource::Channel(ch) = c.source else { return };
-            if let Some(i) = point_near(&s.session, &g, ci, x, y) {
+            if !app.ctrl && let Some(i) = point_near(&s.session, &g, ci, x, y) {
                 if right {
                     s.playlist.popup = Some(point_menu(s, ch, i, x, y));
                     return;
@@ -3075,15 +3075,21 @@ pub fn press_grid(app: &mut App, grid: Rect, right: bool) {
                 app.hint = Cow::Owned(value_text(s, ch, p.value));
                 return;
             }
-            if !right {
-                if let Some(i) = handle_near(&s.session, &g, ci, x, y) {
+            if (!right || !app.ctrl) && let Some(i) = handle_near(&s.session, &g, ci, x, y) {
+                let tension = s.session.project.automation(ch).map_or(0.0, |a| a.points[i].tension);
+                if right {
+                    if tension != 0.0 {
+                        auto_begin(s, ch, "Reset automation tension");
+                        set_point_tension(&mut s.session, ch, i, 0.0);
+                        auto_commit(s);
+                    }
+                } else {
                     auto_begin(s, ch, ARRANGER_EDIT);
-                    let t0 = s.session.project.automation(ch).map_or(0.0, |a| a.points[i].tension);
-                    app.drag = Some(Drag::Pl(PlDrag::Tension { ch, i, y0: y, t0 }));
-                    return;
+                    app.drag = Some(Drag::Pl(PlDrag::Tension { ch, i, last_y: y, tension }));
                 }
+                return app.invalidate();
             }
-            if edge(g.clip_rect(&c), x) == 0 && curve_dist(&s.session, &g, ci, x, y).is_some_and(|d| d <= 6.0) {
+            if !app.ctrl && edge(g.clip_rect(&c), x) == 0 && curve_dist(&s.session, &g, ci, x, y).is_some_and(|d| d <= 6.0) {
                 // Left-click on the curve adds a point (owner); FL's right-click adds one too.
                 auto_begin(s, ch, ARRANGER_EDIT);
                 let beat = beat_at(&s.session, &g, &c, x);
@@ -3529,8 +3535,15 @@ pub fn drag_move(app: &mut App, d: PlDrag, grid: Rect) {
             let v = s.session.project.automation(ch).and_then(|a| a.points.get(i)).map_or(v, |p| p.value);
             app.hint = Cow::Owned(value_text(&app.state, ch, v));
         }
-        PlDrag::Tension { ch, i, y0, t0 } => {
-            crate::edit::playlist::set_point_tension(&mut s.session, ch, i, t0 + (y0 - y) / 80.0);
+        PlDrag::Tension { ch, i, last_y, tension } => {
+            // Apply the modifier to this motion only, so pressing it mid-drag does not jump.
+            let scale = if app.ctrl { 800.0 } else { 80.0 };
+            let next = (tension + (last_y - y) / scale).clamp(-1.0, 1.0);
+            if next != tension {
+                set_point_tension(&mut s.session, ch, i, next);
+            }
+            app.drag = Some(Drag::Pl(PlDrag::Tension { ch, i, last_y: y, tension: next }));
+            app.hint = Cow::Owned(format!("Curve tension {next:+.2}"));
         }
         PlDrag::Fade { clip, out } => {
             let Some(c) = clips(&s.session).get(clip).copied() else { return };
@@ -6072,22 +6085,29 @@ pub fn point_near(s: &crate::session::Session, g: &PGeom, ci: usize, x: f32, y: 
         .map(|(i, _)| i)
 }
 
-/// The tension handle (the segment's midpoint on the curve) near (x, y): index of the segment's end point.
+/// The visible handle for the segment ending at point `i`, including segments cut by a clip's trim.
+pub fn tension_handle(s: &crate::session::Session, g: &PGeom, c: &Clip, a: &os_model::Automation, i: usize) -> Option<(f32, f32)> {
+    let p = a.points.get(i.checked_sub(1)?)?;
+    let q = a.points.get(i)?;
+    if !q.mode.has_tension() || point_x(s, g, c, q.beat) - point_x(s, g, c, p.beat) <= 16.0 {
+        return None;
+    }
+    let body = g.body(c);
+    let mid = (p.beat + q.beat) / 2.0;
+    let x = point_x(s, g, c, mid);
+    if x < body.x || x >= body.right() {
+        return None;
+    }
+    let y = value_y(body, a.value_at(mid)?);
+    body.contains(x, y).then_some((x, y))
+}
+
+/// The visible tension handle near (x, y), by index of the segment's end point.
 pub fn handle_near(s: &crate::session::Session, g: &PGeom, ci: usize, x: f32, y: f32) -> Option<usize> {
     let c = clips(s).get(ci)?;
     let ClipSource::Channel(ch) = c.source else { return None };
     let a = s.project.automation(ch)?;
-    let body = g.body(c);
-    (1..a.points.len()).find(|&i| {
-        let (p, q) = (a.points[i - 1], a.points[i]);
-        if !q.mode.has_tension() || matches!(q.mode, AutoMode::Hold) {
-            return false;
-        }
-        let mid = (p.beat + q.beat) / 2.0;
-        let hx = point_x(s, g, c, mid);
-        let hy = value_y(body, a.value_at(mid).unwrap_or(0.0));
-        (hx - x).hypot(hy - y) <= 6.0 && (point_x(s, g, c, q.beat) - point_x(s, g, c, p.beat)) > 16.0
-    })
+    (1..a.points.len()).find(|&i| tension_handle(s, g, c, a, i).is_some_and(|(hx, hy)| (hx - x).hypot(hy - y) <= 6.0))
 }
 
 /// Distance from (x, y) to the curve at x.

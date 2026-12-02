@@ -15894,6 +15894,120 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn automation_tension_handles_work_on_trimmed_clips_and_reopen() {
+        use crate::playlist::{self as pl, PlDrag};
+        use os_model::{AutoMode, AutoPoint, Clip, ClipSource, target};
+
+        let dir = std::env::temp_dir().join(format!("lemon-auto-tension-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("Held.wav");
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&wav).unwrap(), 48_000, &vec![0.4; 96_000]).unwrap();
+        let mut project = test_project();
+        project.channels[0].sample_path = Some(wav.to_string_lossy().into_owned());
+        let mut app = App::new(None);
+        app.state.session.project = crate::locked::Locked::new(project);
+        let channel = pl::create_automation(&mut app.state, target::mixer(0, target::MIXER_VOLUME), "Gain curve", 0.25);
+        let ppq = u32::from(app.state.session.project.ppq);
+        let source = ClipSource::Channel(channel);
+        let p = app.state.session.project.get_mut();
+        let ch = p.channels.iter_mut().find(|ch| ch.index == channel).unwrap();
+        (ch.pan, ch.volume) = (-0.5, 0.75);
+        let a = p.automation_mut(channel).unwrap();
+        a.points = vec![
+            AutoPoint::new(0.0, 0.1),
+            AutoPoint { tension: 0.5, ..AutoPoint::new(4.0, 0.9) },
+            AutoPoint { mode: AutoMode::SmoothStairs, tension: -0.25, flag: 0, ..AutoPoint::new(5.0, 0.2) },
+        ];
+        a.lfo.speed = 12345;
+        let lfo = a.lfo.clone();
+        let arr = p.arrangement_mut().unwrap();
+        let trimmed = arr.clips.iter_mut().find(|c| c.source == source).unwrap();
+        trimmed.length = ppq * 5 / 2;
+        trimmed.window = Some((0.5, 3.0));
+        arr.clips.push(Clip::new(ppq * 4, ppq * 5, 2, source));
+        crate::control_ui::settle_ids(&mut app.state);
+        app.state.raise(Win::Playlist);
+        app.state.playlist_bar_w = 480.0;
+        app.state.playlist.row_h = 100.0;
+        let mut c = Canvas::new(1920, 1080, 1.0).unwrap();
+        frame(&mut app, &mut c, None);
+        let grid = hit_rect(&app, &Action::PlaylistArea);
+        let handle = |app: &App| {
+            let geom = pl::PGeom::new(&app.state, grid);
+            let clips = pl::clips(&app.state.session);
+            let i = clips.iter().position(|c| c.source == source && c.window.is_some()).unwrap();
+            let a = app.state.session.project.automation(channel).unwrap();
+            assert!(pl::point_x(&app.state.session, &geom, &clips[i], a.points[1].beat) > geom.body(&clips[i]).right());
+            let (x, y) = pl::tension_handle(&app.state.session, &geom, &clips[i], a, 1).unwrap();
+            assert_eq!(pl::handle_near(&app.state.session, &geom, i, x, y), Some(1));
+            assert_eq!(pl::point_near(&app.state.session, &geom, i, x, y), None);
+            (x, y)
+        };
+        let points = |app: &App| app.state.session.project.automation(channel).unwrap().points.clone();
+        let tension = |app: &App| points(app)[1].tension;
+        let original = points(&app);
+        let before_clips = pl::clips(&app.state.session).to_vec();
+        let steps = app.state.session.history.done();
+        let (x, y) = handle(&app);
+        app.mouse_move(x, y);
+        app.ctrl = true;
+        app.mouse_down();
+        assert!(matches!(app.drag, Some(Drag::Pl(PlDrag::Tension { .. }))));
+        app.mouse_move(x, y - 8.0);
+        assert!((tension(&app) - 0.51).abs() < 1e-6);
+        app.ctrl = false;
+        app.mouse_move(x, y - 16.0);
+        assert!((tension(&app) - 0.61).abs() < 1e-6, "releasing Ctrl affects only the added motion");
+        app.mouse_up();
+        assert_eq!(app.state.session.history.done(), steps + 1);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Arranger edit"));
+        assert_eq!(points(&app), original);
+
+        let render = |project: &os_model::Project| {
+            let mut e = os_engine::Engine::new(project, &mut os_engine::SampleLibrary::new(None), 48_000, os_engine::PlayMode::Song);
+            e.seek_tick(u64::from(ppq));
+            e.note_on(0, 60, 100);
+            let mut audio = [0.0f32; 1024];
+            e.process(&mut audio);
+            audio
+        };
+        let before = render(&app.state.session.project);
+        let reset = |app: &mut App, c: &mut Canvas| {
+            frame(app, c, None);
+            let (x, y) = handle(app);
+            app.mouse_move(x, y);
+            app.mouse_down_right();
+            app.mouse_up();
+        };
+        reset(&mut app, &mut c);
+        let mut straight = original.clone();
+        straight[1].tension = 0.0;
+        assert_eq!(points(&app), straight);
+        assert_eq!(pl::clips(&app.state.session), before_clips);
+        assert_eq!(app.state.session.history.done(), steps + 1);
+        reset(&mut app, &mut c);
+        assert_eq!(app.state.session.history.done(), steps + 1, "resetting zero creates no step");
+        let after = render(&app.state.session.project);
+        assert!(before.iter().zip(after).any(|(a, b)| (*a - b).abs() > 0.005), "tension changes audible gain");
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Reset automation tension"));
+        assert!(render(&app.state.session.project) == before);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some("Reset automation tension"));
+
+        let path = dir.join("Tension.lemon");
+        assert!(app.save_to_result(path.clone()));
+        app.open(path);
+        let p = &app.state.session.project;
+        let a = p.automation(channel).unwrap();
+        assert_eq!(a.points, straight);
+        assert_eq!(a.lfo, lfo);
+        assert_eq!((p.channel(channel).unwrap().pan, p.channel(channel).unwrap().volume), (-0.5, 0.75));
+        let trimmed = p.arrangement().unwrap().clips.iter().find(|c| c.source == source && c.window.is_some()).unwrap();
+        assert_eq!((trimmed.length, trimmed.window), (ppq * 5 / 2, Some((0.5, 3.0))));
+        assert!(render(p) == after);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// The CPU panel opens Settings > Audio; its combos open menus over the window and a choice becomes the audio
     /// settings (spec: ui/main-window.md "CPU panel", ui/settings.md "Audio").
     #[test]
