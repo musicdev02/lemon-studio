@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -42,10 +43,37 @@ pub enum NCmd {
     StockLength(crate::playlist::Snap),
     /// Make a channel rack row the piano roll's channel (the title's channel menu).
     Target(usize),
+    Colour(u8),
+    Recolour(u8),
+    SelectColour(u8),
 }
 
 fn item(label: &'static str, c: NCmd) -> PItem {
     PItem::new(label, Cmd::Piano(c))
+}
+
+/// Colour names and swatches for the sixteen stored note groups. Group zero uses the theme's default note colour.
+pub const COLOURS: [(&str, u32); 16] = [
+    ("Default", 0), ("Lime", 0xaebf50), ("Gold", 0xd2ae46), ("Orange", 0xdf8b4f),
+    ("Coral", 0xe37062), ("Rose", 0xd36788), ("Pink", 0xd685b1), ("Lilac", 0xb494d7),
+    ("Violet", 0x9881d5), ("Indigo", 0x828ed6), ("Sky", 0x6bace0), ("Cyan", 0x60bdcc),
+    ("Teal", 0x55b8a8), ("Mint", 0x7bc497), ("Olive", 0xaaa477), ("Slate", 0x9ea9bc),
+];
+
+pub fn colour_menu(s: &State, x: f32, y: f32) -> Popup {
+    let list = |make: fn(u8) -> NCmd, current: Option<u8>| -> Vec<PItem> {
+        COLOURS.iter().enumerate().map(|(i, (name, _))| {
+            let colour = i as u8;
+            let mark = current.map_or(Mark::None, |c| Mark::Radio(c == colour));
+            PItem::new(format!("{}  {name}", i + 1), Cmd::Piano(make(colour))).mark(mark)
+        }).collect()
+    };
+    let items = vec![
+        PItem::sub("New notes", list(NCmd::Colour, Some(s.piano.colour))),
+        PItem::sub("Recolor selected notes", list(NCmd::Recolour, None)),
+        PItem::sub("Select by color", list(NCmd::SelectColour, None)),
+    ];
+    Popup { x, y, items, sub: None, scroll: [0; 2] }
 }
 
 /// The toolbar's Tools menu (§11).
@@ -354,6 +382,35 @@ pub fn run(app: &mut App, cmd: NCmd) -> Option<String> {
             let m = target(s, row);
             app.invalidate();
             return Some(m);
+        }
+        NCmd::Colour(colour) => {
+            s.piano.colour = colour.min(15);
+            return None;
+        }
+        NCmd::Recolour(colour) => {
+            let selected = s.piano.selection(s.pattern(), piano::channel(s));
+            let colour = colour.min(15);
+            if let Some(ch) = piano::channel(s) {
+                let notes = piano::notes(&s.session);
+                let changed: Vec<_> = selected.into_iter().filter(|&i| notes.get(i).is_some_and(|n| n.channel == ch && n.colour() != colour)).collect();
+                if !changed.is_empty() {
+                    piano::snapshot_as(&mut s.session, "Piano roll note color");
+                    let notes = &mut piano::pattern_mut(&mut s.session).notes;
+                    for i in changed {
+                        notes[i].set_colour(colour);
+                    }
+                    s.session.dirty = true;
+                }
+            }
+            return None;
+        }
+        NCmd::SelectColour(colour) => {
+            if let Some(ch) = piano::channel(s) {
+                let selected = piano::notes(&s.session).iter().enumerate()
+                    .filter_map(|(i, n)| (n.channel == ch && n.colour() == colour).then_some(i)).collect();
+                s.piano.select(s.pattern(), ch, selected);
+            }
+            return None;
         }
     };
     s.session.dirty = true;

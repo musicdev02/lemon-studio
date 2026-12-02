@@ -1,6 +1,7 @@
 // Copyright (C) 2026 ItsAlphaNeon
 // Copyright (C) 2026 OpenAI
 // Copyright (C) 2026 thacer13
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -1433,6 +1434,10 @@ impl Note {
     /// The note's colour group, 0..=15 (the low nibble of byte 19).
     pub fn colour(&self) -> u8 {
         self.group & 0x0F
+    }
+
+    pub fn set_colour(&mut self, colour: u8) {
+        self.group = (self.group & !0x0F) | (colour & 0x0F);
     }
 
     /// Byte-19 value of a note's own portamento switch (spec: audio/note-rules.md, "A note's own portamento switch").

@@ -1,5 +1,6 @@
 // Copyright (C) 2026 ItsAlphaNeon
 // Copyright (C) 2026 thacer13
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -133,20 +134,19 @@ pub fn paint(ui: &mut Ui, s: &State, r: Rect, f: &FrameInfo) {
     let tab = l.tab;
     let lemon = super::lemon(ui);
     ui.c.fill_rect(tab, t.window_title);
-    let green = t.note_top.mix(t.note_bottom, 0.6);
+    let colour = note_colour(t, s.piano.colour).unwrap_or_else(|| t.note_top.mix(t.note_bottom, 0.6));
     if lemon {
         // Lemon (spec: ui/lemon-design.md §6): a rounded colour tile instead of the slanted tab.
-        ui.c.fill_rrect(Rect::new(tab.x + 3.0, tab.y + 3.0, tab.w - 6.0, tab.h - 6.0), lk::r_btn(t), green);
+        ui.c.fill_rrect(Rect::new(tab.x + 3.0, tab.y + 3.0, tab.w - 6.0, tab.h - 6.0), lk::r_btn(t), colour);
     } else {
-        ui.c.fill_polygon(&[(tab.x, tab.bottom()), (tab.x + 31.0, tab.y), (tab.right(), tab.y), (tab.right(), tab.bottom())], green);
-        ui.c.line(tab.x + 0.5, tab.bottom() - 0.5, tab.x + 31.0, tab.y + 0.5, 1.0, t.note_top.shade(0.15));
+        ui.c.fill_polygon(&[(tab.x, tab.bottom()), (tab.x + 31.0, tab.y), (tab.right(), tab.y), (tab.right(), tab.bottom())], colour);
+        ui.c.line(tab.x + 0.5, tab.bottom() - 0.5, tab.x + 31.0, tab.y + 0.5, 1.0, colour.shade(0.15));
     }
-    let ink = green.shade(-0.3);
+    let ink = colour.shade(-0.68);
     ui.c.polyline(&[(tab.right() - 15.0, tab.y + 16.0), (tab.right() - 10.0, tab.y + 16.0), (tab.right() - 7.0, tab.y + 7.0), (tab.right() - 3.0, tab.y + 7.0)], 1.6, ink);
     ui.c.fill_polygon(&[(tab.right() - 4.0, tab.bottom() - 18.0), (tab.right() - 4.0, tab.bottom() - 5.0), (tab.right() - 17.0, tab.bottom() - 5.0)], ink);
-    // Note colours: not available yet, greyed out.
-    ui.off(tab, "Note color");
-    ui.veil(tab, t.window_title);
+    let hint = format!("Note color group {}: {}", s.piano.colour + 1, crate::piano_tools::COLOURS[usize::from(s.piano.colour)].0);
+    ui.hit(tab, Action::PianoColourMenu, hint);
 
     overview(ui, s, &l, &g, notes, ch);
     // A time-signature marker shows its signature (spec: ui/pattern-time-signature.md §2).
@@ -186,6 +186,8 @@ pub fn paint(ui: &mut Ui, s: &State, r: Rect, f: &FrameInfo) {
         } else if n.muted() {
             // Muted (§9): grey body, measured from FL.
             (ui.t.s(0x6d7276), ui.t.s(0x63686c), ui.t.s(0x474a4d), ui.t.tx(0xc4c8cc))
+        } else if let Some(colour) = note_colour(t, n.colour()) {
+            (colour.shade(0.12), colour, colour.shade(-0.38), Color::rgb(0x14171c))
         } else {
             (t.note_top, t.note_bottom, t.note_rim, t.note_text)
         };
@@ -311,6 +313,10 @@ pub fn paint(ui: &mut Ui, s: &State, r: Rect, f: &FrameInfo) {
         ui.scaled(super::popup_scale(ui.c.scale), |ui, k| lane_menu(ui, s, &l, k));
     }
     resize_zones(ui, s, Win::PianoRoll, outer);
+}
+
+fn note_colour(t: &os_theme::Palette, group: u8) -> Option<Color> {
+    (group > 0).then(|| t.h(crate::piano_tools::COLOURS[usize::from(group)].1))
 }
 
 /// Notes of one key at once (a copy laid on another, or two overlapping in part): each lies on the ones before it,
@@ -714,6 +720,8 @@ fn velocity_panel(ui: &mut Ui, s: &State, l: &Layout, g: &Geom, notes: &[Note], 
             (t.note_sel_top.mix(t.note_sel_bottom, 0.4), t.note_sel_rim)
         } else if n.muted() {
             (ui.t.s(0x80858a), ui.t.s(0x474a4d))
+        } else if let Some(colour) = note_colour(t, n.colour()) {
+            (colour, colour.shade(-0.45))
         } else {
             (t.velocity, t.velocity_dot)
         };

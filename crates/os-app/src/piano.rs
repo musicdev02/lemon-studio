@@ -1,5 +1,6 @@
 // Copyright (C) 2026 ItsAlphaNeon
 // Copyright (C) 2026 thacer13
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -81,9 +82,11 @@ pub struct PianoState {
     pub bar_span: Option<f32>,
     /// Length of the last note added, moved or resized; 0 = not yet (§8: first note is PPQ/2).
     pub last_len: u32,
-    /// The last note clicked or edited in the event panel: new notes take its controls (velocity, pan, release, cutoff,
-    /// resonance, fine pitch, repeat, colour), as FL does; `None` = the defaults.
+    /// The last note clicked or edited in the event panel: new notes take its velocity, pan, release, cutoff,
+    /// resonance, fine pitch and repeat. `None` = the defaults.
     pub last_controls: Option<Note>,
+    /// Colour group for new notes, independent of the last touched note's other controls.
+    pub colour: u8,
     /// Key held with the mouse (keyboard press or a dragged note), lit on the keyboard (§4).
     pub held: Option<i32>,
     /// Keys held on the typing keyboard as (channel index, key), lit too (ui/typing-keyboard.md).
@@ -131,6 +134,7 @@ impl Default for PianoState {
             bar_span: None,
             last_len: 0,
             last_controls: None,
+            colour: 0,
             held: None,
             typed: Vec::new(),
             tool: Tool::Draw,
@@ -487,6 +491,7 @@ pub fn add_note(s: &mut State, channel: u16, tick: u32, key: i32) -> usize {
     if let Some(t) = s.piano.last_controls {
         copy_controls(&t, &mut note);
     }
+    note.set_colour(s.piano.colour);
     let p = pattern_mut(&mut s.session);
     p.notes.push(note);
     p.notes.len() - 1

@@ -290,6 +290,7 @@ pub enum Action {
     PianoSplitter,
     /// Event panel "Control" button and its menu entries (index into `Lane::ALL`).
     PianoLaneMenu,
+    PianoColourMenu,
     /// Toolbar "Piano roll tools" button: the Tools menu (spec: ui/piano-roll.md §11).
     PianoToolsMenu,
     /// Toolbar magnet: the Snap menu; right-click: Stock note lengths (spec: ui/piano-snap.md §1).
@@ -8942,6 +8943,10 @@ impl App {
                 self.hint = Cow::Owned(s.knob_text(id));
             }
             Action::PianoLaneMenu => s.lane_menu = true,
+            Action::PianoColourMenu => {
+                let (x, y) = self.mouse;
+                s.playlist.popup = Some(crate::piano_tools::colour_menu(s, x, y + 10.0));
+            }
             Action::PianoToolsMenu => {
                 let (x, y) = self.mouse;
                 s.playlist.popup = Some(crate::piano_tools::tools_menu(s, x - 6.0, y + 10.0));
@@ -16133,6 +16138,54 @@ mod tests {
         piano::pattern_mut(&mut app.state.session).notes[0].velocity = velocity;
         frame(&mut app, &mut c, None);
         (app, c)
+    }
+
+    #[test]
+    fn piano_colour_pick_recolour_select_and_roundtrip() {
+        use crate::piano_tools::NCmd;
+        let (mut app, mut c) = piano_with_note(100);
+        let ch = piano::channel(&app.state).unwrap();
+        let pattern = app.state.pattern();
+        let first = &mut piano::pattern_mut(&mut app.state.session).notes[0];
+        first.set_muted(true);
+        first.set_porta(true);
+        first.set_slide(true);
+        first.group |= 0x80;
+        let mut other = Note::step(ch + 1, 0);
+        other.set_colour(7);
+        piano::pattern_mut(&mut app.state.session).notes.push(other);
+
+        // The tab is a real hit and supplies the active new-note colours.
+        let tab = hit_rect(&app, &Action::PianoColourMenu);
+        click(&mut app, &mut c, tab);
+        let pop = app.state.playlist.popup.as_ref().unwrap();
+        assert_eq!(pop.items[0].children[7].cmd, Cmd::Piano(NCmd::Colour(7)));
+        let pick = |app: &mut App, cmd| crate::playlist::run(app, Cmd::Piano(cmd));
+        pick(&mut app, NCmd::Colour(7));
+        app.mouse_move(600.0, 500.0);
+        app.mouse_down();
+        app.mouse_up();
+        pick(&mut app, NCmd::SelectColour(7));
+        let selected = app.state.piano.selection(pattern, Some(ch));
+        assert_eq!(selected.len(), 1);
+        assert_eq!(piano::notes(&app.state.session)[selected[0]].colour(), 7);
+
+        let muted = |app: &App| piano::notes(&app.state.session).iter().position(|n| n.channel == ch && n.muted()).unwrap();
+        app.state.piano.select(pattern, ch, vec![muted(&app)]);
+        pick(&mut app, NCmd::Recolour(3));
+        let first = piano::notes(&app.state.session)[muted(&app)];
+        assert_eq!(first.group, 0xb3);
+        assert!(first.slide());
+        app.undo_key(false);
+        assert_eq!(piano::notes(&app.state.session)[muted(&app)].group, 0xb0);
+        app.state.piano.select(pattern, ch, vec![muted(&app)]);
+        pick(&mut app, NCmd::Recolour(3));
+        let path = std::env::temp_dir().join(format!("os_piano_colour_{}.lemon", std::process::id()));
+        app.save_to(path.clone());
+        app.open(path.clone());
+        let first = piano::notes(&app.state.session).iter().find(|n| n.channel == ch && n.muted()).unwrap();
+        assert_eq!(first.group, 0xb3);
+        std::fs::remove_file(path).unwrap();
     }
 
     /// A clicked note sounds at its own velocity, and keeps it when dragged to other keys (issue #384).
