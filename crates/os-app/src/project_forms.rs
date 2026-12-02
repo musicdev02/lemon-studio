@@ -28,6 +28,8 @@ pub enum Form {
     /// Rack > Create instrument.
     #[cfg(feature = "stock-soundfont")]
     Capture(crate::instrument_capture_ui::Form),
+    #[cfg(feature = "stock-soundfont")]
+    CaptureProgress { done: usize, total: usize },
     /// The rack's local Loop Starter draft.
     LoopStarter(crate::loop_starter_ui::Draft),
 }
@@ -381,6 +383,8 @@ impl App {
                     crate::instrument_capture_ui::choose_file(self, f);
                 }
             }
+            #[cfg(feature = "stock-soundfont")]
+            Form::CaptureProgress { .. } => crate::instrument_capture_ui::cancel(self, true),
             Form::Clip(f) => {
                 if reply == Reply::Button(Answer::Ok) && let Ok(playback) = f.playback() {
                     if let Err(e) = crate::playlist::edit_clip_playback(&mut self.state, f.clip, playback) {

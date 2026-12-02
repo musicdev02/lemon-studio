@@ -20,6 +20,13 @@ pub struct Form {
     pub(crate) focus: usize,
 }
 
+pub(crate) struct Pending {
+    job: capture::Job,
+    form: Form,
+    name: String,
+    target: PathBuf,
+}
+
 impl Form {
     fn new(channel: u32, settings: Settings) -> Self {
         let values = [
@@ -65,6 +72,10 @@ impl Form {
 }
 
 pub fn open(app: &mut App, row: usize) {
+    if app.instrument_capture.is_some() {
+        app.say("Finishing the current instrument capture".into());
+        return;
+    }
     if capture::available(&app.state.session, row) {
         crate::control_ui::settle_ids(&mut app.state);
         let id = app.state.session.project.channels[row].id.0;
@@ -89,44 +100,106 @@ pub fn choose_file(app: &mut App, form: Form) {
 }
 
 pub fn save_chosen(app: &mut App, form: Form, target: PathBuf) {
-    match add(app, &form, &target) {
-        Ok(()) => {
-            app.state.message = Some(format!("Created {}", target.display()));
-            app.state.browser_dirs.borrow_mut().clear();
+    match begin(app, &form, &target) {
+        Ok((job, name)) => {
+            let (_, total) = job.progress();
+            app.instrument_capture = Some(Pending { job, form, name, target });
+            app.show_form(Body::Project(project_forms::Form::CaptureProgress { done: 0, total }));
         }
-        Err(problem) => {
-            app.show_form(Body::Project(project_forms::Form::Capture(form)));
-            app.tell(Kind::Warning, TITLE, dialog::spans(&[&problem]));
-        }
+        Err(problem) => retry(app, form, &problem),
     }
-    app.invalidate();
 }
 
-fn add(app: &mut App, form: &Form, target: &Path) -> Result<(), String> {
+fn begin(app: &App, form: &Form, target: &Path) -> Result<(capture::Job, String), String> {
+    if app.instrument_capture.is_some() {
+        return Err("Wait for the current capture to finish".into());
+    }
     if !target.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("sf2")) {
         return Err("Choose a file ending in .sf2".into());
     }
     let source = form.row(app).ok_or("The source channel was removed")?;
     let settings = form.settings()?;
     let name = target.file_stem().and_then(|name| name.to_str()).filter(|name| !name.is_empty()).ok_or("Choose a name for the SoundFont")?;
-    let state = capture::export(&app.state.session, source, name, target, settings)?;
+    let job = capture::Job::start(&app.state.session, source, name, target, settings)?;
+    Ok((job, name.to_owned()))
+}
+
+fn retry(app: &mut App, form: Form, problem: &str) {
+    app.show_form(Body::Project(project_forms::Form::Capture(form)));
+    app.tell(Kind::Warning, TITLE, dialog::spans(&[problem]));
+}
+
+fn close_progress(app: &mut App) {
+    let before = app.state.dialogs.len();
+    app.state.dialogs.retain(|modal| !matches!(modal.body, Body::Project(project_forms::Form::CaptureProgress { .. })));
+    if app.state.dialogs.len() != before {
+        app.modal_changed();
+    }
+}
+
+pub(crate) fn cancel(app: &mut App, report: bool) {
+    if let Some(capture) = &app.instrument_capture {
+        capture.job.cancel();
+        close_progress(app);
+        if report {
+            app.say("Instrument capture cancelled".into());
+        }
+    }
+}
+
+pub(crate) fn tick(app: &mut App) {
+    let Some(pending) = &app.instrument_capture else { return };
+    if !pending.job.ready() {
+        let (done, _) = pending.job.progress();
+        let changed = app.state.dialogs.iter_mut().any(|modal| match &mut modal.body {
+            Body::Project(project_forms::Form::CaptureProgress { done: value, .. }) => std::mem::replace(value, done) != done,
+            _ => false,
+        });
+        if changed {
+            app.invalidate();
+        }
+        return;
+    }
+    let Pending { job, form, name, target } = app.instrument_capture.take().unwrap();
+    close_progress(app);
+    match job.finish().and_then(|bank| bank.map(capture::Bank::publish).transpose()) {
+        Ok(Some(state)) => {
+            insert(app, name, state);
+            app.state.message = Some(format!("Created {}", target.display()));
+            app.state.browser_dirs.borrow_mut().clear();
+            app.invalidate();
+        }
+        Ok(None) => {}
+        Err(problem) => retry(app, form, &problem),
+    }
+}
+
+fn insert(app: &mut App, name: String, state: Vec<u8>) {
     app.finish_rack_graph();
     crate::piano_dlg::cancel_tool(&mut app.state);
     crate::control_ui::edit_app(app, TITLE, crate::control::command::Region::Project, |app| {
         let s = &mut app.state;
-        let row = crate::projects::add_plugin_channel_in(&mut s.session, crate::soundfont::FILE_NAME, name.into(), state);
+        let row = crate::projects::add_plugin_channel_in(&mut s.session, crate::soundfont::FILE_NAME, name, state);
         s.selected_channel = row;
         s.rack.select_only(row);
         crate::rack::autosize(s);
     });
     app.sync_soundfont();
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{dialog::Reply, rack::RCmd};
+
+    fn finish(app: &mut App) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.instrument_capture.is_some() {
+            assert!(std::time::Instant::now() < deadline, "capture worker did not finish");
+            app.export_tick();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
 
     #[test]
     fn rack_capture_failure_retries_and_insertion_undoes_as_one_step() {
@@ -167,8 +240,20 @@ mod tests {
         assert!(matches!(app.state.dialogs.last().map(|modal| &modal.body), Some(Body::Msg(_))));
         app.state.dialogs.clear();
 
+        let cancelled = dir.join("Cancelled.sf2");
+        app.dialog_done(Then::CaptureInstrument(form.clone()), Reply::File(Some(cancelled.clone())));
+        assert!(matches!(app.state.dialogs.last().map(|modal| &modal.body),
+            Some(Body::Project(project_forms::Form::CaptureProgress { total: 4, .. }))));
+        assert_eq!(app.state.session.project, original);
+        app.dialog_key(&crate::keys::Key::Named(crate::keys::NamedKey::Escape), false, false);
+        assert!(!app.modal_open());
+        finish(&mut app);
+        assert!(!cancelled.exists());
+        assert_eq!(app.state.session.history.done, steps);
+
         let output = dir.join("Bank.sf2");
-        app.dialog_done(Then::CaptureInstrument(form), Reply::File(Some(output.clone())));
+        app.dialog_done(Then::CaptureInstrument(form.clone()), Reply::File(Some(output.clone())));
+        finish(&mut app);
         let s = &app.state.session;
         assert_eq!(s.history.done, steps + 1);
         assert_eq!(s.project.channels.len(), original.channels.len() + 1);
@@ -181,6 +266,12 @@ mod tests {
         assert!(output.is_file());
         assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(TITLE));
         assert_eq!(app.state.session.project.channels.len(), original.channels.len() + 1);
+        let abandoned = dir.join("Abandoned.sf2");
+        app.dialog_done(Then::CaptureInstrument(form), Reply::File(Some(abandoned.clone())));
+        assert!(app.instrument_capture.is_some());
+        app.empty_project();
+        finish(&mut app);
+        assert!(!abandoned.exists());
         drop(app);
         crate::plugins::sweep_retired();
         std::fs::remove_dir_all(dir).unwrap();

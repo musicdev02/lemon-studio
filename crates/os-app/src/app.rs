@@ -1419,6 +1419,8 @@ pub struct App {
     pub state: State,
     pub(crate) piano_script: Option<crate::piano_script::Pending>,
     pub theme: Theme,
+    #[cfg(feature = "stock-soundfont")]
+    pub(crate) instrument_capture: Option<crate::instrument_capture_ui::Pending>,
     /// The dropout log's watch (`crate::dropout_log`), and whether the transport played at the last tick: a start is
     /// logged.
     #[cfg(target_os = "linux")]
@@ -1617,6 +1619,8 @@ impl App {
         #[cfg(not(test))]
         let project = default_project(&crate::settings_file::store());
         let mut app = App {
+            #[cfg(feature = "stock-soundfont")]
+            instrument_capture: None,
             #[cfg(target_os = "linux")]
             audio_watch: Default::default(),
             #[cfg(target_os = "linux")]
@@ -2006,6 +2010,8 @@ impl App {
     /// Follows a running export: moves the progress bar, then reports the result (a pattern render's goes to
     /// `pattern_render_done`).
     pub fn export_tick(&mut self) {
+        #[cfg(feature = "stock-soundfont")]
+        crate::instrument_capture_ui::tick(self);
         match crate::export::poll(&mut self.state.session) {
             crate::export::Polled::Idle => {}
             crate::export::Polled::Running => self.damage_rect(crate::loading_ui::panel_rect(self.state.screen).outset(4.0)),
@@ -2526,6 +2532,8 @@ impl App {
     pub(crate) fn forget_project_ui(&mut self) {
         self.remote = Default::default();
         self.piano_script = None;
+        #[cfg(feature = "stock-soundfont")]
+        crate::instrument_capture_ui::cancel(self, false);
         let s = &mut self.state;
         s.link_box = None;
         s.multilink = Default::default();

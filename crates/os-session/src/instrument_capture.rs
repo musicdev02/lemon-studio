@@ -4,7 +4,11 @@
 
 //! Captures rooted key and velocity zones to a standalone SoundFont. The detached source plays dry.
 
-use std::{fs::File, io::Write, path::Path};
+use std::fs::File;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
+use std::thread::JoinHandle;
 
 use lemon_soundfont::{sf2::Font, state::State};
 use os_engine::{Instrument, TransportInfo};
@@ -94,43 +98,154 @@ pub fn available(s: &Session, row: usize) -> bool {
         })
 }
 
-/// Exports a bank and returns the model state that opens it. The source and project are not modified.
-pub fn export(s: &Session, row: usize, name: &str, target: &Path, settings: Settings) -> Result<Vec<u8>, String> {
-    let path = std::path::absolute(target).map_err(|e| e.to_string())?;
-    if std::fs::symlink_metadata(&path).is_ok() {
-        return Err("Choose a new SoundFont file name".into());
-    }
-    let stored = path.to_str().filter(|text| text.chars().count() <= usize::from(u8::MAX)
-        && text.chars().all(|c| c != '\0' && u8::try_from(c).is_ok()))
-        .ok_or("Choose a SoundFont path that fits in 255 Latin-1 characters")?;
-    let plan = settings.plan()?;
-    let source = detached(s, row)?;
-    let tempo = s.project.tempo.unwrap_or(130.0).max(1.0);
-    let signature = s.project.signature().unwrap_or((4, 4));
-    // Factory and file state calls stay on the UI thread; processing runs on its own audio thread.
-    let zones = std::thread::scope(|scope| {
-        scope.spawn(|| capture(&source, settings, &plan, tempo, signature)).join()
-    }).map_err(|_| "Instrument capture stopped unexpectedly")??;
-    drop(source);
-    let bytes = capture_font::encode(name, RATE, &zones);
-    drop(zones);
-    let font = Font::parse(&bytes)?;
-    let mut state = State::default();
-    state.set_path(stored);
-    state.set_preset(&font, 0);
-    write_font(&path, &bytes).map_err(|e| format!("Could not write {}: {e}", path.display()))?;
-    Ok(state.to_bytes())
+#[derive(Default)]
+struct Signals {
+    cancelled: AtomicBool,
+    completed: AtomicUsize,
 }
 
-fn write_font(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    // A file may be in use by another channel. Do not replace it even if it appeared during capture.
-    let mut file = File::create_new(path)?;
-    let written = file.write_all(bytes).and_then(|()| file.sync_all());
-    drop(file);
-    if written.is_err() {
-        let _ = std::fs::remove_file(path);
+impl Signals {
+    fn check(&self) -> Result<(), String> {
+        if self.cancelled.load(Ordering::Relaxed) { Err("Instrument capture cancelled".into()) } else { Ok(()) }
     }
-    written
+}
+
+/// An offline capture owned by the UI. The extra reference keeps the detached plugin's destructor on the UI thread.
+pub struct Job {
+    _source: SharedPlugin,
+    signals: Arc<Signals>,
+    total: usize,
+    worker: Option<JoinHandle<Result<Bank, String>>>,
+}
+
+impl Job {
+    /// Snapshot the live state and activate a detached source on the UI thread, then start its audio worker.
+    pub fn start(s: &Session, row: usize, name: &str, target: &Path, settings: Settings) -> Result<Self, String> {
+        let path = std::path::absolute(target).map_err(|e| e.to_string())?;
+        if std::fs::symlink_metadata(&path).is_ok() {
+            return Err("Choose a new SoundFont file name".into());
+        }
+        if !path.parent().is_some_and(Path::is_dir) {
+            return Err(format!("Could not write {}: the folder is missing", path.display()));
+        }
+        let stored = path.to_str().filter(|text| text.chars().count() <= usize::from(u8::MAX)
+            && text.chars().all(|c| c != '\0' && u8::try_from(c).is_ok()))
+            .ok_or("Choose a SoundFont path that fits in 255 Latin-1 characters")?.to_owned();
+        let plan = settings.plan()?;
+        let total = plan.len();
+        let source = detached(s, row)?;
+        let tempo = s.project.tempo.unwrap_or(130.0).max(1.0);
+        let signature = s.project.signature().unwrap_or((4, 4));
+        let signals = Arc::new(Signals::default());
+        let worker = std::thread::Builder::new().name("capture-instrument".into()).spawn({
+            let audio = Arc::clone(&source);
+            let signals = Arc::clone(&signals);
+            let name = name.to_owned();
+            move || {
+                let zones = capture(&audio, settings, &plan, tempo, signature, &signals)?;
+                signals.check()?;
+                let bytes = capture_font::encode(&name, RATE, &zones);
+                drop(zones);
+                signals.check()?;
+                let font = Font::parse(&bytes)?;
+                let mut state = State::default();
+                state.set_path(&stored);
+                state.set_preset(&font, 0);
+                drop(font);
+                Bank::stage(path, state.to_bytes(), &bytes, &signals)
+            }
+        }).map_err(|e| e.to_string())?;
+        Ok(Self { _source: source, signals, total, worker: Some(worker) })
+    }
+
+    pub fn progress(&self) -> (usize, usize) {
+        (self.signals.completed.load(Ordering::Relaxed), self.total)
+    }
+
+    pub fn cancel(&self) {
+        self.signals.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    pub fn ready(&self) -> bool {
+        self.worker.as_ref().is_some_and(JoinHandle::is_finished)
+    }
+
+    /// Join after `ready` during the UI tick. A late cancel discards even an already staged result.
+    pub fn finish(mut self) -> Result<Option<Bank>, String> {
+        let worker = self.worker.take().expect("an owned capture worker");
+        let result = worker.join();
+        if self.signals.check().is_err() {
+            return Ok(None);
+        }
+        result.map_err(|_| "Instrument capture stopped unexpectedly".to_string())?.map(Some)
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            self.cancel();
+            let _ = worker.join();
+        }
+    }
+}
+
+/// A complete bank beside its destination, unpublished until the UI accepts the result.
+pub struct Bank {
+    staged: PathBuf,
+    target: PathBuf,
+    state: Vec<u8>,
+}
+
+impl Bank {
+    fn stage(target: PathBuf, state: Vec<u8>, bytes: &[u8], signals: &Signals) -> Result<Self, String> {
+        signals.check()?;
+        let staged = crate::replace_file::beside(&target);
+        let failure = |target: &Path, error| format!("Could not write {}: {error}", target.display());
+        let mut file = File::create_new(&staged).map_err(|e| failure(&target, e))?;
+        let bank = Self { staged, target, state };
+        let written = (|| {
+            for block in bytes.chunks(64 * 1024) {
+                signals.check()?;
+                file.write_all(block).map_err(|e| failure(&bank.target, e))?;
+            }
+            file.sync_all().map_err(|e| failure(&bank.target, e))
+        })();
+        drop(file);
+        written?;
+        signals.check()?;
+        Ok(bank)
+    }
+
+    /// Publish without replacing a bank that arrived during capture, then return the channel state.
+    pub fn publish(mut self) -> Result<Vec<u8>, String> {
+        let result = std::fs::hard_link(&self.staged, &self.target).or_else(|error| {
+            if error.kind() == io::ErrorKind::Unsupported { self.copy_exclusive() } else { Err(error) }
+        });
+        result.map_err(|e| format!("Could not write {}: {e}", self.target.display()))?;
+        #[cfg(unix)]
+        if let Some(folder) = self.target.parent().and_then(|p| File::open(p).ok()) {
+            let _ = folder.sync_all();
+        }
+        Ok(std::mem::take(&mut self.state))
+    }
+
+    fn copy_exclusive(&self) -> io::Result<()> {
+        let mut staged = File::open(&self.staged)?;
+        let mut output = File::create_new(&self.target)?;
+        let written = io::copy(&mut staged, &mut output).and_then(|_| output.sync_all());
+        drop(output);
+        if written.is_err() {
+            let _ = std::fs::remove_file(&self.target);
+        }
+        written
+    }
+}
+
+impl Drop for Bank {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.staged);
+    }
 }
 
 fn detached(s: &Session, row: usize) -> Result<SharedPlugin, String> {
@@ -163,7 +278,7 @@ fn detached(s: &Session, row: usize) -> Result<SharedPlugin, String> {
     Ok(instance)
 }
 
-fn capture(source: &SharedPlugin, settings: Settings, plan: &[CaptureNote], tempo: f64, signature: (u16, u16)) -> Result<Vec<Zone>, String> {
+fn capture(source: &SharedPlugin, settings: Settings, plan: &[CaptureNote], tempo: f64, signature: (u16, u16), signals: &Signals) -> Result<Vec<Zone>, String> {
     let _audio = os_engine::parallel::AudioScope::enter();
     let mut source = source.lock().map_err(|_| "Could not access the detached instrument")?;
     let hold = (settings.hold_ms * (RATE / 1000)) as usize;
@@ -173,12 +288,14 @@ fn capture(source: &SharedPlugin, settings: Settings, plan: &[CaptureNote], temp
     let beats_per_bar = f64::from(signature.0.max(1)) * 4.0 / f64::from(signature.1.max(1));
     let mut zones = Vec::with_capacity(plan.len());
     for &CaptureNote { low, high, root, velocity, velocity_range } in plan {
+        signals.check()?;
         source.reset();
         let mut left = vec![0.0; frames];
         let mut right = vec![0.0; frames];
         source.note_on(0, root, f32::from(velocity) / 127.0);
         let mut start = 0;
         while start < frames {
+            signals.check()?;
             let mut end = (start + BLOCK).min(frames);
             if start < hold {
                 end = end.min(hold);
@@ -208,6 +325,7 @@ fn capture(source: &SharedPlugin, settings: Settings, plan: &[CaptureNote], temp
             }
         }
         zones.push(Zone { low, high, root, velocity: velocity_range, left, right });
+        signals.completed.fetch_add(1, Ordering::Relaxed);
     }
     if !zones.iter().any(|z| z.left.iter().chain(&z.right).any(|sample| sample.abs() > 1.0 / 32_767.0)) {
         return Err("The detached instrument produced no audio in this range".into());
@@ -222,6 +340,10 @@ mod tests {
     use std::path::PathBuf;
 
     const TWO_ZONES: Settings = Settings { low: 48, high: 71, width: 12, velocity: 100, layers: 1, hold_ms: 100, tail_ms: 50 };
+
+    fn export(s: &Session, row: usize, name: &str, path: &Path, settings: Settings) -> Result<Vec<u8>, String> {
+        Job::start(s, row, name, path, settings)?.finish()?.ok_or_else(|| "Capture cancelled".to_string())?.publish()
+    }
 
     fn fixture(name: &str) -> (PathBuf, Session) {
         let path = std::env::temp_dir().join(format!("lemon-capture-{name}-{}", std::process::id()));
@@ -331,6 +453,43 @@ mod tests {
         let capture_error = export(&s, 0, "No audio", &absent, TWO_ZONES).unwrap_err();
         assert!(capture_error.contains("no audio"), "{capture_error}");
         assert!(!absent.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn capture_cancels_even_after_staging_and_protects_a_concurrent_destination() {
+        let (dir, s) = fixture("cancel");
+        let ready = |job: &Job| {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !job.ready() {
+                assert!(std::time::Instant::now() < until, "capture worker did not finish");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+
+        let early = dir.join("Early.sf2");
+        let worker = Job::start(&s, 0, "Early", &early, TWO_ZONES).unwrap();
+        worker.cancel();
+        ready(&worker);
+        assert!(worker.finish().unwrap().is_none());
+        assert!(!early.exists());
+
+        let late = dir.join("Late.sf2");
+        let worker = Job::start(&s, 0, "Late", &late, TWO_ZONES).unwrap();
+        ready(&worker);
+        assert_eq!(worker.progress(), (2, 2));
+        assert!(!late.exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "the complete bank was staged beside its destination");
+        worker.cancel();
+        assert!(worker.finish().unwrap().is_none());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "both cancelled captures left only the source");
+
+        let collision = dir.join("Collision.sf2");
+        let worker = Job::start(&s, 0, "Collision", &collision, TWO_ZONES).unwrap();
+        std::fs::write(&collision, b"concurrent writer").unwrap();
+        assert!(worker.finish().unwrap().unwrap().publish().is_err());
+        assert_eq!(std::fs::read(&collision).unwrap(), b"concurrent writer");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -25,6 +25,8 @@ pub fn paint(ui: &mut Ui, s: &State, m: &Modal, f: &Form) {
         Form::LoopStarter(f) => loop_starter(ui, s, m, f),
         #[cfg(feature = "stock-soundfont")]
         Form::Capture(f) => capture(ui, s, m, f),
+        #[cfg(feature = "stock-soundfont")]
+        Form::CaptureProgress { done, total } => capture_progress(ui, s, m, *done, *total),
     }
 }
 
@@ -126,6 +128,25 @@ fn capture(ui: &mut Ui, s: &State, m: &Modal, f: &crate::instrument_capture_ui::
         field(ui, Rect::new(x + 110.0, y, 49.0, 22.0), &f.fields[i], i == f.focus, DHit::Form(FHit::Field(i as u8)), name);
     }
     buttons(ui, r, "Choose file…", "Choose the SoundFont destination (Enter)");
+}
+
+#[cfg(feature = "stock-soundfont")]
+fn capture_progress(ui: &mut Ui, s: &State, m: &Modal, done: usize, total: usize) {
+    let r = place(s, m, 344.0, 143.0);
+    frame(ui, r, crate::instrument_capture_ui::TITLE);
+    let bar = Rect::new(r.x + 16.0, r.y + 62.0, r.w - 32.0, 10.0);
+    let status = if done == total { "Preparing SoundFont…".into() } else { format!("Captured {done} of {total} samples") };
+    label(ui, bar.x, r.y + 39.0, &status, true);
+    ui.c.fill_rrect(bar, 3.0, ui.t.sunken);
+    if done > 0 {
+        let width = bar.w * done.min(total) as f32 / total.max(1) as f32;
+        ui.c.fill_rrect(Rect::new(bar.x, bar.y, width, bar.h), 3.0, ui.t.button_hi);
+    }
+    let cancel = Rect::new(r.right() - BTN_W - 12.0, r.bottom() - BTN_H - 12.0, BTN_W, BTN_H);
+    let act = Action::Dlg(DHit::Cancel);
+    let down = ui.down(cancel, &act);
+    let over = ui.hit(cancel, act, "Cancel instrument capture (Esc)");
+    button(ui, cancel, "Cancel", false, over, down, false);
 }
 
 fn loop_starter(ui: &mut Ui, s: &State, m: &Modal, draft: &crate::loop_starter_ui::Draft) {
