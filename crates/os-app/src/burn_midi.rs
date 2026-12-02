@@ -6,9 +6,8 @@
 //! The channel menu's Burn MIDI to ▸ Current pattern / New pattern (spec: ui/channel-rack.md §18, Lemon Studio's
 //! design): the notes a channel generates from its notes in the current pattern, written as notes. Two sources:
 //!
-//! - the channel's own echo delay and arpeggiator (the Misc tab), worked out from the pattern's notes as the original
-//!   plays them (spec: audio/channel-misc.md). The burn switches them off on the channel so playback does not
-//!   generate them again from the written notes;
+//! - the channel's own echo delay, arpeggiator and gate (the Misc tab), applied to the pattern's loops and notes
+//!   over its playback window (spec: audio/channel-misc.md). The burn switches the materialized processors off;
 //! - the notes a hosted CLAP or VST 3 instrument puts out (an arpeggiator or sequencer plugin), captured while the
 //!   pattern's notes (after the channel's own arpeggiator) are played into it offline.
 //!
@@ -21,7 +20,7 @@ use std::sync::Arc;
 use os_model::{Channel, ChannelKind, Note};
 
 use crate::app::{App, State};
-use crate::control::command::{Command, NoteIn};
+use crate::control::command::{Command, LoopIn, NoteIn};
 use crate::misc::M;
 
 pub use os_engine::channel_notes::{generate, generates, law_ticks};
@@ -144,18 +143,25 @@ impl App {
         let ch = &s.session.project.channels[row];
         let name = crate::edit::rack::channel_name(&s.session, row);
         let (ppq, cur) = (s.session.project.ppq.max(4), s.pattern().max(1));
-        let src: Vec<Note> = s.session.project.pattern(cur).map(|p| p.notes.iter().filter(|n| n.channel == ch.index).copied().collect()).unwrap_or_default();
+        let to = if new { crate::edit::patterns::next_empty(&s.session, cur) } else { cur };
+        if new && crate::edit::patterns::is_used(&s.session, to) {
+            return Some("There is no empty pattern after the current one".into());
+        }
+        let playing = crate::edit::rack::play_project_in(&s.session);
+        let end = playing.pattern_length(cur);
+        let src: Vec<Note> = playing.pattern(cur).map(|p| p.notes.iter().filter(|n| n.channel == ch.index).copied().collect()).unwrap_or_default();
         if !src.iter().any(|n| !n.muted() && !n.slide()) {
             return Some(format!("{name} has no notes in this pattern to burn"));
         }
-        let own = generate(ch, &src, ppq);
+        let own = os_engine::channel_notes::generate_before(ch, &src, ppq, end);
+        let rack_generated = own.is_some();
         // A hosted instrument plays what the channel's own arpeggiator made, and what it puts out is what is burnt. One
         // that declares no note output (Lemon Sampler on every sampler channel, most instruments) is not played: the
         // pass would only keep the channel silent for nothing.
         let hosted = self.state.session.plugins.hosted.get(&row).map(|h| Arc::clone(&h.plugin)).filter(|h| h.lock().is_ok_and(|p| p.puts_out_notes()));
         let from_plugin = hosted.map(|h| {
             let input = own.as_deref().unwrap_or(&src);
-            let end = s.session.project.pattern_length(cur).max(input.iter().map(|n| n.position + n.length.max(1)).max().unwrap_or(0));
+            let end = end.max(input.iter().map(|n| n.position.saturating_add(n.length.max(1))).max().unwrap_or(0));
             plugin_pass(&h, input, ppq, s.tempo(), end, ch.index, s.session.project.signature().unwrap_or((4, 4)))
         });
         let notes = match (from_plugin, own) {
@@ -167,22 +173,32 @@ impl App {
         let index = ch.index;
         let count = notes.iter().filter(|n| !n.muted() && !n.slide()).count();
         let s = &mut self.state;
-        let to = if new { crate::edit::patterns::next_empty(&s.session, cur) } else { cur };
         crate::mixer::track_ids(s);
         let channel = s.session.project.channels[row].id.0;
         let first = if s.session.project.pattern(to).is_none() { vec![Command::AddPattern { name: None, color: None, number: Some(to) }] } else { Vec::new() };
         let r = crate::control_ui::command_then(s, STEP, first, |s, _| {
             let p = &s.session.project;
             let Some(pat) = p.pattern(to) else { return Vec::new() };
-            let id = |ch: u16| p.channels.iter().find(|c| c.index == ch).map(|c| c.id.0);
-            // The pattern's other notes, then the burnt ones, in position order.
-            let mut all: Vec<&Note> = pat.notes.iter().filter(|n| new || n.channel != index).collect();
-            all.extend(notes.iter().filter(|n| !new || (!n.muted() && !n.slide())));
-            all.sort_by_key(|n| n.position);
-            let list = all.into_iter().filter_map(|n| Some(NoteIn::of(n, id(n.channel)?))).collect();
-            // The channel's own generators are off now: the notes are not made twice.
-            let off = Command::SetMisc { channel, values: [(M::ArpDir.key(), 0.0), (M::EchoFeed.key(), 0.0)].into() };
-            vec![Command::SetNotes { pattern: pat.id.0, channel: None, notes: list }, off]
+            let burnt = notes.iter().filter(|n| !new || (!n.muted() && !n.slide()));
+            let mut commands = Vec::new();
+            // Keep the original window when writing the notes would change the automatic length.
+            let last = pat.notes.iter().filter(|n| n.channel != index).chain(burnt.clone())
+                .map(|n| n.position.saturating_add(n.length.max(1))).max().unwrap_or(0);
+            let length = pat.length.filter(|&ticks| ticks > 0).unwrap_or_else(|| p.pattern_bar_end(to, last));
+            if rack_generated && length != end {
+                commands.push(Command::SetPattern { pattern: pat.id.0, name: None, color: None, length: Some(end) });
+            }
+            if let Some(mode) = pat.loop_mode {
+                commands.push(Command::SetLoops { pattern: pat.id.0, mode: None, loops: vec![LoopIn { channel, value: (mode != 3).then_some(0) }] });
+            }
+            commands.push(Command::SetNotes { pattern: pat.id.0, channel: Some(channel), notes: burnt.map(|n| NoteIn::of(n, channel)).collect() });
+            let mut values = vec![(M::ArpDir.key(), 0.0), (M::EchoFeed.key(), 0.0)];
+            if rack_generated {
+                values.push((M::TimeGate.key(), 1.0));
+            }
+            // Time shift stays with the channel so the scheduler applies it after swing as before.
+            commands.push(Command::SetMisc { channel, values: values.into_iter().collect() });
+            commands
         });
         let msg = match r {
             Err(e) => e,
@@ -355,6 +371,68 @@ mod tests {
         crate::history_ui::undo(&mut app.state);
         assert!(notes_of(&app, to, 0).is_empty(), "one undo step");
         assert_eq!(app.state.session.project.channels[0].misc.echo.feed, 0.25);
+    }
+
+    #[test]
+    fn rack_burns_keep_the_scheduled_notes_and_undo_in_one_step() {
+        use os_engine::{PlayMode, scheduled_notes};
+
+        for new in [false, true] {
+            let mut app = app_with(&[note(0, 96, 60)]);
+            let cur = app.state.pattern();
+            let index = app.state.session.project.channels[0].index;
+            let pat = crate::edit::patterns::pat_mut(&mut app.state.session, cur);
+            (pat.length, pat.loop_mode, pat.loops) = (Some(144), Some(2), vec![(index, 4)]);
+            let misc = &mut app.state.session.project.get_mut().channels[0].misc;
+            (misc.arp.direction, misc.arp.chord) = (1, 1);
+            (misc.echo.feed, misc.echo.echoes, misc.echo.time) = (0.25, 2, 0.125);
+            (misc.gate, misc.shift) = (0.8, 1.0);
+            let original_misc = *misc;
+            crate::control_ui::settle_ids(&mut app.state);
+            let original = app.state.session.project.pattern(cur).unwrap().clone();
+            let other = notes_of(&app, cur, 1)[0];
+            assert_ne!(other.id.0, 0);
+            let scheduled = |app: &App, pattern, row: Option<usize>| {
+                let project = crate::rack::play_project(&app.state);
+                let mut notes = scheduled_notes(&project, PlayMode::Pattern(pattern));
+                notes.retain(|n| row.is_none_or(|row| n.2 == row));
+                notes.sort_unstable();
+                notes
+            };
+            let full = scheduled(&app, cur, None);
+            let selected = scheduled(&app, cur, Some(0));
+            assert!(selected.iter().any(|n| n.0 == 120));
+            assert!(selected.iter().all(|n| (24..144).contains(&n.0)));
+            assert!(selected.iter().any(|n| n.3 != 60));
+
+            app.state.rack.sel = [0].into_iter().collect();
+            crate::rack::run(&mut app, crate::rack::RCmd::Burn(false));
+            assert_eq!(scheduled(&app, cur, None), full);
+            assert!(crate::history_ui::undo(&mut app.state).is_some());
+            assert_eq!(app.state.session.project.pattern(cur), Some(&original));
+
+            crate::rack::run(&mut app, crate::rack::RCmd::BurnMidi(0, new));
+            let target = app.state.pattern();
+            assert_eq!(target != cur, new);
+            assert_eq!(scheduled(&app, target, Some(0)), selected);
+            assert_eq!(scheduled(&app, cur, Some(1)), full.into_iter().filter(|n| n.2 == 1).collect::<Vec<_>>());
+            let kept = notes_of(&app, cur, 1)[0];
+            assert_eq!(kept, other);
+            assert_eq!(kept.id.0, other.id.0);
+            let misc = &app.state.session.project.channels[0].misc;
+            assert_eq!((misc.arp.direction, misc.echo.feed, misc.gate, misc.shift), (0, 0.0, 1.0, 1.0));
+            if new {
+                assert!(notes_of(&app, target, 1).is_empty());
+                assert_eq!(app.state.session.project.pattern(cur), Some(&original));
+            }
+            assert!(crate::history_ui::undo(&mut app.state).is_some());
+            assert_eq!(app.state.session.project.pattern(cur), Some(&original));
+            assert_eq!(app.state.session.project.channels[0].misc, original_misc);
+            assert_eq!(scheduled(&app, cur, Some(0)), selected);
+            if new {
+                assert!(app.state.session.project.pattern(target).is_none());
+            }
+        }
     }
 
     /// A channel with no notes in the pattern, or one that generates none, says so in the hint bar and changes

@@ -155,7 +155,12 @@ pub fn generates(ch: &Channel) -> bool {
 /// arpeggiator; `None` when neither the echo delay nor the arpeggiator is on. Muted notes and slide notes stay as
 /// they are; notes outside the key range, which make no sound, are left out.
 pub fn generate(ch: &Channel, notes: &[Note], ppq: u16) -> Option<Vec<Note>> {
-    generates(ch).then(|| transform(ch, notes, ppq, u32::MAX))
+    generate_before(ch, notes, ppq, u32::MAX)
+}
+
+/// Burn the channel's generated notes over the same pattern window as playback.
+pub fn generate_before(ch: &Channel, notes: &[Note], ppq: u16, end: u32) -> Option<Vec<Note>> {
+    generates(ch).then(|| transform(ch, notes, ppq, end))
 }
 
 /// Whether a channel needs its pattern notes rewritten before placement on the timeline.
