@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -151,15 +152,6 @@ pub fn is_osc_shape(id: &str) -> bool {
     id.starts_with('o') && id.ends_with("_shape")
 }
 
-/// Whether target `t` changes the sound today. Greyed out: the Panning LFO (the panning record is not played, spec
-/// §2.6). Greyed-out controls draw their disabled look and the editor only names them.
-pub fn works(t: &Target) -> bool {
-    match t {
-        Target::Knob(id) | Target::Set(id, _) => !id.starts_with("pan_lfo_"),
-        _ => true,
-    }
-}
-
 /// The file name in `path` (either separator).
 pub fn file_name(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
@@ -218,11 +210,8 @@ impl Ui<'_> {
     fn flag(&self, b: usize) -> bool {
         self.m.plain("flags").round() as i32 & (1 << b) != 0
     }
-    /// Hover / pressed look of a control occupying `r`; greyed-out controls (`works`) are disabled and never light up.
+    /// Hover / pressed look of a control occupying `r`.
     fn state(&self, r: Rect, t: &Target) -> State {
-        if !works(t) {
-            return State { disabled: true, ..State::NORMAL };
-        }
         let pressed = self.st.pressed.as_ref() == Some(t);
         let hover = !pressed && self.st.pressed.is_none() && self.st.mouse.is_some_and(|(x, y)| r.contains(x, y));
         State { hover, pressed, ..State::NORMAL }
@@ -637,10 +626,6 @@ fn envelope_page(ui: &mut Ui) {
     }
     inert_switch(ui, 336.0, 380.0, 292.0, "Tempo");
     inert_switch(ui, 394.0, 436.0, 292.0, "Global");
-    if !works(&Target::Knob(id("lfo_amt"))) {
-        // Nothing in the panel plays (the Panning LFO).
-        lemon::plug_veil(ui.c, lr);
-    }
 
     // Filter.
     let fr = panel(ui, 457.0, 556.0, 113.0, 310.0);
@@ -865,13 +850,8 @@ fn wave_graph(c: &mut Canvas, g: Rect, cy: f32, w: &dsp::Wave, col: Color) {
 // ---------------------------------------------------------------------------------------------------------------
 // Hints (spec §4)
 
-/// The hint line for a target: the parameter's name and value as the original words them; a greyed-out control
-/// (`works`) is named as not available yet.
+/// The hint line for a target.
 pub fn hint(t: &Target, m: &dyn Model, st: &ViewState, names: &dyn Fn(&str) -> String) -> String {
-    if !works(t) {
-        let name = t.param().map(|id| names(id)).unwrap_or_default();
-        return format!("{name}: not available yet");
-    }
     match t {
         Target::Knob(id) | Target::Toggle(id) | Target::List(id) => {
             if id == "hq" {

@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -818,10 +819,10 @@ impl Engine {
                 coefs(b.filter, c, q, sr)
             };
             let dg = (g1 - g0) / len as f64;
-            // The final levels: the note's pan plus the channel's, split with the channel's volume (the note's volume is
-            // the velocity in `g`); a change glides over the span.
-            let to = split(v.pan + lpan, volume);
-            let from = v.sides.replace(to).unwrap_or(to);
+            // Apply the voice's LFO before the same constant-power split as the note and channel pan.
+            let pan_at = |time| v.pan + lpan + (b.targets[T_PAN].lfo.value(time) / 128.0) as f32;
+            let to = split(pan_at((v.n + len as u64) as f64 / sr), volume);
+            let from = v.sides.replace(to).unwrap_or_else(|| split(pan_at(t0), volume));
             let ds = [(to[0] - from[0]) / len as f64, (to[1] - from[1]) / len as f64];
             for i in 0..len {
                 let a = v.n + i as u64;
@@ -994,6 +995,19 @@ mod tests {
         b.osc[0].pan = -0.5;
         let (l, r) = render(&b, 60, 100.0 / 128.0, 512, None);
         assert!((peak(&l) - 0.9239).abs() < 1e-3 && (peak(&r) - 0.3827).abs() < 1e-3);
+    }
+
+    #[test]
+    fn panning_lfo_moves_a_voice_from_left_to_right() {
+        let mut b = Block { m2: 0.0, m3: 0.0, ..Block::default() };
+        b.targets[T_PAN].lfo = Lfo { shape: 2, amount: -128.0, hz: 10.0, ..Lfo::default() };
+        let mut e = Engine::new(48000.0);
+        e.note_on(60, 100.0 / 127.0, None, &b);
+        let (mut l, mut r) = ([0.0; 3840], [0.0; 3840]);
+        e.render(&mut l, &mut r, &b);
+        let peak = |s: &[f32]| s.iter().map(|v| v.abs()).fold(0.0, f32::max);
+        assert!(peak(&l[..2000]) > 0.9 && peak(&r[..2000]) < 1e-6);
+        assert!(peak(&r[2800..]) > 0.9 && peak(&l[2800..]) < 1e-6);
     }
 
     /// The channel's volume and pan and the note's own pan make the voice's final levels, split once by the host's pan

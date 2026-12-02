@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -108,10 +109,6 @@ pub fn block(p: &Osc3Params, bend: f64, tick: f64) -> dsp::Block {
     };
     let target = |t: usize| {
         let r = rec(t);
-        // The panning record has no audible effect (spec §2.6).
-        if t == T_PAN {
-            return dsp::Target::default();
-        }
         let e = os_model::Envelope {
             enabled: v(r + R_ON) != 0,
             delay: v(r + R_DELAY),
@@ -127,7 +124,7 @@ pub fn block(p: &Osc3Params, bend: f64, tick: f64) -> dsp::Block {
             ..Default::default()
         };
         dsp::Target {
-            env: envelope::Params::new(&e),
+            env: if t == T_PAN { None } else { envelope::Params::new(&e) },
             lfo: dsp::Lfo {
                 shape: v(r + R_LFO_SHAPE).clamp(0, 2) as u8,
                 delay: envelope::knob_seconds(v(r + R_LFO_DELAY)),
@@ -335,6 +332,14 @@ os_plugkit::linked_clap_entry!(LemonTrio);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn panning_lfo_settings_reach_the_voice_block() {
+        let p = Osc3Params::default();
+        p.live.set(p.p[rec(T_PAN) + R_LFO_AMT].as_ptr(), 1.0);
+        let b = block(&p, 0.0, 0.0);
+        assert_eq!(b.targets[dsp::T_PAN].lfo.amount, 128.0);
+    }
 
     #[test]
     fn default_block_is_the_default_patch() {

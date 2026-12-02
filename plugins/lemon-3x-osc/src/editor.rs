@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -274,11 +275,6 @@ impl Logic {
     pub fn down(&mut self, x: f32, y: f32, btn: Btn, m: Mods, _dbl: bool) -> Vec<Act> {
         self.view.mouse = Some((x, y));
         let Some(t) = self.hit(x, y) else { return vec![] };
-        if !view::works(&t) {
-            // Greyed-out controls only say so.
-            self.hint = self.hint_for(Some(&t));
-            return vec![Act::Repaint];
-        }
         let mut acts = vec![Act::Repaint];
         match (&t, btn) {
             (Target::Knob(id), Btn::Left) if m.alt => self.reset(id),
@@ -386,10 +382,6 @@ impl Logic {
     /// Wheel: one step per notch (1/128 of the range for times and speeds), spec §5.
     pub fn wheel(&mut self, x: f32, y: f32, notches: f32, _m: Mods) -> Vec<Act> {
         let Some(t) = self.hit(x, y) else { return vec![] };
-        if !view::works(&t) {
-            self.hint = self.hint_for(Some(&t));
-            return vec![Act::Repaint];
-        }
         match &t {
             Target::Knob(id) | Target::List(id) | Target::Set(id, _) => {
                 let (lo, hi) = self.range(id);
@@ -1459,23 +1451,17 @@ mod tests {
     }
 
     #[test]
-    fn greyed_out_controls_only_say_so() {
+    fn the_panning_lfo_amount_can_be_edited() {
         let mut l = logic();
-        // The Panning LFO is not played: no drag, wheel, reset or menu.
         l.view.tab = 1;
         l.view.sub = 0;
         paint(&mut l);
         let (x, y) = centre(&l, &Target::Knob("pan_lfo_amt".into()));
         let v0 = l.vals.norm("pan_lfo_amt");
-        for btn in [Btn::Left, Btn::Middle, Btn::Right] {
-            assert_eq!(l.down(x, y, btn, Mods::default(), false), vec![Act::Repaint], "{btn:?}");
-        }
         l.wheel(x, y, 1.0, Mods::default());
+        assert!(l.vals.norm("pan_lfo_amt") > v0);
+        l.down(x, y, Btn::Middle, Mods::default(), false);
         assert_eq!(l.vals.norm("pan_lfo_amt"), v0);
-        assert!(!l.dragging());
-        assert!(l.hint.ends_with(": not available yet"), "{}", l.hint);
-        // The other targets' LFOs play.
-        assert!(view::works(&Target::Knob("vol_lfo_amt".into())));
     }
 
     #[test]
