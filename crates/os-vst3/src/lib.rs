@@ -1526,7 +1526,13 @@ impl os_host::Plugin for Plugin {
 
     fn param_value(&self, id: u32) -> Option<f64> {
         let c = self.controller.as_ref()?;
-        self.known(id).then(|| unsafe { c.get_param_normalized(id) })
+        if !self.known(id) {
+            return None;
+        }
+        // A single-component plugin can defer setParamNormalized until it receives the processor block. The UI
+        // reads that queued value so an Undo or a second gesture sees what was just requested.
+        let queued = self.shared.to_processor.lock().ok().and_then(|q| q.iter().find(|(param, _)| *param == id).map(|&(_, value)| value));
+        queued.or_else(|| Some(unsafe { c.get_param_normalized(id) }))
     }
 
     fn param_text(&self, id: u32, value: f64) -> Option<String> {

@@ -580,6 +580,10 @@ mod separate {
         let probe = Arc::new(Probe::default());
         let (_m, mut p) = instance(&probe);
         assert!(p.activate(48000));
+        // A plugin can leave its controller's old value in place until the processor receives the pending edit.
+        p.shared.push_value(GAIN, 0.7);
+        assert_eq!(probe.controller().value(GAIN), 0.5);
+        assert_eq!(p.param_value(GAIN), Some(0.7));
         // A host edit: the controller at once, the processor in its next block.
         assert!(p.set_param(GAIN, 0.75));
         assert_eq!(probe.controller().value(GAIN), 0.75);
