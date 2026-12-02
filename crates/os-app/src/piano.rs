@@ -103,6 +103,7 @@ pub struct PianoState {
     pub snap_pitches: bool,
     /// Chord entry stamped by Draw on the grid, or 0 for a single note.
     pub stamp: usize,
+    note_press: Option<NoteClick>,
     note_click: Option<NoteClick>,
     /// Key held with the mouse (keyboard press or a dragged note), lit on the keyboard (§4).
     pub held: Option<i32>,
@@ -156,6 +157,7 @@ impl Default for PianoState {
             scale: 0,
             snap_pitches: false,
             stamp: 0,
+            note_press: None,
             note_click: None,
             held: None,
             typed: Vec::new(),
@@ -192,15 +194,27 @@ impl PianoState {
         (lo..=hi).filter(|&k| classes[k.rem_euclid(12) as usize]).min_by_key(|&k| (k - key).abs()).unwrap_or(key)
     }
 
-    pub fn note_double_click(&mut self, pattern: u16, index: usize, note: Note, point: (f32, f32)) -> bool {
+    pub fn begin_note_click(&mut self, pattern: u16, index: usize, note: Note, point: (f32, f32)) {
+        self.note_press = Some(NoteClick { pattern, index, note, point, at: std::time::Instant::now() });
+    }
+
+    /// A completed short click can open properties. Note drags and the held-note clone keep their own gestures.
+    pub fn finish_note_click(&mut self, pattern: u16, notes: &[Note], point: (f32, f32)) -> Option<usize> {
+        let press = self.note_press.take()?;
         let at = std::time::Instant::now();
-        let double = self.note_click.is_some_and(|p| p.pattern == pattern && p.index == index && p.note == note
-            && at.duration_since(p.at).as_millis() < 400 && (p.point.0 - point.0).hypot(p.point.1 - point.1) <= 4.0);
-        self.note_click = (!double).then_some(NoteClick { pattern, index, note, at, point });
-        double
+        let near = |p: (f32, f32)| (p.0 - point.0).hypot(p.1 - point.1) <= crate::hold::SLOP;
+        if press.pattern != pattern || notes.get(press.index) != Some(&press.note) || !near(press.point) || at.duration_since(press.at).as_millis() >= 400 {
+            self.note_click = None;
+            return None;
+        }
+        let double = self.note_click.is_some_and(|p| p.pattern == pattern && p.index == press.index && p.note == press.note
+            && at.duration_since(p.at).as_millis() < 400 && near(p.point));
+        self.note_click = (!double).then_some(NoteClick { at, point, ..press });
+        double.then_some(press.index)
     }
 
     pub fn clear_note_click(&mut self) {
+        self.note_press = None;
         self.note_click = None;
     }
 

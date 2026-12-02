@@ -6451,6 +6451,9 @@ impl App {
         self.hold = None;
         let (x, y) = self.mouse;
         let action = self.top_hit(x, y).map(|h| h.action.clone());
+        if !matches!(action, Some(Action::PianoNote(_))) {
+            self.state.piano.clear_note_click();
+        }
         // A press stops the views easing where they are drawn; a scroll bar's arrow steps on from where its ease is
         // going (`crate::smooth`).
         if !matches!(action, Some(Action::ScrollStep(..))) {
@@ -7079,6 +7082,10 @@ impl App {
         self.release();
         // An undo step whose press changed nothing goes (spec: ui/settings-choices.md "Undo history").
         crate::history::settle(&mut self.state.session);
+        let pattern = self.state.pattern();
+        if let Some(index) = self.state.piano.finish_note_click(pattern, piano::notes(&self.state.session), self.mouse) {
+            self.open_note_properties(Some(index));
+        }
     }
 
     fn release(&mut self) {
@@ -8532,10 +8539,7 @@ impl App {
             && x < rect.right() - resize_zone(rect.w)
         {
             let pattern = self.state.pattern();
-            if self.state.piano.note_double_click(pattern, i, note, self.mouse) {
-                self.open_note_properties(Some(i));
-                return;
-            }
+            self.state.piano.begin_note_click(pattern, i, note, self.mouse);
         } else {
             self.state.piano.clear_note_click();
         }
@@ -9400,6 +9404,7 @@ impl App {
     /// ui/settings-choices.md "Undo history: the four checks (2026-10-16)").
     pub fn undo_key(&mut self, alt: bool) {
         let s = &mut self.state;
+        s.piano.clear_note_click();
         if let Some(m) = if alt { crate::history_ui::ctrl_alt_z(s) } else { crate::history_ui::ctrl_z(s) } {
             self.say(m);
         }

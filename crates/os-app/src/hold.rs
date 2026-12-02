@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -141,6 +142,7 @@ impl App {
         let Some(Drag::NoteMove { x0, y0, orig }) = self.drag.clone() else { return };
         let (Some(g), Some(ch)) = (self.piano_geom(), piano::channel(&self.state)) else { return };
         let s = &mut self.state;
+        s.piano.clear_note_click();
         crate::history::rename(&mut s.session, "Piano roll clone note");
         let selected = !s.piano.selection(s.pattern(), Some(ch)).is_empty();
         let p = piano::pattern_mut(&mut s.session);
