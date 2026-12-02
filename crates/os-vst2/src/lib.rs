@@ -910,8 +910,9 @@ impl Plugin {
         let (mut il, mut ir) = std::mem::take(&mut self.fx_in);
         let mut at = 0;
         while at < n {
-            let end = self.apply_auto(at, n);
+            // A parameter setter can query the transport before the processor sees this piece.
             self.set_time(song, at, rate);
+            let end = self.apply_auto(at, n);
             self.send_notes(at, end);
             let (a, b) = (at as usize, end as usize);
             if effect {

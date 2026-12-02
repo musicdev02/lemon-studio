@@ -336,6 +336,50 @@ fn automation_splits_blocks_where_values_change() {
 }
 
 #[test]
+fn native_vst2_automation_sees_the_transport_of_its_own_piece() {
+    use abi::time::*;
+    let path = std::env::var_os("OS_VST2_AUTOMATION_TIME_FIXTURE");
+    let module = if let Some(path) = &path {
+        Module::load(Path::new(path)).unwrap()
+    } else {
+        module(mock::sync_gain_main, "Mock Tempo Sync.dll")
+    };
+    let shared = module.create(&id_text(GAIN_ID)).unwrap();
+    let mut plugin = shared.lock().unwrap();
+    assert!(plugin.activate(48_000));
+    let mut song = os_engine::TransportInfo {
+        playing: true, tempo: 120.0, frame: 96_000, beats: 4.0, bar_start: 4.0, bar: 1, numerator: 4, denominator: 4, looping: None,
+    };
+    let render = |plugin: &mut dyn os_host::Plugin, song: &os_engine::TransportInfo| {
+        plugin.transport_fx(song);
+        let (mut left, mut right) = ([0.25; 64], [-0.125; 64]);
+        plugin.process_fx(48_000, &mut left, &mut right);
+        (left, right)
+    };
+    clear();
+    plugin.param_fx(0, 0, 0.5);
+    assert_eq!(render(&mut *plugin, &song), ([0.25; 64], [-0.125; 64]));
+    song = song.advanced(64, 48_000);
+    song.tempo = 180.0;
+    plugin.param_fx(0, 0, 0.5);
+    plugin.param_fx(32, 0, 0.25);
+    let (left, right) = render(&mut *plugin, &song);
+    eprintln!("VST2 tempo-synced parameter audio at tempo boundary and second piece {:?}", [(left[0], right[0]), (left[32], right[32])]);
+    assert_eq!((&left[..32], &right[..32]), (&[0.375; 32][..], &[-0.1875; 32][..]));
+    assert_eq!((&left[32..], &right[32..]), (&[0.1875; 32][..], &[-0.09375; 32][..]));
+
+    if path.is_none() {
+        let got = probe(|p| p.parameter_times.clone());
+        let expected = [(120.0, 4.0, 96_000.0), (180.0, song.beats, 96_064.0), (180.0, song.advanced(32, 48_000).beats, 96_096.0)];
+        assert_eq!(got.len(), expected.len());
+        for ((flags, tempo, ppq, sample), expected) in got.into_iter().zip(expected) {
+            assert_eq!(flags & (PLAYING | TEMPO_VALID | PPQ_POS_VALID), PLAYING | TEMPO_VALID | PPQ_POS_VALID);
+            assert_eq!((tempo, ppq, sample), expected);
+        }
+    }
+}
+
+#[test]
 fn the_transport_reaches_the_plugin() {
     use abi::time::*;
     let (_m, mut p) = synth();

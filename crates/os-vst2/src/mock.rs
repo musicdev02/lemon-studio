@@ -31,6 +31,8 @@ pub struct Probe {
     pub blocks: Vec<i32>,
     /// Each process call's transport: (flags, tempo, quarter notes, frames).
     pub times: Vec<(i32, f64, f64, f64)>,
+    /// The transport queried by a tempo-syncing parameter setter.
+    pub parameter_times: Vec<(i32, f64, f64, f64)>,
     /// Editor idle calls.
     pub idles: usize,
 }
@@ -56,6 +58,7 @@ struct Mock {
     /// `GAIN_ID`, `SYNTH_ID`, or 0 for the shell.
     id: i32,
     params: [f32; 2],
+    sync_param_time: bool,
     program: isize,
     rect: Rect,
     chunk: Vec<u8>,
@@ -118,6 +121,7 @@ fn create(host: HostCallback, id: i32) -> *mut Effect {
         host,
         id,
         params: [0.5, 0.0],
+        sync_param_time: false,
         program: 0,
         rect: Rect { top: 0, left: 0, bottom: EDITOR.1, right: EDITOR.0 },
         chunk: Vec::new(),
@@ -141,6 +145,12 @@ fn create(host: HostCallback, id: i32) -> *mut Effect {
 /// The gain effect's file.
 pub unsafe extern "C" fn gain_main(host: HostCallback) -> *mut Effect {
     create(host, GAIN_ID)
+}
+
+pub unsafe extern "C" fn sync_gain_main(host: HostCallback) -> *mut Effect {
+    let effect = create(host, GAIN_ID);
+    unsafe { mock(effect) }.sync_param_time = true;
+    effect
 }
 
 pub unsafe extern "C" fn multi_gain_main(host: HostCallback) -> *mut Effect {
@@ -276,8 +286,16 @@ unsafe extern "C" fn dispatch(e: *mut Effect, opcode: i32, index: i32, value: is
 
 unsafe extern "C" fn set_parameter(e: *mut Effect, index: i32, value: f32) {
     let m = unsafe { mock(e) };
+    let scale = if m.sync_param_time && index == 0 {
+        let time = unsafe { (m.host)(e, host_op::GET_TIME, 0, 0, std::ptr::null_mut(), 0.0) } as *const TimeInfo;
+        let time = unsafe { &*time };
+        probe(|p| p.parameter_times.push((time.flags, time.tempo, time.ppq_pos, time.sample_pos)));
+        (time.tempo / 120.0) as f32
+    } else {
+        1.0
+    };
     if let Some(p) = m.params.get_mut(index as usize) {
-        *p = value;
+        *p = value * scale;
     }
     // Some plugins report every change, the host's own too.
     unsafe { (m.host)(e, host_op::AUTOMATE, index, 0, std::ptr::null_mut(), value) };
