@@ -234,6 +234,7 @@ fn clip_tracks(project: &Project, clip: &Clip, rerouted: &BTreeSet<u16>) -> Opti
             continue;
         }
         if rerouted.contains(&index) || crate::drums::is_fpc(channel)
+            || crate::soundfont::is_soundfont(channel)
             || channel.plugin.as_deref() == Some(crate::lemon_midi_out::LEMON_MIDI_OUT)
         {
             return None;
@@ -314,6 +315,18 @@ mod tests {
         let mut project = keyed_project();
         let slot = project.mixer[1].slots[0].as_mut().unwrap();
         slot.state = os_flp::wrapper::set_input_port(&slot.state, 0, 1).unwrap();
+
+        isolate(&mut project, |_| false);
+
+        assert!(project.arrangement().unwrap().clips.is_empty());
+    }
+
+    #[test]
+    fn a_soundfont_may_play_on_other_inserts() {
+        let mut project = keyed_project();
+        let channel = &mut project.channels[0];
+        channel.kind = ChannelKind::Plugin;
+        channel.plugin = Some(crate::soundfont::FILE_NAME.into());
 
         isolate(&mut project, |_| false);
 
