@@ -9115,7 +9115,7 @@ impl App {
             Action::PianoGrid if s.piano.stamp != 0 => {
                 let tick = crate::piano_snap::place(s, &g, g.tick_at(x), self.alt);
                 let key = Self::piano_draw_key(s, &g, y, self.alt);
-                let added = piano::stamp_chord(s, ch, tick, key);
+                let added = piano::stamp_notes(s, ch, tick, key);
                 let row = s.selected_channel;
                 if !added.is_empty() && self.audition() {
                     self.preview_piano_notes(added.iter().filter(|n| piano::auditionable(n)).map(|n| (row, n.key, n.velocity)).collect());
@@ -17665,6 +17665,99 @@ mod tests {
         assert_eq!(chord, [(expected_start, root), (expected_start, root + 4), (expected_start, root + 7)]);
         app.undo_key(false);
         assert_eq!(piano::notes(&app.state.session).len(), 1);
+    }
+
+    #[test]
+    fn piano_scale_stamp_fits_the_full_shape_at_the_top_in_compound_meter() {
+        use crate::piano_tools::NCmd;
+        use crate::playlist::{Cmd, Snap};
+        use os_engine::{PlayMode, scheduled_notes};
+        use os_model::TimeMarker;
+
+        let (mut app, mut canvas) = piano_with_note(100);
+        let pattern = app.state.pattern();
+        let ch = piano::channel(&app.state).unwrap();
+        let other = app.state.session.project.channels.iter().find(|c| c.index != ch).unwrap().index;
+        let mut source = Note { key: 118, length: 36, velocity: 88, release: 27, pan: 53, fine_pitch: 125,
+            mod_x: 201, mod_y: 40, ..Note::step(ch, 14) };
+        source.set_colour(2);
+        source.set_porta(true);
+        let mut ghost = Note { channel: other, key: 115, length: 48, ..Note::step(other, 149) };
+        ghost.set_muted(true);
+        let p = piano::pattern_mut(&mut app.state.session);
+        p.notes = vec![source, ghost];
+        p.markers.push(TimeMarker { kind: TimeMarker::SIGNATURE, numerator: 7, denominator: 8, ..TimeMarker::new(53, "7/8") });
+        app.state.piano.scroll_y = 0.0;
+        app.state.piano.snap = crate::snap::EditorSnap::Grid(Snap::Beat);
+        app.mark_saved();
+        let notes = |app: &App| piano::notes(&app.state.session).iter().map(|n| (*n, n.id.0)).collect::<Vec<_>>();
+        let before = notes(&app);
+        let history = app.state.session.history.done;
+        frame(&mut app, &mut canvas, None);
+        let n = hit_rect(&app, &Action::PianoNote(0));
+        click(&mut app, &mut canvas, n);
+        assert_eq!(app.state.piano.last_controls, Some(source));
+
+        let choose = |app: &mut App, canvas: &mut Canvas, button, parent: Option<&str>, cmd| {
+            frame(app, canvas, None);
+            let r = hit_rect(app, &button);
+            click(app, canvas, r);
+            let popup = app.state.playlist.popup.as_ref().unwrap();
+            let action = if let Some(parent) = parent {
+                let i = popup.items.iter().position(|item| item.label == parent).unwrap();
+                let j = popup.items[i].children.iter().position(|item| item.cmd == Cmd::Piano(cmd)).unwrap();
+                let r = hit_rect(app, &Action::PlPopup(i));
+                click(app, canvas, r);
+                Action::PlPopupSub(j)
+            } else {
+                let i = popup.items.iter().position(|item| item.cmd == Cmd::Piano(cmd)).unwrap();
+                Action::PlPopup(i)
+            };
+            let r = hit_rect(app, &action);
+            click(app, canvas, r);
+        };
+        let major = crate::chords::FIRST_SCALE;
+        choose(&mut app, &mut canvas, Action::PianoColourMenu, Some("New notes"), NCmd::Colour(7));
+        choose(&mut app, &mut canvas, Action::PianoHelpersMenu, Some("Scale highlighting"), NCmd::Scale(major));
+        choose(&mut app, &mut canvas, Action::PianoHelpersMenu, None, NCmd::SnapPitches);
+        choose(&mut app, &mut canvas, Action::PianoHelpersMenu, Some("Scale stamp"), NCmd::Stamp(major));
+        assert_eq!(app.state.piano.stamp, major);
+
+        let g = app.piano_geom().unwrap();
+        app.mouse_move(g.x_of(154.0), g.y_of(128) + g.row * 0.5);
+        app.mouse_down();
+        // G-sharp snaps to G in C major. The G-major shape fits one octave down, still at the compound beat.
+        let keys = [115, 117, 119, 120, 122, 124, 126];
+        let row = app.state.selected_channel;
+        assert_eq!(app.scrub_notes, keys.map(|key| (row, key, 88)));
+        app.mouse_up();
+        assert!(app.scrub_notes.is_empty());
+        app.mark_saved();
+        let written = notes(&app);
+        let selected = app.state.piano.selection(pattern, Some(ch));
+        let added: Vec<_> = selected.iter().map(|&i| written[i].0).collect();
+        let expected = keys.map(|key| {
+            let mut n = Note { key, position: 149, ..source };
+            n.set_colour(7);
+            n
+        });
+        assert_eq!(added, expected);
+        assert!(before.iter().all(|n| written.contains(n)));
+        assert_eq!(app.state.session.history.done, history + 1);
+        let schedule = |app: &App| scheduled_notes(&app.state.session.project, PlayMode::Pattern(pattern)).into_iter()
+            .filter(|n| n.0 == 149).collect::<Vec<_>>();
+        assert_eq!(schedule(&app), keys.map(|key| (149, 36, usize::from(ch), key, 88)));
+
+        let path = std::env::temp_dir().join(format!("lemon-piano-scale-stamp-{}.lemon", std::process::id()));
+        app.save_to(path.clone());
+        let mut reopened = App::new(None);
+        crate::project_io::open_headless(&mut reopened.state.session, &path).unwrap();
+        reopened.state.set_pattern(pattern);
+        assert_eq!(notes(&reopened), written);
+        assert_eq!(schedule(&reopened), schedule(&app));
+        std::fs::remove_file(path).unwrap();
+        app.undo_key(false);
+        assert_eq!(notes(&app), before);
     }
 
     #[test]

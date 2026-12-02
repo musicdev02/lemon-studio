@@ -115,17 +115,19 @@ pub fn helpers_menu(s: &State, x: f32, y: f32) -> Popup {
     scales.extend((chords::FIRST_SCALE..=chords::ENTRIES.len()).map(|k| {
         item(chords::label(k), NCmd::Scale(k)).mark(Mark::Radio(s.piano.scale == k))
     }));
+    let stamp = |k| item(chords::label(k), NCmd::Stamp(k)).mark(Mark::Radio(s.piano.stamp == k));
     let mut stamps = vec![item("Single note", NCmd::Stamp(0)).mark(Mark::Radio(s.piano.stamp == 0)), PItem::sep()];
     for k in 1..chords::FIRST_SCALE {
         if k == 23 || k == 45 {
             stamps.push(PItem::col());
         }
-        stamps.push(item(chords::label(k), NCmd::Stamp(k)).mark(Mark::Radio(s.piano.stamp == k)));
+        stamps.push(stamp(k));
     }
     let items = vec![
         PItem::sub("Scale root", roots),
         PItem::sub("Scale highlighting", scales),
         PItem::sub("Chord stamp", stamps),
+        PItem::sub("Scale stamp", (chords::FIRST_SCALE..=chords::ENTRIES.len()).map(stamp).collect()),
         PItem::sep(),
         item("Snap pitches to scale", NCmd::SnapPitches).mark(Mark::Check(s.piano.snap_pitches && s.piano.scale != 0)),
         item("Suggest scale from notes", NCmd::IdentifyScale),
