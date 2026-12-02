@@ -213,9 +213,9 @@ impl Plugin for LemonSlicer {
 
     fn initialize(&mut self, _layout: &AudioIOLayout, config: &BufferConfig, _ctx: &mut impl InitContext<Self>) -> bool {
         self.engine.set_rate(config.sample_rate);
-        // A restored state names its sample: open it now (initialize may block); the slices may have changed too.
+        // Retry a restored sample on reactivation if its previous open failed.
         let path = sample_file(&self.params);
-        if path != self.shared.loaded_path() {
+        if path != self.shared.loaded_path() || (!path.is_empty() && self.shared.sample().is_none()) {
             if let Err(e) = self.shared.open(&path, &self.params) {
                 nih_log!("Lemon Slicer: {e}");
             }

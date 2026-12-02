@@ -272,6 +272,75 @@ mod tests {
     }
 
     #[test]
+    fn reopened_slicer_recovers_its_loop_on_preset_and_rate_reactivation() {
+        use crate::{project_io, session::Session};
+
+        let dir = std::env::temp_dir().join(format!("lemon-slicer-loop-retry-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("Returned loop.wav");
+        assert!(!missing.exists());
+
+        let session = |project| {
+            let mut s = Session::new(project, crate::transport::Transport::new(None), crate::settings_file::SettingsStore::memory());
+            s.plugins = Plugins::builtins();
+            s.plugins.set_rate(48000);
+            s
+        };
+        let bytes = state_for(&missing);
+        let mut saved = session(crate::projects::test_project());
+        let row = crate::projects::add_plugin_channel_in(&mut saved, FILE_NAME, "Returned loop".into(), bytes.clone());
+        let native = dir.join("Returned loop.lemon");
+        let snapshot = saved.project.clone();
+        project_io::write_in(&mut saved, &native, snapshot, Vec::new(), project_io::WriteKind::Project, &mut |_| {}).0.unwrap();
+        let (_, project, _) = project_io::read(&native).unwrap();
+        let mut reapplied = session(project.clone());
+        let mut rate_changed = session(project);
+        for s in [&mut reapplied, &mut rate_changed] {
+            sync_slicer(s);
+            assert_eq!(s.plugins.slicer_file_state(row), Some(bytes.clone()));
+        }
+
+        let render = |s: &Session, rate| {
+            let mut player = s.plugins.hosted[&row].plugin.lock().unwrap();
+            let (mut left, mut right) = ([0.0; 4096], [0.0; 4096]);
+            player.note_on(0, 61, 0.75);
+            player.process(rate, &mut left, &mut right);
+            player.reset();
+            let peak = left[512..].iter().fold(0.0f32, |p, v| p.max(v.abs()));
+            let crossings: Vec<_> = left[512..].windows(2).enumerate().filter_map(|(i, v)| {
+                (v[0] < 0.0 && v[1] >= 0.0).then(|| i as f32 - v[0] / (v[1] - v[0]))
+            }).collect();
+            let hz = if crossings.len() >= 2 {
+                rate as f32 * (crossings.len() - 1) as f32 / (crossings.last().unwrap() - crossings[0])
+            } else {
+                0.0
+            };
+            (peak, hz)
+        };
+        assert_eq!(render(&reapplied, 48000), (0.0, 0.0));
+        assert_eq!(render(&rate_changed, 48000), (0.0, 0.0));
+        std::fs::rename(loop_file("restored-source"), &missing).unwrap();
+
+        let state = reapplied.plugins.state(row).unwrap();
+        assert!(reapplied.plugins.set_state(row, &state));
+        rate_changed.plugins.set_rate(44100);
+        let by_preset = render(&reapplied, 48000);
+        let by_rate = render(&rate_changed, 44100);
+        for s in [&reapplied, &rate_changed] {
+            assert_eq!(s.plugins.slicer_file_state(row), Some(bytes.clone()));
+        }
+        drop(reapplied);
+        drop(rate_changed);
+        drop(saved);
+        crate::plugins::sweep_retired();
+        std::fs::remove_dir_all(dir).unwrap();
+        eprintln!("Returned Slicer loop peak and frequency: preset {by_preset:?}, rate {by_rate:?}");
+        for (peak, hz) in [by_preset, by_rate] {
+            assert!((0.3..0.4).contains(&peak) && (350.8..351.1).contains(&hz));
+        }
+    }
+
+    #[test]
     fn reopened_slicer_plays_the_last_frame_before_each_imported_marker() {
         use crate::{project_io, session::Session};
         use lemon_slicer::state::{H_DECAY, T_AUTO_FIT, T_DECLICK};
