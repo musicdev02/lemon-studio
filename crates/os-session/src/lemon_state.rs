@@ -60,9 +60,10 @@ const CONTAINER_AUDIO_ROUTING: &str = "Container audio routing";
 const CONTAINER_NOTE_INPUTS: &str = "Container note inputs";
 const PROJECT_MIDI: &str = "Project MIDI links";
 const PROJECT_EXPRESSIVE_MIDI: &str = "Project expressive MIDI links";
+const PROJECT_NRPN: &str = "Project NRPN links";
 pub const FEATURES: &[&str] = &[
     CONTROL_SURFACE, CONTROL_SURFACE_LAYOUT, CONTROL_SURFACE_TYPES, CONTROL_SURFACE_MOMENTARY, CONTROL_SURFACE_EXPANDED,
-    CONTAINER_AUDIO_ROUTING, CONTAINER_NOTE_INPUTS, PROJECT_MIDI, PROJECT_EXPRESSIVE_MIDI,
+    CONTAINER_AUDIO_ROUTING, CONTAINER_NOTE_INPUTS, PROJECT_MIDI, PROJECT_EXPRESSIVE_MIDI, PROJECT_NRPN,
 ];
 
 /// The features of [`FEATURES`] that `s` uses.
@@ -106,6 +107,9 @@ fn used(s: &crate::session::Session) -> Vec<&'static str> {
     }
     if crate::remote::project_links(s).any(|link| link.controller.kind() != crate::remote::InputKind::Cc7) {
         features.push(PROJECT_EXPRESSIVE_MIDI);
+    }
+    if crate::remote::project_links(s).any(|link| matches!(link.controller, crate::remote::Controller::Nrpn(_))) {
+        features.push(PROJECT_NRPN);
     }
     features
 }

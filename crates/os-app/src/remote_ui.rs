@@ -118,15 +118,20 @@ impl App {
         self.remote.sync(self.active_remote_links());
     }
 
-    /// A controller byte can be an ordinary CC, half of a high-resolution pair, or both.
+    /// Decode expressive control while retaining the original CC for the normal routing fallback.
     /// An unmatched message remains available to the instrument.
     pub fn remote_cc(&mut self, dev: &str, ch: u8, cc: u8, v: u8) -> bool {
         let port = crate::midi_cfg::input(&self.state.session.settings, dev).port;
-        let pair = self.remote.cc14(dev, ch, cc, v);
+        let mut expressive = self.remote.expressive_cc(dev, ch, cc, v).map(|(controller, unit)|
+            (controller, unit.map(|value| f32::from(value) / 16_383.0))
+        );
         let cc7 = Controller::Cc7(cc);
         let learned = self.state.link_box.as_ref().filter(|b| b.auto).and_then(|b| match b.input {
             InputKind::Cc7 => Some(cc7),
-            InputKind::Cc14 => pair.map(|(controller, _)| controller),
+            InputKind::Cc14 => expressive.map(|(controller, _)| controller).filter(|c| matches!(c, Controller::Cc14(_))),
+            InputKind::Nrpn => expressive.and_then(|(controller, value)|
+                (matches!(controller, Controller::Nrpn(_)) && value.is_some()).then_some(controller)
+            ),
             InputKind::Bend => None,
         });
         if let Some(controller) = learned {
@@ -134,10 +139,15 @@ impl App {
             return true;
         }
         self.sync_remote_links();
+        if let Some((controller @ Controller::Nrpn(_), unit)) = expressive {
+            // A mapped parameter takes Data Entry. Without a match the original CC still takes its usual path.
+            expressive = None;
+            if self.remote_route(port, ch, controller, unit) {
+                return true;
+            }
+        }
         let taken_7 = self.remote_route(port, ch, cc7, Some(f32::from(v) / 127.0));
-        let taken_14 = pair.is_some_and(|(controller, unit)| {
-            self.remote_route(port, ch, controller, unit.map(|value| f32::from(value) / 16_383.0))
-        });
+        let taken_14 = expressive.is_some_and(|(controller, unit)| self.remote_route(port, ch, controller, unit));
         if taken_7 || taken_14 {
             return true;
         }
@@ -160,7 +170,7 @@ impl App {
     /// Pitch bend has its own status byte, so single-link learn can recognize it directly.
     pub fn remote_bend(&mut self, dev: &str, ch: u8, v: u16) -> bool {
         let port = crate::midi_cfg::input(&self.state.session.settings, dev).port;
-        if self.state.link_box.as_ref().is_some_and(|b| b.auto && b.all.is_empty() && b.input != InputKind::Cc14) {
+        if self.state.link_box.as_ref().is_some_and(|b| b.auto && b.all.is_empty() && matches!(b.input, InputKind::Cc7 | InputKind::Bend)) {
             self.remote_detect(port, ch, Controller::Bend);
             return true;
         }
@@ -178,7 +188,7 @@ impl App {
         b.port = port;
         b.ch = ch;
         b.input = controller.kind();
-        b.cc = controller.cc();
+        b.number = controller.number();
         self.state.message = Some(format!("Detected: channel {}, {}", ch + 1, controller.label()));
         if crate::prefs::check(&crate::prefs::AUTO_ACCEPT) {
             self.link_accept();
@@ -453,11 +463,7 @@ impl App {
             RAct::Auto => b.auto = !b.auto,
             RAct::Input if b.all.is_empty() => {
                 b.input = b.input.next();
-                b.cc = b.cc.filter(|&cc| match b.input {
-                    InputKind::Cc7 => true,
-                    InputKind::Cc14 => cc < 32,
-                    InputKind::Bend => false,
-                });
+                b.number = b.number.filter(|&number| b.input == InputKind::Cc14 && number < 32);
             }
             RAct::Input => {}
             RAct::Omni => b.omni = !b.omni,
@@ -480,18 +486,18 @@ impl App {
     /// The wheel (or a drag) on one of the box's value boxes: `steps` up or down.
     pub fn link_box_step(&mut self, a: RAct, steps: i32) {
         let Some(b) = self.state.link_box.as_mut() else { return };
-        let step = |v: Option<u8>, max: i32| -> Option<u8> {
+        let step = |v: Option<u16>, max: u16| -> Option<u16> {
             // "---" sits below 0.
             let n = v.map_or(-1, i32::from) + steps;
-            (n >= 0).then(|| n.min(max) as u8)
+            (n >= 0).then(|| n.min(i32::from(max)) as u16)
         };
         match a {
-            RAct::Port => b.port = step(b.port, 255),
-            RAct::Ctrl => match b.input {
-                InputKind::Cc7 => b.cc = step(b.cc, 127),
-                InputKind::Cc14 => b.cc = step(b.cc, 31),
-                InputKind::Bend => (),
-            },
+            RAct::Port => b.port = step(b.port.map(u16::from), 255).map(|port| port as u8),
+            RAct::Ctrl => {
+                if let Some(max) = b.input.max_number() {
+                    b.number = step(b.number, max);
+                }
+            }
             RAct::Channel => b.ch = (i32::from(b.ch) + steps).clamp(0, 15) as u8,
             RAct::Time => b.time = (i32::from(b.time) + steps * 10).clamp(i32::from(SMOOTH_MIN), i32::from(SMOOTH_MAX)) as u16,
             _ => return,

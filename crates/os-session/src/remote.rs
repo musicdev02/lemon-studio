@@ -96,6 +96,7 @@ pub enum InputKind {
     Cc7,
     Cc14,
     Bend,
+    Nrpn,
 }
 
 impl InputKind {
@@ -104,6 +105,16 @@ impl InputKind {
             Self::Cc7 => "7-bit CC",
             Self::Cc14 => "14-bit CC",
             Self::Bend => "Pitch bend",
+            Self::Nrpn => "NRPN",
+        }
+    }
+
+    pub fn max_number(self) -> Option<u16> {
+        match self {
+            Self::Cc7 => Some(127),
+            Self::Cc14 => Some(31),
+            Self::Bend => None,
+            Self::Nrpn => Some(16_382),
         }
     }
 
@@ -111,7 +122,8 @@ impl InputKind {
         match self {
             Self::Cc7 => Self::Cc14,
             Self::Cc14 => Self::Bend,
-            Self::Bend => Self::Cc7,
+            Self::Bend => Self::Nrpn,
+            Self::Nrpn => Self::Cc7,
         }
     }
 }
@@ -121,6 +133,7 @@ pub enum Controller {
     Cc7(u8),
     Cc14(u8),
     Bend,
+    Nrpn(u16),
 }
 
 impl Controller {
@@ -129,13 +142,21 @@ impl Controller {
             Self::Cc7(_) => InputKind::Cc7,
             Self::Cc14(_) => InputKind::Cc14,
             Self::Bend => InputKind::Bend,
+            Self::Nrpn(_) => InputKind::Nrpn,
         }
     }
 
     pub fn cc(self) -> Option<u8> {
         match self {
             Self::Cc7(cc) | Self::Cc14(cc) => Some(cc),
-            Self::Bend => None,
+            Self::Bend | Self::Nrpn(_) => None,
+        }
+    }
+
+    pub fn number(self) -> Option<u16> {
+        match self {
+            Self::Nrpn(parameter) => Some(parameter),
+            other => other.cc().map(u16::from),
         }
     }
 
@@ -144,6 +165,7 @@ impl Controller {
             Self::Cc7(cc) => format!("ctrl {cc}"),
             Self::Cc14(cc) => format!("14-bit CC {cc} / {}", u16::from(cc) + 32),
             Self::Bend => "pitch bend".into(),
+            Self::Nrpn(parameter) => format!("NRPN {parameter}"),
         }
     }
 
@@ -152,6 +174,7 @@ impl Controller {
             Self::Cc7(cc) => cc.to_string(),
             Self::Cc14(cc) => format!("cc14:{cc}"),
             Self::Bend => "bend".into(),
+            Self::Nrpn(parameter) => format!("nrpn:{parameter}"),
         }
     }
 
@@ -161,6 +184,9 @@ impl Controller {
         } else if let Some(cc) = text.strip_prefix("cc14:") {
             let cc = cc.parse::<u8>().ok()?;
             (cc < 32).then_some(Self::Cc14(cc))
+        } else if let Some(parameter) = text.strip_prefix("nrpn:") {
+            let number = parameter.parse::<u16>().ok()?;
+            (number < 16_383).then_some(Self::Nrpn(number))
         } else {
             Some(Self::Cc7(text.parse::<u8>().ok()?.min(127)))
         }
@@ -390,7 +416,7 @@ pub struct LinkBox {
     pub port: Option<u8>,
     /// 0..15 (shown 1..16).
     pub ch: u8,
-    pub cc: Option<u8>,
+    pub number: Option<u16>,
     pub input: InputKind,
     pub auto: bool,
     pub omni: bool,
@@ -415,7 +441,7 @@ impl LinkBox {
         if let Some(link) = existing {
             box_.port = link.port;
             box_.ch = link.ch;
-            box_.cc = link.controller.cc();
+            box_.number = link.controller.number();
             box_.input = link.controller.kind();
             box_.omni = link.omni;
             box_.mode = link.mode;
@@ -441,7 +467,7 @@ impl LinkBox {
             at: (0.0, 0.0),
             port: None,
             ch: 0,
-            cc: None,
+            number: None,
             input: InputKind::Cc7,
             auto: true,
             omni: false,
@@ -478,13 +504,15 @@ impl LinkBox {
 
     /// The link it makes on Accept: none while Ctrl is "---".
     pub fn link(&self) -> Option<Link> {
+        let number = || self.number.filter(|&n| self.input.max_number().is_some_and(|max| n <= max));
         Some(Link {
             port: self.port,
             ch: self.ch,
             controller: match self.input {
-                InputKind::Cc7 => Controller::Cc7(self.cc?),
-                InputKind::Cc14 => Controller::Cc14(self.cc?),
+                InputKind::Cc7 => Controller::Cc7(number()? as u8),
+                InputKind::Cc14 => Controller::Cc14(number()? as u8),
                 InputKind::Bend => Controller::Bend,
+                InputKind::Nrpn => Controller::Nrpn(number()?),
             },
             mode: self.mode,
             formula: self.formula,
@@ -563,37 +591,98 @@ struct Pair {
     fine: u8,
 }
 
+impl Pair {
+    fn put(&mut self, coarse: bool, value: u8) -> Option<u16> {
+        if coarse {
+            self.coarse = Some(value);
+        } else {
+            self.fine = value;
+        }
+        self.coarse.map(|msb| u16::from(msb) << 7 | u16::from(self.fine))
+    }
+}
+
+/// A selector is complete only after both bytes arrive. Selecting again clears the previous Data Entry.
+#[derive(Debug, Clone, Copy, Default)]
+enum Nrpn {
+    #[default]
+    Unselected,
+    Msb(u8),
+    Lsb(u8),
+    Selected(u16),
+}
+
+impl Nrpn {
+    fn select(self, msb: bool, value: u8) -> Self {
+        let (high, low) = match (msb, self) {
+            (true, Self::Lsb(low)) => (value, low),
+            (false, Self::Msb(high)) => (high, value),
+            (true, _) => return Self::Msb(value),
+            (false, _) => return Self::Lsb(value),
+        };
+        let parameter = u16::from(high) << 7 | u16::from(low);
+        if parameter == 16_383 { Self::Unselected } else { Self::Selected(parameter) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ChannelInput {
+    pairs: [Pair; 32],
+    nrpn: Nrpn,
+    data: Pair,
+}
+
 /// The currently active mappings and their gesture state.
 #[derive(Debug, Default)]
 pub struct Remote {
     pub links: Vec<(Priority, Link)>,
     pub live: Vec<Live>,
-    pairs: std::collections::HashMap<String, [[Pair; 32]; 16]>,
+    devices: std::collections::HashMap<String, [ChannelInput; 16]>,
 }
 
 impl Remote {
-    /// Combine the two controllers belonging to the same device, channel and MSB number.
-    pub fn cc14(&mut self, device: &str, ch: u8, cc: u8, value: u8) -> Option<(Controller, Option<u16>)> {
-        if cc >= 64 || ch >= 16 {
+    /// Interpret one raw CC as high-resolution input when it has a pair or a complete NRPN selector.
+    /// The caller can still dispatch the original byte to an ordinary CC link or an instrument.
+    pub fn expressive_cc(&mut self, device: &str, ch: u8, cc: u8, value: u8) -> Option<(Controller, Option<u16>)> {
+        if (cc >= 64 && !matches!(cc, 98..=101 | 121)) || ch >= 16 {
             return None;
         }
-        let base = cc & 31;
-        let channels = match self.pairs.get_mut(device) {
-            Some(pairs) => pairs,
-            None => self.pairs.entry(device.into()).or_default(),
+        let channels = match self.devices.get_mut(device) {
+            Some(channels) => channels,
+            None => self.devices.entry(device.into()).or_default(),
         };
-        let pair = &mut channels[usize::from(ch)][usize::from(base)];
-        if cc < 32 {
-            pair.coarse = Some(value);
-        } else {
-            pair.fine = value;
+        let input = &mut channels[usize::from(ch)];
+        match cc {
+            98 | 99 => {
+                input.nrpn = input.nrpn.select(cc == 99, value);
+                input.data = Pair::default();
+                input.pairs[6] = Pair::default();
+                None
+            }
+            100 | 101 => {
+                // Either RPN selector byte immediately cancels NRPN ownership.
+                input.nrpn = Nrpn::Unselected;
+                input.data = Pair::default();
+                input.pairs[6] = Pair::default();
+                None
+            }
+            121 => {
+                *input = ChannelInput::default();
+                None
+            }
+            6 | 38 if !matches!(input.nrpn, Nrpn::Unselected) => {
+                let Nrpn::Selected(parameter) = input.nrpn else { return None };
+                Some((Controller::Nrpn(parameter), input.data.put(cc == 6, value)))
+            }
+            _ => {
+                let base = cc & 31;
+                Some((Controller::Cc14(base), input.pairs[usize::from(base)].put(cc < 32, value)))
+            }
         }
-        let combined = pair.coarse.map(|msb| u16::from(msb) << 7 | u16::from(pair.fine));
-        Some((Controller::Cc14(base), combined))
     }
 
-    pub fn clear_pairs(&mut self) {
-        self.pairs.clear();
+    pub fn clear_midi_input(&mut self) {
+        self.devices.clear();
     }
 
     pub fn sync(&mut self, links: Vec<(Priority, Link)>) {
@@ -667,13 +756,16 @@ mod tests {
         let link = parse_link(old).unwrap();
         assert_eq!((link.port, link.ch, link.controller), (Some(12), 2, Controller::Cc7(74)));
         assert_eq!(link_text(&link), old);
-        for (source, controller) in [("cc14:31", Controller::Cc14(31)), ("bend", Controller::Bend)] {
+        for (source, controller) in [
+            ("cc14:31", Controller::Cc14(31)), ("bend", Controller::Bend), ("nrpn:16382", Controller::Nrpn(16_382)),
+        ] {
             let text = format!("12|2|{source}|0|0|0|0|tempo");
             let link = parse_link(&text).unwrap();
             assert_eq!(link.controller, controller);
             assert_eq!(link_text(&link), text);
         }
         assert!(parse_link("12|2|cc14:32|0|0|0|0|tempo").is_none());
+        assert!(parse_link("12|2|nrpn:16383|0|0|0|0|tempo").is_none());
     }
 
     #[test]
@@ -690,15 +782,15 @@ mod tests {
         let mut b = LinkBox::all(7, vec![0, 2, 3, 5], (0.0, 0.0));
         assert_eq!(b.target, Target::Param(7, 0));
         assert!(b.links().is_empty(), "no controller yet");
-        b.cc = Some(20);
+        b.number = Some(20);
         b.ch = 1;
         let l = b.links();
         assert_eq!(l.iter().map(|l| (l.controller.cc().unwrap(), l.target)).collect::<Vec<_>>(), [(20, Target::Param(7, 0)), (21, Target::Param(7, 2)), (22, Target::Param(7, 3)), (23, Target::Param(7, 5))]);
         assert!(l.iter().all(|l| l.ch == 1 && !l.omni));
-        b.cc = Some(126);
+        b.number = Some(126);
         assert_eq!(b.links().len(), 2, "up to controller 127");
         b.reset();
-        assert_eq!((b.cc, b.all.len()), (None, 4));
+        assert_eq!((b.number, b.all.len()), (None, 4));
     }
 
     #[test]
@@ -706,11 +798,11 @@ mod tests {
         let st = &crate::settings_file::SettingsStore::memory();
         let mut b = LinkBox::new(st, Target::Knob(KnobId::ChanPan(0)), (0.0, 0.0));
         assert_eq!(b.link(), None, "no controller yet");
-        b.cc = Some(10);
+        b.number = Some(10);
         b.omni = true;
         let l = b.link().unwrap();
         assert!(l.omni && l.controller == Controller::Cc7(10) && l.port.is_none());
         b.reset();
-        assert_eq!(b.cc, None);
+        assert_eq!(b.number, None);
     }
 }

@@ -66,7 +66,7 @@ impl App {
     /// Lists the devices again (Refresh device list, the watcher, a device switched on or off); `said` names what
     /// changed in the hint bar.
     pub fn midi_refresh(&mut self, said: bool) {
-        self.remote.clear_pairs();
+        self.remote.clear_midi_input();
         let before: Vec<String> = self.midi_page().inputs.iter().map(|i| i.name.clone()).collect();
         let opened = self.state.session.midi.refresh(&self.state.session.settings);
         self.state.session.midi.set_ext_sync(cfg::ext_sync(&self.state.session.settings).as_deref());
@@ -186,7 +186,7 @@ impl App {
 
     /// Every device note ends (the device list changed, remote control switched off).
     pub fn midi_release_all(&mut self) {
-        self.remote.clear_pairs();
+        self.remote.clear_midi_input();
         let then = midi_notes::release_all_in(&mut self.state.session);
         self.midi_then(then);
         self.typing_lit_changed();
@@ -765,6 +765,124 @@ mod tests {
         assert_eq!(app.state.knob(KnobId::ChanPan(2)), 1.0);
         send(&mut app, "Faders", [0xe2, 0, 0]);
         assert_eq!(app.state.tempo(), 10.0, "global bend is still mapped after reopening");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn nrpn_learn_requires_one_device_channel_and_complete_parameter() {
+        use crate::app::Action;
+        use crate::knobs::KnobId;
+        use crate::remote::{Controller, InputKind, Link, RAct};
+        use crate::typein::Target;
+
+        let mut app = app();
+        app.state.session.project = crate::locked::Locked::new(crate::app::test_project());
+        prefs::set_check(&prefs::PICKUP, false);
+        prefs::set_check(&prefs::AUTO_ACCEPT, false);
+        for (device, port) in [("Faders", 7), ("Second", 7), ("Pads", 8)] {
+            cfg::set_input(&app.state.session.settings, device, cfg::InCfg { enabled: true, port: Some(port) });
+        }
+        let send = |app: &mut App, device: &str, bytes: &[[u8; 3]]| {
+            app.midi_events(bytes.iter().map(|bytes| Ev {
+                dev: std::sync::Arc::from(device), msg: crate::midi_in::parse(bytes).unwrap(), at: Instant::now(),
+            }).collect());
+        };
+        let learn = |app: &mut App, target, input, command| {
+            let item = crate::remote_ui::menu_items(&app.state, Some(target)).into_iter()
+                .find(|item| item.label == command && item.enabled).unwrap();
+            crate::playlist::run(app, item.cmd);
+            while app.state.link_box.as_ref().unwrap().input != input {
+                app.act(Action::Remote(RAct::Input));
+            }
+        };
+        let cc = |n, v| [0xb2, n, v];
+        let expected = |value: u16| f32::from(value) / 16_383.0;
+        let value = |app: &App| app.state.knob(KnobId::ChanVol(0));
+        let old_target = Target::Knob(KnobId::ChanPan(4));
+
+        learn(&mut app, old_target, InputKind::Cc14, "MIDI learn...");
+        send(&mut app, "Faders", &[cc(1, 64)]);
+        app.act(Action::Remote(RAct::Accept));
+        let dir = std::env::temp_dir().join(format!("lemon-nrpn-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("NRPN.lemon");
+        app.save_to(path.clone());
+        let old = os_flp::lemon::data(app.state.session.file.as_ref().unwrap(), os_flp::lemon::PROJECT_EXPRESSIVE_MIDI_LINKS)
+            .unwrap().to_vec();
+        assert_eq!(old[..5], [1, 1, 0, 0, 0]);
+        app.open(path.clone());
+        send(&mut app, "Faders", &[cc(1, 127), cc(33, 127)]);
+        assert_eq!(app.state.knob(KnobId::ChanPan(4)), 1.0);
+
+        // The protocol's raw selectors and unassigned Data Entry keep ordinary CC behavior.
+        for (i, raw) in [99, 98, 6, 38].into_iter().enumerate() {
+            let knob = KnobId::ChanVol(i + 1);
+            crate::remote::add(&app.state.session.settings, Link::new(2, raw, Target::Knob(knob)), true);
+            app.state.set_knob(knob, 0.25);
+        }
+        send(&mut app, "Faders", &[cc(99, 0), cc(98, 0), cc(6, 0), cc(38, 0)]);
+        assert!((1..=4).all(|row| app.state.knob(KnobId::ChanVol(row)) == 0.0));
+
+        let target = Target::Knob(KnobId::ChanVol(0));
+        learn(&mut app, target, InputKind::Nrpn, "MIDI learn...");
+        send(&mut app, "Faders", &[cc(99, 1)]);
+        send(&mut app, "Second", &[cc(98, 2), cc(6, 64)]);
+        send(&mut app, "Faders", &[[0xb3, 98, 2], cc(6, 64)]);
+        assert!(app.state.link_box.as_ref().unwrap().link().is_none());
+        send(&mut app, "Faders", &[cc(98, 2), cc(38, 16)]);
+        assert!(app.state.link_box.as_ref().unwrap().link().is_none(), "fine entry without a coarse byte does not learn");
+        send(&mut app, "Faders", &[cc(6, 64)]);
+        let link = app.state.link_box.as_ref().unwrap().link().unwrap();
+        assert_eq!((link.port, link.ch, link.controller), (Some(7), 2, Controller::Nrpn(130)));
+        app.act(Action::Remote(RAct::Accept));
+
+        app.state.set_knob(KnobId::ChanVol(3), 0.25);
+        send(&mut app, "Faders", &[cc(6, 64), cc(38, 17)]);
+        assert_eq!(value(&app), expected(8209));
+        assert_eq!(app.state.knob(KnobId::ChanVol(3)), 0.25, "assigned Data Entry is consumed");
+        send(&mut app, "Faders", &[cc(38, 18)]);
+        assert_eq!(value(&app), expected(8210));
+        send(&mut app, "Pads", &[cc(99, 1), cc(98, 2), cc(6, 127)]);
+        send(&mut app, "Second", &[cc(6, 1)]);
+        assert_eq!(value(&app), expected(8210));
+        send(&mut app, "Faders", &[[0xb3, 121, 0], cc(38, 19)]);
+        assert_eq!(value(&app), expected(8211), "reset on another channel leaves this selector intact");
+
+        send(&mut app, "Faders", &[cc(99, 2), cc(6, 127), cc(98, 2), cc(6, 127)]);
+        assert_eq!(value(&app), expected(8211), "incomplete and unrelated selectors cannot drive the old parameter");
+        send(&mut app, "Faders", &[cc(98, 2), cc(99, 1), cc(38, 1)]);
+        assert_eq!(value(&app), expected(8211), "reselection clears stale data");
+        send(&mut app, "Faders", &[cc(6, 32)]);
+        assert_eq!(value(&app), expected(4097), "low-first selector and fresh data are accepted");
+
+        for cancel in [vec![cc(100, 0)], vec![cc(99, 127), cc(98, 127)], vec![cc(121, 0)]] {
+            send(&mut app, "Faders", &cancel);
+            send(&mut app, "Faders", &[cc(6, 127), cc(38, 127)]);
+            assert_eq!(value(&app), expected(4097), "cancelling NRPN stops Data Entry reaching it");
+            assert_eq!(app.state.knob(KnobId::ChanVol(3)), 1.0, "ordinary CC resumes");
+            send(&mut app, "Faders", &[cc(99, 1), cc(98, 2), cc(6, 32), cc(38, 1)]);
+            assert_eq!(value(&app), expected(4097));
+        }
+
+        learn(&mut app, Target::Tempo, InputKind::Nrpn, "Override global mapping...");
+        send(&mut app, "Faders", &[[0xb4, 99, 3], [0xb4, 98, 8], [0xb4, 6, 0]]);
+        app.act(Action::Remote(RAct::Accept));
+
+        app.save_to(path.clone());
+        let file = app.state.session.file.as_ref().unwrap();
+        let payload = os_flp::lemon::data(file, os_flp::lemon::PROJECT_EXPRESSIVE_MIDI_LINKS).unwrap();
+        assert_eq!(payload[..5], [1, 2, 0, 0, 0]);
+        assert_eq!(payload[5..old.len()], old[5..], "the existing CC14 row is byte-for-byte unchanged");
+        app.open(path);
+        let saved = value(&app);
+        send(&mut app, "Faders", &[cc(6, 127)]);
+        assert_eq!(value(&app), saved, "reopening clears the protocol's live selection");
+        send(&mut app, "Faders", &[cc(99, 1), cc(98, 2), cc(6, 127), cc(38, 127)]);
+        assert_eq!(value(&app), 1.0);
+        send(&mut app, "Faders", &[cc(1, 0), cc(33, 0)]);
+        assert_eq!(app.state.knob(KnobId::ChanPan(4)), 0.0, "the older 215 source remains routable");
+        send(&mut app, "Faders", &[[0xb4, 99, 3], [0xb4, 98, 8], [0xb4, 6, 127], [0xb4, 38, 127]]);
+        assert_eq!(app.state.tempo(), 522.0, "the global NRPN setting also remains scoped and active");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

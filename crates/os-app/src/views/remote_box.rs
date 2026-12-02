@@ -59,11 +59,18 @@ pub fn paint(ui: &mut Ui, s: &State, b: &LinkBox) {
     group(ui, r, gy, 112.0, "MIDI controller");
     let port = b.port.map_or_else(|| "---".into(), |p| p.to_string());
     let ch = (b.ch + 1).to_string();
-    let cc = b.cc.filter(|_| b.input != InputKind::Bend).map_or_else(|| "---".into(), |c| c.to_string());
+    let number = b.number.map_or_else(|| "---".into(), |n| n.to_string());
+    let controller = if all {
+        ("First ctrl", "Controller of the first parameter (the next ones follow)")
+    } else if b.input == InputKind::Nrpn {
+        ("Parameter", "NRPN parameter number")
+    } else {
+        ("Ctrl", "Controller number (MSB for a 14-bit CC pair)")
+    };
     for (i, (label, v, a, hint)) in [
         ("Port", port, RAct::Port, "MIDI input port number (--- = any device)"),
         ("Channel", ch, RAct::Channel, "MIDI channel number"),
-        if all { ("First ctrl", cc, RAct::Ctrl, "Controller of the first parameter (the next ones follow)") } else { ("Ctrl", cc, RAct::Ctrl, "Controller number (MSB for a 14-bit CC pair)") },
+        (controller.0, number, RAct::Ctrl, controller.1),
     ]
     .into_iter()
     .enumerate()
@@ -88,7 +95,7 @@ pub fn paint(ui: &mut Ui, s: &State, b: &LinkBox) {
 
     if !all {
         let input = Rect::new(r.x + 154.0, mode.y, 96.0, 21.0);
-        let hover = hit(ui, input, RAct::Input, "Input type. Select 14-bit CC before learning a paired controller");
+        let hover = hit(ui, input, RAct::Input, "Input type. Select 14-bit CC or NRPN before learning that message");
         combo(ui, input, b.input.name(), hover);
     }
 
