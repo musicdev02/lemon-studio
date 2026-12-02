@@ -507,6 +507,18 @@ enum CtlTo {
     Param(os_model::target::Target, Option<f64>),
 }
 
+impl CtlTo {
+    /// The automation destination of a point that can be applied.
+    fn target(self) -> Option<Target> {
+        use os_model::target::{channel, decode};
+        match self {
+            Self::Channel(c, param) => Some(decode(channel(c as u16, param))),
+            Self::Target(t) | Self::Param(t, Some(_)) => Some(t),
+            Self::Param(_, None) => None,
+        }
+    }
+}
+
 /// Frames of a sample of `frames` frames stretched to `factor` times its length.
 fn stretched_frames(frames: usize, factor: f64) -> usize {
     (frames as f64 * factor).round().max(1.0) as usize
@@ -2637,9 +2649,9 @@ impl Engine {
         }
     }
 
-    /// What the automation clips over before tick `tick` have left on their targets (spec: audio/automation.md "A new
-    /// position"): the one that ends last decides, the latest of those that end together. A clip going on at `tick` hands
-    /// on its own value on that tick.
+    /// What the completed automation clips before `tick` have left on their targets (spec: audio/automation.md
+    /// "A new position"). Replay has already restored pattern points that overlap or follow each finished clip.
+    /// A clip going on at `tick` hands on its own value on that tick.
     fn chase_automation(&mut self, tick: u64) {
         let mut last: Vec<(os_model::target::Target, usize)> = Vec::new();
         for (i, a) in self.autos.iter().enumerate().filter(|(_, a)| a.end <= tick && a.end > a.start) {
@@ -2649,6 +2661,17 @@ impl Engine {
                     Some(_) => {}
                     None => last.push((t, i)),
                 }
+            }
+        }
+        // Chase when the clip follows the points. Keep the existing result when their spans overlap.
+        let Some(first_start) = last.iter().map(|&(_, i)| self.autos[i].start).min() else { return };
+        let from = self.controls.partition_point(|point| point.tick < first_start);
+        for point in &self.controls[from..self.next_ctl] {
+            if let Some(target) = point.to.target() {
+                last.retain(|&(t, i)| t != target || self.autos[i].start > point.tick);
+            }
+            if last.is_empty() {
+                return;
             }
         }
         let beat = os_model::curve::tick_step(self.ppq);
@@ -2666,7 +2689,7 @@ impl Engine {
         }
     }
 
-    /// Channels as they are at tick `tick`: their own settings with every control point before it applied.
+    /// Control values at tick `tick`: stored settings, earlier pattern points and completed automation clips.
     fn sync_controls(&mut self, tick: u64) {
         // A hosted instrument's channel that automation had moved goes back to its own track first.
         let moved = self.channels.iter().any(|ch| ch.instrument.0.is_some() && ch.insert != ch.stored.1);
@@ -2682,7 +2705,6 @@ impl Engine {
         self.next_ctl = 0;
         self.params.points.clear();
         self.set_main_volume(self.main_volume_start, 0);
-        self.chase_automation(tick);
         while let Some(&e) = self.controls.get(self.next_ctl) {
             if e.tick >= tick {
                 break;
@@ -2690,6 +2712,7 @@ impl Engine {
             self.next_ctl += 1;
             self.apply_point(e, 0, 0);
         }
+        self.chase_automation(tick);
         // The notes from here on take the swing in force.
         self.reswing();
     }
@@ -9769,6 +9792,43 @@ mod tests {
         to_loop(&mut e);
         assert!(e.init.is_empty());
         assert_eq!(e.channels[0].vol_v, 0.25);
+    }
+
+    #[test]
+    fn mixed_automation_seek_matches_playback_and_loop_restores_initial_value() {
+        use os_model::{target, Clip, ClipSource, InitControl};
+
+        let fader = target::mixer(1, target::MIXER_VOLUME);
+        let mut p = song(vec![long_note(0, 384, 0)], vec![Clip::new(0, 384, 0, ClipSource::Pattern(1))]);
+        p.mixer = (0..3).map(os_model::MixerTrack::new).collect();
+        // The session prepares its first song playback with the initialized fader value.
+        p.mixer[1].volume = Some(0.2);
+        p.init_controls.push(InitControl { head: 0, target: fader, value: 3200 });
+        let point = |tick, value| ControlPoint::new(tick, (fader >> 16) as u16, fader as u16, value);
+        p.patterns[0].controls = vec![point(24, 4800), point(216, 11200)];
+        add_auto(&mut p, fader, flat(0.5), 96, 96);
+
+        let mut lib = SampleLibrary::new(None);
+        let mut playing = Engine::new(&p, &mut lib, 8000, PlayMode::Song);
+        let mut seeking = Engine::new(&p, &mut lib, 8000, PlayMode::Song);
+        playing.set_looping(true);
+        for (tick, value) in [(12, 3200), (48, 4800), (120, 8000), (200, 8000), (240, 11200)] {
+            while playing.tick <= tick {
+                playing.next_tick();
+            }
+            assert_eq!(playing.tracks[1].vol, value, "playing at tick {tick}");
+            seeking.seek_tick(tick);
+            seeking.next_tick();
+            assert_eq!(seeking.tracks[1].vol, value, "seeking to tick {tick}");
+        }
+        for _ in playing.tick..=384 {
+            playing.next_tick();
+        }
+        assert_eq!(playing.tick, 1);
+        assert_eq!(playing.tracks[1].vol, 3200, "loop starts with the initial fader value");
+        seeking.seek_tick(12);
+        seeking.next_tick();
+        assert_eq!(seeking.tracks[1].vol, 3200, "seeking back clears control values from later ticks");
     }
 
     /// A jump past a clip that is over finds its target at the clip's last value, as in the reference and as playing up
