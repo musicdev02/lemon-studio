@@ -2004,7 +2004,7 @@ impl App {
         self.save_to_result(target);
     }
 
-    fn save_to_result(&mut self, target: PathBuf) -> bool {
+    pub(crate) fn save_to_result(&mut self, target: PathBuf) -> bool {
         self.save_to_with(target, &mut |_| {})
     }
 

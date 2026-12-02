@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -171,7 +172,7 @@ impl App {
     }
 
     /// FILE / TOOLS ▸ Delete unused files and save project: the data folder's files the project does not use
-    /// (`unused_files`) are listed in a Yes / No question; Yes deletes them, then saves. With none, it only saves. A
+    /// (`unused_files`) are listed in a Yes / No question; Yes saves the project before deleting them. With none, it only saves. A
     /// data folder that holds other project files is not looked in.
     pub fn delete_unused_ask(&mut self) {
         const TITLE: &str = "Clean up";
@@ -183,12 +184,13 @@ impl App {
         }
         let files = dir.as_deref().map(|d| unused_files(d, &self.used_files())).unwrap_or_default();
         if files.is_empty() {
-            self.save_to(path);
-            self.prefix_message("No unused files");
+            if self.save_to_result(path) {
+                self.prefix_message("No unused files");
+            }
             return;
         }
         let d = dir.expect("files were found in it");
-        let mut text = vec![(format!("Delete these {} files the project does not use from its data folder, then save it?\n", files.len()), false)];
+        let mut text = vec![(format!("Save the project, then delete these {} unused files from its data folder?\n", files.len()), false)];
         for f in files.iter().take(LISTED) {
             text.push(("\n".into(), false));
             text.push((f.strip_prefix(&d).unwrap_or(f).display().to_string(), true));
@@ -199,14 +201,23 @@ impl App {
         self.show_msg(Msg::new(Kind::Question, TITLE, text, &[Answer::Yes, Answer::No], Then::DeleteUnused(files)));
     }
 
-    /// The delete question was answered: Yes deletes `files` and saves the project; No changes nothing.
+    /// Yes saves the project before removing any confirmed files that are still unused.
     pub fn delete_unused_done(&mut self, files: Vec<PathBuf>, reply: &Reply) {
         if *reply != Reply::Button(Answer::Yes) {
             return;
         }
         let Some(path) = self.state.session.path.clone() else { return };
+        let Some(dir) = crate::data_folder_ui::folder(&self.state) else { return };
+        if shared_folder(&dir, &path) || !self.save_to_result(path) {
+            return;
+        }
+        let current = unused_files(&dir, &self.used_files());
+        let files: Vec<_> = files.into_iter().filter(|f| current.binary_search(f).is_ok()).collect();
+        if files.is_empty() {
+            self.prefix_message("No confirmed unused files");
+            return;
+        }
         let failed = files.iter().filter(|f| std::fs::remove_file(f).is_err()).count();
-        self.save_to(path);
         let done = files.len() - failed;
         match failed {
             0 => self.prefix_message(&format!("Deleted {done} unused files")),
@@ -366,6 +377,60 @@ mod tests {
         app.delete_unused_ask();
         assert!(app.modal_open() && dir.join("Samples").join("again.wav").is_file());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_leaves_media_when_the_project_cannot_be_saved() {
+        let dir = scratch("cleanup_save_failure");
+        let song = dir.join("song.lemon");
+        let mut app = App::new(None);
+        app.state.session.project.get_mut().data_folder = Some(DataFolder { choice: DataFolder::RELATIVE, folder: String::new() });
+        app.save_to(song.clone());
+        let original = std::fs::read(&song).unwrap();
+        let backup = dir.join("previous");
+        std::fs::rename(&song, &backup).unwrap();
+        std::fs::create_dir(&song).unwrap();
+        let samples = dir.join("Samples");
+        std::fs::create_dir(&samples).unwrap();
+        let unused = samples.join("unused.wav");
+        std::fs::write(&unused, b"unique recording").unwrap();
+        app.state.set_tempo(143.0);
+
+        app.delete_unused_ask();
+        assert!(app.modal_open());
+        app.state.dialogs.clear();
+        app.delete_unused_done(vec![unused.clone()], &Reply::Button(Answer::Yes));
+        assert_eq!(std::fs::read(&unused).unwrap(), b"unique recording");
+        assert_eq!(std::fs::read(&backup).unwrap(), original);
+        assert!(app.unsaved());
+        assert_eq!(app.state.tempo(), 143.0);
+        assert!(app.state.message.as_deref().is_some_and(|m| m.starts_with("Save failed")), "{:?}", app.state.message);
+
+        std::fs::remove_dir(&song).unwrap();
+        std::fs::rename(backup, &song).unwrap();
+        app.delete_unused_done(vec![unused.clone()], &Reply::Button(Answer::Yes));
+        assert!(!unused.exists());
+        assert!(!app.unsaved());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_does_not_follow_a_linked_media_folder() {
+        let dir = scratch("cleanup_symlink");
+        let outside = scratch("cleanup_external");
+        let external_sample = outside.join("external.wav");
+        std::fs::write(&external_sample, b"other project").unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("Samples")).unwrap();
+        let recorded = dir.join("Recorded");
+        std::fs::create_dir(&recorded).unwrap();
+        let local = recorded.join("unused.wav");
+        std::fs::write(&local, b"local").unwrap();
+
+        assert_eq!(unused_files(&dir, &[]), vec![local]);
+        assert_eq!(std::fs::read(external_sample).unwrap(), b"other project");
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(outside).unwrap();
     }
 
     /// The rows that need a saved project are greyed out until it is saved; Save as template... and New from
