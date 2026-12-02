@@ -1060,6 +1060,11 @@ mod tests {
         assert_eq!(voice.interpolate(0.5, Quality::Crunchy), 0.0);
         assert!(voice.interpolate(0.5, Quality::High).abs() > 0.01);
         assert_ne!(voice.interpolate(0.5, Quality::High), voice.interpolate(0.5, Quality::Extreme));
+        voice.mode = Mode::Classic;
+        let classic_up = Quality::ALL.map(|quality| voice.interpolate(1.7, quality));
+        for (i, value) in classic_up.iter().enumerate() {
+            assert!(!classic_up[..i].contains(value));
+        }
     }
 
     #[test]

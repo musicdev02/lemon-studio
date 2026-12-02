@@ -50,7 +50,7 @@ impl Quality {
 
     pub fn hann_half(self) -> Option<f64> {
         match self {
-            Self::High => Some(32.0),
+            Self::High => Some(48.0),
             Self::Extreme => Some(64.0),
             _ => None,
         }
