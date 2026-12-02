@@ -303,9 +303,13 @@ pub(crate) fn place_recording<'a>(
             });
             let Some(row) = (preferred..TRACKS).chain(0..preferred).find(|&row| {
                 let link = crate::track_links::link(s, row);
-                let unlocked = playlist::track_info(s, row).is_none_or(|t| t.clip_lock.is_none());
+                let playable = playlist::track_info(s, row).is_none_or(|t| {
+                    t.enabled && t.clip_lock.is_none()
+                        && (!t.grouped || !(0..row).rev().filter_map(|i| playlist::track_info(s, i))
+                            .find(|track| !track.grouped).is_some_and(|track| track.collapsed))
+                });
                 let free = !playlist::clips(s).iter().any(|c| c.track == row && c.position < end && c.end() > take.position);
-                (link.is_none() || (mixer.is_some() && mixer == link.audio_mixer())) && unlocked && free
+                (link.is_none() || (mixer.is_some() && mixer == link.audio_mixer())) && playable && free
             }) else { continue };
             if let Some(index) = playlist::add_audio_clip_on(s, &take.path.to_string_lossy(), row, take.position, mixer, brush) {
                 clips.push((index, take.frames));

@@ -1261,6 +1261,14 @@ impl Transport {
         self.shared.tick.store(tick.to_bits(), Ordering::Relaxed);
     }
 
+    /// Give capture the position of a simulated output tick.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn pretend_input_tick(&self, tick: u64, frame: u64, rate: u32) {
+        let mut clock = self.shared.input_recording.lock().expect("recording clock lock");
+        let capture = crate::capture::capture();
+        clock.as_mut().expect("a recording").tick(tick, frame, frame, rate, (capture.frames(), capture.dropped()));
+    }
+
     /// Streams open now (each feeder holds its voice counter in `Shared::engine_voices`).
     #[cfg(any(test, feature = "test-util"))]
     fn streams(&self) -> usize {

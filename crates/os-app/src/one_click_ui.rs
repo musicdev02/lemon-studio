@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -247,5 +248,46 @@ mod tests {
         assert_eq!(clip.position, 0);
         assert!(app.state.session.history.entries(&crate::settings_file::store()).iter().any(|e| e.1 == RECORDED));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn one_click_loop_passes_trim_preplay_audio_and_share_a_mixer_track() {
+        let _one = RECORDING.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = app();
+        let settings = &app.state.session.settings;
+        let looping = crate::record::Opt::Loop;
+        if !looping.on(settings) {
+            looping.toggle(settings);
+        }
+        crate::edit::playlist::arr_mut(&mut app.state.session).tracks[0].enabled = false;
+        let before = app.state.session.project.channels.len();
+        app.one_click_begin(Input { device: "Test ASIO".into(), asio: true, first: 0, stereo: true }, None, false).unwrap();
+        app.state.session.transport.pretend_at(96.0, true);
+        app.state.session.rec.armed = true;
+        capture().push(100, |_, _| 0.99);
+        for (i, (tick, value)) in [(96, 0.1), (97, 0.1), (96, 0.2), (97, 0.2), (96, 0.3)].into_iter().enumerate() {
+            app.state.session.transport.pretend_input_tick(tick, i as u64 * 2400, 48000);
+            capture().push(2400, |_, _| value);
+        }
+        app.state.session.transport.stop();
+        for _ in 0..500 {
+            app.one_click_tick();
+            if app.state.session.audio_rec.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let channels = &app.state.session.project.channels[before..];
+        assert_eq!(channels.len(), 3, "{:?}", app.state.message);
+        assert!(channels.iter().all(|c| c.mixer_track == channels[0].mixer_track));
+        let clips = crate::playlist::clips(&app.state.session);
+        assert!(clips.iter().all(|c| c.position == 96 && c.track != 0 && c.recording.is_some()));
+        assert_eq!(clips.iter().map(|c| c.muted).collect::<Vec<_>>(), [true, false, true]);
+        for (channel, value) in channels.iter().zip([0.1f32, 0.2, 0.3]) {
+            let path = channel.sample_path.as_deref().unwrap();
+            let bytes = std::fs::read(path).unwrap();
+            assert_eq!(&bytes[44..48], &value.to_le_bytes());
+            std::fs::remove_file(path).unwrap();
+        }
     }
 }
