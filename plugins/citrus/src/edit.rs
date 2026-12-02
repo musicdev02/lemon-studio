@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -385,23 +386,29 @@ pub fn segment_level(c: &Curve, i: usize, x: f64) -> f32 {
 /// The harmonics' levels (the largest 1) and phases (in cycles) of the operator's table: the shape as sines.
 pub fn harmonics_of(op: &OpBlock, smooth: bool) -> (Vec<f32>, Vec<f32>) {
     let t = crate::wave::build(op, smooth).t;
-    let n = crate::wave::N;
-    let h = op.levels.len();
+    analyze_cycle(&t[..crate::wave::N], op.levels.len())
+}
+
+fn analyze_cycle(samples: &[f32], h: usize) -> (Vec<f32>, Vec<f32>) {
+    let n = samples.len();
     let mut mag = vec![0f64; h];
     let mut ph = vec![0f32; h];
     let w = std::f64::consts::TAU / n as f64;
-    for k in 0..h {
+    let mean = samples.iter().map(|&x| f64::from(x)).sum::<f64>() / n as f64;
+    for k in 0..h.min(n / 2) {
         let f = (k + 1) as f64 * w;
         // A harmonic L sin(f j + 2 pi phase) gives these sums N/2 L sin(2 pi phase), N/2 L cos(2 pi phase).
         let (mut re, mut im) = (0.0, 0.0);
         let (step_c, step_s) = (f.cos(), f.sin());
         let (mut c, mut s) = (1.0f64, 0.0f64);
-        for &x in &t[..n] {
-            re += f64::from(x) * c;
-            im += f64::from(x) * s;
+        for &x in samples {
+            let centered = f64::from(x) - mean;
+            re += centered * c;
+            im += centered * s;
             (c, s) = (c * step_c - s * step_s, s * step_c + c * step_s);
         }
-        mag[k] = 2.0 / n as f64 * re.hypot(im);
+        let weight = if 2 * (k + 1) == n { 1.0 } else { 2.0 };
+        mag[k] = weight / n as f64 * re.hypot(im);
         ph[k] = (re.atan2(im) / std::f64::consts::TAU).rem_euclid(1.0) as f32;
     }
     let top = mag.iter().copied().fold(0.0, f64::max);
@@ -413,6 +420,33 @@ pub fn harmonics_of(op: &OpBlock, smooth: bool) -> (Vec<f32>, Vec<f32>) {
 /// Convert shape to sine harmonics: the harmonics take the shape, and the shape settings that bend it go to 0.
 pub fn convert_to_harmonics(op: &mut OpBlock, smooth: bool) {
     let (levels, phases) = harmonics_of(op, smooth);
+    replace_harmonics(op, levels, phases);
+}
+
+/// Imports one period as additive harmonics. Sample playback parameters and the source file are outside the patch.
+pub fn import_cycle(op: &mut OpBlock, sample: &os_engine::sample::Sample) -> bool {
+    let frames = sample.frames();
+    if frames < 3 {
+        return false;
+    }
+    let n = frames.min(crate::wave::N);
+    let mono = |i| {
+        let value = 0.5 * sample.left[i] + 0.5 * sample.right.get(i).copied().unwrap_or(sample.left[i]);
+        if value.is_finite() { value } else { 0.0 }
+    };
+    let cycle: Vec<_> = (0..n).map(|i| {
+        let position = i as f64 * frames as f64 / n as f64;
+        let lo = position as usize;
+        let mix = (position - lo as f64) as f32;
+        mono(lo) * (1.0 - mix) + mono((lo + 1) % frames) * mix
+    }).collect();
+    let (levels, phases) = analyze_cycle(&cycle, op.levels.len());
+    op.shape[4] = 128; // The analyzed waveform supplies its own spectrum.
+    replace_harmonics(op, levels, phases);
+    true
+}
+
+fn replace_harmonics(op: &mut OpBlock, levels: Vec<f32>, phases: Vec<f32>) {
     (op.levels, op.phases) = (levels, phases);
     for k in [0, 1, 2, 3] {
         op.shape[k] = 0;

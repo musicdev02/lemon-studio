@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -10,6 +11,7 @@
 // spec: plugins/citrus.md §6, plugins/sytrus-editor.md (§1 .. §2, §6 .. §8), plugins/host-link.md
 
 use std::any::Any;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::Arc;
 
@@ -213,6 +215,7 @@ impl CurveCmd {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HarmCmd {
     Convert,
+    Cycle(CycleFile),
     Transpose,
     /// Shift right (true) or left.
     Shift(bool),
@@ -221,6 +224,21 @@ pub enum HarmCmd {
     RandomPhases,
     Copy,
     Paste,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CycleFile {
+    Import,
+    Export,
+}
+
+impl CycleFile {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Import => "Analyze single-cycle waveform",
+            Self::Export => "Export single-cycle waveform",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -249,6 +267,7 @@ pub enum Act {
     Capture,
     Menu(MenuReq, f32, f32),
     TypeIn(TypeTarget, f32, f32),
+    CycleFile(usize, CycleFile),
     /// A testing keyboard note (key, on).
     Note(u8, bool),
     /// The surface's height changed (the keyboard was shown or hidden).
@@ -1208,8 +1227,8 @@ impl Logic {
             m.add(MenuItem::item(l).enabled(k.is_some()), k.map_or(Cmd::None, cmd));
         };
         add(&mut m, "Convert shape to sine harmonics", Some(HarmCmd::Convert));
-        add(&mut m, "Analyze single-cycle waveform...", None);
-        add(&mut m, "Export single-cycle waveform...", None);
+        add(&mut m, "Analyze single-cycle waveform...", Some(HarmCmd::Cycle(CycleFile::Import)));
+        add(&mut m, "Export single-cycle waveform...", Some(HarmCmd::Cycle(CycleFile::Export)));
         add(&mut m, "Lock harmonics", None);
         m.sep(Cmd::None);
         add(&mut m, "Transpose one octave up", Some(HarmCmd::Transpose));
@@ -1300,11 +1319,41 @@ impl Logic {
                     (op.levels, op.phases) = (l, p);
                 }
             }
-            HarmCmd::Copy => {}
+            HarmCmd::Copy | HarmCmd::Cycle(_) => {}
         }
         if *op != before {
             self.commit();
         }
+    }
+
+    fn cycle_file(&mut self, module: usize, action: CycleFile, path: &Path) {
+        let result = match action {
+            CycleFile::Import => self.import_cycle(module, path),
+            CycleFile::Export => self.export_cycle(module, path).map_err(|e| e.to_string()),
+        };
+        self.hint = result.map_or_else(|reason| reason, |()| match action {
+            CycleFile::Import => "Imported waveform harmonics".into(),
+            CycleFile::Export => "Exported waveform".into(),
+        });
+    }
+
+    fn import_cycle(&mut self, module: usize, path: &Path) -> Result<(), String> {
+        let sample = os_engine::sample::load(path).map_err(|e| e.to_string())?;
+        if !edit::import_cycle(&mut self.st.modules[module].op, &sample) {
+            return Err("A cycle needs at least three samples".into());
+        }
+        self.commit();
+        Ok(())
+    }
+
+    fn export_cycle(&self, module: usize, path: &Path) -> std::io::Result<()> {
+        use std::io::Write;
+
+        let table = crate::wave::build(&self.st.modules[module].op, self.st.switch(2) != 0);
+        let stereo = table.t[..crate::wave::N].iter().flat_map(|&x| [x, x]).collect::<Vec<_>>();
+        let mut output = std::io::BufWriter::new(std::fs::File::create(path)?);
+        os_engine::wav::write_f32_stereo(&mut output, 44100, &stereo)?;
+        output.flush()
     }
 
     /// The Options menu's switch items (plugins/sytrus-editor.md §7).
@@ -1428,6 +1477,7 @@ impl Logic {
             Cmd::Curve(id, CurveCmd::TypeIn(i)) => return vec![Act::TypeIn(TypeTarget::Point(id, i), x, y)],
             Cmd::Set(f, v) => self.set(f, v),
             Cmd::Curve(id, k) => self.curve_cmd(id, k),
+            Cmd::Harm(m, HarmCmd::Cycle(action)) => return vec![Act::CycleFile(m, action)],
             Cmd::Harm(m, k) => self.harm_cmd(m, k),
             Cmd::Osc(k) => self.osc_cmd(k),
             // FL's measured Default: unison order 4, the other unison settings as they were in its test.
@@ -1507,6 +1557,8 @@ impl Logic {
 #[cfg(windows)]
 mod win32 {
     use std::ffi::c_void;
+    use std::os::windows::ffi::OsStringExt;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use std::sync::Arc;
 
@@ -1518,14 +1570,48 @@ mod win32 {
     use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
+    use windows_sys::Win32::UI::Controls::Dialogs::{GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OPENFILENAMEW};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-    use super::{Act, Btn, Logic, Mods};
+    use super::{Act, Btn, CycleFile, Logic, Mods};
     use crate::view;
     use crate::CitrusParams;
 
     const TIMER: usize = 1;
+
+    fn cycle_dialog(owner: HWND, action: CycleFile) -> Option<PathBuf> {
+        if os_plugkit::no_modal() {
+            return None;
+        }
+        let mut file = vec![0u16; 1024];
+        let save = action == CycleFile::Export;
+        if save {
+            for (slot, code) in file.iter_mut().zip("Waveform.wav".encode_utf16()) {
+                *slot = code;
+            }
+        }
+        let filter: Vec<_> = if save { "WAV files\0*.wav\0\0" } else { "Audio files\0*.wav;*.aif;*.aiff;*.flac\0All files\0*.*\0\0" }.encode_utf16().collect();
+        let title = pw::wide(action.title());
+        let extension = pw::wide("wav");
+        unsafe {
+            let mut data: OPENFILENAMEW = std::mem::zeroed();
+            data.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+            data.hwndOwner = owner;
+            data.lpstrFilter = filter.as_ptr();
+            data.lpstrFile = file.as_mut_ptr();
+            data.nMaxFile = file.len() as u32;
+            data.lpstrTitle = title.as_ptr();
+            data.lpstrDefExt = extension.as_ptr();
+            data.Flags = OFN_NOCHANGEDIR | if save { OFN_OVERWRITEPROMPT } else { OFN_FILEMUSTEXIST };
+            let confirmed = if save { GetSaveFileNameW(&mut data) } else { GetOpenFileNameW(&mut data) };
+            if confirmed == 0 {
+                return None;
+            }
+        }
+        let end = file.iter().position(|&c| c == 0).unwrap_or(file.len());
+        Some(std::ffi::OsString::from_wide(&file[..end]).into())
+    }
 
     struct Win {
         hwnd: HWND,
@@ -1779,6 +1865,12 @@ mod win32 {
                         }
                         repaint = true;
                     }
+                    Act::CycleFile(module, action) => {
+                        if let Some(path) = cycle_dialog(self.hwnd, action) {
+                            self.logic.cycle_file(module, action, &path);
+                        }
+                        repaint = true;
+                    }
                     Act::Note(k, on) => {
                         let ans = os_hostlink::to_host(self.hwnd as isize, os_hostlink::Cmd::Note, os_hostlink::pack_note(k, 100, on));
                         if ans != 1 {
@@ -1858,7 +1950,7 @@ mod gui {
     use os_theme::Palette;
     use os_ui::Canvas;
 
-    use super::{Act, Btn, Logic, Mods};
+    use super::{Act, Btn, CycleFile, Logic, Mods};
     use crate::view;
     use crate::CitrusParams;
 
@@ -2020,6 +2112,21 @@ mod gui {
                         }
                         self.dirty = true;
                     }
+                    Act::CycleFile(module, action) => {
+                        if !os_plugkit::no_modal() {
+                            let path = self.win.dialog(move || {
+                                let dialog = rfd::FileDialog::new().set_title(action.title());
+                                match action {
+                                    CycleFile::Import => dialog.add_filter("Audio files", &["wav", "aif", "aiff", "flac"]).pick_file(),
+                                    CycleFile::Export => dialog.add_filter("WAV files", &["wav"]).set_file_name("Waveform.wav").save_file(),
+                                }
+                            });
+                            if let Some(path) = path.flatten() {
+                                self.logic.cycle_file(module, action, &path);
+                            }
+                        }
+                        self.dirty = true;
+                    }
                     Act::Note(k, on) => {
                         if self.link.to_host(Cmd::Note, os_hostlink::pack_note(k, 100, on)) != 1 {
                             if let Ok(mut q) = self.logic.params.previews.lock() {
@@ -2072,6 +2179,46 @@ mod tests {
     /// The state the plugin holds now, as read.
     fn saved(l: &Logic) -> State {
         State::from_bytes(&l.params.state.read().unwrap().0).expect("an edited state")
+    }
+
+    #[test]
+    fn a_waveform_imports_as_harmonics_and_exports_as_one_cycle() {
+        use std::f32::consts::TAU;
+
+        let mut l = logic();
+        let menu = MenuReq::Harm(0);
+        for action in [CycleFile::Import, CycleFile::Export] {
+            let cmd = l.menu(&menu).find(&format!("{}...", action.title())).unwrap();
+            assert_eq!(l.pick(&menu, cmd, 0.0, 0.0), vec![Act::CycleFile(0, action)]);
+        }
+
+        let directory = std::env::temp_dir();
+        let input = directory.join(format!("citrus-cycle-in-{}.wav", std::process::id()));
+        let output = directory.join(format!("citrus-cycle-out-{}.wav", std::process::id()));
+        let cycle: Vec<_> = (0..128).flat_map(|i| {
+            let f = i as f32 / 128.0 * TAU;
+            let x = 0.5 * f.sin() + 0.125 * (3.0 * f + TAU / 4.0).sin();
+            [x, x]
+        }).collect();
+        let mut bytes = Vec::new();
+        os_engine::wav::write_f32_stereo(&mut bytes, 44100, &cycle).unwrap();
+        std::fs::write(&input, bytes).unwrap();
+
+        l.cycle_file(0, CycleFile::Import, &input);
+        let st = saved(&l);
+        let op = &st.modules[0].op;
+        assert!((op.levels[0] - 1.0).abs() < 1e-5);
+        assert!((op.levels[2] - 0.25).abs() < 1e-5);
+        assert!((op.phases[2] - 0.25).abs() < 1e-5);
+        assert!(op.levels[1] < 1e-5 && op.levels[3..].iter().all(|level| *level < 1e-5));
+
+        l.cycle_file(0, CycleFile::Export, &output);
+        let written = os_engine::sample::load(&output).unwrap();
+        assert_eq!(written.frames(), crate::wave::N);
+        assert_eq!(written.left, written.right);
+        assert!(written.left.iter().any(|x| x.abs() > 0.9));
+        std::fs::remove_file(input).unwrap();
+        std::fs::remove_file(output).unwrap();
     }
 
     /// The controls sit where FL has them (plugins/sytrus-editor.md).
