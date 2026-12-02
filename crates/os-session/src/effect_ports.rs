@@ -378,7 +378,7 @@ mod output_tests {
         for d in [1, 3, 4] {
             assert!(run_in(&mut s, vec![cmd(0, Some(tracks[d]))]).is_err());
         }
-        s.project.get_mut().mixer[1].routes.push(4);
+        run_in(&mut s, vec![Command::SetSend { from: tracks[1], to: tracks[4], level: Some(0.0) }]).unwrap();
         assert!(run_in(&mut s, vec![cmd(2, Some(tracks[4]))]).is_err());
         let first: Command = serde_json::from_value(serde_json::json!({
             "op":"set_slot_output", "track":tracks[1], "slot":0, "destination":tracks[2]
