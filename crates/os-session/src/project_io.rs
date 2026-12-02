@@ -239,7 +239,8 @@ fn rebase_package_media(
     target: &Path,
 ) -> Result<Vec<(usize, String)>, &'static str> {
     let Some(old_project) = old_project else { return Ok(Vec::new()) };
-    let dir = |path: &Path| std::path::absolute(path).ok().and_then(|p| p.parent().map(Path::to_path_buf));
+    let dir = |path: &Path| std::path::absolute(crate::project_files::physical_project_path(path))
+        .ok().and_then(|p| p.parent().map(Path::to_path_buf));
     let Some(source) = dir(old_project).filter(|s| Some(s) != dir(target).as_ref()) else { return Ok(Vec::new()) };
     let mut relocated = Vec::new();
     for (row, channel) in project.channels.iter_mut().enumerate() {
@@ -435,8 +436,9 @@ pub fn mark_saved(ses: &mut Session, looks: &crate::lemon_state::Looks) {
 pub fn open_headless(ses: &mut Session, path: &Path) -> Result<String, String> {
     let (file, project, _) = read(path).map_err(|(e, _)| format!("Could not open {}: {e}", path.display()))?;
     open_in(ses, file, project, path.to_path_buf());
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    let data = crate::data_folder::resolve(&ses.project, Some(path));
+    let origin = crate::project_files::physical_project_path(path);
+    let parent = origin.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let data = crate::data_folder::resolve(&ses.project, Some(&origin));
     let samples = data.as_ref().map(|d| d.join(crate::data_folder::SAMPLES_DIR));
     os_engine::sample::set_search_folders(std::iter::once(parent.to_path_buf()).chain(data).chain(samples).collect());
     if let Some(f) = ses.file.take() {

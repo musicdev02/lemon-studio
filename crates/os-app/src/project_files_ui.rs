@@ -272,6 +272,76 @@ mod tests {
         dir
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_project_file_link_uses_the_targets_media_on_open_and_save_as() {
+        let dir = scratch("linked-project-media");
+        let package = dir.join("Package");
+        let links = dir.join("Shortcuts");
+        std::fs::create_dir(&package).unwrap();
+        std::fs::create_dir(&links).unwrap();
+        let wave = package.join("Take.wav");
+        let decoy = links.join("Take.wav");
+        for (path, level) in [(&wave, 0.25), (&decoy, -0.25)] {
+            os_engine::wav::write_f32_stereo(&mut std::fs::File::create(path).unwrap(), 44_100, &[level; 512]).unwrap();
+        }
+        let wave_bytes = std::fs::read(&wave).unwrap();
+        let decoy_bytes = std::fs::read(&decoy).unwrap();
+        let original = package.join("Song.lemon");
+        let alias = links.join("Linked.lemon");
+        let mut seed = App::new(None);
+        seed.state.session.project.get_mut().channels[0].sample_path = Some("./Take.wav".into());
+        seed.set_data_folder_choice(DataFolder::RELATIVE);
+        assert!(seed.save_to_result(original.clone()));
+        let bytes = std::fs::read(&original).unwrap();
+        std::os::unix::fs::symlink(&original, &alias).unwrap();
+
+        let choose = |app: &mut App, path: &Path| {
+            let crate::dialog::Body::File(file) = &mut app.state.dialogs.last_mut().unwrap().body else { panic!("file picker") };
+            file.name.set(path.to_str().unwrap());
+            app.dialog_click(crate::dialog::DHit::Accept);
+        };
+        crate::dialog::fake::live(true);
+        let mut app = App::new(None);
+        app.act(crate::app::Action::MenuItem(0, crate::views::menus::FILE_OPEN));
+        choose(&mut app, &alias);
+        assert_eq!(app.state.session.path.as_deref(), Some(alias.as_path()));
+        let audio = |session: &crate::session::Session| {
+            let stored = session.project.channels[0].sample_path.as_deref().unwrap();
+            let path = crate::plugins::resolve_sample(&session.settings, stored);
+            os_engine::sample::load_shared(Path::new(&path)).unwrap().left[0]
+        };
+        assert_eq!(audio(&app.state.session), 0.25);
+        assert_eq!(crate::missing_ui::search_folders(&app.state), [package.clone(), package.join(crate::data_folder::SAMPLES_DIR)]);
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.loading() {
+            assert!(std::time::Instant::now() < limit, "the linked project should finish loading");
+            app.tick();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        app.state.set_tempo(148.0);
+        let saved_as = links.join("Copy.lemon");
+        app.act(crate::app::Action::MenuItem(0, crate::views::menus::FILE_SAVE_AS));
+        choose(&mut app, &saved_as);
+        let reopened = App::new(Some(saved_as));
+        assert_eq!(reopened.state.tempo(), 148.0);
+        assert_eq!(audio(&reopened.state.session), 0.25);
+
+        let settings = reopened.state.session.settings.clone();
+        let mut headless = crate::session::Session::new(crate::projects::empty_project(&settings),
+            crate::transport::Transport::new(None), settings);
+        crate::project_io::open_headless(&mut headless, &alias).unwrap();
+        assert_eq!(headless.path.as_deref(), Some(alias.as_path()));
+        assert_eq!(audio(&headless), 0.25);
+        assert_eq!(std::fs::read_link(&alias).unwrap(), original);
+        assert!(std::fs::read(&original).unwrap() == bytes);
+        assert_eq!(std::fs::read(&wave).unwrap(), wave_bytes);
+        assert_eq!(std::fs::read(&decoy).unwrap(), decoy_bytes);
+        crate::dialog::fake::live(false);
+        os_engine::sample::set_thread_search_folders(Vec::new());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Revert opens the newest backup under the project's own path, as a change; with no backup, a box and nothing else.
     #[test]
     fn revert_opens_the_newest_backup() {
