@@ -848,6 +848,11 @@ impl Plugin for LemonSampler {
         if !path.is_empty() && path != self.shared.loaded_path() {
             if let Err(e) = self.shared.load_for_host(&path, &self.params) {
                 nih_log!("Lemon Sampler: {e}");
+                // The restored state still names the missing file so the host can relink it.
+                self.shared.clear(&self.params);
+                if let Ok(mut stored) = self.params.sample_path.write() {
+                    *stored = path;
+                }
             }
         } else if path.is_empty() && !self.shared.loaded_path().is_empty() {
             // A restored state without a sample (the host undid a load into an empty channel): nothing plays.
@@ -1222,6 +1227,57 @@ mod tests {
     }
 
     const BLOCK: usize = 512;
+
+    #[test]
+    fn restoring_a_missing_sample_silences_the_previous_audio_until_the_file_returns() {
+        struct Context;
+        impl InitContext<LemonSampler> for Context {
+            fn plugin_api(&self) -> PluginApi { PluginApi::Clap }
+            fn execute(&self, _: Task) {}
+            fn set_latency_samples(&self, _: u32) {}
+            fn set_current_voice_capacity(&self, _: u32) {}
+        }
+
+        let dir = test_dir("missing-restore");
+        let old = dir.join("old.wav");
+        let missing = dir.join("missing.wav");
+        let audio = music(4096, None);
+        std::fs::write(&old, &audio).unwrap();
+        let mut sampler = LemonSampler::default();
+        let config = BufferConfig {
+            sample_rate: 48000.0,
+            min_buffer_size: None,
+            max_buffer_size: BLOCK as u32,
+            process_mode: ProcessMode::Realtime,
+        };
+        let restore = |sampler: &mut LemonSampler| {
+            assert!(sampler.initialize(&LemonSampler::AUDIO_IO_LAYOUTS[0], &config, &mut Context));
+        };
+        let render = |sampler: &mut LemonSampler| {
+            sampler.reset();
+            let parameters = block(&sampler.params, 130.0, 0.0);
+            sampler.engine.note_on_id(60, 0.8, Some(1), &parameters);
+            let (mut l, mut r) = ([0.0; BLOCK], [0.0; BLOCK]);
+            sampler.engine.render(&mut l, &mut r, &parameters);
+            l
+        };
+
+        *sampler.params.sample_path.write().unwrap() = old.to_str().unwrap().to_owned();
+        restore(&mut sampler);
+        let before = render(&mut sampler);
+        assert!(rms(&before) > 0.05);
+
+        let missing_path = missing.to_str().unwrap();
+        *sampler.params.sample_path.write().unwrap() = missing_path.to_owned();
+        restore(&mut sampler);
+        assert_eq!(rms(&render(&mut sampler)), 0.0);
+        assert_eq!(*sampler.params.sample_path.read().unwrap(), missing_path);
+
+        std::fs::write(&missing, audio).unwrap();
+        restore(&mut sampler);
+        assert_eq!(render(&mut sampler), before);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     /// The sampler's sound side at 48 kHz: its parameters, the loaded sample and the voices.
     struct Rig {
