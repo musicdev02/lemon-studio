@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -154,6 +155,13 @@ pub struct Curve {
 }
 
 impl Curve {
+    /// The combined phase rotation at `hz`, wrapped to −180..180 degrees.
+    pub fn phase_degrees(&self, hz: f64) -> f64 {
+        let w = TAU * hz / self.rate;
+        let phase: f64 = self.bands.iter().flat_map(BandCoefs::as_slice).map(|section| section.phase(w)).sum();
+        (phase.to_degrees() + 180.0).rem_euclid(360.0) - 180.0
+    }
+
     /// The response at `hz` in dB.
     pub fn db(&self, hz: f64) -> f64 {
         self.main_db + self.bands.iter().map(|c| sections_db(c, hz, self.rate)).sum::<f64>()
@@ -270,6 +278,18 @@ mod tests {
         assert!(top.response_db(f, Design::Ordinary(rate)).abs() < 0.1);
         // A shelf at 0 dB is (very nearly) flat.
         assert!(Band::default_for(0).response_db(50.0, Design::Ordinary(rate)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_low_pass_rotates_phase_through_its_cutoff() {
+        let mut s = Settings { mask: 1, ..Settings::default() };
+        s.bands[0].kind = LOW_PASS;
+        s.bands[0].freq = freq_pos(1000.0);
+        s.bands[0].width = default_width(LOW_PASS);
+        let curve = s.curve(Design::Ordinary(48000.0));
+        assert!(curve.phase_degrees(100.0) > -15.0);
+        assert!((curve.phase_degrees(1000.0) + 90.0).abs() < 1.0);
+        assert!(curve.phase_degrees(10000.0) < -165.0);
     }
 
     #[test]

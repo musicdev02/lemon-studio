@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -20,12 +21,13 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nih_plug::prelude::*;
-use os_engine::effects::eq::{Equalizer, Options, PARAMS};
+use os_engine::effects::eq::{self, Equalizer, Options, BANDS, PARAMS};
 
 use params::EqParams;
 
 /// Samples kept for the analyzer.
 pub const SCOPE_LEN: usize = 1 << 15;
+const NO_SOLO: u32 = u32::MAX;
 
 /// What the audio thread hands the editor: the monitored signal for the analyzer; and the instance's unsaved editor state.
 pub struct Shared {
@@ -35,6 +37,8 @@ pub struct Shared {
     pub editor_open: AtomicBool,
     /// "Lock B" (Options menu): this instance's, not saved; it lasts while the instance lives.
     pub lock_spare: AtomicBool,
+    /// Held audition band and width, which are never persisted.
+    solo: AtomicU32,
 }
 
 pub struct Scope {
@@ -51,7 +55,32 @@ impl Default for Shared {
             rate: AtomicU32::new(44100),
             editor_open: AtomicBool::new(false),
             lock_spare: AtomicBool::new(false),
+            solo: AtomicU32::new(NO_SOLO),
         }
+    }
+}
+
+impl Shared {
+    #[cfg(feature = "editor")]
+    fn audition(&self, band: Option<(usize, i32)>) {
+        let value = band.map_or(NO_SOLO, |(k, width)| (width.clamp(0, 65536) as u32) << 3 | k as u32);
+        self.solo.store(value, Ordering::Relaxed);
+    }
+
+    fn solo(&self) -> Option<(usize, i32)> {
+        let value = self.solo.load(Ordering::Relaxed);
+        (value != NO_SOLO).then_some(((value & 7) as usize, (value >> 3) as i32))
+    }
+}
+
+fn audition_band(kind: i32, bandpass: bool) -> i32 {
+    if bandpass {
+        return eq::BAND_PASS;
+    }
+    match kind {
+        eq::LOW_PASS | eq::HIGH_SHELF => eq::HIGH_PASS,
+        eq::HIGH_PASS | eq::LOW_SHELF => eq::LOW_PASS,
+        _ => eq::BAND_PASS,
     }
 }
 
@@ -75,6 +104,7 @@ pub struct LemonEq {
     latency: u32,
     /// Monitor (0 off, 1 input, 2 output) and input (1 Mid, 2 Side, 3 Left, 4 Right), read with the options.
     monitor: (u8, i32),
+    solo_bandpass: bool,
     extra_seen: u64,
     feed: Vec<f32>,
 }
@@ -93,6 +123,7 @@ impl Default for LemonEq {
             opts,
             latency: 0,
             monitor: (2, 1),
+            solo_bandpass: false,
             extra_seen: u64::MAX,
             feed: Vec::new(),
         }
@@ -108,17 +139,25 @@ impl LemonEq {
         }
         if let Ok(b) = self.params.extra.try_read() {
             self.opts = Options::from_image(&b);
+            self.solo_bandpass = params::opt(&b, params::Opt::SoloMode) == 1;
             self.monitor = (params::byte(&b, params::MONITOR_BYTE), params::opt(&b, params::Opt::MonitorInput));
             self.extra_seen = v;
         }
     }
 
     /// The parameters and options as they stand, handed to the processing: a changed value counts as an automation
-    /// value (coefficients anew from this block on, no smoothing, spec: "State and timing").
+    /// value, using the current option for minimum-phase smoothing.
     fn apply(&mut self) {
         self.read_extra();
-        self.eq.set_options(self.opts);
-        let p = self.params.settings(self.opts.mask).params();
+        let mut opts = self.opts;
+        let mut p = self.params.settings(opts.mask).params();
+        if let Some((k, width)) = self.shared.solo() {
+            opts.mask = 1 << k;
+            p[2 * BANDS + k] = width;
+            p[3 * BANDS + k] = audition_band(p[3 * BANDS + k], self.solo_bandpass);
+            p[4 * BANDS + k] = -3;
+        }
+        self.eq.set_options(opts);
         for (i, (&new, old)) in p.iter().zip(self.applied.iter_mut()).enumerate() {
             if new != *old {
                 *old = new;
@@ -216,6 +255,28 @@ impl Plugin for LemonEq {
             self.feed_scope(&out[0][..len], &out[1][..len]);
         }
         ProcessStatus::Normal
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn band_audition_uses_an_alternate_filter_without_changing_saved_options() {
+        let mut plugin = LemonEq::default();
+        plugin.apply();
+        let params = *plugin.eq.params();
+        plugin.shared.solo.store(18000 << 3, Ordering::Relaxed);
+        plugin.apply();
+        assert_eq!(params[3 * BANDS], eq::LOW_SHELF);
+        assert_eq!(plugin.eq.params()[3 * BANDS], eq::LOW_PASS);
+        assert_eq!(plugin.eq.params()[2 * BANDS], 18000);
+        assert_eq!(plugin.eq.options().mask, 1);
+        assert_eq!(plugin.opts.mask, 0x7f);
+        plugin.shared.solo.store(NO_SOLO, Ordering::Relaxed);
+        plugin.apply();
+        assert_eq!(*plugin.eq.params(), params);
     }
 }
 

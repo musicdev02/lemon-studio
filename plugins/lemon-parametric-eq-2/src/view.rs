@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -223,11 +224,19 @@ pub fn paint(c: &mut Canvas, look: &Look, vs: &ViewState) -> Vec<Hit> {
                 _ => (PLOT.y, PLOT.h, 40.0),
             };
             let cell_x = |i: usize| PLOT.x + PLOT.w * i as f32 / n as f32;
-            for (i, &db) in sp.iter().enumerate() {
+            let precise = byte(look.extra, params::HEAT_PRECISION_BYTE) != 0;
+            let step = if byte(look.extra, params::ENHANCED_OFF_BYTE) == 0 { 1 } else { 2 };
+            for i in (0..sp.len()).step_by(step) {
+                let end = (i + step).min(sp.len());
+                // The softer view uses wider sampling windows toward the low-frequency edge of the plot.
+                let blur = if precise { 0 } else { (4 * (n - i) / n).max(1) };
+                let lo = i.saturating_sub(blur);
+                let hi = (end + blur).min(sp.len());
+                let db = sp[lo..hi].iter().sum::<f32>() / (hi - lo) as f32;
                 let x = cell_x(i);
                 let v = (1.0 + db / range_db).clamp(0.0, 1.0);
                 let col = heat(v).with_alpha((a * v) as u8);
-                c.fill_cell(Rect::new(x, y0, cell_x(i + 1) - x, h), col);
+                c.fill_cell(Rect::new(x, y0, cell_x(end) - x, h), col);
             }
         }
     }
@@ -244,7 +253,8 @@ pub fn paint(c: &mut Canvas, look: &Look, vs: &ViewState) -> Vec<Hit> {
             .collect()
     };
     // The bands' magnitude as the state's mode designs them (LIN plays the same magnitude, linear phase).
-    let design = Options::from_image(look.extra).design(look.rate.max(22050.0));
+    let options = Options::from_image(look.extra);
+    let design = options.design(look.rate.max(22050.0));
     if let Some(k) = vs.active.filter(|&k| s.bands[k].kind != eq::DISABLED) {
         let band = s.bands[k].coefs(design);
         let pts = curve_of(&|hz| eq::sections_db(&band, hz, design.rate()));
@@ -258,14 +268,24 @@ pub fn paint(c: &mut Canvas, look: &Look, vs: &ViewState) -> Vec<Hit> {
         c.polyline(&pts, 1.2, col.with_alpha(230));
         c.pop_clip();
     }
-    let total = s.curve(design);
-    let total = curve_of(&|hz| total.db(hz));
+    let curve = s.curve(design);
+    let total = curve_of(&|hz| curve.db(hz));
     let mut fill = total.clone();
     fill.push((PLOT.right(), ZERO_Y));
     fill.push((PLOT.x, ZERO_Y));
     c.push_clip(PLOT);
     c.fill_polygon(&fill, brand::MAIN.with_alpha(26));
     c.polyline(&total, 1.8, brand::MAIN);
+    if flag(look.extra, params::F_PHASE_ROTATION) {
+        let phase = curve_of(&|hz| if options.mode() == eq::Mode::Lin { 0.0 } else { curve.phase_degrees(hz) / 10.0 });
+        let color = Color::rgb(0x81b5ec);
+        for points in phase.windows(2) {
+            // Do not connect across a wrap at ±180°.
+            if (points[0].1 - points[1].1).abs() < PLOT.h * 0.5 {
+                c.polyline(points, 1.0, color);
+            }
+        }
+    }
     c.pop_clip();
 
     // Frequency labels and the dB scale.

@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -146,6 +147,7 @@ pub enum Cmd {
     Hq(u8),
     /// Toggle "Enhanced frequency" (stored inverted).
     Enhanced,
+    HeatPrecision,
     LockSpare,
 }
 
@@ -171,17 +173,6 @@ fn toggle(b: &mut [u8], f: u8) {
 
 fn check(m: &mut MenuDef<Cmd>, label: &str, on: bool, c: Cmd) {
     m.add(MenuItem::item(label).mark(Mark::Check(on)), c);
-}
-
-/// A check entry for a setting nothing reads yet: greyed out.
-fn check_off(m: &mut MenuDef<Cmd>, label: &str, on: bool) {
-    m.add(MenuItem::item(label).mark(Mark::Check(on)).enabled(false), Cmd::None);
-}
-
-/// `m` with every entry greyed out (settings nothing reads yet).
-fn greyed(mut m: MenuDef<Cmd>) -> MenuDef<Cmd> {
-    m.items = m.items.into_iter().map(|it| it.enabled(false)).collect();
-    m
 }
 
 /// Whether a value text shows the typed text (case and spaces aside).
@@ -252,8 +243,8 @@ enum Drag {
     Linear { id: String, px: f32 },
     /// Stepped integer parameter: `acc` collects the pixels toward the next step.
     Steps { id: String, acc: f32 },
-    /// Shift+click solo held: the mask to put back.
-    Solo { restore: u8 },
+    /// Shift+click audition: a temporary width in normalized units.
+    Solo { band: usize, width: f32 },
 }
 
 pub struct Logic {
@@ -272,6 +263,12 @@ pub struct Logic {
     told: u64,
     /// Wheel notches not yet a whole step on a type tab or order mark (fine wheels and trackpads send fractions).
     notch: Option<(Target, f32)>,
+}
+
+impl Drop for Logic {
+    fn drop(&mut self) {
+        self.shared.audition(None);
+    }
 }
 
 impl Logic {
@@ -437,10 +434,12 @@ impl Logic {
         match (t, btn) {
             (Target::Token(k), Btn::Left) if m.alt => self.reset_band(k),
             (Target::Token(k), Btn::Left) if m.shift && flag(&extra, params::F_SOLO_SHIFT) => {
-                let restore = params::mask(&extra);
-                self.set_mask(1 << k);
-                self.drag = Some(Drag::Solo { restore });
+                let width = self.vals.norm(&width_id(k));
+                self.shared.audition(Some((k, (width * 65536.0).round() as i32)));
+                self.drag = Some(Drag::Solo { band: k, width });
+                self.view.active = Some(k);
                 self.view.pressed = Some(t);
+                acts.push(Act::Lock);
             }
             (Target::Token(k), Btn::Left | Btn::Middle) => {
                 let width = btn == Btn::Middle || m.shift;
@@ -549,7 +548,11 @@ impl Logic {
                 }
                 self.drag = Some(Drag::Steps { id, acc: acc - steps * STEP_PX });
             }
-            Drag::Solo { .. } => return vec![],
+            Drag::Solo { band, width } => {
+                let width = (width - dy * f / WIDTH_PX).clamp(0.0, 1.0);
+                self.shared.audition(Some((band, (width * 65536.0).round() as i32)));
+                self.drag = Some(Drag::Solo { band, width });
+            }
         }
         let (x, y) = self.view.mouse.unwrap_or_default();
         self.hint = self.hint_for(self.view.pressed, x, y);
@@ -565,7 +568,13 @@ impl Logic {
                 self.vals.end(&level_id(k));
             }
             Drag::Linear { id, .. } | Drag::Steps { id, .. } => self.vals.end(&id),
-            Drag::Solo { restore } => self.set_mask(restore),
+            Drag::Solo { band, width } => {
+                self.shared.audition(None);
+                let id = width_id(band);
+                if flag(&self.params.extra_copy(), params::F_INHERIT_BW) && width != self.vals.norm(&id) {
+                    self.vals.edit(&id, width);
+                }
+            }
         }
         self.view.pressed = None;
         vec![Act::Repaint]
@@ -663,16 +672,14 @@ impl Logic {
                 m.head("Options", Cmd::None);
                 check(&mut m, "Lock B", self.shared.lock_spare.load(Ordering::Relaxed), Cmd::LockSpare);
                 m.submenu("Band solo on Shift", self.solo_menu(&extra), Cmd::None);
-                // Greyed out: nothing reads the minimum phase mod speed (parameter smoothing), phase rotation or the
-                // heatmap's enhanced frequency and high precision yet. The linear phase mod speed is LIN's crossfade time.
-                m.submenu("Minimum phase mod speed", greyed(opt_menu(&extra, Opt::MinPhaseSpeed, &["Off", "Medium", "Smooth"], 0)), Cmd::None);
+                m.submenu("Minimum phase mod speed", opt_menu(&extra, Opt::MinPhaseSpeed, &["Off", "Medium", "Smooth"], 0), Cmd::None);
                 let mut lin = MenuDef::new(MenuStyle::Context);
                 for (i, n) in ["Normal", "Fast", "Faster", "Ultra"].iter().enumerate() {
                     radio(&mut lin, n, byte(&extra, params::LIN_SPEED_BYTE) == i as u8, Cmd::Byte(params::LIN_SPEED_BYTE, i as u8));
                 }
                 m.submenu("Linear phase mod speed", lin, Cmd::None);
                 m.head("Visualization", Cmd::None);
-                check_off(&mut m, "Phase rotation", flag(&extra, params::F_PHASE_ROTATION));
+                check(&mut m, "Phase rotation", flag(&extra, params::F_PHASE_ROTATION), Cmd::Flag(params::F_PHASE_ROTATION));
                 m.submenu("Monitor input", opt_menu(&extra, Opt::MonitorInput, &["Mid", "Side", "Left", "Right"], 1), Cmd::None);
                 m.head("Histogram", Cmd::None);
                 check(&mut m, "Enabled", flag(&extra, params::F_HISTOGRAM), Cmd::Flag(params::F_HISTOGRAM));
@@ -683,8 +690,8 @@ impl Logic {
                 check(&mut m, "Average mode", flag(&extra, params::F_AVERAGE), Cmd::Flag(params::F_AVERAGE));
                 m.head("Heatmap", Cmd::None);
                 check(&mut m, "Enabled", flag(&extra, params::F_HEATMAP), Cmd::Flag(params::F_HEATMAP));
-                check_off(&mut m, "Enhanced frequency", byte(&extra, params::ENHANCED_OFF_BYTE) == 0);
-                check_off(&mut m, "High precision", byte(&extra, params::HEAT_PRECISION_BYTE) != 0);
+                check(&mut m, "Enhanced frequency", byte(&extra, params::ENHANCED_OFF_BYTE) == 0, Cmd::Enhanced);
+                check(&mut m, "High precision", byte(&extra, params::HEAT_PRECISION_BYTE) != 0, Cmd::HeatPrecision);
                 m.submenu("Heatmap position", opt_menu(&extra, Opt::HeatmapPosition, &["Top", "Bottom", "Full"], 0), Cmd::None);
                 m.sep(Cmd::None);
                 let mut about = MenuDef::new(MenuStyle::Context);
@@ -712,11 +719,10 @@ impl Logic {
         m
     }
 
-    /// Solo mode and "Inherit bandwidth": greyed out, as no solo reads them yet (Shift+click solos the band as it is).
     fn solo_menu(&self, extra: &[u8]) -> MenuDef<Cmd> {
         let mut m = opt_menu(extra, Opt::SoloMode, &["Adaptive", "Bandpass"], 0);
         check(&mut m, "Inherit bandwidth", flag(extra, params::F_INHERIT_BW), Cmd::Flag(params::F_INHERIT_BW));
-        greyed(m)
+        m
     }
 
     pub fn pick(&mut self, _req: &MenuReq, cmd: Cmd, x: f32, y: f32) -> Vec<Act> {
@@ -745,6 +751,10 @@ impl Logic {
             Cmd::Enhanced => self.raw().edit_extra(|b| {
                 let off = byte(b, params::ENHANCED_OFF_BYTE);
                 set_byte(b, params::ENHANCED_OFF_BYTE, u8::from(off == 0));
+            }),
+            Cmd::HeatPrecision => self.raw().edit_extra(|b| {
+                let high = byte(b, params::HEAT_PRECISION_BYTE) != 0;
+                set_byte(b, params::HEAT_PRECISION_BYTE, u8::from(!high));
             }),
             Cmd::LockSpare => {
                 self.shared.lock_spare.fetch_xor(true, Ordering::Relaxed);
@@ -1532,15 +1542,35 @@ mod tests {
         assert_eq!((hq(&l), opts(&l).mode()), (3, eq::Mode::HqPlus));
         l.pick(&MenuReq::Hq, Cmd::Hq(2), 0.0, 0.0);
         assert_eq!((hq(&l), opts(&l).mode(), opts(&l).latency(44100.0)), (1, eq::Mode::HqEnhanced, 44));
-        // Options nothing reads yet are greyed out; LIN's crossfade ("Linear phase mod speed") and the analyzer's are not.
         let o = l.menu(&MenuReq::Options);
-        for label in ["Phase rotation", "Enhanced frequency", "High precision", "Smooth", "Adaptive", "Inherit bandwidth"] {
-            assert!(!clickable(&o, label), "{label}");
-        }
-        for label in ["Lock B", "-120dB", "Average mode", "Highest", "Ultra"] {
+        for label in ["Smooth", "Phase rotation", "Enhanced frequency", "High precision", "Adaptive", "Inherit bandwidth", "Lock B", "-120dB", "Average mode", "Highest", "Ultra"] {
             assert!(clickable(&o, label), "{label}");
         }
-        assert!(l.menu(&MenuReq::Phones).items.iter().all(|it| !it.clickable()));
+        assert!(clickable(&l.menu(&MenuReq::Phones), "Bandpass"));
+    }
+
+    #[test]
+    fn audition_bandwidth_only_carries_back_when_enabled() {
+        let mut l = logic();
+        let (x, y) = centre(&l, Target::Token(2));
+        let mods = Mods { shift: true, ..Mods::default() };
+        l.params.edit_extra(|b| {
+            set_flag(b, params::F_SOLO_SHIFT, true);
+            set_flag(b, params::F_INHERIT_BW, false);
+        });
+        let original = l.vals.norm(&width_id(2));
+        l.down(x, y, Btn::Left, mods, false);
+        l.delta(0.0, -30.0, mods);
+        assert!(l.shared.solo().is_some());
+        assert_eq!(l.mask(), 0x7f);
+        l.up(Btn::Left);
+        assert_eq!(l.shared.solo(), None);
+        assert_eq!(l.vals.norm(&width_id(2)), original);
+        l.pick(&MenuReq::Phones, Cmd::Flag(params::F_INHERIT_BW), x, y);
+        l.down(x, y, Btn::Left, mods, false);
+        l.delta(0.0, -30.0, mods);
+        l.up(Btn::Left);
+        assert!(l.vals.norm(&width_id(2)) > original);
     }
 
     #[test]

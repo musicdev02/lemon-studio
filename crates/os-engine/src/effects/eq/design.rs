@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -94,6 +95,15 @@ pub struct Coefs {
 impl Coefs {
     /// A section that passes its input on.
     pub const UNITY: Coefs = Coefs { b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0 };
+
+    /// The section's phase rotation in radians at `w` radians per sample.
+    pub fn phase(&self, w: f64) -> f64 {
+        let (s1, c1) = w.sin_cos();
+        let (s2, c2) = (2.0 * w).sin_cos();
+        let numerator = (self.b0 * s2 + self.b1 * s1).atan2(self.b0 * c2 + self.b1 * c1 + self.b2);
+        let denominator = (s2 + self.a1 * s1).atan2(c2 + self.a1 * c1 + self.a2);
+        numerator - denominator
+    }
 
     /// The squared magnitude at `w` radians per sample.
     pub fn power(&self, w: f64) -> f64 {

@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -49,6 +50,8 @@ pub struct Options {
     /// LIN's size setting (byte 309) and crossfade setting (byte 313).
     pub lin_size: i32,
     pub lin_fade: i32,
+    /// Minimum-phase smoothing, 0 off, 1 medium, 2 smooth.
+    pub min_phase_speed: i32,
     /// Byte 317: 0x01 LIN, 0x02 HQ Enhanced (the other bits do nothing to the sound and are dropped).
     pub flags: u8,
     /// Bit `k` = band `k + 1` enabled.
@@ -58,7 +61,7 @@ pub struct Options {
 impl Default for Options {
     /// A state of version 3 or lower with HQ off.
     fn default() -> Self {
-        Options { hq: 0, lin_size: 2, lin_fade: 0, flags: 0, mask: 0x7f }
+        Options { hq: 0, lin_size: 2, lin_fade: 0, min_phase_speed: 0, flags: 0, mask: 0x7f }
     }
 }
 
@@ -83,6 +86,7 @@ impl Options {
         if with_options {
             o.lin_size = int(state, 309).unwrap_or(2);
             o.lin_fade = int(state, 313).unwrap_or(0);
+            o.min_phase_speed = (int(state, 87 * 4).unwrap_or(0) / 65536).clamp(0, 2);
             o.flags = state.get(317).copied().unwrap_or(0) & 0x03;
             o.mask = state.get(MASK_BYTE).copied().unwrap_or(0x7f) & 0x7f;
         }
@@ -159,11 +163,32 @@ impl Section {
     }
 }
 
+/// A smooth move between two coefficient sets with the same topology.
+#[derive(Clone, Copy, Debug)]
+struct Slew {
+    start: BandCoefs,
+    age: usize,
+    samples: usize,
+}
+
+impl Slew {
+    fn section(self, k: usize, target: &Coefs, offset: usize) -> Coefs {
+        let f = ((self.age + offset) as f64 / self.samples as f64).min(1.0);
+        let from = &self.start.s[k];
+        let lerp = |a, b| a + f * (b - a);
+        Coefs {
+            b0: lerp(from.b0, target.b0), b1: lerp(from.b1, target.b1), b2: lerp(from.b2, target.b2),
+            a1: lerp(from.a1, target.a1), a2: lerp(from.a2, target.a2),
+        }
+    }
+}
+
 /// A band: its stored values, coefficients, the sections' state per channel and the countdown of a band at 0 dB.
 #[derive(Clone, Copy, Debug, Default)]
 struct Band {
     stored: Stored,
     coefs: BandCoefs,
+    slew: Option<Slew>,
     state: [[Section; 4]; 2],
     count: i64,
     off: bool,
@@ -172,6 +197,25 @@ struct Band {
 impl Band {
     fn clear(&mut self) {
         self.state = Default::default();
+    }
+
+    fn current(&self) -> BandCoefs {
+        let mut current = self.coefs;
+        if let Some(slew) = self.slew {
+            for (k, section) in current.s[..current.n].iter_mut().enumerate() {
+                *section = slew.section(k, section, 0);
+            }
+        }
+        current
+    }
+
+    fn advance_slew(&mut self, frames: usize) {
+        if let Some(slew) = &mut self.slew {
+            slew.age += frames;
+            if slew.age >= slew.samples {
+                self.slew = None;
+            }
+        }
     }
 
     /// A shelf or peaking band at a level of exactly 0.
@@ -274,12 +318,13 @@ impl Equalizer {
         let b = &mut self.bands[k];
         b.stored = stored;
         b.coefs = design::band(&stored, self.design);
+        b.slew = None;
         b.count = count;
         b.off = false;
     }
 
-    /// An automation value for parameter `i`: from the next block on, without smoothing. A value for a band's type or
-    /// order also clears its sections; any value for a band starts its countdown anew.
+    /// An automation value for parameter `i`: from the next block on. Minimum-phase frequency, width and gain
+    /// edits can slew between coefficient sets. Type and order changes restart the sections.
     pub fn set_param(&mut self, i: usize, v: i32) {
         if i >= PARAMS {
             return;
@@ -290,9 +335,15 @@ impl Equalizer {
             self.gain = main_gain(self.params[MAIN]);
         } else {
             let k = i % BANDS;
+            let start = self.bands[k].current();
             self.set_band(k);
+            let b = &mut self.bands[k];
             if i / BANDS >= 3 {
-                self.bands[k].clear();
+                b.clear();
+            } else if self.opts.mode() != Mode::Lin && self.opts.min_phase_speed > 0 && start.n == b.coefs.n {
+                let seconds = if self.opts.min_phase_speed == 1 { 0.008 } else { 0.035 };
+                let samples = (self.design.rate() * seconds).round().max(1.0) as usize;
+                b.slew = Some(Slew { start, age: 0, samples });
             }
         }
         self.changed = true;
@@ -315,6 +366,11 @@ impl Equalizer {
         }
         if o.mode() != Mode::Lin || !was_lin {
             self.lin = None;
+        }
+        if o.min_phase_speed == 0 || o.mode() == Mode::Lin {
+            for b in &mut self.bands {
+                b.slew = None;
+            }
         }
         self.changed = true;
     }
@@ -410,6 +466,10 @@ impl Equalizer {
                         }
                     }
                 }
+                let samples = if matches!(mode, Mode::HqLegacy | Mode::HqEnhanced) { 2 * n } else { n };
+                for b in &mut self.bands {
+                    b.advance_slew(samples);
+                }
                 return;
             }
         }
@@ -471,9 +531,15 @@ impl Equalizer {
                 continue;
             }
             let b = &mut self.bands[k];
-            for (c, s) in b.coefs.as_slice().iter().zip(b.state[ch].iter_mut()) {
-                for v in x.iter_mut() {
-                    *v = s.run(c, *v);
+            for (k, (c, s)) in b.coefs.as_slice().iter().zip(b.state[ch].iter_mut()).enumerate() {
+                if let Some(slew) = b.slew {
+                    for (i, v) in x.iter_mut().enumerate() {
+                        *v = s.run(&slew.section(k, c, i + 1), *v);
+                    }
+                } else {
+                    for v in x.iter_mut() {
+                        *v = s.run(c, *v);
+                    }
                 }
             }
         }
@@ -482,6 +548,7 @@ impl Equalizer {
     /// Block end for the bands that ran `samples` samples: the clean-up, and the countdown of those at 0 dB.
     fn band_ends(&mut self, samples: usize) {
         for k in 0..BANDS {
+            self.bands[k].advance_slew(samples);
             if !self.runs(k) {
                 continue;
             }
@@ -520,6 +587,34 @@ mod tests {
         }
         p[3] = level;
         p
+    }
+
+    #[test]
+    fn minimum_phase_filter_slews_toward_the_new_setting() {
+        let mut params = [0; PARAMS];
+        params[BANDS] = 32768;
+        params[2 * BANDS] = 36068;
+        params[3 * BANDS] = super::super::LOW_PASS;
+        let extremes = |min_phase_speed| Equalizer::new(48000.0, &params, Options { min_phase_speed, ..Options::default() });
+        let mut instant = extremes(0);
+        let mut smooth = extremes(2);
+        for eq in [&mut instant, &mut smooth] {
+            eq.set_param(BANDS, 65536);
+        }
+        let render = |eq: &mut Equalizer, frames| {
+            let mut left = vec![0.5; frames];
+            let mut right = left.clone();
+            eq.process(&mut left, &mut right);
+            assert_eq!(left, right);
+            left
+        };
+        let a = render(&mut instant, 512);
+        let b = render(&mut smooth, 512);
+        assert!(a[0] > 0.3 && b[0] < 0.01);
+        assert!(smooth.bands[0].slew.is_some());
+        render(&mut smooth, 2000);
+        assert!(smooth.bands[0].slew.is_none());
+        assert_eq!(smooth.bands[0].coefs.as_slice(), instant.bands[0].coefs.as_slice());
     }
 
     fn opts(hq: i32, flags: u8) -> Options {
@@ -583,7 +678,7 @@ mod tests {
         st[313] = 2;
         st[317] = 0x63;
         st[318] = 0x7b;
-        assert_eq!(Options::from_state(&st), Options { hq: 3, lin_size: 1, lin_fade: 2, flags: 0x03, mask: 0x7b });
+        assert_eq!(Options::from_state(&st), Options { hq: 3, lin_size: 1, lin_fade: 2, flags: 0x03, mask: 0x7b, ..Options::default() });
     }
 
     // spec: plugins/fruity-parametric-eq-2.md "Which processing a state selects", "Checked against FL" (states that
