@@ -133,6 +133,8 @@ impl Modulator {
     }
 }
 
+pub(crate) const DEFAULT_WHEEL_AMOUNT: i16 = 12_700;
+
 /// The default modulators (§8.4).
 pub fn default_modulators() -> Vec<Modulator> {
     vec![
@@ -155,7 +157,7 @@ pub fn default_modulators() -> Vec<Modulator> {
         // CC93 → chorus send, 200
         Modulator { src: 0x00DD, dest: g::CHORUS as u16, amount: 200, amt_src: 0, transform: 0 },
         // pitch wheel × wheel sensitivity → fine tune, 12700
-        Modulator { src: 0x020E, dest: g::FINE_TUNE as u16, amount: 12700, amt_src: 0x0010, transform: 0 },
+        Modulator { src: 0x020E, dest: g::FINE_TUNE as u16, amount: DEFAULT_WHEEL_AMOUNT, amt_src: 0x0010, transform: 0 },
     ]
 }
 

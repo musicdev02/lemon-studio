@@ -507,6 +507,70 @@ mod tests {
 
     #[cfg(feature = "stock-soundfont")]
     #[test]
+    fn reopened_soundfont_applies_authored_pitch_modulation_to_a_held_note() {
+        use crate::capture_font::{self, Zone};
+        use crate::{project_io, session::Session};
+        use lemon_soundfont::{sf2::g, state::State};
+
+        let dir = std::env::temp_dir().join(format!("lemon-sf2-held-pitch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Pitch controls.sf2");
+        let tone: Vec<_> = (0..48000).map(|i| (i as f32 * std::f32::consts::TAU * 880.0 / 48000.0).sin() * 0.25).collect();
+        let zone = Zone { low: 60, high: 60, root: 60, rate: 48000, loop_frames: None, velocity: [1, 127],
+            cycle_group: 0, tone: Default::default(), left: tone.clone(), right: tone };
+        let mut bank = capture_font::encode("Pitch controls", &[zone]).unwrap();
+        let imod = bank.windows(4).rposition(|tag| tag == b"imod").unwrap() + 8;
+        assert_eq!(&bank[imod - 4..imod], &30u32.to_le_bytes());
+        // Replace the two authored instrument modulators with a disabled default wheel and
+        // a separate controller that smoothly raises the pitch by a quarter tone.
+        for (i, ports) in [[0x020Eu16, g::FINE_TUNE as u16, 0, 0x0010, 0], [0x80 | 74, g::FINE_TUNE as u16, 50, 0, 0]].into_iter().enumerate() {
+            let bytes: Vec<_> = ports.into_iter().flat_map(u16::to_le_bytes).collect();
+            bank[imod + i * 10..imod + (i + 1) * 10].copy_from_slice(&bytes);
+        }
+        std::fs::write(&path, bank).unwrap();
+
+        let session = |project| {
+            let mut s = Session::new(project, crate::transport::Transport::new(None), crate::settings_file::SettingsStore::memory());
+            s.plugins = Plugins::builtins();
+            s.plugins.set_rate(48000);
+            s
+        };
+        let mut state = State::default();
+        state.set_path(path.to_str().unwrap());
+        let mut saved = session(crate::projects::test_project());
+        let row = crate::projects::add_plugin_channel_in(&mut saved, FILE_NAME, "Pitch controls".into(), state.to_bytes());
+        let native = dir.join("Pitch controls.lemon");
+        let snapshot = saved.project.clone();
+        project_io::write_in(&mut saved, &native, snapshot, Vec::new(), project_io::WriteKind::Project, &mut |_| {}).0.unwrap();
+        let (_, project, _) = project_io::read(&native).unwrap();
+        let mut loaded = session(project);
+        sync_soundfont(&mut loaded);
+        let measured = {
+            let mut p = loaded.plugins.hosted[&row].plugin.lock().unwrap();
+            p.midi(0, [0x90, 60, 100]);
+            [(0, 64, 0), (127, 127, 0), (127, 127, 127), (0, 64, 0)].map(|(bend_low, bend_high, cc)| {
+                p.midi(0, [0xe0, bend_low, bend_high]);
+                p.midi(0, [0xb0, 74, cc]);
+                let (mut left, mut right) = (vec![0.0f32; 8192], vec![0.0f32; 8192]);
+                p.process(48000, &mut left, &mut right);
+                let crossings: Vec<_> = left[512..].windows(2).enumerate().filter_map(|(i, pair)| {
+                    (pair[0] <= 0.0 && pair[1] > 0.0).then(|| i as f32 - pair[0] / (pair[1] - pair[0]))
+                }).collect();
+                assert!(crossings.len() > 100);
+                48000.0 * (crossings.len() - 1) as f32 / (crossings.last().unwrap() - crossings[0])
+            })
+        };
+        drop(loaded);
+        drop(saved);
+        crate::plugins::sweep_retired();
+        std::fs::remove_dir_all(dir).unwrap();
+        eprintln!("Held SF2 pitch at center, full wheel, wheel + CC74, and reset: {measured:?} Hz");
+        let expected = [880.0, 880.0, 880.0 * 2f32.powf(50.0 / 1200.0), 880.0];
+        assert!(measured.into_iter().zip(expected).all(|(got, expected)| (got - expected).abs() < 0.1));
+    }
+
+    #[cfg(feature = "stock-soundfont")]
+    #[test]
     fn reopened_soundfont_applies_its_cutoff_controller_to_a_held_note() {
         use crate::capture_font::{self, Zone};
         use crate::{project_io, session::Session};

@@ -13,7 +13,7 @@ use std::f64::consts::PI;
 use std::sync::{Arc, OnceLock};
 
 use crate::profile::{CutoffSetting, Mode, Quality};
-use crate::sf2::{g, Font, MAX_CYCLE_GROUPS, Modulator, VoiceSpec};
+use crate::sf2::{g, DEFAULT_WHEEL_AMOUNT, Font, MAX_CYCLE_GROUPS, Modulator, VoiceSpec};
 
 const MAX_VOICES: usize = 128;
 
@@ -439,11 +439,9 @@ fn source(src: u16, key: u8, vel: f64, c: &Controls) -> f64 {
 }
 
 /// Whether a modulator is one the player handles itself: the velocity → attenuation default (the mode's measured
-/// velocity law), the pitch wheel default (the host's bend), and in classic mode the velocity → cutoff default
-/// (which that player does not apply).
+/// velocity law), and in classic mode the velocity → cutoff default (which that player does not apply).
 fn handled(m: &Modulator, mode: Mode) -> bool {
     (velocity_attenuation(m) && m.amount == 960)
-        || (m.src == 0x020E && m.dest == g::FINE_TUNE as u16 && m.amt_src == 0x0010)
         || (!mode.velocity_filters() && m.src == 0x0102 && m.dest == g::FILTER_FC as u16 && m.amt_src == 0)
 }
 
@@ -452,6 +450,10 @@ fn velocity_attenuation(m: &Modulator) -> bool {
 }
 
 fn modulator_value(m: &Modulator, key: u8, velocity: f64, c: &Controls) -> f64 {
+    if m.src == 0x020E && m.dest == g::FINE_TUNE as u16 && m.amt_src == 0x0010 && m.transform == 0 {
+        // Retain the player's exact host wheel range at the default amount. An authored replacement scales it.
+        return f64::from(c.bend * c.bend_range) * 100.0 * (f64::from(m.amount) / f64::from(DEFAULT_WHEEL_AMOUNT));
+    }
     let v = source(m.src, key, velocity, c) * f64::from(m.amount) * source(m.amt_src, key, velocity, c);
     if m.transform == 2 { v.abs() } else { v }
 }
@@ -477,19 +479,19 @@ fn classic_dest(m: &Modulator, mode: Mode) -> usize {
     if mode == Mode::Classic && m.src & 0xFF == 0x81 && d == g::VIBLFO_TO_PITCH { g::MODLFO_TO_PITCH } else { d }
 }
 
-/// Retain the merged SoundFont modulators for pitch LFOs, attenuation, pan and filter cutoff
+/// Retain the merged SoundFont modulators for pitch LFOs, attenuation, pan, filter cutoff and tuning
 /// so controller changes reach held voices.
 struct LiveModulation {
     key: u8,
     velocity: f64,
-    base: [f64; 5],
-    values: [f64; 5],
+    base: [f64; 7],
+    values: [f64; 7],
     modulators: Vec<(usize, Modulator)>,
 }
 
 impl LiveModulation {
     fn update(&mut self, c: &Controls) {
-        let mut offsets = [0.0; 5];
+        let mut offsets = [0.0; 7];
         for (destination, m) in &self.modulators {
             offsets[*destination] += modulator_value(m, self.key, self.velocity, c);
         }
@@ -523,7 +525,7 @@ pub struct Voice {
     gain: f64,
     note_pan: f32,
     pan: (f64, f64),
-    tuning: f64,
+    key_tuning: f64,
     vol: VolEnv,
     menv: ModEnv,
     mod_lfo: Lfo,
@@ -569,6 +571,8 @@ impl Voice {
                 f64::from(spec.gens[g::ATTENUATION]),
                 f64::from(spec.gens[g::PAN]),
                 f64::from(spec.gens[g::FILTER_FC]),
+                f64::from(spec.gens[g::COARSE_TUNE]),
+                f64::from(spec.gens[g::FINE_TUNE]),
             ],
             values: [
                 gv(g::MODLFO_TO_PITCH),
@@ -576,6 +580,8 @@ impl Voice {
                 gv(g::ATTENUATION),
                 gv(g::PAN),
                 gv(g::FILTER_FC),
+                gv(g::COARSE_TUNE),
+                gv(g::FINE_TUNE),
             ],
             modulators: spec.mods.iter().filter(|m| m.amount != 0 && !handled(m, mode)).filter_map(|m| match classic_dest(m, mode) {
                 g::MODLFO_TO_PITCH => Some((0, *m)),
@@ -583,6 +589,8 @@ impl Voice {
                 g::ATTENUATION => Some((2, *m)),
                 g::PAN => Some((3, *m)),
                 g::FILTER_FC => Some((4, *m)),
+                g::COARSE_TUNE => Some((5, *m)),
+                g::FINE_TUNE => Some((6, *m)),
                 _ => None,
             }).collect(),
         };
@@ -600,7 +608,7 @@ impl Voice {
         }
         let keynum = i32::from(keynum);
         let root = if spec.gens[g::ROOT_KEY] >= 0 { spec.gens[g::ROOT_KEY] } else if sh.root <= 127 { i32::from(sh.root) } else { 60 };
-        let tuning = gv(g::SCALE_TUNING) * f64::from(keynum - root) + 100.0 * gv(g::COARSE_TUNE) + gv(g::FINE_TUNE) + f64::from(sh.correction);
+        let key_tuning = gv(g::SCALE_TUNING) * f64::from(keynum - root) + f64::from(sh.correction);
         let inc = f64::from(sh.rate.max(1)) / rate;
 
         let t = |tc: f64| timecents_to_secs(tc.round() as i32) * rate;
@@ -688,7 +696,7 @@ impl Voice {
             gain,
             note_pan: 0.0,
             pan: (f64::from(pl), f64::from(pr)),
-            tuning,
+            key_tuning,
             vol,
             menv,
             mod_lfo,
@@ -821,14 +829,19 @@ impl Voice {
         self.pan = (f64::from(l), f64::from(r));
     }
 
+    fn bank_tuning(&self) -> f64 {
+        let [.., coarse, fine] = self.modulation.values;
+        self.key_tuning + 100.0 * coarse + fine
+    }
+
     /// Works out the modulated pitch, filter and level for the next block.
-    fn update(&mut self, rate: f64, c: &Controls, tuning: f64) {
+    fn update(&mut self, rate: f64, tuning: f64) {
         let n = f64::from(BLOCK);
         let menv = self.menv.advance(n);
         let ml = self.mod_lfo.advance(n);
         let vl = self.vib_lfo.advance(n);
-        let [mod_pitch, vib_pitch, _, _, cutoff] = self.modulation.values;
-        let cents = self.tuning + tuning + f64::from(c.bend * c.bend_range) * 100.0 + menv * self.menv_pitch + ml * mod_pitch + vl * vib_pitch;
+        let [mod_pitch, vib_pitch, _, _, cutoff, ..] = self.modulation.values;
+        let cents = self.bank_tuning() + tuning + menv * self.menv_pitch + ml * mod_pitch + vl * vib_pitch;
         self.factor = 2f64.powf(cents / 1200.0);
         self.amp = if self.mod_lfo_vol != 0.0 { 10f64.powf(-(ml * self.mod_lfo_vol) / 200.0) } else { 1.0 };
         let open = match self.mode {
@@ -873,10 +886,10 @@ impl Voice {
     }
 
     /// Adds `l.len()` frames to the outputs; false once the voice has ended.
-    fn render(&mut self, l: &mut [f32], r: &mut [f32], rate: f64, c: &Controls, tuning: f64, quality: Quality) -> bool {
+    fn render(&mut self, l: &mut [f32], r: &mut [f32], rate: f64, tuning: f64, quality: Quality) -> bool {
         for i in 0..l.len() {
             if self.block_left == 0 {
-                self.update(rate, c, tuning);
+                self.update(rate, tuning);
                 self.block_left = BLOCK;
             }
             self.block_left -= 1;
@@ -1235,12 +1248,12 @@ impl Engine {
 
     /// Renders dry voices to main and the chosen auxiliary sends before inserting the built-in effects.
     pub fn render_with_sends(&mut self, l: &mut [f32], r: &mut [f32], buses: [Option<(&mut [f32], &mut [f32])>; 2]) {
-        let (rate, c) = (self.rate, self.controls);
+        let rate = self.rate;
         let sounding = !self.voices.is_empty();
         let mut i = 0;
         while i < self.voices.len() {
             let tune = self.tuning_of(&self.voices[i]);
-            if self.voices[i].render(l, r, rate, &c, tune, self.quality) {
+            if self.voices[i].render(l, r, rate, tune, self.quality) {
                 i += 1;
             } else {
                 let v = self.voices.remove(i);
@@ -1320,6 +1333,39 @@ mod tests {
         let (mut l, mut r) = (vec![0.0; n], vec![0.0; n]);
         e.render(&mut l, &mut r);
         (l, r)
+    }
+
+    #[test]
+    fn authored_wheel_replacement_and_coarse_tuning_combine_with_note_expression() {
+        let wave: Vec<i16> = (0..40000).map(|i| (8192.0 * (2.0 * PI * 440.0 * i as f64 / 44100.0).sin()) as i16).collect();
+        for mode in [Mode::Classic, Mode::Modern] {
+            for wheel_amount in [DEFAULT_WHEEL_AMOUNT, 0, -6350] {
+                let mut e = engine(&wave, 44100, &[], mode);
+                let patch = Arc::get_mut(e.patch.as_mut().unwrap()).unwrap();
+                let font = Arc::get_mut(&mut patch.font).unwrap();
+                let mods = &mut font.instruments[0].zones[0].mods;
+                mods.extend([
+                    Modulator { src: 0x020E, dest: g::FINE_TUNE as u16, amount: wheel_amount, amt_src: 0x0010, transform: 0 },
+                    Modulator { src: 0x80 | 74, dest: g::COARSE_TUNE as u16, amount: 3, amt_src: 0, transform: 0 },
+                ]);
+
+                e.note_on(60, 127.0 / 128.0, Some(1));
+                e.set_tuning(60, Some(1), 0.25);
+                let frequencies = [(0.0, 0.0), (1.0, 0.0), (-1.0, 1.0), (0.0, 0.0)].map(|(bend, brightness)| {
+                    e.edit_controls(|c| c.bend = bend);
+                    e.set_channel_control(0, 74, brightness);
+                    let (l, _) = run(&mut e, 4096);
+                    let crossings: Vec<_> = l[512..].windows(2).enumerate().filter_map(|(i, pair)| {
+                        (pair[0] <= 0.0 && pair[1] > 0.0).then(|| i as f64 - f64::from(pair[0] / (pair[1] - pair[0])))
+                    }).collect();
+                    44100.0 * (crossings.len() - 1) as f64 / (crossings.last().unwrap() - crossings[0])
+                });
+                let wheel = f64::from(wheel_amount) / f64::from(DEFAULT_WHEEL_AMOUNT) * 200.0;
+                let expected = [25.0, 25.0 + wheel, 325.0 - wheel, 25.0].map(|cents| 440.0 * 2f64.powf(cents / 1200.0));
+                eprintln!("{mode:?}, SF2 wheel amount {wheel_amount}: {frequencies:?} Hz (expected {expected:?})");
+                assert!(frequencies.into_iter().zip(expected).all(|(heard, expected)| (heard - expected).abs() < 0.1));
+            }
+        }
     }
 
     #[test]
@@ -1442,7 +1488,7 @@ mod tests {
                 assert!(e.voices.is_empty(), "the original note must determine which zone matches");
             }
             e.note_on(60, 40.0 / 128.0, Some(81));
-            assert_eq!(e.voices[0].tuning, 60.0);
+            assert_eq!(e.voices[0].bank_tuning(), 60.0);
             let soft = run(&mut e, 2048).0;
             e.reset();
             e.note_on(65, 120.0 / 128.0, Some(82));
@@ -1450,7 +1496,7 @@ mod tests {
             let loud = run(&mut e, 2048).0;
             let peak = soft.iter().fold(0.0f32, |p, v| p.max(v.abs()));
             assert!(peak > 0.02);
-            assert_eq!(e.voices[0].tuning, 60.0, "a key-sourced modulator uses the substituted key");
+            assert_eq!(e.voices[0].bank_tuning(), 60.0, "a key-sourced modulator uses the substituted key");
             assert!(soft == loud, "the substituted values give both voices the same pitch and amplitude");
         }
     }
