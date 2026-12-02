@@ -6,8 +6,8 @@
 //! is `os_engine::effects::stereo_shaper`, started with its gains at the settings; the editor has the four levels in
 //! two cards (what goes to the left output, what goes to the right) and the delay, the phase and their position.
 //!
-//! The difference output (the input minus the output, to another track) is the host's mixer's: a plugin has no tracks
-//! to send it to. It has no parameter; a slot's stored value is kept in the saved state as it is.
+//! The Difference bus carries input minus output. The host chooses where its auxiliary stereo pair goes.
+//! Imported numeric destinations remain in the saved state for compatibility.
 //!
 // spec: plugins/lemon-stereo-shaper.md, plugins/fruity-stereo-shaper.md
 
@@ -196,6 +196,9 @@ impl Sound for Shaper {
     fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
         self.0.process(left, right);
     }
+    fn process_aux(&mut self, left: &mut [f32], right: &mut [f32], aux_l: &mut [f32], aux_r: &mut [f32]) {
+        self.0.process_difference(left, right, aux_l, aux_r);
+    }
 }
 
 /// The plugin starts with its gains at the settings (as a slot that is on when the song starts).
@@ -214,6 +217,14 @@ impl Kind for StereoShaperKind {
     const CLAP_FEATURES: &'static [ClapFeature] = &[ClapFeature::AudioEffect, ClapFeature::Utility, ClapFeature::Mixing, ClapFeature::Stereo];
     const VST3_CLASS_ID: [u8; 16] = *b"LemonStudioStShp";
     const VST3_SUBCATEGORIES: &'static [Vst3SubCategory] = &[Vst3SubCategory::Fx, Vst3SubCategory::Spatial];
+    const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[
+        AudioIOLayout {
+            aux_output_ports: &[new_nonzero_u32(2)],
+            names: PortNames { aux_outputs: &["Difference"], ..PortNames::const_default() },
+            ..crate::STEREO_LAYOUT
+        },
+        crate::STEREO_LAYOUT,
+    ];
 }
 
 pub type LemonStereoShaper = SmallFx<StereoShaperKind>;
@@ -221,6 +232,26 @@ pub type LemonStereoShaper = SmallFx<StereoShaperKind>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_auxiliary_host_recovers_stereo_input_from_main_and_difference() {
+        let values = [-2000, 6400, 9400, 3000, -400, 200, 0];
+        let original_l = [0.5, 0.25, -0.75, 0.0];
+        let original_r = [0.25, -0.5, 0.0, 0.75];
+        let (mut main_l, mut main_r) = (original_l, original_r);
+        let (mut old_l, mut old_r) = (original_l, original_r);
+        let (mut diff_l, mut diff_r) = ([99.0; 6], [99.0; 6]);
+        sound(48_000, &values).process(&mut old_l, &mut old_r);
+        sound(48_000, &values).process_aux(&mut main_l, &mut main_r, &mut diff_l, &mut diff_r);
+        assert_eq!((main_l, main_r), (old_l, old_r));
+        assert_eq!(&diff_l[..4], &std::array::from_fn::<_, 4, _>(|i| original_l[i] - main_l[i]));
+        assert_eq!(&diff_r[..4], &std::array::from_fn::<_, 4, _>(|i| original_r[i] - main_r[i]));
+        assert_eq!((&diff_l[4..], &diff_r[4..]), (&[0.0; 2][..], &[0.0; 2][..]));
+        let layouts = <LemonStereoShaper as Plugin>::AUDIO_IO_LAYOUTS;
+        assert_eq!(layouts[0].names.aux_outputs, ["Difference"]);
+        assert_eq!(layouts[0].aux_output_ports, [new_nonzero_u32(2)]);
+        assert!(layouts[1].aux_output_ports.is_empty());
+    }
 
     #[test]
     fn value_texts_and_typed_values() {

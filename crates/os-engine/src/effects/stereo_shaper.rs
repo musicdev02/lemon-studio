@@ -315,13 +315,24 @@ impl StereoShaper {
         }
     }
 
-    /// One block in place (the plugin; no difference output).
+    /// One block in place.
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
         let n = left.len().min(right.len());
-        self.block(left.iter_mut().zip(right.iter_mut()), n, None);
+        self.block(left.iter_mut().zip(right.iter_mut()), n, |_, _| {});
     }
 
-    fn block<'a>(&mut self, frames: impl Iterator<Item = (&'a mut f32, &'a mut f32)>, n: usize, mut diff: Option<&mut [f32]>) {
+    /// Process the main stereo pair and copy input minus output to a host's auxiliary pair.
+    pub fn process_difference(&mut self, left: &mut [f32], right: &mut [f32], diff_l: &mut [f32], diff_r: &mut [f32]) {
+        let n = left.len().min(right.len());
+        self.block(left.iter_mut().zip(right.iter_mut()), n, |i, difference| {
+            if let Some(v) = diff_l.get_mut(i) { *v = difference[0]; }
+            if let Some(v) = diff_r.get_mut(i) { *v = difference[1]; }
+        });
+        diff_l.iter_mut().skip(n).for_each(|v| *v = 0.0);
+        diff_r.iter_mut().skip(n).for_each(|v| *v = 0.0);
+    }
+
+    fn block<'a>(&mut self, frames: impl Iterator<Item = (&'a mut f32, &'a mut f32)>, n: usize, mut difference: impl FnMut(usize, [f32; 2])) {
         let [mut l_, mut r_, mut rl_, mut lr_] = [0, 1, 2, 3].map(|k| self.gains[k].block(self.target[k], n, self.limit));
         // With no gain moving and no cross level, the cross terms are left out (which keeps a -0).
         let straight = [l_, r_, rl_, lr_].iter().all(|r| r.is_flat()) && rl_.first() == 0.0 && lr_.first() == 0.0;
@@ -338,10 +349,7 @@ impl StereoShaper {
                 self.effects(&mut y);
             }
             (*l, *r) = (y[0], y[1]);
-            if let Some(d) = diff.as_deref_mut() {
-                d[2 * i] = input[0] - y[0];
-                d[2 * i + 1] = input[1] - y[1];
-            }
+            difference(i, [input[0] - y[0], input[1] - y[1]]);
         }
         self.end_block();
     }
@@ -363,7 +371,7 @@ impl Effect for StereoShaper {
                 (&mut l[0], &mut r[0])
             }),
             n,
-            Some(&mut diff[..]),
+            |i, pair| diff[2 * i..2 * i + 2].copy_from_slice(&pair),
         );
         self.diff = diff;
     }

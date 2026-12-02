@@ -136,6 +136,11 @@ pub trait Sound: Send {
     /// Forgets what the sound holds (a delay line), as at the start of a song.
     fn reset(&mut self);
     fn process(&mut self, left: &mut [f32], right: &mut [f32]);
+    fn process_aux(&mut self, left: &mut [f32], right: &mut [f32], aux_l: &mut [f32], aux_r: &mut [f32]) {
+        self.process(left, right);
+        aux_l.fill(0.0);
+        aux_r.fill(0.0);
+    }
 }
 
 /// Everything that makes one of the effects.
@@ -197,7 +202,13 @@ impl Spec {
     }
 }
 
-/// What makes a plugin type of one of the effects: its description and its ids.
+const STEREO_LAYOUT: AudioIOLayout = AudioIOLayout {
+    main_input_channels: NonZeroU32::new(2),
+    main_output_channels: NonZeroU32::new(2),
+    ..AudioIOLayout::const_default()
+};
+
+/// What makes a plugin type of one of the effects: its description, ports and identifiers.
 pub trait Kind: 'static + Send + Sync {
     const SPEC: &'static Spec;
     const CLAP_ID: &'static str;
@@ -205,6 +216,7 @@ pub trait Kind: 'static + Send + Sync {
     const CLAP_FEATURES: &'static [ClapFeature];
     const VST3_CLASS_ID: [u8; 16];
     const VST3_SUBCATEGORIES: &'static [Vst3SubCategory];
+    const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[STEREO_LAYOUT];
 }
 
 /// What the audio thread and the editor share.
@@ -271,8 +283,7 @@ impl<K: Kind> Plugin for SmallFx<K> {
     const EMAIL: &'static str = "";
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
 
-    const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] =
-        &[AudioIOLayout { main_input_channels: NonZeroU32::new(2), main_output_channels: NonZeroU32::new(2), ..AudioIOLayout::const_default() }];
+    const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = K::AUDIO_IO_LAYOUTS;
     const SAMPLE_ACCURATE_AUTOMATION: bool = false;
 
     type SysExMessage = ();
@@ -309,7 +320,7 @@ impl<K: Kind> Plugin for SmallFx<K> {
         }
     }
 
-    fn process(&mut self, buffer: &mut Buffer, _aux: &mut AuxiliaryBuffers, _ctx: &mut impl ProcessContext<Self>) -> ProcessStatus {
+    fn process(&mut self, buffer: &mut Buffer, aux: &mut AuxiliaryBuffers, _ctx: &mut impl ProcessContext<Self>) -> ProcessStatus {
         let s = self.settings();
         let Some(dsp) = &mut self.dsp else { return ProcessStatus::Normal };
         dsp.set(&s[..K::SPEC.settings.len()]);
@@ -318,7 +329,10 @@ impl<K: Kind> Plugin for SmallFx<K> {
             return ProcessStatus::Normal;
         }
         let (left, right) = out.split_at_mut(1);
-        dsp.process(left[0], right[0]);
+        match aux.outputs.first_mut().map(Buffer::as_slice) {
+            Some([aux_l, aux_r, ..]) => dsp.process_aux(left[0], right[0], aux_l, aux_r),
+            _ => dsp.process(left[0], right[0]),
+        }
         if K::SPEC.rings { ProcessStatus::KeepAlive } else { ProcessStatus::Normal }
     }
 }
