@@ -129,7 +129,7 @@ fn capture(ui: &mut Ui, s: &State, m: &Modal, f: &crate::instrument_capture_ui::
 }
 
 fn loop_starter(ui: &mut Ui, s: &State, m: &Modal, draft: &crate::loop_starter_ui::Draft) {
-    let r = place(s, m, 488.0, 426.0);
+    let r = place(s, m, 488.0, 456.0);
     frame(ui, r, crate::loop_starter_ui::TITLE);
     let list = Rect::new(r.x + 12.0, r.y + 34.0, r.w - 24.0, 160.0);
     panel(ui, list);
@@ -145,7 +145,8 @@ fn loop_starter(ui: &mut Ui, s: &State, m: &Modal, draft: &crate::loop_starter_u
         }
         let name = Rect::new(row.x + 8.0, row.y, row.w - 166.0, row.h);
         ui.c.push_clip(name);
-        label(ui, name.x, row.y + 3.0, &source.name, true);
+        let shown = if draft.locked.contains(source.path()) { format!("{} · Locked", source.name) } else { source.name.clone() };
+        label(ui, name.x, row.y + 3.0, &shown, true);
         ui.c.pop_clip();
         let mut detail = source.quarters.map_or_else(|| "Uses length below".into(), |v| format!("{v} quarter notes"));
         if let Some(root) = source.root {
@@ -171,6 +172,23 @@ fn loop_starter(ui: &mut Ui, s: &State, m: &Modal, draft: &crate::loop_starter_u
         }
     }
     let y = y + 32.0;
+    let selected = draft.selected.and_then(|index| draft.sources.get(index));
+    let selected_locked = selected.is_some_and(|source| draft.locked.contains(source.path()));
+    for (i, (text, field, enabled)) in [
+        (if selected_locked { "Unlock selected" } else { "Lock selected" }, 5, selected.is_some()),
+        ("Shuffle selected", 7, selected.is_some() && !selected_locked),
+        ("Shuffle unlocked", 6, draft.sources.iter().any(|source| !draft.locked.contains(source.path()))),
+    ].into_iter().enumerate() {
+        let b = Rect::new(list.x + i as f32 * 151.0, y, 145.0, BTN_H);
+        let act = Action::Dlg(DHit::Form(FHit::Check(field)));
+        let down = enabled && ui.down(b, &act);
+        let over = enabled && ui.hit(b, act, text);
+        button(ui, b, text, false, over, down, false);
+        if !enabled {
+            ui.veil(b, ui.t.sunken);
+        }
+    }
+    let y = y + 30.0;
     label(ui, list.x, y + 4.0, "Quarter notes for untagged loops", true);
     field(ui, Rect::new(list.x + 211.0, y, 65.0, 22.0), &draft.fallback, draft.focus, DHit::Form(FHit::Field(0)), "Set the length of files without tempo metadata");
     let y = y + 28.0;

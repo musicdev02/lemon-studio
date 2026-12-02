@@ -93,6 +93,10 @@ impl Source {
         self.path == other.path
     }
 
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
     /// The tagged quarters and the selected source window give its tempo in the project's beat unit.
     pub fn tempo(&self, project: &Project) -> Option<f64> {
         let quarters = f64::from(self.quarters?);

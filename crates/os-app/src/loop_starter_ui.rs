@@ -4,7 +4,7 @@
 
 //! Loop Starter's local draft and its single Arranger edit.
 
-use std::path::Path;
+use std::{collections::BTreeSet, path::Path};
 
 use os_session::loop_starter::{self as loops, Layout, Plan, Settings, Source};
 
@@ -23,6 +23,7 @@ pub struct Draft {
     pub(crate) auditioning: bool,
     pub(crate) target_root: Option<u8>,
     pub(crate) tempo: Option<f64>,
+    pub(crate) locked: BTreeSet<String>,
 }
 
 impl Draft {
@@ -47,9 +48,16 @@ impl Draft {
 
     pub(crate) fn remove(&mut self) {
         if let Some(index) = self.selected {
-            self.sources.remove(index);
+            self.locked.remove(self.sources.remove(index).path());
             self.selected = self.sources.len().checked_sub(1).map(|last| index.min(last));
             self.status = None;
+        }
+    }
+
+    pub(crate) fn toggle_lock(&mut self) {
+        let Some(source) = self.selected.and_then(|index| self.sources.get(index)) else { return };
+        if !self.locked.remove(source.path()) {
+            self.locked.insert(source.path().to_owned());
         }
     }
 
@@ -73,7 +81,7 @@ pub fn open(app: &mut App) {
     fallback.set(&loops::default_quarters(&s.session).to_string());
     let mut draft = Draft {
         sources: Vec::new(), selected: None, fallback, focus: false, layout: s.rack.loop_starter_layout,
-        status: None, auditioning: false, target_root: None, tempo: None,
+        status: None, auditioning: false, target_root: None, tempo: None, locked: BTreeSet::new(),
     };
     for path in s.rack.sel.iter().filter_map(|&i| s.session.project.channels.get(i).and_then(|c| c.sample_path.as_deref())) {
         draft.add(Source::open(&s.session, path));
@@ -131,6 +139,55 @@ pub fn use_selected_tempo(app: &mut App) {
     stop(app);
 }
 
+pub fn shuffle(app: &mut App, selection_only: bool) {
+    stop(app);
+    let s = &mut app.state;
+    let Some(Body::Project(project_forms::Form::LoopStarter(draft))) = s.dialogs.last_mut().map(|modal| &mut modal.body) else { return };
+    let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |time| time.as_nanos() as u64).max(1);
+    let count = shuffle_draft(&s.session, draft, selection_only, &mut os_session::perform::Rng(seed));
+    draft.status = Some(match count {
+        0 => "No alternative loops in the source folders".into(),
+        1 => "Replaced 1 loop".into(),
+        n => format!("Replaced {n} loops"),
+    });
+}
+
+/// Alternatives come from a source's immediate folder. A tagged slot keeps its musical length.
+fn shuffle_draft(s: &crate::session::Session, draft: &mut Draft, selection_only: bool, rng: &mut os_session::perform::Rng) -> usize {
+    let mut used: BTreeSet<_> = draft.sources.iter().map(|source| source.path().to_owned()).collect();
+    let mut count = 0;
+    for (i, source) in draft.sources.iter_mut().enumerate() {
+        if draft.locked.contains(source.path()) || (selection_only && draft.selected != Some(i)) {
+            continue;
+        }
+        let Some(folder) = Path::new(source.path()).parent() else { continue };
+        let Ok(entries) = std::fs::read_dir(folder) else { continue };
+        let mut alternatives: Vec<_> = entries.filter_map(Result::ok).filter_map(|entry| {
+            let path = entry.path();
+            let name = path.file_name()?.to_str()?;
+            if !crate::browser_index::is_audio_file(name) || !path.is_file() {
+                return None;
+            }
+            let path = path.into_os_string().into_string().ok()?;
+            (!used.contains(&path)).then_some(path)
+        }).collect();
+        alternatives.sort_unstable();
+        let start = rng.below(alternatives.len());
+        let candidate = alternatives.iter().cycle().skip(start).take(alternatives.len()).find_map(|path| {
+            if source.quarters.is_some() && os_engine::sample::wav_tags(Path::new(path)).beats != source.quarters {
+                return None;
+            }
+            Source::open(s, path).ok().filter(|new| !used.contains(new.path()))
+        });
+        if let Some(new) = candidate {
+            used.insert(new.path().into());
+            *source = new;
+            count += 1;
+        }
+    }
+    count
+}
+
 pub fn choose_audio(app: &mut App) {
     stop(app);
     let dir = app.state.session.path.as_deref().and_then(Path::parent);
@@ -186,8 +243,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let a = dir.join("First.wav");
         let b = dir.join("Second.wav");
+        let c = dir.join("Third.wav");
         let tone: Vec<_> = (0..4800).flat_map(|i| [(i as f32 * 0.07).sin() * 0.2; 2]).collect();
-        for path in [&a, &b] {
+        for path in [&a, &b, &c] {
             os_engine::wav::write_f32_stereo(&mut std::fs::File::create(path).unwrap(), 48000, &tone).unwrap();
         }
         let mut app = App::new(None);
@@ -208,6 +266,12 @@ mod tests {
         assert!(draft_mut(&mut app).unwrap().auditioning);
         app.form_click(crate::project_forms::FHit::Tile(0));
         assert!(!draft_mut(&mut app).unwrap().auditioning);
+        app.form_click(crate::project_forms::FHit::Check(5));
+        app.form_click(crate::project_forms::FHit::Check(7));
+        assert_eq!(draft_mut(&mut app).unwrap().sources[0].name, "First");
+        app.form_click(crate::project_forms::FHit::Check(6));
+        let names: Vec<_> = draft_mut(&mut app).unwrap().sources.iter().map(|source| source.name.as_str()).collect();
+        assert_eq!(names, ["First", "Third"]);
         key(&mut app, NamedKey::Space);
         key(&mut app, NamedKey::Escape);
         assert!(!app.modal_open());
