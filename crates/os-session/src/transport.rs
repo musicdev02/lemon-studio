@@ -1767,23 +1767,25 @@ fn export(project: &Project, mode: PlayMode, rate: u32, job: &crate::export::Job
         None => {}
     }
     e.set_track_capture(o.split);
-    let len = e.frames_left().max(1);
-    // Cut needs nothing past the song's end.
-    let cap = if o.tail == crate::export::Tail::Cut { len } else { len + u64::from(rate) * EXPORT_TAIL_MAX_SECS };
-    let mut audio: Vec<f32> = Vec::with_capacity(2 * (len as usize + rate as usize));
-    loop {
+    let start = e.position();
+    let estimate = e.frames_left().max(1);
+    let tail = if o.tail == crate::export::Tail::Cut { 0 } else { u64::from(rate) * EXPORT_TAIL_MAX_SECS };
+    let mut audio: Vec<f32> = Vec::with_capacity(2 * (estimate as usize + rate as usize));
+    let song = loop {
         let done = e.render_ticks(32, &mut audio);
         let frames = audio.len() as u64 / 2;
-        shared.export_permille.store((frames * 1000 / len).min(999) as u32, Ordering::Relaxed);
-        if done || frames >= cap {
-            break;
+        shared.export_permille.store((frames * 1000 / estimate).min(999) as u32, Ordering::Relaxed);
+        // The clock can change along the way. Wait for the actual song boundary and any delayed audio due before it.
+        let song = e.song_end_frame().map(|end| (end - start).max(1));
+        if done || song.is_some_and(|song| frames >= song + tail) {
+            break song.unwrap_or(estimate);
         }
-    }
+    };
     let tracks = e.take_track_audio();
     drop(e);
     // The file's length: the song, plus the tail when it rings out.
-    let frames = if o.tail == crate::export::Tail::Ring { audio.len() as u64 / 2 } else { len };
-    let files = crate::export::write(job, rate, audio, tracks, len)?;
+    let frames = if o.tail == crate::export::Tail::Ring { audio.len() as u64 / 2 } else { song };
+    let files = crate::export::write(job, rate, audio, tracks, song)?;
     Ok((frames as f64 / f64::from(rate), files))
 }
 
@@ -3594,6 +3596,59 @@ mod tests {
         assert_eq!(f64::from_bits(shared.tempo.load(Ordering::Relaxed)), 138.0);
         shared.rewind(0.0);
         assert_eq!(shared.tempo.load(Ordering::Relaxed), 0, "none once rewound");
+    }
+
+    #[test]
+    fn cut_export_ends_at_the_live_tick_boundary_under_tempo_automation() {
+        use os_model::{target, AutoPoint, Automation, Channel, ChannelKind, Clip, ClipSource, TimeMarker};
+        let (_, mut project) = looping_engine();
+        project.tempo = Some(120.0);
+        let rate = 48_000;
+        let dir = std::env::temp_dir().join(format!("lemon-tempo-export-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("Source.wav");
+        let mut file = std::fs::File::create(&src).unwrap();
+        let signal: Vec<f32> = (0..rate * 2).flat_map(|i| [0.1 + i as f32 / (rate * 8) as f32; 2]).collect();
+        os_engine::wav::write_f32_stereo(&mut file, rate, &signal).unwrap();
+        drop(file);
+        project.channels.truncate(1);
+        project.channels[0] = Channel {
+            kind: ChannelKind::AudioClip,
+            sample_path: Some(src.to_string_lossy().into_owned()),
+            ..crate::edit::playlist::audio_clip_channel()
+        };
+        project.channels.push(Channel { index: 1, kind: ChannelKind::Automation, ..project.channels[0].clone() });
+        let (a, b) = (96, 288);
+        project.arrangements = vec![os_model::Arrangement {
+            clips: vec![Clip::new(a, b - a, 0, ClipSource::Channel(0)), Clip::new(a, b - a, 1, ClipSource::Channel(1))],
+            markers: vec![TimeMarker { kind: TimeMarker::SIGNATURE, numerator: 7, denominator: 8, ..TimeMarker::new(0, "7/8") }],
+            ..Default::default()
+        }];
+        // Tick 96 still plays at 120 BPM, the other 191 ticks at the automated tempo.
+        for (bpm, expected_frames) in [(72.0, 79_833), (240.0, 24_125)] {
+            let value = (bpm * 1000.0 - 10_000.0) / 512_000.0;
+            project.automations = vec![Automation { channel: 1, targets: vec![target::TEMPO], points: vec![AutoPoint::new(0.0, value), AutoPoint::new(2.0, value)], header: vec![0; 21], tail: vec![], lfo: Default::default() }];
+            let mut live = Engine::new(&project, &mut SampleLibrary::default(), rate, PlayMode::Song);
+            let mut left = Vec::new();
+            while live.tick_position() < f64::from(b) {
+                let (audio, tick, _, _, _) = live.next_tick().unwrap();
+                if tick >= f64::from(a) {
+                    left.extend(audio.chunks_exact(2).map(|f| f[0]));
+                }
+            }
+            assert_eq!(live.tempo(), bpm);
+            assert_eq!(left.len(), expected_frames, "live duration at {bpm} BPM");
+            assert!(left.last().is_some_and(|&v| v > 0.1));
+            let path = dir.join(format!("{bpm}.wav"));
+            let mut job = crate::export::Job::wav(&path);
+            job.options.tail = crate::export::Tail::Cut;
+            job.span = Some((u64::from(a), u64::from(b)));
+            export(&project, PlayMode::Song, rate, &job, &mut SampleLibrary::default(), &Instruments::default(), &Shared::default()).unwrap();
+            let rendered = os_engine::sample::load(&path).unwrap();
+            assert_eq!(rendered.left.len(), left.len(), "WAV duration at {bpm} BPM");
+            assert!(rendered.left.iter().zip(&left).all(|(a, b)| (a - b).abs() < 1e-5), "WAV matches live at {bpm} BPM");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Streams that publish no position (live notes, previews) still free the tick records they have played: a live

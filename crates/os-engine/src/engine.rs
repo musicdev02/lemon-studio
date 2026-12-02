@@ -1178,6 +1178,8 @@ pub struct Engine {
     frame: u64,
     /// Tick at which the scheduled material ends: the song's end (voices may ring past it).
     end_tick: u64,
+    /// Frame reached on the song's last scheduled tick, including tempo changes and before any tail.
+    song_end_frame: Option<u64>,
     /// Restart at tick 0 on reaching `end_tick` (pattern playback).
     looping: bool,
     /// While looping: the playlist's time selection (start, end ticks), played over and over in place of the song.
@@ -1803,6 +1805,7 @@ impl Engine {
             tick: 0,
             frame: 0,
             end_tick,
+            song_end_frame: None,
             looping: false,
             loop_range: None,
             live_only: false,
@@ -2447,6 +2450,11 @@ impl Engine {
         c.next_start() - from
     }
 
+    /// The rendered end of the song before its tail. Use `frames_left` for an estimate before reaching this point.
+    pub fn song_end_frame(&self) -> Option<u64> {
+        self.song_end_frame
+    }
+
     /// The tempo the ticks run at, in quarter notes a minute (`Project::tick_tempo`).
     fn tick_tempo(&self) -> f64 {
         self.tempo * f64::from(self.steps) / 4.0
@@ -2528,6 +2536,7 @@ impl Engine {
         self.out_frame = self.frame;
         self.out_held = false;
         self.tail_done = false;
+        self.song_end_frame = None;
         // Delay compensation starts afresh: empty pads, the head of the stream skipped again (spec:
         // audio/delay-compensation.md "Lemon Studio").
         self.pdc.restart();
@@ -3607,6 +3616,9 @@ impl Engine {
             self.clock.set_tempo(self.rate, self.ppq, self.clock_tempo());
         }
         self.frame = start + len as u64;
+        if song_end {
+            self.song_end_frame = Some(self.frame);
+        }
         self.mix(len, &song);
         self.out.clear();
         self.out.extend_from_slice(&self.bus[0][..len * 2]);
