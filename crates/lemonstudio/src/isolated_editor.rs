@@ -6,7 +6,9 @@
 //! access to the project's sounding instance. AppKit-owned callbacks stay inside this process.
 
 use std::ffi::{c_void, OsString};
+use std::io::{self, BufReader};
 use std::path::PathBuf;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use os_host::{Format, SharedPlugin};
@@ -32,11 +34,16 @@ fn editor(args: &mut impl Iterator<Item = OsString>) -> Result<(), String> {
     let format = args.next().and_then(|arg| Format::parse(arg.to_str()?));
     let path = args.next().map(PathBuf::from);
     let id = args.next().and_then(|arg| arg.into_string().ok());
-    let (Some(format), Some(path), Some(id), None) = (format, path, id, args.next()) else {
+    let (Some(format), Some(path), Some(id)) = (format, path, id) else {
         return Err(format!("usage: lemonstudio {} <format> <path> <id>", editor_process::ARG));
     };
+    let mirrored = match args.next() {
+        None => false,
+        Some(arg) if arg == editor_process::MIRROR_ARG && args.next().is_none() && format == Format::Clap => true,
+        Some(_) => return Err("Editor state mirroring requires CLAP".into()),
+    };
 
-    let mut builder = EventLoop::<()>::with_user_event();
+    let mut builder = EventLoop::<Command>::with_user_event();
     #[cfg(target_os = "linux")]
     {
         use winit::platform::x11::EventLoopBuilderExtX11;
@@ -49,18 +56,39 @@ fn editor(args: &mut impl Iterator<Item = OsString>) -> Result<(), String> {
     }
     let event_loop = builder.build().map_err(|e| format!("Could not start the editor window loop: {e}"))?;
     let end = event_loop.create_proxy();
+    let (send, first) = mpsc::sync_channel(1);
     std::thread::Builder::new().name("plugin-editor-parent".into()).spawn(move || {
-        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
-        let _ = end.send_event(());
+        let mut input = BufReader::new(io::stdin().lock());
+        if mirrored {
+            if send.send(editor_process::read_initial(&mut input)).is_err() {
+                return;
+            }
+            while let Some(values) = editor_process::read_values(&mut input) {
+                if end.send_event(Command::Values(values)).is_err() { return; }
+            }
+        } else {
+            let _ = io::copy(&mut input, &mut io::sink());
+        }
+        let _ = end.send_event(Command::Close);
     }).map_err(|e| format!("Could not monitor the editor's parent: {e}"))?;
+    let initial = if mirrored {
+        let saved = first.recv_timeout(Duration::from_secs(30)).map_err(|e| format!("Editor state was not received: {e}"))?;
+        Some(saved.map_err(|e| format!("Could not read the initial editor state: {e}"))?)
+    } else {
+        None
+    };
 
     let library = os_session::plugins::load_file(&path, format)?;
     let plugin = library.create(&id)?;
     let name = plugin.lock().map_err(|e| e.to_string())?.desc().name.clone();
-    let mut host = WindowHost { plugin, window: None, name, error: None };
+    let mut host = WindowHost { plugin, window: None, name, error: None, initial, mirrored };
     event_loop.run_app(&mut host).map_err(|e| format!("The editor window loop failed: {e}"))?;
     // The editor's native parent is still alive while the plugin releases its own views.
     let mut plugin = host.plugin.lock().map_err(|e| e.to_string())?;
+    if mirrored && plugin.editor_open() {
+        plugin.idle();
+        let _ = send_changes(&mut *plugin);
+    }
     plugin.close_editor();
     if let Some(code) = plugin.stopped() {
         return Err(os_host::guard::stopped_text(&host.name, code));
@@ -68,16 +96,24 @@ fn editor(args: &mut impl Iterator<Item = OsString>) -> Result<(), String> {
     host.error.map_or(Ok(()), Err)
 }
 
+enum Command {
+    Close,
+    Values(editor_process::Values),
+}
+
 struct WindowHost {
     plugin: SharedPlugin,
     window: Option<Window>,
     name: String,
     error: Option<String>,
+    initial: Option<editor_process::Initial>,
+    mirrored: bool,
 }
 
 impl WindowHost {
     fn open(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
-        let attrs = Window::default_attributes().with_title(&self.name).with_visible(false).with_resizable(false);
+        let title = if self.mirrored { format!("{} – Isolated parameters", self.name) } else { self.name.clone() };
+        let attrs = Window::default_attributes().with_title(title).with_visible(false).with_resizable(false);
         let window = event_loop.create_window(attrs).map_err(|e| format!("Could not create the editor window: {e}"))?;
         let parent = editor_parent(&window)?;
         let scale = window.scale_factor() as f32;
@@ -87,7 +123,15 @@ impl WindowHost {
         if !plugin.has_editor() {
             return Err(format!("{} has no native editor", self.name));
         }
-        if !plugin.activate(48_000) {
+        let rate = if let Some(initial) = self.initial.take() {
+            if !plugin.load_state(&initial.state) {
+                return Err(format!("{} rejected its saved state", self.name));
+            }
+            initial.rate
+        } else {
+            48_000
+        };
+        if !plugin.activate(rate) {
             return Err(format!("{} could not start", self.name));
         }
         let (w, h) = plugin.open_editor(parent, scale)?;
@@ -99,7 +143,7 @@ impl WindowHost {
     }
 }
 
-impl ApplicationHandler for WindowHost {
+impl ApplicationHandler<Command> for WindowHost {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_none() && let Err(error) = self.open(event_loop) {
             self.error = Some(error);
@@ -107,8 +151,19 @@ impl ApplicationHandler for WindowHost {
         }
     }
 
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, (): ()) {
-        event_loop.exit();
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, command: Command) {
+        match command {
+            Command::Close => event_loop.exit(),
+            Command::Values(values) => {
+                if let Ok(mut plugin) = self.plugin.lock() {
+                    for (id, value) in values {
+                        if (0.0..=1.0).contains(&value) {
+                            plugin.set_param(id, value);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
@@ -122,7 +177,7 @@ impl ApplicationHandler for WindowHost {
         os_host::runloop::dispatch();
         if let (Some(window), Ok(mut plugin)) = (&self.window, self.plugin.lock()) {
             plugin.idle();
-            if plugin.stopped().is_some() || !plugin.editor_open() {
+            if plugin.stopped().is_some() || !plugin.editor_open() || self.mirrored && send_changes(&mut *plugin).is_err() {
                 event_loop.exit();
             } else if let Some((w, h)) = plugin.editor_size() {
                 let size = PhysicalSize::new(w, h);
@@ -133,6 +188,11 @@ impl ApplicationHandler for WindowHost {
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(16)));
     }
+}
+
+fn send_changes(plugin: &mut dyn os_host::Plugin) -> io::Result<()> {
+    let edits: Vec<_> = plugin.take_param_events().into_iter().map(editor_process::Edit::from).collect();
+    editor_process::send_edits(&edits)
 }
 
 fn editor_parent(window: &Window) -> Result<*mut c_void, String> {

@@ -12,11 +12,15 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+#[cfg(plugin_windows)]
+use std::{collections::BTreeSet, sync::{Arc, Mutex, Weak}};
 
 use os_host::SharedPlugin;
 #[cfg(plugin_windows)]
 use crate::plugin_window::{ChannelInfo, FrameEvent, FrameWindow};
 use crate::plugins::*;
+#[cfg(plugin_windows)]
+use os_session::{editor_process as process, session::Session};
 
 /// An instance's editor window, and what is kept of it while it is closed (`Plugins::editors`, by the instance's key).
 /// Apart from the instance: the plugin keeps playing whether its editor is open or not.
@@ -27,6 +31,8 @@ pub struct Editor {
     /// Set while the open editor belongs to a Lemon plugin that joined the strip (host link).
     #[cfg(plugin_windows)]
     pub link: Option<os_hostlink::Link>,
+    #[cfg(plugin_windows)]
+    isolated: Option<Isolated>,
     /// The instance whose editor is open in `window` (closed through it when the editor goes, `Drop`).
     #[cfg(plugin_windows)]
     plugin: Option<SharedPlugin>,
@@ -45,6 +51,71 @@ pub struct Editor {
     /// edit in the window (`Request::Edited`) is undone back to it.
     #[cfg(plugin_windows)]
     known: Option<Known>,
+}
+
+#[cfg(plugin_windows)]
+struct Isolated {
+    process: process::EditorProcess,
+    plugin: Weak<Mutex<dyn os_host::Plugin>>,
+    writable: BTreeSet<u32>,
+    sent: BTreeMap<u32, f64>,
+    gestures: BTreeSet<u32>,
+    ready: bool,
+    closing: bool,
+}
+
+#[cfg(plugin_windows)]
+impl Isolated {
+    fn open(hosted: &Hosted, rate: u32) -> Result<Option<Self>, String> {
+        if !crate::prefs::check(&crate::prefs::ISOLATE_CLAP_EDITORS) {
+            return Ok(None);
+        }
+        let plugin = hosted.lock_for_state().ok_or("The plugin is busy")?;
+        let descriptor = plugin.desc().clone();
+        if descriptor.format != os_host::Format::Clap || crate::project_plugins::is_builtin(&descriptor) {
+            return Ok(None);
+        }
+        if !plugin.has_editor() {
+            return Err(format!("{} has no native editor", descriptor.name));
+        }
+        let state = plugin.save_state().ok_or_else(|| format!("{} did not provide state for its isolated editor", descriptor.name))?;
+        let writable: BTreeSet<_> = (0..plugin.param_count()).filter_map(|i| plugin.param_info(i))
+            .filter(|info| !info.read_only).map(|info| info.id).collect();
+        drop(plugin);
+        let executable = std::env::current_exe().map_err(|e| format!("Could not find the editor program: {e}"))?;
+        let process = process::EditorProcess::spawn_mirrored(&executable, &descriptor, process::Initial { rate, state })?;
+        Ok(Some(Self {
+            process, plugin: Arc::downgrade(&hosted.plugin), writable, sent: BTreeMap::new(), gestures: BTreeSet::new(), ready: false, closing: false,
+        }))
+    }
+
+    fn edits(&mut self) -> Vec<os_host::ParamEvent> {
+        self.process.take_edits().into_iter().filter_map(|edit| {
+            let id = match edit {
+                process::Edit::Begin(id) | process::Edit::Value(id, _) | process::Edit::End(id) => id,
+            };
+            if !self.writable.contains(&id) {
+                return None;
+            }
+            match edit {
+                process::Edit::Begin(_) => { self.gestures.insert(id); }
+                process::Edit::Value(_, value) if (0.0..=1.0).contains(&value) => { self.sent.insert(id, value); }
+                process::Edit::Value(..) => return None,
+                process::Edit::End(_) => { self.gestures.remove(&id); }
+            }
+            Some(edit.into())
+        }).collect()
+    }
+
+    fn send_values(&mut self, values: &BTreeMap<u32, f64>) {
+        let changed: Vec<_> = self.writable.iter().filter_map(|id| {
+            let value = *values.get(id)?;
+            (!self.gestures.contains(id) && self.sent.get(id) != Some(&value) && (0.0..=1.0).contains(&value)).then_some((*id, value))
+        }).take(128).collect();
+        if !changed.is_empty() && self.process.send_values(changed.clone()) {
+            self.sent.extend(changed);
+        }
+    }
 }
 
 /// The state of a linked editor's instance as the host last read it (`Editor::known`).
@@ -75,7 +146,7 @@ impl Editor {
     /// Its window is open.
     pub fn open(&self) -> bool {
         #[cfg(plugin_windows)]
-        return self.window.is_some();
+        return self.window.is_some() || self.isolated.as_ref().is_some_and(|e| !e.closing);
         #[cfg(not(plugin_windows))]
         false
     }
@@ -91,6 +162,10 @@ impl Editor {
     fn close(&mut self) {
         #[cfg(plugin_windows)]
         {
+            if let Some(isolated) = self.isolated.as_mut() {
+                isolated.closing = true;
+                isolated.process.close();
+            }
             if let (Some(plugin), true) = (self.plugin.take(), self.window.is_some()) {
                 if let Ok(mut p) = plugin.lock() {
                     p.close_editor();
@@ -454,15 +529,24 @@ impl EditorHost {
             w.raise();
             return Ok(());
         }
+        if self.editors.get(&row).is_some_and(|e| e.isolated.is_some()) {
+            return Ok(());
+        }
         // At most `MAX_EDITORS` open: the one opened earliest closes (its plugin keeps running). Spec:
         // ui/settings-choices.md "Miscellaneous: naming, detached plugins and startup".
         if crate::prefs::check(&crate::prefs::LIMIT_EDITORS) {
-            while let Some(k) = earliest_over(self.editors.iter().filter(|(_, e)| e.window.is_some()).map(|(&k, e)| (k, e.opened)), MAX_EDITORS) {
+            while let Some(k) = earliest_over(self.editors.iter().filter(|(_, e)| e.open()).map(|(&k, e)| (k, e.opened)), MAX_EDITORS) {
                 self.close_window(pl, k);
             }
         }
         let Some(h) = pl.hosted.get(&row) else { return Err("not a plugin channel".into()) };
         let e = self.editors.entry(row).or_default();
+        if let Some(isolated) = Isolated::open(h, pl.rate())? {
+            e.isolated = Some(isolated);
+            self.opens += 1;
+            e.opened = self.opens;
+            return Ok(());
+        }
         // A detached window reopens where it was; the first time, on a monitor as the settings say (spec: as above).
         let pos = match (e.detached, e.placed) {
             (true, Some(at)) => at,
@@ -644,12 +728,58 @@ impl EditorHost {
     pub fn close_if_open(&mut self, pl: &mut Plugins, row: usize) -> bool {
         self.sync(pl);
         #[cfg(plugin_windows)]
-        if self.editors.get(&row).is_some_and(|e| e.window.is_some()) {
+        if self.editors.get(&row).is_some_and(Editor::open) {
             self.close_window(pl, row);
             return true;
         }
         let _ = row;
         false
+    }
+
+    #[cfg(plugin_windows)]
+    pub fn has_isolated_editors(&self) -> bool {
+        self.editors.values().any(|e| e.isolated.is_some())
+    }
+
+    /// Synchronizes isolated editors on the UI tick, without holding the sounding plugin or waiting on a pipe.
+    #[cfg(plugin_windows)]
+    pub fn isolated_tick(&mut self, session: &mut Session) -> Vec<String> {
+        self.sync(&mut session.plugins);
+        let mut warnings = Vec::new();
+        for (&key, editor) in &mut self.editors {
+            let Some(isolated) = editor.isolated.as_mut() else { continue };
+            let Some(hosted) = session.plugins.hosted.get(&key).filter(|h| Weak::ptr_eq(&Arc::downgrade(&h.plugin), &isolated.plugin)) else {
+                editor.isolated = None;
+                continue;
+            };
+            let status = isolated.process.poll().clone();
+            if session.params.editor_events_pending(hosted) {
+                continue;
+            }
+            let mut edits = isolated.edits();
+            match status {
+                process::Status::Opening => {}
+                process::Status::Open if !isolated.ready => {
+                    isolated.ready = true;
+                    session.params.reread(key);
+                }
+                process::Status::Open if edits.is_empty() && !isolated.closing => {
+                    if let Some(list) = session.params.lists.get(&key).filter(|list| !list.reread) {
+                        isolated.send_values(&list.values);
+                    }
+                }
+                process::Status::Open => {}
+                process::Status::Closed | process::Status::Failed(_) => {
+                    edits.extend(isolated.gestures.iter().copied().map(os_host::ParamEvent::End));
+                    if let process::Status::Failed(message) = status {
+                        warnings.push(message);
+                    }
+                    editor.isolated = None;
+                }
+            }
+            session.params.queue_editor_events(hosted, edits);
+        }
+        warnings
     }
 
     /// UI tick: plugin housekeeping, then the windows' requests (a closed window is closed here).

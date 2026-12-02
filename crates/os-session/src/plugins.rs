@@ -1092,6 +1092,11 @@ impl Plugins {
         }
     }
 
+    /// The rate used to activate new instances, and to initialize a separate editor of one.
+    pub fn rate(&self) -> u32 {
+        if self.rate == 0 { 48_000 } else { self.rate }
+    }
+
     /// Moves every hosted instance to sample rate `rate` (the audio settings changed); new ones start at it.
     pub fn set_rate(&mut self, rate: u32) {
         if rate == self.rate {

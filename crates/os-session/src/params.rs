@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, Weak};
 
 use os_model::target::{self, Target};
+use os_host::ParamEvent;
 
 use crate::plugins::{fx_key, fx_of, MEMBER_KEY};
 
@@ -53,6 +54,8 @@ pub struct List {
     pub values: BTreeMap<u32, f64>,
     /// The parameters being edited in the plugin's window (a gesture begun and not ended): the value each moves from.
     pub open: BTreeMap<u32, f64>,
+    /// The starts of finished pieces of an isolated gesture while another parameter in it is still being moved.
+    pub editor_before: BTreeMap<u32, f64>,
     /// When `values` were last read from the plugin, and whether they are to be read again (the host set a parameter
     /// whose value it does not know: `ParamUi::reread`).
     pub read_at: std::time::Instant,
@@ -79,6 +82,31 @@ impl ParamUi {
             l.reread = true;
         }
     }
+
+    /// Receives edits for a particular sounding instance, even if its channel or slot moves before the next tick.
+    pub fn queue_editor_events(&mut self, hosted: &crate::plugins::Hosted, events: Vec<ParamEvent>) {
+        if hosted.owner.is_none() || events.is_empty() {
+            return;
+        }
+        let owner = hosted.owner.0;
+        let plugin = Arc::downgrade(&hosted.plugin);
+        let pending = self.editor_events.entry(owner).or_insert_with(|| PendingEditor { plugin: plugin.clone(), events: Vec::new() });
+        if !Weak::ptr_eq(&plugin, &pending.plugin) {
+            *pending = PendingEditor { plugin, events: Vec::new() };
+        }
+        pending.events.extend(events);
+    }
+
+    /// Parameters still waiting for a moment between audio blocks. Keep later editor input in its bounded pipe.
+    pub fn editor_events_pending(&self, hosted: &crate::plugins::Hosted) -> bool {
+        self.editor_events.get(&hosted.owner.0).is_some_and(|pending| Weak::ptr_eq(&pending.plugin, &Arc::downgrade(&hosted.plugin)))
+    }
+}
+
+#[derive(Debug)]
+struct PendingEditor {
+    plugin: Weak<Mutex<dyn os_host::Plugin>>,
+    events: Vec<ParamEvent>,
 }
 
 /// What the app knows about plugin parameters.
@@ -86,6 +114,7 @@ impl ParamUi {
 pub struct ParamUi {
     /// By hosted key (`plugins::Plugins::hosted`).
     pub lists: BTreeMap<usize, List>,
+    editor_events: BTreeMap<u32, PendingEditor>,
 }
 
 impl ParamUi {
@@ -217,6 +246,7 @@ pub struct Tick {
 pub fn params_in(ses: &mut crate::session::Session) -> Tick {
     let ui = &mut ses.params;
     ui.lists.retain(|k, _| ses.plugins.hosted.contains_key(k));
+    ui.editor_events.retain(|_, e| e.plugin.strong_count() > 0);
     let mut moved = None;
     let mut edited = Vec::new();
     let mut automate = Vec::new();
@@ -227,7 +257,8 @@ pub fn params_in(ses: &mut crate::session::Session) -> Tick {
         // Only an instance with something new is locked, and never waited for: one the audio thread is rendering
         // is read again next tick (its events stay queued).
         let editor = ses.plugins.editors_open.contains(&key);
-        let Some(look) = h.due(ui.lists.get(&key).map_or(crate::plugins::Look::never(), |l| l.seen), editor) else { continue };
+        let pending = ui.editor_events.contains_key(&h.owner.0);
+        let Some(look) = h.due(ui.lists.get(&key).map_or(crate::plugins::Look::never(), |l| l.seen), editor || pending) else { continue };
         // A plugin's parameters can take a few ms to read (`lock_for_tick`).
         let Some(mut p) = crate::plugins::lock_for_tick(&h.plugin, h.meter.as_deref()) else { continue };
         // The dropout log is Linux only; elsewhere the hold is only timed.
@@ -247,9 +278,15 @@ pub fn params_in(ses: &mut crate::session::Session) -> Tick {
                 .collect();
             let values = read_values(&*p, &params);
             let now = std::time::Instant::now();
-            ui.lists.insert(key, List { plugin: weak, params, seen: look, values, open: BTreeMap::new(), read_at: now, reread: false });
+            ui.lists.insert(key, List {
+                plugin: weak, params, seen: look, values, open: BTreeMap::new(), editor_before: BTreeMap::new(), read_at: now, reread: false,
+            });
         }
-        let events = p.take_param_events();
+        let mut events = p.take_param_events();
+        let mut native = events.len();
+        if let Some(incoming) = ui.editor_events.remove(&h.owner.0).filter(|e| Weak::ptr_eq(&e.plugin, &Arc::downgrade(&h.plugin))) {
+            events.extend(incoming.events);
+        }
         if let Some(l) = ui.lists.get_mut(&key) {
             let moved_count = l.seen.count != look.count;
             l.seen = look;
@@ -258,7 +295,12 @@ pub fn params_in(ses: &mut crate::session::Session) -> Tick {
             // whether a value came without a gesture.
             let mut changed: BTreeMap<u32, (f64, f64)> = BTreeMap::new();
             let mut loose = false;
-            for e in &events {
+            events.retain(|e| {
+                let external = native == 0;
+                native = native.saturating_sub(1);
+                if external && !apply_editor_event(&mut *p, l, *e) {
+                    return false;
+                }
                 match *e {
                     os_host::ParamEvent::Begin(id) => {
                         let from = l.values.get(&id).copied().or_else(|| p.param_value(id));
@@ -277,11 +319,23 @@ pub fn params_in(ses: &mut crate::session::Session) -> Tick {
                     os_host::ParamEvent::End(id) => {
                         if let Some(from) = l.open.remove(&id) {
                             let now = l.values.get(&id).copied().unwrap_or(from);
-                            changed.entry(id).or_insert((from, now)).1 = now;
+                            if external {
+                                l.editor_before.entry(id).or_insert(from);
+                                if l.open.is_empty() {
+                                    let changed: Vec<_> = std::mem::take(&mut l.editor_before).into_iter()
+                                        .filter(|(id, from)| l.values.get(id).is_some_and(|now| now != from)).collect();
+                                    if !changed.is_empty() && !owner.is_none() {
+                                        steps.push((owner.0, changed, false));
+                                    }
+                                }
+                            } else {
+                                changed.entry(id).or_insert((from, now)).1 = now;
+                            }
                         }
                     }
                 }
-            }
+                true
+            });
             let changed: Vec<(u32, f64)> = changed.into_iter().filter(|(_, (from, now))| from != now).map(|(id, (from, _))| (id, from)).collect();
             if !changed.is_empty() && !owner.is_none() {
                 steps.push((owner.0, changed, loose));
@@ -358,4 +412,22 @@ pub fn params_in(ses: &mut crate::session::Session) -> Tick {
         }
     }
     Tick { moved, recorded, automate }
+}
+
+/// Validates an external gesture against the current instance and applies each value through its usual host API.
+/// The initial value comes from the sounding instance, including any host change queued before the gesture began.
+fn apply_editor_event(plugin: &mut dyn os_host::Plugin, list: &mut List, event: ParamEvent) -> bool {
+    let (id, value) = match event {
+        ParamEvent::Begin(id) => (id, None),
+        ParamEvent::Value(id, value) => (id, Some(value)),
+        ParamEvent::End(id) => return list.open.contains_key(&id),
+    };
+    let info = list.params.iter().position(|param| param.id == id).and_then(|index| plugin.param_info(index));
+    if info.is_none_or(|info| info.read_only) || value.is_some_and(|v| !(0.0..=1.0).contains(&v)) {
+        return false;
+    }
+    if !list.open.contains_key(&id) && let Some(from) = plugin.param_value(id) {
+        list.values.insert(id, from);
+    }
+    value.is_none_or(|v| plugin.set_param(id, v))
 }

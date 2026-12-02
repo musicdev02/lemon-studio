@@ -197,6 +197,12 @@ impl App {
     pub fn params_tick(&mut self) {
         self.state.session.plugins.editors_open = self.state.editor_host.open_keys();
         let Tick { moved, recorded, automate } = params_in(&mut self.state.session);
+        #[cfg(plugin_windows)]
+        for message in self.state.editor_host.isolated_tick(&mut self.state.session) {
+            eprintln!("lemonstudio: {message}");
+            self.state.message = Some(message);
+            self.invalidate();
+        }
         if let Some((key, index)) = moved {
             note(&mut self.state.tweaks, Tweak::Plugin { key, index });
             self.tweak_hint();
@@ -451,7 +457,7 @@ mod tests {
         assert_eq!(key_of(&s.session, Target::ChannelParam(ch, 7)), Some((0, 7)));
         assert_eq!(key_of(&s.session, Target::SlotParam(2, 3, 35)), Some((fx_key(2, 3), 35)));
         let cutoff = Entry { id: 9, name: "Cutoff".into(), hidden: false, default: 1.0, steps: 0 };
-        s.session.params.lists.insert(0, List { plugin: Weak::<Mutex<Dummy>>::new(), params: vec![cutoff], seen: crate::plugins::Look::never(), values: BTreeMap::new(), open: BTreeMap::new(), read_at: std::time::Instant::now(), reread: false });
+        s.session.params.lists.insert(0, List { plugin: Weak::<Mutex<Dummy>>::new(), params: vec![cutoff], seen: crate::plugins::Look::never(), values: BTreeMap::new(), open: BTreeMap::new(), editor_before: BTreeMap::new(), read_at: std::time::Instant::now(), reread: false });
         assert_eq!(clip_name(s, 0, 0), "Lead - Cutoff");
         // Last tweaked keeps the two newest, newest first, without repeats.
         let p = &mut s.tweaks;

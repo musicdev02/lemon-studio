@@ -794,6 +794,8 @@ pub fn page(tab: usize, s: &State) -> Vec<Group> {
                 Check("Create automation clips at the playback position", true),
                 Check("Select first channel with notes when the pattern changes", false),
                 Check("Limit the number of open plugin editors", true),
+                #[cfg(plugin_windows)]
+                Check(crate::prefs::ISOLATE_CLAP_EDITORS.label, crate::prefs::ISOLATE_CLAP_EDITORS.default),
                 combo(&crate::templates::name(), 160.0, DEFAULT_TEMPLATE),
                 combo("Default template", 160.0, "Startup project"),
             ]),

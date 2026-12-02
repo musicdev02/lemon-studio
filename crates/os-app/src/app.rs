@@ -4215,6 +4215,10 @@ impl App {
 
     /// Linux: a plugin window is open (its X11 events and the editor's run loop are served on the tick).
     fn plugin_windows_busy(&self) -> bool {
+        #[cfg(plugin_windows)]
+        if self.state.editor_host.has_isolated_editors() {
+            return true;
+        }
         #[cfg(all(target_os = "linux", plugin_windows))]
         return self.state.editor_host.frames.busy();
         #[cfg(not(all(target_os = "linux", plugin_windows)))]

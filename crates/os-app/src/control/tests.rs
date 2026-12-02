@@ -1189,6 +1189,49 @@ fn knob_state(v: [f64; 2]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
+#[test]
+fn isolated_editor_edits_sound_and_undo_through_the_host() {
+    use os_host::ParamEvent::{Begin, End, Value};
+    let mut a = app();
+    a.state.session.plugins = crate::plugins::Plugins::default();
+    let desc = crate::plugins::builtin()[0].desc.clone();
+    let knob = std::sync::Arc::new(std::sync::Mutex::new(Knob { desc, value: [0.25, 0.5], events: Vec::new() }));
+    let mut host = crate::plugins::Hosted::new(knob.clone());
+    host.owner = a.state.session.project.channels[0].id;
+    a.state.session.plugins.hosted.insert(0, host);
+    let send = |a: &mut App, events| {
+        let session = &mut a.state.session;
+        session.params.queue_editor_events(&session.plugins.hosted[&0], events);
+        a.params_tick();
+    };
+    a.params_tick();
+    let steps = a.state.session.history.at();
+    send(&mut a, vec![Begin(7), Value(7, 0.4), Value(8, f64::NAN), Value(99, 0.9)]);
+    assert_eq!(knob.lock().unwrap().value, [0.4, 0.5]);
+    assert_eq!(a.state.session.history.at(), steps);
+    send(&mut a, vec![Value(7, 0.6), End(7), Begin(7), Value(7, 0.8), End(7)]);
+    assert_eq!(knob.lock().unwrap().value[0], 0.8);
+    assert_eq!(a.state.session.history.at(), steps + 2);
+    assert_eq!(crate::history_ui::undo(&mut a.state).as_deref(), Some(command::PLUGIN_PARAMETER));
+    a.host_commands();
+    assert_eq!(knob.lock().unwrap().value[0], 0.6);
+    assert_eq!(crate::history_ui::undo(&mut a.state).as_deref(), Some(command::PLUGIN_PARAMETER));
+    a.host_commands();
+    assert_eq!(knob.lock().unwrap().value[0], 0.25);
+    assert_eq!(crate::history_ui::redo(&mut a.state).as_deref(), Some(command::PLUGIN_PARAMETER));
+    a.host_commands();
+    assert_eq!(knob.lock().unwrap().value[0], 0.6);
+
+    let steps = a.state.session.history.at();
+    send(&mut a, vec![Begin(7), Begin(8), Value(7, 0.7), Value(8, 0.3), End(7)]);
+    assert_eq!(a.state.session.history.at(), steps);
+    send(&mut a, vec![End(8)]);
+    assert_eq!(a.state.session.history.at(), steps + 1);
+    crate::history_ui::undo(&mut a.state);
+    a.host_commands();
+    assert_eq!(knob.lock().unwrap().value, [0.6, 0.5]);
+}
+
 /// Lemon Studio's choice: a preset loaded into a plugin at the user's request (its window's Presets box, ◀ ▶, a file
 /// dropped on it) is one undo step, "Plugin preset". Undo brings back the state, the preset shown and the name the load
 /// gave the channel or slot; redo the state the undo replaced (edits since the load that made no step too). The step

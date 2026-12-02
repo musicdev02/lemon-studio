@@ -247,6 +247,9 @@ pub const TYPING_PRIORITY_OFF: Check =
 /// one opened earliest (`Plugins::open_window`). Spec: as above.
 pub const LIMIT_EDITORS: Check = Check { key: "limit_plugin_editors", label: "Limit the number of open plugin editors", default: true };
 
+/// General ▸ Miscellaneous: installed CLAP editors can use a separate window process.
+pub const ISOLATE_CLAP_EDITORS: Check = Check { key: "isolate_clap_editors", label: "Isolate installed CLAP parameter editors", default: false };
+
 /// General ▸ Miscellaneous: at start, a borderless window centred on the primary monitor shows the logo mark until the
 /// main window shows (`crate::splash`). A program setting, read at start. Spec: ui/settings-choices.md "Miscellaneous:
 /// naming, detached plugins and startup".
@@ -587,6 +590,7 @@ pub const CHECKS: &[&Check] = &[
     &DETACHED_WITH_MAIN,
     &TYPING_PRIORITY_OFF,
     &LIMIT_EDITORS,
+    &ISOLATE_CLAP_EDITORS,
     &SHOW_SPLASH,
     &SILENT_STARTUP,
     &AUTO_CHECK_UPDATES,
