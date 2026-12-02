@@ -83,7 +83,9 @@ fn effect_inputs(project: &Project) -> (Vec<BTreeSet<usize>>, Vec<BTreeSet<usize
             if key > 0 {
                 let source = incoming.get(key - 1).or_else(|| (limiter || vocoder).then(|| incoming.last()).flatten());
                 // Vocodex can mix the carrier or modulator directly into its output, including from a zero-level send.
-                if vocoder {
+                let wrapped_vocoder = crate::project_plugins::wrapped_slot(effect)
+                    .is_some_and(|plugin| plugin.name == crate::plugins::LEMON_VOCODER);
+                if vocoder || wrapped_vocoder {
                     main_inputs[t].extend(source);
                 } else {
                     key_inputs[t].extend(source);
@@ -321,6 +323,19 @@ mod tests {
         let slot = project.mixer[1].slots[0].as_mut().unwrap();
         slot.name = crate::effect_ports::VOCODEX_FILE_NAME.into();
         slot.state = os_engine::effects::vocoder::default_state();
+
+        isolate(&mut project, |_| false);
+
+        assert!(project.arrangement().unwrap().clips.is_empty());
+    }
+
+    #[test]
+    fn a_wrapped_lemon_vocoder_can_also_play_its_carrier() {
+        let mut project = keyed_project();
+        let slot = project.mixer[1].slots[0].as_mut().unwrap();
+        let plugin = os_model::PluginRef { name: crate::plugins::LEMON_VOCODER.into(), ..Default::default() };
+        let wrapped = os_flp::wrapper::encode(None, &plugin);
+        slot.state = os_flp::wrapper::set_input_port(&wrapped, 1, 1).unwrap();
 
         isolate(&mut project, |_| false);
 
