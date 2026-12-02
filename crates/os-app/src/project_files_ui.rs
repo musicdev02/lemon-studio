@@ -161,16 +161,6 @@ impl App {
         crate::data_folder_ui::reread(&self.state);
     }
 
-    /// The files the project refers to: its channels' samples (Lemon Sampler's own when hosted).
-    fn used_files(&self) -> Vec<PathBuf> {
-        let mut used = Vec::new();
-        for (row, ch) in self.state.session.project.channels.iter().enumerate() {
-            used.extend(self.state.session.plugins.sampler_path(row).filter(|p| !p.is_empty()).map(PathBuf::from));
-            used.extend(ch.sample_path.as_deref().filter(|p| !p.is_empty()).map(|p| PathBuf::from(crate::plugins::resolve_sample(&self.state.session.settings, p))));
-        }
-        used
-    }
-
     /// FILE / TOOLS ▸ Delete unused files and save project: the data folder's files the project does not use
     /// (`unused_files`) are listed in a Yes / No question; Yes saves the project before deleting them. With none, it only saves. A
     /// data folder that holds other project files is not looked in.
@@ -182,7 +172,7 @@ impl App {
             let text = spans(&["The data folder ", &d.display().to_string(), " holds other projects too: no files were deleted."]);
             return self.tell(Kind::Warning, TITLE, text);
         }
-        let files = dir.as_deref().map(|d| unused_files(d, &self.used_files())).unwrap_or_default();
+        let files = dir.as_deref().map(|d| unused_files(d, &media_files(&self.state.session))).unwrap_or_default();
         if files.is_empty() {
             if self.save_to_result(path) {
                 self.prefix_message("No unused files");
@@ -211,7 +201,7 @@ impl App {
         if shared_folder(&dir, &path) || !self.save_to_result(path) {
             return;
         }
-        let current = unused_files(&dir, &self.used_files());
+        let current = unused_files(&dir, &media_files(&self.state.session));
         let files: Vec<_> = files.into_iter().filter(|f| current.binary_search(f).is_ok()).collect();
         if files.is_empty() {
             self.prefix_message("No confirmed unused files");
@@ -358,7 +348,7 @@ mod tests {
         if let Some(ch) = app.state.session.project.get_mut().channels.first_mut() {
             ch.sample_path = Some(dir.join("Samples").join("old.wav").to_string_lossy().into_owned());
         }
-        let left = unused_files(&dir, &app.used_files());
+        let left = unused_files(&dir, &media_files(&app.state.session));
         assert!(!left.contains(&dir.join("Samples").join("old.wav")) && left.contains(&dir.join("Samples").join("kick.wav")), "{left:?}");
         app.delete_unused_ask();
         assert!(app.modal_open(), "asked first");
@@ -431,6 +421,79 @@ mod tests {
         assert_eq!(std::fs::read(external_sample).unwrap(), b"other project");
         std::fs::remove_dir_all(dir).unwrap();
         std::fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_protects_a_sample_used_through_a_file_alias() {
+        let dir = scratch("cleanup_alias");
+        let samples = dir.join("Samples");
+        std::fs::create_dir(&samples).unwrap();
+        let actual = samples.join("Original.wav");
+        let alias = dir.join("Alias.wav");
+        std::fs::write(&actual, b"referenced sound").unwrap();
+        std::os::unix::fs::symlink(&actual, &alias).unwrap();
+        assert!(unused_files(&dir, &[alias]).is_empty());
+        assert_eq!(std::fs::read(actual).unwrap(), b"referenced sound");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(all(feature = "stock-drum-sampler", feature = "stock-slicer", feature = "stock-soundfont", feature = "stock-trio"))]
+    #[test]
+    fn cleanup_protects_known_plugin_media() {
+        let dir = scratch("cleanup_drum_pad");
+        let samples = dir.join("Samples");
+        std::fs::create_dir(&samples).unwrap();
+        let pad = samples.join("Drums/Hit.wav");
+        let loop_path = samples.join("Loops/Hit.wav");
+        let shape = samples.join("Shapes/Hit.wav");
+        let font = samples.join("Piano.sf2");
+        let live_pad = samples.join("Live.wav");
+        let unused = samples.join("Other/Hit.wav");
+        let used = [&pad, &loop_path, &shape, &font];
+        for file in used.into_iter().chain([&unused]) {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, file.to_str().unwrap().as_bytes()).unwrap();
+        }
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&live_pad).unwrap(), 44_100, &[0.5; 882]).unwrap();
+        let live_bytes = std::fs::read(&live_pad).unwrap();
+        let mut app = App::new(None);
+        app.state.session.settings.write(os_session::factory_folder::KEY, dir.to_str().unwrap());
+        os_engine::sample::set_thread_search_folders(vec![dir.clone(), samples]);
+        let project = app.state.session.project.get_mut();
+        project.data_folder = Some(DataFolder { choice: DataFolder::RELATIVE, folder: String::new() });
+        let mut drum = lemon_drum_sampler::state::State::default();
+        drum.set_sample(0, "%FLStudioFactoryData%/Samples/Drums/Hit.wav");
+        let drum_row = crate::projects::add_plugin_channel(project, os_session::drums::FILE_NAME);
+        project.channels[drum_row].plugin_state = Some(drum.to_bytes());
+        let mut slicer = lemon_slicer::state::State::default();
+        slicer.set_path(loop_path.to_str().unwrap());
+        let row = crate::projects::add_plugin_channel(project, os_session::slicer::FILE_NAME);
+        project.channels[row].plugin_state = Some(slicer.to_bytes());
+        let mut soundfont = lemon_soundfont::state::State::default();
+        soundfont.set_path("./Piano.sf2");
+        let row = crate::projects::add_plugin_channel(project, os_session::soundfont::FILE_NAME);
+        project.channels[row].plugin_state = Some(soundfont.to_bytes());
+        let row = crate::projects::add_plugin_channel(project, os_session::osc3::FILE_NAME);
+        project.channels[row].sample_path = Some(shape.to_str().unwrap().into());
+        app.save_to(dir.join("Song.lemon"));
+        app.state.session.plugins.available = crate::plugins::builtin();
+        app.sync_drums();
+        assert!(app.state.session.hosted_rows.contains(&drum_row));
+        drum.set_sample(1, live_pad.to_str().unwrap());
+        let live_state = os_session::drums::plugin_state(&app.state.session.settings, &drum.to_bytes());
+        assert!(app.state.session.plugins.set_state(drum_row, &live_state));
+
+        assert_eq!(unused_files(&dir, &media_files(&app.state.session)), vec![unused.clone()]);
+        let stale_confirmation = used.into_iter().chain([&live_pad, &unused]).cloned().collect();
+        app.delete_unused_done(stale_confirmation, &Reply::Button(Answer::Yes));
+        for file in used {
+            assert_eq!(std::fs::read(file).unwrap(), file.to_str().unwrap().as_bytes());
+        }
+        assert_eq!(std::fs::read(live_pad).unwrap(), live_bytes);
+        assert!(!unused.exists());
+        os_engine::sample::set_thread_search_folders(Vec::new());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The rows that need a saved project are greyed out until it is saved; Save as template... and New from

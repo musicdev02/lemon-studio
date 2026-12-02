@@ -68,17 +68,14 @@ pub fn store(proj: &mut Project, plugins: &Plugins) {
 
 /// Relocate the known v2/v6 font path, keeping its prefix and opaque tail.
 /// The path must fit the original's one-byte length and Latin-1 encoding.
-pub(crate) fn map_media(ch: &mut Channel, map: impl FnOnce(&str) -> Option<String>) -> Result<(), &'static str> {
+pub(crate) fn map_media(raw: &[u8], map: impl FnOnce(&str) -> Option<String>) -> Result<Option<Vec<u8>>, &'static str> {
     #[cfg(feature = "stock-soundfont")]
     {
-        if !is_soundfont(ch) {
-            return Ok(());
-        }
-        let Some(mut state) = ch.plugin_state.as_deref().and_then(lemon_soundfont::state::State::parse)
-            .filter(lemon_soundfont::state::State::has_known_path_layout) else { return Ok(()) };
+        let Some(mut state) = lemon_soundfont::state::State::parse(raw)
+            .filter(lemon_soundfont::state::State::has_known_path_layout) else { return Ok(None) };
         let stored = state.path();
         if stored.is_empty() || stored.contains('\0') {
-            return Ok(());
+            return Ok(None);
         }
         let resolved = resolve_font_path(&stored);
         if let Some(path) = map(&resolved) {
@@ -88,12 +85,12 @@ pub(crate) fn map_media(ch: &mut Channel, map: impl FnOnce(&str) -> Option<Strin
                 return Err("SoundFont file path must fit in 255 Latin-1 bytes");
             }
             state.set_path(&path);
-            ch.plugin_state = Some(state.to_bytes());
+            return Ok(Some(state.to_bytes()));
         }
     }
     #[cfg(not(feature = "stock-soundfont"))]
-    let _ = (ch, map);
-    Ok(())
+    let _ = (raw, map);
+    Ok(None)
 }
 
 #[cfg(feature = "stock-soundfont")]
@@ -184,7 +181,7 @@ mod tests {
     fn archive_relocation_preserves_both_versions_headers_and_opaque_suffixes() {
         const HEAD: usize = 56;
         let source = b"X:\\Banks\\Acoustic.sf2";
-        for (id, version, suffix_len) in [(FILE_NAME, 2u32, 15), (FILE_NAME_64, 6, 35)] {
+        for (version, suffix_len) in [(2u32, 15), (6, 35)] {
             let mut raw = lemon_soundfont::state::State::default().to_bytes()[..HEAD].to_vec();
             raw[..4].copy_from_slice(&version.to_le_bytes());
             raw[8..12].copy_from_slice(&17u32.to_le_bytes());
@@ -192,35 +189,24 @@ mod tests {
             raw.extend(source);
             let suffix: Vec<_> = (1..=suffix_len).collect();
             raw.extend(&suffix);
-            let mut ch = crate::projects::sampler_channel(0, id, 0);
-            ch.kind = ChannelKind::Plugin;
-            ch.plugin = Some(id.into());
-            ch.plugin_state = Some(raw.clone());
-            map_media(&mut ch, |path| {
+            assert_eq!(map_media(&raw, |path| {
                 assert_eq!(path.as_bytes(), source);
                 None
-            }).unwrap();
-            assert_eq!(ch.plugin_state.as_ref(), Some(&raw));
+            }).unwrap(), None);
             for illegal in ["./bad♪.sf2".to_owned(), format!("./{}.sf2", "a".repeat(255))] {
-                assert!(map_media(&mut ch, |_| Some(illegal)).is_err());
-                assert_eq!(ch.plugin_state.as_ref(), Some(&raw));
+                assert!(map_media(&raw, |_| Some(illegal)).is_err());
             }
-            map_media(&mut ch, |_| Some("./Piano_2.sf2".into())).unwrap();
-            let moved = ch.plugin_state.as_ref().unwrap();
+            let moved = map_media(&raw, |_| Some("./Piano_2.sf2".into())).unwrap().unwrap();
             assert_eq!(&moved[..HEAD], &raw[..HEAD]);
             assert_eq!(&moved[HEAD + 1 + usize::from(moved[HEAD])..], suffix.as_slice());
-            assert_eq!(lemon_soundfont::params::stored_path(moved), "./Piano_2.sf2");
-            assert_eq!(ch.plugin.as_deref(), Some(id));
+            assert_eq!(lemon_soundfont::params::stored_path(&moved), "./Piano_2.sf2");
 
             // Unknown revisions and states truncated before their required footer cannot supply an archive path.
             raw[..4].copy_from_slice(&7u32.to_le_bytes());
-            ch.plugin_state = Some(raw.clone());
-            map_media(&mut ch, |_| panic!("unknown state layout")).unwrap();
+            assert_eq!(map_media(&raw, |_| panic!("unknown state layout")).unwrap(), None);
             raw[..4].copy_from_slice(&version.to_le_bytes());
             raw.truncate(HEAD + 1 + source.len());
-            ch.plugin_state = Some(raw.clone());
-            map_media(&mut ch, |_| panic!("truncated state")).unwrap();
-            assert_eq!(ch.plugin_state.as_ref(), Some(&raw));
+            assert_eq!(map_media(&raw, |_| panic!("truncated state")).unwrap(), None);
         }
     }
 

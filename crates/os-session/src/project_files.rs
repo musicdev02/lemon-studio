@@ -17,6 +17,7 @@
 // spec: ui/project-templates.md, ui/menu-submenus.md §1, §4, ui/data-folder.md
 
 #![allow(deprecated)] // writes the project directly (`crate::locked`; control-plane step 14 removes this)
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 
@@ -110,7 +111,11 @@ pub fn unused_files(dir: &Path, used: &[PathBuf]) -> Vec<PathBuf> {
     for sub in SCANNED {
         files_under(&dir.join(sub), &mut found);
     }
-    found.retain(|f| !is_project(f) && !used.iter().any(|u| same_file(f, u)));
+    let resolved: HashSet<_> = used.iter().filter_map(|p| std::fs::canonicalize(p).ok()).collect();
+    found.retain(|f| {
+        !is_project(f) && !used.iter().any(|u| same_file(f, u))
+            && !std::fs::canonicalize(f).is_ok_and(|p| resolved.contains(&p))
+    });
     found.sort();
     found
 }
@@ -123,6 +128,42 @@ pub fn shared_folder(dir: &Path, own: &Path) -> bool {
     })
 }
 
+/// Sample and stock-plugin assets in the project and its live instruments.
+pub fn media_files(session: &crate::session::Session) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut record = |path: &str| {
+        if !path.trim().is_empty() {
+            paths.push(PathBuf::from(crate::plugins::resolve_sample(&session.settings, path)));
+        }
+        None
+    };
+    let plugins = &session.plugins;
+    for (row, channel) in session.project.channels.iter().enumerate() {
+        let live_sample = if crate::osc3::is_osc3(channel) {
+            plugins.osc3_sample(row, true)
+        } else {
+            plugins.sampler_path(row)
+        };
+        for path in [channel.sample_path.as_deref(), live_sample.as_deref()].into_iter().flatten() {
+            record(path);
+        }
+        let live_state = if crate::drums::is_fpc(channel) {
+            plugins.drums_file_state(row)
+        } else if crate::slicer::is_slicer(channel) {
+            plugins.slicer_file_state(row)
+        } else if crate::soundfont::is_soundfont(channel) {
+            plugins.soundfont_file_state(row)
+        } else {
+            None
+        };
+        for raw in [channel.plugin_state.as_deref(), live_state.as_deref()].into_iter().flatten() {
+            // Reading does not request a replacement, so path encoding cannot fail.
+            let _ = map_plugin_media(channel, raw, |path, _| record(path));
+        }
+    }
+    paths
+}
+
 /// Visits paths understood by the writer. A callback returning no replacement leaves the original bytes in place.
 pub(crate) fn visit_media(ch: &mut os_model::Channel, mut map: impl FnMut(&str, bool) -> Option<String>) -> Result<(), &'static str> {
     if let Some(path) = &mut ch.sample_path
@@ -130,25 +171,34 @@ pub(crate) fn visit_media(ch: &mut os_model::Channel, mut map: impl FnMut(&str, 
     {
         *path = replacement;
     }
+    if let Some(raw) = ch.plugin_state.as_deref() && let Some(state) = map_plugin_media(ch, raw, map)? {
+        ch.plugin_state = Some(state);
+    }
+    Ok(())
+}
+
+/// Inspects the stock formats shared by cleanup and portable writes, returning new state only when a path changes.
+fn map_plugin_media(ch: &os_model::Channel, raw: &[u8], mut map: impl FnMut(&str, bool) -> Option<String>) -> Result<Option<Vec<u8>>, &'static str> {
     #[cfg(feature = "stock-slicer")]
     if crate::slicer::is_slicer(ch)
-        && let Some(raw) = &mut ch.plugin_state
         && raw.starts_with(&lemon_slicer::state::VERSION.to_le_bytes())
         && let Some(mut state) = lemon_slicer::state::State::parse(raw)
         && let Some(replacement) = map(&state.path(), false)
     {
         state.set_path(&replacement);
-        *raw = state.to_bytes();
+        return Ok(Some(state.to_bytes()));
     }
     #[cfg(feature = "stock-drum-sampler")]
     if crate::drums::is_fpc(ch)
-        && let Some(raw) = &mut ch.plugin_state
         && let Some(mut state) = lemon_drum_sampler::state::State::parse(raw)
         && state.map_sample_paths(|path| map(path, false))
     {
-        *raw = state.to_bytes();
+        return Ok(Some(state.to_bytes()));
     }
-    crate::soundfont::map_media(ch, |path| map(path, true))
+    if crate::soundfont::is_soundfont(ch) {
+        return crate::soundfont::map_media(raw, |path| map(path, true));
+    }
+    Ok(None)
 }
 
 #[cfg(any(test, feature = "test-util"))]
