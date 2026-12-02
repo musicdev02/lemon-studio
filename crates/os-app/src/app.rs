@@ -8032,6 +8032,7 @@ impl App {
             area,
             Some(Action::PlaylistArea | Action::PlRuler | Action::PlMarkers | Action::PlHeader(_) | Action::PlLed(_) | Action::PlGroupArrow(_))
         );
+        let mixer_max = self.bar(Scroll::MixerX).map_or(f32::MAX, |b| b.max);
         let s = &mut self.state;
         let (dx, dy) = if shift { (dy, dx) } else { (dx, dy) };
         // What the playlist and the mixer scroll by (`crate::scroll_speed`); zooms take the wheel's own steps.
@@ -8039,7 +8040,8 @@ impl App {
         let row_h = s.playlist.row_h;
         match area {
             Some(Action::Fader(_) | Action::Mix(_) | Action::MixerArea) => {
-                s.mixer_scroll = (s.mixer_scroll - (sy + sx) * 44.0).max(0.0);
+                let tick = (sy + sx) * s.mixer.strip_width();
+                s.mixer_scroll = (s.mixer_scroll.min(mixer_max) - tick).clamp(0.0, mixer_max);
                 Some(Win::Mixer)
             }
             // Alt+wheel anywhere in the playlist: track height (spec: ui/playlist.md §3, §6), at once (only the time

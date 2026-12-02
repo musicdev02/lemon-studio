@@ -1439,7 +1439,7 @@ fn screenshot(args: &[String]) {
     if let Some(i) = insert {
         app.state.selected_mixer = i;
         // Scrolled so the selected insert sits in the right half of the strips.
-        app.state.mixer_scroll = (f32::from(i.saturating_sub(18)) * views::mixer::STRIP_W).max(0.0);
+        app.state.mixer_scroll = f32::from(i.saturating_sub(18)) * app.state.mixer.strip_width();
     }
     if let Some(d) = design {
         app.theme = app::design_theme(d, true);

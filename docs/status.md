@@ -158,6 +158,8 @@ limits. Disabled controls show their availability in the hint panel. [Project ro
 ## ✅ Mixing and routing
 
 - Mixer tracks, sends, effect slots and meters
+- The mixer layout menu offers eight insert-strip layouts, from Compact to Extra large. Alternate layouts move
+  the fader and meter to the other side of each insert. The master stays fixed and the choice is saved in settings.
 - Several tracks selected (Ctrl+click, or Ctrl+Shift+drag across strips, which adds to the selection) move their
   faders together, each by the same number of dB; Shift+wheel over a strip moves its track
 - Polarity and stereo swap, main volume and main pitch

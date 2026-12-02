@@ -116,8 +116,8 @@ Greyed-out controls and partial features. These can land alongside the blockers.
   Patcherize all (Wrap in container, Wrap all in container: see Patcher), Mixer options ▸ Detached (the mixer in a
   native window of its own), and last Assign to new / Unassign from Audio track(s) and Select ▸ Channels and playlist
   tracks routed to this track (audio tracks, [track_links.rs](../crates/os-session/src/track_links.rs)) were enabled.
-  Scaling ▸ is greyed for a slot without a hosted plugin, "(no saved states)" when none is saved. Not counted: the
-  layout combo's seven other layouts ([mixer.rs](../crates/os-app/src/mixer.rs)). Still greyed as of 2026-11-08: the
+  Scaling ▸ is greyed for a slot without a hosted plugin, "(no saved states)" when none is saved. The
+  layout combo offers eight insert layouts ([mixer.rs](../crates/os-app/src/mixer.rs)). Still greyed as of 2026-11-08: the
   latency menus' Adjust position of recorded audio, Set from, Delay audio output and Bypass track latency compensation,
   and Override global mapping... on the mixer knobs
 - [x] **Playlist right-click menus.** None greyed out since 2026-10-30: the last five, the picker's Change icon and
