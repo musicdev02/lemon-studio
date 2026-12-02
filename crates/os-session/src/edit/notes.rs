@@ -93,6 +93,11 @@ pub fn put_pattern(s: &mut crate::session::Session, number: u16, notes: Vec<os_m
     }
 }
 
+/// Remove a temporary pattern whose only content was the tool's audition.
+pub fn remove_audition_pattern(s: &mut crate::session::Session, number: u16) {
+    s.project.get_mut().patterns.retain(|p| p.number != number);
+}
+
 /// The pattern shown, added (in number order) when the project has none with its number.
 pub fn pattern_mut(s: &mut crate::session::Session) -> &mut Pattern {
     let number = s.pattern();

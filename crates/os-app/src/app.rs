@@ -17784,6 +17784,43 @@ mod tests {
     }
 
     #[test]
+    fn piano_riff_audition_on_an_unused_pattern_keeps_it_out_of_save_and_undo() {
+        use crate::piano_dlg::{Act, Tool as Dialog};
+        use crate::piano_tools::NCmd;
+        use crate::playlist::Cmd;
+
+        let (mut app, _) = piano_with_note(100);
+        let pattern = 620;
+        app.state.set_pattern(pattern);
+        assert!(app.state.session.project.pattern(pattern).is_none());
+        app.mark_saved();
+        let open = |app: &mut App| crate::playlist::run(app, Cmd::Piano(NCmd::Dialog(Dialog::Riff)));
+        let history = app.state.session.history.done;
+        open(&mut app);
+        let draft = piano::notes(&app.state.session).to_vec();
+        assert!(!draft.is_empty());
+        assert!(!app.unsaved());
+
+        let path = std::env::temp_dir().join(format!("lemon-riff-unused-pattern-{}.lemon", std::process::id()));
+        app.save_copy_with(path.clone(), &mut |_| {}).expect("ready to save").unwrap();
+        assert_eq!(piano::notes(&app.state.session), draft);
+        let mut copy = App::new(None);
+        crate::project_io::open_headless(&mut copy.state.session, &path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(copy.state.session.project.pattern(pattern).is_none());
+
+        app.act(Action::CloseWin(Win::PianoDlg));
+        assert!(app.state.session.project.pattern(pattern).is_none());
+        assert_eq!(app.state.session.history.done, history);
+        open(&mut app);
+        app.act(Action::PianoDlg(Act::Accept));
+        assert_eq!(piano::notes(&app.state.session), draft);
+        assert_eq!(app.state.session.history.done, history + 1);
+        app.undo_key(false);
+        assert!(app.state.session.project.pattern(pattern).is_none());
+    }
+
+    #[test]
     fn piano_phrasing_preview_and_apply_stay_on_the_selected_channel() {
         use crate::piano_dlg::{Act, Tool as Dialog};
         use crate::piano_tools::NCmd;

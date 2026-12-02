@@ -297,6 +297,7 @@ struct Session {
     pattern: u16,
     channel: u16,
     base: Vec<Note>,
+    base_exists: bool,
     base_sel: Vec<usize>,
     base_range: Option<(u32, u32)>,
     base_ctl: Vec<ControlPoint>,
@@ -306,19 +307,35 @@ struct Session {
 }
 
 /// The committed contents behind an audible preview. Saving swaps this in before collecting file metadata.
-pub(crate) struct CommittedPattern {
-    number: u16,
-    notes: Vec<Note>,
-    controls: Vec<ControlPoint>,
+pub(crate) enum CommittedPattern {
+    Contents { number: u16, notes: Vec<Note>, controls: Vec<ControlPoint> },
+    Absent { number: u16, audition: Option<(usize, os_model::Pattern)> },
 }
 
 impl CommittedPattern {
     pub(crate) fn swap(&mut self, project: &mut os_model::Project) {
-        if let Some(pattern) = project.patterns.iter_mut().find(|p| p.number == self.number) {
-            std::mem::swap(&mut self.notes, &mut pattern.notes);
-            std::mem::swap(&mut self.controls, &mut pattern.controls);
+        match self {
+            Self::Contents { number, notes, controls } => {
+                if let Some(pattern) = project.patterns.iter_mut().find(|p| p.number == *number) {
+                    std::mem::swap(notes, &mut pattern.notes);
+                    std::mem::swap(controls, &mut pattern.controls);
+                }
+            }
+            Self::Absent { number, audition } => {
+                if let Some((index, pattern)) = audition.take() {
+                    project.patterns.insert(index.min(project.patterns.len()), pattern);
+                } else if let Some(i) = project.patterns.iter().position(|p| p.number == *number) {
+                    *audition = Some((i, project.patterns.remove(i)));
+                }
+            }
         }
     }
+}
+
+/// An audition that made a pattern must keep any independent metadata added to it afterward.
+fn only_score(p: &os_model::Pattern) -> bool {
+    p.name.is_none() && p.group.is_none() && p.color.is_none() && p.length.is_none()
+        && p.loops.is_empty() && p.loop_mode.is_none() && p.markers.is_empty()
 }
 
 fn pct(v: f32) -> i64 {
@@ -329,9 +346,14 @@ impl Ui {
     pub(crate) fn committed_pattern(&self, project: &os_model::Project) -> Option<CommittedPattern> {
         let se = self.session.as_ref()?;
         let pattern = project.pattern(se.pattern)?;
-        (se.shown && pattern.notes == se.last && pattern.controls == se.last_ctl).then(|| CommittedPattern {
-            number: se.pattern, notes: se.base.clone(), controls: se.base_ctl.clone(),
-        })
+        if !se.shown || pattern.notes != se.last || pattern.controls != se.last_ctl {
+            return None;
+        }
+        if !se.base_exists && only_score(pattern) {
+            Some(CommittedPattern::Absent { number: se.pattern, audition: None })
+        } else {
+            Some(CommittedPattern::Contents { number: se.pattern, notes: se.base.clone(), controls: se.base_ctl.clone() })
+        }
     }
 
     pub(crate) fn committed_project<'a>(&self, project: &'a os_model::Project) -> std::borrow::Cow<'a, os_model::Project> {
@@ -731,6 +753,23 @@ fn riff_notes(s: &mut State, step: Option<&'static str>) -> bool {
     if notes.is_empty() {
         return false;
     }
+    if let Some(name) = step && s.session.project.pattern(place.pattern).is_none() {
+        use crate::control::command::{Command, NoteIn};
+        let Some(channel) = s.session.project.channels.iter().find(|c| c.index == place.channel) else { return false };
+        let notes = notes.iter().map(|note| NoteIn::of(note, channel.id.0)).collect();
+        let add = Command::AddPattern { name: None, color: None, number: Some(place.pattern) };
+        let result = crate::control_ui::command_then(s, name, vec![add], |s, _| {
+            let pattern = s.session.project.pattern(place.pattern).expect("created").id.0;
+            vec![Command::AddNotes { pattern, notes }]
+        });
+        if let Err(error) = result {
+            s.message = Some(error);
+            return false;
+        }
+        let count = piano::notes(&s.session).len();
+        s.piano.select(place.pattern, place.channel, (0..count).collect());
+        return true;
+    }
     if let Some(name) = step {
         piano::snapshot_as(&mut s.session, name);
     }
@@ -813,7 +852,7 @@ pub fn preview(s: &mut State) {
             (now, now_ctl) = (piano::notes(&s.session).to_vec(), piano::controls(&s.session).to_vec());
         }
         let base_sel = s.piano.selection(s.pattern(), Some(ch));
-        let se = Session { pattern: s.pattern(), channel: ch, base: now, base_sel, base_range: s.piano.range, base_ctl: now_ctl, last: Vec::new(), last_ctl: Vec::new(), shown: false };
+        let se = Session { pattern: s.pattern(), channel: ch, base: now, base_exists: s.session.project.pattern(s.pattern()).is_some(), base_sel, base_range: s.piano.range, base_ctl: now_ctl, last: Vec::new(), last_ctl: Vec::new(), shown: false };
         s.piano_dlg.session = Some(se);
     }
     restore(s);
@@ -839,13 +878,14 @@ pub(crate) fn script_preview(s: &mut State, change: impl FnOnce(&mut State) -> R
     let pattern = s.pattern();
     let channel = piano::channel(s).ok_or("Select a piano roll channel first")?;
     let base = piano::notes(&s.session).to_vec();
+    let base_exists = s.session.project.pattern(pattern).is_some();
     let base_sel = s.piano.selection(pattern, Some(channel));
     let base_range = s.piano.range;
     let base_ctl = piano::controls(&s.session).to_vec();
     change(s)?;
     let last = piano::notes(&s.session).to_vec();
     let last_ctl = piano::controls(&s.session).to_vec();
-    s.piano_dlg.session = Some(Session { pattern, channel, base, base_sel, base_range, base_ctl, last, last_ctl, shown: true });
+    s.piano_dlg.session = Some(Session { pattern, channel, base, base_exists, base_sel, base_range, base_ctl, last, last_ctl, shown: true });
     s.session.dirty = true;
     Ok(())
 }
@@ -854,14 +894,19 @@ pub(crate) fn script_preview(s: &mut State, change: impl FnOnce(&mut State) -> R
 /// by now: New pattern, the pattern selector), when they are still what its last preview left.
 fn restore(s: &mut State) -> bool {
     let Some(se) = &s.piano_dlg.session else { return false };
-    let Some(i) = s.session.project.patterns.iter().position(|p| p.number == se.pattern) else { return false };
-    let p = &s.session.project.patterns[i];
+    let Some(p) = s.session.project.pattern(se.pattern) else {
+        return !se.base_exists && (!se.shown || (se.last.is_empty() && se.last_ctl.is_empty()));
+    };
     if se.shown && (p.notes != se.last || p.controls != se.last_ctl) {
         return false;
     }
     let (base, base_ctl, sel, ch, number) = (se.base.clone(), se.base_ctl.clone(), se.base_sel.clone(), se.channel, se.pattern);
     let range = se.base_range;
-    crate::edit::notes::put_pattern(&mut s.session, number, base, base_ctl);
+    if !se.base_exists && only_score(p) {
+        crate::edit::notes::remove_audition_pattern(&mut s.session, number);
+    } else {
+        crate::edit::notes::put_pattern(&mut s.session, number, base, base_ctl);
+    }
     if s.pattern() == number && piano::channel(s) == Some(ch) {
         if sel.is_empty() {
             s.piano.clear_selection();
