@@ -13,11 +13,59 @@ use os_model::{Channel, ChannelKind};
 #[allow(unused_imports)]
 use crate::lemon_midi_out::*;
 
+const RESET_CHOICES: [(u32, &str); 6] = [
+    (RESET_PROGRAM, "Send program and banks"),
+    (RESET_PAN, "Send pan"),
+    (RESET_VOLUME, "Send volume"),
+    (RESET_PITCH, "Center pitch bend"),
+    (RESET_RANGE, "Send pitch bend range"),
+    (RESET_CUT, "Cut sounding notes"),
+];
+
 impl crate::app::App {
     /// Every MIDI Out channel has its instrument, with the channel's settings and levels; rows that are no longer MIDI
     /// Out channels lose theirs. Runs every tick.
     pub fn sync_midi_outs(&mut self) {
         self.host(sync_midi_outs);
+    }
+
+    pub(crate) fn midi_out_reset_menu(&mut self, row: usize) {
+        use crate::playlist::{Cmd, Mark, PItem, Popup};
+
+        crate::control_ui::settle_ids(&mut self.state);
+        let p = &self.state.session.project;
+        let Some(settings) = row_settings(p, row) else { return };
+        let owner = p.channels[row].id.0;
+        let mut items = vec![PItem::new("Send current values", Cmd::MidiOutSendNow(owner)), PItem::sep()];
+        for (flag, title) in RESET_CHOICES {
+            items.push(PItem::new(title, Cmd::MidiOutReset(owner, flag)).mark(Mark::Check(settings.unticked & flag == 0)));
+        }
+        let (x, y) = self.mouse;
+        self.state.playlist.popup = Some(Popup { x, y, items, sub: None, scroll: [0; 2] });
+        self.invalidate();
+    }
+
+    pub(crate) fn midi_out_reset(&mut self, owner: u32, flag: u32) -> Option<String> {
+        use crate::control::command::Command;
+
+        let s = &mut self.state;
+        let row = s.session.project.channels.iter().position(|c| c.id.0 == owner)?;
+        let old = row_settings(&s.session.project, row)?;
+        let command = Command::SetMidiOut {
+            channel: owner, midi_channel: None, port: None, patch: None, bank: None, bank2: None,
+            send_levels: None, map_color: None, reset_unticked: Some(old.unticked ^ flag),
+        };
+        crate::control_ui::command(s, "MIDI Out reset option", None, vec![command]).err()
+    }
+
+    pub(crate) fn midi_out_send_now(&mut self, owner: u32) -> Option<String> {
+        let row = self.state.session.project.channels.iter().position(|c| c.id.0 == owner)?;
+        row_settings(&self.state.session.project, row)?;
+        self.sync_midi_outs();
+        let inst = self.state.session.plugins.midi_outs.get(&row)?;
+        let Ok(mut inst) = inst.lock() else { return Some("MIDI Out is unavailable".into()) };
+        inst.send_current_settings();
+        Some("Sent MIDI Out reset values".into())
     }
 
     /// ADD ▸ MIDI Out (spec §6.2): a MIDI Out channel on the master track, its window open. One undo step, "Add
@@ -71,7 +119,7 @@ impl crate::app::App {
                     if let Command::SetChannel { cut: c, cut_by: b, .. } = &mut cut {
                         (*c, *b) = (Some(groups[i]), Some(groups[i]));
                     }
-                    let out = Command::SetMidiOut { channel, midi_channel: Some((i % 16) as u8), port: None, patch: None, bank: None, bank2: None, send_levels: None, map_color: None };
+                    let out = Command::SetMidiOut { channel, midi_channel: Some((i % 16) as u8), port: None, patch: None, bank: None, bank2: None, send_levels: None, map_color: None, reset_unticked: None };
                     [out, cut]
                 })
                 .collect()
@@ -101,6 +149,67 @@ mod tests {
         a.state.session.plugins = crate::plugins::Plugins::default();
         a.state.session.plugins.available = crate::plugins::builtin();
         a
+    }
+
+    #[test]
+    fn midi_out_reset_menu_edits_the_saved_options_and_sends_to_the_selected_port() {
+        use crate::{app::Action, playlist::Mark};
+
+        let dir = std::env::temp_dir().join(format!("lemon-midi-reset-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Reset settings.lemon");
+        let mut app = app();
+        assert!(app.add_midi_out().is_some());
+        let row = app.state.plugin_channel;
+        let settings = Settings { port: 9, channel: 6, patch: 41, bank: [3, 4], ..Settings::default() };
+        let p = app.state.session.project.get_mut();
+        assert!(set_row_settings(p, row, &settings));
+        p.channels[row].volume = 0.5;
+        p.channels[row].pan = -0.25;
+        p.channels[row].misc.pitch_range = 12;
+        let sink = Arc::new(ArrayQueue::new(64));
+        let inst = Arc::new(std::sync::Mutex::new(MidiOutInstrument::new(Live::of(&p.channels[row]), sink.clone())));
+        app.state.session.plugins.midi_outs.insert(row, inst.clone());
+
+        let mut canvas = os_ui::Canvas::new(1280, 720, 1.0).unwrap();
+        let click = |app: &mut App, canvas: &mut os_ui::Canvas, action| {
+            app.paint(canvas, None);
+            let hit = app.hits.iter().rev().find(|h| h.action == action).unwrap().rect;
+            app.mouse_move(hit.cx(), hit.cy());
+            app.mouse_down();
+            app.mouse_up();
+        };
+        let select = |app: &mut App, canvas: &mut os_ui::Canvas, label| {
+            click(app, canvas, Action::MidiOutResetMenu(row));
+            let items = &app.state.playlist.popup.as_ref().unwrap().items;
+            let (index, item) = items.iter().enumerate().find(|(_, item)| item.label == label).unwrap();
+            let mark = item.mark;
+            click(app, canvas, Action::PlPopup(index));
+            mark
+        };
+        assert_eq!(select(&mut app, &mut canvas, "Send program and banks"), Mark::Check(true));
+        assert_eq!(row_settings(&app.state.session.project, row).unwrap().unticked, RESET_PROGRAM);
+        app.undo_key(false);
+        assert_eq!(row_settings(&app.state.session.project, row), Some(settings));
+        app.undo_key(true);
+        assert_eq!(row_settings(&app.state.session.project, row), Some(Settings { unticked: RESET_PROGRAM, ..settings }));
+
+        inst.lock().unwrap().note_on(0, 60, 0.5);
+        assert_eq!(sink.pop().map(|o| o.bytes), Some([0x96, 60, 64]));
+        assert_eq!(select(&mut app, &mut canvas, "Send current values"), Mark::None);
+        let received: Vec<_> = std::iter::from_fn(|| sink.pop()).collect();
+        assert!(received.iter().all(|m| m.port == 9));
+        assert_eq!(received.iter().map(|m| m.bytes).collect::<Vec<_>>(), [
+            [0x86, 60, 64], [0xb6, 10, 48], [0xb6, 7, 64], [0xe6, 0, 64], [0xb6, 101, 0], [0xb6, 100, 0], [0xb6, 6, 12],
+        ]);
+
+        assert!(app.save_to_result(path.clone()), "{:?}", app.state.message);
+        let mut restored = App::new(None);
+        restored.open(path.clone());
+        assert_eq!(restored.state.session.path.as_deref(), Some(path.as_path()));
+        assert_eq!(row_settings(&restored.state.session.project, row), Some(Settings { unticked: RESET_PROGRAM, ..settings }));
+        assert_eq!(restored.state.session.project.channels[row].misc.pitch_range, 12);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// ADD ▸ MIDI Out makes a channel holding the original's plugin and default state; the window's knobs edit the

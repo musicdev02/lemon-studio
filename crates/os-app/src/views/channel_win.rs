@@ -185,6 +185,11 @@ fn paint_midi_out(ui: &mut Ui, s: &State, body: Rect) {
     let ly = body.y + 10.0 + 24.0 * 5.0 + 8.0;
     switch(ui, s, KnobId::MidiOut(row, MoKnob::SendLevels), body.x + 12.0, ly + 8.0, MoKnob::SendLevels.caption());
     switch(ui, s, KnobId::MidiOut(row, MoKnob::MapColor), body.x + 12.0, ly + 32.0, MoKnob::MapColor.caption());
+    let reset = Rect::new(body.right() - 118.0, ly + 20.0, 106.0, 24.0);
+    let look = if reset.contains(ui.mouse.0, ui.mouse.1) { super::Look::Hover } else { super::Look::Off };
+    super::button_face(ui, reset, look);
+    ui.c.text_center(f, reset, t.text, "On reset");
+    ui.hit(reset, Action::MidiOutResetMenu(row), "Choose what MIDI Out sends on transport reset");
     knob(ui, s, KnobId::ChanVol(row), body.right() - 104.0, body.y + 34.0, "VOL");
     knob(ui, s, KnobId::ChanPan(row), body.right() - 44.0, body.y + 34.0, "PAN");
 }

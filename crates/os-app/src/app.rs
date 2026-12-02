@@ -237,6 +237,7 @@ pub enum Action {
     /// Automation clip settings: show the clip's targets.
     AutomationTargets(u16),
     AutomationClipOptions(u16),
+    MidiOutResetMenu(usize),
     Step(usize, u32),
     /// Channel rack: activity / select slot, mixer track box (drag), add channel, resize edges
     /// (`views::rack::EDGE_*` bits).
@@ -9811,6 +9812,7 @@ impl App {
             }
             Action::AutomationTargets(ch) => self.open_automation_targets(ch),
             Action::AutomationClipOptions(ch) => self.open_automation_clip_options(ch),
+            Action::MidiOutResetMenu(row) => self.midi_out_reset_menu(row),
             Action::Pat(h) => crate::patterns::hit(s, h),
             Action::Dlg(h) => self.dialog_click(h),
             Action::SongInfo => self.close_song_info(),

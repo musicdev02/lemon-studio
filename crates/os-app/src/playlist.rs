@@ -666,6 +666,8 @@ pub enum Cmd {
     Messages(crate::messages::Pick),
     /// Settings > Project ▸ Data folder's menus and the forms' lists (`crate::data_folder`).
     DataFolder(crate::data_folder::DCmd),
+    MidiOutReset(u32, u32),
+    MidiOutSendNow(u32),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -4303,6 +4305,8 @@ pub fn run(app: &mut App, cmd: Cmd) -> Option<String> {
             return m;
         }
         Cmd::Param(c) => return app.params_cmd(c),
+        Cmd::MidiOutReset(owner, option) => return app.midi_out_reset(owner, option),
+        Cmd::MidiOutSendNow(owner) => return app.midi_out_send_now(owner),
         Cmd::OpenAutomationMenu(target, name, value) => {
             let (x, y) = app.mouse;
             app.state.playlist.popup = Some(knob_menu(&app.state, Some((target, name, value)), None, x, y));
@@ -5259,6 +5263,7 @@ pub fn run(app: &mut App, cmd: Cmd) -> Option<String> {
         Cmd::ChopPattern(_) => None,
         Cmd::Messages(_) => None,
         Cmd::DataFolder(_) => None,
+        Cmd::MidiOutReset(..) | Cmd::MidiOutSendNow(_) => None,
     };
     app.invalidate();
     msg

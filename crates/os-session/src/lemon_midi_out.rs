@@ -48,6 +48,7 @@ pub const RESET_CUT: u32 = 4;
 pub const RESET_PAN: u32 = 8;
 pub const RESET_VOLUME: u32 = 16;
 pub const RESET_PROGRAM: u32 = 32;
+pub const RESET_MASK: u32 = RESET_PITCH | RESET_RANGE | RESET_CUT | RESET_PAN | RESET_VOLUME | RESET_PROGRAM;
 
 /// The default controller records: knob index, controller, full name, short name (spec §1).
 const RECORDS_DEFAULT: [(u8, u16, &str, &str); 12] = [
@@ -125,7 +126,7 @@ pub fn settings(b: &[u8]) -> Settings {
         bank: [bank(0), bank(1)],
         send_levels: b[SEND_LEVELS] != 0,
         map_color: b[MAP_COLOR] != 0,
-        unticked: u32_at(b, b.len() - 4).unwrap_or(0) & 0x3f,
+        unticked: u32_at(b, b.len() - 4).unwrap_or(0) & RESET_MASK,
     }
 }
 
@@ -144,8 +145,8 @@ pub fn write(b: &mut Vec<u8>, s: &Settings) {
     b[MAP_COLOR] = u8::from(s.map_color);
     b[PATCH] = s.patch.min(128);
     let end = b.len() - 4;
-    let rest = u32_at(b, end).unwrap_or(0) & !0x3f;
-    put_u32(b, end, rest | (s.unticked & 0x3f));
+    let rest = u32_at(b, end).unwrap_or(0) & !RESET_MASK;
+    put_u32(b, end, rest | (s.unticked & RESET_MASK));
 }
 
 fn pascal(b: &mut Vec<u8>, s: &str) {
@@ -363,6 +364,19 @@ impl MidiOutInstrument {
             live, sink, held: Vec::with_capacity(16), pending: None, bends: Vec::with_capacity(16),
             playing: false, last_frame: 0, told: false,
         }
+    }
+
+    /// Apply the current transport reset choices to the MIDI device without starting playback.
+    pub fn send_current_settings(&mut self) {
+        if offline() {
+            return;
+        }
+        if self.live.settings.unticked & RESET_CUT == 0 {
+            self.pending = None;
+            self.cut();
+        }
+        self.send_reset();
+        self.center_bends();
     }
 
     fn send(&self, bytes: [u8; 3], len: u8) {

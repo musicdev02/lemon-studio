@@ -679,7 +679,7 @@ pub enum Command {
         pulse_width: Option<i32>,
     },
     /// The settings of the MIDI Out on `channel`: MIDI channel 0..=15, port 0..=255, patch 0..=128 (0 = none), the
-    /// two banks -1..=127 (-1 = none), send pan, volume and pitch, map note colour to MIDI channel.
+    /// two banks -1..=127 (-1 = none), send pan, volume and pitch, map note colour and the reset mask.
     SetMidiOut {
         channel: u32,
         #[serde(default)]
@@ -696,6 +696,8 @@ pub enum Command {
         send_levels: Option<bool>,
         #[serde(default)]
         map_color: Option<bool>,
+        #[serde(default)]
+        reset_unticked: Option<u32>,
     },
     /// The wet and dry levels 0..=1 of member `member` of the container held by `container` (the id of a mixer slot,
     /// or of a channel whose instrument is a container).
@@ -3702,7 +3704,7 @@ impl Command {
                 }
                 none
             }
-            Command::SetMidiOut { channel, midi_channel, port, patch, bank, bank2, send_levels, map_color } => {
+            Command::SetMidiOut { channel, midi_channel, port, patch, bank, bank2, send_levels, map_color, reset_unticked } => {
                 let row = channel_row(&s.project, channel)?;
                 let mut st = crate::lemon_midi_out::row_settings(&s.project, row).ok_or_else(|| format!("channel {channel} is not a MIDI Out"))?;
                 if midi_channel.is_some_and(|c| c > 15) || patch.is_some_and(|p| p > 128) {
@@ -3711,12 +3713,16 @@ impl Command {
                 if [bank, bank2].iter().flatten().any(|b| !(-1..=127).contains(b)) {
                     return Err("banks are -1..=127".into());
                 }
+                if reset_unticked.is_some_and(|mask| mask & !crate::lemon_midi_out::RESET_MASK != 0) {
+                    return Err("the MIDI Out reset mask has six settings".into());
+                }
                 st.channel = midi_channel.unwrap_or(st.channel);
                 st.port = port.unwrap_or(st.port);
                 st.patch = patch.unwrap_or(st.patch);
                 st.bank = [bank.unwrap_or(st.bank[0]), bank2.unwrap_or(st.bank[1])];
                 st.send_levels = send_levels.unwrap_or(st.send_levels);
                 st.map_color = map_color.unwrap_or(st.map_color);
+                st.unticked = reset_unticked.unwrap_or(st.unticked);
                 crate::lemon_midi_out::set_row_settings(s.project.get_mut(), row, &st);
                 none
             }

@@ -766,6 +766,7 @@ and Touch controller. Kept with the program's settings, not the project. Which w
   channel** sends each Piano Roll color on its corresponding channel, including same-pitch notes that overlap.
   With **Send pan, volume and pitch** enabled, fine pitch is sent before the note starts. Each MIDI channel has
   an independent bend, and stopping playback centers used bends when the pitch reset is enabled.
+  **On reset** edits the six reset options. **Send current values** applies the enabled choices immediately.
   The project keeps its MIDI Out state, including imported controller pages. Editing those pages and capturing
   live MIDI output to files remain open.
 - The piano roll's Tools menu: Import MIDI file... into its channel (replacing or blending), Export as MIDI file...
