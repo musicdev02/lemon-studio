@@ -23,6 +23,8 @@ pub enum CmdLink {
     Controller { target: u32, source: Option<ControllerSource> },
     EditMapping(u32),
     EditTempoRange(u32),
+    CopyState(u32),
+    PasteState(u32),
     Smoothing(u32, bool),
     ResetMapping(u32),
 }
@@ -131,8 +133,7 @@ pub fn target_items(s: &State, clip: u16) -> Vec<PItem> {
 }
 
 fn tempo_range(s: &State, owner: u32) -> Option<os_model::TempoRange> {
-    let channel = s.session.project.channels.iter().find(|c| c.id.0 == owner)?;
-    let clip = s.session.project.automation(channel.index)?;
+    let clip = clip_by_owner(s, owner)?;
     clip.targets.iter().any(|&target| same_target(target, os_model::target::TEMPO)).then_some(clip.tempo_range)
 }
 
@@ -163,7 +164,64 @@ pub fn set_tempo_range(s: &mut State, owner: u32, text: &str) -> Result<(), Stri
     Ok(())
 }
 
+/// Clipboard contents in source beats and normalized levels. The destination keeps its placement and links.
+#[derive(Clone)]
+pub(crate) struct ClipState {
+    points: Vec<os_model::AutoPoint>,
+    lfo: os_model::clip_lfo::ClipLfo,
+}
+
+fn clip_by_owner(s: &State, owner: u32) -> Option<&os_model::Automation> {
+    let project = &s.session.project;
+    let channel = project.channels.iter().find(|channel| channel.id.0 == owner)?;
+    project.automation(channel.index)
+}
+
+fn paste_state(s: &mut State, owner: u32) -> Option<String> {
+    use crate::control::command::Taken;
+
+    let clip = clip_by_owner(s, owner)?;
+    let mut state = s.automation_clipboard.clone()?;
+    let mut commands = Vec::new();
+    if clip.points != state.points {
+        // Point IDs are local to the owner. The pasted curve needs its own IDs.
+        for point in &mut state.points {
+            point.id = os_model::Id::NONE;
+        }
+        commands.push(Command::Put(Box::new(Taken::Points(owner, state.points))));
+    }
+    if clip.lfo != state.lfo {
+        commands.push(Command::Put(Box::new(Taken::Lfo(owner, Box::new(state.lfo)))));
+    }
+    if commands.is_empty() {
+        return None;
+    }
+    match crate::control_ui::command(s, "Paste automation clip state", None, commands) {
+        Ok(_) => {
+            crate::control_ui::settle_ids(s);
+            None
+        }
+        Err(error) => Some(error),
+    }
+}
+
 impl App {
+    pub fn open_automation_clip_options(&mut self, clip: u16) {
+        crate::control_ui::settle_ids(&mut self.state);
+        let project = &self.state.session.project;
+        let Some(channel) = project.channel(clip).filter(|_| project.automation(clip).is_some()) else { return };
+        let owner = channel.id.0;
+        let copy = PItem::new("Copy state", Cmd::Automation(CmdLink::CopyState(owner)));
+        let mut paste = PItem::new("Paste state", Cmd::Automation(CmdLink::PasteState(owner)));
+        if self.state.automation_clipboard.is_none() {
+            paste = paste.off();
+        }
+        let (x, y) = self.mouse;
+        let items = vec![copy, paste];
+        self.state.playlist.popup = Some(Popup { x, y, items, sub: None, scroll: [0; 2] });
+        self.invalidate();
+    }
+
     pub fn open_automation_targets(&mut self, clip: u16) {
         crate::control_ui::settle_ids(&mut self.state);
         let mut items = vec![PItem::head("Automation targets")];
@@ -236,6 +294,12 @@ pub fn run(s: &mut State, cmd: CmdLink, at: (f32, f32)) -> Option<String> {
             }
             None
         }
+        CmdLink::CopyState(owner) => {
+            let clip = clip_by_owner(s, owner)?;
+            s.automation_clipboard = Some(ClipState { points: clip.points.clone(), lfo: clip.lfo.clone() });
+            Some("Copied the automation curve and LFO".into())
+        }
+        CmdLink::PasteState(owner) => paste_state(s, owner),
         CmdLink::EditTempoRange(owner) => {
             tempo_range(s, owner)?;
             let x = at.0.min((s.screen.0 - 158.0).max(0.0));

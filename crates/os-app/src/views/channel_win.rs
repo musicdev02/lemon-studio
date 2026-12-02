@@ -212,6 +212,12 @@ fn paint_clip(ui: &mut Ui, s: &State, body: Rect, kind: String) {
     ui.c.text_center(f, button, t.text, &format!("Targets ({targets})"));
     ui.hit(button, Action::AutomationTargets(ch.index), "Manage automation targets");
 
+    let options = Rect::new(button.right() + 8.0, button.y, 88.0, button.h);
+    let look = if options.contains(ui.mouse.0, ui.mouse.1) { super::Look::Hover } else { super::Look::Off };
+    super::button_face(ui, options, look);
+    ui.c.text_center(f, options, t.text, "Options");
+    ui.hit(options, Action::AutomationClipOptions(ch.index), "Copy or paste the automation curve and LFO");
+
     // The LFO's row.
     let ly = body.y + 96.0;
     ui.c.fill_rect(Rect::new(body.x + 8.0, ly, body.w - 16.0, 1.0), t.rack_inset_border);

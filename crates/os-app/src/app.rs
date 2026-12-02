@@ -236,6 +236,7 @@ pub enum Action {
     ChannelEnable(usize),
     /// Automation clip settings: show the clip's targets.
     AutomationTargets(u16),
+    AutomationClipOptions(u16),
     Step(usize, u32),
     /// Channel rack: activity / select slot, mixer track box (drag), add channel, resize edges
     /// (`views::rack::EDGE_*` bits).
@@ -1255,6 +1256,7 @@ pub struct State {
     /// "Copy value": a normalized value for "Paste value", one for every control and automation point, as in FL
     /// (spec: ui/playlist.md §8 "Point menu").
     pub value_clip: Option<f64>,
+    pub(crate) automation_clipboard: Option<crate::automation_ui::ClipState>,
     /// Where the tempo box's tenths, hundredths and thousandths digits start (x), as last painted: a drag from a digit
     /// steps the tempo by that digit (views/toolbar.rs).
     pub tempo_digits: std::cell::Cell<[f32; 3]>,
@@ -1710,6 +1712,7 @@ impl App {
                 browser_folders: crate::browser::load_folders(),
                 browser_names: crate::browser::load_names(),
                 value_clip: None,
+                automation_clipboard: None,
                 browser_dirs: Default::default(),
                 cables: std::cell::RefCell::new({
                     let mut c = crate::cable::Cables::with(load_cable_cfg());
@@ -9799,6 +9802,7 @@ impl App {
                 crate::patterns::run(s, crate::patterns::Cmd::FindFirst, (at.x, at.y));
             }
             Action::AutomationTargets(ch) => self.open_automation_targets(ch),
+            Action::AutomationClipOptions(ch) => self.open_automation_clip_options(ch),
             Action::Pat(h) => crate::patterns::hit(s, h),
             Action::Dlg(h) => self.dialog_click(h),
             Action::SongInfo => self.close_song_info(),
@@ -27808,6 +27812,116 @@ mod tests {
         e.set_looping(true);
         e.process(&mut [0.0; 512]);
         e.tempo()
+    }
+
+    #[test]
+    fn automation_state_clipboard_keeps_trimmed_destinations_and_timing() {
+        use os_model::{target, AutoMode, AutoPoint, Clip, ClipSource, TempoRange};
+
+        let mut app = App::new(None);
+        app.state.session.project = crate::locked::Locked::new(test_project());
+        let mut canvas = Canvas::new(1920, 1080, 1.0).unwrap();
+        let mut held = AutoPoint::new(1.0, 0.25);
+        held.mode = AutoMode::Hold;
+        let source_row = crate::playlist::automation_channel(&mut app.state, target::TEMPO, "Source curve", vec![
+            AutoPoint::new(0.0, 0.75), held, AutoPoint::new(2.0, 0.25),
+        ]);
+        let destination_row = crate::playlist::automation_channel(&mut app.state, target::TEMPO, "Trimmed destination", vec![
+            AutoPoint::new(0.0, 0.25), AutoPoint::new(1.0, 0.25),
+        ]);
+        let (source, destination) = {
+            let p = app.state.session.project.get_mut();
+            let source = p.channels[source_row].index;
+            let destination = p.channels[destination_row].index;
+            (p.channels[destination_row].pan, p.channels[destination_row].volume) = (0.5, 0.25);
+            let a = p.automation_mut(source).unwrap();
+            a.lfo.switch = -1;
+            a.lfo.mode = 1;
+            a.lfo.envelope = vec![
+                os_model::clip_lfo::envelope_point(0.0, 0.5),
+                os_model::clip_lfo::envelope_point(1.0, 0.75),
+            ];
+            let b = p.automation_mut(destination).unwrap();
+            b.tempo_range = TempoRange::new(10_000, 810_000).unwrap();
+            b.targets.push(target::MAIN_VOLUME);
+            (source, destination)
+        };
+        let mut trimmed = Clip::new(96, 96, 1, ClipSource::Channel(destination));
+        trimmed.window = Some((0.25, 1.25));
+        crate::edit::playlist::arr_mut(&mut app.state.session).clips.extend([
+            Clip::new(0, 96, 0, ClipSource::Channel(source)), trimmed,
+        ]);
+        crate::control_ui::settle_ids(&mut app.state);
+        let render = |project: &os_model::Project| {
+            let mut e = os_engine::Engine::new(project, &mut os_engine::SampleLibrary::default(), 48_000, os_engine::PlayMode::Song);
+            (0..192).map(|_| {
+                let (_, _, frame, _, length) = e.next_tick().unwrap();
+                (frame, length, e.tempo())
+            }).collect::<Vec<_>>()
+        };
+        let before = render(&app.state.session.project);
+        assert_eq!(before[99].2, 510.0);
+        let original_source = app.state.session.project.automation(source).unwrap().clone();
+        let original_destination = app.state.session.project.automation(destination).unwrap().clone();
+        let placements = app.state.session.project.arrangements[0].clips.clone();
+        let open_menu = |app: &mut App, canvas: &mut Canvas, row, ch| {
+            app.open_channel_window(row);
+            frame(app, canvas, None);
+            let button = hit_rect(app, &Action::AutomationClipOptions(ch));
+            click(app, canvas, button);
+        };
+        let pick = |app: &mut App, canvas: &mut Canvas, label: &str| {
+            let popup = app.state.playlist.popup.as_ref().unwrap();
+            let i = popup.items.iter().position(|item| item.label == label).unwrap();
+            assert!(popup.items[i].enabled);
+            let hit = hit_rect(app, &Action::PlPopup(i));
+            click(app, canvas, hit);
+        };
+        open_menu(&mut app, &mut canvas, source_row, source);
+        let menu = app.state.playlist.popup.as_ref().unwrap();
+        assert!(menu.items.iter().any(|item| item.label == "Paste state" && !item.enabled));
+        let history = app.state.session.history.at();
+        pick(&mut app, &mut canvas, "Copy state");
+        assert_eq!(app.state.session.history.at(), history);
+        open_menu(&mut app, &mut canvas, destination_row, destination);
+        pick(&mut app, &mut canvas, "Paste state");
+        assert_eq!(app.state.session.history.at(), history + 1);
+
+        let project = &app.state.session.project;
+        let updated = project.automation(destination).unwrap();
+        assert_eq!(updated.points, original_source.points);
+        for p in &updated.points {
+            assert!(!p.id.is_none());
+            assert!(original_source.points.iter().all(|source_point| source_point.id.0 != p.id.0));
+        }
+        assert_eq!(updated.lfo, original_source.lfo);
+        assert_eq!(updated.targets, original_destination.targets);
+        assert_eq!(updated.tempo_range, original_destination.tempo_range);
+        assert_eq!(project.arrangements[0].clips, placements);
+        assert_eq!(project.automation(source).unwrap(), &original_source);
+        let after = render(project);
+        assert_eq!(after[..96], before[..96]);
+        assert_ne!(after[99], before[99]);
+        let out = os_model::clip_lfo::ClipOut::new(&original_source.lfo, 0.5, 0.25, 96);
+        for tick in [3, 15, 40, 88] {
+            let beat = 0.25 + (tick + 1) as f64 / 96.0;
+            let raw = original_source.value_at(beat).unwrap() as f32;
+            let lfo = out.envelope(&mut None, tick + 1, 96);
+            let level = os_model::clip_lfo::handed_on(out.out(raw, tick + 1, lfo)) as f64 / 1_073_741_824.0;
+            assert_eq!(after[96 + tick as usize].2, f64::from(original_destination.tempo_range.value_at(level)) / 1000.0);
+        }
+        open_menu(&mut app, &mut canvas, destination_row, destination);
+        pick(&mut app, &mut canvas, "Paste state");
+        assert_eq!(app.state.session.history.at(), history + 1, "pasting the same state makes no empty undo step");
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Paste automation clip state"));
+        assert_eq!(app.state.session.project.automation(destination).unwrap(), &original_destination);
+        assert_eq!(render(&app.state.session.project), before);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some("Paste automation clip state"));
+        assert_eq!(render(&app.state.session.project), after);
+        let saved = save_automation_test(&mut app, "automation_state_clipboard");
+        assert_eq!(saved.automation(destination).unwrap().targets, original_destination.targets);
+        assert_eq!(saved.arrangements[0].clips[1].window, trimmed.window);
+        assert_eq!(render(&saved), after);
     }
 
     #[test]
