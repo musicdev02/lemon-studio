@@ -640,6 +640,11 @@ pub fn clone_clips(s: &mut crate::session::Session, orig: &[(usize, Clip)]) -> V
 /// original source window so additional cuts cannot move the boundaries of a clocked recording.
 pub fn slice_pieces<'a>(s: &'a crate::session::Session, c: Clip, boundaries: &'a [u32]) -> impl Iterator<Item = Clip> + 'a {
     let audio = source_kind(s, c.source) == PickKind::Audio;
+    let continue_lfo = match c.source {
+        ClipSource::Channel(channel) => s.project.automation(channel)
+            .is_some_and(|a| a.lfo.on() || c.automation_lfo_ticks != 0),
+        ClipSource::Pattern(_) => false,
+    };
     let measured = audio && c.timeline_length == Some(c.length);
     let timing = match c.source {
         ClipSource::Channel(channel) if measured => crate::track_rec::take_timing(s, channel),
@@ -666,6 +671,9 @@ pub fn slice_pieces<'a>(s: &'a crate::session::Session, c: Clip, boundaries: &'a
             part
         };
         if start != c.position {
+            if continue_lfo {
+                piece.automation_lfo_ticks = c.automation_lfo_ticks.saturating_add(start - c.position);
+            }
             piece.id = os_model::Id::NONE;
             piece.set_id(0);
         }

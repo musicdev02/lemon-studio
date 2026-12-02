@@ -7858,6 +7858,88 @@ mod tests {
     }
 
     #[test]
+    fn slicing_an_automation_lfo_preserves_the_wave_and_envelope_clock() {
+        use crate::app::{Action, Win};
+
+        let mut app = app();
+        let row = automation_channel(&mut app.state, target::TEMPO, "Modulated tempo", vec![
+            AutoPoint::new(0.0, 0.5), AutoPoint::new(2.0, 0.5),
+        ]);
+        let ch = app.state.session.project.channels[row].index;
+        let lfo = &mut app.state.session.project.get_mut().automation_mut(ch).unwrap().lfo;
+        lfo.switch = -1;
+        lfo.mode = 1;
+        lfo.envelope = vec![
+            os_model::clip_lfo::envelope_point(0.0, 0.25),
+            os_model::clip_lfo::envelope_point(1.0, 0.75),
+            os_model::clip_lfo::envelope_point(2.0, 0.5),
+        ];
+        let placed = Clip::new(0, 192, 0, ClipSource::Channel(ch));
+        arr_mut(&mut app.state.session).clips.extend([
+            placed, Clip::new(0, 288, 1, ClipSource::Pattern(1)),
+        ]);
+        let measure = |p: &os_model::Project, from| {
+            let mut e = os_engine::Engine::new(p, &mut os_engine::SampleLibrary::default(), 48_000, os_engine::PlayMode::Song);
+            if from != 0 {
+                e.seek_tick(from);
+            }
+            (from..200).map(|_| {
+                let (_, _, frame, _, length) = e.next_tick().unwrap();
+                (frame, length, e.tempo())
+            }).collect::<Vec<_>>()
+        };
+        let before = measure(&app.state.session.project, 0);
+        assert_ne!(before[12].2, before[38].2);
+
+        app.state.z = vec![Win::Playlist];
+        app.state.playlist_bar_w = 384.0;
+        app.state.playlist.snap = EditorSnap::Grid(Snap::None);
+        let mut canvas = os_ui::Canvas::new(1920, 1080, 1.0).unwrap();
+        app.paint(&mut canvas, None);
+        app.act(Action::PlTool(PlTool::Slice));
+        let g = PGeom::new(&app.state, app.pl_grid().unwrap());
+        app.mouse_move(g.x_of(38.0), g.body(&placed).cy());
+        app.mouse_down();
+        assert!(matches!(app.drag, Some(Drag::Pl(PlDrag::Slice { .. }))));
+        app.mouse_up();
+
+        let after = measure(&app.state.session.project, 0);
+        assert_eq!(after[38], before[38], "the split point must keep the LFO phase and envelope");
+        assert_eq!(after, before);
+        let step = crate::history_ui::undo(&mut app.state);
+        assert_eq!(step.as_deref(), Some(ARRANGER_EDIT));
+        assert_eq!(clips(&app.state.session).len(), 2);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(ARRANGER_EDIT));
+        assert_eq!(clips(&app.state.session).len(), 3);
+        let continued = |project: &os_model::Project| {
+            project.arrangements[0].clips.iter().find(|clip| clip.automation_lfo_ticks != 0)
+                .map(|clip| (clip.id.0, clip.position, clip.automation_lfo_ticks))
+        };
+        let owner = continued(&app.state.session.project).unwrap();
+        assert_eq!((owner.1, owner.2), (38, 38));
+
+        let path = std::env::temp_dir().join(format!("lemon-sliced-lfo-clock-{}.lemon", std::process::id()));
+        assert!(app.save_to_result(path.clone()));
+        app.open(path.clone());
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(continued(&app.state.session.project), Some(owner));
+        assert_eq!(measure(&app.state.session.project, 0), before);
+        for from in [37, 38, 85, 194] {
+            assert_eq!(measure(&app.state.session.project, from), before[from as usize..]);
+        }
+        let mut retimed = app.state.session.project.clone();
+        retimed.set_ppq(192);
+        assert_eq!(continued(&retimed), Some((owner.0, 76, 76)));
+
+        let flp = path.with_extension("flp");
+        assert!(app.save_to_result(flp.clone()));
+        assert!(app.state.message.as_deref().is_some_and(|m| m.contains("automation LFO continuation")));
+        app.open(flp.clone());
+        std::fs::remove_file(flp).unwrap();
+        assert!(continued(&app.state.session.project).is_none());
+    }
+
+    #[test]
     fn dragging_the_final_point_stretches_its_whole_placement_and_keeps_other_trims() {
         let mut app = app();
         let end = AutoPoint { mode: AutoMode::Hold, ..AutoPoint::new(1.0, 0.75) };

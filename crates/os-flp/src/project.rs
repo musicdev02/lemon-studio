@@ -1559,6 +1559,7 @@ fn decode_clip(r: &[u8]) -> Clip {
         muted: r[19] & CLIP_MUTED != 0,
         window,
         timeline_length: None,
+        automation_lfo_ticks: 0,
         recording: None,
         raw,
     }

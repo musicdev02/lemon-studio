@@ -974,6 +974,8 @@ pub struct ClipIn {
     /// Set by a generated audio edit carrying an exact measured musical span.
     #[serde(skip)]
     timeline_length: Option<u32>,
+    #[serde(skip)]
+    automation_lfo_ticks: Option<u32>,
 }
 
 impl ClipIn {
@@ -995,6 +997,7 @@ impl ClipIn {
             id: (c.id.0 != 0).then_some(c.id.0),
             recording: c.recording,
             timeline_length: c.timeline_length.filter(|&len| c.id.is_none() && (c.window.is_none() || len == c.length)),
+            automation_lfo_ticks: Some(c.automation_lfo_ticks),
         }
     }
 
@@ -1030,6 +1033,12 @@ impl ClipIn {
         let mut c = was.copied().unwrap_or_else(|| Clip::new(self.position, self.length, self.track - 1, source));
         if c.source != source {
             c.recording = None;
+            c.automation_lfo_ticks = 0;
+        }
+        if let Some(ticks) = self.automation_lfo_ticks
+            && (ticks == 0 || matches!(source, ClipSource::Channel(ch) if p.automation(ch).is_some()))
+        {
+            c.automation_lfo_ticks = ticks;
         }
         if self.recording.is_some() {
             c.recording = self.recording;

@@ -867,6 +867,8 @@ struct AutoClip {
     walk: Option<(os_model::curve::Walk, u64)>,
     /// The clip's range (its channel's two level knobs) and its LFO (spec: audio/automation.md "Range", "The LFO").
     out: os_model::clip_lfo::ClipOut,
+    /// Elapsed ticks in the LFO when this placement begins.
+    lfo_start: u64,
     /// The walk along the LFO's own envelope.
     env: os_model::clip_lfo::EnvWalk,
 }
@@ -901,9 +903,9 @@ impl AutoClip {
             taken += 1;
         }
         self.walk = Some((walk, taken));
-        // The LFO's phase starts with the clip, and its envelope is walked from the clip's start.
-        let env = self.out.envelope(&mut self.env, steps, ppq);
-        Some(os_model::clip_lfo::handed_on(self.out.out(walk.value(points), steps, env)))
+        let elapsed = self.lfo_start + steps;
+        let env = self.out.envelope(&mut self.env, elapsed, ppq);
+        Some(os_model::clip_lfo::handed_on(self.out.out(walk.value(points), elapsed, env)))
     }
 }
 
@@ -1894,6 +1896,7 @@ impl Engine {
                     targets,
                     walk: None,
                     out: os_model::clip_lfo::ClipOut::new(&a.lfo, pan, volume, ppq),
+                    lfo_start: u64::from(c.automation_lfo_ticks),
                     env: None,
                 });
             }
@@ -3012,8 +3015,9 @@ impl Engine {
             let a = &self.autos[i];
             let steps = a.end - a.start;
             let Some(level) = os_model::curve::value_at(&self.curves[a.curve].points, a.from_beat + steps as f64 * beat) else { continue };
-            let env = a.out.envelope(&mut None, steps, self.ppq);
-            let n = os_model::clip_lfo::handed_on(a.out.out(level as f32, steps, env));
+            let elapsed = a.lfo_start + steps;
+            let env = a.out.envelope(&mut None, elapsed, self.ppq);
+            let n = os_model::clip_lfo::handed_on(a.out.out(level as f32, elapsed, env));
             if t == Target::Tempo {
                 self.auto_tempo(self.curves[a.curve].tempo_range, n);
             } else if param_auto::is_param(t) && !self.is_surface_target(t) {
