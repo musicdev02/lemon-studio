@@ -59,13 +59,13 @@ pub fn controller_outputs(plugin: &SlotPlugin) -> &'static [&'static str] {
     }
 }
 
-pub fn slot_outputs(plugin: &SlotPlugin) -> Vec<Cow<'static, str>> {
+pub fn slot_outputs(plugin: &SlotPlugin) -> Vec<(u16, Cow<'static, str>)> {
     if plugin.name == control_surface::NAME {
-        return Surface::from_state(&plugin.state).into_iter()
-            .flat_map(|surface| surface.0.map(|control| Cow::Owned(control.name)))
-            .collect();
+        return Surface::from_state(&plugin.state).map_or_else(Vec::new, |surface| {
+            surface.controls().iter().map(|control| (control.id, Cow::Owned(control.name.clone()))).collect()
+        });
     }
-    controller_outputs(plugin).iter().map(|&name| Cow::Borrowed(name)).collect()
+    controller_outputs(plugin).iter().enumerate().map(|(i, &name)| (i as u16, Cow::Borrowed(name))).collect()
 }
 
 pub fn controller_output(p: &Project, source: ControllerSource) -> Option<Cow<'static, str>> {
@@ -73,7 +73,22 @@ pub fn controller_output(p: &Project, source: ControllerSource) -> Option<Cow<'s
         return None;
     }
     let plugin = p.mixer.iter().find(|m| m.index == source.track)?.slots.get(usize::from(source.slot))?.as_ref()?;
-    slot_outputs(plugin).into_iter().nth(usize::from(source.output))
+    slot_outputs(plugin).into_iter().find_map(|(id, name)| (id == source.output).then_some(name))
+}
+
+/// A Control Surface's display-order edits; each existing controller is addressed by its stable output ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum SurfaceLayout {
+    Insert { after: Option<u16> },
+    Move { output: u16, earlier: bool },
+    Remove { output: u16 },
+}
+
+pub fn surface_output_links(p: &Project, owner: u32, output: u16) -> usize {
+    let Some((track, slot)) = surface_slot(p, owner) else { return 0 };
+    let place = (p.mixer[track].index, slot as u8);
+    p.controller_links.iter().filter(|link| link.source_slot() == Some(place) && link.output() == output).count()
 }
 
 /// A native surface follows its slot ID through normal mixer graph edits.

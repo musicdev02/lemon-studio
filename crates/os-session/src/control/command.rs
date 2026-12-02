@@ -538,6 +538,8 @@ pub enum Command {
         #[serde(default)]
         level: Option<u16>,
     },
+    /// Change a surface's layout without renumbering its outputs. Removing a control also disconnects its routes.
+    EditSurfaceLayout { owner: u32, edit: crate::edit::automation::SurfaceLayout },
     /// A new arrangement after the others, a copy of arrangement `copy` when given, else empty; named `name`, else
     /// "Arrangement N" (a copy: "<name> #2"). The result names its id.
     AddArrangement {
@@ -1598,6 +1600,14 @@ impl Command {
             Command::SetAutomationTargets { .. } => "Automation clip targets",
             Command::SetControllerLink { .. } => "Internal controller link",
             Command::SetSurfaceControl { .. } => "Edit surface control",
+            Command::EditSurfaceLayout { edit, .. } => {
+                use crate::edit::automation::SurfaceLayout;
+                match edit {
+                    SurfaceLayout::Insert { .. } => "Add surface control",
+                    SurfaceLayout::Move { .. } => "Move surface control",
+                    SurfaceLayout::Remove { .. } => "Remove surface control",
+                }
+            }
             Command::DeleteArrangement { .. } => "Delete arrangement",
             Command::SetArrangement { .. } => "Arrangement name",
             Command::MoveContent { .. } => crate::edit::playlist::ARRANGER_EDIT,
@@ -1772,6 +1782,10 @@ impl Command {
             Command::SetSurfaceControl { owner, .. } => {
                 let (track, _) = crate::edit::automation::surface_slot(p, *owner).ok_or("the Control Surface slot is gone")?;
                 Taken::Track(Box::new(p.mixer[track].clone()))
+            }
+            Command::EditSurfaceLayout { owner, .. } => {
+                let (track, _) = crate::edit::automation::surface_slot(p, *owner).ok_or("the Control Surface slot is gone")?;
+                Taken::EffectTrack(Box::new(p.mixer[track].clone()), p.controller_links.clone())
             }
             // A wrap moves plugins and what names them across the project.
             Command::WrapEffects { .. } | Command::WrapInstrument { .. } => Taken::Project(Box::new(Side::of(s))),
@@ -3203,7 +3217,7 @@ impl Command {
                 let (track, slot) = crate::edit::automation::surface_slot(&s.project, owner).ok_or("the Control Surface slot is gone")?;
                 let effect = s.project.mixer[track].slots[slot].as_ref().unwrap();
                 let mut surface = Surface::from_state(&effect.state).ok_or("unsupported Control Surface state")?;
-                let control = surface.0.get_mut(output).ok_or("no such surface control")?;
+                let control = surface.get_mut(output).ok_or("no such surface control")?;
                 if let Some(name) = name {
                     let name = name.trim();
                     if !valid_name(name) {
@@ -3223,6 +3237,34 @@ impl Command {
                     s.touched.repaint = true;
                 }
                 none
+            }
+            Command::EditSurfaceLayout { owner, edit } => {
+                use crate::edit::automation::{surface_slot, SurfaceLayout};
+                use os_engine::effects::control_surface::Surface;
+
+                let (track, slot) = surface_slot(&s.project, owner).ok_or("the Control Surface slot is gone")?;
+                let effect = s.project.mixer[track].slots[slot].as_ref().unwrap();
+                let mut surface = Surface::from_state(&effect.state).ok_or("unsupported Control Surface state")?;
+                let mut disconnected = 0;
+                let output = match edit {
+                    SurfaceLayout::Insert { after } => Some(surface.insert(after)?),
+                    SurfaceLayout::Move { output, earlier } => {
+                        surface.move_control(output, earlier)?;
+                        Some(output)
+                    }
+                    SurfaceLayout::Remove { output } => {
+                        surface.remove(output)?;
+                        let place = (s.project.mixer[track].index, slot as u8);
+                        let links = &mut s.project.get_mut().controller_links;
+                        let before = links.len();
+                        links.retain(|link| link.source_slot() != Some(place) || link.output() != output);
+                        disconnected = before - links.len();
+                        None
+                    }
+                };
+                s.project.get_mut().mixer[track].slots[slot].as_mut().unwrap().state = surface.state();
+                s.touched.repaint = true;
+                Ok(serde_json::json!({"output": output, "disconnected": disconnected}))
             }
             Command::AddArrangement { name, copy } => {
                 let n = s.project.arrangements.iter().map(|a| a.number + 1).max().unwrap_or(0);

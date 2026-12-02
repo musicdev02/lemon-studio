@@ -51,13 +51,23 @@ const CLIP_CHANNEL: u8 = 1;
 /// The features a project can use that a Lemon Studio without them cannot play: one is named here when it is added,
 /// and [`used`] names it for a project that uses it. A build that opens a file naming one it does not know says so
 /// (`unknown_features`).
-pub const FEATURES: &[&str] = &["Control Surface"];
+const CONTROL_SURFACE: &str = "Control Surface";
+const CONTROL_SURFACE_LAYOUT: &str = "Control Surface layout";
+pub const FEATURES: &[&str] = &[CONTROL_SURFACE, CONTROL_SURFACE_LAYOUT];
 
 /// The features of [`FEATURES`] that `s` uses.
 fn used(s: &crate::session::Session) -> Vec<&'static str> {
-    let has_surface = s.project.mixer.iter().flat_map(|track| track.slots.iter().flatten())
-        .any(|slot| slot.name == os_engine::effects::control_surface::NAME);
-    has_surface.then_some("Control Surface").into_iter().collect()
+    use os_engine::effects::control_surface::{self, has_dynamic_layout};
+
+    let surfaces = || s.project.mixer.iter().flat_map(|track| track.slots.iter().flatten()).filter(|s| s.name == control_surface::NAME);
+    let mut features = Vec::new();
+    if surfaces().next().is_some() {
+        features.push(CONTROL_SURFACE);
+    }
+    if surfaces().any(|s| has_dynamic_layout(&s.state)) {
+        features.push(CONTROL_SURFACE_LAYOUT);
+    }
+    features
 }
 
 /// The features `file` names that this version does not know: the parts of the project it does not play.

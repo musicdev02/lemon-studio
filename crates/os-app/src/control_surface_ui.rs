@@ -6,7 +6,7 @@ use os_engine::effects::control_surface::{self, Surface};
 
 use crate::app::{App, Drag, State, Win};
 use crate::control::command::Command;
-use crate::edit::automation::surface_slot;
+use crate::edit::automation::{surface_slot, surface_output_links, SurfaceLayout};
 use crate::mixer::MCmd;
 use crate::playlist::{Cmd, EditTarget, PItem, Popup};
 
@@ -20,6 +20,7 @@ pub enum Field {
 pub enum Act {
     Level(u32, usize),
     Menu(u32, usize),
+    Add(u32),
 }
 
 #[derive(Default)]
@@ -63,54 +64,101 @@ pub fn open(s: &mut State, slot: u8) -> bool {
     }
     crate::control_ui::settle_ids(s);
     let owner = crate::control::command::key_owner(&s.session, crate::plugins::fx_key(track, slot)).unwrap_or(0);
-    if read(s, owner).is_none() {
+    let Some(surface) = read(s, owner) else {
         s.message = Some("Unsupported Control Surface state".into());
         return true;
-    }
+    };
     if !s.control_surface.placed {
         let work = s.work_rect();
-        let (w, h) = crate::views::control_surface::SIZE;
+        let (w, h) = crate::views::control_surface::size(surface.controls().len());
         s.control_surface.pos = ((work.cx() - w / 2.0).max(work.x).round(), (work.cy() - h / 2.0).max(work.y).round());
         s.control_surface.placed = true;
     }
     if s.control_surface.owner != owner {
-        s.control_surface.focus = 0;
+        s.control_surface.focus = surface.controls().first().map_or(0, |c| usize::from(c.id));
     }
     s.control_surface.owner = owner;
     s.raise(Win::ControlSurface);
     true
 }
 
-fn current(s: &State, owner: u32, output: usize) -> bool {
-    s.shown(Win::ControlSurface) && s.control_surface.owner == owner && output < control_surface::COUNT
+fn current(s: &State, owner: u32) -> bool {
+    s.shown(Win::ControlSurface) && s.control_surface.owner == owner
+}
+
+pub fn focused_row(s: &State, surface: &Surface) -> Option<usize> {
+    surface.row(s.control_surface.focus).or_else(|| (!surface.controls().is_empty()).then_some(0))
 }
 
 fn menu(s: &mut State, owner: u32, output: usize, (x, y): (f32, f32)) {
-    if !current(s, owner, output) {
-        return;
-    }
+    let Some(surface) = read(s, owner).filter(|_| current(s, owner)) else { return };
+    let Some(row) = surface.row(output) else { return };
     s.control_surface.focus = output;
     s.raise(Win::ControlSurface);
     let edit = |field| Cmd::Mixer(MCmd::EditSurfaceControl(owner, output, field));
+    let layout = |edit| Cmd::Mixer(MCmd::EditSurfaceLayout(owner, edit));
+    let output = surface.controls()[row].id;
+    let links = surface_output_links(&s.session.project, owner, output);
+    let remove = match links {
+        0 => "Remove control".into(),
+        1 => "Remove control and disconnect 1 link".into(),
+        n => format!("Remove control and disconnect {n} links"),
+    };
+    let mut up = PItem::new("Move up", layout(SurfaceLayout::Move { output, earlier: true }));
+    up.enabled = row > 0;
+    let mut down = PItem::new("Move down", layout(SurfaceLayout::Move { output, earlier: false }));
+    down.enabled = row + 1 < surface.controls().len();
     let items = vec![
         PItem::new("Set value...", edit(Field::Level)),
         PItem::new("Rename...", edit(Field::Name)).key("F2"),
+        PItem::sep(),
+        up,
+        down,
+        PItem::new(remove, layout(SurfaceLayout::Remove { output })),
     ];
     s.playlist.popup = Some(Popup { x, y, items, sub: None, scroll: [0; 2] });
 }
 
 pub fn context(s: &mut State, act: Act, at: (f32, f32)) {
-    let (Act::Level(owner, output) | Act::Menu(owner, output)) = act;
-    menu(s, owner, output, at);
+    if let Act::Level(owner, output) | Act::Menu(owner, output) = act {
+        menu(s, owner, output, at);
+    }
+}
+
+pub fn layout(s: &mut State, owner: u32, edit: SurfaceLayout) -> Option<String> {
+    if !current(s, owner) {
+        return None;
+    }
+    let command = Command::EditSurfaceLayout { owner, edit };
+    match crate::control_ui::command(s, command.name(), None, vec![command]) {
+        Ok(results) => {
+            let result = results.first()?;
+            if let Some(output) = result["output"].as_u64() {
+                s.control_surface.focus = output as usize;
+            }
+            match result["disconnected"].as_u64().unwrap_or(0) {
+                0 => None,
+                1 => Some("Disconnected 1 controller link".into()),
+                n => Some(format!("Disconnected {n} controller links")),
+            }
+        }
+        Err(message) => Some(message),
+    }
+}
+
+fn insert(s: &mut State, owner: u32) {
+    let after = read(s, owner).and_then(|surface| focused_row(s, &surface).map(|row| surface.controls()[row].id));
+    s.message = layout(s, owner, SurfaceLayout::Insert { after });
 }
 
 impl App {
     pub fn surface_act(&mut self, act: Act) {
         match act {
             Act::Menu(owner, output) => menu(&mut self.state, owner, output, self.mouse),
+            Act::Add(owner) => insert(&mut self.state, owner),
             Act::Level(owner, output) => {
                 self.finish_surface_drag();
-                if !current(&self.state, owner, output) {
+                if !current(&self.state, owner) {
                     return;
                 }
                 self.state.control_surface.focus = output;
@@ -123,11 +171,11 @@ impl App {
     }
 
     pub fn surface_drag(&mut self, owner: u32, output: usize, x: f32) {
-        if !current(&self.state, owner, output) {
+        let Some(row) = read(&self.state, owner).filter(|_| current(&self.state, owner)).and_then(|surface| surface.row(output)) else {
             self.finish_surface_drag();
             return;
-        }
-        let track = crate::views::control_surface::slider(&self.state, output);
+        };
+        let track = crate::views::control_surface::slider(&self.state, row);
         let level = (((x - track.x) / track.w).clamp(0.0, 1.0) * 10_000.0).round() as u16;
         if let Err(message) = set_level(&mut self.state, owner, output, level, Some(crate::history::Run::Surface(owner, output))) {
             self.finish_surface_drag();
@@ -146,7 +194,7 @@ impl App {
 
 fn set_level(s: &mut State, owner: u32, output: usize, level: u16, run: Option<crate::history::Run>) -> Result<(), String> {
     let surface = read(s, owner).ok_or("the Control Surface slot is gone")?;
-    let control = surface.0.get(output).ok_or("no such surface control")?;
+    let control = surface.get(output).ok_or("no such surface control")?;
     if level == control.level {
         return Ok(());
     }
@@ -158,34 +206,41 @@ pub fn key(s: &mut State, key: &crate::keys::Key, shift: bool) -> bool {
     use crate::keys::{Key, NamedKey};
 
     let owner = s.control_surface.owner;
-    let output = s.control_surface.focus;
+    if *key == Key::Named(NamedKey::Escape) {
+        s.hide(Win::ControlSurface);
+        return true;
+    }
+    if *key == Key::Named(NamedKey::Insert) {
+        insert(s, owner);
+        return true;
+    }
+    let Some(surface) = read(s, owner) else { return false };
+    let Some(row) = focused_row(s, &surface) else { return false };
+    let control = &surface.controls()[row];
+    let output = usize::from(control.id);
     match key {
         Key::Named(NamedKey::Tab) => {
-            let step = if shift { control_surface::COUNT - 1 } else { 1 };
-            s.control_surface.focus = (output + step) % control_surface::COUNT;
+            let count = surface.controls().len();
+            let next = (row + if shift { count - 1 } else { 1 }) % count;
+            s.control_surface.focus = usize::from(surface.controls()[next].id);
         }
         Key::Named(NamedKey::Enter | NamedKey::F2) => {
-            if read(s, owner).is_some() {
-                let r = crate::views::control_surface::slider(s, output);
-                let field = if *key == Key::Named(NamedKey::F2) { Field::Name } else { Field::Level };
-                edit(s, owner, output, field, (r.x, r.y));
-            }
+            let r = crate::views::control_surface::slider(s, row);
+            let field = if *key == Key::Named(NamedKey::F2) { Field::Name } else { Field::Level };
+            edit(s, owner, output, field, (r.x, r.y));
         }
         Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight) => {
-            if let Some(surface) = read(s, owner) {
-                let step = if *key == Key::Named(NamedKey::ArrowLeft) { -100 } else { 100 };
-                let level = (i32::from(surface.0[output].level) + step).clamp(0, 10_000) as u16;
-                s.message = set_level(s, owner, output, level, None).err();
-            }
+            let step = if *key == Key::Named(NamedKey::ArrowLeft) { -100 } else { 100 };
+            let level = (i32::from(control.level) + step).clamp(0, 10_000) as u16;
+            s.message = set_level(s, owner, output, level, None).err();
         }
-        Key::Named(NamedKey::Escape) => s.hide(Win::ControlSurface),
         _ => return false,
     }
     true
 }
 
 pub fn edit(s: &mut State, owner: u32, output: usize, field: Field, at: (f32, f32)) {
-    if !current(s, owner, output) {
+    if !current(s, owner) || read(s, owner).is_none_or(|surface| surface.get(output).is_none()) {
         return;
     }
     crate::playlist::start_edit(s, EditTarget::SurfaceControl(owner, output, field), at);
@@ -196,7 +251,7 @@ pub fn edit(s: &mut State, owner: u32, output: usize, field: Field, at: (f32, f3
 
 pub fn edit_text(s: &State, owner: u32, output: usize, field: Field) -> String {
     let Some(surface) = read(s, owner) else { return String::new() };
-    let Some(control) = surface.0.get(output) else { return String::new() };
+    let Some(control) = surface.get(output) else { return String::new() };
     match field {
         Field::Name => control.name.clone(),
         Field::Level => format!("{:.2}%", f32::from(control.level) / 100.0),
@@ -319,9 +374,116 @@ mod tests {
         opened.unwrap();
         assert!(crate::lemon_state::unknown_features(reopened.state.session.file.as_ref().unwrap()).is_empty());
         let surface = read(&reopened.state, owner).unwrap();
-        assert_eq!((&*surface.0[2].name, surface.0[2].level), ("Motion", 7500));
+        let control = surface.get(2).unwrap();
+        assert_eq!((&*control.name, control.level), ("Motion", 7500));
         let link = &reopened.state.session.project.controller_links[0];
         assert_eq!((link.source_slot(), link.output(), link.target()), (Some((2, 0)), 2, TEMPO));
         assert_eq!(tempo(&reopened), 394.0);
     }
+    #[test]
+    fn authoring_a_legacy_surface_keeps_link_ids_and_undo_restores_deleted_routes() {
+        use os_model::{target::MAIN_VOLUME, ControllerLink};
+        use crate::edit::automation::ControllerSource;
+
+        let mut app = App::new(None);
+        app.state.session.project = crate::locked::Locked::new(test_project());
+        app.state.selected_mixer = 2;
+        app.act(Action::Mix(MHit::Options));
+        let index = app.state.playlist.popup.as_ref().unwrap().items.iter()
+            .position(|item| item.label == "Add Control Surface").unwrap();
+        app.act(Action::PlPopup(index));
+        let owner = app.state.control_surface.owner;
+        accept(&mut app.state, owner, 1, Field::Name, "Speed").unwrap();
+        accept(&mut app.state, owner, 1, Field::Level, "25%").unwrap();
+        let source = |output| ControllerSource { track: 2, slot: 0, output };
+        let link = |target, output| Command::SetControllerLink { target, source: Some(source(output)) };
+        crate::control_ui::command(&mut app.state, "Internal controller links", None, vec![link(TEMPO, 1), link(MAIN_VOLUME, 2)]).unwrap();
+        let mut opaque = ControllerLink::new(0x1234, 1, 0xdead_beef);
+        opaque.bytes[5] = 0x9e;
+        app.state.session.project.get_mut().controller_links.push(opaque);
+        let saved = |app: &App| app.state.session.project.mixer[2].slots[0].as_ref().unwrap().state.clone();
+        let ids = |app: &App| read(&app.state, owner).unwrap().controls().iter().map(|c| c.id).collect::<Vec<_>>();
+        let click_menu = |app: &mut App, output, label: &str| {
+            app.act(Action::ControlSurface(Act::Menu(owner, output)));
+            let popup = app.state.playlist.popup.as_ref().unwrap();
+            let i = popup.items.iter().position(|item| item.label == label && item.enabled).unwrap();
+            app.act(Action::PlPopup(i));
+        };
+        let tempo = |app: &App| {
+            let p = &app.state.session.project;
+            let mut e = os_engine::Engine::new(p, &mut os_engine::SampleLibrary::new(None), 44100, os_engine::PlayMode::Song);
+            e.set_looping(true);
+            e.process(&mut [0.0; 512]);
+            e.tempo()
+        };
+
+        let legacy_bytes = saved(&app);
+        let original_links = app.state.session.project.controller_links.clone();
+        assert!(!control_surface::has_dynamic_layout(&legacy_bytes));
+        click_menu(&mut app, 1, "Move up");
+        let moved_bytes = saved(&app);
+        assert!(control_surface::has_dynamic_layout(&moved_bytes));
+        assert_eq!(ids(&app), [1, 0, 2, 3]);
+        assert_eq!(app.state.session.project.controller_links, original_links);
+        assert_eq!(tempo(&app), 138.0);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Move surface control"));
+        assert_eq!(saved(&app), legacy_bytes);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some("Move surface control"));
+        assert_eq!(saved(&app), moved_bytes);
+
+        let mut canvas = os_ui::Canvas::new(1920, 1080, 1.0).unwrap();
+        app.paint(&mut canvas, None);
+        let add = app.hits.iter().find(|h| h.action == Action::ControlSurface(Act::Add(owner))).unwrap().rect;
+        app.mouse_move(add.cx(), add.cy());
+        app.mouse_down();
+        app.mouse_up();
+        assert_eq!(ids(&app), [1, 4, 0, 2, 3]);
+        let before_remove = saved(&app);
+        click_menu(&mut app, 1, "Remove control and disconnect 1 link");
+        let after_remove = saved(&app);
+        assert_eq!(ids(&app), [4, 0, 2, 3]);
+        let remaining = original_links[1..].to_vec();
+        assert_eq!(app.state.session.project.controller_links, remaining);
+        assert_eq!(tempo(&app), 130.0);
+
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Remove surface control"));
+        assert_eq!(saved(&app), before_remove);
+        assert_eq!(app.state.session.project.controller_links, original_links);
+        assert_eq!(tempo(&app), 138.0);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some("Remove surface control"));
+        assert_eq!(saved(&app), after_remove);
+        assert_eq!(app.state.session.project.controller_links, remaining);
+
+        app.act(Action::ControlSurface(Act::Add(owner)));
+        assert_eq!(ids(&app), [4, 5, 0, 2, 3]);
+        let choices = crate::automation_ui::controller_items(&app.state, TEMPO);
+        let command = choices[0].children.iter().find(|item| item.label.ends_with("Lemon Control Surface / Control 6")).unwrap().cmd.clone();
+        crate::playlist::run(&mut app, command);
+        assert_eq!(app.state.session.project.controller_links.last().unwrap().output(), 5);
+        let mut sent = app.state.session.project.clone();
+        app.paint(&mut canvas, None);
+        let row = crate::views::control_surface::slider(&app.state, 1);
+        app.mouse_move(row.x, row.cy());
+        app.mouse_down();
+        app.mouse_move(row.x + 0.75 * row.w, row.cy());
+        app.mouse_up();
+        assert_eq!(os_engine::live_edits(&mut sent, &app.state.session.project).unwrap(),
+            [os_engine::LiveEdit::SurfaceLevel(2, 0, owner, 5, 7500)]);
+        assert_eq!(tempo(&app), 394.0);
+        let links = app.state.session.project.controller_links.clone();
+        let want_bytes = saved(&app);
+        let path = std::env::temp_dir().join(format!("lemon-control-surface-layout-{}.lemon", std::process::id()));
+        app.save_to(path.clone());
+        let mut reopened = App::new(None);
+        let opened = crate::project_io::open_headless(&mut reopened.state.session, &path);
+        std::fs::remove_file(&path).unwrap();
+        opened.unwrap();
+        assert_eq!(saved(&reopened), want_bytes);
+        assert_eq!(reopened.state.session.project.controller_links, links);
+        assert_eq!(tempo(&reopened), 394.0);
+        assert!(crate::edit::automation::controller_output(&reopened.state.session.project, source(1)).is_none());
+        assert_eq!(crate::edit::automation::controller_output(&reopened.state.session.project, source(2)).as_deref(), Some("Control 3"));
+        assert_eq!(crate::edit::automation::controller_output(&reopened.state.session.project, source(5)).as_deref(), Some("Control 6"));
+    }
+
 }

@@ -318,6 +318,7 @@ fn op_name(c: &Command) -> &'static str {
         Command::SetAutomationTargets { .. } => "set_automation_targets",
         Command::SetControllerLink { .. } => "set_controller_link",
         Command::SetSurfaceControl { .. } => "set_surface_control",
+        Command::EditSurfaceLayout { .. } => "edit_surface_layout",
         Command::AddArrangement { .. } => "add_arrangement",
         Command::DeleteArrangement { .. } => "delete_arrangement",
         Command::SetArrangement { .. } => "set_arrangement",

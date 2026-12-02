@@ -69,8 +69,8 @@ pub fn controller_items(s: &State, target: u32) -> Vec<PItem> {
                 }
                 let name = crate::edit::mixer::slot_name(&s.session, track.index, slot as u8).unwrap_or_else(|| effect.name.clone());
                 let track_name = crate::edit::mixer::name(&s.session, track.index);
-                for (output, label) in outputs.iter().enumerate() {
-                    let source = ControllerSource { track: track.index, slot: slot as u8, output: output as u16 };
+                for (output, label) in outputs {
+                    let source = ControllerSource { track: track.index, slot: slot as u8, output };
                     let label = format!("{track_name} / Slot {} / {name} / {label}", slot + 1);
                     let item = PItem::new(label, Cmd::Automation(CmdLink::Controller { target, source: Some(source) }));
                     items.push(item.mark(Mark::Radio(selected == Some(source))));

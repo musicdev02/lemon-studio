@@ -10,11 +10,18 @@ use crate::app::{Action, State, Ui, Win};
 use crate::control_surface_ui::{self, Act};
 use crate::icons::{self, Icon};
 
-pub const SIZE: (f32, f32) = (390.0, 192.0);
+const ROW_HEIGHT: f32 = 36.0;
+
+pub fn size(count: usize) -> (f32, f32) {
+    (390.0, 75.0 + count.max(1) as f32 * ROW_HEIGHT)
+}
 
 pub fn rect(s: &State) -> Rect {
     let (x, y) = s.control_surface.pos;
-    Rect::new(x, y, SIZE.0, SIZE.1)
+    let count = control_surface_ui::read(s, s.control_surface.owner).map_or(0, |surface| surface.controls().len());
+    let (w, h) = size(count);
+    let work = s.work_rect();
+    Rect::new(x.min((work.right() - w).max(work.x)), y.min((work.bottom() - h).max(work.y)), w, h)
 }
 
 pub fn bounds(s: &State) -> Rect {
@@ -22,7 +29,7 @@ pub fn bounds(s: &State) -> Rect {
 }
 
 fn row(window: Rect, output: usize) -> Rect {
-    Rect::new(window.x + 8.0, window.y + 35.0 + output as f32 * 36.0, window.w - 16.0, 34.0)
+    Rect::new(window.x + 8.0, window.y + 35.0 + output as f32 * ROW_HEIGHT, window.w - 16.0, 34.0)
 }
 
 pub fn slider(s: &State, output: usize) -> Rect {
@@ -49,27 +56,41 @@ pub fn paint(ui: &mut Ui, s: &State) {
     };
     let label = Font::new(14);
     let y_of = |r: Rect, lh: f32| (r.cy() - lh / 2.0).round();
-    for (output, control) in surface.0.iter().enumerate() {
-        let row = row(win, output);
-        let track = slider(s, output);
-        let selected = s.control_surface.focus == output && s.in_front(Win::ControlSurface);
+    let focus = control_surface_ui::focused_row(s, &surface);
+    if surface.controls().is_empty() {
+        ui.c.text(label, win.x + 15.0, win.y + 45.0, t.text_dim, "No controls");
+    }
+    for (index, control) in surface.controls().iter().enumerate() {
+        let row = row(win, index);
+        let track = slider(s, index);
+        let output = usize::from(control.id);
+        let selected = focus == Some(index) && s.in_front(Win::ControlSurface);
         if selected {
             ui.c.stroke_rrect(row, 5.0, 1.0, t.glyph);
         }
         let y = y_of(row, ui.c.line_height(label));
         ui.c.text_clip(label, row.x + 7.0, y, 108.0, t.text, &control.name);
         let act = Action::ControlSurface(Act::Level(owner, output));
-        let hint = format!("{}: drag to adjust. Right-click for Set value and Rename.", control.name);
+        let hint = format!("{}: drag to adjust. Right-click for value and layout options.", control.name);
         let hover = ui.hit(track.outset(6.0), act.clone(), hint);
         let state = kit::State::new(hover, ui.down(track.outset(6.0), &act), false);
         inst::hslider(ui.c, t, track.x - 6.0, track.right() + 6.0, track.cy(), f32::from(control.level) / 10_000.0, state);
         let value = Rect::new(track.right() + 15.0, row.y + 3.0, row.right() - track.right() - 20.0, row.h - 6.0);
         let menu = Action::ControlSurface(Act::Menu(owner, output));
-        let hover = ui.hit(value, menu.clone(), "Set the exact value or rename this control");
+        let hover = ui.hit(value, menu.clone(), "Value and layout options");
         let state = kit::State::new(hover, ui.down(value, &menu), false);
         kit::button(ui.c, t, value, state);
         let text = format!("{:.2}%", f32::from(control.level) / 100.0);
         let x = value.cx() - ui.c.text_width(label, &text) / 2.0;
         ui.c.text(label, x.round(), y, t.text, &text);
     }
+    let add = Rect::new(win.x + 14.0, win.bottom() - 34.0, 110.0, 24.0);
+    let action = Action::ControlSurface(Act::Add(owner));
+    let enabled = surface.can_insert();
+    let hover = enabled && ui.hit(add, action.clone(), "Insert a new control after the selected one");
+    let state = kit::State::new(hover, enabled && ui.down(add, &action), false);
+    kit::button(ui.c, t, add, state);
+    let ink = if enabled { t.text } else { t.text_faint };
+    let y = y_of(add, ui.c.line_height(label));
+    ui.c.text(label, add.x + 10.0, y, ink, "Add control");
 }
