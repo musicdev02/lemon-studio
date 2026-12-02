@@ -1934,7 +1934,7 @@ impl App {
         self.file_dialog(dlg);
     }
 
-    fn go_on_if_saved(&mut self, n: crate::dialog::Next, saved: bool) {
+    pub(crate) fn go_on_if_saved(&mut self, n: crate::dialog::Next, saved: bool) {
         if saved && !self.unsaved() { self.go_on(n) } else { self.held_back(n) }
     }
 
@@ -2001,7 +2001,11 @@ impl App {
     }
 
     fn save_to_result(&mut self, target: PathBuf) -> bool {
-        if let Some(bytes) = self.write_project(target, &mut |_| {}) {
+        self.save_to_with(target, &mut |_| {})
+    }
+
+    pub(crate) fn save_to_with(&mut self, target: PathBuf, edit: &mut dyn FnMut(&mut os_model::Project)) -> bool {
+        if let Some(bytes) = self.write_project(target, edit) {
             self.size_notice(bytes);
             return true;
         }

@@ -402,24 +402,65 @@ impl App {
         prefs::set_text(FILES_KEY, FILES[usize::from(f.files).min(FILES.len() - 1)]);
         let dir = f.folder();
         if let Err(e) = std::fs::create_dir_all(&dir) {
-            self.tell(Kind::Error, f.title(), spans(&["", &dir.display().to_string(), &format!(" could not be made: {e}")]));
-            return self.dialog_done(Then::SaveProject(f.next), Reply::File(None));
+            let problem = format!("{} could not be made: {e}", dir.display());
+            return self.reopen_failed_save_form(f, &problem);
         }
-        // One undo step when the text changed.
+        self.save_prepared_form(f, &dir);
+    }
+
+    /// Stage form choices against the copy being written. Samplers, the undo history, and the live project only
+    /// adopt those choices once its native file is on disk.
+    fn save_prepared_form(&mut self, f: SaveForm, dir: &Path) {
+        use crate::data_folder_ui::{self, SampleCopies};
         use crate::views::settings::InfoField;
-        let fields: Vec<_> = [InfoField::Title, InfoField::Author, InfoField::Url, InfoField::Genre].into_iter().zip(&f.info).map(|(k, field)| (k, field.text.trim())).collect();
+
+        let copies = if f.copy { SampleCopies::prepare(&self.state, dir) } else { SampleCopies::default() };
+        let values = f.info.each_ref().map(|field| field.text.trim());
+        let folder = df::folder_text(dir);
+        let bar = (f.num, 16 / f.den.max(1));
+        let timing = f.new.then_some((f.ppq, bar));
+        let mut apply = |project: &mut os_model::Project| {
+            let info = &mut project.info;
+            for (field, value) in [&mut info.title, &mut info.author, &mut info.url, &mut info.genre].into_iter().zip(values) {
+                if field.as_deref().unwrap_or("") != value {
+                    *field = (!value.is_empty()).then(|| value.to_string());
+                }
+            }
+            if let Some((ppq, bar)) = timing {
+                project.set_ppq(ppq);
+                if project.bar() != bar {
+                    project.bar = Some(bar);
+                }
+            }
+            project.data_folder.get_or_insert_with(DataFolder::default).folder = folder.clone();
+            copies.write_paths(project);
+        };
+        if !self.save_to_with(f.file(), &mut apply) {
+            let problem = self.state.message.clone().unwrap_or_else(|| "Could not save the project".into());
+            return self.reopen_failed_save_form(f, &problem);
+        }
+
+        let fields = [InfoField::Title, InfoField::Author, InfoField::Url, InfoField::Genre].into_iter().zip(values).collect::<Vec<_>>();
         crate::project_info_ui::set_info(&mut self.state, &fields);
-        if f.new {
-            self.set_timebase(f.ppq);
-            self.set_bar(f.num, 16 / f.den.max(1));
+        if let Some((ppq, (beats, steps))) = timing {
+            self.set_timebase(ppq);
+            self.set_bar(beats, steps);
         }
-        if f.copy {
-            self.state.message = Some(self.copy_used_samples_to(&dir));
+        copies.adopt(&mut self.state);
+        data_folder_ui::put(&mut self.state, None, Some(folder.clone()));
+        data_folder_ui::reread(&self.state);
+        // The common writer marked the committed pattern as saved. Update just the staged fields in that baseline
+        // so any live piano preview remains outside the saved project.
+        apply(&mut self.state.session.saved.0);
+        if let Some(next) = f.next {
+            self.go_on_if_saved(next, true);
         }
-        crate::data_folder_ui::put(&mut self.state, None, Some(df::folder_text(&dir)));
-        let file = f.file();
-        self.dialog_done(Then::SaveProject(f.next), Reply::File(Some(file)));
-        crate::data_folder_ui::reread(&self.state);
+    }
+
+    fn reopen_failed_save_form(&mut self, f: SaveForm, problem: &str) {
+        let title = f.title();
+        self.show_form(Body::Project(Form::Save(Box::new(f))));
+        self.tell(Kind::Error, title, spans(&[problem]));
     }
 }
 
@@ -562,6 +603,64 @@ mod tests {
         done(&dir);
     }
 
+    #[test]
+    fn a_late_first_save_error_keeps_the_form_and_live_project_for_retry() {
+        use crate::views::settings::InfoField;
+        let dir = scratch("late-error");
+        let source = dir.join("Take.wav");
+        let bytes = crate::missing_ui::tests::wav(441);
+        std::fs::write(&source, &bytes).unwrap();
+        let mut app = App::new(None);
+        app.state.session.project.get_mut().channels[0].sample_path = Some(source.to_string_lossy().into_owned());
+        crate::project_info_ui::set_info(&mut app.state, &[(InfoField::Title, "Unsaved draft")]);
+        let before = app.state.session.project.clone();
+        let history = (app.state.session.history.steps.len(), app.state.session.history.done);
+        let dirty = (app.unsaved(), app.state.session.dirty);
+        let saved = app.state.session.saved.clone();
+        let mut file = os_flp::project::create(&app.state.session.project).unwrap();
+        file.chunks.push(file.chunks[0].clone());
+        app.state.session.file = Some(file.clone());
+
+        app.open_save_form(None);
+        type_text(&mut app, "First");
+        click(&mut app, FHit::Check(1));
+        click(&mut app, FHit::Fold);
+        click(&mut app, FHit::Field(1));
+        app.dialog_key(&Key::Character("a".into()), true, false);
+        type_text(&mut app, "Title from the form");
+        let inputs = form(&app).unwrap().clone();
+        let target = inputs.file();
+        let copy = inputs.folder().join(df::SAMPLES_DIR).join("Take.wav");
+        click(&mut app, FHit::Main);
+        assert!(app.top_message().is_some_and(|m| m.1.contains("Save failed")));
+        assert_eq!(app.state.session.project, before);
+        assert_eq!(app.state.session.saved, saved);
+        assert_eq!((app.state.session.history.steps.len(), app.state.session.history.done), history);
+        assert_eq!((app.unsaved(), app.state.session.dirty), dirty);
+        assert_eq!(app.state.session.file.as_ref(), Some(&file));
+        assert!(app.state.session.path.is_none());
+        assert!(!target.exists());
+        // Copying did finish before serialization failed. Originals stay in place, and the copy is reusable.
+        assert_eq!(std::fs::read(&copy).unwrap(), bytes);
+        assert_eq!(std::fs::read(&source).unwrap(), bytes);
+        app.dialog_click(DHit::Button(0));
+        assert_eq!(form(&app), Some(&inputs));
+
+        app.state.session.file = None;
+        click(&mut app, FHit::Main);
+        assert!(app.state.dialogs.is_empty());
+        assert_eq!(app.state.session.path.as_ref(), Some(&target));
+        assert!(!app.unsaved());
+        assert_eq!(app.state.session.history.steps.len(), history.0 + 1);
+        assert_eq!(app.state.session.project.info.title.as_deref(), Some("Title from the form"));
+        assert_eq!(app.state.session.project.channels[0].sample_path.as_deref(), copy.to_str());
+        let (_, reopened, _) = crate::project_io::read(&target).unwrap();
+        assert_eq!(reopened.info.title.as_deref(), Some("Title from the form"));
+        assert_eq!(reopened.channels[0].sample_path.as_deref(), copy.to_str());
+        assert_eq!(std::fs::read(&source).unwrap(), bytes);
+        done(&dir);
+    }
+
     #[cfg(unix)]
     #[test]
     fn save_form_refuses_a_dangling_destination_link_before_copying_media() {
@@ -663,6 +762,8 @@ mod tests {
         let file = dir.join("Projects").join("Project_1").join("Project_1.lemon");
         assert_eq!(app.state.session.path, Some(file.clone()));
         assert!(!app.unsaved());
+        let (_, saved, _) = crate::project_io::read(&file).unwrap();
+        assert_eq!((saved.ppq, saved.bar()), (192, (3, 2)));
         done(&dir);
         prefs::set_choice(&prefs::ASK_DATA_FOLDER, 3);
     }

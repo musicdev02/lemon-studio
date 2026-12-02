@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -81,6 +82,49 @@ pub fn reread(s: &State) {
     s.browser_dirs.borrow_mut().clear();
 }
 
+/// Copies prepared on disk, before choosing whether to adopt their paths in the live project.
+#[derive(Default)]
+pub(crate) struct SampleCopies {
+    entries: Vec<(usize, String, bool)>,
+    failed: usize,
+}
+
+impl SampleCopies {
+    pub(crate) fn prepare(s: &State, dir: &Path) -> Self {
+        let mut copies = Self::default();
+        for (row, channel) in s.session.project.channels.iter().enumerate() {
+            let hosted = s.session.plugins.sampler_path(row);
+            let listed = channel.sample_path.as_deref().filter(|p| !p.is_empty())
+                .map(|p| crate::plugins::resolve_sample(&s.session.settings, p));
+            let Some(src) = hosted.as_ref().filter(|p| !p.is_empty()).or(listed.as_ref()) else { continue };
+            match copy_sample(Path::new(src), dir) {
+                Ok(path) => {
+                    let path = path.to_string_lossy().into_owned();
+                    let reload = hosted.is_some_and(|p| p != path);
+                    copies.entries.push((row, path, reload));
+                }
+                Err(_) => copies.failed += 1,
+            }
+        }
+        copies
+    }
+
+    pub(crate) fn write_paths(&self, project: &mut os_model::Project) {
+        for &(row, ref path, _) in &self.entries {
+            project.channels[row].sample_path = Some(path.clone());
+        }
+    }
+
+    pub(crate) fn adopt(&self, s: &mut State) {
+        for &(row, ref path, reload) in &self.entries {
+            if reload {
+                s.session.plugins.load_sample(row, path);
+            }
+            put_sample_path(s, row, path);
+        }
+    }
+}
+
 impl App {
     /// The Data folder combo was clicked: its three choices under its box (`x`, `y`), the project's marked.
     pub fn data_folder_menu(&mut self, x: f32, y: f32) {
@@ -111,28 +155,13 @@ impl App {
     /// Copies every sample the project uses into `<dir>/Samples`, as `copy_used_samples` does for the data folder (the
     /// Save as and New project forms copy into the folder they make). Returns the message.
     pub fn copy_used_samples_to(&mut self, dir: &Path) -> String {
-        let (mut copied, mut failed) = (0, 0);
-        for row in 0..self.state.session.project.channels.len() {
-            // A hosted Lemon Sampler's own sample is the one it plays; it loads the copy too.
-            let hosted = self.state.session.plugins.sampler_path(row);
-            let listed = self.state.session.project.channels[row].sample_path.as_deref().filter(|p| !p.is_empty()).map(|p| crate::plugins::resolve_sample(&self.state.session.settings, p));
-            let Some(src) = hosted.clone().filter(|p| !p.is_empty()).or(listed) else { continue };
-            match copy_sample(Path::new(&src), dir) {
-                Ok(to) => {
-                    let to = to.to_string_lossy().into_owned();
-                    if hosted.is_some_and(|h| h != to) {
-                        self.state.session.plugins.load_sample(row, &to);
-                    }
-                    put_sample_path(&mut self.state, row, &to);
-                    copied += 1;
-                }
-                Err(_) => failed += 1,
-            }
-        }
+        let copies = SampleCopies::prepare(&self.state, dir);
+        copies.adopt(&mut self.state);
         reread(&self.state);
         self.invalidate();
         let to = dir.join(SAMPLES_DIR);
-        match failed {
+        let copied = copies.entries.len();
+        match copies.failed {
             0 => format!("Copied {copied} samples to {}", to.display()),
             n => format!("Copied {copied} samples to {} ({n} not found or not copied)", to.display()),
         }
