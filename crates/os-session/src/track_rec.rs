@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use os_model::{Clip, ClipSource, Id};
 
-use crate::capture::{CaptureGap, PunchRanges, RecordedTake, Recorder, Ring, TakeStart, TakeTick, TakeTiming, TICK_RING};
+use crate::capture::{CaptureGap, CaptureLoss, PunchRanges, RecordedTake, Recorder, Ring, TakeStart, TakeTick, TakeTiming, TICK_RING};
 use crate::edit::playlist::{self, Brush, TRACKS};
 use crate::record::Opt;
 use crate::session::{Session, View};
@@ -39,15 +39,11 @@ struct TrackRing {
     ring: Ring,
     starts: Ring<TakeStart>,
     timing: Ring<TakeTick>,
-    gaps: Ring<CaptureGap>,
-    /// Consecutive lost frames since the last accepted audio or published gap.
-    pending_gap: AtomicU64,
+    loss: CaptureLoss,
     /// The last tick accepted by the tap (`u64::MAX`: none yet).
     last_tick: AtomicU64,
     /// A producer in flight when Stop closes the tap.
     writing: AtomicBool,
-    /// Frames the ring had no room for.
-    dropped: AtomicU64,
 }
 
 pub(crate) struct Placement {
@@ -83,11 +79,9 @@ impl TrackRing {
             ring: Ring::new(capacity),
             starts: Ring::new(1024),
             timing: Ring::new(TICK_RING),
-            gaps: Ring::new(1024),
-            pending_gap: AtomicU64::new(0),
+            loss: CaptureLoss::new(),
             last_tick: AtomicU64::new(u64::MAX),
             writing: AtomicBool::new(false),
-            dropped: AtomicU64::new(0),
         }
     }
 
@@ -96,7 +90,7 @@ impl TrackRing {
         let last = (last_tick != u64::MAX).then_some(last_tick);
         let region = punches.at(tick);
         let accepted = (self.ring.written() / 2) as u64;
-        let frame = accepted + self.dropped.load(Ordering::Relaxed);
+        let frame = accepted + self.loss.count();
         if punches.starts_take(last, tick, region, looping) {
             let start = TakeStart {
                 frame,
@@ -105,45 +99,29 @@ impl TrackRing {
                 region,
             };
             if self.starts.push_with(1, |_| start) == 0 {
-                self.note_loss((frames.len() / 2) as u64);
+                self.loss.record((frames.len() / 2) as u64);
                 return;
             }
         }
         self.last_tick.store(tick, Ordering::Relaxed);
         self.timing.push_with(1, |_| TakeTick { frame, tick });
-        let pending = self.pending_gap.load(Ordering::Relaxed);
-        if pending != 0 {
-            // Publish a gap before publishing the audio after it. If the marker ring is full, extend the gap.
-            if self.gaps.push_with(1, |_| CaptureGap { before: accepted, frames: pending }) == 0 {
-                self.note_loss((frames.len() / 2) as u64);
-                return;
-            }
-            self.pending_gap.store(0, Ordering::Relaxed);
-        }
-        let went = self.ring.push_with(frames.len(), |k| frames[k]);
+        let went = if self.loss.before_audio(accepted) {
+            self.ring.push_with(frames.len(), |k| frames[k])
+        } else {
+            0
+        };
         if went < frames.len() {
-            self.note_loss(((frames.len() - went) / 2) as u64);
+            self.loss.record(((frames.len() - went) / 2) as u64);
         }
-    }
-
-    fn note_loss(&self, frames: u64) {
-        self.dropped.fetch_add(frames, Ordering::Relaxed);
-        self.pending_gap.fetch_add(frames, Ordering::Relaxed);
     }
 
     fn drain(&self, out: &mut Vec<f32>, starts: &mut Vec<TakeStart>, points: &mut Vec<TakeTick>, gaps: &mut Vec<CaptureGap>, last: bool) -> Option<u64> {
         self.ring.pop_into(out);
         let accepted = (self.ring.consumed() / 2) as u64;
-        while let Some(gap) = self.gaps.pop_if(|gap| gap.before <= accepted) {
-            gaps.push(gap);
-        }
+        self.loss.drain(accepted, gaps, last);
         self.starts.pop_into(starts);
         self.timing.pop_into(points);
         if last {
-            let pending = self.pending_gap.load(Ordering::Relaxed);
-            if pending != 0 {
-                gaps.push(CaptureGap { before: accepted, frames: pending });
-            }
             self.last_tick.load(Ordering::Relaxed).checked_add(1)
         } else {
             None
@@ -338,7 +316,7 @@ fn place(s: &mut Session, r: TrackRec, brush: Option<Brush>) {
     for (i, (t, w)) in r.recs.into_iter().enumerate() {
         let Some(w) = w else { continue };
         let ring = &r.takes.tracks[i];
-        lost += ring.dropped.load(Ordering::Relaxed);
+        lost += ring.loss.count();
         match w.join_takes() {
             Ok(takes) => {
                 for take in takes {
@@ -664,7 +642,7 @@ mod tests {
         track.ring.pop_into(&mut buffered);
         track.push(2, &[0.6; 500], false, &PunchRanges::default());
         track.push(3, &[0.9; 500], false, &PunchRanges::default());
-        assert_eq!(track.dropped.load(Ordering::Relaxed), 500);
+        assert_eq!(track.loss.count(), 500);
         let writer = Recorder::start_from(dir.join("Overloaded.wav"), RATE, 96, move |out, starts, timing, gaps, last| {
             out.append(&mut buffered);
             track.drain(out, starts, timing, gaps, last)
@@ -898,7 +876,7 @@ mod tests {
         assert_eq!(out.len(), 8, "the ring holds 8");
         let mut starts = Vec::new();
         takes.tracks[1].starts.pop_into(&mut starts);
-        assert_eq!((starts[0].tick, takes.tracks[1].dropped.load(Ordering::Relaxed)), (Some(40), 1));
+        assert_eq!((starts[0].tick, takes.tracks[1].loss.count()), (Some(40), 1));
         takes.on.store(false, Ordering::Release);
         takes.push(1, 50, &[0.5, 0.5]);
         out.clear();

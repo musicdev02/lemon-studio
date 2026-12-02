@@ -461,13 +461,12 @@ struct InputPass {
     output_frame: u64,
     input_frame: u64,
     output_rate: u32,
-    dropped: u64,
 }
 
 impl InputPass {
-    fn elapsed(&self, frame: u64, rate: u32, dropped: u64) -> Option<u64> {
+    fn elapsed(&self, frame: u64, rate: u32) -> Option<u64> {
         let elapsed = frame.checked_sub(self.output_frame)? as f64 / f64::from(self.output_rate.max(1));
-        Some(((elapsed * f64::from(rate)).round() as u64).saturating_sub(dropped.saturating_sub(self.dropped)))
+        Some((elapsed * f64::from(rate)).round() as u64)
     }
 }
 
@@ -490,7 +489,7 @@ impl InputRecordingClock {
         Self { passes: Vec::with_capacity(capacity), last: None, into_playlist, split_loops, input_rate, timing: None, punches, omitted: 0 }
     }
 
-    fn tick(&mut self, tick: u64, frame: u64, block_start: u64, output_rate: u32, captured: (u64, u64)) {
+    fn tick(&mut self, tick: u64, frame: u64, block_start: u64, output_rate: u32, captured: u64) {
         if self.last.is_some_and(|(last, _)| frame == last) {
             return;
         }
@@ -498,21 +497,20 @@ impl InputRecordingClock {
         let region = self.punches.at(tick);
         let new_pass = previous.is_none() || (self.into_playlist
             && self.punches.starts_take(previous.map(|(_, tick)| tick), tick, region, self.split_loops));
-        let (frames, dropped) = captured;
         let rate = self.input_rate.unwrap_or(output_rate);
         if new_pass {
             if self.passes.len() == self.passes.capacity() {
                 self.omitted += 1;
             } else {
                 let delta = (i128::from(frame) - i128::from(block_start)) as f64;
-                let input_frame = (frames.saturating_sub(dropped) as f64 + delta * f64::from(rate) / f64::from(output_rate.max(1))).round().max(0.0) as u64;
+                let input_frame = (captured as f64 + delta * f64::from(rate) / f64::from(output_rate.max(1))).round().max(0.0) as u64;
                 let previous_end = previous.and_then(|(_, tick)| tick.checked_add(1));
-                self.passes.push(InputPass { tick, previous_end, region, output_frame: frame, input_frame, output_rate, dropped });
+                self.passes.push(InputPass { tick, previous_end, region, output_frame: frame, input_frame, output_rate });
             }
         }
         if let (Some(timing), Some(first)) = (&self.timing, self.passes.first()) {
-            if first.output_rate == output_rate && first.dropped == dropped
-                && let Some(frame) = first.elapsed(frame, rate, dropped)
+            if first.output_rate == output_rate
+                && let Some(frame) = first.elapsed(frame, rate)
             {
                 timing.push_with(1, |_| crate::capture::TakeTick { frame, tick });
             } else {
@@ -531,7 +529,7 @@ impl InputRecordingClock {
         let first = *self.passes.first()?;
         let mut frame = 0;
         let starts = self.passes.iter().map(|pass| {
-            let estimate = (pass.output_rate == first.output_rate).then(|| first.elapsed(pass.output_frame, rate, pass.dropped))
+            let estimate = (pass.output_rate == first.output_rate).then(|| first.elapsed(pass.output_frame, rate))
                 .flatten().unwrap_or_else(|| pass.input_frame.saturating_sub(first.input_frame));
             frame = frame.max(estimate);
             crate::capture::TakeStart { frame, tick: Some(pass.tick), previous_end: pass.previous_end, region: pass.region }
@@ -1442,7 +1440,7 @@ impl Transport {
     pub fn pretend_input_tick(&self, tick: u64, frame: u64, rate: u32) {
         let mut clock = self.shared.input_recording.lock().expect("recording clock lock");
         let capture = crate::capture::capture();
-        clock.as_mut().expect("a recording").tick(tick, frame, frame, rate, (capture.frames(), capture.dropped()));
+        clock.as_mut().expect("a recording").tick(tick, frame, frame, rate, capture.frames());
     }
 
     /// Streams open now (each feeder holds its voice counter in `Shared::engine_voices`).
@@ -3463,7 +3461,7 @@ impl Renderer {
             let capture = crate::capture::capture();
             // ASIO delivers this block's input immediately before it asks for output.
             let ahead = if clock.input_rate.is_none() { (stereo.len() / w) as u64 } else { 0 };
-            let captured = (capture.frames().saturating_sub(ahead), capture.dropped());
+            let captured = capture.frames().saturating_sub(ahead);
             let rate = self.shared.sample_rate.load(Ordering::Relaxed);
             self.queue.heard_with(|tick, frame| {
                 visit(tick, frame);
@@ -3591,7 +3589,7 @@ mod tests {
         }
         let mut clock = InputRecordingClock::new(true, true, Some(24000), crate::capture::PunchRanges::default());
         assert_eq!(queue.pop(&mut [0.0; 720], None), 720);
-        queue.heard_with(|tick, frame| clock.tick(tick, frame, 0, 48000, (12, 0)));
+        queue.heard_with(|tick, frame| clock.tick(tick, frame, 0, 48000, 12));
         let (head, starts) = clock.boundaries(24000).unwrap();
         assert_eq!(head, 42, "the count-in's first 30 input frames are before the first take");
         assert_eq!(starts.into_iter().map(|p| (p.tick, p.frame)).collect::<Vec<_>>(), [(Some(96), 0), (Some(96), 60), (Some(96), 120)]);
@@ -3606,7 +3604,7 @@ mod tests {
             }
             let mut clock = InputRecordingClock::new(into_playlist, false, Some(24000), crate::capture::PunchRanges::default());
             assert_eq!(queue.pop(&mut [0.0; 1680], None), 1680);
-            queue.heard_with(|tick, frame| clock.tick(tick, frame, 0, 48000, (17, 0)));
+            queue.heard_with(|tick, frame| clock.tick(tick, frame, 0, 48000, 17));
             let (head, starts) = clock.boundaries(24000).unwrap();
             assert_eq!(head, 17);
             let boundaries = starts.into_iter().map(|pass| (pass.tick, pass.frame, pass.previous_end)).collect::<Vec<_>>();
@@ -3629,7 +3627,7 @@ mod tests {
         let timing = Arc::new(Ring::new(32));
         clock.timing = Some(timing.clone());
         assert_eq!(queue.pop(&mut [0.0; 1920], None), 1920);
-        queue.heard_with(|tick, frame| clock.tick(tick, frame, 0, 48000, (0, 0)));
+        queue.heard_with(|tick, frame| clock.tick(tick, frame, 0, 48000, 0));
         let mut points = Vec::new();
         timing.pop_into(&mut points);
         assert_eq!(points.iter().map(|p| (p.tick, p.frame)).collect::<Vec<_>>(), [(0, 0), (1, 120), (2, 240), (3, 300), (0, 360)]);
@@ -3662,7 +3660,7 @@ mod tests {
         let punches = crate::capture::PunchRanges::of(&project);
         let mut clock = InputRecordingClock::new(true, true, Some(48000), punches);
         assert_eq!(queue.pop(&mut [0.0; 840], None), 840);
-        queue.heard_with(|tick, frame| clock.tick(tick, frame, 0, 48000, (0, 0)));
+        queue.heard_with(|tick, frame| clock.tick(tick, frame, 0, 48000, 0));
         let (_, starts) = clock.boundaries(48000).unwrap();
         assert_eq!(
             starts.into_iter().map(|p| (p.tick, p.frame, p.region)).collect::<Vec<_>>(),
