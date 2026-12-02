@@ -4525,6 +4525,7 @@ impl App {
         }
         let _ = crate::rack::sync_playback(&mut self.state.session);
         self.playback_damage();
+        self.surface_tick();
         self.has_damage()
     }
 

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
-use os_engine::effects::control_surface::{self, Control, ControlKind, Surface};
+use os_engine::effects::control_surface::{self, Axis, Control, ControlKind, Surface};
 use os_ui::kit::{self, inst};
 use os_ui::{Font, Rect};
 
@@ -99,6 +99,7 @@ pub fn paint(ui: &mut Ui, s: &State) {
     let label = Font::new(14);
     let y_of = |r: Rect, lh: f32| (r.cy() - lh / 2.0).round();
     let focus = control_surface_ui::focused_row(s, &surface);
+    let heard = control_surface_ui::heard(s);
     if surface.controls().is_empty() {
         ui.c.text(label, win.x + 15.0, win.y + 45.0, t.text_dim, "No controls");
     }
@@ -135,13 +136,17 @@ pub fn paint(ui: &mut Ui, s: &State) {
         let hover = ui.hit_in(view, hit, act.clone(), hint);
         let state = kit::State::new(hover, ui.down(hit, &act), false);
         let held = control.kind == ControlKind::Momentary && s.session.transport.surface_press().current() == Some((owner, control.id));
-        let level = f32::from(control.level) / 10_000.0;
+        let readback = heard.filter(|_| !ui.held(&act) && control.kind != ControlKind::Momentary);
+        let shown = |axis: Axis| readback.map_or(axis.level, |levels| levels.shown(axis));
+        let x_level = shown(Axis { id: control.id, level: control.level });
+        let y_level = control.y.map(shown);
+        let level = f32::from(x_level) / 10_000.0;
         match control.kind {
             ControlKind::Fader => {
                 inst::hslider(ui.c, t, track.x - 6.0, track.right() + 6.0, track.cy(), level, state);
             }
             ControlKind::Knob => inst::dial(ui.c, t, track.cx(), track.cy(), 13.0, 2.0, level, false, t.glyph, state),
-            ControlKind::Switch => kit::lemon::toggle(ui.c, track.cx(), track.cy(), control.level != 0, state),
+            ControlKind::Switch => kit::lemon::toggle(ui.c, track.cx(), track.cy(), x_level != 0, state),
             ControlKind::Momentary => {
                 let button = Rect::new(track.cx() - 14.0, track.cy() - 9.0, 28.0, 18.0);
                 kit::button(ui.c, t, button, kit::State::new(hover, held, held));
@@ -149,7 +154,7 @@ pub fn paint(ui: &mut Ui, s: &State) {
             }
             ControlKind::Xy => {
                 let pad = track.inset(5.0);
-                let yy = control.y.map_or(0.0, |axis| f32::from(axis.level) / 10_000.0);
+                let yy = f32::from(y_level.unwrap_or(0)) / 10_000.0;
                 let x = pad.x + level * pad.w;
                 let y = pad.bottom() - yy * pad.h;
                 kit::sunken(ui.c, t, track, t.window_body.shade(-0.35));
@@ -165,12 +170,12 @@ pub fn paint(ui: &mut Ui, s: &State) {
         let hover = ui.hit_in(view, value, menu.clone(), "Value and layout options");
         let state = kit::State::new(hover, ui.down(value, &menu), false);
         kit::button(ui.c, t, value, state);
-        let text = if let Some(y) = control.y {
-            format!("{:.0} / {:.0}%", f32::from(control.level) / 100.0, f32::from(y.level) / 100.0)
+        let text = if let Some(y) = y_level {
+            format!("{:.0} / {:.0}%", f32::from(x_level) / 100.0, f32::from(y) / 100.0)
         } else if held {
             "On".into()
         } else {
-            control_surface_ui::level_text(control)
+            control_surface_ui::level_text(control.kind, x_level, None)
         };
         let x = value.cx() - ui.c.text_width(label, &text) / 2.0;
         ui.c.text(label, x.round(), y, t.text, &text);

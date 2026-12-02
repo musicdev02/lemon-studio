@@ -44,6 +44,29 @@ pub struct Editor {
     pub focus: usize,
     pub scroll: f32,
     placed: bool,
+    heard: Option<crate::transport::SurfaceFrame>,
+}
+
+pub fn heard(s: &State) -> Option<&control_surface::Levels> {
+    let frame = s.control_surface.heard.as_ref()?;
+    (frame.owner == s.control_surface.owner && s.session.transport.surface_frame_current(frame.generation)).then_some(&frame.levels)
+}
+
+impl App {
+    pub fn surface_tick(&mut self) {
+        let s = &mut self.state;
+        let owner = s.control_surface.owner;
+        let visible = s.shown(Win::ControlSurface);
+        let surface = visible.then(|| surface_slot(&s.session.project, owner)).flatten()
+            .map(|(track, slot)| (owner, s.session.project.mixer[track].index, slot as u8));
+        let heard = s.session.transport.surface_frame(surface);
+        if heard != s.control_surface.heard {
+            s.control_surface.heard = heard;
+            if visible {
+                self.damage_win(Win::ControlSurface);
+            }
+        }
+    }
 }
 
 pub fn read(s: &State, owner: u32) -> Option<Surface> {
@@ -524,13 +547,13 @@ pub fn edit(s: &mut State, owner: u32, output: usize, field: Field, at: (f32, f3
     }
 }
 
-pub fn level_text(control: &Control) -> String {
-    if matches!(control.kind, ControlKind::Switch | ControlKind::Momentary) {
-        return String::from(if control.level == 0 { "Off" } else { "On" });
+pub fn level_text(kind: ControlKind, level: u16, y: Option<u16>) -> String {
+    if matches!(kind, ControlKind::Switch | ControlKind::Momentary) {
+        return String::from(if level == 0 { "Off" } else { "On" });
     }
-    let x = f32::from(control.level) / 100.0;
-    if let Some(y) = control.y {
-        return format!("{x:.2}%, {:.2}%", f32::from(y.level) / 100.0);
+    let x = f32::from(level) / 100.0;
+    if let Some(y) = y {
+        return format!("{x:.2}%, {:.2}%", f32::from(y) / 100.0);
     }
     format!("{x:.2}%")
 }
@@ -540,7 +563,7 @@ pub fn edit_text(s: &State, owner: u32, output: usize, field: Field) -> String {
     let Some(control) = surface.get(output) else { return String::new() };
     match field {
         Field::Name => control.name.clone(),
-        Field::Level => level_text(control),
+        Field::Level => level_text(control.kind, control.level, control.y.map(|axis| axis.level)),
     }
 }
 
@@ -1402,6 +1425,133 @@ mod tests {
         assert_eq!(song.tempo(), 522.0);
         assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Edit surface control"));
         assert_eq!(input(&app, y_id), 0.5);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn painted_xy_position_tracks_playback_and_keeps_manual_values() {
+        use os_model::{Clip, ClipSource, Note};
+        use os_model::target::{MIXER_VOLUME, mixer, slot_param};
+        use os_session::device::sim;
+        use std::time::{Duration, Instant};
+
+        struct RestoreSim(Option<sim::Config>);
+        impl Drop for RestoreSim {
+            fn drop(&mut self) {
+                sim::set(self.0);
+            }
+        }
+        let _restore = RestoreSim(sim::config());
+        sim::set(Some(sim::Config { block: 256, rate: 48_000 }));
+
+        let dir = std::env::temp_dir().join(format!("lemon-surface-feedback-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("Tone.wav");
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&wav).unwrap(), 48_000, &vec![0.35; 48_000 * 4]).unwrap();
+        let mut project = test_project();
+        let ppq = u32::from(project.ppq);
+        project.channels[0].sample_path = Some(wav.to_string_lossy().into_owned());
+        project.patterns[0].notes = vec![Note { length: 6 * ppq, key: 60, ..Note::step(0, 2 * ppq) }];
+        let mut arr = os_flp::project::default_arrangement();
+        arr.clips.push(Clip::new(0, 16 * ppq, 0, ClipSource::Pattern(1)));
+        project.arrangements = vec![arr];
+
+        let mut app = App::new(None);
+        app.state.session.project = crate::locked::Locked::new(project);
+        app.state.selected_mixer = 2;
+        assert_eq!(add(&mut app.state), None);
+        let owner = app.state.control_surface.owner;
+        app.act(Action::ControlSurface(Act::AddXy(owner)));
+        let id = app.state.control_surface.focus;
+        let surface = read(&app.state, owner).unwrap();
+        let row = surface.row(id).unwrap();
+        let y = surface.get(id).unwrap().y.unwrap().id;
+        app.state.playlist.range = Some((2 * ppq, 6 * ppq));
+        for (target, value) in [(id as u16, 0.25), (y, 0.8)] {
+            let channel = crate::playlist::create_automation(&mut app.state, slot_param(2, 0, target), "Motion", value);
+            assert_eq!(app.state.session.project.automation(channel).unwrap().points[0].value, value);
+        }
+        app.state.playlist.range = None;
+        let gain = mixer(0, MIXER_VOLUME);
+        let command = Command::SetControllerLink {
+            target: gain,
+            source: Some(crate::edit::automation::ControllerSource { track: 2, slot: 0, output: id as u16 }),
+        };
+        crate::control_ui::command(&mut app.state, command.name(), None, vec![command]).unwrap();
+        app.state.raise(Win::ControlSurface);
+
+        let mut canvas = os_ui::Canvas::new(1920, 1080, 1.0).unwrap();
+        app.paint(&mut canvas, None);
+        let pad = crate::views::control_surface::slider(&app.state, row).inset(5.0);
+        let coord = |x, y| (pad.x + x * pad.w, pad.bottom() - y * pad.h);
+        let pixel = |canvas: &os_ui::Canvas, at: (f32, f32)| {
+            let (x, y) = (at.0.round() as usize, at.1.round() as usize);
+            let mut row = vec![0; x + y + 1];
+            canvas.copy_region_to_xrgb_at(&mut row, 1, (x, y, 1, 1), (0, 0));
+            row[x + y]
+        };
+        let (home, driven) = (coord(0.5, 0.5), coord(0.25, 0.8));
+        let marker = pixel(&canvas, home);
+        assert_ne!(pixel(&canvas, driven), marker);
+        let paint_at = |app: &mut App, canvas: &mut os_ui::Canvas, at, stage| {
+            app.paint(canvas, None);
+            assert_eq!(pixel(canvas, at), marker, "{stage}: the pad marker is at {at:?}");
+        };
+
+        app.play_song_from(2 * ppq);
+        let start = Instant::now();
+        loop {
+            app.surface_tick();
+            let driven = heard(&app.state).is_some_and(|levels| levels.shown(control_surface::Axis { id: y, level: 5000 }) == 8000);
+            if driven && app.state.session.transport.take_peaks().0 > 0.002 {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "the selected automation and audio did not reach the simulated device");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        paint_at(&mut app, &mut canvas, driven, "playing at the automated position");
+        let path = dir.join("Motion.lemon");
+        app.save_to(path.clone());
+
+        app.mouse_move(home.0, home.1);
+        app.mouse_down();
+        paint_at(&mut app, &mut canvas, home, "pressing at the saved position");
+        let manual = coord(0.625, 0.375);
+        app.mouse_move(manual.0, manual.1);
+        paint_at(&mut app, &mut canvas, manual, "dragging");
+        app.mouse_up();
+        app.state.session.transport.stop();
+        // Stop changes the drawing immediately, even before another UI tick clears the readback cache.
+        paint_at(&mut app, &mut canvas, manual, "stopping");
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Move X/Y pad"));
+        paint_at(&mut app, &mut canvas, home, "undoing the drag");
+
+        app.play_song_from(2 * ppq);
+        let start = Instant::now();
+        while heard(&app.state).is_none_or(|levels| levels.shown(control_surface::Axis { id: y, level: 5000 }) != 8000) {
+            app.surface_tick();
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        paint_at(&mut app, &mut canvas, driven, "playing the automation again");
+        app.play_song_from(0);
+        paint_at(&mut app, &mut canvas, home, "seeking before the clip");
+
+        app.open(path);
+        let opened_at = Instant::now();
+        while app.loading() {
+            app.tick();
+            assert!(opened_at.elapsed() < Duration::from_secs(5), "the project did not finish reopening");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        app.state.selected_mixer = 2;
+        assert!(open(&mut app.state, 0));
+        let reopened = read(&app.state, owner).unwrap();
+        assert_eq!(reopened.get(id).unwrap().level, 5000);
+        assert_eq!(reopened.get(id).unwrap().y.unwrap().level, 5000);
+        app.paint(&mut canvas, None);
+        let reopened_pad = crate::views::control_surface::slider(&app.state, reopened.row(id).unwrap()).inset(5.0);
+        paint_at(&mut app, &mut canvas, (reopened_pad.cx(), reopened_pad.cy()), "reopening");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

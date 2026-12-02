@@ -33,6 +33,17 @@ impl Engine {
         }
     }
 
+    /// Working values and their saved baselines for the one surface the interface is watching.
+    pub fn surface_levels(&self, owner: u32, track: u16, index: u8) -> Option<control_surface::Levels> {
+        let slot = self.tracks.get(usize::from(track))?.effects.iter().find(|slot| slot.slot == usize::from(index))?;
+        if let Fx::Own(effect, saved) = &slot.fx
+            && saved.id.0 == owner && saved.name == control_surface::NAME
+        {
+            return Some(control_surface::Levels::of(&saved.state, |id| effect.control(id)));
+        }
+        None
+    }
+
     pub(super) fn reset_surface_levels(&mut self) {
         for slot in self.tracks.iter_mut().flat_map(|track| &mut track.effects) {
             if let Fx::Own(effect, saved) = &mut slot.fx

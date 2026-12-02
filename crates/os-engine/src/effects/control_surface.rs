@@ -90,6 +90,32 @@ pub struct Axis {
     pub level: u16,
 }
 
+/// A bounded snapshot of one surface. A UI edit uses its saved value immediately until the audio catches up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Levels {
+    values: [(u16, u16, u16); MAX_CONTROLS * 2],
+    len: usize,
+}
+
+impl Levels {
+    pub(crate) fn of(state: &[u8], value: impl Fn(usize) -> Option<f32>) -> Self {
+        let mut levels = Self { values: [(0, 0, 0); MAX_CONTROLS * 2], len: 0 };
+        state_levels(state, |id, saved| {
+            if let Some(v) = value(id) {
+                let current = (v * 10_000.0).round() as u16;
+                levels.values[levels.len] = (id as u16, saved, current);
+                levels.len += 1;
+            }
+        });
+        levels
+    }
+
+    pub fn shown(&self, axis: Axis) -> u16 {
+        self.values[..self.len].iter().find(|&&(id, saved, _)| id == axis.id && saved == axis.level)
+            .map_or(axis.level, |&(_, _, current)| current)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Control {
     pub id: u16,

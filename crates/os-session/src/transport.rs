@@ -51,6 +51,9 @@ use std::time::{Duration, Instant};
 use crate::device::{DeviceInfo, OutputDevice, Source};
 use os_engine::{Engine, PlayMode, SampleLibrary, SharedEffect, SharedInstrument};
 
+mod surface;
+pub use surface::SurfaceFrame;
+
 const MEMORY_PREVIEW: &str = "<audition buffer>";
 use os_model::Project;
 
@@ -111,6 +114,7 @@ pub struct Shared {
     generation: AtomicU64,
     /// Held pointer input for the currently active native Control Surface output.
     surface_press: os_engine::effects::control_surface::SurfacePress,
+    surfaces: surface::Readback,
     /// The running playback is the playlist (else one pattern).
     song: AtomicBool,
     /// The pattern the running pattern playback plays (`switch_pattern` changes it); meaningful while not `song`.
@@ -410,6 +414,7 @@ fn merge(into: &mut Vec<[f32; 2]>, from: &[[f32; 2]]) {
 /// stream's output frames played before and after it, its length, when the device took it and the rate it plays at.
 #[derive(Clone, Copy, Debug)]
 struct Pace {
+    stream: u64,
     from: (u64, f64),
     to: (u64, f64),
     read: (u64, u64),
@@ -794,6 +799,21 @@ impl Transport {
     pub fn take_track_peaks(&self) -> Vec<[f32; 2]> {
         let heard = self.paced().map(|p| p.played(Instant::now()));
         self.shared.tracks.lock().map(|mut t| t.take(heard)).unwrap_or_default()
+    }
+
+    /// Observe one editor, aligned to the audio already heard by the device.
+    pub fn surface_frame(&self, surface: Option<(u32, u16, u8)>) -> Option<SurfaceFrame> {
+        let surface = surface.filter(|_| self.playing());
+        self.shared.surfaces.watch(surface);
+        let (owner, _, _) = surface?;
+        let pace = (*self.shared.pace.lock().ok()?)?;
+        let (generation, frame) = (self.shared.generation.load(Ordering::Acquire), pace.played(Instant::now()));
+        self.shared.surfaces.heard(owner, generation, pace.stream, frame)
+    }
+
+    /// Cheap enough for paint, including the frame before the next UI tick on Stop or a new Play.
+    pub fn surface_frame_current(&self, generation: u64) -> bool {
+        self.playing() && self.shared.generation.load(Ordering::Acquire) == generation
     }
 
     pub fn select_current_mixer(&self, track: u16) {
@@ -1403,6 +1423,7 @@ pub struct Drops {
 /// each tick the feeder records where it starts in the queue, its tick and the engine's frame there, so the callback
 /// can publish the position of what is being heard.
 struct Queue {
+    id: u64,
     /// Samples in a frame: 2 × the device's output pairs (`Engine::width`).
     w: usize,
     samples: Box<[AtomicU32]>,
@@ -1429,7 +1450,9 @@ struct Queue {
 
 impl Queue {
     fn new(w: usize) -> Queue {
+        static STREAM_ID: AtomicU64 = AtomicU64::new(1);
         Queue {
+            id: STREAM_ID.fetch_add(1, Ordering::Relaxed),
             w,
             samples: (0..QUEUE_SAMPLES).map(|_| AtomicU32::new(0)).collect(),
             written: AtomicU64::new(0),
@@ -1594,8 +1617,9 @@ impl Feeder {
             }
             (self.epoch, self.epoch_at, self.fade_in) = (slot.epoch, self.queue.written.load(Ordering::Relaxed), slot.fade_in);
         }
+        let generation = slot.generation;
         match slot.engine.as_mut() {
-            Some(e) => self.render(e, block, t0),
+            Some(e) => self.render(e, block, t0, generation),
             None => {
                 self.queue.ended.store(true, Ordering::Release);
                 self.voices.store(0, Ordering::Relaxed);
@@ -1606,7 +1630,7 @@ impl Feeder {
         }
     }
 
-    fn render(&mut self, e: &mut Engine, block: usize, t0: Instant) {
+    fn render(&mut self, e: &mut Engine, block: usize, t0: Instant, generation: Option<u64>) {
         let block = block.max(self.queue.block.load(Ordering::Relaxed)) as u64;
         let w = self.queue.w as u64;
         let want = w * (block + margin(block, self.rate));
@@ -1635,6 +1659,9 @@ impl Feeder {
                     peak = s.iter().fold(peak, |m, x| m.max(x.abs()));
                     let at = self.queue.written.load(Ordering::Relaxed) / w;
                     self.queue.push(s, tick, frame, held, tick_frames);
+                    if let Some(generation) = generation.filter(|_| self.ctl.report.load(Ordering::Relaxed)) {
+                        self.shared.surfaces.capture(e, generation, self.queue.id, at);
+                    }
                     // The playback's meters wait for the device to play this tick.
                     if self.meters && self.ctl.report.load(Ordering::Relaxed) {
                         if let Ok(mut t) = self.shared.tracks.lock() {
@@ -2128,10 +2155,10 @@ impl Audio {
     }
 
     /// Hands `e` (or nothing) to the stream that plays, with the resets owed; the engine it played goes (freed here).
-    fn hand(&mut self, e: Option<Engine>, fade_in: bool, reset: u8, report: bool) {
+    fn hand(&mut self, e: Option<Engine>, fade_in: bool, reset: u8, generation: Option<u64>) {
         let reset = reset | std::mem::take(&mut self.pend);
         if let Some(s) = &self.main {
-            drop(s.swap(e, fade_in, reset, report));
+            drop(s.swap(e, fade_in, reset, generation));
         } else if reset != 0 {
             reset_some(&self.inst, reset);
         }
@@ -2176,7 +2203,7 @@ impl Audio {
         if let Some((p, _)) = self.parked.as_mut() {
             p.release_instruments();
         }
-        self.hand(Some(e), false, 0, false);
+        self.hand(Some(e), false, 0, None);
         self.role = Role::Live;
         self.dirty = true;
         true
@@ -2284,12 +2311,12 @@ impl Audio {
             if at.tick > 0.0 {
                 e.fade_in_channels();
             }
-            drop(s.follow(e, std::mem::take(&mut self.pend), true));
+            drop(s.follow(e, std::mem::take(&mut self.pend), generation));
             self.role = Role::Song(p);
         } else {
             self.main.as_ref().expect("opened").ctl.held.store(false, Ordering::Relaxed);
             // Started in the middle of the song, it comes in from silence.
-            self.hand(Some(e), at.tick > 0.0, 0, true);
+            self.hand(Some(e), at.tick > 0.0, 0, Some(generation));
             self.role = Role::Song(p);
         }
         self.dirty = true;
@@ -2391,7 +2418,7 @@ impl Audio {
             Cmd::StopPreview => {
                 self.preview_until = None;
                 if let Some(s) = &self.pre {
-                    drop(s.swap(None, false, 0, false));
+                    drop(s.swap(None, false, 0, None));
                 }
             }
             Cmd::PreviewSong(project) => self.preview_clip(*project),
@@ -2456,7 +2483,7 @@ impl Audio {
         let e = self.build(project, mode, Kind::Preview, At::default(), rate, pairs);
         self.library.set_preview_limit(None);
         if let Some(s) = &self.pre {
-            drop(s.swap(Some(e), false, 0, false));
+            drop(s.swap(Some(e), false, 0, None));
             self.preview_until = limit.map(|d| Instant::now() + d);
         }
     }
@@ -2470,7 +2497,7 @@ impl Audio {
         let mut engine = Engine::new(project, &mut library, stream.rate, PlayMode::Pattern(1));
         engine.set_device(stream.pairs, None);
         engine.set_looping(false);
-        drop(stream.swap(Some(engine), false, 0, false));
+        drop(stream.swap(Some(engine), false, 0, None));
         self.preview_until = None;
     }
 
@@ -2548,7 +2575,7 @@ impl Audio {
                     return;
                 }
             }
-            self.hand(Some(e), true, 0, true);
+            self.hand(Some(e), true, 0, Some(p.generation));
             self.role = Role::Song(p);
             self.dirty = true;
             return;
@@ -2568,7 +2595,7 @@ impl Audio {
     fn stop(&mut self, ring: bool) {
         self.keep_gate();
         if let Some(p) = &self.pre {
-            drop(p.swap(None, false, 0, false));
+            drop(p.swap(None, false, 0, None));
         }
         self.preview_until = None;
         self.held = None;
@@ -2583,7 +2610,7 @@ impl Audio {
                 s.with(|e| e.pause());
                 self.role = Role::Ringing(p, Ringing::new(Instant::now()));
             }
-            _ => self.hand(None, false, RESET_INST | RESET_FX, false),
+            _ => self.hand(None, false, RESET_INST | RESET_FX, None),
         }
         self.rewind_at = Some(Instant::now() + CLOSE_AFTER);
         self.listen_retry = true;
@@ -2646,7 +2673,7 @@ impl Audio {
             self.pend |= RESET_INST;
         }
         for s in [&self.main, &self.pre].into_iter().flatten() {
-            drop(s.swap(None, false, 0, false));
+            drop(s.swap(None, false, 0, None));
         }
         self.preview_until = None;
         self.closing = Some(Instant::now());
@@ -2669,7 +2696,7 @@ impl Audio {
             }
         }
         if self.pend != 0 {
-            self.hand(None, false, 0, false);
+            self.hand(None, false, 0, None);
         }
     }
 
@@ -2701,7 +2728,7 @@ impl Audio {
         if self.preview_until.is_some_and(|t| Instant::now() >= t) {
             self.preview_until = None;
             if let Some(s) = &self.pre {
-                drop(s.swap(None, false, 0, false));
+                drop(s.swap(None, false, 0, None));
             }
         }
         // Auto close: the streams have faded out; they go, with the device, and the instruments are silenced.
@@ -2773,7 +2800,7 @@ impl Audio {
             _ => None,
         };
         if let Some(generation) = over {
-            self.hand(None, false, 0, false);
+            self.hand(None, false, 0, None);
             self.role = Role::Idle;
             if generation == self.shared.generation.load(Ordering::Acquire) {
                 self.shared.state.store(STOPPED, Ordering::Release);
@@ -2796,7 +2823,7 @@ impl Audio {
         let rung = r.over(f32::from_bits(s.ctl.level.swap(0, Ordering::Relaxed)), Instant::now());
         if rung {
             self.role = Role::Idle;
-            self.hand(None, false, RESET_INST | RESET_FX, false);
+            self.hand(None, false, RESET_INST | RESET_FX, None);
             self.dirty = false;
             // An open editor's instruments go on with the live engine.
             self.listen_retry = true;
@@ -3032,6 +3059,8 @@ impl Drop for Detach {
 /// The engine a stream's feeder renders, and what the audio thread hands it with the next one.
 struct Slot {
     engine: Option<Engine>,
+    /// Request generation of a playback engine, distinct from this stream's local epoch.
+    generation: Option<u64>,
     /// Counts the engines handed in (`Stream::swap`, `Ctl::want`).
     epoch: u64,
     /// The engine handed in last comes in from silence (a playback started in the middle, or resumed after the live
@@ -3068,7 +3097,7 @@ impl Stream {
         // Nothing to play until an engine is handed in: the device's first blocks are silence, not dropouts.
         queue.ended.store(true, Ordering::Relaxed);
         let ctl = Arc::new(Ctl::default());
-        let slot = Arc::new(Mutex::new(Slot { engine: None, epoch: 0, fade_in: false, reset: 0 }));
+        let slot = Arc::new(Mutex::new(Slot { engine: None, generation: None, epoch: 0, fade_in: false, reset: 0 }));
         let mut feeder = Feeder::new(slot.clone(), queue.clone(), shared.clone(), ctl.clone(), rate, inst.clone());
         feeder.meters = !preview;
         let feed = FeedThread::spawn(feeder);
@@ -3087,11 +3116,12 @@ impl Stream {
     /// Hands the feeder `engine` (`None`: nothing, the stream goes silent) and returns the one it rendered. The callback
     /// fades out what that one left queued, then plays the new one (from silence with `fade_in`); the feeder resets the
     /// hosted plugins `reset` names before its first tick. `report`: it is the playback, which publishes its position.
-    fn swap(&self, engine: Option<Engine>, fade_in: bool, reset: u8, report: bool) -> Option<Engine> {
+    fn swap(&self, engine: Option<Engine>, fade_in: bool, reset: u8, generation: Option<u64>) -> Option<Engine> {
         let old = self.slot.lock().ok().map(|mut s| {
             s.epoch += 1;
             (s.fade_in, s.reset) = (fade_in, s.reset | reset);
-            self.ctl.report.store(report, Ordering::Relaxed);
+            s.generation = generation;
+            self.ctl.report.store(generation.is_some(), Ordering::Relaxed);
             self.ctl.want.store(s.epoch, Ordering::Release);
             std::mem::replace(&mut s.engine, engine)
         });
@@ -3103,11 +3133,12 @@ impl Stream {
     /// Stop's tails ring, `Engine::carry_on`): the callback plays what that one queued to its end, unfaded, and this
     /// one's first frame right after it. The plugins' output goes on unbroken; a fade and the gap after it would cut a
     /// ringing tail and bring it back at once, a click.
-    fn follow(&self, engine: Engine, reset: u8, report: bool) -> Option<Engine> {
+    fn follow(&self, engine: Engine, reset: u8, generation: u64) -> Option<Engine> {
         let old = self.slot.lock().ok().map(|mut s| {
             s.epoch += 1;
             (s.fade_in, s.reset) = (false, s.reset | reset);
-            self.ctl.report.store(report, Ordering::Relaxed);
+            s.generation = Some(generation);
+            self.ctl.report.store(true, Ordering::Relaxed);
             self.ctl.follow.store(s.epoch, Ordering::Release);
             self.ctl.want.store(s.epoch, Ordering::Release);
             std::mem::replace(&mut s.engine, Some(engine))
@@ -3121,6 +3152,7 @@ impl Stream {
         let old = self.slot.lock().ok().and_then(|mut s| {
             s.epoch += 1;
             s.reset = 0;
+            s.generation = None;
             self.ctl.report.store(false, Ordering::Relaxed);
             self.ctl.want.store(s.epoch, Ordering::Release);
             s.engine.take()
@@ -3335,7 +3367,7 @@ impl Renderer {
                 }
                 if let Ok(mut p) = self.shared.pace.try_lock() {
                     let rate = self.shared.sample_rate.load(Ordering::Relaxed);
-                    *p = Some(Pace { from: from.unwrap_or((frame, tick)), to: (frame, tick), read: (read, read + (got / w) as u64), frames: (got / w) as u64, at: Instant::now(), rate, wrapped: wraps != 0 });
+                    *p = Some(Pace { stream: self.queue.id, from: from.unwrap_or((frame, tick)), to: (frame, tick), read: (read, read + (got / w) as u64), frames: (got / w) as u64, at: Instant::now(), rate, wrapped: wraps != 0 });
                 }
             }
         }
@@ -3510,7 +3542,7 @@ mod tests {
         let ctl = Arc::new(Ctl { report: AtomicBool::new(true), ..Ctl::default() });
         let shared = Arc::new(Shared::default());
         let queue = Arc::new(Queue::new(2));
-        let slot = Arc::new(Mutex::new(Slot { engine: e, epoch: 0, fade_in: false, reset: 0 }));
+        let slot = Arc::new(Mutex::new(Slot { engine: e, generation: Some(0), epoch: 0, fade_in: false, reset: 0 }));
         let mut r = Renderer::new(queue.clone(), ctl.clone(), shared.clone(), 48000);
         r.inline = Some(Feeder::new(slot, queue, shared.clone(), ctl.clone(), 48000, hosts));
         (r, ctl, shared)
@@ -4349,7 +4381,7 @@ mod tests {
     #[test]
     fn the_position_moves_through_the_block() {
         let t0 = Instant::now();
-        let p = Pace { from: (1000, 10.0), to: (5800, 14.0), read: (0, 4800), frames: 4800, at: t0, rate: 48000, wrapped: false };
+        let p = Pace { stream: 0, from: (1000, 10.0), to: (5800, 14.0), read: (0, 4800), frames: 4800, at: t0, rate: 48000, wrapped: false };
         assert_eq!(p.at(t0), (1000, 10.0));
         assert_eq!(p.at(t0 + Duration::from_millis(25)), (2200, 11.0));
         assert_eq!(p.played(t0 + Duration::from_millis(25)), 1200);
