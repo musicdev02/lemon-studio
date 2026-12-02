@@ -59,7 +59,7 @@ pub enum EvAct {
 /// An entry of the editor's menu (§4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EvCmd {
-    /// The selection's events to the editor's clipboard; Cut deletes them too.
+    /// Move the events in a selected time range to the clipboard.
     Cut,
     Copy,
     /// The clipboard's events at the selection's start (or the pattern's), in place of those they cover.
@@ -750,7 +750,7 @@ pub fn menu(s: &State, x: f32, y: f32) -> Popup {
     let any = !points.is_empty();
     let can_save = s.events.sel.map_or(any, |(a, b)| points.iter().any(|p| (a..b).contains(&p.0)));
     let turn = PItem::new("Turn into automation clip", Cmd::Events(EvCmd::TurnIntoClip));
-    let on_sel = |p: PItem| if s.events.sel.is_some() { p } else { p.off() };
+    let on_sel = |p: PItem| if s.events.sel.is_some_and(|(a, b)| b > a) { p } else { p.off() };
     let check = |label, cmd, on| PItem::new(label, Cmd::Events(cmd)).mark(Mark::Check(on));
     let detached = s.is_detached(Win::Events);
     let mut view = vec![
@@ -775,7 +775,7 @@ pub fn menu(s: &State, x: f32, y: f32) -> Popup {
         PItem::sub("Target", target_items(s)),
         PItem::sub("Time markers", marker_items(s)),
         PItem::head("Edit"),
-        PItem::new("Cut", Cmd::Events(EvCmd::Cut)).key("Ctrl+X"),
+        on_sel(PItem::new("Cut", Cmd::Events(EvCmd::Cut)).key("Ctrl+X")),
         PItem::new("Copy", Cmd::Events(EvCmd::Copy)).key("Ctrl+C"),
         {
             let p = PItem::new("Paste", Cmd::Events(EvCmd::Paste)).key("Ctrl+V");
@@ -1177,7 +1177,7 @@ impl App {
                 None
             }
             EvCmd::Cut => {
-                if copy(s) {
+                if s.events.sel.is_some() && copy(s) {
                     piano::snapshot_as(&mut s.session, EDIT);
                     delete(s);
                 }
@@ -1867,6 +1867,72 @@ mod tests {
         assert_eq!(points_of(&app.state, TEMPO), [(24, 522_000)]);
         assert_eq!(points_of(&app.state, MAIN_VOLUME), [(12, 6400)]);
         assert_eq!(sample_clock(&app.state.session.project), before);
+    }
+
+    #[test]
+    fn cut_needs_a_nonempty_range_and_relocates_only_its_target() {
+        use crate::keys::Key;
+        use os_model::target::{MAIN_VOLUME, TEMPO};
+
+        let mut app = App::new(None);
+        app.state.session.project = crate::locked::Locked::new(test_project());
+        app.edit_events(MAIN_VOLUME, "Main volume", 0.8, None);
+        set_value(&mut app.state, 12, 8000);
+        app.state.events.sel = Some((0, 24));
+        choose(&mut app, None, "Copy");
+        let clipboard = app.state.events.clipboard.clone();
+        app.edit_events_window(TEMPO, "Tempo", 0.5, None);
+        let initial = [(0, 130_000), (24, 600_000), (48, 240_000), (96, 180_000)];
+        for (tick, value) in initial {
+            set_value(&mut app.state, tick, value);
+        }
+        let clock = |p: &os_model::Project| {
+            let mut engine = os_engine::Engine::new(p, &mut os_engine::SampleLibrary::default(), 48_000, os_engine::PlayMode::Pattern(1));
+            (0..104).map(|_| {
+                let (_, _, start, _, length) = engine.next_tick().unwrap();
+                (start, length, engine.tempo())
+            }).collect::<Vec<_>>()
+        };
+        let before = clock(&app.state.session.project);
+        assert_eq!((before[24].2, before[25].1), (600.0, 50));
+
+        let step = app.state.session.history.at();
+        let cut = Key::Character("x".into());
+        let cut_enabled = |s: &State| menu(s, 0.0, 0.0).items.into_iter()
+            .find(|item| item.label == "Cut").unwrap().enabled;
+        app.key_on(None, &cut, true, false);
+        let untouched = clock(&app.state.session.project);
+        assert_eq!((untouched[24].2, untouched[25].1), (600.0, 50), "Ctrl+X without a range leaves the tempo lane alone");
+        assert_eq!(untouched, before);
+        assert!(!cut_enabled(&app.state));
+        app.state.events.sel = Some((24, 24));
+        app.key_on(None, &cut, true, false);
+        assert!(!cut_enabled(&app.state));
+        assert_eq!(app.state.session.history.at(), step);
+        assert_eq!(app.state.events.clipboard, clipboard);
+
+        choose(&mut app, None, "Relocate events");
+        app.state.events.sel = Some((24, 48));
+        assert!(cut_enabled(&app.state));
+        app.key_on(None, &cut, true, false);
+        let expected = [(0, 130_000), (24, 240_000), (72, 180_000)];
+        assert_eq!(points(&app.state), expected);
+        assert_eq!(points_of(&app.state, MAIN_VOLUME), [(12, 8000)]);
+        assert_eq!(app.state.events.clipboard.as_ref().unwrap().raw.as_ref().unwrap().values, [600_000]);
+        assert_eq!(app.state.session.history.at(), step + 1);
+        let changed = clock(&app.state.session.project);
+        assert_eq!((changed[24].2, changed[25].1), (240.0, 125));
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(EDIT));
+        assert_eq!(clock(&app.state.session.project), before);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(EDIT));
+
+        let path = std::env::temp_dir().join(format!("lemon-event-cut-{}.lemon", std::process::id()));
+        assert!(app.save_to_result(path.clone()));
+        app.open(path.clone());
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(points_of(&app.state, TEMPO), expected);
+        assert_eq!(points_of(&app.state, MAIN_VOLUME), [(12, 8000)]);
+        assert_eq!(clock(&app.state.session.project), changed);
     }
 
     #[test]
