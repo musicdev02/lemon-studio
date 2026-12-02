@@ -75,6 +75,7 @@ pub mod filedlg;
 pub use os_session::enable_groups;
 pub use os_session::export;
 pub mod export_form;
+mod external_editor;
 pub use os_session::factory_folder;
 pub mod factory_folder_ui;
 pub mod high_visibility;

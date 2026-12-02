@@ -297,6 +297,8 @@ pub const LIVE: &[&str] = &[
     ASSOCIATE_CHECK,
     SHOW_ASIO_PANEL,
     RESET_BROWSER_CACHE,
+    crate::external_editor::CHOOSE,
+    crate::external_editor::CLEAR,
     CHECK_UPDATES,
     WEBSITE,
     WIKI,
@@ -492,8 +494,6 @@ pub enum Row {
     Gap(f32),
     /// Two controls on one line: left one, right one (right-hand column at x 304).
     Pair(Box<Row>, Box<Row>),
-    /// A display that belongs to a feature not available yet (name for the hint): drawn greyed out.
-    Dim(&'static str, Box<Row>),
     /// Plugin search folders: (path, tag, searched, added by the user).
     Folders(Vec<(String, &'static str, bool, bool)>),
     /// File ▸ Browser extra search folders (reads `State::browser_folders`, `crate::search_folders`): the rows shown.
@@ -565,9 +565,6 @@ pub fn panning_text(law: Option<u8>) -> String {
 }
 fn txt(v: impl Into<String>) -> Row {
     Row::Text(v.into(), false)
-}
-fn dim(name: &'static str, r: Row) -> Row {
-    Row::Dim(name, Box::new(r))
 }
 
 /// The groups of page `tab` (spec §4). FL-only groups (cloud, remote app, licence) are left out.
@@ -815,6 +812,12 @@ pub fn page(tab: usize, s: &State) -> Vec<Group> {
         ],
         FILE => {
             let user = os_paths::user_dir().map(|d| format!("{}{}", d.display(), std::path::MAIN_SEPARATOR)).unwrap_or_default();
+            let editor = crate::external_editor::configured(&s.session.settings);
+            let editor_text = editor.as_ref().map_or_else(|| "No external audio editor selected".to_owned(), |p| p.display().to_string());
+            let mut editor_buttons = vec![(crate::external_editor::CHOOSE, 162.0)];
+            if editor.is_some() {
+                editor_buttons.push((crate::external_editor::CLEAR, 128.0));
+            }
             vec![
                 g("Backup", vec![
                     pair(combo("Occasionally (every 10 minutes)", 336.0, "Autosave"), ValueR(crate::prefs::BACKUP_MAXIMUM.label, crate::prefs::number_text(&crate::prefs::BACKUP_MAXIMUM))),
@@ -828,8 +831,8 @@ pub fn page(tab: usize, s: &State) -> Vec<Group> {
                 g(crate::factory_folder::GROUP, vec![FactoryFolder]),
                 g("Browser extra search folders", vec![SearchFolders(crate::search_folders::shown_rows(s))]),
                 g("External tools", vec![
-                    dim("External tools", List(vec![("File", 30.0), ("Name", 320.0)], vec![], 4)),
-                    dim("External tools", txt("Script editor   C:\\Windows\\System32\\Notepad.exe")),
+                    txt(editor_text),
+                    Buttons(editor_buttons),
                 ]),
                 gf("Troubleshooting", true, vec![Buttons(vec![("Repair optional features", 124.0), (RESET_BROWSER_CACHE, 124.0)])]),
             ]
@@ -1017,7 +1020,6 @@ fn row_h(r: &Row) -> f32 {
         Row::ThemeWarn => 36.0,
         Row::Gap(h) => *h,
         Row::Pair(a, b) => row_h(a).max(row_h(b)),
-        Row::Dim(_, r) => row_h(r),
         Row::Folders(f) => 21.0 * f.len().max(1) as f32 + 10.0,
         Row::SearchFolders(n) => 18.0 + SF_ROW_H * *n as f32 + 10.0,
         Row::Prefer(_) => 27.0,
@@ -1794,12 +1796,6 @@ fn paint_row_at(ui: &mut Ui, s: &State, group: &'static str, row: &Row, g: Rect,
         Row::SearchFolders(_) => search_folders(ui, s, Rect::new(x0 - 4.0, y + 2.0, g.w - 16.0, h - 6.0)),
         Row::Prefer(cur) => prefer(ui, *cur, x0, y, ty),
         Row::Table => table(ui, s, Rect::new(x0 - 4.0, y + 2.0, g.w - 16.0, h - 4.0)),
-        Row::Dim(name, r) => {
-            paint_row_at(ui, s, group, r, g, y, h, dx);
-            let b = Rect::span(x0 - 4.0, g.right() - 8.0, y, y + h);
-            ui.off(b, name);
-            grey(ui, b);
-        }
         Row::Edit(field, w) => {
             let w = if *w > 0.0 { *w } else { g.right() - 8.0 - (x0 - 4.0) };
             let b = Rect::new(x0 - 4.0, y + 2.0, w, h - 4.0);

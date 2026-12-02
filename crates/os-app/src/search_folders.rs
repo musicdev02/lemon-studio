@@ -305,9 +305,8 @@ mod tests {
             assert!(app.hits.iter().any(|h| h.action == Action::Settings(SAct::FolderCell(1, col))));
             assert!(!app.hits.iter().any(|h| h.action == Action::Settings(SAct::FolderCell(2, col))), "an empty row has no cells");
         }
-        // The group is not greyed out any more; External tools still is.
         assert!(!app.hits.iter().any(|h| h.action == Action::Placeholder("Browser extra search folders")));
-        assert!(app.hits.iter().any(|h| h.action == Action::Placeholder("External tools")));
+        assert!(app.hits.iter().any(|h| h.action == Action::Settings(SAct::Button(crate::external_editor::CHOOSE))));
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -451,6 +451,7 @@ pub enum Cmd {
     MergeClips,
     ClipHandleValue(usize, Handle),
     SetClipHandle(usize, Handle, f32),
+    OpenExternalAudioEditor(u16),
     ClipEditSource(usize),
     ClipSelectSimilar(usize),
     ClipRename(usize),
@@ -4648,6 +4649,11 @@ pub fn run(app: &mut App, cmd: Cmd) -> Option<String> {
             make_unique(s, &[i]).first().map(|n| format!("Made unique: pattern {n}"))
         }
         Cmd::ClipUniqueSample(i) => Some(make_unique_sample(s, i)),
+        Cmd::OpenExternalAudioEditor(channel) => {
+            let path = channel_sample(&s.session, channel)?;
+            let file = crate::plugins::resolve_sample(&s.session.settings, path);
+            Some(crate::external_editor::open(&s.session.settings, std::path::Path::new(&file)))
+        }
         Cmd::ClipEditSource(i) => {
             if let Some(ClipSource::Pattern(n)) = clips(&s.session).get(i).map(|c| c.source) {
                 s.set_pattern(n);
@@ -5910,6 +5916,10 @@ pub fn curve_dist(s: &crate::session::Session, g: &PGeom, ci: usize, x: f32, y: 
     Some((value_y(g.body(c), v) - y).abs())
 }
 
+fn channel_sample(s: &crate::session::Session, index: u16) -> Option<&str> {
+    s.project.channel(index)?.sample_path.as_deref().filter(|path| !path.is_empty())
+}
+
 pub fn clip_menu(s: &crate::session::Session, i: usize, x: f32, y: f32) -> Popup {
     let c = clips(s)[i];
     let head = match source_kind(s, c.source) {
@@ -5954,6 +5964,11 @@ pub fn clip_menu(s: &crate::session::Session, i: usize, x: f32, y: f32) -> Popup
             ].into_iter().map(|(label, handle)| PItem::new(label, Cmd::ClipHandleValue(i, handle))).collect()));
             items.push(PItem::new("Make unique", Cmd::ClipUnique(i)));
             items.push(PItem::new("Make unique as sample", Cmd::ClipUniqueSample(i)));
+            if let ClipSource::Channel(ch) = c.source
+                && channel_sample(s, ch).is_some()
+            {
+                items.push(PItem::new(crate::external_editor::OPEN, Cmd::OpenExternalAudioEditor(ch)));
+            }
         }
         PickKind::Automation => items.push(PItem::new("Make unique", Cmd::ClipUnique(i))),
     }
@@ -5987,8 +6002,11 @@ pub fn pick_menu(s: &crate::session::Session, ch: u16, x: f32, y: f32) -> Popup 
     if audio {
         // Greyed while the channel has no sample to open.
         let edit = it("Edit sample...", PickCmd::EditSample);
-        let has = s.project.channel(ch).is_some_and(|c| c.sample_path.as_deref().is_some_and(|p| !p.is_empty()));
+        let has = channel_sample(s, ch).is_some();
         items.extend([it("Load sample...", PickCmd::LoadSample), if has { edit } else { edit.off() }]);
+        if has && crate::external_editor::configured(&s.settings).is_some() {
+            items.push(PItem::new(crate::external_editor::OPEN, Cmd::OpenExternalAudioEditor(ch)));
+        }
     }
     // Ticked while the channel's cut and cut by are one group, as on the rack's channel menu (ui/channel-rack.md §18).
     let cuts = s.project.channel(ch).is_some_and(|c| crate::rack::cuts_itself(&c.misc));

@@ -818,6 +818,7 @@ impl App {
                 }
             }
             RowCmd::Preview => self.preview_sample(&sample?),
+            RowCmd::OpenExternalEditor => return Some(crate::external_editor::open(&s.session.settings, std::path::Path::new(&sample?))),
             RowCmd::Send => return send_sample(s, &sample?, &row.label),
             RowCmd::NewChannel => self.sample_to_channel(sample?, None),
             RowCmd::OpenFolder => open_folder(&row.path?),
@@ -1073,6 +1074,7 @@ pub enum RowCmd {
     Preview,
     Send,
     NewChannel,
+    OpenExternalEditor,
     /// A disk folder opened in the system's file manager; a disk file shown there, selected in its folder.
     OpenFolder,
     ShowInFolder,
@@ -1139,6 +1141,7 @@ pub fn row_menu(s: &crate::app::State, row: &view::Row) -> Vec<PItem> {
             let send = r("Send to selected channel", RowCmd::Send);
             let sampler = s.session.project.channels.get(s.selected_channel).is_some_and(|c| c.kind.is_sampler());
             items.extend([r("Preview", RowCmd::Preview), if sampler { send } else { send.off() }, r("Add to instrument rack", RowCmd::NewChannel)]);
+            items.push(r(crate::external_editor::OPEN, RowCmd::OpenExternalEditor));
         }
         Item::Generator(index) => items.push(PItem::new("Add to instrument rack", Cmd::Plugin(crate::plugin_menu::PlugCmd::Generator { index, after: None }))),
         Item::Effect(index) => items.push(PItem::new("Add to selected mixer track", Cmd::Plugin(crate::plugin_menu::PlugCmd::Effect { index, slot: None }))),

@@ -2228,6 +2228,11 @@ impl App {
                     self.search_folder_chosen(row, p);
                 }
             }
+            Then::ExternalAudioEditor => {
+                if let Some(p) = file {
+                    self.set_external_editor(Some(&p));
+                }
+            }
             Then::MissingFiles => {
                 if reply == Reply::Button(Answer::Yes) {
                     crate::missing_ui::pick_folder(self);
@@ -5683,6 +5688,8 @@ impl App {
                 crate::browser::reset_cache(&mut self.state);
                 self.state.message = Some("Browser cache reset".into());
             }
+            SAct::Button(crate::external_editor::CHOOSE) => self.external_editor_pick(),
+            SAct::Button(crate::external_editor::CLEAR) => self.set_external_editor(None),
             SAct::Button(views::settings::CHECK_UPDATES) => self.check_updates_now(),
             SAct::Button(views::settings::WEBSITE) => self.open_web(crate::help_links::WEBSITE_URL),
             SAct::Button(views::settings::WIKI) => self.open_web(crate::help_links::HELP_INDEX_URL),
@@ -17212,6 +17219,7 @@ mod tests {
         // A sample in a dropped folder: preview, send, a new channel, its folder; the structure commands last.
         let labels = right(&mut app, &mut c, |r| r.label == "Snare 01");
         assert_eq!(labels[..3], ["Preview", "Send to selected channel", "Add to instrument rack"]);
+        assert!(labels.iter().any(|l| l == crate::external_editor::OPEN));
         assert!(labels.iter().any(|l| l.starts_with("Show in ")));
         assert_eq!(labels[labels.len() - 2..], ["Collapse structure", "Reread structure"]);
         let n = app.state.session.project.channels.len();

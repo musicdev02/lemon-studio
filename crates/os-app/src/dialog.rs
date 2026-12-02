@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // Copyright (C) 2026 thacer13
 // Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
@@ -103,6 +104,8 @@ pub enum Then {
     Replace(PathBuf),
     /// File ▸ Browser extra search folders: the folder for this row (`App::search_folder_chosen`).
     BrowserFolder(usize),
+    /// File ▸ External tools: the explicitly selected audio editor executable.
+    ExternalAudioEditor,
     /// Switch all / selected audio clip channels to ▸: Ok sets these rack rows to this stretch method (spec:
     /// ui/channel-switches.md §1).
     StretchClips(Vec<usize>, i32),
