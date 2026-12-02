@@ -725,11 +725,11 @@ impl Played {
         self.disk.wake();
     }
 
-    /// One frame read at `pos` and `ratio` as [`resample::read`] reads the sample in memory: from the held frames or
-    /// the voice's ring. `None` while its frames are not in (live playback; the reader is asked for them). With `wait`
-    /// (an offline render) the frames are read now instead.
-    pub fn read(&self, feed: &mut Feed, pos: f64, ratio: f64, quality: Quality, wait: bool) -> Option<(f32, f32)> {
-        let n = self.frames();
+    /// One frame read at `pos` and `ratio` as [`resample::read`] reads the kept sample frames in memory. Use the
+    /// held frames or the voice's ring, and clamp interpolation to the voice's retained source length. Return
+    /// `None` while the reader is catching up, or read the frames now when `wait` is on for offline rendering.
+    pub fn read(&self, feed: &mut Feed, kept: usize, pos: f64, ratio: f64, quality: Quality, wait: bool) -> Option<(f32, f32)> {
+        let n = kept.min(self.frames());
         let (lo, hi) = resample::reach_with_quality(n, pos, ratio, quality);
         loop {
             // The voice's ring, once the frames are in.

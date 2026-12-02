@@ -1310,7 +1310,7 @@ fn render_voice(
             (_, Src::Ram(s)) => resample::read(&s.left[..kept], &s.right[..kept], pos, ratio, cx.quality),
             // From disk: the same frames read the same way. While its frames are late (live playback) the voice is
             // silent and keeps time (the frames are skipped); it fades back in once they are there.
-            (_, Src::Disk(d)) => match d.read(&mut v.feed, pos, ratio, cx.quality, cx.wait) {
+            (_, Src::Disk(d)) => match d.read(&mut v.feed, kept, pos, ratio, cx.quality, cx.wait) {
                 Some((a, b)) if v.gap > 0 => {
                     let g = 1.0 - v.gap as f32 / GAP as f32;
                     v.gap -= 1;

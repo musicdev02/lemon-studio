@@ -1374,6 +1374,38 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[test]
+    fn a_trimmed_sample_on_disk_obeys_the_declick_boundary() {
+        let dir = test_dir("disk-trim");
+        let path = dir.join("a.wav");
+        let half = 48000; // Past the initial held block, so the closing reads the streamed ring.
+        let audio: Vec<_> = (0..2 * half).flat_map(|frame| {
+            let value = if frame < half / 2 { 0.25 } else if frame < half { 0.0 } else { 0.75 };
+            [value, -value]
+        }).collect();
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&path).unwrap(), 48000, &audio).unwrap();
+        for (key, declick, closing, bleeds) in [(60, 0, half, false), (72, 0, half / 2, false), (60, 3, half, true)] {
+            let render = |keep| {
+                let mut rig = Rig::new(&path, keep, |_| {});
+                assert_eq!(rig.shared.on_disk().is_some(), keep);
+                rig.engine.wait = true;
+                let b = dsp::Block { declick, ..dsp::Block::default() };
+                rig.engine.note_on_id(key, 100.0 / 128.0, Some(1), &b);
+                rig.engine.end_at(1, 0.5, &b);
+                let (mut l, mut r) = (vec![0.0; half + 2000], vec![0.0; half + 2000]);
+                rig.engine.render(&mut l, &mut r, &b);
+                (l, r)
+            };
+            let ram = render(false);
+            let disk = render(true);
+            let closing_peak = |a: &[f32]| a[closing..].iter().map(|v| v.abs()).fold(0.0, f32::max);
+            eprintln!("Key {key}, declick mode {declick}: RAM peak {}, disk peak {}", closing_peak(&ram.0), closing_peak(&disk.0));
+            assert_eq!(closing_peak(&ram.0) > 0.1, bleeds);
+            same("trimmed closing", &ram, &disk);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     // A step that needs the whole file (reverse) or a realtime stretch method keeps the played sample in memory, with
     // Keep on disk on or off: the same sound.
     #[test]
