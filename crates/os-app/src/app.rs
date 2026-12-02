@@ -4795,7 +4795,7 @@ impl App {
             self.load_theme_file(&path);
             return;
         }
-        // macOS forwards file drops on hosted plugin windows to the main window. The Windows frame sends DropFile.
+        // A macOS drop received by the main window may be over a docked plugin editor.
         #[cfg(target_os = "macos")]
         if let Some(row) = self.plugin_window_under_cursor() {
             let path = path.to_string_lossy();
@@ -4959,9 +4959,8 @@ impl App {
         self.state.editor_host.row_at_screen(x, y)
     }
 
-    /// A browser sample released over a hosted plugin window (it sits above the main window, which keeps the mouse
-    /// capture during the drag): the plugin gets the file as if it came from Explorer (on macOS only Lemon Sampler takes
-    /// it, through its state). Returns whether it was one.
+    /// A browser sample released over a hosted plugin window. Slicer and Trio use their in-app load commands;
+    /// other editors use the platform's drop handler. Returns whether the pointer was over a hosted editor.
     #[cfg(any(windows, target_os = "macos"))]
     pub fn sample_to_plugin_window(&mut self, path: &str) -> bool {
         let Some((x, y)) = self.pointer_on_screen() else { return false };

@@ -973,6 +973,8 @@ mod gui {
                 link: peer,
                 last_page: 0,
             };
+            #[cfg(target_os = "macos")]
+            ed.win.accept_files();
             ed.run();
         });
         if thread.is_none() {
@@ -1032,7 +1034,11 @@ mod gui {
                         let acts = self.logic.wheel(x, y, notches, self.mods());
                         self.act(acts);
                     }
-                    Input::Key { .. } | Input::Drop { .. } => {}
+                    Input::Drop { path } => {
+                        self.logic.load(&path);
+                        self.dirty = true;
+                    }
+                    Input::Key { .. } => {}
                 }
                 if self.dirty && self.win.idle() {
                     self.paint();
