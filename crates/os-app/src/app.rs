@@ -19787,7 +19787,10 @@ mod tests {
                 if transport.tap(&mut pcm).saturating_sub(start) >= 12_000 {
                     let crossings: Vec<_> = pcm.windows(2).enumerate().filter_map(|(i, p)| (p[0] <= 0.0 && p[1] > 0.0).then_some(i)).collect();
                     assert!(crossings.len() > 5, "the sample's tone must render");
-                    let period = (crossings.last().unwrap() - crossings[0]) as f32 / (crossings.len() - 1) as f32;
+                    let mut periods: Vec<_> = crossings.windows(2).map(|p| p[1] - p[0]).collect();
+                    periods.sort_unstable();
+                    // Estimate the sustained period even if a device block boundary introduces a stray crossing.
+                    let period = periods[periods.len() / 2] as f32;
                     let amplitude = pcm.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
                     return (amplitude, period);
                 }
@@ -19805,6 +19808,7 @@ mod tests {
         current(&app, 0);
         let (quiet, untuned) = heard(&app);
         assert!(quiet > 0.01, "the first note renders audio: {quiet}");
+        assert!((untuned - 240.0).abs() <= 1.0, "the generated reference tone has a 240-frame period: {untuned}");
         app.mouse_move(geom.x_of(144.0), y);
         current(&app, 1);
         let (loud, pitched) = heard(&app);
