@@ -17992,6 +17992,86 @@ mod tests {
     }
 
     #[test]
+    fn piano_glue_joins_touching_notes_and_keeps_an_overlapping_voice() {
+        use crate::piano_tools::NCmd;
+        use crate::playlist::Cmd;
+        use os_engine::{Engine, PlayMode, SampleLibrary};
+        use os_model::{ChannelKind, Envelope};
+
+        let (mut app, mut canvas) = piano_with_note(100);
+        let pattern = app.state.pattern();
+        let channel = &mut app.state.session.project.get_mut().channels[app.state.selected_channel];
+        channel.kind = ChannelKind::Sampler;
+        channel.sample_path = None;
+        channel.plugin = None;
+        channel.plugin_state = None;
+        channel.enabled = true;
+        channel.mixer_track = 0;
+        channel.envelopes[Envelope::VOLUME] = Envelope {
+            enabled: true, delay: 100, attack: 100, hold: 100, decay: 100, sustain: 128, release: 100,
+            ..Envelope::default()
+        };
+        let ch = channel.index;
+        let note = |position, length, key| Note { length, key, pan: 0, ..Note::step(ch, position) };
+        let mut first = note(0, 72, 60);
+        first.set_colour(3);
+        let mut overlap = Note { pan: 128, release: 35, fine_pitch: 131, velocity: 70, ..note(36, 72, 60) };
+        overlap.set_colour(8);
+        let continuation = Note { position: 72, length: 24, ..first };
+        piano::pattern_mut(&mut app.state.session).notes = vec![first, overlap, continuation, note(90, 12, 64), note(96, 18, 60)];
+        app.mark_saved();
+        let rows = |app: &App| piano::notes(&app.state.session).iter().map(|n| (*n, n.id)).collect::<Vec<_>>();
+        let baseline = rows(&app);
+        let history = app.state.session.history.done;
+        let render = |app: &App| {
+            let mut lib = SampleLibrary::new(None);
+            let mut engine = Engine::new(&app.state.session.project, &mut lib, 24000, PlayMode::Pattern(pattern));
+            let mut stereo = Vec::new();
+            engine.render_ticks(144, &mut stereo);
+            stereo
+        };
+        let unchanged_voice = |audio: &[f32]| audio.chunks_exact(2).map(|f| f[1]).collect::<Vec<_>>();
+        let before = unchanged_voice(&render(&app));
+        assert!(before.iter().any(|x| x.abs() > 0.01), "the voice on the right is audible");
+
+        let glue = |app: &mut App, canvas: &mut Canvas| {
+            frame(app, canvas, None);
+            let button = hit_rect(app, &Action::PianoToolsMenu);
+            click(app, canvas, button);
+            let popup = app.state.playlist.popup.as_ref().unwrap();
+            let index = popup.items.iter().position(|i| i.cmd == Cmd::Piano(NCmd::Glue)).unwrap();
+            let item = hit_rect(app, &Action::PlPopup(index));
+            click(app, canvas, item);
+        };
+        app.state.piano.select(pattern, ch, vec![0, 1]);
+        glue(&mut app, &mut canvas);
+        assert_eq!(rows(&app), baseline, "overlapping voices alone do not glue");
+        assert_eq!(app.state.session.history.done, history);
+
+        app.state.piano.select(pattern, ch, vec![0, 1, 2, 3]);
+        glue(&mut app, &mut canvas);
+        let mut expected = baseline.clone();
+        expected[0].0.length = 96;
+        expected.remove(2);
+        assert_eq!(rows(&app), expected, "only the explicitly touching pair is joined");
+        assert_eq!(unchanged_voice(&render(&app)), before);
+        assert_eq!(app.state.session.history.done, history + 1);
+        app.undo_key(false);
+        assert_eq!(rows(&app), baseline);
+        crate::history_ui::ctrl_shift_z(&mut app.state);
+        assert_eq!(rows(&app), expected);
+
+        let path = std::env::temp_dir().join(format!("lemon-piano-glue-{}.lemon", std::process::id()));
+        app.save_to(path.clone());
+        let mut reopened = App::new(None);
+        crate::project_io::open_headless(&mut reopened.state.session, &path).unwrap();
+        reopened.state.set_pattern(pattern);
+        assert_eq!(rows(&reopened), expected);
+        assert_eq!(unchanged_voice(&render(&reopened)), before);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn piano_quantize_saves_and_reloads_a_selected_groove_in_another_meter() {
         use crate::dialog::{DHit, fake};
         use crate::keys::NamedKey;

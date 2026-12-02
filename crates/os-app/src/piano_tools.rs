@@ -839,19 +839,31 @@ pub fn chop_from_start(notes: Vec<Note>, size: u32) -> Vec<Note> {
     out
 }
 
-/// Join notes of the same key that touch or overlap into one (the first note's properties).
+/// Join touching notes of the same channel and pitch. The first note keeps its identity and properties.
 pub fn glue(mut notes: Vec<Note>) -> Vec<Note> {
-    notes.sort_by_key(|n| (n.key, n.position));
-    let mut out: Vec<Note> = Vec::new();
-    for n in notes {
-        if let Some(last) = out.last_mut().filter(|l| l.key == n.key && l.length > 0 && n.position <= l.position + l.length) {
-            let end = (last.position + last.length).max(n.position + n.length);
-            last.length = end - last.position;
+    let mut order: Vec<_> = (0..notes.len()).collect();
+    order.sort_by_key(|&i| notes[i].position);
+    let mut ends = std::collections::HashMap::<_, Vec<usize>>::new();
+    let mut joined = vec![false; notes.len()];
+    for i in order {
+        let n = notes[i];
+        if n.length == 0 {
             continue;
         }
-        out.push(n);
+        // A different voice can overlap the seam. Find an exact end instead of the previous start.
+        let start = (n.channel, n.key, u64::from(n.position));
+        let head = if let Some(head) = ends.get_mut(&start).and_then(Vec::pop) {
+            notes[head].length = notes[head].length.saturating_add(n.length);
+            joined[i] = true;
+            head
+        } else {
+            i
+        };
+        let kept = &notes[head];
+        let end = u64::from(kept.position) + u64::from(kept.length);
+        ends.entry((n.channel, n.key, end)).or_default().push(head);
     }
-    out
+    notes.into_iter().zip(joined).filter_map(|(n, joined)| (!joined).then_some(n)).collect()
 }
 
 /// splitmix64: a small, good-enough generator for humanizing.
