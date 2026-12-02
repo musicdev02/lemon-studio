@@ -7,14 +7,15 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use os_session::instrument_capture::{self as capture, Mapping};
+use os_session::instrument_capture::{self as capture, Mapping, ZoneTone};
 
 use crate::{app::App, dialog::{Body, Field, Then}, project_forms::Form};
 
 pub const TITLE: &str = "Create instrument from samples";
-pub const LABELS: [&str; 10] = [
+pub const LABELS: [&str; 13] = [
     "Lowest key", "Highest key", "Root key", "Lowest velocity", "Highest velocity", "Preview key", "Preview velocity",
     "Loop start frame", "Loop end (exclusive)", "Cycle group (0–4)",
+    "Attenuation (cB)", "Pan (%)", "Fine tuning (cents)",
 ];
 pub const ROWS: usize = 5;
 
@@ -58,6 +59,11 @@ impl Draft {
             }
         };
         zone.cycle_group = self.value(9)?;
+        zone.tone = ZoneTone {
+            attenuation_cb: self.fields[10].text.trim().parse().map_err(|_| format!("Enter attenuation in 0–{} cB", ZoneTone::MAX_ATTENUATION))?,
+            pan: self.fields[11].text.trim().parse().map_err(|_| "Enter pan in −100–100 percent")?,
+            fine_cents: self.fields[12].text.trim().parse().map_err(|_| "Enter fine tuning in −99–99 cents")?,
+        };
         zone.validate()?;
         Ok(zone)
     }
@@ -87,6 +93,9 @@ impl Draft {
                 field.set(&zone.loop_frames.map_or_else(String::new, |frames| frames[i].to_string()));
             }
             self.fields[9].set(&zone.cycle_group.to_string());
+            self.fields[10].set(&zone.tone.attenuation_cb.to_string());
+            self.fields[11].set(&zone.tone.pan.to_string());
+            self.fields[12].set(&zone.tone.fine_cents.to_string());
         }
         self.focus = None;
     }
@@ -370,10 +379,14 @@ mod tests {
         draft.fields[3].set("64");
         draft.fields[7].set("32");
         draft.fields[8].set("96");
+        draft.fields[10].set("120");
+        draft.fields[11].set("-40");
+        draft.fields[12].set("-25");
         let enter = Key::Named(NamedKey::Enter);
         app.dialog_key(&enter, false, false);
         let mapping = top(&mut app).unwrap().mappings().unwrap().remove(1);
         assert_eq!((mapping.velocity, mapping.loop_frames), ([64, 127], Some([32, 96])));
+        assert_eq!(mapping.tone, ZoneTone { attenuation_cb: 120, pan: -40, fine_cents: -25 });
         assert_eq!(app.state.session.history.done, history);
         let target = dir.join("Mapped.sf2");
         crate::dialog::fake::answer(Some(target.clone()));
@@ -393,6 +406,9 @@ mod tests {
         draft.select(1);
         assert_eq!((draft.fields[7].text.as_str(), draft.fields[8].text.as_str()), ("32", "96"));
         assert_eq!(draft.fields[3].text, "64");
+        assert_eq!(draft.fields[10].text, "120");
+        assert_eq!(draft.fields[11].text, "-40");
+        assert_eq!(draft.fields[12].text, "-25");
         app.dialog_key(&Key::Named(NamedKey::Escape), false, false);
         assert_eq!(app.state.session.history.done, history + 1);
         crate::dialog::fake::answer(Some(target.clone()));

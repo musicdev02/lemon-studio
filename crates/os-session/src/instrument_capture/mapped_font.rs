@@ -8,9 +8,9 @@ use std::{fs::File, io::Read, path::Path, sync::Arc};
 
 use lemon_soundfont::sf2::{Font, Modulator, SampleHeader, g};
 
-use super::{EmbeddedSource, Mapping, MAX_BANK_BYTES, MAX_MAPPED_FRAMES, MAX_MAPPED_ZONES};
+use super::{EmbeddedSource, Mapping, ZoneTone, MAX_BANK_BYTES, MAX_MAPPED_FRAMES, MAX_MAPPED_ZONES};
 
-/// Read only banks whose pitch, velocity, loops, and stereo audio can be preserved on export.
+/// Read only banks whose pitch, velocity, tone, loops, and stereo audio can be preserved on export.
 pub fn read_map(path: &Path) -> Result<Vec<Mapping>, String> {
     let mut bytes = Vec::new();
     File::open(path).and_then(|file| file.take(MAX_BANK_BYTES as u64 + 1).read_to_end(&mut bytes))
@@ -74,6 +74,16 @@ fn compatible_map(path: &Path, font: &Font) -> Option<Vec<Mapping>> {
         } else {
             [0, 127]
         };
+        let amount = |side: usize, op: usize| pair[side].gens.iter().find(|(id, _)| *id == op as u16).map(|(_, value)| *value);
+        let pan = i32::from(amount(0, g::PAN)?) + i32::from(amount(1, g::PAN)?);
+        let tone = ZoneTone {
+            attenuation_cb: u16::try_from(amount(0, g::ATTENUATION).unwrap_or_default()).ok()?,
+            pan: (pan / 10) as i16,
+            fine_cents: amount(0, g::FINE_TUNE).unwrap_or_default(),
+        };
+        // The two hard-panned sources shift together, with one side held at an end of the pan range.
+        // Their pan amounts therefore sum to ten times the authored percentage.
+        tone.validate().ok()?;
         let sustain = pair[0].gens.contains(&(g::SAMPLE_MODES as u16, 3));
         let loop_frames = loop_range(left, sustain)?;
         for (side, (zone, sample)) in pair.iter().zip(samples).enumerate() {
@@ -97,9 +107,9 @@ fn compatible_map(path: &Path, font: &Font) -> Option<Vec<Mapping>> {
             if layered {
                 expected.push((g::VEL_RANGE as u16, i16::from_le_bytes(velocity)));
             }
-            expected.push((g::PAN as u16, if side == 0 { -500 } else { 500 }));
+            expected.extend(tone.generators(side));
             if let Some([start, _]) = loop_frames {
-                expected.push((g::VOLENV_RELEASE as u16, super::capture_font::loop_release(low, root, rate, length as u32, start)));
+                expected.push((g::VOLENV_RELEASE as u16, super::capture_font::loop_release(low, root, rate, length as u32, start, tone.fine_cents)));
                 expected.push((g::SAMPLE_MODES as u16, 3));
             }
             expected.push((g::SAMPLE_ID as u16, (i * 2 + side) as i16));
@@ -113,7 +123,7 @@ fn compatible_map(path: &Path, font: &Font) -> Option<Vec<Mapping>> {
         let cycle_group = font.round_robin.as_ref().and_then(|cycle| {
             cycle.groups.iter().find(|group| group.zones.binary_search(&i).is_ok()).map(|group| group.id)
         }).unwrap_or_default();
-        let mapping = Mapping { path: path.into(), low, high, root, velocity, loop_frames, cycle_group, embedded: Some(embedded) };
+        let mapping = Mapping { path: path.into(), low, high, root, velocity, loop_frames, cycle_group, tone, embedded: Some(embedded) };
         mapping.validate().ok()?;
         result.push(mapping);
     }
