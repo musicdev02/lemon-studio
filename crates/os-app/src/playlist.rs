@@ -680,6 +680,7 @@ pub enum Cmd {
     DataFolder(crate::data_folder::DCmd),
     MidiOutReset(u32, u32),
     MidiOutSendNow(u32),
+    MidiController(crate::midi_controller_ui::Pick),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -832,6 +833,7 @@ pub enum EditTarget {
     MacroName(u32, u8),
     MacroRange(u32, u8, u32, u16),
     SurfaceControl(u32, usize, crate::control_surface_ui::Field),
+    MidiController(u32, crate::midi_controller_ui::Field),
     /// The mixer track menu's Insert multiple...: how many tracks to insert in front of this one.
     MixerInsert(u16),
     /// The mixer track menu's Create group...: the track's name, then the group's separators (`mixer::create_group`).
@@ -4128,6 +4130,7 @@ pub fn start_edit(s: &mut State, target: EditTarget, at: (f32, f32)) {
             .and_then(|m| m.links.into_iter().find(|l| (l.member, l.item) == (member, item)))
             .map(|l| format!("{}..{}", l.low * 100.0, l.high * 100.0)).unwrap_or_default(),
         EditTarget::SurfaceControl(owner, output, field) => crate::control_surface_ui::edit_text(s, owner, output, field),
+        EditTarget::MidiController(owner, field) => crate::midi_controller_ui::edit_text(s, owner, field),
         EditTarget::MixerInsert(_) => "2".into(),
         EditTarget::MixerGroup(_) => String::new(),
         EditTarget::Chords => crate::chord_tool::last(),
@@ -4179,7 +4182,7 @@ pub fn commit_edit(s: &mut State) {
             return;
         }
     }
-    if !matches!(e.target, EditTarget::NoteProperty(_) | EditTarget::ScriptNumber(_) | EditTarget::InternalMapping(_) | EditTarget::PointValue(_) | EditTarget::AutomationTempoRange(_)) {
+    if !matches!(e.target, EditTarget::NoteProperty(_) | EditTarget::ScriptNumber(_) | EditTarget::InternalMapping(_) | EditTarget::PointValue(_) | EditTarget::AutomationTempoRange(_) | EditTarget::MidiController(..)) {
         snapshot(&mut s.session);
     }
     let text = e.text.trim().to_string();
@@ -4270,6 +4273,9 @@ pub fn commit_edit(s: &mut State) {
         EditTarget::SurfaceControl(owner, output, field) => {
             s.message = crate::control_surface_ui::accept(s, owner, output, field, &text).err();
         }
+        EditTarget::MidiController(owner, field) => {
+            s.message = crate::midi_controller_ui::accept(s, owner, field, &text).err();
+        }
         EditTarget::ClipHandleValue(id, h) => {
             s.message = match text.trim_end_matches("ms").trim_end_matches("dB").trim().parse::<f32>() {
                 Ok(value) => set_handle(s, id, h, value),
@@ -4335,6 +4341,7 @@ pub fn run(app: &mut App, cmd: Cmd) -> Option<String> {
         Cmd::Param(c) => return app.params_cmd(c),
         Cmd::MidiOutReset(owner, option) => return app.midi_out_reset(owner, option),
         Cmd::MidiOutSendNow(owner) => return app.midi_out_send_now(owner),
+        Cmd::MidiController(pick) => return app.midi_controller_pick(pick),
         Cmd::OpenAutomationMenu(target, name, value) => {
             let (x, y) = app.mouse;
             app.state.playlist.popup = Some(knob_menu(&app.state, Some((target, name, value)), None, x, y));
@@ -5292,7 +5299,7 @@ pub fn run(app: &mut App, cmd: Cmd) -> Option<String> {
         Cmd::ChopPattern(_) => None,
         Cmd::Messages(_) => None,
         Cmd::DataFolder(_) => None,
-        Cmd::MidiOutReset(..) | Cmd::MidiOutSendNow(_) => None,
+        Cmd::MidiOutReset(..) | Cmd::MidiOutSendNow(_) | Cmd::MidiController(_) => None,
     };
     app.invalidate();
     msg

@@ -699,6 +699,8 @@ pub enum Command {
         #[serde(default)]
         reset_unticked: Option<u32>,
     },
+    /// Edits the native controller page or one assigned slot of a MIDI Out channel.
+    EditMidiOutController { channel: u32, edit: crate::lemon_midi_out::ControllerEdit },
     /// The wet and dry levels 0..=1 of member `member` of the container held by `container` (the id of a mixer slot,
     /// or of a channel whose instrument is a container).
     SetMember {
@@ -1712,6 +1714,7 @@ impl Command {
             Command::SwapPlaylistTracks { .. } | Command::InsertPlaylistTrack { .. } | Command::DeletePlaylistTrack { .. } | Command::ResetPlaylistTrack { .. } => crate::edit::playlist::ARRANGER_EDIT,
             Command::SetClipLfo { .. } => "Automation clip LFO",
             Command::SetMidiOut { .. } => "MIDI Out setting",
+            Command::EditMidiOutController { .. } => "Edit MIDI Out controller",
             Command::SetMember { .. } => crate::container::LEVEL,
             Command::MoveMember { .. } => crate::container::MOVE,
             Command::RemoveMember { .. } => crate::container::REMOVE,
@@ -1905,7 +1908,9 @@ impl Command {
             Command::WrapEffects { .. } | Command::WrapInstrument { .. } => Taken::Project(Box::new(Side::of(s))),
             Command::EditContainerMacros { edit: crate::container::MacroEdit::Delete { .. }, .. } => Taken::Project(Box::new(Side::of(s))),
             Command::SetClipLfo { channel, .. } => Taken::Lfo(*channel, Box::new(clip_lfo(p, *channel)?.clone())),
-            Command::SetMidiOut { channel, .. } => Taken::Channel(Box::new(p.channels[channel_row(p, *channel)?].clone())),
+            Command::SetMidiOut { channel, .. } | Command::EditMidiOutController { channel, .. } => {
+                Taken::Channel(Box::new(p.channels[channel_row(p, *channel)?].clone()))
+            }
             Command::SetMember { container, .. }
             | Command::MoveMember { container, .. }
             | Command::RemoveMember { container, .. }
@@ -2288,6 +2293,7 @@ impl Command {
                     misc: Default::default(),
                     sound: if kind == ChannelKind::AudioClip && sample.as_deref().is_some_and(|p| !p.is_empty()) { os_model::ChannelSound { sampler_flags: Some(os_model::ChannelSound::AUDIO_CLIP_FLAGS), ..Default::default() } } else { Default::default() },
                     lemon_icon: None,
+                    midi_out_controllers: None,
                 };
                 s.project.get_mut().channels.push(ch);
                 if let Some(a) = auto {
@@ -3733,6 +3739,20 @@ impl Command {
                 st.map_color = map_color.unwrap_or(st.map_color);
                 st.unticked = reset_unticked.unwrap_or(st.unticked);
                 crate::lemon_midi_out::set_row_settings(s.project.get_mut(), row, &st);
+                none
+            }
+            Command::EditMidiOutController { channel, edit } => {
+                let row = channel_row(&s.project, channel)?;
+                let c = &s.project.channels[row];
+                if !crate::lemon_midi_out::is_midi_out(c) {
+                    return Err(format!("channel {channel} is not a MIDI Out"));
+                }
+                let existing = c.midi_out_controllers.as_deref();
+                let mut pages = existing.cloned().unwrap_or_default();
+                edit.apply(&mut pages)?;
+                if existing.map_or_else(|| pages != os_model::midi_out::Controllers::default(), |old| *old != pages) {
+                    s.project.get_mut().channels[row].midi_out_controllers = Some(Box::new(pages));
+                }
                 none
             }
             Command::SetMember { container, member, wet, dry, name, color, icon, auto_bypass, threaded } => {

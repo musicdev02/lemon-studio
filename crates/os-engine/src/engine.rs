@@ -6653,6 +6653,7 @@ mod tests {
             layer_children: vec![],
             envelopes: Default::default(), rack: Default::default(), misc: Default::default(), sound: Default::default(),
             lemon_icon: None,
+            midi_out_controllers: None,
         }
     }
 

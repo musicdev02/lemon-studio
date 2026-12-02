@@ -340,6 +340,7 @@ fn op_name(c: &Command) -> &'static str {
         Command::ResetPlaylistTrack { .. } => "reset_playlist_track",
         Command::SetClipLfo { .. } => "set_clip_lfo",
         Command::SetMidiOut { .. } => "set_midi_out",
+        Command::EditMidiOutController { .. } => "edit_midi_out_controller",
         Command::SetMember { .. } => "set_member",
         Command::SetContainerAudioRoutes { .. } => "set_container_audio_routes",
         Command::SetContainerOutputTrack { .. } => "set_container_output_track",

@@ -164,6 +164,11 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut
     if crate::project_files::is_flp(target) && proj.channels.iter().any(|c| c.misc.pitch_range != 2) {
         lost.push("channel pitch ranges");
     }
+    if crate::project_files::is_flp(target) && proj.channels.iter().any(|c| {
+        os_model::midi_out::is_midi_out(c) && c.midi_out_controllers.is_some()
+    }) {
+        lost.push("MIDI Out controller pages");
+    }
     if crate::project_files::is_flp(target) && crate::lemon_state::uses_automation_lfo_continuation(&proj) {
         lost.push("automation LFO continuation");
     }
@@ -185,6 +190,7 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut
                 extra.push(os_flp::lemon::automation_tempo_ranges_event(&proj));
                 extra.extend(programs.event());
                 extra.push(os_flp::lemon::channel_pitch_ranges_event(&proj));
+                extra.push(os_flp::lemon::midi_out_controllers_event(&proj));
                 extra.push(crate::lemon_state::automation_lfo_continuation(&proj));
             }
             crate::project_io::lemon_or_flp(&mut file, target, extra)

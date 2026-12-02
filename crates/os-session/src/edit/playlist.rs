@@ -1324,6 +1324,7 @@ pub fn audio_clip_channel() -> Channel {
         misc: Default::default(),
         sound: os_model::ChannelSound { sampler_flags: Some(os_model::ChannelSound::AUDIO_CLIP_FLAGS), ..Default::default() },
         lemon_icon: None,
+        midi_out_controllers: None,
     }
 }
 

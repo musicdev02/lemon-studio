@@ -16,6 +16,7 @@ pub mod chords;
 pub mod clip_lfo;
 pub mod crossfade;
 pub mod curve;
+pub mod midi_out;
 pub mod pattern_loops;
 
 /// A stable identity for a channel, pattern, mixer track, arrangement, playlist clip or mixer slot's plugin: it stays
@@ -748,6 +749,8 @@ pub struct Channel {
     pub sound: ChannelSound,
     /// Lemon Studio's icon for the channel (by name), kept in `.lemon`; FL's own is [`ChannelRack::icon`].
     pub lemon_icon: Option<String>,
+    /// Configured native MIDI Out controller pages.
+    pub midi_out_controllers: Option<Box<midi_out::Controllers>>,
 }
 
 impl Channel {

@@ -248,6 +248,7 @@ fn target_text(t: Target) -> String {
             KnobId::Send(a, b) => format!("send:{a}:{b}"),
             KnobId::ChanVol(r) => format!("chanvol:{r}"),
             KnobId::ChanPan(r) => format!("chanpan:{r}"),
+            KnobId::MidiController(r, slot) => format!("midi-controller:{r}:{slot}"),
             KnobId::Swing => "swing".into(),
             KnobId::Eq(m, b, f) => format!("eq:{m}:{b}:{f}"),
             KnobId::Strum(_) | KnobId::Arp(_) | KnobId::PianoDlg(_) | KnobId::AutoLfo(..) | KnobId::MidiOut(..) | KnobId::Member(..) | KnobId::Macro(..) => "none".into(),
@@ -278,6 +279,11 @@ fn parse_target(s: &str) -> Option<Target> {
         "send" => Target::Knob(KnobId::Send(n()? as u16, n()? as u16)),
         "chanvol" => Target::Knob(KnobId::ChanVol(n()?)),
         "chanpan" => Target::Knob(KnobId::ChanPan(n()?)),
+        "midi-controller" => {
+            let row = n()?;
+            let slot = u8::try_from(n()?).ok().filter(|&slot| usize::from(slot) < os_model::midi_out::KNOB_COUNT)?;
+            Target::Knob(KnobId::MidiController(row, slot))
+        }
         "eq" => Target::Knob(KnobId::Eq(n()? as u16, n()? as u8, n()? as u8)),
         "fader" => Target::Fader(n()? as u16),
         "param" => Target::Param(n()?, n()?),

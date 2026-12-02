@@ -156,6 +156,11 @@ fn paint_midi_out(ui: &mut Ui, s: &State, body: Rect) {
     use crate::lemon_midi_out::{row_settings, MoKnob};
     let t = ui.t;
     let row = s.plugin_channel;
+    if let Some((_, page)) = s.midi_controller_page.filter(|(owner, _)| {
+        s.session.project.channels.get(row).is_some_and(|channel| channel.id.0 == *owner)
+    }) {
+        return paint_midi_controllers(ui, s, body, row, page);
+    }
     let st = row_settings(&s.session.project, row).unwrap_or_default();
     let f = Font::new(15);
     let lines: [(&str, &[MoKnob]); 5] = [("Generator", &[]), ("Channel", &[MoKnob::Channel]), ("Port", &[MoKnob::Port]), ("Patch", &[MoKnob::Patch]), ("Bank", &[MoKnob::Bank, MoKnob::Bank2])];
@@ -190,8 +195,47 @@ fn paint_midi_out(ui: &mut Ui, s: &State, body: Rect) {
     super::button_face(ui, reset, look);
     ui.c.text_center(f, reset, t.text, "On reset");
     ui.hit(reset, Action::MidiOutResetMenu(row), "Choose what MIDI Out sends on transport reset");
+    midi_button(ui, Rect::new(reset.x, reset.y - 32.0, reset.w, reset.h), "Controllers", Action::MidiControllers(row),
+        "Open the MIDI Out controller pages");
     knob(ui, s, KnobId::ChanVol(row), body.right() - 104.0, body.y + 34.0, "VOL");
     knob(ui, s, KnobId::ChanPan(row), body.right() - 44.0, body.y + 34.0, "PAN");
+}
+
+fn midi_button(ui: &mut Ui, r: Rect, label: &str, action: Action, hint: &str) {
+    let look = if r.contains(ui.mouse.0, ui.mouse.1) { super::Look::Hover } else { super::Look::Off };
+    super::button_face(ui, r, look);
+    ui.c.push_clip(r.inset(4.0));
+    ui.c.text_center(Font::new(13), r, ui.t.text, label);
+    ui.c.pop_clip();
+    ui.hit(r, action, hint.to_owned());
+}
+
+fn paint_midi_controllers(ui: &mut Ui, s: &State, body: Rect, row: usize, page: u8) {
+    let Some(pages) = crate::lemon_midi_out::row_controller_pages(&s.session.project, row) else { return };
+    let Some(label) = pages.page_names.get(usize::from(page)) else { return };
+    let back = Rect::new(body.x + 12.0, body.y + 8.0, 72.0, 24.0);
+    midi_button(ui, back, "MIDI Out", Action::MidiControllers(row), "Return to MIDI Out settings");
+    let page_box = Rect::new(back.right() + 8.0, back.y, 180.0, back.h);
+    let page_name = if label.is_empty() { format!("Page {}", page + 1) } else { label.clone() };
+    midi_button(ui, page_box, &page_name, Action::MidiControllerPages(row), "Choose or rename a controller page");
+    let first = crate::midi_controller_ui::first_slot(page);
+    let cell = (body.w - 24.0) / 3.0;
+    for offset in 0..9 {
+        let slot = first + offset;
+        let cx = body.x + 12.0 + (f32::from(offset % 3) + 0.5) * cell;
+        let cy = body.y + 56.0 + f32::from(offset / 3) * 50.0;
+        let button = Rect::new(cx - 46.0, cy + 14.0, 92.0, 18.0);
+        let action = Action::MidiControllerOptions(row, slot);
+        if let Some(control) = pages.knobs.get(&slot) {
+            knob(ui, s, KnobId::MidiController(row, slot), cx, cy, "");
+            let name = if control.label.is_empty() { format!("Controller {}", slot + 1) } else { control.label.clone() };
+            let hint = if control.name.is_empty() { "Configure this controller" } else { &control.name };
+            midi_button(ui, button, &name, action, hint);
+            led(ui, button.x + 4.0, button.cy(), control.enabled);
+        } else {
+            midi_button(ui, button, "Assign…", action, "Assign a MIDI controller to this slot");
+        }
+    }
 }
 
 /// An automation clip's settings: its curve, its range (the channel's pan knob is the minimum, its volume knob the

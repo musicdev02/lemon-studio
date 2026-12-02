@@ -881,6 +881,7 @@ pub fn load(file: &FlpFile) -> Result<Project, ProjectError> {
     }
     crate::lemon::load_full_porta(file, &mut p.channels);
     crate::lemon::load_channel_pitch_ranges(file, &mut p.channels);
+    crate::lemon::load_midi_out_controllers(file, &mut p.channels);
     crate::lemon::load_automation_tempo_ranges(file, &mut p.automations);
     crate::lemon::load_arp_templates(file, &mut p.channels);
     for &i in &l.links {
@@ -988,6 +989,7 @@ fn load_channel(events: &[Event], loc: &ChannelLoc, enc: TextEnc) -> Channel {
         misc: load_misc(block),
         sound: load_sound(block, &i32_at),
         lemon_icon: None,
+        midi_out_controllers: None,
     }
 }
 
@@ -4494,6 +4496,7 @@ mod tests {
             layer_children: vec![],
             envelopes: Default::default(), rack: Default::default(), misc: Default::default(), sound: Default::default(),
             lemon_icon: None,
+            midi_out_controllers: None,
         }
     }
 

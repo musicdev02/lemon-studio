@@ -17,16 +17,20 @@ use std::sync::{Arc, OnceLock};
 
 use crossbeam_queue::ArrayQueue;
 use os_engine::{Instrument, TransportInfo};
+use os_model::midi_out::{self, Controllers, KNOB_COUNT, MAX_POSITION};
 use os_model::{Channel, ChannelKind};
+
+mod controller;
+pub use controller::{ControllerEdit, ControllerIn, ControllerKind};
 
 /// What the ADD menu and a new channel call it.
 pub const LEMON_MIDI_OUT: &str = "MIDI Out";
 /// The plugin name project files store for it (event 201).
-pub const FILE_NAME: &str = "MIDI out";
+pub const FILE_NAME: &str = midi_out::FILE_NAME;
 
 /// Whether a channel holds a MIDI Out.
 pub fn is_midi_out(ch: &Channel) -> bool {
-    ch.kind == ChannelKind::Plugin && ch.plugin.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(FILE_NAME))
+    midi_out::is_midi_out(ch)
 }
 
 // The state's fields (spec §2).
@@ -49,22 +53,6 @@ pub const RESET_PAN: u32 = 8;
 pub const RESET_VOLUME: u32 = 16;
 pub const RESET_PROGRAM: u32 = 32;
 pub const RESET_MASK: u32 = RESET_PITCH | RESET_RANGE | RESET_CUT | RESET_PAN | RESET_VOLUME | RESET_PROGRAM;
-
-/// The default controller records: knob index, controller, full name, short name (spec §1).
-const RECORDS_DEFAULT: [(u8, u16, &str, &str); 12] = [
-    (0, 1, "Modulation wheel", "Mod"),
-    (1, 2, "Breath control", "Breath"),
-    (2, 4, "Foot controller", "Foot"),
-    (3, 5, "Portamento time", "Port. Time"),
-    (4, 91, "Reverb send level", "Reverb"),
-    (5, 93, "Chorus send level", "Chorus"),
-    (9, 64, "Damper pedal", "Damper"),
-    (10, 65, "Portamento", "Porta."),
-    (11, 66, "Sustenuto", "Sustenuto"),
-    (12, 67, "Soft pedal", "Soft pedal"),
-    (13, 68, "Legato Footswitch", "Legato"),
-    (14, 69, "Hold 2", "Hold 2"),
-];
 
 /// The settings Lemon Studio edits (spec §2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,9 +155,9 @@ pub fn default_state() -> Vec<u8> {
     b.extend_from_slice(&0u32.to_le_bytes()); // port
     b.extend_from_slice(&[1, 0, 1, 0, 0, 0]); // send levels, map colour, patch 1, 0, u16 0
     b.resize(RECORDS, 0);
-    for (knob, cc, full, short) in RECORDS_DEFAULT {
+    for (knob, cc, full, short) in midi_out::STANDARD_CC {
         b.push(knob);
-        b.extend_from_slice(&cc.to_le_bytes());
+        b.extend_from_slice(&u16::from(cc).to_le_bytes());
         b.extend_from_slice(&[0, 0x80]);
         b.extend_from_slice(&0u32.to_le_bytes()); // CC
         b.extend_from_slice(&0u32.to_le_bytes());
@@ -180,7 +168,7 @@ pub fn default_state() -> Vec<u8> {
         pascal(&mut b, short);
     }
     b.push(0xff);
-    for name in ["Basic controllers", "Boolean controllers", "Page 3", "Page 4", "Page 5", "Page 6", "Page 7", "Page 8"] {
+    for name in midi_out::PAGE_NAMES {
         pascal(&mut b, name);
     }
     b.extend_from_slice(&0u32.to_le_bytes());
@@ -351,6 +339,7 @@ pub struct MidiOutInstrument {
     held: Vec<HeldNote>,
     pending: Option<NoteAttack>,
     routes: Vec<RouteState>,
+    controllers: Option<Box<controller::Bank>>,
     /// The song is playing (the last `transport` said so) and where it was.
     playing: bool,
     last_frame: u64,
@@ -387,7 +376,17 @@ impl MidiOutInstrument {
     pub fn new(live: Live, sink: Arc<ArrayQueue<Out>>) -> MidiOutInstrument {
         MidiOutInstrument {
             live, sink, held: Vec::with_capacity(16), pending: None, routes: Vec::with_capacity(16),
+            controllers: None,
             playing: false, last_frame: 0, told: false,
+        }
+    }
+
+    fn set_controller_pages(&mut self, pages: Option<&Controllers>, send_changes: bool) {
+        if let Some(pages) = pages {
+            let bank = self.controllers.get_or_insert_with(Box::default);
+            bank.sync(&self.sink, self.live.settings, pages, send_changes);
+        } else if let Some(mut bank) = self.controllers.take() {
+            bank.cut(&self.sink);
         }
     }
 
@@ -421,6 +420,9 @@ impl MidiOutInstrument {
         for (b, n) in reset_messages(&self.live) {
             self.send(b, n);
         }
+        if let Some(bank) = &mut self.controllers {
+            bank.resend(&self.sink);
+        }
         let s = self.live.settings;
         let range = self.live.bend_range.clamp(1, 127);
         let [volume, pan] = control_values(self.live.volume, self.live.pan);
@@ -445,6 +447,9 @@ impl MidiOutInstrument {
             self.push(note.port, [0x80 | note.channel, note.key, 64], 3);
         }
         self.held.clear();
+        if let Some(bank) = &mut self.controllers {
+            bank.cut(&self.sink);
+        }
     }
 
     /// The engine supplies initial tuning just after the attack callback. Keep that attack pending until all its
@@ -550,6 +555,21 @@ impl Drop for MidiOutInstrument {
 impl Instrument for MidiOutInstrument {
     fn active(&self) -> bool {
         !self.held.is_empty()
+    }
+
+    fn param(&mut self, _offset: u32, index: u32, value: f64) {
+        if let Some(bank) = &mut self.controllers {
+            let position = (value.clamp(0.0, 1.0) * f64::from(MAX_POSITION)).round() as u16;
+            bank.automate(&self.sink, index, position);
+        }
+    }
+
+    fn param_range(&self, index: usize) -> Option<(f64, f64)> {
+        (index < KNOB_COUNT).then_some((0.0, f64::from(MAX_POSITION)))
+    }
+
+    fn tick_params(&self) -> bool {
+        true
     }
 
     fn midi_control_levels(&mut self, volume: f64, pan: f64) {
@@ -760,6 +780,13 @@ pub fn row_settings(p: &os_model::Project, row: usize) -> Option<Settings> {
     Some(ch.plugin_state.as_deref().map_or_else(Settings::default, settings))
 }
 
+/// The existing controller page configuration, or the standard unassigned/default controls of a MIDI Out.
+pub fn row_controller_pages(p: &os_model::Project, row: usize) -> Option<&Controllers> {
+    static DEFAULT: OnceLock<Controllers> = OnceLock::new();
+    let ch = p.channels.get(row).filter(|c| is_midi_out(c))?;
+    Some(ch.midi_out_controllers.as_deref().unwrap_or_else(|| DEFAULT.get_or_init(Controllers::default)))
+}
+
 /// Writes `s` into rack row `row`'s state (a MIDI Out channel); whether anything changed.
 pub fn set_row_settings(p: &mut os_model::Project, row: usize, s: &Settings) -> bool {
     let Some(ch) = p.channels.get_mut(row).filter(|c| is_midi_out(c)) else { return false };
@@ -772,25 +799,29 @@ pub fn set_row_settings(p: &mut os_model::Project, row: usize, s: &Settings) -> 
 /// Every MIDI Out channel has its instrument, with the channel's settings and levels; rows that are no longer MIDI
 /// Out channels lose theirs. Runs every tick.
 pub fn sync_midi_outs(s: &mut crate::session::Session) {
-    let rows: Vec<(usize, Live)> = s.project.channels.iter().enumerate().filter(|(_, c)| is_midi_out(c)).map(|(r, c)| (r, Live::of(c))).collect();
+    let rows: Vec<_> = s.project.channels.iter().enumerate().filter(|(_, c)| is_midi_out(c))
+        .map(|(row, c)| (row, Live::of(c), c.midi_out_controllers.as_deref())).collect();
     let outs = &mut s.plugins.midi_outs;
     if rows.is_empty() && outs.is_empty() {
         return;
     }
     let before = outs.len();
-    outs.retain(|r, _| rows.iter().any(|(x, _)| x == r));
+    outs.retain(|r, _| rows.iter().any(|(x, _, _)| x == r));
     let mut changed = outs.len() != before;
-    for (row, live) in rows {
+    for (row, live, pages) in rows {
         match outs.get(&row) {
             Some(i) => {
                 if let Ok(mut i) = i.lock() {
                     if i.live != live {
                         i.live = live;
                     }
+                    i.set_controller_pages(pages, true);
                 }
             }
             None => {
-                outs.insert(row, Arc::new(std::sync::Mutex::new(MidiOutInstrument::new(live, queue().clone()))));
+                let mut instrument = MidiOutInstrument::new(live, queue().clone());
+                instrument.set_controller_pages(pages, false);
+                outs.insert(row, Arc::new(std::sync::Mutex::new(instrument)));
                 changed = true;
             }
         }
@@ -813,6 +844,7 @@ pub fn make_midi_out(ch: &mut Channel, s: &Settings) {
     ch.kind = ChannelKind::Plugin;
     ch.plugin = Some(FILE_NAME.into());
     ch.plugin_state = Some(state_with(s));
+    ch.midi_out_controllers = None;
     ch.clear_sample();
     ch.color = Some(COLOR);
     ch.mixer_track = 0;
@@ -1042,6 +1074,86 @@ mod tests {
         assert_eq!(controls, [
             (0, 7, [0xb4, 10, 64]), (0, 7, [0xb4, 7, 64]), (4, 7, [0xb4, 7, 36]),
             (8, 7, [0xb4, 10, 96]), (20, 7, [0xb4, 7, 100]),
+        ]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn native_midi_out_controller_pages_send_saved_assignments_and_song_automation() {
+        use crate::{project_io, session::Session, settings_file::SettingsStore, transport::Transport};
+        use os_engine::{Engine, PlayMode, SampleLibrary};
+        use os_model::{ControlPoint, Project, midi_out::{Knob, Message}, target::PLUGIN_PARAM};
+
+        let dir = std::env::temp_dir().join(format!("lemon-midi-controls-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("MIDI controls.lemon");
+        let mut p = crate::projects::test_project();
+        p.tempo = Some(120.0);
+        let ch = &mut p.channels[0];
+        make_midi_out(ch, &Settings { channel: 4, port: 7, unticked: RESET_MASK & !RESET_CUT, ..Settings::default() });
+        let mut pages = Controllers::default();
+        pages.page_names[2] = "Expression ♫".into();
+        for (slot, message, channel, position) in [
+            (0, Message::Cc(11), None, 0),
+            (1, Message::Rpn(327), Some(2), 4096),
+            (2, Message::Nrpn(451), Some(8), 8192),
+            (3, Message::ChannelPressure, None, 4096),
+            (4, Message::Note { velocity: 99 }, Some(11), 0),
+        ] {
+            let mut knob = Knob::new(message);
+            knob.enabled = true;
+            knob.position = position;
+            knob.channel = channel;
+            knob.label = format!("Control {slot}");
+            pages.knobs.insert(slot, knob);
+        }
+        pages.knobs.get_mut(&4).unwrap().low = 36;
+        pages.knobs.get_mut(&4).unwrap().high = 48;
+        ch.midi_out_controllers = Some(Box::new(pages.clone()));
+        let raw = ch.plugin_state.clone();
+        let index = ch.index;
+        p.patterns[0].controls = [
+            (4, 0, MAX_POSITION),
+            (8, 4, MAX_POSITION),
+            (12, 4, 8192),
+            (16, 4, 0),
+        ].into_iter().map(|(tick, slot, value)| {
+            ControlPoint::new(tick, index, PLUGIN_PARAM + slot, i32::from(value))
+        }).collect();
+        let mut current = Session::new(p, Transport::new(None), SettingsStore::memory());
+        let (saved, message) = project_io::save(&mut current, &path);
+        assert!(saved.is_ok(), "{message}");
+        let mut opened = Session::new(Project::default(), Transport::new(None), SettingsStore::memory());
+        project_io::open_headless(&mut opened, &path).unwrap();
+        let ch = &opened.project.channels[0];
+        assert_eq!(ch.midi_out_controllers.as_deref(), Some(&pages));
+        assert_eq!(ch.plugin_state, raw);
+
+        let queue = Arc::new(ArrayQueue::new(64));
+        let mut inst = MidiOutInstrument::new(Live::of(ch), queue.clone());
+        inst.set_controller_pages(ch.midi_out_controllers.as_deref(), false);
+        assert!(queue.pop().is_none());
+        let mut samples = SampleLibrary::new(None);
+        let mut engine = Engine::new(&opened.project, &mut samples, 48_000, PlayMode::Pattern(1));
+        engine.set_instrument(0, Arc::new(std::sync::Mutex::new(inst)));
+        let mut received = Vec::new();
+        for tick in 0..20 {
+            engine.process(&mut [0.0; 500]);
+            received.extend(std::iter::from_fn(|| queue.pop()).map(|out| {
+                assert_eq!(out.port, 7);
+                (tick, out.bytes, out.len)
+            }));
+        }
+        assert_eq!(received, [
+            (0, [0xb4, 11, 0], 3),
+            (0, [0xb2, 101, 2], 3), (0, [0xb2, 100, 71], 3), (0, [0xb2, 6, 32], 3), (0, [0xb2, 38, 0], 3),
+            (0, [0xb2, 101, 127], 3), (0, [0xb2, 100, 127], 3),
+            (0, [0xb8, 99, 3], 3), (0, [0xb8, 98, 67], 3), (0, [0xb8, 6, 64], 3), (0, [0xb8, 38, 0], 3),
+            (0, [0xb8, 99, 127], 3), (0, [0xb8, 98, 127], 3),
+            (0, [0xd4, 32, 0], 2),
+            (4, [0xb4, 11, 127], 3),
+            (8, [0x9b, 48, 99], 3), (12, [0x8b, 48, 64], 3), (12, [0x9b, 42, 99], 3),
+            (16, [0x8b, 42, 64], 3),
         ]);
         std::fs::remove_dir_all(dir).unwrap();
     }

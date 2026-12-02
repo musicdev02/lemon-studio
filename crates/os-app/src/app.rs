@@ -238,6 +238,9 @@ pub enum Action {
     AutomationTargets(u16),
     AutomationClipOptions(u16),
     MidiOutResetMenu(usize),
+    MidiControllers(usize),
+    MidiControllerPages(usize),
+    MidiControllerOptions(usize, u8),
     Step(usize, u32),
     /// Channel rack: activity / select slot, mixer track box (drag), add channel, resize edges
     /// (`views::rack::EDGE_*` bits).
@@ -1169,6 +1172,7 @@ pub struct State {
     /// The piano roll's Flam, Flip and Scale levels dialogs: where each was, their settings, the preview session.
     pub piano_dlg: crate::piano_dlg::Ui,
     pub(crate) script_output: crate::script_output::Log,
+    pub(crate) midi_controller_page: Option<(u32, u8)>,
     /// Mixer selection, slot requests, meters (spec: ui/mixer.md).
     pub mixer: crate::mixer::MixerUi,
     /// Open child windows, bottom to top.
@@ -1779,6 +1783,7 @@ impl App {
                 arp: Default::default(),
                 piano_dlg: Default::default(),
                 script_output: Default::default(),
+                midi_controller_page: None,
                 toggles: vec!["typing"],
                 clock: crate::clock::Clock::load(),
                 toolbar: views::toolbar::Opts::load(),
@@ -6139,6 +6144,12 @@ impl App {
         };
         Some(match *a {
             Action::Knob(crate::knobs::KnobId::Macro(t, k, id)) => return crate::container_ui::macro_automation(s, t, k, id),
+            Action::Knob(id @ crate::knobs::KnobId::MidiController(row, slot)) => {
+                let ch = chan(row)?;
+                let knob = crate::lemon_midi_out::row_controller_pages(&s.session.project, row)?.knobs.get(&slot)?;
+                let label = if knob.name.is_empty() { format!("Controller {}", slot + 1) } else { knob.name.clone() };
+                (target::channel_param(ch.index, u16::from(slot)), format!("{} · {label}", chan_name(row)), f64::from(s.knob(id)))
+            }
             Action::Knob(crate::knobs::KnobId::ChanVol(row)) => {
                 let ch = chan(row).filter(|ch| ch.kind != ChannelKind::Automation)?;
                 (target::channel(ch.index, target::CHANNEL_VOLUME), format!("{} - Channel volume", chan_name(row)), ch.volume)
@@ -9967,6 +9978,9 @@ impl App {
             Action::AutomationTargets(ch) => self.open_automation_targets(ch),
             Action::AutomationClipOptions(ch) => self.open_automation_clip_options(ch),
             Action::MidiOutResetMenu(row) => self.midi_out_reset_menu(row),
+            Action::MidiControllers(row) => self.show_midi_controllers(row),
+            Action::MidiControllerPages(row) => self.midi_controller_page_menu(row),
+            Action::MidiControllerOptions(row, slot) => self.midi_controller_options(row, slot),
             Action::Pat(h) => crate::patterns::hit(s, h),
             Action::Dlg(h) => self.dialog_click(h),
             Action::SongInfo => self.close_song_info(),
@@ -10506,7 +10520,7 @@ impl App {
             Action::ChannelSelect(i) => rk::channel_menu(s, i, x, y),
             Action::ChannelEnable(i) => rk::led_menu(s, i, self.automation_target(a), x, y),
             Action::RackMixer(i) => rk::mixer_menu(s, i, self.automation_target(a), x, y),
-            Action::Knob(k @ (KnobId::ChanVol(_) | KnobId::ChanPan(_) | KnobId::Swing)) => rk::knob_menu(s, k, self.automation_target(a), x, y),
+            Action::Knob(k @ (KnobId::ChanVol(_) | KnobId::ChanPan(_) | KnobId::Swing | KnobId::MidiController(..))) => rk::knob_menu(s, k, self.automation_target(a), x, y),
             Action::RackFilter => rk::filter_edit_menu(&s.session, x, y),
             Action::RackLen => rk::length_menu(&s.session, x, y),
             Action::RackLoop => rk::loop_menu(s, x, y),
