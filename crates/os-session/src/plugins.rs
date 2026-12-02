@@ -2229,7 +2229,7 @@ mod slot_tests {
     }
 
     #[test]
-    fn sampler_volume_sustain_automation_reaches_an_already_held_note() {
+    fn sampler_volume_envelope_automation_reaches_an_already_held_note() {
         use crate::{project_io, session::Session, settings_file::SettingsStore};
 
         let dir = tempfile::tempdir().unwrap();
@@ -2260,7 +2260,10 @@ mod slot_tests {
         let index = plugins.index_of(LEMON_SAMPLER).unwrap();
         let state = sampler_state(&saved.settings, channel);
         plugins.create_with(0, index, Some(&state)).unwrap();
-        let sustain = plugins.param_infos(0).iter().position(|info| info.name == "Volume sustain").unwrap() as u32;
+        let params = plugins.param_infos(0);
+        let find_param = |name: &str| params.iter().position(|info| info.name == name).unwrap() as u32;
+        let sustain = find_param("Volume sustain");
+        let envelope = find_param("Volume envelope");
         let levels = {
             let mut player = plugins.hosted[&0].plugin.lock().unwrap();
             let render = |player: &mut dyn os_engine::Instrument| {
@@ -2274,16 +2277,25 @@ mod slot_tests {
                 player.param(0, sustain, value);
                 render(&mut *player)
             });
+            let bypass = [0.0, 1.0].map(|value| {
+                player.param(0, envelope, value);
+                render(&mut *player)
+            });
             player.scheduled_note_off(0, channel.misc.root, Some(64), 1);
             let after_release = render(&mut *player);
-            [initial, automated[0], automated[1], automated[2], after_release]
+            player.param(0, sustain, 0.0);
+            player.scheduled_note_start(0, channel.misc.root, 100.0 / 128.0, 0.0, Default::default(), 2);
+            let zero_at_decay = render(&mut *player);
+            player.param(0, sustain, 0.5);
+            let no_restart = render(&mut *player);
+            [initial, automated[0], automated[1], automated[2], bypass[0], bypass[1], after_release, zero_at_decay, no_restart]
         };
         drop(plugins);
         sweep_retired();
-        eprintln!("Reopened Sampler Volume sustain, initial/up/zero/recovered/released: {levels:?}");
-        assert_eq!((levels[2], levels[4]), ((0.0, 0.0), (0.0, 0.0)));
-        for ((left, right), (want_left, want_right)) in [levels[0], levels[1], levels[3]].into_iter()
-            .zip([(0.125, -0.0625), (0.1875, -0.09375), (0.0625, -0.03125)])
+        eprintln!("Reopened Sampler Volume envelope, initial/up/zero/recovered/off/on/released/zero at decay/no restart: {levels:?}");
+        assert_eq!([levels[2], levels[6], levels[7], levels[8]], [(0.0, 0.0); 4]);
+        for ((left, right), (want_left, want_right)) in [levels[0], levels[1], levels[3], levels[4], levels[5]].into_iter()
+            .zip([(0.125, -0.0625), (0.1875, -0.09375), (0.0625, -0.03125), (0.25, -0.125), (0.0625, -0.03125)])
         {
             assert!((left - want_left).abs() < 1e-7 && (right - want_right).abs() < 1e-7, "{levels:?}");
         }

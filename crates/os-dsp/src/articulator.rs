@@ -448,7 +448,8 @@ impl Voice {
         let (pan, vol, pitch) = (&records[Record::PAN], &records[Record::VOLUME], &records[Record::PITCH]);
         let lfo = |k: usize| self.lfo[k].value;
         let env = |k: usize| self.env[k].out;
-        let volume = env(Record::VOLUME) * (lfo(Record::VOLUME) * over(vol.lfo_amount) + 1.0);
+        let volume_envelope = if !vol.on && vol.flags & Record::ONE_WHILE_OFF != 0 { 1.0 } else { env(Record::VOLUME) };
+        let volume = volume_envelope * (lfo(Record::VOLUME) * over(vol.lfo_amount) + 1.0);
         let m = |k: usize| env(k) * over(records[k].amount) + lfo(k) * over(records[k].lfo_amount);
         Parts {
             pan: lfo(Record::PAN) * over(pan.lfo_amount) * 2.0,
