@@ -62,6 +62,8 @@ struct Mock {
     shell_next: usize,
     /// The synth's level and the note events of the current block (offset, status, key, velocity).
     level: f32,
+    note_channel: usize,
+    channel_volume: [f32; 16],
     events: Vec<(i32, u8, u8, u8)>,
 }
 
@@ -118,6 +120,8 @@ fn create(host: HostCallback, id: i32) -> *mut Effect {
         chunk: Vec::new(),
         shell_next: 0,
         level: 0.0,
+        note_channel: 0,
+        channel_volume: [1.0; 16],
         events: Vec::new(),
     });
     probe(|p| p.live += 1);
@@ -314,15 +318,20 @@ unsafe extern "C" fn process(e: *mut Effect, inputs: *const *const f32, outputs:
             if at as usize > i {
                 break;
             }
+            let channel = usize::from(status & 15);
             match status & 0xF0 {
-                0x90 => level = m.params[0] * f32::from(vel) / 127.0,
+                0x90 => {
+                    m.note_channel = channel;
+                    level = m.params[0] * f32::from(vel) / 127.0;
+                }
                 0x80 => level = 0.0,
+                0xB0 if key == 7 => m.channel_volume[channel] = f32::from(vel) / 127.0,
                 0xB0 if key == 120 => level = 0.0,
                 _ => {}
             }
             next.next();
         }
-        *v = level;
+        *v = level * m.channel_volume[m.note_channel];
     }
     m.level = level;
     for o in out {

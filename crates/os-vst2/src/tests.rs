@@ -143,6 +143,36 @@ fn notes_go_on_their_midi_channel() {
 }
 
 #[test]
+fn a_native_vst2_instrument_applies_volume_to_the_addressed_midi_channel() {
+    let module = if let Some(path) = std::env::var_os("OS_VST2_MIDI_CC_FIXTURE") {
+        Module::load(Path::new(&path)).unwrap()
+    } else {
+        module(mock::synth_main, "Mock Synth.dll")
+    };
+    let shared = module.clone().create(&id_text(SYNTH_ID)).unwrap();
+    let mut plugin = shared.lock().unwrap();
+    assert!(plugin.activate(48_000));
+    let part = |channel| os_engine::NoteLevels { channel, ..Default::default() };
+    plugin.note_start(0, 60, 1.0, 0.0, part(4));
+    plugin.midi(7, [0xb4, 7, 64]); // Channel 5 changes while its note is sounding.
+    plugin.midi(11, [0xb7, 7, 32]); // Channel 8's value should apply only when it sounds.
+    plugin.note_start(19, 62, 1.0, 0.0, part(7));
+    plugin.midi(29, [0xb4, 7, 127]);
+    plugin.midi(41, [0xb7, 7, 127]);
+    let (mut left, mut right) = ([0.0; 64], [0.0; 64]);
+    plugin.process(48_000, &mut left, &mut right);
+    let checkpoints = [0, 7, 11, 19, 29, 41].map(|at| left[at]);
+    eprintln!("VST2 channel 5 and 8 CC7 audio checkpoints {checkpoints:?}");
+    let medium = 0.5 * 64.0 / 127.0;
+    let quiet = 0.5 * 32.0 / 127.0;
+    assert_eq!(checkpoints, [0.5, medium, medium, quiet, quiet, 0.5]);
+    assert_eq!(left, right);
+    for (from, to, gain) in [(0, 7, 0.5), (7, 19, medium), (19, 41, quiet), (41, 64, 0.5)] {
+        assert!(left[from..to].iter().all(|&sample| sample == gain));
+    }
+}
+
+#[test]
 fn notes_reach_the_plugin_at_their_frames() {
     let (_m, mut p) = synth();
     p.activate(48000);

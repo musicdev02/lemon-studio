@@ -413,7 +413,7 @@ enum NoteKind {
     Off,
     /// A controller change: `key` is the controller.
     Control,
-    /// Another short message as a controller sent it, this status byte (pitch bend, pressure, program change).
+    /// An incoming short message with its original status byte, including controller changes.
     Raw(u8),
 }
 
@@ -1234,8 +1234,7 @@ impl os_engine::Instrument for Plugin {
 
     fn midi(&mut self, offset: u32, bytes: [u8; 3]) {
         let (key, value) = (bytes[1] & 0x7F, bytes[2] & 0x7F);
-        let kind = if bytes[0] & 0xF0 == 0xB0 { NoteKind::Control } else { NoteKind::Raw(bytes[0]) };
-        self.queue(Note { time: offset, kind, key, value, ch: 0 });
+        self.queue(Note { time: offset, kind: NoteKind::Raw(bytes[0]), key, value, ch: 0 });
     }
 
     fn transport(&mut self, info: &os_engine::TransportInfo) {
