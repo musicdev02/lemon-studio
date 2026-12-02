@@ -1007,8 +1007,8 @@ impl Ui {
 pub fn act(s: &mut State, a: Act) {
     if let Some(draft) = s.piano_dlg.properties.as_mut() {
         match a {
-            Act::Reset => draft.note = draft.original,
-            Act::PropertyFlag(flag) => flag.toggle(&mut draft.note),
+            Act::Reset => draft.reset(),
+            Act::PropertyFlag(flag) => draft.toggle_flag(flag),
             _ => {}
         }
         return;

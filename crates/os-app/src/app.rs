@@ -3913,6 +3913,14 @@ impl App {
 
     pub fn open_note_properties(&mut self, note: Option<usize>) {
         let tool = crate::piano_dlg::Tool::Properties;
+        crate::control_ui::settle_ids(&mut self.state);
+        let requested = match note {
+            Some(index) => match piano::notes(&self.state.session).get(index) {
+                Some(n) => Some(n.id.0),
+                None => return,
+            },
+            None => None,
+        };
         if self.state.shown(Win::PianoDlg) {
             if self.state.piano_dlg.tool == tool && note.is_none() {
                 self.state.raise(Win::PianoDlg);
@@ -3921,7 +3929,7 @@ impl App {
             }
             self.act(Action::CloseWin(Win::PianoDlg));
         }
-        let Some(draft) = crate::note_properties::Draft::open(&self.state, note) else {
+        let Some(draft) = crate::note_properties::Draft::open(&self.state, requested) else {
             self.say("Select a note to edit its properties".into());
             return;
         };
@@ -3949,6 +3957,9 @@ impl App {
                 s.hide(Win::PianoDlg);
             }
             Act::PropertyField(field) => {
+                if !s.piano_dlg.properties.as_ref().is_some_and(|d| d.allows(field)) {
+                    return;
+                }
                 let hit = self.hits.iter().rev().find(|h| h.action == Action::PianoDlg(a));
                 let at = hit.map_or(self.mouse, |h| (h.rect.x, h.rect.y));
                 crate::playlist::start_edit(s, crate::playlist::EditTarget::NoteProperty(field), at);
@@ -17700,6 +17711,112 @@ mod tests {
         assert!(piano::notes(&app.state.session)[0].slide());
         app.undo_key(false);
         assert!(!piano::notes(&app.state.session)[0].slide());
+    }
+
+    #[test]
+    fn piano_properties_edits_selected_note_ids_after_reorder_and_rejects_replacement() {
+        use crate::control::command::Command;
+        use crate::keys::{Key, NamedKey};
+        use crate::note_properties::{Field, Flag};
+        use crate::piano_dlg::Act;
+        use serde_json::json;
+
+        let (mut app, mut canvas) = piano_with_note(100);
+        let row = app.state.selected_channel;
+        let pattern = app.state.pattern();
+        let ch = piano::channel(&app.state).unwrap();
+        let mut first = Note { length: 48, key: 60, release: 40, pan: 32, unk14: 9, ..Note::step(ch, 0) };
+        first.set_colour(5);
+        let mut second = Note { length: 72, key: 64, release: 64, pan: 112, unk14: 9, ..Note::step(ch, 96) };
+        second.set_colour(8);
+        second.set_porta(true);
+        let other = Note { length: 30, key: 67, release: 24, ..Note::step(ch, 192) };
+        piano::pattern_mut(&mut app.state.session).notes = vec![first, second, other];
+        app.mark_saved();
+        let notes = |app: &App| piano::notes(&app.state.session).iter().map(|n| (*n, n.id.0)).collect::<Vec<_>>();
+        let baseline = notes(&app);
+        let q = app.state.session.project.pattern(pattern).unwrap().id.0;
+        let channel_id = app.state.session.project.channels[row].id.0;
+        let edit_notes = |app: &mut App, score: Vec<(Note, Option<u32>)>| {
+            let rows: Vec<_> = score.into_iter().map(|(n, id)| json!({
+                "id": id, "channel": channel_id, "position": n.position, "length": n.length, "key": n.key,
+                "release": n.release, "pan": n.pan, "velocity": n.velocity, "fine_pitch": n.fine_pitch,
+                "mod_x": n.mod_x, "mod_y": n.mod_y, "repeat": n.repeat, "raw": [n.flags, u16::from(n.group), n.unk14],
+            })).collect();
+            let cmd: Command = serde_json::from_value(json!({ "op": "set_notes", "pattern": q, "channel": channel_id, "notes": rows })).unwrap();
+            crate::control_ui::command(&mut app.state, "Edit notes", None, vec![cmd]).unwrap();
+        };
+        let type_field = |app: &mut App, canvas: &mut Canvas, field, text: &str| {
+            frame(app, canvas, None);
+            let hit = hit_rect(app, &Action::PianoDlg(Act::PropertyField(field)));
+            click(app, canvas, hit);
+            app.key(&Key::Character(text.into()), false, false);
+            app.key(&Key::Named(NamedKey::Enter), false, false);
+        };
+        let apply = |app: &mut App| app.key(&Key::Named(NamedKey::Enter), false, false);
+        let field = Field::Level(piano::Lane::Release);
+
+        app.state.piano.select_filtered(pattern, ch, vec![0, 1]);
+        app.state.piano.range = Some((0, 160));
+        frame(&mut app, &mut canvas, None);
+        let note = hit_rect(&app, &Action::PianoNote(1));
+        click(&mut app, &mut canvas, note);
+        click(&mut app, &mut canvas, note);
+        let draft = app.state.piano_dlg.properties.as_ref().unwrap();
+        assert_eq!(draft.count(), 2);
+        assert!(draft.mixed(field) && draft.mixed_flag(Flag::Portamento));
+        assert!(!app.hits.iter().any(|h| matches!(h.action, Action::PianoDlg(Act::PropertyField(Field::Position | Field::Length | Field::Key)))));
+
+        type_field(&mut app, &mut canvas, Field::Level(piano::Lane::Pan), "100");
+        let reset = hit_rect(&app, &Action::PianoDlg(Act::Reset));
+        click(&mut app, &mut canvas, reset);
+        assert!(app.state.piano_dlg.properties.as_ref().unwrap().mixed(Field::Level(piano::Lane::Pan)));
+        type_field(&mut app, &mut canvas, field, "64");
+        frame(&mut app, &mut canvas, None);
+        let porta = hit_rect(&app, &Action::PianoDlg(Act::PropertyFlag(Flag::Portamento)));
+        click(&mut app, &mut canvas, porta);
+        assert_eq!(notes(&app), baseline, "the form is a detached draft");
+
+        let mut moved = baseline.clone();
+        moved[2].0.position = 12;
+        edit_notes(&mut app, moved.iter().map(|&(n, id)| (n, Some(id))).collect());
+        moved.sort_by_key(|n| n.0.position);
+        assert_eq!(notes(&app), moved);
+        let history = app.state.session.history.done;
+        apply(&mut app);
+        let mut expected = moved.clone();
+        expected[0].0.release = 64;
+        expected[0].0.set_porta(true);
+        assert_eq!(notes(&app), expected);
+        assert_eq!(app.state.session.history.done, history + 1);
+        assert_eq!(app.state.piano.selection(pattern, Some(ch)), [0, 2]);
+        assert_eq!(app.state.piano.range, Some((0, 160)));
+        assert!(app.state.piano.has_filter(pattern, Some(ch)));
+
+        let path = std::env::temp_dir().join(format!("lemon-note-group-properties-{}.lemon", std::process::id()));
+        app.save_to(path.clone());
+        let mut reopened = App::new(None);
+        crate::project_io::open_headless(&mut reopened.state.session, &path).unwrap();
+        reopened.state.set_pattern(pattern);
+        assert_eq!(notes(&reopened), expected);
+        std::fs::remove_file(path).unwrap();
+        app.undo_key(false);
+        assert_eq!(notes(&app), moved);
+
+        app.state.piano.select(pattern, ch, vec![0, 2]);
+        frame(&mut app, &mut canvas, None);
+        let toolbar = hit_rect(&app, &Action::PianoProperties);
+        click(&mut app, &mut canvas, toolbar);
+        type_field(&mut app, &mut canvas, Field::Level(piano::Lane::Pan), "11");
+        edit_notes(&mut app, moved.iter().enumerate().map(|(i, &(n, id))| (n, (i != 2).then_some(id))).collect());
+        let replaced = notes(&app);
+        assert_eq!(replaced[2].0, moved[2].0, "same properties, different identity");
+        assert_ne!(replaced[2].1, moved[2].1);
+        let history = app.state.session.history.done;
+        apply(&mut app);
+        assert_eq!(notes(&app), replaced);
+        assert_eq!(app.state.session.history.done, history);
+        assert_eq!(app.state.message.as_deref(), Some("A target note changed while Note properties was open"));
     }
 
     #[test]
