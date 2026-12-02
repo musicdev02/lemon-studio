@@ -237,6 +237,83 @@ fn a_stop_ends_held_notes_and_all_sound() {
 }
 
 #[test]
+fn native_vst2_stop_silences_a_sustained_part_and_keeps_other_part_volume() {
+    let module = if let Some(path) = std::env::var_os("OS_VST2_STOP_FIXTURE") {
+        Module::load(Path::new(&path)).unwrap()
+    } else {
+        module(mock::synth_main, "Mock Synth.dll")
+    };
+    let shared = module.clone().create(&id_text(SYNTH_ID)).unwrap();
+    let mut plugin = shared.lock().unwrap();
+    assert!(plugin.activate(48_000));
+    let part = |channel| os_engine::NoteLevels { channel, ..Default::default() };
+    plugin.midi(0, [0xbb, 7, 32]);
+    plugin.midi(1, [0xb4, 64, 127]);
+    plugin.note_start(2, 60, 1.0, 0.0, part(4));
+    plugin.note_off(4, 60);
+    let render = |plugin: &mut dyn os_host::Plugin| {
+        let (mut left, mut right) = ([0.0; 32], [0.0; 32]);
+        plugin.process(48_000, &mut left, &mut right);
+        assert_eq!(left, right);
+        left
+    };
+    assert!(render(&mut *plugin)[4..].iter().all(|&sample| sample == 0.5), "the release is held by sustain");
+
+    plugin.midi(8, [0xbb, 7, 127]);
+    plugin.note_start(9, 63, 1.0, 0.0, part(9));
+    plugin.reset();
+    plugin.reset();
+    let after_stop = render(&mut *plugin);
+    eprintln!("VST2 channel 5 audio immediately after Stop/Play {}", after_stop[0]);
+    assert!(after_stop.iter().all(|&sample| sample == 0.0));
+
+    plugin.note_start(0, 64, 1.0, 0.0, part(11));
+    let after_play = render(&mut *plugin);
+    assert!(after_play.iter().all(|&sample| sample == 0.5 * 32.0 / 127.0),
+        "the earlier channel 12 CC7 persists and the undelivered CC7 was discarded");
+}
+
+#[test]
+fn repeated_vst2_stop_keeps_note_releases_and_recenter_only_where_needed() {
+    let (_m, mut p) = synth();
+    assert!(p.activate(48_000));
+    let part = |channel| os_engine::NoteLevels { channel, ..Default::default() };
+    p.note_start(0, 60, 1.0, 0.0, part(3));
+    p.note_start(1, 62, 1.0, 0.0, part(5));
+    p.midi(2, [0x97, 65, 127]);
+    p.midi(3, [0xbb, 7, 32]);
+    p.set_bend_range(2);
+    p.tune(4, 62, 1.0);
+    let (mut l, mut r) = ([0.0; 16], [0.0; 16]);
+    p.process(48_000, &mut l, &mut r);
+    assert!(probe(|p| p.midi.contains(&(4, 0xe0, 0, 0x60))));
+
+    clear();
+    // A queued note on the same key must neither redirect the held note's release nor mark a channel as used.
+    p.note_start(9, 60, 1.0, 0.0, part(9));
+    p.reset();
+    p.reset();
+    p.process(48_000, &mut l, &mut r);
+    let cleanup = probe(|p| p.midi.clone());
+    eprintln!("VST2 Stop MIDI cleanup {cleanup:?}");
+    assert_eq!(cleanup, [
+        (0, 0x83, 60, 0), (0, 0x85, 62, 0),
+        (0, 0xb3, 120, 0), (0, 0xb3, 123, 0),
+        (0, 0xb5, 120, 0), (0, 0xb5, 123, 0),
+        (0, 0xb7, 120, 0), (0, 0xb7, 123, 0),
+        (0, 0xe0, 0, 64),
+    ]);
+    clear();
+    p.midi(0, [0xe0, 0, 0x70]);
+    p.process(48_000, &mut l, &mut r);
+    assert_eq!(probe(|p| p.midi.clone()), [(0, 0xe0, 0, 0x70)]);
+    clear();
+    p.reset();
+    p.process(48_000, &mut l, &mut r);
+    assert!(probe(|p| p.midi.is_empty()), "no repeated cleanup or recenter of an external bend");
+}
+
+#[test]
 fn automation_splits_blocks_where_values_change() {
     let (_m, mut p) = gain();
     p.activate(48000);

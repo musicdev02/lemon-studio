@@ -63,6 +63,9 @@ struct Mock {
     /// The synth's level and the note events of the current block (offset, status, key, velocity).
     level: f32,
     note_channel: usize,
+    note_key: u8,
+    pressed: bool,
+    sustain: [bool; 16],
     channel_volume: [f32; 16],
     events: Vec<(i32, u8, u8, u8)>,
 }
@@ -121,6 +124,9 @@ fn create(host: HostCallback, id: i32) -> *mut Effect {
         shell_next: 0,
         level: 0.0,
         note_channel: 0,
+        note_key: 0,
+        pressed: false,
+        sustain: [false; 16],
         channel_volume: [1.0; 16],
         events: Vec::new(),
     });
@@ -320,13 +326,29 @@ unsafe extern "C" fn process(e: *mut Effect, inputs: *const *const f32, outputs:
             }
             let channel = usize::from(status & 15);
             match status & 0xF0 {
-                0x90 => {
+                0x90 if vel != 0 => {
                     m.note_channel = channel;
+                    m.note_key = key;
+                    m.pressed = true;
                     level = m.params[0] * f32::from(vel) / 127.0;
                 }
-                0x80 => level = 0.0,
+                0x80 | 0x90 if channel == m.note_channel && key == m.note_key => {
+                    m.pressed = false;
+                    if !m.sustain[channel] { level = 0.0; }
+                }
                 0xB0 if key == 7 => m.channel_volume[channel] = f32::from(vel) / 127.0,
-                0xB0 if key == 120 => level = 0.0,
+                0xB0 if key == 64 => {
+                    m.sustain[channel] = vel >= 64;
+                    if !m.sustain[channel] && channel == m.note_channel && !m.pressed { level = 0.0; }
+                }
+                0xB0 if key == 120 && channel == m.note_channel => {
+                    m.pressed = false;
+                    level = 0.0;
+                }
+                0xB0 if key == 123 && channel == m.note_channel => {
+                    m.pressed = false;
+                    if !m.sustain[channel] { level = 0.0; }
+                }
                 _ => {}
             }
             next.next();
