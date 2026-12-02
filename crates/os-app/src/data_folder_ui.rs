@@ -93,7 +93,9 @@ pub(crate) struct SampleCopies {
 }
 
 impl SampleCopies {
-    pub(crate) fn prepare(s: &State, dir: &Path) -> Self {
+    pub(crate) fn prepare(s: &mut State, dir: &Path) -> Self {
+        // Copying can start before the host tick that would apply a relink, Undo, or Redo.
+        crate::control::host::sample_loads(&mut s.session);
         let mut copies = Self::default();
         for (row, channel) in s.session.project.channels.iter().enumerate() {
             let hosted = s.session.plugins.sampler_path(row);
@@ -199,7 +201,7 @@ impl App {
     /// Copies every sample the project uses into `<dir>/Samples`, as `copy_used_samples` does for the data folder (the
     /// Save as and New project forms copy into the folder they make). Returns the message.
     pub fn copy_used_samples_to(&mut self, dir: &Path) -> String {
-        let copies = SampleCopies::prepare(&self.state, dir);
+        let copies = SampleCopies::prepare(&mut self.state, dir);
         copies.adopt(&mut self.state);
         reread(&self.state);
         self.invalidate();
