@@ -268,7 +268,7 @@ mod tests {
         Plan::prepare(&s, &sources, 3.0, Layout::Pattern).unwrap().apply(&mut s);
         let path = dir.join("Song.lemon");
         let before = s.project.clone();
-        crate::project_io::write_in(&mut s, &path, before, Vec::new(), &mut |_| {}).0.unwrap();
+        crate::project_io::write_in(&mut s, &path, before, Vec::new(), crate::project_io::WriteKind::Project, &mut |_| {}).0.unwrap();
         let (_, song, _) = crate::project_io::read(&path).unwrap();
         let arr = song.arrangement().unwrap();
         assert_eq!(arr.tracks[0].name.as_deref(), Some("Existing"));
@@ -345,7 +345,7 @@ mod tests {
         assert!(!pl::fit_audio(&mut s), "native clip fitting agrees with the loop span");
         let saved = dir.join("Trimmed.lemon");
         let before = s.project.clone();
-        crate::project_io::write_in(&mut s, &saved, before, Vec::new(), &mut |_| {}).0.unwrap();
+        crate::project_io::write_in(&mut s, &saved, before, Vec::new(), crate::project_io::WriteKind::Project, &mut |_| {}).0.unwrap();
         let (_, song, _) = crate::project_io::read(&saved).unwrap();
         let clip = &song.arrangement().unwrap().clips[0];
         assert_eq!((clip.length, clip.window), (384, Some((250.0, 750.0))));

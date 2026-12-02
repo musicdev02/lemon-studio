@@ -245,7 +245,7 @@ mod tests {
         let row = crate::projects::add_plugin_channel_in(&mut s, crate::soundfont::FILE_NAME, "Captured".into(), state);
         let path = dir.join("Project.lemon");
         let before = s.project.clone();
-        crate::project_io::write_in(&mut s, &path, before, Vec::new(), &mut |_| {}).0.unwrap();
+        crate::project_io::write_in(&mut s, &path, before, Vec::new(), crate::project_io::WriteKind::Project, &mut |_| {}).0.unwrap();
         let (_, reopened, _) = crate::project_io::read(&path).unwrap();
         let mut back = session(reopened);
         crate::soundfont::sync_soundfont(&mut back);
