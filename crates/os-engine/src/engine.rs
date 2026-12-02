@@ -2088,10 +2088,14 @@ impl Engine {
             let replaced = ch.instrument.0.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &inst));
             ch.plugin = true;
             ch.rules.addressed_tuning = ch.own_tuning.then_some(false);
-            if let Ok(h) = inst.try_lock() {
-                ch.rules.addressed_tuning = Some(!ch.own_tuning && h.tunes_scheduled());
+            {
+                let host = inst.try_lock().ok();
+                if let Some(h) = &host {
+                    ch.rules.addressed_tuning = Some(!ch.own_tuning && h.tunes_scheduled());
+                }
                 let mine = |g: Target| matches!(g, Target::ChannelParam(c, _) if usize::from(c) == channel);
-                param_points(&mut self.controls, mine, |k| h.param_range(k));
+                // A held new instance must never inherit the old parent's decoded levels.
+                param_points(&mut self.controls, mine, |k| host.as_ref()?.param_range(k));
             }
             ch.instrument = Slot(Some(inst));
             if replaced && let Some(tuning) = self.inst_tuning.get_mut(channel) {
@@ -2115,9 +2119,10 @@ impl Engine {
         }
         t.effects.retain(|e| e.slot != slot);
         let at = t.effects.partition_point(|e| e.slot < slot);
-        if let Ok(h) = fx.try_lock() {
+        {
+            let host = fx.try_lock().ok();
             let mine = |g: Target| matches!(g, Target::SlotParam(a, b, _) if usize::from(a) == track && usize::from(b) == slot);
-            param_points(&mut self.controls, mine, |k| h.param_range_fx(k));
+            param_points(&mut self.controls, mine, |k| host.as_ref()?.param_range_fx(k));
         }
         t.effects.insert(at, FxSlot::new(slot, t.slot_on[slot], t.slot_mix[slot], t.slot_smart[slot], Fx::Hosted(fx)));
         self.pdc.due = true;
@@ -2905,9 +2910,29 @@ impl Engine {
             CtlTo::Param(t, _) if self.is_surface_target(t) => {
                 self.surface_value(t, os_model::target::plugin_point_level(0.0, 1.0, e.value));
             }
-            CtlTo::Param(t, Some(v)) => self.params.point(t, v),
-            CtlTo::Param(_, None) => {}
+            CtlTo::Param(t, known) => {
+                if let Some(level) = known.or_else(|| self.hosted_point_level(t, e.value)) {
+                    self.params.point(t, level);
+                }
+            }
         }
+    }
+
+    /// Decode a raw point whose parent couldn't supply metadata at attachment. The audio thread cannot wait for it.
+    fn hosted_point_level(&self, target: Target, value: i32) -> Option<f64> {
+        let (min, max) = match target {
+            Target::ChannelParam(channel, index) => {
+                let host = self.channels.get(usize::from(channel))?.instrument.0.as_ref()?;
+                host.try_lock().ok()?.param_range(usize::from(index))?
+            }
+            Target::SlotParam(track, slot, index) => {
+                let effect = self.tracks.get(usize::from(track))?.effects.iter().find(|e| e.slot == usize::from(slot))?;
+                let Fx::Hosted(host) = &effect.fx else { return None };
+                host.try_lock().ok()?.param_range_fx(usize::from(index))?
+            }
+            _ => return None,
+        };
+        Some(os_model::target::plugin_point_level(min, max, value))
     }
 
     /// What the completed automation clips before `tick` have left on their targets (spec: audio/automation.md
