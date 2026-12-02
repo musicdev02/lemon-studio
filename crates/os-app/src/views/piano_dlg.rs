@@ -182,10 +182,10 @@ fn articulate(ui: &mut Ui, s: &State, x: f32, y: f32) {
     let set = s.piano_dlg.articulation;
     label(ui, f, x + 18.0, y + 48.0, -1, t.text, "Gate length");
     phrase_menu(ui, Rect::new(x + 120.0, y + 37.0, 110.0, 22.0), Act::GateMenu, &format!("{}%", set.gate), "Set the note length as a percentage");
-    let r = Rect::new(x + 13.0, y + 67.0, 218.0, 22.0);
-    let hover = ui.hit(r, Action::PianoDlg(Act::GateToOnset), "Use the time to the next note as the length before gating");
-    led(ui, x + 20.0, r.cy(), set.to_onset, hover, false);
-    label(ui, f, x + 31.0, r.cy(), -1, t.text, "Fit to next onset");
+    switch(ui, s, x, y, 20.0, 73.0, Act::GateToOnset, "Fit to next onset", "Use the time to the next note as the length before gating", f, false);
+    if dlg::gate_selection_available(s) {
+        switch(ui, s, x, y, 20.0, 95.0, Act::GateOnlySelection, "Only with selection", "Use selected notes to find the next onset", f, false);
+    }
 }
 
 fn phrase_menu(ui: &mut Ui, r: Rect, act: Act, name: &str, hint: &'static str) {

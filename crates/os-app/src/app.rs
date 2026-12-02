@@ -18725,6 +18725,124 @@ mod tests {
     }
 
     #[test]
+    fn piano_articulate_uses_selected_onsets_in_preview_and_after_reopen() {
+        use crate::piano_dlg::{Act, Tool as Dialog};
+        use crate::piano_tools::NCmd;
+        use crate::playlist::Cmd;
+        use os_engine::{Clock, Engine, PlayMode, SampleLibrary};
+        use os_model::{ChannelKind, Envelope};
+
+        const RATE: u32 = 24000;
+        let (mut app, mut canvas) = piano_with_note(100);
+        let pattern = app.state.pattern();
+        let channel = &mut app.state.session.project.get_mut().channels[app.state.selected_channel];
+        channel.kind = ChannelKind::Sampler;
+        channel.plugin = None;
+        channel.plugin_state = None;
+        channel.sample_path = None;
+        channel.enabled = true;
+        channel.mixer_track = 0;
+        channel.envelopes[Envelope::VOLUME] = Envelope {
+            enabled: true, delay: 100, attack: 100, hold: 100, decay: 100, sustain: 128, release: 100,
+            ..Envelope::default()
+        };
+        let ch = channel.index;
+        let make = |position, length, key, pan| {
+            let mut n = Note { length, key, pan, release: 43, unk14: 8, ..Note::step(ch, position) };
+            n.set_colour(6);
+            n
+        };
+        piano::pattern_mut(&mut app.state.session).notes = vec![
+            make(0, 72, 60, 0), make(0, 80, 64, 0), make(48, 30, 61, 128),
+            make(96, 40, 67, 0), make(144, 28, 62, 128),
+        ];
+        app.mark_saved();
+        app.state.piano.select(pattern, ch, vec![0, 1, 3]);
+        let rows = |app: &App| piano::notes(&app.state.session).iter().map(|n| (*n, n.id.0)).collect::<Vec<_>>();
+        let before = rows(&app);
+        let history = app.state.session.history.done;
+        let render = |app: &App| {
+            let mut lib = SampleLibrary::new(None);
+            let mut engine = Engine::new(&app.state.session.project, &mut lib, RATE, PlayMode::Pattern(pattern));
+            let mut audio = Vec::new();
+            engine.render_ticks(180, &mut audio);
+            audio
+        };
+        let full_audio = render(&app);
+        let clock = |tick| 2 * Clock::frame_of_tick(RATE, app.state.session.project.ppq, app.state.tempo(), tick) as usize;
+        let gate_window = clock(44)..clock(65);
+        let peak = |audio: &[f32]| audio[gate_window.clone()].chunks_exact(2).map(|f| f[0].abs()).fold(0.0, f32::max);
+        let guides = |audio: &[f32]| audio.chunks_exact(2).map(|f| f[1]).collect::<Vec<_>>();
+
+        let press = |app: &mut App, canvas: &mut Canvas, action| {
+            frame(app, canvas, None);
+            let r = hit_rect(app, &action);
+            click(app, canvas, r);
+        };
+        let open = |app: &mut App, canvas: &mut Canvas| {
+            press(app, canvas, Action::PianoToolsMenu);
+            let cmd = Cmd::Piano(NCmd::Dialog(Dialog::Articulate));
+            let popup = app.state.playlist.popup.as_ref().unwrap();
+            let i = popup.items.iter().position(|it| it.cmd == cmd).unwrap();
+            press(app, canvas, Action::PlPopup(i));
+        };
+        let scope = Action::PianoDlg(Act::GateOnlySelection);
+        let fit = Action::PianoDlg(Act::GateToOnset);
+        let with_lengths = |lengths| {
+            let mut notes = before.clone();
+            for (i, len) in [0, 1, 3].into_iter().zip(lengths) {
+                notes[i].0.length = len;
+            }
+            notes
+        };
+
+        open(&mut app, &mut canvas);
+        assert!(!app.hits.iter().any(|h| h.action == scope));
+        assert_eq!(rows(&app), with_lengths([54, 60, 30]));
+        press(&mut app, &mut canvas, fit.clone());
+        assert_eq!(rows(&app), with_lengths([36, 36, 36]));
+        assert!(peak(&render(&app)) < 1e-5);
+        press(&mut app, &mut canvas, scope.clone());
+        let expected = with_lengths([72, 72, 30]);
+        assert_eq!(rows(&app), expected);
+        let heard = render(&app);
+        assert!(peak(&heard) > 0.01);
+        assert_eq!(guides(&heard), guides(&full_audio));
+        assert_eq!(app.state.session.history.done, history);
+        assert!(!app.unsaved());
+        press(&mut app, &mut canvas, Action::CloseWin(Win::PianoDlg));
+        assert_eq!(rows(&app), before);
+        assert_eq!(render(&app), full_audio);
+
+        open(&mut app, &mut canvas);
+        assert_eq!(rows(&app), with_lengths([54, 60, 30]), "Cancel does not keep the auditioned settings");
+        press(&mut app, &mut canvas, fit);
+        press(&mut app, &mut canvas, scope.clone());
+        press(&mut app, &mut canvas, Action::PianoDlg(Act::Accept));
+        assert_eq!(rows(&app), expected);
+        assert_eq!(app.state.session.history.done, history + 1);
+        assert_eq!(render(&app), heard);
+
+        let path = std::env::temp_dir().join(format!("lemon-articulate-selected-{}.lemon", std::process::id()));
+        app.save_to(path.clone());
+        let mut reopened = App::new(None);
+        crate::project_io::open_headless(&mut reopened.state.session, &path).unwrap();
+        reopened.state.set_pattern(pattern);
+        assert_eq!(rows(&reopened), expected);
+        assert_eq!(render(&reopened), heard);
+        std::fs::remove_file(path).unwrap();
+        app.undo_key(false);
+        assert_eq!(rows(&app), before);
+        assert_eq!(render(&app), full_audio);
+
+        app.state.piano.clear_selection();
+        open(&mut app, &mut canvas);
+        assert!(!app.hits.iter().any(|h| h.action == scope));
+        press(&mut app, &mut canvas, Action::CloseWin(Win::PianoDlg));
+        assert_eq!(rows(&app), before);
+    }
+
+    #[test]
     fn piano_riff_preview_is_bounded_seeded_and_additive() {
         use crate::piano_dlg::{Act, Tool as Dialog};
         use crate::piano_tools::NCmd;

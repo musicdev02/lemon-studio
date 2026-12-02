@@ -13,11 +13,12 @@ use crate::{chords, piano};
 pub struct Articulation {
     pub gate: u8,
     pub to_onset: bool,
+    pub selected_onsets: bool,
 }
 
 impl Default for Articulation {
     fn default() -> Self {
-        Self { gate: 75, to_onset: false }
+        Self { gate: 75, to_onset: false, selected_onsets: false }
     }
 }
 
