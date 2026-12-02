@@ -62,13 +62,17 @@ limits. Disabled controls show their availability in the hint panel. [Project ro
 
 ## ✅ Piano roll
 
-- The options menu provides note groups, scale highlighting and snapping, chord stamps, and slide and portamento tools.
-  Paint drum enters short hits across rows.
-- Note properties edits pitch, length, levels and articulation. The Release lane sends release velocity to compatible
-  instruments. Slide markers act on sounding notes in their color group.
-- Riff machine previews seed-based phrases. Articulate edits note lengths. The Scripts menu applies local JSON batches
-  to the current pattern and channel. [Note batches](control-plane.md#applying-a-batch-in-the-piano-roll)
-- All eight tools, with velocity and event lanes
+- The color picker offers 16 note colors and commands to recolor or select notes by color. Options groups selected
+  notes and sets Slide and Portamento defaults for new notes. The scale and chord helpers include scale highlighting,
+  pitch snapping, scale suggestions and chord stamps.
+- Note Properties edits pitch, length, levels and articulation. The Release lane sends note-off velocity to Lemon
+  Sampler's gated envelopes, Citrus with release sensitivity enabled, compatible hosted plugins and Lemon MIDI Out.
+  Slide markers act on sounding notes in their color group.
+- Generate riff previews seeded phrases, and Articulate previews note lengths. Accept records one Undo step.
+  Closing the dialog restores the prior notes. Save and autosave write the committed notes.
+- Apply note commands (JSON) works on the current pattern and channel in one Undo step.
+  [Note batches](control-plane.md#applying-a-batch-in-the-piano-roll)
+- Nine grid tools including Paint Drum, with velocity and event lanes
 - Quantize (FL's templates and Snap grids, sensitivity, four duration modes, levels), chop (FL's patterns, tied rows, levels, groups), glue, legato, strum,
   arpeggiate, flam, claw machine (trash, stretch, time distribution), flip, scale levels, limit (key / scale, range,
   transpose), LFO (sine, triangle or square into any event lane, Start to End ramps, a channel lane's control points)
@@ -699,7 +703,7 @@ and Touch controller. Kept with the program's settings, not the project. Which w
   Record audio passes become separate WAVs. The arranger initially plays the longest pass, favoring the most recent
   on a tie. Use a clip's Recording takes menu to choose a different lane.
 - Start and Stop Recording markers bound the audio recorded into the arranger. Punched-in sections have independent
-  groups of alternate passes.
+  groups of alternate passes. Captured clips keep their measured musical spans when the tempo changes.
 - One-click audio recording (the toolbar's microphone, TOOLS): pick an input (an ASIO driver's inputs, else the
   system's input devices), the song plays with Record armed and precount, and on stop the take becomes a 32-bit WAV
   in the data folder's `Recorded` folder plus a new audio clip channel and clip where playback started; or, picked
@@ -758,7 +762,7 @@ and Touch controller. Kept with the program's settings, not the project. Which w
 - Read-only, propose-only (the user applies or discards each proposal) and edit levels; saving to a file asks the
   user while there is a window
 - Events for every change, including edits in the interface
-- Not yet: live commands to the playing engine, a native project format, rendering through it
+- Live engine commands, embedded Python and audio rendering through the control plane remain open.
 
 ## 🚧 Audio drivers
 
