@@ -195,6 +195,7 @@ fn paint_one(ui: &mut Ui, s: &State, e: &EventsUi, front: bool) {
     let beyond = custom_grid.map_or_else(|| t.s(0x2b2f31), |c| c.shade(-0.12));
     let beat_line = custom_grid.map_or_else(|| t.s(0x3c4144), |c| c.shade(0.06));
     let bar_line = custom_grid.map_or_else(|| t.s(0x4a5053), |c| c.shade(0.14));
+    let stroke = super::settings::grid_stroke(ui.c.scale);
     ui.c.fill_rect(g, grid);
     ui.c.push_clip(g);
     let end_x = x_in(s, e, len);
@@ -212,14 +213,14 @@ fn paint_one(ui: &mut Ui, s: &State, e: &EventsUi, front: bool) {
         }
         let col = if (tick / bar).fract() == 0.0 { bar_line } else { beat_line };
         let bg = if x < end_x { grid } else { beyond };
-        ui.c.fill_rect(Rect::new(x, g.y, 1.0, g.h), t.ee_line(bg, col));
+        ui.c.fill_rect(Rect::new(x, g.y, stroke, g.h), t.ee_line(bg, col));
         k += 1.0;
     }
     // A bipolar control's centre.
     let bipolar = os_model::target::bipolar(e.target);
     let base = if bipolar { y_of(g, 0.5) } else { g.bottom() };
     if bipolar {
-        ui.c.fill_rect(Rect::new(g.x, base.round(), g.w, 1.0), t.ee_line(grid, bar_line));
+        ui.c.fill_rect(Rect::new(g.x, base.round(), g.w, stroke), t.ee_line(grid, bar_line));
     }
     if let Some((a, b)) = e.sel {
         let (xa, xb) = (x_in(s, e, f64::from(a)), x_in(s, e, f64::from(b)));

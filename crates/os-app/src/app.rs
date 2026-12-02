@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // Copyright (C) 2026 thacer13
 // Copyright (C) 2026 Samrat Dutta
 // Copyright (C) 2026 OpenAI
@@ -5591,6 +5592,10 @@ impl App {
             }
             SAct::Button("Load theme...") => self.theme_dialog(),
             SAct::Button(views::settings::SHOW_ASIO_PANEL) => self.state.session.transport.asio_panel(),
+            SAct::Button(views::settings::RESET_BROWSER_CACHE) => {
+                crate::browser::reset_cache(&mut self.state);
+                self.state.message = Some("Browser cache reset".into());
+            }
             SAct::Button(views::settings::CHECK_UPDATES) => self.check_updates_now(),
             SAct::Button(views::settings::WEBSITE) => self.open_web(crate::help_links::WEBSITE_URL),
             SAct::Button(views::settings::WIKI) => self.open_web(crate::help_links::HELP_INDEX_URL),

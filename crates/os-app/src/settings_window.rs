@@ -518,7 +518,9 @@ mod tests {
         click(&mut app, &mut c, r);
         assert!(check(&THICK_LINES), "live at 200 %");
         assert_eq!(app.state.message.as_deref(), Some("Thick lines: on"));
+        assert_eq!((settings::grid_stroke(1.75), settings::grid_stroke(2.0)), (1.0, 2.0));
         set_check(&THICK_LINES, false);
+        assert_eq!(settings::grid_stroke(2.0), 1.0);
     }
 
     // spec: ui/settings-choices.md "Input / output: Auto close; CPU and Mixer: Smart disable, Align tick lengths,

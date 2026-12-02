@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -821,6 +822,7 @@ fn grid_lines(ui: &mut Ui, s: &State, g: &PGeom, bars: &pl::Bars, sb: i32) {
     // Lines at the theme's line strength (spec: ui/flstheme.md §3, PLGridContrast).
     let beat = t.pl_line(t.grid_gap.mix(t.grid, 0.4));
     let bar_line = t.pl_line(t.grid_bar);
+    let stroke = super::settings::grid_stroke(ui.c.scale);
     let unit_t = pl::grid_ticks(g.ppq, bar_w);
     let unit = unit_t as f32 * g.ppt;
     let ref_t = g.ppq * 4;
@@ -841,11 +843,11 @@ fn grid_lines(ui: &mut Ui, s: &State, g: &PGeom, bars: &pl::Bars, sb: i32) {
             let mut q = 1;
             while q * unit_t < len {
                 let c = if (q * unit_t) % g.ppq == 0 { beat } else { beat.mix(t.grid, 0.5) };
-                ui.c.fill_rect(Rect::new(tick_x(at, q as f32 * unit), grid.y, 1.0, grid.h), c);
+                ui.c.fill_rect(Rect::new(tick_x(at, q as f32 * unit), grid.y, stroke, grid.h), c);
                 q += 1;
             }
         }
-        ui.c.fill_rect(Rect::new(x, grid.y, if bar_step == 1 { 2.0 } else { 1.0 }, grid.h), bar_line);
+        ui.c.fill_rect(Rect::new(x, grid.y, if bar_step == 1 { 2.0 * stroke } else { stroke }, grid.h), bar_line);
     }
 }
 

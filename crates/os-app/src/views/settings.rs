@@ -296,6 +296,7 @@ pub const LIVE: &[&str] = &[
     "Reset",
     ASSOCIATE_CHECK,
     SHOW_ASIO_PANEL,
+    RESET_BROWSER_CACHE,
     CHECK_UPDATES,
     WEBSITE,
     WIKI,
@@ -304,6 +305,7 @@ pub const LIVE: &[&str] = &[
 
 /// About: checks the build's channel for a newer build (`App::check_updates_now`, as HELP ▸ Check for updates).
 pub const CHECK_UPDATES: &str = "Check for updates";
+pub const RESET_BROWSER_CACHE: &str = "Reset browser cache";
 /// About: open the project's pages (`crate::help_links`).
 pub const WEBSITE: &str = "Website";
 pub const WIKI: &str = "Wiki";
@@ -829,7 +831,7 @@ pub fn page(tab: usize, s: &State) -> Vec<Group> {
                     dim("External tools", List(vec![("File", 30.0), ("Name", 320.0)], vec![], 4)),
                     dim("External tools", txt("Script editor   C:\\Windows\\System32\\Notepad.exe")),
                 ]),
-                gf("Troubleshooting", true, vec![Buttons(vec![("Repair optional features", 124.0), ("Reset browser cache", 124.0)])]),
+                gf("Troubleshooting", true, vec![Buttons(vec![("Repair optional features", 124.0), (RESET_BROWSER_CACHE, 124.0)])]),
             ]
         }
         PLUGINS => {
@@ -1407,6 +1409,11 @@ fn check_greyed(ui: &mut Ui, key: &'static str, x: f32, cy: f32, hint: &'static 
 /// High visibility (2026-10-16)").
 pub fn thick_lines_live(scale: f32) -> bool {
     (scale * 100.0).round() >= 200.0
+}
+
+/// Grid divisions use a wider stroke only when the Thick lines check can apply.
+pub(crate) fn grid_stroke(scale: f32) -> f32 {
+    if thick_lines_live(scale) && crate::prefs::check(&crate::prefs::THICK_LINES) { 2.0 } else { 1.0 }
 }
 
 /// The check mark itself at (x, cy).

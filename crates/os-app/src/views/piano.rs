@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // Copyright (C) 2026 thacer13
 // Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
@@ -589,6 +590,7 @@ fn keyboard(ui: &mut Ui, l: &Layout, g: &Geom, lit: &[i32]) {
 
 /// Vertical step / beat / bar lines over `area`, in `line(fill)` colors per horizontal band.
 fn columns(ui: &mut Ui, g: &Geom, area: Rect, bands: &[(f32, f32, Color)], bar: Color) {
+    let stroke = super::settings::grid_stroke(ui.c.scale);
     let step = g.step as f32 * g.ppt;
     let show_steps = step >= 5.0;
     let beat_px = g.beat as f32 * g.ppt;
@@ -603,14 +605,14 @@ fn columns(ui: &mut Ui, g: &Geom, area: Rect, bands: &[(f32, f32, Color)], bar: 
         // The pattern's own bars and beats (spec: ui/pattern-time-signature.md §2: 3/8, a bar every 6 steps).
         let (on_bar, on_beat) = g.line_at(tick);
         if on_bar {
-            ui.c.fill_rect(Rect::new(x, area.y, 1.0, area.h), bar);
+            ui.c.fill_rect(Rect::new(x, area.y, stroke, area.h), bar);
         } else if on_beat && beat_px >= 4.0 {
             for &(y, h, c) in bands {
-                ui.c.fill_rect(Rect::new(x, y, 1.0, h), sub(ui.t, c, 0x12));
+                ui.c.fill_rect(Rect::new(x, y, stroke, h), sub(ui.t, c, 0x12));
             }
         } else if show_steps {
             for &(y, h, c) in bands {
-                ui.c.fill_rect(Rect::new(x, y, 1.0, h), sub(ui.t, c, 0x0a));
+                ui.c.fill_rect(Rect::new(x, y, stroke, h), sub(ui.t, c, 0x0a));
             }
         }
     }
@@ -635,6 +637,7 @@ fn grid_rows(ui: &mut Ui, l: &Layout, g: &Geom, clip: Rect, selecting: bool, sca
     let (white, black) = if selecting { (t.pr_row_sel, t.pr_row_black_sel) } else { (t.pr_row, t.pr_row_black) };
     ui.c.push_clip(clip);
     let (lo, hi) = g.visible_keys();
+    let stroke = super::settings::grid_stroke(ui.c.scale).min(g.row);
     let mut bands = Vec::with_capacity((hi - lo + 1).max(0) as usize);
     for key in lo..=hi {
         let y = g.y_of(key);
@@ -645,9 +648,9 @@ fn grid_rows(ui: &mut Ui, l: &Layout, g: &Geom, clip: Rect, selecting: bool, sca
                 fill = fill.mix(t.pill, if pc == usize::from(root) { 0.22 } else { 0.10 });
             }
         }
-        ui.c.fill_rect(Rect::new(gr.x, y, gr.w, g.row - 1.0), fill);
-        ui.c.fill_rect(Rect::new(gr.x, y + g.row - 1.0, gr.w, 1.0), sub(t, white, 0x0a));
-        bands.push((y, g.row - 1.0, fill));
+        ui.c.fill_rect(Rect::new(gr.x, y, gr.w, g.row - stroke), fill);
+        ui.c.fill_rect(Rect::new(gr.x, y + g.row - stroke, gr.w, stroke), sub(t, white, 0x0a));
+        bands.push((y, g.row - stroke, fill));
     }
     let bar = if selecting { ui.t.s(0x0e080c) } else { bar_line(t) };
     columns(ui, g, gr, &bands, bar);

@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -1226,6 +1227,12 @@ fn reread(s: &mut crate::app::State) {
     s.browser_scroll = s.browser_scroll.min(view::max_scroll(s));
 }
 
+/// Forgets the browser's scan and selected sample metadata; the next search builds a fresh index.
+pub(crate) fn reset_cache(s: &mut crate::app::State) {
+    s.browser_facts.borrow_mut().take();
+    reread(s);
+}
+
 /// Select a row and record it in the navigation history (spec §4).
 pub fn select(s: &mut crate::app::State, key: &str) {
     s.browser_sel = Some(key.to_string());
@@ -1448,6 +1455,12 @@ mod tests {
         assert!(view::rows(&app.state).is_empty());
         app.browser_index_tick();
         assert_eq!(labels(&app), ["Qzx Kick", "Qzx Snare"]);
+        // The File settings button also clears the index and refreshes the search.
+        std::fs::remove_file(dir.join("Other").join("Qzx Snare.wav")).unwrap();
+        app.settings_act(crate::views::settings::SAct::Button(crate::views::settings::RESET_BROWSER_CACHE));
+        assert!(view::rows(&app.state).is_empty());
+        app.browser_index_tick();
+        assert_eq!(labels(&app), ["Qzx Kick"]);
         // The cross right of the field clears the search.
         app.paint(&mut c, None);
         assert!(!app.hits.iter().any(|h| h.action == Action::BrowserSearch && h.rect.w < 30.0), "the magnifier gave way");

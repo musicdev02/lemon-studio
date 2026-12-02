@@ -374,9 +374,8 @@ pub const HIGH_VISIBILITY: Check = Check { key: "high_visibility", label: "High 
 /// (2026-10-16)".
 pub const FORCE_REFRESHES: Check = Check { key: "force_refreshes", label: "Force refreshes", default: true };
 
-/// General ▸ Display: stored and shown, greyed out while the effective UI scale is under 200 %
-/// (`views::settings::thick_lines_live`). Lemon Studio already draws its lines at the scale's width, so it changes
-/// nothing yet. Spec: as above.
+/// General ▸ Display: wider divisions on the Playlist, Piano Roll and Event Editor grids at effective
+/// scales of 200 % or higher (`views::settings::grid_stroke`). Spec: as above.
 pub const THICK_LINES: Check = Check { key: "thick_lines", label: "Thick lines", default: false };
 
 /// General ▸ Display: a menu goes see-through behind its open submenu (`Motion::menu_behind`). Spec: ui/animations.md
