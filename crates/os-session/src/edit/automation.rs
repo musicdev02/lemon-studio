@@ -3,7 +3,9 @@
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
 use os_model::target::{self, Target};
+use os_engine::effects::control_surface::{self, Surface};
 use os_model::{ChannelKind, ControllerLink, Project, SlotPlugin};
+use std::borrow::Cow;
 use serde::{Deserialize, Serialize};
 
 pub use target::same as same_target;
@@ -57,12 +59,32 @@ pub fn controller_outputs(plugin: &SlotPlugin) -> &'static [&'static str] {
     }
 }
 
-pub fn controller_output(p: &Project, source: ControllerSource) -> Option<&'static str> {
+pub fn slot_outputs(plugin: &SlotPlugin) -> Vec<Cow<'static, str>> {
+    if plugin.name == control_surface::NAME {
+        return Surface::from_state(&plugin.state).into_iter()
+            .flat_map(|surface| surface.0.map(|control| Cow::Owned(control.name)))
+            .collect();
+    }
+    controller_outputs(plugin).iter().map(|&name| Cow::Borrowed(name)).collect()
+}
+
+pub fn controller_output(p: &Project, source: ControllerSource) -> Option<Cow<'static, str>> {
     if source.track >= 128 {
         return None;
     }
     let plugin = p.mixer.iter().find(|m| m.index == source.track)?.slots.get(usize::from(source.slot))?.as_ref()?;
-    controller_outputs(plugin).get(usize::from(source.output)).copied()
+    slot_outputs(plugin).into_iter().nth(usize::from(source.output))
+}
+
+/// A native surface follows its slot ID through normal mixer graph edits.
+pub fn surface_slot(p: &Project, owner: u32) -> Option<(usize, usize)> {
+    if owner == 0 {
+        return None;
+    }
+    p.mixer.iter().enumerate().find_map(|(track, m)| {
+        let slot = m.slots.iter().position(|slot| slot.as_ref().is_some_and(|s| s.id.0 == owner && s.name == control_surface::NAME))?;
+        Some((track, slot))
+    })
 }
 
 /// Change only links for this destination. Keep a link's formula, smoothing and opaque fields on

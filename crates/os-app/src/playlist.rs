@@ -738,6 +738,7 @@ pub enum EditTarget {
     /// The name of member `.2` (its id) of the container at place (`.0`, `.1`): a track and slot, or a rack row and
     /// `container::CHANNEL` (Lemon Studio's design, `crate::container_ui::rename`).
     MemberName(u16, u8, u32),
+    SurfaceControl(u32, usize, crate::control_surface_ui::Field),
     /// The mixer track menu's Insert multiple...: how many tracks to insert in front of this one.
     MixerInsert(u16),
     /// The mixer track menu's Create group...: the track's name, then the group's separators (`mixer::create_group`).
@@ -3937,6 +3938,7 @@ pub fn start_edit(s: &mut State, target: EditTarget, at: (f32, f32)) {
         EditTarget::MixerName(n) => crate::edit::mixer::name(&s.session, n),
         EditTarget::SlotName(t, k) => crate::edit::mixer::slot_name(&s.session, t, k).unwrap_or_default(),
         EditTarget::MemberName(t, k, id) => crate::edit::container::member(&s.session, t, k, id).map(|m| m.shown().to_string()).unwrap_or_default(),
+        EditTarget::SurfaceControl(owner, output, field) => crate::control_surface_ui::edit_text(s, owner, output, field),
         EditTarget::MixerInsert(_) => "2".into(),
         EditTarget::MixerGroup(_) => String::new(),
         EditTarget::Chords => crate::chord_tool::last(),
@@ -4064,6 +4066,9 @@ pub fn commit_edit(s: &mut State) {
             }
         }
         EditTarget::MemberName(t, k, id) => crate::container_ui::rename(s, t, k, id, &text),
+        EditTarget::SurfaceControl(owner, output, field) => {
+            s.message = crate::control_surface_ui::accept(s, owner, output, field, &text).err();
+        }
         EditTarget::ClipHandleValue(id, h) => {
             s.message = match text.trim_end_matches("ms").trim_end_matches("dB").trim().parse::<f32>() {
                 Ok(value) => set_handle(s, id, h, value),

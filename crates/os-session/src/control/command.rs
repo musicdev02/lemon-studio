@@ -529,6 +529,15 @@ pub enum Command {
         #[serde(default)]
         source: Option<crate::edit::automation::ControllerSource>,
     },
+    /// Edit a Control Surface output by its mixer-slot owner and zero-based output index.
+    SetSurfaceControl {
+        owner: u32,
+        output: usize,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        level: Option<u16>,
+    },
     /// A new arrangement after the others, a copy of arrangement `copy` when given, else empty; named `name`, else
     /// "Arrangement N" (a copy: "<name> #2"). The result names its id.
     AddArrangement {
@@ -1588,6 +1597,7 @@ impl Command {
             Command::SetPoints { .. } => crate::edit::playlist::ARRANGER_EDIT,
             Command::SetAutomationTargets { .. } => "Automation clip targets",
             Command::SetControllerLink { .. } => "Internal controller link",
+            Command::SetSurfaceControl { .. } => "Edit surface control",
             Command::DeleteArrangement { .. } => "Delete arrangement",
             Command::SetArrangement { .. } => "Arrangement name",
             Command::MoveContent { .. } => crate::edit::playlist::ARRANGER_EDIT,
@@ -1759,6 +1769,10 @@ impl Command {
             Command::SetPoints { channel, .. } => Taken::Points(*channel, auto_of(p, *channel)?.points.clone()),
             Command::SetAutomationTargets { channel, .. } => Taken::AutomationTargets(*channel, auto_of(p, *channel)?.targets.clone()),
             Command::SetControllerLink { .. } => Taken::ControllerLinks(p.controller_links.clone()),
+            Command::SetSurfaceControl { owner, .. } => {
+                let (track, _) = crate::edit::automation::surface_slot(p, *owner).ok_or("the Control Surface slot is gone")?;
+                Taken::Track(Box::new(p.mixer[track].clone()))
+            }
             // A wrap moves plugins and what names them across the project.
             Command::WrapEffects { .. } | Command::WrapInstrument { .. } => Taken::Project(Box::new(Side::of(s))),
             Command::SetClipLfo { channel, .. } => Taken::Lfo(*channel, Box::new(clip_lfo(p, *channel)?.clone())),
@@ -2688,6 +2702,7 @@ impl Command {
                     None => m.slots.iter().position(Option::is_none).ok_or("the track has no empty slot")?,
                 };
                 let container = plugin == crate::container::CONTAINER;
+                let surface = plugin == os_engine::effects::control_surface::NAME;
                 let p = s.project.get_mut();
                 let number = p.mixer[place].index;
                 crate::edit::automation::remove_controller_sources(p, number, Some(k as u8));
@@ -2696,11 +2711,13 @@ impl Command {
                 // A container plays its members from the next tick (`sync_containers`): nothing to host.
                 if container {
                     m.slots[k] = Some(os_model::SlotPlugin { id: Id::NONE, name: plugin.clone(), state: crate::container::encode(&[]) });
+                } else if surface {
+                    m.slots[k].as_mut().unwrap().state = os_engine::effects::control_surface::Surface::default().state();
                 }
                 crate::edit::mixer::reset_slot(m, k);
                 s.control.settle(s.project.get_mut());
                 let id = s.project.mixer[place].slots[k].as_ref().map_or(Id::NONE, |x| x.id);
-                if !container {
+                if !(container || surface) {
                     s.control.host.push(super::HostReq::Effect { slot: id, plugin });
                 }
                 Ok(id_result("slot", id))
@@ -3178,6 +3195,33 @@ impl Command {
                 }
                 crate::edit::automation::set_controller_link(&mut s.project.get_mut().controller_links, target, source);
                 s.touched.repaint = true;
+                none
+            }
+            Command::SetSurfaceControl { owner, output, name, level } => {
+                use os_engine::effects::control_surface::{valid_name, Surface, MAX_NAME_BYTES};
+
+                let (track, slot) = crate::edit::automation::surface_slot(&s.project, owner).ok_or("the Control Surface slot is gone")?;
+                let effect = s.project.mixer[track].slots[slot].as_ref().unwrap();
+                let mut surface = Surface::from_state(&effect.state).ok_or("unsupported Control Surface state")?;
+                let control = surface.0.get_mut(output).ok_or("no such surface control")?;
+                if let Some(name) = name {
+                    let name = name.trim();
+                    if !valid_name(name) {
+                        return Err(format!("Enter a control name of up to {MAX_NAME_BYTES} UTF-8 bytes"));
+                    }
+                    control.name = name.to_string();
+                }
+                if let Some(level) = level {
+                    if level > 10_000 {
+                        return Err("Enter a control value from 0% to 100%".into());
+                    }
+                    control.level = level;
+                }
+                let state = surface.state();
+                if effect.state != state {
+                    s.project.get_mut().mixer[track].slots[slot].as_mut().unwrap().state = state;
+                    s.touched.repaint = true;
+                }
                 none
             }
             Command::AddArrangement { name, copy } => {

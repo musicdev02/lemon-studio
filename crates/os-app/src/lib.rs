@@ -1,6 +1,7 @@
 // Copyright (C) 2026 ItsAlphaNeon
 // Copyright (C) 2026 thacer13
 // Copyright (C) 2026 OpenAI
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -65,6 +66,7 @@ pub mod clip_colors_ui;
 pub mod clock;
 pub mod control;
 pub mod control_ui;
+mod control_surface_ui;
 pub mod cpu;
 pub use os_session::data_folder;
 pub mod data_folder_ui;

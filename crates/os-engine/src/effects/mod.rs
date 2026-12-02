@@ -8,6 +8,7 @@
 
 pub mod balance;
 pub mod chorus;
+pub mod control_surface;
 pub mod delay;
 pub mod dynamics;
 pub mod eq;
@@ -80,6 +81,7 @@ pub trait Effect: Send {
 /// The FLP plugin name only identifies the saved-state format.
 pub fn from_slot(name: &str, state: &[u8], sample_rate: u32) -> Option<Box<dyn Effect>> {
     match name {
+        control_surface::NAME => control_surface::Surface::from_state(state).map(|effect| Box::new(effect) as Box<dyn Effect>),
         "Fruity Parametric EQ 2" => eq::ParametricEq::from_state(state, sample_rate).map(|e| Box::new(e) as Box<dyn Effect>),
         "Fruity Limiter" => limiter::Limiter::from_state(state, sample_rate).map(|e| Box::new(e) as Box<dyn Effect>),
         "Fruity Reeverb 2" => reverb::Reverb::from_state(state, sample_rate).map(|e| Box::new(e) as Box<dyn Effect>),

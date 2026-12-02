@@ -177,6 +177,8 @@ pub enum MCmd {
     /// An empty container in place of the slot's plugin (the browser's container entry dropped without Shift,
     /// `App::drop_container_on_slot`).
     AddContainer(u8),
+    AddControlSurface,
+    EditSurfaceControl(u32, usize, crate::control_surface_ui::Field),
     SlotDelete(u8),
     SlotMove(u8, i8),
     SlotRename(u8),
@@ -533,7 +535,9 @@ pub fn hit(app: &mut App, h: MHit) -> Option<String> {
         MHit::SlotName(i) => {
             let t = s.selected_mixer;
             if slot_name(&s.session, t, i).is_some() {
-                s.session.fx_requests.push(FxReq::Toggle { track: t, slot: i });
+                if !crate::control_surface_ui::open(s, i, at) {
+                    s.session.fx_requests.push(FxReq::Toggle { track: t, slot: i });
+                }
             } else {
                 effect_palette(app, i, at);
             }
@@ -732,7 +736,9 @@ pub fn right(app: &mut App, h: MHit) -> bool {
         MHit::SlotName(i) => {
             let t = s.selected_mixer;
             if slot_name(&s.session, t, i).is_some() {
-                s.session.fx_requests.push(FxReq::Show { track: t, slot: i });
+                if !crate::control_surface_ui::open(s, i, at) {
+                    s.session.fx_requests.push(FxReq::Show { track: t, slot: i });
+                }
             } else {
                 effect_palette(app, i, at);
             }
@@ -1289,6 +1295,7 @@ fn track_routing(s: &State, n: u16) -> PItem {
 pub fn options_menu(s: &State, x: f32, y: f32) -> Popup {
     let mut items = vec![
         PItem::head("Options"),
+        PItem::new("Add Control Surface", Cmd::Mixer(MCmd::AddControlSurface)),
         PItem::sub("Disk recording", vec![PItem::new("Auto-create audio clips", Cmd::Mixer(MCmd::AutoClips)).mark(Mark::Check(crate::prefs::check(&crate::prefs::AUTO_AUDIO_CLIPS)))]),
         PItem::sub("Plugin delay compensation", vec![PItem::new("Automatic", Cmd::Mixer(MCmd::PdcAuto)).mark(Mark::Check(!s.session.project.pdc_off))]),
         // The current track's own controls (Lemon Studio's design, ui/mixer.md §6.1; spec: ui/remote-control.md §6).
@@ -1805,6 +1812,11 @@ fn run_now(app: &mut App, c: MCmd) -> Option<String> {
             let c = id_of(s, t).map(|track| Command::AddEffect { track, slot: Some(slot), plugin: crate::container::CONTAINER.into() });
             c.and_then(|c| apply(s, "Add effect", vec![c]))
         }
+        MCmd::AddControlSurface => crate::control_surface_ui::add(s, at),
+        MCmd::EditSurfaceControl(owner, output, field) => {
+            crate::control_surface_ui::edit(s, owner, output, field, at);
+            None
+        }
         // `run` makes it a step of its own.
         MCmd::Wrap(..) => None,
         MCmd::Member(slot, i, op) => {
@@ -1856,7 +1868,9 @@ fn run_now(app: &mut App, c: MCmd) -> Option<String> {
         }
         MCmd::SlotView(slot) => {
             let t = s.selected_mixer;
-            s.session.fx_requests.push(FxReq::Toggle { track: t, slot });
+            if !crate::control_surface_ui::open(s, slot, at) {
+                s.session.fx_requests.push(FxReq::Toggle { track: t, slot });
+            }
             None
         }
         // A slot's sidechain input is the track's own (its slot's saved state).

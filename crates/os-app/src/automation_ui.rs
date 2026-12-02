@@ -4,7 +4,7 @@
 
 use crate::app::{App, State};
 use crate::control::command::Command;
-use crate::edit::automation::{controller_outputs, has_target, same_target, ControllerSource};
+use crate::edit::automation::{slot_outputs, has_target, same_target, ControllerSource};
 use crate::playlist::{Cmd, Mark, PItem, Popup};
 use os_model::ClipSource;
 
@@ -63,7 +63,7 @@ pub fn controller_items(s: &State, target: u32) -> Vec<PItem> {
         for track in p.mixer.iter().filter(|track| track.index < 128) {
             for (slot, effect) in track.slots.iter().enumerate() {
                 let Some(effect) = effect else { continue };
-                let outputs = controller_outputs(effect);
+                let outputs = slot_outputs(effect);
                 if outputs.is_empty() {
                     continue;
                 }

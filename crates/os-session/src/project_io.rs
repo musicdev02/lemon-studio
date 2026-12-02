@@ -514,7 +514,7 @@ mod tests {
         assert_eq!(ses.project.mixer[1].slots[0].as_ref().unwrap().name, os_flp::wrapper::WRAPPER);
         assert_eq!(ses.project.automation(auto_index).unwrap().targets, [master]);
         assert_eq!(ses.project.controller_links[0].source_slot(), Some((1, 0)));
-        assert_eq!(controller_output(&ses.project, source(0)), Some("Formula"));
+        assert_eq!(controller_output(&ses.project, source(0)).as_deref(), Some("Formula"));
         link(0).apply(&mut ses).unwrap();
 
         let render = |ses: &mut Session| {
