@@ -956,6 +956,48 @@ mod separate {
     /// The engine's transport becomes the process context: playing, tempo, musical position (per chunk of a long
     /// block), bar start and loop; without one the transport reads as stopped (spec §5).
     #[test]
+    fn a_tempo_change_does_not_retrigger_a_beat_synced_effect() {
+        use os_model::{Channel, ChannelKind, ControlPoint, Id, Note, Pattern, Project, target};
+        let module = if let Some(path) = std::env::var_os("OS_VST3_TRANSPORT_FIXTURE") {
+            Module::load(Path::new(&path)).unwrap()
+        } else {
+            let probe = Arc::new(Probe::default());
+            probe.transport_gate.store(true, Ordering::Release);
+            test_module(&probe)
+        };
+        let effect = module.clone().create(&module.plugins()[0].id).unwrap();
+        assert!(effect.lock().unwrap().activate(48000));
+        let wave = tone("os-vst3-transport-gate.wav", 96000);
+        let channel = Channel {
+            id: Id::NONE, index: 0, kind: ChannelKind::Sampler, name: None, plugin: None, plugin_state: None,
+            color: None, enabled: true, volume: 0.78125, pan: 0.0, pitch_cents: 0, mixer_track: 0,
+            sample_path: Some(wave.to_string_lossy().into_owned()), layer_children: Vec::new(),
+            envelopes: Default::default(), rack: Default::default(), misc: Default::default(),
+            sound: Default::default(), lemon_icon: None,
+        };
+        let pattern = Pattern {
+            number: 1, notes: vec![Note { length: 384, ..Note::step(0, 0) }],
+            controls: vec![ControlPoint { id: Id::NONE, position: 96, kind: target::TEMPO, value: 60_000 }],
+            ..Pattern::default()
+        };
+        let project = Project {
+            ppq: 96, tempo: Some(120.0), channels: vec![channel], patterns: vec![pattern],
+            ..Project::default()
+        };
+        let mut engine = os_engine::Engine::new(&project, &mut os_engine::SampleLibrary::default(),
+            48000, os_engine::PlayMode::Pattern(1));
+        engine.set_effect(0, 0, effect);
+        let mut audio = Vec::new();
+        engine.render_ticks(130, &mut audio);
+        let first = peak(&audio[12000..16000]);
+        let beat_one = peak(&audio[48000..48500]);
+        let after_tempo_change = peak(&audio[60000..65000]);
+        std::fs::remove_file(wave).unwrap();
+        eprintln!("beat gate peaks before beat 1, at beat 1, and after the tempo change: {first} / {beat_one} / {after_tempo_change}");
+        assert!(first < 1e-6 && beat_one > 0.05 && after_tempo_change > 0.05);
+    }
+
+    #[test]
     fn the_transport_reaches_the_process_context() {
         let probe = Arc::new(Probe::default());
         let (_m, mut p) = instance(&probe);

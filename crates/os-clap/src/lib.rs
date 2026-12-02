@@ -1096,7 +1096,7 @@ impl Plugin {
                     numerator: 4,
                     denominator: 4,
                     looping: None,
-                }),
+                }, 1),
                 sounding: false,
                 dbg_peak: 0.0,
                 dbg_frames: 0,
@@ -2049,7 +2049,7 @@ impl Plugin {
         // The engine's transport while playing; without one the host is free running (spec: plugins/vst3-hosting.md §1).
         let transport = match self.chunk_song {
             Some(t) => {
-                self.transport_ev = transport_event(&t);
+                self.transport_ev = transport_event(&t, self.rate);
                 &self.transport_ev as *const clap_event_transport
             }
             None => ptr::null(),
@@ -2669,7 +2669,7 @@ impl Plugin {
 
 /// The CLAP transport event of an engine transport (spec: plugins/vst3-hosting.md §1): tempo, beat and seconds
 /// timelines, time signature, bar start and number, playing, the loop.
-fn transport_event(t: &os_engine::TransportInfo) -> clap_event_transport {
+fn transport_event(t: &os_engine::TransportInfo, rate: u32) -> clap_event_transport {
     let beats = |b: f64| (b * CLAP_BEATTIME_FACTOR as f64).round() as i64;
     let secs = |b: f64| (b * 60.0 / t.tempo.max(1.0) * CLAP_SECTIME_FACTOR as f64).round() as i64;
     let mut flags = CLAP_TRANSPORT_HAS_TEMPO | CLAP_TRANSPORT_HAS_BEATS_TIMELINE | CLAP_TRANSPORT_HAS_SECONDS_TIMELINE | CLAP_TRANSPORT_HAS_TIME_SIGNATURE;
@@ -2690,7 +2690,7 @@ fn transport_event(t: &os_engine::TransportInfo) -> clap_event_transport {
         },
         flags,
         song_pos_beats: beats(t.beats),
-        song_pos_seconds: secs(t.beats),
+        song_pos_seconds: (t.frame as f64 / f64::from(rate.max(1)) * CLAP_SECTIME_FACTOR as f64).round() as i64,
         tempo: t.tempo,
         tempo_inc: 0.0,
         loop_start_beats: beats(ls),
@@ -3291,7 +3291,7 @@ mod tests {
             denominator: 4,
             looping: Some((0.0, 8.0)),
         };
-        let e = transport_event(&song);
+        let e = transport_event(&song, 48000);
         assert_eq!((e.header.type_, e.header.space_id, e.header.time), (CLAP_EVENT_TRANSPORT, CLAP_CORE_EVENT_SPACE_ID, 0));
         assert_eq!(e.header.size as usize, std::mem::size_of::<clap_event_transport>());
         let all = CLAP_TRANSPORT_HAS_TEMPO
@@ -3305,7 +3305,9 @@ mod tests {
         assert_eq!((e.song_pos_beats, e.song_pos_seconds), (5 * CLAP_BEATTIME_FACTOR, 5 * CLAP_SECTIME_FACTOR / 2));
         assert_eq!((e.loop_start_beats, e.loop_end_beats, e.loop_end_seconds), (0, 8 * CLAP_BEATTIME_FACTOR, 4 * CLAP_SECTIME_FACTOR));
         assert_eq!((e.bar_start, e.bar_number, e.tsig_num, e.tsig_denom), (4 * CLAP_BEATTIME_FACTOR, 1, 3, 4));
-        let stopped = transport_event(&os_engine::TransportInfo { playing: false, looping: None, ..song });
+        let changed = transport_event(&os_engine::TransportInfo { tempo: 60.0, ..song }, 48000);
+        assert_eq!((changed.song_pos_beats, changed.song_pos_seconds), (e.song_pos_beats, e.song_pos_seconds));
+        let stopped = transport_event(&os_engine::TransportInfo { playing: false, looping: None, ..song }, 48000);
         assert_eq!(stopped.flags & (CLAP_TRANSPORT_IS_PLAYING | CLAP_TRANSPORT_IS_LOOP_ACTIVE), 0);
         // A plugin processes with it (and without it on the next block).
         let p = lemon_eq();

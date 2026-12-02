@@ -53,6 +53,7 @@ pub struct Probe {
     pub extra: AtomicBool,
     pub aux_output: AtomicBool,
     pub aux_inputs: AtomicBool,
+    pub transport_gate: AtomicBool,
     pub refuse_offline: AtomicBool,
     pub edit_during_restore: AtomicBool,
     /// The processor received these process modes and frame counts (zero for a parameter flush).
@@ -407,6 +408,8 @@ impl IAudioProcessor for Component {
         let mut g = self.gain.get();
         if n > 0 && d.num_inputs > 0 && d.num_outputs > 0 {
             let mode_gain = if d.process_mode == ProcessModes::kOffline as i32 { 0.5 } else { 1.0 };
+            let before_beat = !d.context.is_null() && unsafe { (*d.context).project_time_music } < 1.0;
+            let transport_gain = if before_beat && self.probe.transport_gate.load(Ordering::Acquire) { 0.0 } else { 1.0 };
             unsafe {
                 let (ib, ob) = (&*d.inputs, &*d.outputs);
                 for c in 0..2 {
@@ -418,7 +421,7 @@ impl IAudioProcessor for Component {
                             gc = points[p].1;
                             p += 1;
                         }
-                        o[s] = i[s] * 2.0 * gc as f32 * mode_gain;
+                        o[s] = i[s] * 2.0 * gc as f32 * mode_gain * transport_gain;
                         peak = peak.max(o[s].abs());
                     }
                     if d.num_inputs == 4 {

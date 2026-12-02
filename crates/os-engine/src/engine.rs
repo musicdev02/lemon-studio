@@ -4687,7 +4687,7 @@ impl Engine {
         }
     }
 
-    /// The transport hosted plugins see at `frame` (spec: plugins/vst3-hosting.md Â§1): playing at the project tempo,
+    /// The transport hosted plugins see at `frame` (spec: plugins/vst3-hosting.md §1): playing at the project tempo,
     /// in the project's time signature, with the pattern loop while looping. The tempo is the one the ticks run at, in
     /// quarter notes (`tick_tempo`): what FL tells plugins in a bar of other than 4 steps per beat is not measured.
     fn transport_at(&self, frame: u64) -> TransportInfo {
@@ -4702,15 +4702,16 @@ impl Engine {
             denominator: self.signature.1,
             looping: None,
         };
+        let ppq = f64::from(self.ppq);
         if self.looping {
-            let ppq = f64::from(self.ppq);
             match self.loop_range {
                 Some((a, b)) => start.looping = Some((a as f64 / ppq, b as f64 / ppq)),
                 None if self.end_tick > 0 => start.looping = Some((0.0, self.end_tick as f64 / ppq)),
                 None => {}
             }
         }
-        start.advanced(frame, self.rate)
+        // Earlier audio may have played at other tempos. The tick is already in the song's musical timeline.
+        start.at_position(frame, self.tick as f64 / ppq)
     }
 
     /// Loop point or marker jump: on to tick `to`, back or forward (sounding notes keep their remaining length). Away
@@ -6603,13 +6604,13 @@ mod tests {
         assert!((end as f64 - bar).abs() < 2.0, "one bar: {end} frames");
         for (who, seen) in [("instrument", &inst.lock().unwrap().seen), ("effect", &fx.lock().unwrap().seen)] {
             let mut frame = 0u64;
-            for (t, n) in seen.iter() {
+            for (tick, (t, n)) in seen.iter().enumerate() {
                 if frame >= end {
                     frame -= end;
                 }
                 assert!(t.playing && t.tempo == 130.0 && (t.numerator, t.denominator) == (4, 4), "{who} {t:?}");
                 assert_eq!(t.frame, frame, "{who}");
-                assert!((t.beats - frame as f64 / fpb).abs() < 1e-9, "{who} {t:?}");
+                assert_eq!(t.beats, (tick % 384) as f64 / 96.0, "{who} {t:?}");
                 assert_eq!((t.bar, t.bar_start), (0, 0.0), "{who}: a one-bar loop stays in bar 0");
                 // The loop is the pattern's length in beats: 384 ticks at 96 PPQ.
                 let (a, b) = t.looping.expect("pattern playback loops");
@@ -6626,6 +6627,31 @@ mod tests {
         let later = t.advanced(48000 * 3, 48000);
         assert_eq!((later.frame, later.bar), (144000, 1));
         assert!((later.beats - 6.5).abs() < 1e-9 && (later.bar_start - 4.0).abs() < 1e-9, "{later:?}");
+    }
+
+    #[test]
+    fn hosted_transport_keeps_musical_positions_across_tempo_changes_seeks_and_loops() {
+        use os_model::target;
+        for (bpm, frames_per_tick) in [(60, 500), (240, 125)] {
+            let mut p = project(vec![long_note(0, 480, 0)], vec![
+                ControlPoint { id: os_model::Id::NONE, position: 96, kind: target::TEMPO, value: bpm * 1000 },
+            ]);
+            p.tempo = Some(120.0);
+            let mut library = SampleLibrary::default();
+            let mut engine = Engine::new(&p, &mut library, 48000, PlayMode::Pattern(1));
+            let effect = Arc::new(std::sync::Mutex::new(Clock::default()));
+            engine.set_effect(0, 0, effect.clone());
+            engine.seek_tick(144);
+            engine.set_looping(true);
+            engine.set_loop_range(Some((120, 145)));
+            engine.next_tick().unwrap();
+            engine.next_tick().unwrap();
+            let effect = effect.lock().unwrap();
+            let seek = effect.seen[0].0;
+            assert_eq!((seek.tempo, seek.frame, seek.beats), (f64::from(bpm), 24250 + 47 * frames_per_tick, 1.5));
+            let wrapped = effect.seen[1].0;
+            assert_eq!((wrapped.beats, wrapped.looping), (1.25, Some((1.25, 145.0 / 96.0))));
+        }
     }
 
     /// spec: plugins/vst3-hosting.md §1: the transport carries the project's time signature, and its bars and the

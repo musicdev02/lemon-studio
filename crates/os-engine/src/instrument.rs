@@ -390,10 +390,14 @@ impl TransportInfo {
         if frames == 0 {
             return *self;
         }
-        let beats = self.beats + frames as f64 / self.frames_per_beat(rate);
+        self.at_position(self.frame + frames, self.beats + frames as f64 / self.frames_per_beat(rate))
+    }
+
+    /// Sets the independent sample and musical positions, including the musical position of the bar.
+    pub(crate) fn at_position(self, frame: u64, beats: f64) -> TransportInfo {
         let bar_len = f64::from(self.numerator.max(1)) * 4.0 / f64::from(self.denominator.max(1));
         let bar = (beats / bar_len).floor();
-        TransportInfo { frame: self.frame + frames, beats, bar_start: bar * bar_len, bar: bar as i32, ..*self }
+        TransportInfo { frame, beats, bar_start: bar * bar_len, bar: bar as i32, ..self }
     }
 }
 
