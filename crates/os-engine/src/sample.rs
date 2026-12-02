@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::codecs::registry::CodecRegistry;
@@ -406,6 +407,28 @@ fn decode(bytes: Vec<u8>, ext: Option<&str>) -> Result<Sample, String> {
     let info_frame = mp3_info_frame(&bytes);
     let moov = mp4_moov(Cursor::new(&bytes));
     let mss = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
+    decode_stream(mss, ext, info_frame, moov.as_deref(), None)
+}
+
+/// Decode the beginning of a file directly from disk for a time-limited preview.
+/// Formats with special header or padding handling use the regular decoder.
+fn load_prefix(path: &Path, limit: Duration) -> Option<Sample> {
+    let ext = path.extension()?.to_str()?;
+    if !["wav", "flac", "ogg", "aif", "aiff"].iter().any(|name| ext.eq_ignore_ascii_case(name)) {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    decode_stream(mss, Some(ext), None, None, Some(limit)).ok()
+}
+
+fn decode_stream(
+    mss: MediaSourceStream<'_>,
+    ext: Option<&str>,
+    info_frame: Option<usize>,
+    moov: Option<&[u8]>,
+    limit: Option<Duration>,
+) -> Result<Sample, String> {
     let mut hint = Hint::new();
     if let Some(ext) = ext {
         hint.with_extension(ext);
@@ -420,8 +443,12 @@ fn decode(bytes: Vec<u8>, ext: Option<&str>) -> Result<Sample, String> {
         .as_ref()
         .and_then(|p| p.audio())
         .ok_or("no audio codec parameters")?;
-    let mp3 = format.format_info().short_name == "mp3";
-    let wavpack = format.format_info().short_name == "wavpack";
+    let kind = format.format_info().short_name;
+    if limit.is_some() && !matches!(kind, "wave" | "flac" | "ogg" | "aiff") {
+        return Err("format needs the regular sample decoder".into());
+    }
+    let mp3 = kind == "mp3";
+    let wavpack = kind == "wavpack";
     let mut decoder = codecs()
         .make_audio_decoder(params, &AudioDecoderOptions::default().gapless(!mp3))
         .map_err(|e| e.to_string())?;
@@ -455,16 +482,20 @@ fn decode(bytes: Vec<u8>, ext: Option<&str>) -> Result<Sample, String> {
         let ch = audio.spec().channels().count().max(1);
         buf.resize(audio.samples_interleaved(), 0.0);
         audio.copy_to_slice_interleaved(&mut buf);
-        for frame in buf.chunks_exact(ch) {
+        let max_frames = limit.map_or(usize::MAX, |secs| (secs.as_secs_f64() * f64::from(rate)).ceil() as usize);
+        for frame in buf.chunks_exact(ch).take(max_frames.saturating_sub(left.len())) {
             left.push(frame[0]);
             right.push(if ch > 1 { frame[1] } else { frame[0] });
+        }
+        if left.len() >= max_frames {
+            break;
         }
     }
     if rate == 0 {
         return Err("no audio decoded".into());
     }
     // An M4A plays its audio without the encoder's priming and padding (`mp4_trim`).
-    if let Some((skip, n)) = moov.as_deref().and_then(|m| mp4_trim(m, rate)) {
+    if let Some((skip, n)) = moov.and_then(|m| mp4_trim(m, rate)) {
         let end = n.map_or(left.len(), |n| left.len().min(skip.saturating_add(n)));
         for side in [&mut left, &mut right] {
             side.truncate(end);
@@ -647,6 +678,8 @@ pub struct SampleLibrary {
     /// The user's FL Studio install folder; `None` = placeholder paths can't be resolved.
     pub factory_dir: Option<PathBuf>,
     cache: HashMap<String, Option<Arc<Sample>>>,
+    /// A limit for the next preview engine build. Short decodes never go into the project cache.
+    preview_limit: Option<Duration>,
     /// Built-in tones by output rate (the engine's empty-sampler fallback), built once.
     pub(crate) tones: HashMap<u32, Arc<Sample>>,
     /// Paths that couldn't be resolved or decoded, with the reason.
@@ -785,7 +818,13 @@ impl SampleLibrary {
         if let Some(s) = self.cache.get(project_path) {
             return s.clone();
         }
-        let loaded = match self.resolve(project_path) {
+        let path = self.resolve(project_path);
+        if let Some((path, limit)) = path.as_deref().zip(self.preview_limit) {
+            if let Some(s) = load_prefix(path, limit) {
+                return Some(Arc::new(s));
+            }
+        }
+        let loaded = match path {
             None => {
                 self.failures.push((project_path.into(), "factory folder not set".into()));
                 None
@@ -801,6 +840,11 @@ impl SampleLibrary {
         };
         self.cache.insert(project_path.into(), loaded.clone());
         loaded
+    }
+
+    /// During a time-limited preview build, read only that much audio for supported formats.
+    pub fn set_preview_limit(&mut self, limit: Option<Duration>) {
+        self.preview_limit = limit;
     }
 
     /// The length in frames and the rate of the sample at `project_path`, read by `length_reader` without decoding
@@ -1019,6 +1063,26 @@ mod tests {
         b.extend((body.len() as u32).to_le_bytes());
         b.extend(body);
         b
+    }
+
+    #[test]
+    fn fast_preview_reads_only_its_prefix_and_keeps_full_decodes_available() {
+        let path = std::env::temp_dir().join(format!("lemon-preview-prefix-{}.wav", std::process::id()));
+        let mut bytes = wav(&[]);
+        // Four different signed samples so channel duplication and order are checked too.
+        bytes[44..].copy_from_slice(&[0, 128, 0, 64, 0, 0, 255, 127]);
+        std::fs::write(&path, &bytes).unwrap();
+        let mut library = SampleLibrary::new(None);
+        let path_text = path.to_str().unwrap();
+        library.set_preview_limit(Some(Duration::from_micros(23)));
+        let short = library.get(path_text).unwrap();
+        assert_eq!((short.rate, short.frames()), (44_100, 2));
+        library.set_preview_limit(None);
+        let full = library.get(path_text).unwrap();
+        assert_eq!(full.frames(), 4);
+        assert_eq!(short.left, full.left[..2]);
+        assert_eq!(short.right, full.right[..2]);
+        std::fs::remove_file(path).unwrap();
     }
 
     /// `smpl` with MIDI unity note `note`: manufacturer, product, sample period, unity note, pitch fraction, SMPTE

@@ -555,7 +555,7 @@ enum Cmd {
     /// Play a project's playlist once on the preview stream (clip preview).
     PreviewSong(Box<Project>),
     /// Like `Preview`, faded out after the given time if still sounding (browser sample preview).
-    PreviewFor(Box<Project>, Option<Duration>),
+    PreviewFor(Box<Project>, Option<Duration>, Option<Duration>),
     /// End the sounding preview (the browser's waveform panel's stop button).
     StopPreview,
     /// The hosted instruments changed (in `Transport::instruments`): rebuild the engines.
@@ -954,7 +954,10 @@ impl Transport {
     /// Play pattern 1 of `project` once on the preview stream and cut it off after `limit` (spec: ui/browser.md §7,
     /// sample preview). A new preview replaces the one sounding.
     pub fn preview_for(&self, project: Project, limit: Option<Duration>) {
-        let _ = self.tx.send(Cmd::PreviewFor(Box::new(project), limit));
+        // Keep some frames ahead of the cut for the stream's buffer and its fade-out.
+        let decode_limit = limit.filter(|_| self.settings.check(&crate::prefs::FAST_SAMPLE_PREVIEW))
+            .map(|d| d.saturating_add(Duration::from_millis(250)));
+        let _ = self.tx.send(Cmd::PreviewFor(Box::new(project), limit, decode_limit));
     }
 
     /// End the preview sounding on the preview stream, if any (spec: ui/browser.md §7b, the stop button).
@@ -2249,7 +2252,7 @@ impl Audio {
                     e.note_off(ch, key);
                 }
             }
-            Cmd::PreviewFor(project, limit) => self.preview(&project, PlayMode::Pattern(1), limit),
+            Cmd::PreviewFor(project, limit, decode_limit) => self.preview(&project, PlayMode::Pattern(1), limit, decode_limit),
             Cmd::StopPreview => {
                 self.preview_until = None;
                 if let Some(s) = &self.pre {
@@ -2274,7 +2277,7 @@ impl Audio {
                             s.with(|e| e.note_for(r, n.key, n.velocity, frames));
                         }
                     }
-                    _ => self.preview(&project, PlayMode::Pattern(1), None),
+                    _ => self.preview(&project, PlayMode::Pattern(1), None, None),
                 }
             }
             Cmd::Play(project, mode, start, generation, starts) => self.play(*project, mode, start, generation, starts),
@@ -2309,15 +2312,17 @@ impl Audio {
 
     /// One note (or a clip, a sample) once on the previews' stream, replacing the one sounding, faded out after
     /// `limit` if still sounding.
-    fn preview(&mut self, project: &Project, mode: PlayMode, limit: Option<Duration>) {
-        self.preview_until = limit.map(|d| Instant::now() + d);
+    fn preview(&mut self, project: &Project, mode: PlayMode, limit: Option<Duration>, decode_limit: Option<Duration>) {
         let (rate, pairs) = match self.preview_stream() {
             Ok(s) => (s.rate, s.pairs),
             Err(e) => return self.report(e),
         };
+        self.library.set_preview_limit(decode_limit);
         let e = self.build(project, mode, Kind::Preview, At::default(), rate, pairs);
+        self.library.set_preview_limit(None);
         if let Some(s) = &self.pre {
             drop(s.swap(Some(e), false, 0, false));
+            self.preview_until = limit.map(|d| Instant::now() + d);
         }
     }
 
@@ -2347,7 +2352,7 @@ impl Audio {
                 p.notes.retain(|n| !rows.contains(&n.channel));
             }
         }
-        self.preview(&project, PlayMode::Song, None);
+        self.preview(&project, PlayMode::Song, None, None);
     }
 
     fn play(&mut self, project: Project, mode: PlayMode, start: f64, generation: u64, starts: Starts) {

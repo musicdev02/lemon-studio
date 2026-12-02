@@ -334,9 +334,8 @@ pub const DONT_LIMIT_WINDOWS: Check = Check { key: "dont_limit_windows_to_screen
 /// ui/settings-choices.md "Advanced: Initialize controls automatically (2026-10-16)".
 pub const INIT_CONTROLS: Check = Check { key: "init_controls_automatically", label: "Set start values automatically", default: true };
 
-/// General ▸ Advanced: stored and shown only. Lemon Studio's browser preview already starts as soon as the start of
-/// the file is decoded (ui/browser.md §7), and FL showed no difference either. Spec: ui/settings-choices.md "Advanced:
-/// Fast sample preview, Auto keep long audio on disk, Threaded project sample loading (2026-10-16)".
+/// General ▸ Advanced: a time-limited browser preview can decode the needed prefix of WAV, FLAC, Ogg and AIFF
+/// directly from disk. Full previews and formats with special header handling use the regular decoder.
 pub const FAST_SAMPLE_PREVIEW: Check = Check { key: "fast_sample_preview", label: "Fast sample preview", default: true };
 
 /// General ▸ Advanced: a file of 30 s or more loaded into a sampler channel turns its Keep on disk on; nothing turns it
