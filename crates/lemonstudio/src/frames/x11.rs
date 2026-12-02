@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -206,7 +207,14 @@ impl FrameWindow {
         let docked = owner != 0 && !detached;
         let state = State::new(info, editor, !docked);
         let (w, h) = state.size();
-        let (parent, at) = if docked { (owner, from_root(&conn, owner, pos)) } else { (conn.root, centred(&conn, (px(w, k), px(h, k)))) };
+        let (parent, at) = if docked {
+            (owner, from_root(&conn, owner, pos))
+        } else if owner == 0 && !detached {
+            // A docked editor on a native Wayland main window has no X11 parent.
+            (conn.root, centred(&conn, (px(w, k), px(h, k)), None))
+        } else {
+            (conn.root, pos)
+        };
         let ay = state.area_y();
         let title = state.info.name.clone();
         let c = &conn.c;
@@ -972,10 +980,23 @@ fn work_area(conn: &Conn, p: (i32, i32)) -> Option<[i32; 4]> {
 /// Where a detached frame of `size` (physical px) opens: centred in the work area of the monitor under the pointer. A
 /// window that asks for no place lands at 0, 0 under some window managers (Hyprland keeps it there, under its bar and
 /// past the screen's edge).
-fn centred(conn: &Conn, size: (u16, u16)) -> (i32, i32) {
-    let p = conn.c.query_pointer(conn.root).ok().and_then(|r| r.reply().ok()).map_or((0, 0), |r| (i32::from(r.root_x), i32::from(r.root_y)));
-    let Some([l, t, r, b]) = work_area(conn, p) else { return (0, 0) };
+fn centred(conn: &Conn, size: (u16, u16), near: Option<(i32, i32)>) -> (i32, i32) {
+    let p = near.unwrap_or_else(|| conn.c.query_pointer(conn.root).ok().and_then(|r| r.reply().ok()).map_or((0, 0), |r| (i32::from(r.root_x), i32::from(r.root_y))));
+    let Some(work) = work_area(conn, p) else { return (0, 0) };
+    centred_in(work, size)
+}
+
+fn centred_in([l, t, r, b]: [i32; 4], size: (u16, u16)) -> (i32, i32) {
     (l + ((r - l) - i32::from(size.0)).max(0) / 2, t + ((b - t) - i32::from(size.1)).max(0) / 2)
+}
+
+fn window_centre(conn: &Conn, window: xproto::Window) -> Option<(i32, i32)> {
+    if window == 0 {
+        return None;
+    }
+    let g = conn.c.get_geometry(window).ok()?.reply().ok()?;
+    let at = conn.c.translate_coordinates(window, conn.root, (g.width / 2) as i16, (g.height / 2) as i16).ok()?.reply().ok()?;
+    at.same_screen.then_some((i32::from(at.dst_x), i32::from(at.dst_y)))
 }
 
 /// A screen point (physical px) in `win`'s coordinates.
@@ -1229,4 +1250,25 @@ pub fn default_position(owner: isize, scale: f32) -> (i32, i32) {
     }
     let (x, y) = to_root(&conn, owner as xproto::Window, (0, 0));
     (x + (420.0 * scale).round() as i32, y + (160.0 * scale).round() as i32)
+}
+
+/// A new detached frame opens on the monitor of the main X11 window when requested, else by the pointer.
+pub fn first_position(owner: isize, _scale: f32, with_main: bool) -> (i32, i32) {
+    let Ok(conn) = conn() else { return (0, 0) };
+    let near = with_main.then(|| window_centre(&conn, owner as xproto::Window)).flatten();
+    let (w, h) = INITIAL_EDITOR_SIZE;
+    let size = (px(w + 2.0 * BORDER, conn.scale), px(h + TITLE_H + STRIP_H + 1.0 + BORDER, conn.scale));
+    centred(&conn, size, near)
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+
+    #[test]
+    fn centred_frame_respects_monitor_offsets_and_pins_large_frames() {
+        let work = [-1600, 30, 0, 900];
+        assert_eq!(centred_in(work, (600, 470)), (-1100, 230));
+        assert_eq!(centred_in(work, (1900, 1000)), (-1600, 30));
+    }
 }

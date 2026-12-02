@@ -470,7 +470,7 @@ impl EditorHost {
             (false, _) => self.frames.default_position(owner, scale),
         };
         // Create the frame at a provisional size, embed the editor, then fit the frame to the editor's real size.
-        let w = self.frames.open(owner, info, (560.0, 437.0), scale, pos, e.detached)?;
+        let w = self.frames.open(owner, info, crate::plugin_window::INITIAL_EDITOR_SIZE, scale, pos, e.detached)?;
         // Mixer effects have no channel strip. The preference sets the starting view for new channel frames.
         if row >= FX_KEY || crate::prefs::check(&crate::prefs::HIDE_PLUGIN_TOOLBAR) {
             w.set_strip(false);

@@ -1381,6 +1381,7 @@ fn check(ui: &mut Ui, key: &'static str, on: bool, x: f32, cy: f32, enabled: boo
     let unavailable = match key {
         k if k == p::ALIGN_TICK_LENGTHS.label => Some("Tick alignment is unavailable with the current audio engine"),
         k if k == p::SILENT_STARTUP.label => Some("Lemon Studio starts without playing a sound"),
+        "Mix at buffer boundaries" | "Triple buffer" => Some("This ASIO buffering option is unavailable with the current audio engine"),
         k if k == p::INVERT_PENCIL_BUTTONS.label && p::choice(&p::OPTIMIZE_FOR) != "Pencil" => {
             Some("Choose Pencil under Optimize for to use this setting")
         }
@@ -1519,12 +1520,26 @@ fn paint_row_at(ui: &mut Ui, s: &State, group: &'static str, row: &Row, g: Rect,
         Row::Check(k, _) if *k == crate::prefs::HIDE_PLUGIN_TOOLBAR.label => {
             check_greyed(ui, k, x0 + 10.0, cy, "Plugin windows are disabled in this build")
         }
+        #[cfg(not(all(windows, plugin_windows)))]
+        Row::Check(k, _) if *k == crate::prefs::DONT_LIMIT_WINDOWS.label => {
+            check_greyed(ui, k, x0 + 10.0, cy, "This build follows the window manager's movement limits")
+        }
+        Row::Check(k, on) if *k == "Use the high-performance power plan" && crate::prefs::find_check(k).is_none() => {
+            disabled_check(ui, k, *on, x0 + 10.0, cy, "Changing the system power plan is unavailable")
+        }
         // A check that is not available yet shows its default, greyed out.
         Row::Check(k, d) => check(ui, k, *d, x0 + 10.0, cy, live(k)),
         Row::Off(k, d) => check(ui, k, *d, x0 + 10.0, cy, false),
         Row::Check2(a, da, b, db) => {
             check(ui, a, *da, g.x + 22.0, cy, live(a));
-            check(ui, b, *db, g.x + 324.0, cy, live(b));
+            if *b == crate::prefs::DETACHED_WITH_MAIN.label
+                && (!cfg!(all(plugin_windows, any(windows, target_os = "linux")))
+                    || cfg!(target_os = "linux") && s.session.plugins.owner == 0)
+            {
+                check_greyed(ui, b, g.x + 324.0, cy, "Choosing the main window's monitor requires Windows or an X11 main window");
+            } else {
+                check(ui, b, *db, g.x + 324.0, cy, live(b));
+            }
         }
         // The Audio page's device, rate and buffer combos and General's Animations open their menus.
         // An ASIO driver has no Windows mode: the Mode combo shows the one kept, greyed, and its hint says why.

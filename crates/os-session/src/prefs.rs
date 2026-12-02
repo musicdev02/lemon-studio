@@ -232,8 +232,8 @@ pub const AUTO_NAME_EFFECT_SLOTS: Check =
 /// naming, detached plugins and startup".
 pub const DETACH_NEW: Check = Check { key: "detach_new_plugins", label: "Open new plugin windows floating", default: false };
 
-/// General ▸ Miscellaneous: a detached window opening for the first time goes on the main window's monitor; off, on
-/// the primary monitor (`plugin_window::first_position`, Windows only). A reopened one goes where it was either way.
+/// General ▸ Miscellaneous: a detached window opening for the first time goes on the main window's monitor. Off, it
+/// opens on the primary monitor (Windows) or the pointer's monitor (X11). A reopened one keeps its position.
 /// Spec: as above.
 pub const DETACHED_WITH_MAIN: Check =
     Check { key: "detached_with_main_window", label: "Open detached plugins with the main window", default: false };

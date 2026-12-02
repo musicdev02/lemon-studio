@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -26,7 +27,7 @@ mod x11;
 mod hyprland;
 #[cfg(target_os = "linux")]
 pub use x11::{
-    busy, default_position, exposed, focus_main, in_keymap, keys_down, lift_hide, lift_show, main_focused, paint_dirty, pointer, pointer_in_docked, pump, screen_to_main,
+    busy, default_position, exposed, first_position, focus_main, in_keymap, keys_down, lift_hide, lift_show, main_focused, paint_dirty, pointer, pointer_in_docked, pump, screen_to_main,
     set_transient, stack, take_exposed, take_lift_input, unpinned, FrameWindow as NativeFrame,
 };
 
@@ -35,10 +36,8 @@ mod cocoa;
 #[cfg(target_os = "macos")]
 pub use cocoa::{default_position, lift_hide, lift_show, pointer, row_window_at, screen_to_main, stack, take_exposed, take_keys, take_lift_input, FrameWindow as NativeFrame};
 
-/// Where a detached window opening for the first time goes: where a new window opens. Only Windows places it by
-/// monitor (Settings "Open detached plugins with the main window"; spec: ui/settings-choices.md "Miscellaneous:
-/// naming, detached plugins and startup").
-#[cfg(not(windows))]
+/// macOS places new detached windows relative to the main window.
+#[cfg(target_os = "macos")]
 pub fn first_position(owner: isize, scale: f32, _with_main: bool) -> (i32, i32) {
     default_position(owner, scale)
 }

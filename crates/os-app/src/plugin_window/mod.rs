@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -231,6 +232,8 @@ pub fn take_link() -> Vec<(isize, LinkMsg)> {
 
 /// Title bar height (outline row included); the strip, or the editor's outline, starts here.
 pub const TITLE_H: f32 = 27.0;
+/// Provisional size for a newly hosted plugin editor, before it reports its own dimensions.
+pub const INITIAL_EDITOR_SIZE: (f32, f32) = (560.0, 437.0);
 /// Strip height, its outline included (y 27..72).
 pub const STRIP_H: f32 = 46.0;
 /// Left / right / bottom inset of the editor: 1 px outline, 5 px frame, 1 px editor outline.
