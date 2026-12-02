@@ -587,6 +587,58 @@ mod tests {
         assert_eq!(groups(&app), [4, 0], "unticked: the first colour");
     }
 
+    #[test]
+    fn midi_capture_keeps_overlapping_same_key_channels_and_note_properties() {
+        use crate::keys::Key;
+        use crate::midi_in::Msg;
+
+        let mut app = app();
+        assert!(crate::rack::through(&app.state, 0));
+        app.state.session.settings.set_choice(&crate::prefs::VELOCITY_LINK, 1);
+        app.state.session.settings.set_choice(&crate::prefs::RELEASE_LINK, 1);
+        let history = app.state.session.history.done;
+        app.toggle_record();
+        key(&mut app, KeyCode::KeyZ, true, 0.0, false);
+        let pitch = app.state.session.rec.held[0].key as u8;
+        let midi = |app: &mut App, tick, msg| {
+            app.state.session.transport.pretend_at(tick, false);
+            app.record_tick();
+            app.midi_notes(vec![msg]);
+        };
+        midi(&mut app, 24.0, Msg::On { ch: 4, key: pitch, vel: 92 });
+        midi(&mut app, 48.0, Msg::On { ch: 9, key: pitch, vel: 117 });
+        assert_eq!(app.state.session.rec.held.len(), 3);
+        midi(&mut app, 72.0, Msg::Off { ch: 9, key: pitch, vel: 103 });
+        assert_eq!(app.state.session.rec.held.len(), 2);
+        key(&mut app, KeyCode::KeyZ, false, 96.0, false);
+        assert_eq!(app.state.session.rec.held.len(), 1);
+        midi(&mut app, 120.0, Msg::Off { ch: 4, key: pitch, vel: 39 });
+        stop(&mut app);
+        assert!(app.state.session.rec.held.is_empty());
+        crate::control::settle_in(&mut app.state.session);
+
+        let rows = |app: &App| {
+            let mut rows = app.state.session.project.pattern(1).unwrap().notes.clone();
+            rows.sort_by_key(|note| note.position);
+            rows
+        };
+        let captured = rows(&app);
+        let properties = captured.iter().map(|n| (n.position, n.length, n.colour(), n.velocity, n.release)).collect::<Vec<_>>();
+        assert_eq!(properties, [(0, 96, 0, 100, 64), (24, 96, 4, 92, 39), (48, 24, 9, 117, 103)]);
+        let channel = app.state.session.project.channels[0].index;
+        assert!(captured.iter().all(|n| n.key == u16::from(pitch) && n.channel == channel && n.id.0 != 0));
+        let ids = |notes: &[Note]| notes.iter().map(|n| n.id.0).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(ids(&captured).len(), 3);
+        assert_eq!(app.state.session.history.done, history + 1);
+        app.undo_key(false);
+        assert!(rows(&app).is_empty());
+        app.shift = true;
+        app.key(&Key::Character("z".into()), true, false);
+        app.shift = false;
+        assert_eq!(rows(&app), captured);
+        assert_eq!(ids(&rows(&app)), ids(&captured));
+    }
+
     /// SONG mode: a take starting less than a bar past a whole-pattern clip's bar line takes that clip and makes it
     /// longer; further on, or with the track taken after the clip, a clip of its own is placed (spec §2 "right after a
     /// clip", issue 192).
