@@ -380,6 +380,24 @@ impl State {
         }
     }
 
+    /// Replaces existing layer paths while preserving each pad, layer, and other chunk payload.
+    pub fn map_sample_paths(&mut self, mut map: impl FnMut(&str) -> Option<String>) -> bool {
+        let mut changed = false;
+        for pad in self.pad_nodes_mut() {
+            for layer in pad {
+                let Node::Tree(P_LAYER, nodes) = layer else { continue };
+                let Some(path) = leaf_mut(nodes, L_PATH).filter(|b| b.len() % 2 == 0) else { continue };
+                let terminators = path.rchunks_exact(2).take_while(|pair| *pair == [0, 0]).count();
+                if let Some(replacement) = map(&text(path)) {
+                    *path = utf16(&replacement);
+                    path.resize(path.len() + terminators * 2, 0);
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
     /// Puts sample `path` on pad `i`: into its first layer, which then plays every velocity; the other layers go. A
     /// pad named after nothing takes the file's name.
     pub fn set_sample(&mut self, i: usize, path: &str) {

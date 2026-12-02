@@ -334,6 +334,14 @@ fn visit_media(ch: &mut os_model::Channel, mut map: impl FnMut(&str) -> Option<S
         state.set_path(&replacement);
         *raw = state.to_bytes();
     }
+    #[cfg(feature = "stock-drum-sampler")]
+    if crate::drums::is_fpc(ch)
+        && let Some(raw) = &mut ch.plugin_state
+        && let Some(mut state) = lemon_drum_sampler::state::State::parse(raw)
+        && state.map_sample_paths(map)
+    {
+        *raw = state.to_bytes();
+    }
 }
 
 fn portable_name(name: &str) -> bool {
@@ -482,7 +490,66 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(feature = "stock-slicer")]
+    #[cfg(feature = "stock-drum-sampler")]
+    #[test]
+    fn archived_fpc_keeps_every_pad_layer_and_resolves_its_own_sample() {
+        use lemon_drum_sampler::state::{new_layer, Node, State, L_PATH, L_VEL_HI};
+
+        let dir = temp("fpc");
+        let first = dir.join("one/Kick.wav");
+        let second = dir.join("two/Kick.wav");
+        for (path, value) in [(&first, 0.2), (&second, 0.4)] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            os_engine::wav::write_f32_stereo(&mut File::create(path).unwrap(), 44_100, &vec![value; 882]).unwrap();
+        }
+        let mut state = State::default();
+        state.set_sample(0, first.to_str().unwrap());
+        state.set_layer(0, 0, L_VEL_HI, 64);
+        let Node::Tree(_, pad) = &mut state.nodes[0] else { unreachable!() };
+        let mut second_layer = new_layer(second.to_str().unwrap());
+        let Node::Tree(_, nodes) = &mut second_layer else { unreachable!() };
+        let Node::Leaf(L_PATH, path) = &mut nodes[0] else { unreachable!() };
+        path.extend([0, 0]);
+        nodes.push(Node::Leaf(0xfeed, vec![12, 7, 9]));
+        pad.push(second_layer);
+        let original_state = state.to_bytes();
+
+        let mut project = crate::projects::test_project();
+        project.channels.truncate(2);
+        project.channels[0].sample_path = Some(first.to_string_lossy().into_owned());
+        let ch = &mut project.channels[1];
+        ch.kind = os_model::ChannelKind::Plugin;
+        ch.plugin = Some(crate::drums::FILE_NAME.into());
+        ch.sample_path = None;
+        ch.plugin_state = Some(original_state.clone());
+
+        let archive = archive_project(&dir, project, |pack| {
+            assert_eq!(pack.files, [(first.clone(), "Kick.wav".into()), (second.clone(), "Kick_2.wav".into())]);
+            std::fs::remove_file(&first).unwrap();
+            std::fs::remove_file(&second).unwrap();
+        });
+        let (_, reopened, _) = crate::project_io::read(&archive).unwrap();
+        assert_eq!(reopened.channels[0].sample_path.as_deref(), Some("./Kick.wav"));
+        let mut drum = State::parse(reopened.channels[1].plugin_state.as_deref().unwrap()).unwrap();
+        let layers = drum.pad(0).unwrap().layers;
+        assert_eq!(layers.iter().map(|l| l.path.as_str()).collect::<Vec<_>>(), ["./Kick.wav", "./Kick_2.wav"]);
+        os_engine::sample::set_thread_search_folders(vec![archive.parent().unwrap().to_owned()]);
+        for (layer, value) in layers.iter().zip([0.2_f32, 0.4]) {
+            let file = crate::plugins::resolve_sample(&crate::settings_file::SettingsStore::memory(), &layer.path);
+            assert!(os_engine::sample::load_shared(Path::new(&file)).is_ok());
+            let bytes = std::fs::read(file).unwrap();
+            assert_eq!(bytes[bytes.len() - 4..], value.to_le_bytes());
+        }
+        drum.map_sample_paths(|path| match path {
+            "./Kick.wav" => Some(first.to_string_lossy().into_owned()),
+            "./Kick_2.wav" => Some(second.to_string_lossy().into_owned()),
+            _ => None,
+        });
+        assert_eq!(drum.to_bytes(), original_state);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(any(feature = "stock-slicer", feature = "stock-drum-sampler", feature = "stock-soundfont"))]
     fn archive_project(dir: &Path, mut project: os_model::Project, after_write: impl FnOnce(&Pack)) -> PathBuf {
         let mut pack = Pack { project: "Song.lemon".into(), ..Pack::default() };
         pack.gather(&crate::settings_file::SettingsStore::memory(), &mut project);
