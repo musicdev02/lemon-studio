@@ -7931,6 +7931,46 @@ mod tests {
         retimed.set_ppq(192);
         assert_eq!(continued(&retimed), Some((owner.0, 76, 76)));
 
+        // Move the split seam without removing any music. The first piece's right edge
+        // restores the hidden interval, then the second piece's left edge trims that overlap.
+        app.state.z = vec![Win::Playlist];
+        app.state.playlist_bar_w = 384.0;
+        app.state.playlist.snap = EditorSnap::Grid(Snap::None);
+        app.act(Action::PlTool(PlTool::Draw));
+        let drag_edge = |app: &mut App, canvas: &mut os_ui::Canvas, from, left| {
+            app.paint(canvas, None);
+            let g = PGeom::new(&app.state, app.pl_grid().unwrap());
+            let clip = clips(&app.state.session).iter().find(|c| c.source == ClipSource::Channel(ch) && c.position == from).unwrap();
+            let bounds = g.body(clip);
+            let x = if left { bounds.x + 1.0 } else { bounds.right() - 1.0 };
+            let y = bounds.bottom() - 3.0;
+            app.mouse_move(x, y);
+            app.mouse_down();
+            if left {
+                assert!(matches!(app.drag, Some(Drag::Pl(PlDrag::ResizeL { .. }))));
+            } else {
+                assert!(matches!(app.drag, Some(Drag::Pl(PlDrag::ResizeR { .. }))));
+            }
+            app.mouse_move(x + 24.0 * g.ppt, y);
+            app.mouse_up();
+        };
+        drag_edge(&mut app, &mut canvas, 0, false);
+        assert_eq!(measure(&app.state.session.project, 0), before);
+        drag_edge(&mut app, &mut canvas, 38, true);
+        let trimmed = measure(&app.state.session.project, 0);
+        assert_eq!(trimmed[62], before[62], "left trim must advance the continuing LFO");
+        assert_eq!(trimmed, before);
+        assert_eq!(continued(&app.state.session.project), Some((owner.0, 62, 62)));
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(ARRANGER_EDIT));
+        assert_eq!(continued(&app.state.session.project), Some(owner));
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(ARRANGER_EDIT));
+        assert!(app.save_to_result(path.clone()));
+        app.open(path.clone());
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(continued(&app.state.session.project), Some((owner.0, 62, 62)));
+        assert_eq!(measure(&app.state.session.project, 0), before);
+        assert_eq!(measure(&app.state.session.project, 62), before[62..]);
+
         let flp = path.with_extension("flp");
         assert!(app.save_to_result(flp.clone()));
         assert!(app.state.message.as_deref().is_some_and(|m| m.contains("automation LFO continuation")));
