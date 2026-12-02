@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
-use crate::capture::{PunchRanges, Recorder, Ring, TakeStart};
+use crate::capture::{PunchRanges, RecordedTake, Recorder, Ring, TakeStart};
 use crate::edit::playlist::{self, Brush, TRACKS};
 use crate::record::Opt;
 use crate::session::{Session, View};
@@ -51,6 +51,24 @@ pub(crate) struct Placement {
     pub position: u32,
     pub region: u32,
     pub timeline_ticks: Option<u32>,
+}
+
+impl Placement {
+    /// A writer can finish after the project timebase has changed. Move both measured boundaries together.
+    pub(crate) fn from_take(take: RecordedTake, position: u32, from: u16, to: u16) -> Self {
+        use os_model::rescale_tick;
+
+        let start = rescale_tick(position, from, to);
+        let timeline_ticks = take.timeline_ticks.map(|length| {
+            if from == to {
+                length
+            } else {
+                let end = rescale_tick(position.saturating_add(length), from, to);
+                end.saturating_sub(start).max(1)
+            }
+        });
+        Self { path: take.path, frames: take.frames, position: start, region: take.region, timeline_ticks }
+    }
 }
 
 impl TrackRing {
@@ -106,6 +124,7 @@ pub struct TrackRec {
     /// Per ring of `takes`: the mixer track and its writer.
     recs: Vec<(u16, Option<Recorder>)>,
     rate: u32,
+    ppq: u16,
     /// PAT mode: the clips go to the song position the take started at, not to the pattern's ticks.
     song_pos: Option<u32>,
     ending: bool,
@@ -216,9 +235,10 @@ fn begin(s: &mut Session, pos: u32) {
             }
         }
     }
+    let ppq = s.project.ppq.max(1);
     let song_pos = (!s.song_mode()).then_some(pos);
     s.transport.record_tracks(Some(takes.clone()));
-    s.track_rec = Some(TrackRec { takes, recs, rate, song_pos, ending: false });
+    s.track_rec = Some(TrackRec { takes, recs, rate, ppq, song_pos, ending: false });
     s.touched.repaint = true;
 }
 
@@ -236,7 +256,7 @@ fn end(s: &mut Session) {
     if let Some(device) = s.transport.opened() {
         r.rate = device.rate;
     }
-    let tick = os_engine::laws::tick_to_frame(1.0, p.ppq.max(1), tempo, r.rate).max(1);
+    let tick = os_engine::laws::tick_to_frame(1.0, r.ppq, tempo, r.rate).max(1);
     let delay = s.transport.input_delay(tick) as i64;
     for (t, w) in &r.recs {
         let Some(w) = w else { continue };
@@ -282,10 +302,7 @@ fn place(s: &mut Session, r: TrackRec, brush: Option<Brush>) {
                         let _ = std::fs::remove_file(take.path);
                     } else {
                         let position = r.song_pos.or_else(|| take.tick.and_then(|tick| u32::try_from(tick).ok())).unwrap_or(0);
-                        made.entry(t).or_default().push(Placement {
-                            path: take.path, frames: take.frames, position, region: take.region,
-                            timeline_ticks: take.timeline_ticks,
-                        });
+                        made.entry(t).or_default().push(Placement::from_take(take, position, r.ppq, s.project.ppq.max(1)));
                     }
                 }
             }
@@ -411,6 +428,44 @@ pub fn activate_take(s: &mut Session, take: os_model::RecordingTake) -> bool {
 mod tests {
     use super::*;
     use os_engine::RecordTap;
+
+    #[test]
+    fn mixer_take_follows_a_timebase_change_before_its_writer_finishes() {
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir().join(format!("lemon-mixer-take-ppq-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let settings = crate::settings_file::SettingsStore::memory();
+        let mut project = crate::projects::default_project(&settings);
+        project.ppq = 96;
+        project.data_folder = Some(os_model::DataFolder { choice: os_model::DataFolder::RELATIVE, folder: String::new() });
+        project.mixer[1].armed = true;
+        let mixer = usize::from(project.mixer[1].index);
+        let mut s = Session::new(project, crate::transport::Transport::new(None), settings);
+        s.path = Some(dir.join("Retimed.lemon"));
+        s.set_song_mode(true);
+
+        begin(&mut s, 0);
+        let take = s.track_rec.as_ref().unwrap();
+        take.takes.push(mixer, 97, &[0.2; 512]);
+        take.takes.push(mixer, 98, &[0.3; 512]);
+        s.transport.stop();
+        crate::history::timebase(&mut s);
+        crate::projects::retime_in(&mut s, 96, 72);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while busy(&s) && Instant::now() < deadline {
+            tick_in(&mut s, 0, None);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!busy(&s), "the WAV writer must finish and place the take");
+        let clips = playlist::clips(&s);
+        assert_eq!(clips.len(), 1);
+        // At 96 PPQ the measured span was [97, 99). At 72 PPQ the endpoints round to [73, 74).
+        let measured = (clips[0].position, clips[0].end(), clips[0].timeline_length);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(measured, (73, 74, Some(1)));
+    }
 
     #[test]
     fn file_names_carry_the_track() {
