@@ -461,7 +461,10 @@ pub fn activate_take(s: &mut Session, take: os_model::RecordingTake) -> bool {
     let in_group = |c: &os_model::Clip| c.recording.is_some_and(|t| t.group == take.group);
     let muted = |c: &os_model::Clip| c.recording != Some(take);
     let clips = playlist::clips(s);
-    if !clips.iter().any(|c| c.recording == Some(take)) || !clips.iter().any(|c| in_group(c) && c.muted != muted(c)) {
+    if !clips.iter().any(|c| c.recording == Some(take))
+        || clips.iter().any(|c| c.recording == Some(take) && !playlist::track_on(s, c.track))
+        || !clips.iter().any(|c| in_group(c) && c.muted != muted(c))
+    {
         return false;
     }
     playlist::snapshot_as(s, "Choose recording take");

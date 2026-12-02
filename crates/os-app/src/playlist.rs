@@ -6270,14 +6270,17 @@ pub fn clip_menu(state: &State, i: usize, x: f32, y: f32) -> Popup {
                 let mut lanes = std::collections::BTreeMap::new();
                 for clip in clips(s) {
                     if let Some(take) = clip.recording.filter(|take| take.group == recording.group) {
-                        *lanes.entry(take.lane).or_insert(false) |= !clip.muted;
+                        let (active, available) = lanes.entry(take.lane).or_insert((false, true));
+                        *active |= !clip.muted;
+                        *available &= track_on(s, clip.track);
                     }
                 }
-                let comped = lanes.values().filter(|&&active| active).count() > 1;
-                let choices = lanes.into_iter().map(|(lane, active)| {
+                let comped = lanes.values().filter(|&&(active, _)| active).count() > 1;
+                let choices = lanes.into_iter().map(|(lane, (active, available))| {
                     let take = os_model::RecordingTake { group: recording.group, lane };
                     let mark = if comped { Mark::Check(active) } else { Mark::Radio(active) };
-                    PItem::new(format!("Take {lane}"), Cmd::ClipRecordingTake(take)).mark(mark)
+                    let choice = PItem::new(format!("Take {lane}"), Cmd::ClipRecordingTake(take)).mark(mark);
+                    if available { choice } else { choice.off() }
                 }).collect();
                 items.push(PItem::sub("Recording takes", choices));
                 let promote = PItem::new("Use take in time selection", Cmd::ClipCompTake(i));
@@ -6525,6 +6528,69 @@ mod tests {
         }
         assert!(reopened.state.session.loading.is_none());
         assert_eq!(render(&reopened), switched);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn choosing_a_recording_take_keeps_the_active_audio_when_its_row_is_muted() {
+        const RATE: u32 = 48_000;
+        let dir = std::env::temp_dir().join(format!("lemon-muted-choose-take-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = app();
+        app.state.set_tempo(120.0);
+        app.state.session.project.get_mut().ppq = 96;
+        for (row, pcm) in [(0, 0.2), (1, 0.6)] {
+            let path = dir.join(format!("Take {row}.wav"));
+            os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&path).unwrap(), RATE, &vec![pcm; 2 * RATE as usize]).unwrap();
+            let index = add_audio_clip(&mut app.state, path.to_str().unwrap(), row, 0).unwrap();
+            let clip = &mut arr_mut(&mut app.state.session).clips[index];
+            clip.recording = Some(os_model::RecordingTake { group: 1, lane: u32::from(row) + 1 });
+            clip.muted = row == 1;
+        }
+        crate::control_ui::settle_ids(&mut app.state);
+        let play = |app: &App| {
+            let mut engine = os_engine::Engine::new(&crate::rack::play_project(&app.state),
+                &mut os_engine::SampleLibrary::default(), RATE, os_engine::PlayMode::Song);
+            engine.set_span(0, 96);
+            engine.render_all(512)
+        };
+        let item = |app: &App| {
+            let menu = clip_menu(&app.state, 0, 0.0, 0.0);
+            menu.items.into_iter().find(|item| item.label == "Recording takes").unwrap().children
+                .into_iter().find(|item| item.label == "Take 2").unwrap()
+        };
+
+        run(&mut app, Cmd::TrackMute(1));
+        let before = play(&app);
+        assert!((before[24_000] - 0.2).abs() < 1e-5);
+        let before_steps = app.state.session.history.done();
+        let disabled = item(&app);
+        run(&mut app, disabled.cmd);
+        let after = play(&app);
+        assert!((after[24_000] - 0.2).abs() < 1e-5, "unavailable alternate replaced audio with {}", after[24_000]);
+        assert_eq!(app.state.session.history.done(), before_steps);
+        assert!(!disabled.enabled);
+
+        run(&mut app, Cmd::TrackMute(1));
+        let available = item(&app);
+        assert!(available.enabled);
+        run(&mut app, available.cmd);
+        let alternate = play(&app);
+        assert!((alternate[24_000] - 0.6).abs() < 1e-5);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Choose recording take"));
+        assert_eq!(play(&app), before);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some("Choose recording take"));
+        let project = dir.join("Takes.lemon");
+        crate::project_io::save(&mut app.state.session, &project).0.unwrap();
+        let mut reopened = self::app();
+        crate::project_io::open_headless(&mut reopened.state.session, &project).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while reopened.state.session.loading.is_some() && std::time::Instant::now() < deadline {
+            crate::project_io::host_tick(&mut reopened.state.session);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(reopened.state.session.loading.is_none());
+        assert_eq!(play(&reopened), alternate);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
