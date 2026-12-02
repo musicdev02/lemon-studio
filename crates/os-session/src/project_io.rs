@@ -508,6 +508,45 @@ mod tests {
     use os_flp::{Chunk, ChunkBody, Event, Tag, Value, lemon};
 
     #[test]
+    fn native_save_preserves_future_extension_payloads_and_header() {
+        let root = std::env::temp_dir().join(format!("lemon-future-native-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let original = root.join("Newer.lemon");
+        let output = root.join("Edited.lemon");
+        let st = crate::settings_file::SettingsStore::memory();
+        let mut ses = Session::new(crate::projects::default_project(&st), crate::transport::Transport::new(None), st);
+        ses.project.get_mut().patterns[0].name = Some("Pattern".into());
+        let mut file = os_flp::project::create(&ses.project).unwrap();
+        let future_height = Event::new(lemon::PLAYLIST_HEIGHTS, Value::var([2, 9, 7, 5]));
+        let old_patterns = Event::new(lemon::PATTERN_GROUPS, Value::var([1, 0, 0, 0, 0]));
+        let unknown = Event::new(230, Value::var([7, 8, 9, 10]));
+        lemon::to_lemon(&mut file, &[future_height.clone(), old_patterns, unknown.clone()]).unwrap();
+        let ChunkBody::Raw(header) = &mut file.chunks[0].body else { panic!("raw Lemon header") };
+        header[..2].copy_from_slice(&(lemon::VERSION + 1).to_le_bytes());
+        header.extend([24, 8, 16]);
+        let original_header = header.clone();
+        let bytes = file.to_bytes().unwrap();
+        std::fs::write(&original, &bytes).unwrap();
+
+        let (file, project, _) = read(&original).unwrap();
+        let original_events = lemon::events(&file).unwrap();
+        open_in(&mut ses, file, project, original.clone());
+        ses.project.get_mut().info.title = Some("Edited in this version".into());
+        ses.project.get_mut().patterns[0].group = Some("Current event layout".into());
+        assert!(save(&mut ses, &output).0.is_ok());
+        let (saved, project, _) = read(&output).unwrap();
+        let events = lemon::events(&saved).unwrap();
+        for id in [future_height.id, unknown.id] {
+            assert_eq!(events.iter().find(|e| e.id == id), original_events.iter().find(|e| e.id == id));
+        }
+        assert_eq!(saved.chunks[0].body, ChunkBody::Raw(original_header));
+        assert_eq!(project.info.title.as_deref(), Some("Edited in this version"));
+        assert_eq!(project.patterns[0].group.as_deref(), Some("Current event layout"));
+        assert_eq!(std::fs::read(&original).unwrap(), bytes);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn native_save_as_and_backup_keep_portable_samples_in_the_source_folder() {
         let root = std::env::temp_dir().join(format!("lemon-relocated-media-{}", std::process::id()));
         let source = root.join("source");

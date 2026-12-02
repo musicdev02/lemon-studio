@@ -201,19 +201,23 @@ pub fn data(file: &FlpFile, id: u8) -> Option<Vec<u8>> {
     Some(e.data()?.to_vec())
 }
 
-/// Makes `file` a `.lemon` file: an `LMhd` chunk first (an existing one keeps its extra bytes, with the version
-/// written), and one `LMex` chunk last holding `extra` (an event of the same ID there is replaced; the others are kept
-/// in order). The FLP chunks are not touched.
+/// Makes `file` a `.lemon` file: an `LMhd` chunk first and one `LMex` chunk last holding the updated events.
+/// Preserve newer headers and event layouts from a file that this writer can otherwise open.
 pub fn to_lemon(file: &mut FlpFile, extra: &[Event]) -> Result<(), ReadError> {
     let mut kept = events(file)?;
-    kept.retain(|e| !extra.iter().any(|x| x.id == e.id));
-    kept.extend_from_slice(extra);
+    let updates: Vec<_> = extra.iter().filter(|new| {
+        kept.iter().rev().find(|old| old.id == new.id).is_none_or(|old| !newer_layout(old, new))
+    }).collect();
+    kept.retain(|old| !updates.iter().any(|new| new.id == old.id && !newer_layout(old, new)));
+    kept.extend(updates.into_iter().cloned());
     let mut header = match file.chunks.first() {
         Some(Chunk { tag, body: ChunkBody::Raw(raw) }) if *tag == HEADER => raw.clone(),
         _ => Vec::new(),
     };
-    header.resize(header.len().max(4), 0);
-    header[..2].copy_from_slice(&VERSION.to_le_bytes());
+    if version(file).is_none_or(|n| n <= VERSION) {
+        header.resize(header.len().max(4), 0);
+        header[..2].copy_from_slice(&VERSION.to_le_bytes());
+    }
     file.chunks.retain(|c| c.tag != HEADER && c.tag != EXTRA);
     file.chunks.insert(0, Chunk { tag: HEADER, body: ChunkBody::Raw(header) });
     let mut raw = Vec::new();
@@ -222,6 +226,12 @@ pub fn to_lemon(file: &mut FlpFile, extra: &[Event]) -> Result<(), ReadError> {
     }
     file.chunks.push(Chunk { tag: EXTRA, body: ChunkBody::Raw(raw) });
     Ok(())
+}
+
+/// Apart from the saved-by string, a Lemon extension record starts with its layout version.
+fn newer_layout(old: &Event, new: &Event) -> bool {
+    old.id != SAVED_BY && old.data().and_then(|d| d.first()).zip(new.data().and_then(|d| d.first()))
+        .is_some_and(|(old, new)| old > new)
 }
 
 /// Makes `file` a plain FLP: Lemon Studio's chunks are dropped.
