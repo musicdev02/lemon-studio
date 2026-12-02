@@ -2529,6 +2529,11 @@ impl App {
                     crate::timesig::set_song(&mut self.state, at, num, den);
                 }
             }
+            Then::PianoSignature(n, at, end, num, den) => {
+                if reply == Reply::Button(Answer::Ok) {
+                    crate::timesig::set_piano(&mut self.state, n, at, end, num, den);
+                }
+            }
             Then::PerfConfirm => {
                 if reply == Reply::Button(Answer::Ok) {
                     self.open_marker_settings();
@@ -27970,7 +27975,7 @@ mod tests {
     fn pattern_time_signature() {
         use crate::dialog::{Answer, Body, DHit, Kind};
         use crate::playlist::{self as pl, Cmd, Mark};
-        use crate::timesig::{form_open, list_open, SigForm};
+        use crate::timesig::{form_open, list_open, SigForm, SigTarget};
         use os_model::TimeMarker;
         use views::menus::{item_at, works, MENUS, PATTERNS};
         use crate::keys::{Key, NamedKey};
@@ -27992,7 +27997,7 @@ mod tests {
         let start = |app: &App| app.state.session.project.pattern(1).unwrap().markers.iter().find(|m| m.position == 0 && m.kind == TimeMarker::SIGNATURE).cloned();
         // The dialog, at 4/4.
         app.menu_item(PATTERNS, entry);
-        assert_eq!(form(&app), Some(SigForm { pattern: 1, num: 4, den: 4, song: None }));
+        assert_eq!(form(&app), Some(SigForm { target: SigTarget::PatternStart(1), num: 4, den: 4 }));
         frame(&mut app, &mut c, None);
         // Numerator: 1..16 under the box, 4 marked; 3 picked.
         let num_box = hit_rect(&app, &Action::Dlg(DHit::SigValue(false)));
@@ -28056,7 +28061,7 @@ mod tests {
         // Yes: the marker goes at once and the dialog opens at 4/4; closed with its × it leaves no start marker.
         app.menu_item(PATTERNS, entry);
         app.key(&Key::Character("y".into()), false, false);
-        assert_eq!(form(&app), Some(SigForm { pattern: 1, num: 4, den: 4, song: None }));
+        assert_eq!(form(&app), Some(SigForm { target: SigTarget::PatternStart(1), num: 4, den: 4 }));
         assert!(start(&app).is_none());
         frame(&mut app, &mut c, None);
         let close = hit_rect(&app, &Action::Dlg(DHit::Close));
@@ -28066,12 +28071,122 @@ mod tests {
         // No marker: straight to the dialog; Enter accepts. Another pattern gets its own.
         app.state.set_pattern(2);
         app.menu_item(PATTERNS, entry);
-        assert_eq!(form(&app), Some(SigForm { pattern: 2, num: 4, den: 4, song: None }));
+        assert_eq!(form(&app), Some(SigForm { target: SigTarget::PatternStart(2), num: 4, den: 4 }));
         app.key(&Key::Named(NamedKey::Enter), false, false);
         assert!(!app.modal_open());
         let four = TimeMarker { kind: TimeMarker::SIGNATURE, ..TimeMarker::new(0, "4/4") };
         assert_eq!(app.state.session.project.pattern(2).unwrap().markers, [four]);
         assert!(start(&app).is_none(), "pattern 1 keeps none");
+    }
+
+    #[test]
+    fn piano_time_signature_at_the_ruler_and_in_a_selected_range() {
+        use crate::dialog::{Body, DHit};
+        use crate::keys::{Key, NamedKey};
+        use crate::piano_tools::NCmd;
+        use crate::playlist::{Cmd, Snap};
+        use crate::timesig::{SigTarget, form_open};
+        use os_engine::{PlayMode, scheduled_notes};
+        use os_model::{Clip, ClipSource, TimeMarker};
+
+        let (mut app, mut canvas) = piano_with_note(64);
+        let pattern = app.state.pattern();
+        let ch = piano::channel(&app.state).unwrap();
+        app.state.set_song_mode(false);
+        app.state.session.project.get_mut().bar = Some((5, 2));
+        let signature = |at, numerator, denominator| TimeMarker {
+            kind: TimeMarker::SIGNATURE, numerator, denominator, ..TimeMarker::new(at, &format!("{numerator}/{denominator}"))
+        };
+        piano::pattern_mut(&mut app.state.session).markers = vec![
+            signature(0, 3, 4), TimeMarker::new(144, "Cue"), signature(144, 7, 4), signature(288, 3, 4), signature(768, 5, 4),
+        ];
+        let note = |at, key, length| Note { key, length, velocity: 91, release: 38, ..Note::step(ch, at) };
+        piano::pattern_mut(&mut app.state.session).notes = vec![note(64, 60, 120), note(384, 62, 96)];
+        let mut trim = Clip::new(1700, 96, 0, ClipSource::Pattern(pattern));
+        trim.window = Some((432.0, 528.0));
+        crate::edit::playlist::arr_mut(&mut app.state.session).clips = vec![Clip::new(1000, 576, 0, ClipSource::Pattern(pattern)), trim];
+        crate::control_ui::settle_ids(&mut app.state);
+        let markers = |app: &App| app.state.session.project.pattern(pattern).unwrap().markers.iter().map(|m| (m.clone(), m.id.0)).collect::<Vec<_>>();
+        let notes = |app: &App| app.state.session.project.pattern(pattern).unwrap().notes.iter().map(|n| (*n, n.id.0)).collect::<Vec<_>>();
+        let clips = |app: &App| crate::edit::playlist::clips(&app.state.session).iter().map(|c| (c.length, c.window, c.id.0)).collect::<Vec<_>>();
+        let schedule = |app: &App| scheduled_notes(&app.state.session.project, PlayMode::Song);
+        let (before, original_notes, original_clips, original_schedule) = (markers(&app), notes(&app), clips(&app), schedule(&app));
+        assert_eq!(original_schedule, [(1064, 120, usize::from(ch), 60, 91), (1384, 96, usize::from(ch), 62, 91), (1700, 48, usize::from(ch), 62, 91)]);
+        let history = app.state.session.history.done;
+        app.state.piano.snap = crate::snap::EditorSnap::Grid(Snap::None);
+        frame(&mut app, &mut canvas, None);
+        let geom = app.piano_geom().unwrap();
+        let ruler = hit_rect(&app, &Action::PianoRuler);
+        app.mouse_move(geom.x_of(96.0), ruler.cy());
+        app.mouse_down_right();
+        app.mouse_move(geom.x_of(288.0), ruler.cy());
+        app.mouse_up();
+        assert_eq!(app.state.piano.range, Some((96, 288)));
+
+        let open = |app: &mut App| {
+            app.shift = true;
+            app.key(&Key::Character("t".into()), false, true);
+            app.shift = false;
+        };
+        let target = |app: &App| match app.state.dialogs.last().map(|m| &m.body) {
+            Some(Body::TimeSig(f)) => f.target,
+            _ => panic!("expected the Piano Roll signature form"),
+        };
+        open(&mut app);
+        assert_eq!(target(&app), SigTarget::Piano(pattern, 96, Some(288)));
+        app.key(&Key::Named(NamedKey::Escape), false, false);
+        assert_eq!(markers(&app), before);
+        assert_eq!((clips(&app), app.state.session.history.done), (original_clips.clone(), history));
+
+        let button = |app: &mut App, c: &mut Canvas, a: Action| {
+            frame(app, c, None);
+            let r = hit_rect(app, &a);
+            click(app, c, r);
+        };
+        open(&mut app);
+        button(&mut app, &mut canvas, Action::Dlg(DHit::SigValue(false)));
+        button(&mut app, &mut canvas, Action::PlPopup(6));
+        button(&mut app, &mut canvas, Action::Dlg(DHit::SigValue(true)));
+        button(&mut app, &mut canvas, Action::PlPopup(2));
+        button(&mut app, &mut canvas, Action::Dlg(DHit::Accept));
+        assert!(!form_open(&app.state));
+        let grid = |app: &App| piano::bar_regions(&app.state.session.project, pattern);
+        assert_eq!(grid(&app), [(0, 288, 96), (96, 336, 48), (288, 240, 48), (768, 480, 96)]);
+        assert_eq!(app.state.session.history.done, history + 1);
+        assert_eq!(clips(&app), [(528, None, original_clips[0].2), original_clips[1]]);
+        assert_eq!(schedule(&app), original_schedule);
+        assert_eq!(notes(&app), original_notes);
+        crate::control_ui::settle_ids(&mut app.state);
+        let changed = markers(&app);
+        assert_eq!(changed.len(), 5);
+        assert_eq!(changed[0], before[0]);
+        assert_eq!(changed[2], before[1], "the descriptive marker remains inside the new meter");
+        assert_eq!(changed[3].1, before[3].1, "the end marker retains its identity");
+        assert_eq!(changed[4], before[4]);
+
+        let path = std::env::temp_dir().join(format!("lemon-piano-time-signature-{}.lemon", std::process::id()));
+        app.save_to(path.clone());
+        let mut reopened = App::new(None);
+        crate::project_io::open_headless(&mut reopened.state.session, &path).unwrap();
+        assert_eq!((markers(&reopened), grid(&reopened), notes(&reopened), clips(&reopened), schedule(&reopened)),
+            (changed, grid(&app), original_notes, clips(&app), original_schedule));
+        std::fs::remove_file(path).unwrap();
+
+        app.undo_key(false);
+        assert_eq!((markers(&app), clips(&app), app.state.session.history.done), (before.clone(), original_clips, history));
+        app.state.piano.clear_selection();
+        let x = geom.x_of(120.0);
+        click(&mut app, &mut canvas, Rect::new(x - 1.0, ruler.cy() - 1.0, 2.0, 2.0));
+        button(&mut app, &mut canvas, Action::PianoOptionsMenu);
+        let p = app.state.playlist.popup.as_ref().unwrap();
+        let i = p.items.iter().position(|it| it.cmd == Cmd::Piano(NCmd::TimeSignature)).unwrap();
+        button(&mut app, &mut canvas, Action::PlPopup(i));
+        assert_eq!(target(&app), SigTarget::Piano(pattern, 120, None));
+        button(&mut app, &mut canvas, Action::Dlg(DHit::Accept));
+        let individual = markers(&app);
+        assert_eq!(individual[1].0, signature(120, 4, 4));
+        assert_eq!([&individual[..1], &individual[2..]].concat(), before);
+        assert_eq!(app.state.session.history.done, history + 1);
     }
 
     /// A pattern's length follows its own time signature (spec: audio/song-structure.md, "Time signatures and a

@@ -40,6 +40,7 @@ pub enum NCmd {
     EditableGhosts,
     PreviewDuringPlayback,
     AddMarker,
+    TimeSignature,
     /// The magnet button's menus (spec: ui/piano-snap.md): the snap setting, a stock length for new notes.
     Snap(crate::snap::EditorSnap),
     StockLength(crate::playlist::Snap),
@@ -139,6 +140,7 @@ pub fn options_menu(s: &State, x: f32, y: f32) -> Popup {
     use crate::note_properties::Flag;
     use NCmd::*;
     let on = |flag: Flag| s.piano.last_controls.is_some_and(|n| flag.is_on(&n));
+    let signature = item("Set time signature...", TimeSignature).key("Shift+Alt+T");
     let items = vec![
         PItem::head("File"),
         item("Open score...", OpenScore),
@@ -149,6 +151,7 @@ pub fn options_menu(s: &State, x: f32, y: f32) -> Popup {
         PItem::head("Edit"),
         item("Note properties...", Properties),
         item("Duplicate", Duplicate).key("Ctrl+B"),
+        if s.song_mode() { signature.off() } else { signature },
         item("Group selected notes", Group(true)),
         item("Ungroup selected notes", Group(false)),
         PItem::head("Select"),
@@ -254,6 +257,7 @@ pub fn key(app: &mut App, key: &crate::keys::Key, ctrl: bool, alt: bool) -> bool
         Key::Character(c) if alt && ctrl && !shift && is(c, "v") => NCmd::EditableGhosts,
         Key::Character(c) if alt && !ctrl && is(c, "v") => NCmd::Ghosts,
         Key::Character(c) if alt && !ctrl && !shift && is(c, "t") => NCmd::AddMarker,
+        Key::Character(c) if alt && !ctrl && shift && !app.state.song_mode() && is(c, "t") => NCmd::TimeSignature,
         Key::Character(c) if ctrl && !alt && is(c, "d") => {
             app.state.piano.clear_selection();
             app.invalidate();
@@ -495,6 +499,12 @@ pub fn run(app: &mut App, cmd: NCmd) -> Option<String> {
         NCmd::AddMarker => {
             let tick = if app.state.session.transport.playing() && !app.state.session.transport.song() { app.state.session.transport.tick() as u32 } else { app.state.session.pat_pos };
             return Some(add_marker(&mut app.state, tick));
+        }
+        NCmd::TimeSignature => {
+            if !s.song_mode() {
+                app.open_piano_signature();
+            }
+            return None;
         }
         NCmd::Snap(p) => return Some(crate::piano_snap::set(s, p)),
         NCmd::StockLength(sn) => return Some(crate::piano_snap::set_length(s, sn)),
