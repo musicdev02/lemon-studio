@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -41,6 +42,13 @@ impl Clock {
         (self.start, (self.end - self.start) as usize)
     }
 
+    /// Advances up to tick `tick` at the current tempo, preserving every addition and sample rounding.
+    pub(crate) fn advance_to(&mut self, tick: u64) {
+        for _ in self.ticks..tick {
+            self.advance();
+        }
+    }
+
     /// The tempo for the ticks that start after this call.
     pub fn set_tempo(&mut self, rate: u32, ppq: u16, bpm: f64) {
         self.spt = samples_per_tick(rate, ppq, bpm);
@@ -78,9 +86,7 @@ impl Clock {
     /// A clock that has started `n` ticks at a constant tempo (the state after playing up to tick `n`).
     pub fn at_tick(rate: u32, ppq: u16, bpm: f64, n: u64) -> Self {
         let mut c = Clock::new(rate, ppq, bpm);
-        for _ in 0..n {
-            c.advance();
-        }
+        c.advance_to(n);
         c
     }
 

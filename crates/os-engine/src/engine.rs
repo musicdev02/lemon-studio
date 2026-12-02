@@ -2667,8 +2667,16 @@ impl Engine {
             Clock::at_tick(rate, ppq, quarters(tempo), tick)
         } else {
             let mut clock = Clock::new(rate, ppq, quarters(tempo));
-            let mut active = Vec::new();
-            for now in 0..tick {
+            let mut active: Vec<&mut AutoClip> = Vec::new();
+            while clock.ticks() < tick {
+                let now = clock.ticks();
+                if active.is_empty() {
+                    let next = points.peek().map_or(tick, |point| point.tick).min(clips.peek().map_or(tick, |clip| clip.start));
+                    if now < next {
+                        clock.advance_to(next);
+                        continue;
+                    }
+                }
                 clock.advance();
                 let previous = tempo;
                 while let Some(point) = points.next_if(|point| point.tick == now) {
@@ -9152,6 +9160,41 @@ mod tests {
         let m = e.tracks[1].matrix;
         assert!(m[1][0].abs() < 1e-6 && m[1][1].abs() < 1e-6, "full left: no right output {m:?}");
         let _ = &mut out;
+    }
+
+    #[test]
+    fn sparse_tempo_seek_keeps_the_running_sum_across_empty_spans() {
+        use os_model::{target, Clip, ClipSource};
+        const POINT: u64 = 78;
+        const CLIP: u64 = 96_000;
+        const END: u64 = 192_000;
+        const RATE: u32 = 44_100;
+
+        let mut p = song(vec![long_note(0, 384, 0)], vec![
+            Clip::new(0, 384, 0, ClipSource::Pattern(1)),
+            Clip::new(END as u32, 384, 0, ClipSource::Pattern(1)),
+        ]);
+        let tempo = target::TEMPO;
+        p.patterns[0].controls.push(ControlPoint::new(POINT as u32, (tempo >> 16) as u16, tempo as u16, 110_000));
+        add_auto(&mut p, tempo, flat(0.25), CLIP as u32, 96);
+        let mut engine = Engine::new(&p, &mut SampleLibrary::new(None), RATE, PlayMode::Song);
+        let mut reference = crate::clock::Clock::new(RATE, 96, 130.0);
+        for tick in 0..=END {
+            if [POINT, POINT + 1, CLIP, CLIP + 1, CLIP + 96, END].contains(&tick) {
+                engine.seek_tick(tick);
+                assert_eq!(engine.clock, reference, "clock at tick {tick}");
+            }
+            if tick == POINT {
+                // The running sum is just below this half sample. tick × samples per tick rounds up.
+                assert_eq!(engine.frame, 16_537);
+            }
+            reference.advance();
+            if tick == POINT {
+                reference.set_tempo(RATE, 96, 110.0);
+            } else if tick == CLIP {
+                reference.set_tempo(RATE, 96, 138.0);
+            }
+        }
     }
 
     #[test]
