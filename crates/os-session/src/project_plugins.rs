@@ -893,22 +893,30 @@ mod tests {
         assert_eq!((raw.kind, raw.value), (target, 48));
         assert_eq!(opened.project.automations[0].target(), Some(target));
         sync_wrapped(&mut opened);
+        // Match WAV export so the hosted sampler waits for its restored media.
+        opened.plugins.set_offline(true);
         let mut engine = Engine::new(&opened.project, &mut SampleLibrary::new(None), RATE, PlayMode::Song);
         let (row, instrument) = opened.plugins.instruments().pop().unwrap();
         engine.set_instrument(row, instrument);
-        let out = engine.render_all(512);
-        let pitch_power = |beat, hz: f64| {
+        let mut out = Vec::new();
+        engine.render_ticks(96, &mut out);
+        let actual = opened.plugins.hosted[&0].plugin.lock().unwrap().param_value(info.id).unwrap();
+        assert!((actual - 48.0 / info.max).abs() < 1e-6,
+            "normalized root after recorded point {actual}");
+        engine.render_ticks(usize::MAX, &mut out);
+        let pitch_magnitude = |beat, hz: f64| {
             let from = beat * RATE as usize / 2 + 2000;
-            let (r, i) = out[from * 2..(from + 4096) * 2].iter().step_by(2).enumerate().fold((0.0, 0.0), |(r, i), (n, &s)| {
-                let (a, b) = (std::f64::consts::TAU * hz * n as f64 / f64::from(RATE)).sin_cos();
-                (r + a * f64::from(s), i + b * f64::from(s))
-            });
+            let (r, i) = out[from * 2..(from + 4096) * 2].iter().step_by(2).enumerate()
+                .fold((0.0, 0.0), |(r, i), (n, &s)| {
+                    let (a, b) = (std::f64::consts::TAU * hz * n as f64 / f64::from(RATE)).sin_cos();
+                    (r + a * f64::from(s), i + b * f64::from(s))
+                });
             r.hypot(i)
         };
         for (beat, expected) in [(0, 440.0), (1, 880.0), (2, 220.0)] {
-            let measured = [220.0, 440.0, 880.0].map(|hz| (hz, pitch_power(beat, hz)));
-            let wanted = pitch_power(beat, expected);
-            assert!(wanted > 10.0 && measured.iter().all(|&(hz, power)| hz == expected || wanted > 5.0 * power),
+            let measured = [220.0, 440.0, 880.0].map(|hz| (hz, pitch_magnitude(beat, hz)));
+            let wanted = pitch_magnitude(beat, expected);
+            assert!(wanted > 10.0 && measured.iter().all(|&(hz, magnitude)| hz == expected || wanted > 5.0 * magnitude),
                 "beat {beat} should play {expected} Hz, got {measured:?}");
         }
         std::fs::remove_dir_all(dir).unwrap();
