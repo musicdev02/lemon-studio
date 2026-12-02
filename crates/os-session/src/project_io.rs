@@ -571,6 +571,91 @@ mod tests {
     }
 
     #[test]
+    fn editing_clip_targets_keeps_opaque_imported_link_records() {
+        use crate::control::{apply_in, By, Command};
+        use os_model::{target, ChannelKind};
+
+        const LINK: u8 = 227;
+        const OPAQUE: u32 = 0x9abc_1234;
+        const OTHER: u32 = 0x9abc_5678;
+        let known = target::mixer(1, target::MIXER_VOLUME);
+        let added = target::mixer(2, target::MIXER_VOLUME);
+        let opaque_targets = [OPAQUE.to_le_bytes(), OTHER.to_le_bytes()];
+        let st = crate::settings_file::SettingsStore::memory();
+        let mut p = crate::projects::default_project(&st);
+        for (index, name, first) in [(1, "Source", OPAQUE), (2, "Destination", OTHER)] {
+            p.channels.push(os_model::Channel {
+                kind: ChannelKind::Automation,
+                ..crate::projects::sampler_channel(index, name, 0)
+            });
+            p.automations.push(os_flp::project::new_automation(index, first, 0.5, 4.0));
+        }
+        p.automations[0].targets.extend([known, OPAQUE]);
+        p.arrangements.push(os_flp::project::default_arrangement());
+        let mut file = os_flp::project::create(&p).unwrap();
+        os_flp::project::complete_layout(&p, &mut file).unwrap();
+        let events = file.chunks.iter_mut().find_map(|chunk| match &mut chunk.body {
+            ChunkBody::Events(events) => Some(events),
+            _ => None,
+        }).unwrap();
+        let is_opaque = |e: &Event| e.id == LINK && e.data().is_some_and(|d| {
+            d.get(8..12).is_some_and(|target| opaque_targets.iter().any(|raw| target == raw))
+        });
+        // Two occurrences of one unknown target carry different raw fields and suffix bytes.
+        for (i, event) in events.iter_mut().filter(|event| is_opaque(event)).enumerate() {
+            let mut data = event.data().unwrap().to_vec();
+            data[4] = 0xa1 + i as u8;
+            data[12] = 0xb1 + i as u8;
+            data.extend([0xc1 + i as u8, 0xd1 + i as u8]);
+            event.value = Value::Var { prefix: Some(vec![0x80 | data.len() as u8, 0]), data };
+        }
+        let dir = std::env::temp_dir().join(format!("lemon-opaque-automation-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("import.flp");
+        let saved = dir.join("edited.lemon");
+        std::fs::write(&path, file.to_bytes().unwrap()).unwrap();
+
+        let raw_links = |file: &os_flp::FlpFile| -> Vec<(Vec<u8>, Vec<u8>)> {
+            file.chunks.iter().find_map(|chunk| match &chunk.body {
+                ChunkBody::Events(events) => Some(events.iter().filter(|event| is_opaque(event))
+                    .map(|event| (event.prefix_bytes().unwrap(), event.data().unwrap().to_vec())).collect()),
+                _ => None,
+            }).unwrap()
+        };
+        let opaque = raw_links(&file);
+        assert_eq!(opaque.len(), 3);
+        assert!(opaque.iter().all(|(prefix, data)| prefix.len() == 2 && data.len() == 22));
+        let transport = crate::transport::Transport::new(None);
+        let mut ses = Session::new(Project::default(), transport, st);
+        open_headless(&mut ses, &path).unwrap();
+        assert_eq!(raw_links(ses.file.as_ref().unwrap()), opaque);
+
+        let edit = |ses: &Session, channel, targets| Command::SetAutomationTargets {
+            channel: ses.project.channel(channel).unwrap().id.0,
+            targets,
+        };
+        let update = |ses: &mut Session, changes, source: &[u32], dest: &[u32]| {
+            apply_in(ses, &By::User, Some("Automation clip targets"), changes).unwrap();
+            let (result, message) = save(ses, &saved);
+            assert!(result.is_ok(), "{message}");
+            open_headless(ses, &saved).unwrap();
+            let file = ses.file.as_ref().unwrap();
+            assert_eq!(raw_links(file), opaque);
+            assert_eq!(ses.project.automation(1).unwrap().targets, source);
+            assert_eq!(ses.project.automation(2).unwrap().targets, dest);
+        };
+        let source = vec![OPAQUE, known, OPAQUE, added];
+        let add = edit(&ses, 1, source.clone());
+        update(&mut ses, vec![add], &source, &[OTHER]);
+        let remove_from_source = edit(&ses, 1, vec![OPAQUE, OPAQUE, added]);
+        let add_to_destination = edit(&ses, 2, vec![OTHER, known]);
+        update(&mut ses, vec![remove_from_source, add_to_destination], &[OPAQUE, OPAQUE, added], &[OTHER, known]);
+        let remove = edit(&ses, 1, vec![OPAQUE, OPAQUE]);
+        update(&mut ses, vec![remove], &[OPAQUE, OPAQUE], &[OTHER, known]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn imported_project_keeps_unknown_data_through_session_save_and_failed_open() {
         let dir = std::env::temp_dir().join(format!("lemon-project-io-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

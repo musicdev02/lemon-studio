@@ -3131,22 +3131,40 @@ pub fn apply(project: &Project, file: &mut FlpFile) -> Result<(), ProjectError> 
     // Automation data of existing automation channels, and the links of every automation clip.
     for a in &project.automations {
         let old = current.automation(a.channel);
-        if let Some(pos) = current.channels.iter().position(|c| c.index == a.channel) {
-            if old != Some(a) {
-                if let Some(i) = l.channels[pos].auto {
-                    set_data(&mut events[i], encode_automation(a));
+        let curve_changed = old.is_none_or(|old| a.points != old.points || a.lfo != old.lfo || a.header != old.header || a.tail != old.tail);
+        if curve_changed {
+            if let Some(loc) = current.channels.iter().position(|c| c.index == a.channel).and_then(|pos| l.channels[pos].auto) {
+                set_data(&mut events[loc], encode_automation(a));
+            }
+        }
+        if old.is_some_and(|old| a.targets == old.targets) {
+            continue;
+        }
+        let links: Vec<usize> =
+            l.links.iter().copied().filter(|&i| events[i].data().is_some_and(|d| u16::from_le_bytes([d[2], d[3]]) == a.channel)).collect();
+        let at = links.last().map_or_else(|| l.channels.first().map_or(0, |c| c.start), |&i| i + 1);
+        if let Some(old) = old {
+            // The target menus append or remove links while keeping the survivors in order. Each
+            // surviving event keeps its entire record, including fields outside the model.
+            if let Some(added) = a.targets.strip_prefix(old.targets.as_slice()) {
+                inserts.extend(added.iter().rev().map(|&t| (at, link_event(a.channel, t))));
+                continue;
+            }
+            if a.targets.len() < old.targets.len() {
+                let mut kept = a.targets.iter().peekable();
+                let removed: Vec<_> = old.targets.iter().zip(&links)
+                    .filter_map(|(target, &i)| kept.next_if(|next| *next == target).is_none().then_some(i))
+                    .collect();
+                if kept.peek().is_none() {
+                    removals.extend(removed);
+                    continue;
                 }
             }
         }
-        // One link per target (spec: flp/events/automation.md "Event 227"): the clip's k-th link takes its k-th
-        // target, targets beyond its links get new links after its last one (before the first channel block when it
-        // has none), links beyond its targets go. Controller links are not among `l.links` and stay as they are.
-        let links: Vec<usize> =
-            l.links.iter().copied().filter(|&i| events[i].data().is_some_and(|d| u16::from_le_bytes([d[2], d[3]]) == a.channel)).collect();
+        // Other changes, such as moving a mixer slot, can remap link targets in place.
         for (&i, t) in links.iter().zip(&a.targets) {
             patch_bytes(&mut events[i], 8, &t.to_le_bytes());
         }
-        let at = links.last().map_or_else(|| l.channels.first().map_or(0, |c| c.start), |&i| i + 1);
         inserts.extend(a.targets.iter().skip(links.len()).rev().map(|&t| (at, link_event(a.channel, t))));
         removals.extend(links.iter().skip(a.targets.len()));
     }
