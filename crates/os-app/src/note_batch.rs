@@ -185,7 +185,7 @@ mod tests {
         app.state.set_pattern(620);
         let target = Target::current(&mut app.state).unwrap();
         assert!(target.pattern.is_none());
-        let bad = br#"[{"op":"add_notes","notes":[{"position":0,"velocity":200}]}]"#;
+        let bad = br#"[{"op":"add_notes","notes":[{"position":0,"release":200}]}]"#;
         assert!(apply(&mut app.state, target, bad).is_err());
         assert!(app.state.session.project.pattern(620).is_none());
         let good = br#"[{"op":"add_notes","notes":[{"position":0,"length":24}]}]"#;
