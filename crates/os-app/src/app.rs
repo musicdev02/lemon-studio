@@ -21394,6 +21394,12 @@ mod tests {
         app.save_to(path.clone());
         assert!(path.is_file());
         app.open(path);
+        let opening = std::time::Instant::now();
+        while app.state.session.samples.wait {
+            assert!(opening.elapsed().as_secs() < 20, "reopened samples did not load");
+            app.loading_tick();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         pl::fit_audio(&mut app.state.session);
         let moved = stored(&app);
         assert_eq!((moved.position, moved.length, moved.timeline_length), (384, 192, Some(192)));
