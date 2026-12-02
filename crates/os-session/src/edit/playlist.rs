@@ -567,7 +567,6 @@ pub fn regroup_copies(s: &mut crate::session::Session, from: usize) {
     let mut map: HashMap<u16, u16> = HashMap::new();
     for c in arr.clips.iter_mut().skip(from) {
         c.id = os_model::Id::NONE;
-        c.recording = None;
         let g = c.group();
         if g != 0 {
             let n = *map.entry(g).or_insert_with(|| {
@@ -576,6 +575,40 @@ pub fn regroup_copies(s: &mut crate::session::Session, from: usize) {
                 n
             });
             c.set_group(n);
+        }
+    }
+    regroup_take_copies(s, from, false);
+}
+
+/// Copy take groups to fresh project-wide group IDs, keeping the original lane numbers and mute states. Isolated
+/// lanes copied by a Playlist gesture are ordinary audio clips. Merging in an arrangement keeps its entire take state.
+pub fn regroup_take_copies(s: &mut crate::session::Session, from: usize, keep_single_lane: bool) {
+    let Some(copies) = clips(s).get(from..) else { return };
+    let mut single_lanes = HashMap::new();
+    for take in copies.iter().filter_map(|clip| clip.recording) {
+        single_lanes.entry(take.group)
+            .and_modify(|lane| {
+                if *lane != Some(take.lane) {
+                    *lane = None;
+                }
+            })
+            .or_insert(Some(take.lane));
+    }
+    if single_lanes.is_empty() {
+        return;
+    }
+    let used: std::collections::HashSet<_> = s.project.arrangements.iter().flat_map(|a| &a.clips)
+        .filter_map(|clip| clip.recording.map(|take| take.group)).collect();
+    let mut fresh = (1..).filter(|group| !used.contains(group));
+    let mut groups = HashMap::new();
+    for clip in arr_mut(s).clips.iter_mut().skip(from) {
+        if let Some(mut take) = clip.recording {
+            clip.recording = if keep_single_lane || single_lanes[&take.group].is_none() {
+                take.group = *groups.entry(take.group).or_insert_with(|| fresh.next().expect("available take group"));
+                Some(take)
+            } else {
+                None
+            };
         }
     }
 }

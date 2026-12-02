@@ -5054,20 +5054,11 @@ pub fn run(app: &mut App, cmd: Cmd) -> Option<String> {
         Cmd::ArrMerge(n) => {
             let Some(other) = s.session.project.arrangements.iter().find(|a| a.number == n).cloned() else { return None };
             arr_edit(s, ARRANGER_EDIT, |s| {
-                let used: std::collections::HashSet<_> = s.session.project.arrangements.iter().flat_map(|a| &a.clips)
-                    .filter_map(|c| c.recording.map(|take| take.group)).collect();
-                let mut fresh = (1..).filter(|group| !used.contains(group));
-                let mut groups = HashMap::new();
                 let a = arr_mut(&mut s.session);
-                // Give each imported take set its own group, retaining lane numbers across all of its pieces.
-                a.clips.extend(other.clips.iter().map(|&clip| {
-                    let mut copy = Clip { id: os_model::Id::NONE, ..clip };
-                    if let Some(take) = &mut copy.recording {
-                        take.group = *groups.entry(take.group).or_insert_with(|| fresh.next().expect("available take group"));
-                    }
-                    copy
-                }));
-                a.clips.sort_by_key(|c| c.position);
+                let first = a.clips.len();
+                a.clips.extend(other.clips.iter().map(|&clip| Clip { id: os_model::Id::NONE, ..clip }));
+                regroup_take_copies(&mut s.session, first, true);
+                arr_mut(&mut s.session).clips.sort_by_key(|clip| clip.position);
             });
             Some(format!("Merged the clips of {}", other.name.unwrap_or_else(|| "Arrangement".into())))
         }
@@ -6382,6 +6373,110 @@ mod tests {
         let mut app = App::new(None);
         app.state.session.project = crate::locked::Locked::new(crate::projects::test_project());
         app
+    }
+
+    #[test]
+    fn duplicated_recording_takes_switch_independently_and_reopen() {
+        const RATE: u32 = 48_000;
+        let dir = std::env::temp_dir().join(format!("lemon-duplicate-takes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = app();
+        app.state.set_tempo(120.0);
+        app.state.session.project.get_mut().ppq = 96;
+        app.state.session.project.get_mut().auto_crossfades = Some(false);
+        for (i, level) in [0.1f32, 0.5].into_iter().enumerate() {
+            let path = dir.join(format!("Take {}.wav", i + 1));
+            let wav = (0..RATE / 2).flat_map(|frame| [level + frame as f32 / 1_000_000.0; 2]).collect::<Vec<_>>();
+            os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&path).unwrap(), RATE, &wav).unwrap();
+            let index = add_audio_clip(&mut app.state, path.to_str().unwrap(), i as u16, 0).unwrap();
+            assert!(preserve_timeline_length(&mut app.state.session, index, 96));
+            let clip = &mut arr_mut(&mut app.state.session).clips[index];
+            clip.recording = Some(os_model::RecordingTake { group: 12, lane: i as u32 + 1 });
+            clip.muted = i == 1;
+        }
+        crate::control_ui::settle_ids(&mut app.state);
+        let before = clips(&app.state.session).to_vec();
+        let first_step = app.state.session.history.done();
+        app.state.playlist.sel = vec![0, 1];
+        assert!(key(&mut app, &crate::keys::Key::Character("b".into()), true, false));
+        let duplicated = clips(&app.state.session).to_vec();
+        assert_eq!(duplicated.len(), 4);
+        assert_eq!(app.state.session.history.done(), first_step + 1);
+        assert_eq!(&duplicated[..2], before.as_slice());
+        assert_eq!(app.state.playlist.sel, [2, 3]);
+        let relocated = &duplicated[2..];
+        assert!(relocated.iter().all(|clip| clip.position == 384 && clip.timeline_length == Some(96)));
+
+        let render = |app: &App| {
+            let project = crate::rack::play_project(&app.state);
+            let mut engine = os_engine::Engine::new(&project, &mut os_engine::SampleLibrary::default(), RATE, os_engine::PlayMode::Song);
+            engine.set_span(0, 864);
+            engine.render_all(512)
+        };
+        let sample = |audio: &[f32], tick: usize| audio[tick * 250 * 2];
+        let before_switch = render(&app);
+        assert!((sample(&before_switch, 48) - 0.112).abs() < 1e-5);
+        assert_eq!(sample(&before_switch, 48), sample(&before_switch, 432));
+        let popup = clip_menu(&app.state, 3, 0.0, 0.0);
+        run(&mut app, popup.items.iter().find(|item| item.cmd == Cmd::ClipMute(3)).unwrap().cmd.clone());
+        let promoted = sample(&render(&app), 432);
+        assert!((promoted - 0.512).abs() < 1e-5, "unmuting the copied alternate must replace the active take, heard {promoted}");
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Comp recording take"));
+        assert_eq!(clips(&app.state.session), duplicated);
+
+        let popup = clip_menu(&app.state, 3, 0.0, 0.0);
+        let takes = popup.items.iter().find(|item| item.label == "Recording takes").expect("duplicated lanes retain their take chooser");
+        let choice = takes.children.iter().find(|item| item.label == "Take 2").unwrap().cmd.clone();
+        let group = relocated[0].recording.unwrap().group;
+        assert_ne!(group, before[0].recording.unwrap().group);
+        assert_eq!(relocated[1].recording, Some(os_model::RecordingTake { group, lane: 2 }));
+        run(&mut app, choice);
+        let switched = render(&app);
+        assert_eq!(sample(&switched, 48), sample(&before_switch, 48));
+        assert!((sample(&switched, 432) - 0.512).abs() < 1e-5);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Choose recording take"));
+        assert_eq!(render(&app), before_switch);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(ARRANGER_EDIT));
+        assert_eq!(clips(&app.state.session), before);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(ARRANGER_EDIT));
+        assert_eq!(clips(&app.state.session), duplicated);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some("Choose recording take"));
+        assert_eq!(render(&app), switched);
+
+        app.state.playlist.sel = vec![1];
+        run(&mut app, Cmd::Copy);
+        app.state.session.song_pos = 768;
+        run(&mut app, Cmd::Paste);
+        let pasted = clips(&app.state.session);
+        assert_eq!(pasted.len(), 5);
+        assert_eq!((pasted[4].position, pasted[4].recording, pasted[4].timeline_length), (768, None, Some(96)));
+        assert!(pasted[4].muted, "an isolated copy keeps its mute state");
+        assert_eq!(sample(&render(&app), 816), 0.0);
+        run(&mut app, Cmd::ClipMute(4));
+        let expected = clips(&app.state.session).to_vec();
+        let audio = render(&app);
+        assert_eq!(sample(&audio, 816), sample(&switched, 432));
+        assert_eq!(sample(&audio, 48), sample(&switched, 48));
+        assert_eq!(sample(&audio, 432), sample(&switched, 432));
+
+        let path = dir.join("Repeated takes.lemon");
+        crate::project_io::save(&mut app.state.session, &path).0.unwrap();
+        let mut reopened = self::app();
+        crate::project_io::open_headless(&mut reopened.state.session, &path).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while reopened.state.session.loading.is_some() && std::time::Instant::now() < deadline {
+            crate::project_io::host_tick(&mut reopened.state.session);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(reopened.state.session.loading.is_none());
+        let shape = |c: &Clip| (c.id.0, c.position, c.length, c.source, c.muted, c.window, c.recording, c.timeline_length);
+        let saved = clips(&reopened.state.session);
+        assert_eq!(saved.len(), expected.len());
+        for clip in &expected {
+            assert!(saved.iter().any(|other| shape(other) == shape(clip)));
+        }
+        assert_eq!(render(&reopened), audio);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
