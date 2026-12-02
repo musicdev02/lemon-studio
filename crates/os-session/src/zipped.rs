@@ -260,7 +260,7 @@ impl Pack {
         let mut available = Vec::new();
         let mut latin1 = HashSet::new();
         for ch in &mut p.channels {
-            visit_media(ch, |stored, latin1_only| {
+            crate::project_files::visit_media(ch, |stored, latin1_only| {
                 if !stored.trim().is_empty() {
                     let real = PathBuf::from(crate::plugins::resolve_sample(st, stored));
                     if real.is_file() {
@@ -303,7 +303,7 @@ impl Pack {
             paths.insert(stored, format!("./{name}"));
         }
         for ch in &mut p.channels {
-            visit_media(ch, |stored, _| paths.get(stored).cloned())?;
+            crate::project_files::visit_media(ch, |stored, _| paths.get(stored).cloned())?;
         }
         Ok(())
     }
@@ -325,34 +325,6 @@ impl Pack {
         };
         (2..).map(|n| format!("{stem}_{n}{ext}")).find(|n| !taken(n)).expect("a free name")
     }
-}
-
-/// Visits paths understood by the writer. A callback returning no replacement leaves the original bytes in place.
-fn visit_media(ch: &mut os_model::Channel, mut map: impl FnMut(&str, bool) -> Option<String>) -> Result<(), &'static str> {
-    if let Some(path) = &mut ch.sample_path
-        && let Some(replacement) = map(path, false)
-    {
-        *path = replacement;
-    }
-    #[cfg(feature = "stock-slicer")]
-    if crate::slicer::is_slicer(ch)
-        && let Some(raw) = &mut ch.plugin_state
-        && raw.starts_with(&lemon_slicer::state::VERSION.to_le_bytes())
-        && let Some(mut state) = lemon_slicer::state::State::parse(raw)
-        && let Some(replacement) = map(&state.path(), false)
-    {
-        state.set_path(&replacement);
-        *raw = state.to_bytes();
-    }
-    #[cfg(feature = "stock-drum-sampler")]
-    if crate::drums::is_fpc(ch)
-        && let Some(raw) = &mut ch.plugin_state
-        && let Some(mut state) = lemon_drum_sampler::state::State::parse(raw)
-        && state.map_sample_paths(|path| map(path, false))
-    {
-        *raw = state.to_bytes();
-    }
-    crate::soundfont::map_media(ch, |path| map(path, true))
 }
 
 fn portable_name(name: &str) -> bool {

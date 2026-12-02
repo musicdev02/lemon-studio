@@ -66,8 +66,8 @@ pub fn store(proj: &mut Project, plugins: &Plugins) {
     }
 }
 
-/// Relocate the known v2/v6 font path in an archive's copy of a channel, keeping its prefix and opaque tail.
-/// The archive name must fit the original's one-byte length and Latin-1 encoding.
+/// Relocate the known v2/v6 font path, keeping its prefix and opaque tail.
+/// The path must fit the original's one-byte length and Latin-1 encoding.
 pub(crate) fn map_media(ch: &mut Channel, map: impl FnOnce(&str) -> Option<String>) -> Result<(), &'static str> {
     #[cfg(feature = "stock-soundfont")]
     {
@@ -85,7 +85,7 @@ pub(crate) fn map_media(ch: &mut Channel, map: impl FnOnce(&str) -> Option<Strin
             if path.is_empty() || path.chars().count() > usize::from(u8::MAX)
                 || path.chars().any(|c| c == '\0' || u8::try_from(c).is_err())
             {
-                return Err("SoundFont archive path must fit in 255 Latin-1 bytes");
+                return Err("SoundFont file path must fit in 255 Latin-1 bytes");
             }
             state.set_path(&path);
             ch.plugin_state = Some(state.to_bytes());

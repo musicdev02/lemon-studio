@@ -66,10 +66,18 @@ pub fn store_builtin_states(ses: &mut Session) {
     crate::soundfont::store(ses.project.get_mut(), &ses.plugins);
 }
 
+/// The write's purpose. The ZIP packer supplies its own names for packaged media.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WriteKind {
+    Project,
+    Copy,
+    Archive,
+}
+
 /// Writes the project to `target`; `before` is the project before the interface stored its part, `extra` Lemon
 /// Studio's own events (`lemon_state::events`) and `edit` the interface's change to the copy written. Returns the size
 /// written, or why not, and what the status bar says.
-pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut extra: Vec<os_flp::Event>, edit: &mut dyn FnMut(&mut os_model::Project)) -> (Result<u64, String>, String) {
+pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut extra: Vec<os_flp::Event>, kind: WriteKind, edit: &mut dyn FnMut(&mut os_model::Project)) -> (Result<u64, String>, String) {
     store_builtin_states(ses);
     let tempo = ses.tempo();
     ses.project.write_if(|p| p.tempo.replace(tempo) != Some(tempo));
@@ -108,6 +116,14 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut
     let mut proj = ses.project.clone();
     crate::edit::rack::as_saved(&mut proj);
     crate::project_plugins::store_hosted(&mut proj, &ses.plugins);
+    let relocated = if kind == WriteKind::Archive {
+        Vec::new()
+    } else {
+        match rebase_package_media(&mut proj, &ses.settings, ses.path.as_deref(), target) {
+            Ok(relocated) => relocated,
+            Err(e) => return (Err(e.into()), format!("Save failed: {e}")),
+        }
+    };
     edit(&mut proj);
     if let Err(e) = os_flp::project::complete_layout(&proj, &mut file) {
         return (Err(e.to_string()), format!("Save failed: {e}"));
@@ -138,11 +154,58 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut
         crate::history::protect_recorded_files(ses);
         // The saved file now holds the channels and mixer tracks in model order, and the plugins as written.
         crate::project_io::settle_origins(ses.project.get_mut());
+        for (row, path) in relocated {
+            ses.project.get_mut().channels[row].sample_path = Some(path);
+        }
         crate::project_plugins::adopt_saved(ses.project.get_mut(), &proj);
         ses.file = Some(file);
         ses.path = Some(target.to_path_buf());
     }
     (result, message)
+}
+
+/// A project moved outside its package still refers to the source audio. A save in the same folder leaves package
+/// references relative. ZIP exports resolve the source paths and generate their own archive-relative names.
+fn rebase_package_media(
+    project: &mut Project,
+    settings: &crate::settings_file::SettingsStore,
+    old_project: Option<&Path>,
+    target: &Path,
+) -> Result<Vec<(usize, String)>, &'static str> {
+    let Some(old_project) = old_project else { return Ok(Vec::new()) };
+    let dir = |path: &Path| std::path::absolute(path).ok().and_then(|p| p.parent().map(Path::to_path_buf));
+    let Some(source) = dir(old_project).filter(|s| Some(s) != dir(target).as_ref()) else { return Ok(Vec::new()) };
+    let mut relocated = Vec::new();
+    for (row, channel) in project.channels.iter_mut().enumerate() {
+        let previous = channel.sample_path.clone();
+        let mut non_unicode = false;
+        crate::project_files::visit_media(channel, |stored, _| {
+            let name = stored.strip_prefix("./").or_else(|| stored.strip_prefix(".\\"))?;
+            if name.is_empty() || name.contains(['/', '\\']) || name == "." || name == ".." {
+                return None;
+            }
+            let sibling = source.join(name);
+            let actual = if sibling.is_file() {
+                sibling
+            } else {
+                let resolved = std::path::absolute(crate::plugins::resolve_sample(settings, stored)).ok()?;
+                if !resolved.is_file() {
+                    return None;
+                }
+                resolved
+            };
+            let path = actual.into_os_string().into_string();
+            non_unicode |= path.is_err();
+            path.ok()
+        })?;
+        if non_unicode {
+            return Err("A package media path cannot be stored as Unicode");
+        }
+        if let Some(path) = &channel.sample_path && previous.as_ref() != Some(path) {
+            relocated.push((row, path.clone()));
+        }
+    }
+    Ok(relocated)
 }
 
 /// Every hosted instance goes and nothing is loading (a project opens, the program ends).
@@ -277,7 +340,7 @@ pub fn save(ses: &mut Session, target: &Path) -> (Result<u64, String>, String) {
     let before = ses.project.clone();
     let looks = crate::lemon_state::Looks::none();
     let extra = crate::lemon_state::events_in(ses, &ses.plugins, &looks);
-    let (result, message) = write_in(ses, target, before, extra, &mut |_| {});
+    let (result, message) = write_in(ses, target, before, extra, WriteKind::Project, &mut |_| {});
     if result.is_ok() {
         mark_saved(ses, &looks);
     } else {
@@ -365,7 +428,7 @@ pub fn copy(ses: &mut Session, target: &Path) -> Result<(), String> {
     store_samplers(ses);
     let before = ses.project.clone();
     let extra = crate::lemon_state::events_in(ses, &ses.plugins, &crate::lemon_state::Looks::none());
-    let (result, message) = write_in(ses, target, before, extra, &mut |_| {});
+    let (result, message) = write_in(ses, target, before, extra, WriteKind::Copy, &mut |_| {});
     kept.put(ses);
     result.map(|_| ()).map_err(|_| message.trim_start_matches("Save failed: ").to_string())
 }
@@ -439,6 +502,85 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
     use os_flp::{Chunk, ChunkBody, Event, Tag, Value, lemon};
+
+    #[test]
+    fn native_save_as_and_backup_keep_portable_samples_in_the_source_folder() {
+        let root = std::env::temp_dir().join(format!("lemon-relocated-media-{}", std::process::id()));
+        let source = root.join("source");
+        let destination = root.join("destination");
+        let backups = source.join("Backup");
+        std::fs::create_dir_all(&destination).unwrap();
+        std::fs::create_dir_all(&backups).unwrap();
+        let original = source.join("Kick.wav");
+        let duplicate = destination.join("Kick.wav");
+        std::fs::write(&original, b"original recording").unwrap();
+        std::fs::write(&duplicate, b"unrelated audio").unwrap();
+        let first = source.join("Song.lemon");
+        let backup = backups.join("Song.lemon");
+        let moved = destination.join("Song.lemon");
+
+        let st = crate::settings_file::SettingsStore::memory();
+        let mut ses = Session::new(crate::projects::default_project(&st), crate::transport::Transport::new(None), st);
+        ses.project.get_mut().channels[0].sample_path = Some("./Kick.wav".into());
+        assert!(save(&mut ses, &first).0.is_ok());
+        let bytes = std::fs::read(&first).unwrap();
+        os_engine::sample::set_thread_search_folders(vec![source]);
+        assert!(save(&mut ses, &moved).0.is_ok());
+        assert_eq!(ses.path.as_deref(), Some(moved.as_path()));
+        let settings = ses.settings.clone();
+        let contents = |project_path: &Path| {
+            let (_, reopened, _) = read(project_path).unwrap();
+            let path = reopened.channels[0].sample_path.as_deref().unwrap();
+            os_engine::sample::set_thread_search_folders(vec![project_path.parent().unwrap().to_path_buf()]);
+            std::fs::read(crate::plugins::resolve_sample(&settings, path)).unwrap()
+        };
+        assert_eq!(contents(&moved), b"original recording");
+        assert_eq!(ses.project.channels[0].sample_path.as_deref(), original.to_str());
+
+        let (_, kept, _) = read(&first).unwrap();
+        assert_eq!(kept.channels[0].sample_path.as_deref(), Some("./Kick.wav"));
+        open_in(&mut ses, os_flp::FlpFile::parse(&bytes).unwrap(), kept, first.clone());
+        os_engine::sample::set_thread_search_folders(vec![first.parent().unwrap().to_path_buf()]);
+        copy(&mut ses, &backup).unwrap();
+        assert_eq!(ses.path.as_deref(), Some(first.as_path()));
+        assert_eq!(ses.project.channels[0].sample_path.as_deref(), Some("./Kick.wav"));
+        assert_eq!(contents(&backup), b"original recording");
+        assert_eq!(std::fs::read(&first).unwrap(), bytes);
+        assert_eq!(std::fs::read(&duplicate).unwrap(), b"unrelated audio");
+        os_engine::sample::set_thread_search_folders(Vec::new());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(feature = "stock-soundfont")]
+    #[test]
+    fn relocating_a_packaged_soundfont_only_changes_its_path_field() {
+        let root = std::env::temp_dir().join(format!("lemon-relocated-font-{}", std::process::id()));
+        let source = root.join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        let path = source.join("Piano.sf2");
+        std::fs::write(&path, b"font").unwrap();
+        let st = crate::settings_file::SettingsStore::memory();
+        let mut project = crate::projects::default_project(&st);
+        let channel = &mut project.channels[0];
+        channel.kind = os_model::ChannelKind::Plugin;
+        channel.plugin = Some(crate::soundfont::FILE_NAME.into());
+        channel.sample_path = None;
+        let mut font = lemon_soundfont::state::State::default();
+        font.set_path("./Piano.sf2");
+        let opaque = [9, 18, 27];
+        let mut raw = font.to_bytes();
+        raw.extend(opaque);
+        channel.plugin_state = Some(raw);
+
+        let old = source.join("Song.lemon");
+        let moved = root.join("Song.lemon");
+        assert!(rebase_package_media(&mut project, &st, Some(&old), &moved).unwrap().is_empty());
+        font.set_path(path.to_str().unwrap());
+        let mut expected = font.to_bytes();
+        expected.extend(opaque);
+        assert_eq!(&project.channels[0].plugin_state, &Some(expected));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[cfg(feature = "stock-formula-controller")]
     #[test]

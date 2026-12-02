@@ -13,6 +13,7 @@
 
 use crate::knobs::KnobUi;
 use crate::history::ChannelControl;
+use crate::project_io::WriteKind;
 use std::borrow::Cow;
 use std::path::PathBuf;
 
@@ -2019,7 +2020,7 @@ impl App {
     /// Writes the project to `target`: the size of the file written, None when the save failed. `edit` changes what is
     /// written (not the project), once the project's state is gathered.
     fn write_project(&mut self, target: PathBuf, edit: &mut dyn FnMut(&mut os_model::Project)) -> Option<u64> {
-        let (result, message) = self.write_with(&target, edit, false);
+        let (result, message) = self.write_with(&target, edit, WriteKind::Project);
         self.state.message = Some(message);
         if result.is_ok() {
             crate::templates::remember(&target);
@@ -2028,11 +2029,11 @@ impl App {
         result.ok()
     }
 
-    /// The interface's part of a save (`project_io::write_in`) or, with `copy`, of a copy (`project_io::copy_in`): what
-    /// it stores into the project and the file (the playlist's view, its own state, the time spent, the data folder).
+    /// The interface's part of a save or copy (`project_io::write_in`): the playlist's view, its own state, the time
+    /// spent and the data folder.
     // The temporary committed-note projection is not a project edit and must not mark the audition as written.
     #[allow(deprecated)]
-    fn write_with(&mut self, target: &std::path::Path, edit: &mut dyn FnMut(&mut os_model::Project), copy: bool) -> (Result<u64, String>, String) {
+    fn write_with(&mut self, target: &std::path::Path, edit: &mut dyn FnMut(&mut os_model::Project), kind: WriteKind) -> (Result<u64, String>, String) {
         let s = &mut self.state;
         let mut preview = s.piano_dlg.committed_pattern(&s.session.project);
         if let Some(pattern) = &mut preview {
@@ -2060,8 +2061,8 @@ impl App {
             }
             edit(p);
         };
-        let out = crate::project_io::write_in(&mut s.session, target, before, extra, &mut stamp);
-        if copy || out.0.is_err() {
+        let out = crate::project_io::write_in(&mut s.session, target, before, extra, kind, &mut stamp);
+        if kind != WriteKind::Project || out.0.is_err() {
             kept.put(&mut s.session);
         } else {
             self.mark_saved();
@@ -2078,12 +2079,21 @@ impl App {
         self.save_copy_with(target, &mut |_| {})
     }
 
-    /// `save_copy`, with `edit` changing what is written (`write_project`).
+    /// Writes a project copy after applying `edit` to the model being serialized.
     pub fn save_copy_with(&mut self, target: PathBuf, edit: &mut dyn FnMut(&mut os_model::Project)) -> Option<Result<(), String>> {
+        self.write_copy(target, edit, WriteKind::Copy)
+    }
+
+    /// A saved copy whose media paths are written by the ZIP packer.
+    pub(crate) fn save_archive_copy(&mut self, target: PathBuf, edit: &mut dyn FnMut(&mut os_model::Project)) -> Option<Result<(), String>> {
+        self.write_copy(target, edit, WriteKind::Archive)
+    }
+
+    fn write_copy(&mut self, target: PathBuf, edit: &mut dyn FnMut(&mut os_model::Project), kind: WriteKind) -> Option<Result<(), String>> {
         if self.state.session.loading.is_some() || self.state.session.export.is_some() {
             return None;
         }
-        let (result, message) = self.write_with(&target, edit, true);
+        let (result, message) = self.write_with(&target, edit, kind);
         Some(result.map(|_| ()).map_err(|_| message.trim_start_matches("Save failed: ").to_string()))
     }
 

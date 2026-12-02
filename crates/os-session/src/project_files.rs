@@ -123,6 +123,34 @@ pub fn shared_folder(dir: &Path, own: &Path) -> bool {
     })
 }
 
+/// Visits paths understood by the writer. A callback returning no replacement leaves the original bytes in place.
+pub(crate) fn visit_media(ch: &mut os_model::Channel, mut map: impl FnMut(&str, bool) -> Option<String>) -> Result<(), &'static str> {
+    if let Some(path) = &mut ch.sample_path
+        && let Some(replacement) = map(path, false)
+    {
+        *path = replacement;
+    }
+    #[cfg(feature = "stock-slicer")]
+    if crate::slicer::is_slicer(ch)
+        && let Some(raw) = &mut ch.plugin_state
+        && raw.starts_with(&lemon_slicer::state::VERSION.to_le_bytes())
+        && let Some(mut state) = lemon_slicer::state::State::parse(raw)
+        && let Some(replacement) = map(&state.path(), false)
+    {
+        state.set_path(&replacement);
+        *raw = state.to_bytes();
+    }
+    #[cfg(feature = "stock-drum-sampler")]
+    if crate::drums::is_fpc(ch)
+        && let Some(raw) = &mut ch.plugin_state
+        && let Some(mut state) = lemon_drum_sampler::state::State::parse(raw)
+        && state.map_sample_paths(|path| map(path, false))
+    {
+        *raw = state.to_bytes();
+    }
+    crate::soundfont::map_media(ch, |path| map(path, true))
+}
+
 #[cfg(any(test, feature = "test-util"))]
 mod tests {
     use super::*;
