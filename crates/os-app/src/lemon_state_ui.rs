@@ -200,6 +200,7 @@ mod tests {
             lemon::TRACK_LOCKS, lemon::NOTE_LOCKS, lemon::FEATURES, lemon::OBJECT_IDS,
             lemon::RECORDING_TAKES, lemon::FULL_PORTA_OFF, lemon::PLAYLIST_HEIGHTS, lemon::PATTERN_GROUPS,
             lemon::SOUNDFONT_QUALITY, lemon::VOCODER_CONTOUR, lemon::CLIP_TIMELINE_LENGTHS, lemon::ARP_TEMPLATES,
+            lemon::EFFECT_OUTPUTS, lemon::PROJECT_MIDI_LINKS,
         ]);
         assert_eq!(ids, want);
         let mut back = App::new(None);
