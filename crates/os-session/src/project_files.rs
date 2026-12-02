@@ -29,22 +29,29 @@ pub const SCANNED: [&str; 3] = [crate::data_folder::SAMPLES_DIR, "Recorded", "Re
 /// The names the delete question lists before "and N more".
 pub const LISTED: usize = 10;
 
-/// The newest backup of project `name` in folders `dirs`: an autosave or an "overwritten on" copy, by the time in its
-/// name (an autosave wins a tie: it is the later state).
-pub fn newest_backup(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
-    let mut best: Option<((u32, u32, u32, u32, u32), bool, PathBuf)> = None;
+/// Backup candidates ordered by the dates in their names. An autosave wins a timestamp tie.
+pub fn backup_candidates(dirs: &[PathBuf], name: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
     for dir in dirs {
         let Ok(entries) = std::fs::read_dir(dir) else { continue };
         for e in entries.flatten() {
-            let Some(file) = e.file_name().to_str().map(str::to_string) else { continue };
-            let found = crate::backup::saved_at(&file, name, "autosaved").map(|t| (t, true)).or_else(|| crate::backup::saved_at(&file, name, "overwritten").map(|t| (t, false)));
-            let Some((t, auto)) = found else { continue };
-            if best.as_ref().is_none_or(|(bt, ba, _)| (t, auto) > (*bt, *ba)) {
-                best = Some((t, auto, e.path()));
+            if !e.path().is_file() {
+                continue;
             }
+            let Some(file) = e.file_name().to_str().map(str::to_string) else { continue };
+            let at = crate::backup::saved_at(&file, name, "autosaved").map(|t| (t, true))
+                .or_else(|| crate::backup::saved_at(&file, name, "overwritten").map(|t| (t, false)));
+            let Some((t, auto)) = at else { continue };
+            found.push((t, auto, e.path()));
         }
     }
-    best.map(|(_, _, p)| p)
+    found.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+    found.into_iter().map(|(_, _, path)| path).collect()
+}
+
+/// The newest named backup, without parsing its project data.
+pub fn newest_backup(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
+    backup_candidates(dirs, name).into_iter().next()
 }
 
 /// Two paths name the same file (Windows: whatever the case).

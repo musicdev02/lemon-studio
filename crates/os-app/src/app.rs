@@ -1851,10 +1851,15 @@ impl App {
         if ext == "zip" {
             return crate::zipped_ui::import(self, path);
         }
+        self.open_project_file(&path, None);
+    }
+
+    /// A backup is read from `path` but keeps the original project path for media, Save, and the recent list.
+    pub(crate) fn open_project_file(&mut self, path: &std::path::Path, backup_of: Option<PathBuf>) -> bool {
         // A project in the layout used before version 24.2 is converted to the current one as it opens, and is saved in
         // that layout (spec: flp/layouts.md "Converting to the newer layout"). One the conversion cannot handle gets a
         // dialog that says so, not just a line in the hint bar.
-        let (result, legacy) = match crate::project_io::read(&path) {
+        let (result, legacy) = match crate::project_io::read(path) {
             Ok((f, p, _)) => (Ok((f, p)), None),
             Err((e, legacy)) => (Err(e), legacy),
         };
@@ -1869,13 +1874,17 @@ impl App {
         }
         match result {
             Ok((file, project)) => {
-                crate::project_io::open_in(&mut self.state.session, file, project, path.clone());
+                let remember = backup_of.is_none();
+                let associated = backup_of.unwrap_or_else(|| path.to_path_buf());
+                crate::project_io::open_in(&mut self.state.session, file, project, associated);
                 self.forget_project_ui();
                 let s = &mut self.state;
                 crate::project_info_ui::opened(s);
                 s.message = Some(format!("Opened {}", path.display()));
-                crate::templates::remember(&path);
-                crate::recent::add(&path);
+                if remember {
+                    crate::templates::remember(path);
+                    crate::recent::add(path);
+                }
                 crate::playlist::load_view(s);
                 piano::center_keys(s, self.piano_grid.map_or(700.0, |g| g.h));
                 // A .lemon file's own state (icons, slot names and colours, Performance settings); its channel icons
@@ -1898,8 +1907,12 @@ impl App {
                 crate::missing_ui::opened(self);
                 crate::project_io::start_loading(&mut self.state.session);
                 self.invalidate();
+                true
             }
-            Err(e) => self.state.message = Some(format!("Could not open {}: {e}", path.display())),
+            Err(e) => {
+                self.state.message = Some(format!("Could not open {}: {e}", path.display()));
+                false
+            }
         }
     }
 
@@ -2330,6 +2343,10 @@ impl App {
                 }
             }
             Then::DeleteUnused(files) => self.delete_unused_done(files, &reply),
+            Then::RestoreBackup(path) if reply == Reply::Button(Answer::Yes) => {
+                self.ask_discard("restoring a backup", crate::dialog::Next::Revert(path));
+            }
+            Then::RestoreBackup(_) => {}
             Then::ExtInput(t) => {
                 if reply == Reply::Button(Answer::Yes) {
                     crate::mixer::external_only(&mut self.state, t);

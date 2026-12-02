@@ -46,20 +46,37 @@ pub fn template_items(_: &State) -> Vec<PItem> {
 }
 
 impl App {
-    /// FILE ▸ Revert to last backup: the newest backup of the project, after the unsaved changes question as Open asks
-    /// it; without one, a box says so.
+    /// FILE ▸ Restore backup. Validate the newest snapshot before replacing the open project.
     pub fn revert_to_backup(&mut self) {
+        const TITLE: &str = "Restore backup...";
         let Some(path) = self.state.session.path.clone() else { return };
         let name = crate::backup::project_name(Some(&path));
         let mut dirs: Vec<PathBuf> = crate::data_folder::backup_folder(&self.state.session, Some(&path)).into_iter().collect();
         dirs.extend(crate::backup::folder().filter(|d| !dirs.contains(d)));
         let scoped: Vec<_> = dirs.iter().map(|dir| crate::backup::project_folder(dir, &path)).collect();
-        match newest_backup(&scoped, &name).or_else(|| newest_backup(&dirs, &name)) {
-            Some(b) => self.ask_discard("reverting to the last backup", Next::Revert(b)),
-            None => {
-                let file = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-                self.tell(Kind::Info, "Restore backup...", spans(&["There is no backup of ", &file, "."]));
+        let candidates = backup_candidates(&scoped, &name).into_iter().map(|p| (p, false))
+            .chain(backup_candidates(&dirs, &name).into_iter().map(|p| (p, true)));
+        let mut unreadable = None;
+        for (backup, legacy) in candidates {
+            if let Err((e, _)) = crate::project_io::read(&backup) {
+                unreadable.get_or_insert(e);
+                continue;
             }
+            if unreadable.is_none() && !legacy {
+                return self.ask_discard("restoring a backup", Next::Revert(backup));
+            }
+            let problem = if unreadable.is_some() { "The newest backup could not be opened. " } else { "" };
+            let identity = if legacy { "This older backup is associated with the project by its filename.\n\n" } else { "" };
+            let name = backup.file_name().unwrap_or(backup.as_os_str()).to_string_lossy();
+            let prompt = spans(&[problem, identity, "Restore ", &name, "?"]);
+            let message = Msg::new(Kind::Question, TITLE, prompt, &[Answer::Yes, Answer::Cancel], Then::RestoreBackup(backup))
+                .labelled(&["Restore backup", "Cancel"]);
+            return self.show_msg(message);
+        }
+        let file = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+        match unreadable {
+            Some(error) => self.tell(Kind::Error, TITLE, spans(&["No readable backup of ", &file, " was found.\n\n", &error])),
+            None => self.tell(Kind::Info, TITLE, spans(&["There is no backup of ", &file, "."])),
         }
     }
 
@@ -67,15 +84,9 @@ impl App {
     /// over the project file); the project counts as changed. It is not a recent or last used project.
     pub fn revert_from(&mut self, b: PathBuf) {
         let Some(own) = self.state.session.path.clone() else { return };
-        let (kept, recent) = (crate::templates::last_kept(), crate::recent::list());
-        self.open(b.clone());
-        crate::templates::restore_last(kept);
-        crate::recent::restore(&recent);
-        // Not opened: `open` said why.
-        if self.state.session.path.as_deref() != Some(b.as_path()) {
+        if !self.open_project_file(&b, Some(own)) {
             return;
         }
-        self.state.session.path = Some(own);
         // The project file still holds the last save: unsaved until saved again.
         self.state.session.saved.1 = f64::NAN;
         let n = b.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
@@ -270,6 +281,81 @@ mod tests {
         assert!(app.unsaved(), "the project file still holds the last save");
         crate::backup::TEST_DIR.with(|d| *d.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_offers_an_older_readable_backup_and_uses_the_original_media_folder() {
+        let dir = scratch("revert-corrupt");
+        let base = dir.join("backups");
+        crate::backup::TEST_DIR.with(|d| *d.borrow_mut() = Some(base.clone()));
+        let source = dir.join("Song.lemon");
+        let sample = dir.join("Tone.wav");
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&sample).unwrap(), 44_100, &[0.4; 882]).unwrap();
+        let mut app = App::new(None);
+        app.state.session.project.get_mut().channels[0].sample_path = Some("./Tone.wav".into());
+        app.state.set_tempo(117.0);
+        app.save_to(source.clone());
+        let source_bytes = std::fs::read(&source).unwrap();
+        let scoped = crate::backup::project_folder(&base, &source);
+        std::fs::create_dir_all(&scoped).unwrap();
+        let earlier = scoped.join(crate::backup::file_name("Song", "overwritten", at(11, 5, 10, 0)));
+        let newest = scoped.join(crate::backup::file_name("Song", "autosaved", at(11, 5, 11, 0)));
+        std::fs::write(&earlier, &source_bytes).unwrap();
+        std::fs::write(&newest, b"truncated backup").unwrap();
+        app.state.set_tempo(159.0);
+
+        let check_question = |app: &App| {
+            let crate::dialog::Body::Msg(message) = &app.state.dialogs.last().expect("an explicit fallback").body
+                else { panic!("expected a recovery question") };
+            assert!(message.plain().contains(earlier.file_name().unwrap().to_str().unwrap()));
+            assert_eq!(app.state.tempo(), 159.0);
+        };
+        app.revert_to_backup();
+        check_question(&app);
+        app.dialog_click(crate::dialog::DHit::Button(1));
+        assert_eq!(app.state.tempo(), 159.0);
+        assert!(!app.modal_open());
+        app.revert_to_backup();
+        check_question(&app);
+        app.dialog_click(crate::dialog::DHit::Button(0));
+        assert_eq!(app.state.tempo(), 117.0);
+        assert_eq!(app.state.session.path.as_deref(), Some(source.as_path()));
+        assert!(app.unsaved());
+        assert_eq!(std::fs::read(&source).unwrap(), source_bytes);
+        let recorded = app.state.session.project.channels[0].sample_path.as_deref().unwrap();
+        let path = crate::plugins::resolve_sample(&app.state.session.settings, recorded);
+        assert_eq!(Path::new(&path), sample);
+        assert_eq!(std::fs::read(&newest).unwrap(), b"truncated backup");
+        os_engine::sample::set_thread_search_folders(Vec::new());
+        crate::backup::TEST_DIR.with(|d| *d.borrow_mut() = None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn older_flat_flp_backups_can_be_restored_explicitly() {
+        let dir = scratch("revert-legacy");
+        let base = dir.join("backups");
+        std::fs::create_dir_all(&base).unwrap();
+        crate::backup::TEST_DIR.with(|d| *d.borrow_mut() = Some(base.clone()));
+        let source = dir.join("Song.lemon");
+        let legacy = base.join(crate::backup::file_name("Song", "autosaved", at(10, 3, 0, 0))).with_extension("flp");
+        let mut fixture = App::new(None);
+        fixture.state.set_tempo(105.0);
+        fixture.save_to(legacy.clone());
+        let mut app = App::new(None);
+        app.state.set_tempo(137.0);
+        app.save_to(source.clone());
+
+        app.revert_to_backup();
+        assert!(app.modal_open());
+        assert_eq!(app.state.tempo(), 137.0);
+        app.dialog_click(crate::dialog::DHit::Button(0));
+        assert_eq!(app.state.tempo(), 105.0);
+        assert_eq!(app.state.session.path.as_deref(), Some(source.as_path()));
+        assert_eq!(crate::project_io::read(&source).unwrap().1.tempo, Some(137.0));
+        assert!(legacy.is_file());
+        crate::backup::TEST_DIR.with(|d| *d.borrow_mut() = None);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Templates go to User, or to the category folder picked; New from template ▸ lists them by category, then Empty;

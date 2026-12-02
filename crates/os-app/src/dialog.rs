@@ -140,6 +140,8 @@ pub enum Then {
     NewProjectFolder,
     /// The Delete unused files question: Yes saves the project before deleting these confirmed unused files.
     DeleteUnused(Vec<PathBuf>),
+    /// Offers an earlier readable or legacy backup for the current project.
+    RestoreBackup(PathBuf),
     /// The External input question for this mixer track: Yes switches it to External input only (spec:
     /// audio/track-io.md §1.4).
     ExtInput(u16),
