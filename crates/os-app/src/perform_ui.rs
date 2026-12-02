@@ -679,18 +679,26 @@ mod tests {
         arr_mut(&mut s.session).clips.clear();
         for (row, value) in [(0, 0.2), (1, 0.4)] {
             let path = dir.join(format!("Pad {row}.wav"));
-            os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&path).unwrap(), RATE, &vec![value; RATE as usize * 2]).unwrap();
+            let mut file = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+            os_engine::wav::write_f32_stereo(&mut file, RATE, &vec![value; RATE as usize * 2]).unwrap();
+            std::io::Write::flush(&mut file).unwrap();
             crate::playlist::add_audio_clip(s, &path.to_string_lossy(), row, 0).unwrap();
-            arr_mut(&mut s.session).tracks[usize::from(row)].perf = PerfSettings { press: 1, trigger_sync: 3, tolerant: false, ..PerfSettings::default() };
+            arr_mut(&mut s.session).tracks[usize::from(row)].perf = PerfSettings {
+                press: 1, motion: PerfSettings::ONE_SHOT, trigger_sync: 3, tolerant: false, ..PerfSettings::default()
+            };
         }
         s.playlist.sel = vec![0, 1];
         let before = clips(&s.session).to_vec();
         let history = s.session.history.newest_done().map(str::to_owned);
         let render = |app: &App, tick: u32| {
             let mut engine = os_engine::Engine::new(&crate::rack::play_project(&app.state), &mut os_engine::SampleLibrary::default(), RATE, os_engine::PlayMode::Song);
-            engine.set_span(u64::from(START), u64::from(tick + 12));
-            let frame = os_engine::laws::tick_to_frame(f64::from(tick - START), 96, 120.0, RATE) as usize;
-            engine.render_all(256)[frame * 2]
+            engine.set_span(u64::from(START), u64::from(tick + 1));
+            for _ in START..tick {
+                engine.next_tick().unwrap();
+            }
+            let (audio, rendered, ..) = engine.next_tick().unwrap();
+            assert_eq!(rendered, f64::from(tick));
+            audio[0]
         };
 
         app.state.session.transport.pretend_at(f64::from(START + 24), true);
@@ -898,7 +906,9 @@ mod tests {
         for (file, base, row, at) in feeds {
             let path = dir.join(file);
             let frames: Vec<_> = (0..RATE).flat_map(|i| [base + i as f32 / 240_000.0; 2]).collect();
-            os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&path).unwrap(), RATE, &frames).unwrap();
+            let mut writer = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+            os_engine::wav::write_f32_stereo(&mut writer, RATE, &frames).unwrap();
+            std::io::Write::flush(&mut writer).unwrap();
             crate::playlist::add_audio_clip(s, &path.to_string_lossy(), row, at).unwrap();
         }
         arr_mut(&mut s.session).tracks[0].perf = PerfSettings { press: 1, trigger_sync: 0, ..PerfSettings::default() };
