@@ -1959,6 +1959,8 @@ impl App {
         let name = job.file(first).file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         let mode = if song { PlayMode::Song } else { PlayMode::Pattern(self.state.pattern()) };
         self.export_reveal = job.options.reveal;
+        // Hosted plugins must already accept the render's rate when the first offline block arrives.
+        self.state.session.plugins.set_rate(rate);
         self.state.session.plugins.set_offline(job.options.hq);
         // Lemon Sampler voices playing from disk wait for their frames in every export, high quality or not.
         lemon_sampler::stream::export_started();
@@ -4139,6 +4141,10 @@ impl App {
     /// The output device opened (again, or another one: a fallback, a driver set to another rate): hosted plugins move
     /// to its rate.
     fn follow_device(&mut self) {
+        // An export uses the rate captured at its start throughout the whole job.
+        if self.state.session.export.is_some() {
+            return;
+        }
         let opens = crate::device::opens();
         if opens == self.device_opens {
             return;
@@ -21441,16 +21447,21 @@ mod tests {
         use crate::playlist as pl;
         let loud = |s: &os_engine::sample::Sample| s.left.iter().any(|v| v.abs() > 0.01);
         let (mut app, ppq) = plugin_clip_app();
+        let root = std::env::temp_dir().join(format!("lemon-playlist-hosted-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        app.state.session.path = Some(root.join("Hosted.lemon"));
         // The old render: an engine with no hosted instruments leaves the plugin channel silent.
         let mut bare = os_engine::Engine::new(&crate::rack::play_project(&app.state), &mut os_engine::SampleLibrary::default(), 44100, PlayMode::Song);
         assert!(bare.render_all(512).iter().all(|v| v.abs() < 1e-6), "a bare engine is silent for a plugin channel");
         pl::run(&mut app, pl::Cmd::ExportTracks).unwrap();
         let m = finish_playlist_render(&mut app);
-        let dir = std::env::temp_dir().join("Rendered").join(format!("os-plugin-render-{} tracks", std::process::id()));
+        let dir = root.join("Rendered/Hosted tracks");
         assert!(m.starts_with("Exported 1 track"), "{m}");
         let t1 = os_engine::sample::load(&dir.join("01 Track 1.wav")).expect("track file");
         assert!(loud(&t1), "the plugin channel's track is not silent");
-        let _ = std::fs::remove_dir_all(&dir);
+        // A device rate change can leave the hosted instruments activated at the previous rate.
+        let rate = Transport::device_rate().unwrap_or(44100);
+        app.state.session.plugins.set_rate(if rate == 32_000 { 22_050 } else { 32_000 });
         // Consolidate: the clip is muted, a new audio clip carries the sound.
         app.state.playlist.sel = vec![0];
         pl::run(&mut app, pl::Cmd::Consolidate).unwrap();
@@ -21463,7 +21474,7 @@ mod tests {
         let path = m.trim_start_matches("Consolidated to ").to_string();
         let r = os_engine::sample::load(std::path::Path::new(&path)).expect("render file");
         assert!(loud(&r), "the consolidated file is not silent");
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
