@@ -500,6 +500,9 @@ impl LfoPitch {
 pub struct Voice {
     pub key: u8,
     pub id: Option<i32>,
+    channel: u8,
+    key_down: bool,
+    sostenuto: bool,
     age: u64,
     data: Arc<Vec<i16>>,
     start: i64,
@@ -541,7 +544,7 @@ const BLOCK: u32 = 16;
 
 impl Voice {
     #[allow(clippy::too_many_arguments)]
-    fn new(font: &Font, spec: &VoiceSpec, key: u8, vel: f32, id: Option<i32>, rate: f64, mode: Mode, ov: &Overrides, c: &Controls, age: u64) -> Voice {
+    fn new(font: &Font, spec: &VoiceSpec, channel: u8, key: u8, vel: f32, id: Option<i32>, rate: f64, mode: Mode, ov: &Overrides, c: &Controls, age: u64) -> Voice {
         // The original note selected the zone and identifies the voice. Instrument substitutions set the
         // key and velocity used by that zone's synthesis and modulators (SoundFont 2.01 §8.1.3).
         let keynum = match spec.gens[g::KEYNUM] {
@@ -642,6 +645,9 @@ impl Voice {
         let mut v = Voice {
             key,
             id,
+            channel,
+            key_down: true,
+            sostenuto: false,
             age,
             data: font.data.clone(),
             start,
@@ -872,6 +878,15 @@ impl Voice {
     }
 }
 
+const MIDI_CHANNELS: usize = 16;
+pub(super) const PREVIEW_CHANNEL: u8 = MIDI_CHANNELS as u8;
+
+#[derive(Clone, Copy, Default)]
+struct Pedals {
+    sustain: bool,
+    sostenuto: bool,
+}
+
 pub struct Engine {
     rate: f64,
     pub mode: Mode,
@@ -880,7 +895,8 @@ pub struct Engine {
     pub overrides: Overrides,
     pub controls: Controls,
     voices: Vec<Voice>,
-    ended: Vec<(u8, Option<i32>)>,
+    pedals: [Pedals; MIDI_CHANNELS],
+    ended: Vec<(u8, u8, Option<i32>)>,
     age: u64,
     /// Tuning from the host (semitones), by voice id and key. An entry without an id is for every voice of its key
     /// (Lemon Studio sends a note's tuning so: CLAP's note id -1); a voice's own entry comes first.
@@ -902,6 +918,7 @@ impl Engine {
             overrides: Overrides::default(),
             controls: Controls::default(),
             voices: Vec::with_capacity(MAX_VOICES),
+            pedals: [Pedals::default(); MIDI_CHANNELS],
             ended: Vec::new(),
             age: 0,
             tunings: Vec::new(),
@@ -948,8 +965,9 @@ impl Engine {
 
     pub fn reset(&mut self) {
         self.next_round_robin.fill(0);
+        self.pedals.fill(Pedals::default());
         for v in self.voices.drain(..) {
-            self.ended.push((v.key, v.id));
+            self.ended.push((v.channel, v.key, v.id));
         }
     }
 
@@ -958,22 +976,26 @@ impl Engine {
         !self.voices.is_empty() || self.tail > 0
     }
 
-    pub fn take_ended(&mut self) -> Vec<(u8, Option<i32>)> {
+    pub fn take_ended(&mut self) -> Vec<(u8, u8, Option<i32>)> {
         std::mem::take(&mut self.ended)
     }
 
     pub fn note_on(&mut self, key: u8, vel: f32, id: Option<i32>) {
+        self.note_on_channel(0, key, vel, id);
+    }
+
+    pub fn note_on_channel(&mut self, channel: u8, key: u8, vel: f32, id: Option<i32>) {
         let Some(patch) = self.patch.clone() else {
-            self.ended.push((key, id));
+            self.ended.push((channel, key, id));
             return;
         };
         let Some(mut p) = patch.preset else {
-            self.ended.push((key, id));
+            self.ended.push((channel, key, id));
             return;
         };
         let midi_vel = (vel * 128.0).round().clamp(0.0, 127.0) as u8;
         if midi_vel == 0 {
-            self.ended.push((key, id));
+            self.ended.push((channel, key, id));
             return;
         }
         if p == 0
@@ -986,7 +1008,7 @@ impl Engine {
         }
         let specs = patch.font.voices(p, key, midi_vel);
         if specs.is_empty() {
-            self.ended.push((key, id));
+            self.ended.push((channel, key, id));
             return;
         }
         self.pin_key_tuning(key);
@@ -1004,12 +1026,12 @@ impl Engine {
                 // Steal the oldest, released ones first.
                 let i = (0..self.voices.len()).min_by_key(|&i| (!self.voices[i].released, self.voices[i].age)).unwrap_or(0);
                 let v = self.voices.remove(i);
-                if !self.voices.iter().any(|o| o.id == v.id && o.key == v.key) {
-                    self.ended.push((v.key, v.id));
+                if !self.voices.iter().any(|o| o.channel == v.channel && o.id == v.id && o.key == v.key) {
+                    self.ended.push((v.channel, v.key, v.id));
                 }
             }
             self.age += 1;
-            let v = Voice::new(&patch.font, s, key, vel, id, self.rate, self.mode, &self.overrides, &self.controls, self.age);
+            let v = Voice::new(&patch.font, s, channel, key, vel, id, self.rate, self.mode, &self.overrides, &self.controls, self.age);
             self.voices.push(v);
         }
     }
@@ -1034,8 +1056,51 @@ impl Engine {
     }
 
     pub fn note_off(&mut self, key: u8, id: Option<i32>) {
-        for v in self.voices.iter_mut().filter(|v| if id.is_some() { v.id == id } else { v.key == key && !v.released }) {
-            v.release();
+        self.note_off_channel(0, key, id);
+    }
+
+    pub fn note_off_channel(&mut self, channel: u8, key: u8, id: Option<i32>) {
+        let matches = |v: &Voice| {
+            v.key_down
+                && (v.channel == channel || (channel == u8::MAX && v.channel < PREVIEW_CHANNEL))
+                && id.map_or(key == v.key || key == u8::MAX, |id| v.id == Some(id))
+        };
+        for v in self.voices.iter_mut().filter(|v| matches(v)) {
+            v.key_down = false;
+            let sustained = self.pedals.get(usize::from(v.channel)).is_some_and(|p| p.sustain);
+            if !sustained && !v.sostenuto {
+                v.release();
+            }
+        }
+    }
+
+    pub fn set_sustain(&mut self, channel: u8, down: bool) {
+        if let Some(pedal) = self.pedals.get_mut(usize::from(channel)).filter(|p| p.sustain != down) {
+            pedal.sustain = down;
+            if !down {
+                self.release_pedal_notes(channel);
+            }
+        }
+    }
+
+    pub fn set_sostenuto(&mut self, channel: u8, down: bool) {
+        if let Some(pedal) = self.pedals.get_mut(usize::from(channel)).filter(|p| p.sostenuto != down) {
+            pedal.sostenuto = down;
+            for v in self.voices.iter_mut().filter(|v| v.channel == channel) {
+                v.sostenuto = down && v.key_down;
+            }
+            if !down {
+                self.release_pedal_notes(channel);
+            }
+        }
+    }
+
+    /// Key-offs deferred by either pedal run when neither still holds their voices.
+    fn release_pedal_notes(&mut self, channel: u8) {
+        if !self.pedals[usize::from(channel)].sustain {
+            for v in self.voices.iter_mut().filter(|v| v.channel == channel && !v.key_down && !v.sostenuto) {
+                v.release();
+            }
         }
     }
 
@@ -1066,9 +1131,9 @@ impl Engine {
                 i += 1;
             } else {
                 let v = self.voices.remove(i);
-                if !self.voices.iter().any(|o| o.id == v.id && o.key == v.key) {
+                if !self.voices.iter().any(|o| o.channel == v.channel && o.id == v.id && o.key == v.key) {
                     self.tunings.retain(|t| !(t.0.is_some() && t.0 == v.id && t.1 == v.key));
-                    self.ended.push((v.key, v.id));
+                    self.ended.push((v.channel, v.key, v.id));
                 }
                 if !self.voices.iter().any(|o| o.key == v.key) {
                     self.tunings.retain(|t| !(t.0.is_none() && t.1 == v.key));
@@ -1293,7 +1358,7 @@ mod tests {
         let data: Vec<i16> = (0..3000).map(|i| ((i as f64 * 0.37).sin() * 12000.0 + (i as f64 * 0.011).cos() * 9000.0) as i16).collect();
         let font = Arc::new(Font::parse(&font_bytes(&data, 44100, (500, 2500), &[(54, 1)], 0)).unwrap());
         let s = font.voices(0, 60, 100);
-        let mut v = Voice::new(&font, &s[0], 60, 100.0 / 128.0, None, 44100.0, Mode::Classic, &Overrides::default(), &Controls::default(), 1);
+        let mut v = Voice::new(&font, &s[0], 0, 60, 100.0 / 128.0, None, 44100.0, Mode::Classic, &Overrides::default(), &Controls::default(), 1);
         for &(pos, step) in &[(1000.3, 1.7), (2480.75, 2.3), (2499.0, 1.01), (10.5, 3.9), (1500.0, 1.25), (2520.2, 5.0)] {
             v.pos = pos;
             let got = v.interpolate(step, Quality::Standard);
@@ -1394,6 +1459,32 @@ mod tests {
             e.edit_controls(|c| c.cc[1] = 0.0);
             assert_eq!(e.voices[0].lfo_pitch.depth, pressure_only);
         }
+    }
+
+    #[test]
+    fn soundfont_pedals_keep_distinct_same_key_notes_and_reset_cleanly() {
+        let mut e = engine(&[16384; 8000], 44100, &[], Mode::Classic);
+        let status = |e: &Engine| e.voices.iter().map(|v| (v.key_down, v.sostenuto, v.released)).collect::<Vec<_>>();
+        e.set_sustain(2, true);
+        e.note_on_channel(2, 60, 100.0 / 128.0, Some(1));
+        e.note_on_channel(2, 60, 100.0 / 128.0, Some(2));
+        run(&mut e, 512);
+        e.note_off_channel(2, 60, Some(1));
+        assert_eq!(status(&e), [(false, false, false), (true, false, false)]);
+        e.set_sostenuto(2, true);
+        assert_eq!(status(&e), [(false, false, false), (true, true, false)]);
+        e.set_sustain(2, false);
+        e.note_off_channel(2, 60, Some(2));
+        assert_eq!(status(&e), [(false, false, true), (false, true, false)]);
+        e.set_sostenuto(2, false);
+        assert_eq!(status(&e), [(false, false, true), (false, false, true)]);
+        e.set_sostenuto(2, true);
+        e.set_sustain(2, true);
+        e.reset();
+        e.note_on_channel(2, 60, 100.0 / 128.0, Some(3));
+        run(&mut e, 512);
+        e.note_off_channel(2, 60, Some(3));
+        assert_eq!(status(&e), [(false, false, true)]);
     }
 
     /// The release falls 96 dB per release time.

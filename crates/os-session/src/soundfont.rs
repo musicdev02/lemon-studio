@@ -432,4 +432,89 @@ mod tests {
         }
         assert!(vibrato.0 < 862.0 && vibrato.1 > 898.0, "wheel up should add vibrato to the held note: {vibrato:?}");
     }
+
+    #[cfg(feature = "stock-soundfont")]
+    #[test]
+    fn reopened_soundfont_pedals_hold_only_their_notes() {
+        use crate::capture_font::{self, Zone};
+        use crate::{project_io, session::Session};
+        use lemon_soundfont::state::{Control, State};
+        use os_engine::NoteLevels;
+
+        let dir = std::env::temp_dir().join(format!("lemon-sf2-pedals-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Pedal stereo.sf2");
+        let wave: Vec<_> = (0..4096).map(|i| (i as f32 * std::f32::consts::TAU / 64.0).sin() * 0.25).collect();
+        let zone = |key, left| Zone { low: key, high: key, root: key, rate: 48000, loop_frames: Some([512, 1024]),
+            velocity: [0, 127], cycle_group: 0, tone: Default::default(),
+            left: if left { wave.clone() } else { vec![0.0; wave.len()] },
+            right: if left { vec![0.0; wave.len()] } else { wave.clone() } };
+        std::fs::write(&path, capture_font::encode("Pedal stereo", &[zone(60, true), zone(62, false)]).unwrap()).unwrap();
+        let session = |project| {
+            let mut s = Session::new(project, crate::transport::Transport::new(None), crate::settings_file::SettingsStore::memory());
+            s.plugins = Plugins::builtins();
+            s.plugins.set_rate(48000);
+            s
+        };
+        let mut state = State::default();
+        state.set_control(Control::Release, Some(20));
+        state.set_path(path.to_str().unwrap());
+        let bytes = state.to_bytes();
+        let mut s = session(crate::projects::test_project());
+        let row = crate::projects::add_plugin_channel_in(&mut s, FILE_NAME, "Pedal stereo".into(), bytes.clone());
+        let native = dir.join("Pedal stereo.lemon");
+        let snapshot = s.project.clone();
+        project_io::write_in(&mut s, &native, snapshot, Vec::new(), project_io::WriteKind::Project, &mut |_| {}).0.unwrap();
+        let (_, reopened, _) = project_io::read(&native).unwrap();
+        let mut r = session(reopened);
+        sync_soundfont(&mut r);
+
+        let (initial, damper_hold, damper_tail, latched, both, after) = {
+            let mut p = r.plugins.hosted[&row].plugin.lock().unwrap();
+            let attack = |p: &mut dyn os_host::Plugin, key, channel, id| {
+                p.scheduled_note_start(0, key, 100.0 / 128.0, 0.0, NoteLevels { channel, ..Default::default() }, id);
+            };
+            let render = |p: &mut dyn os_host::Plugin, frames: usize, at: usize| {
+                let (mut l, mut r) = (vec![0.0f32; frames], vec![0.0f32; frames]);
+                p.process(48000, &mut l, &mut r);
+                [&l[at..], &r[at..]].map(|side| side.iter().map(|v| v.abs()).fold(0.0, f32::max))
+            };
+            attack(&mut *p, 60, 2, 1);
+            attack(&mut *p, 62, 5, 2);
+            let initial = render(&mut *p, 4096, 1024);
+            p.midi(0, [0xb2, 64, 64]); // Lowest on value, channel 3 in the rack.
+            p.scheduled_note_off(0, 60, None, 1);
+            p.scheduled_note_off(0, 62, None, 2);
+            let damper_hold = render(&mut *p, 8192, 4096);
+            p.midi(0, [0xb2, 64, 63]); // Highest off value.
+            let damper_tail = [render(&mut *p, 512, 0)[0], render(&mut *p, 8192, 4096)[0]];
+            p.reset();
+
+            attack(&mut *p, 60, 2, 3);
+            render(&mut *p, 4096, 1024);
+            p.midi(0, [0xb2, 66, 127]);
+            attack(&mut *p, 62, 2, 4);
+            render(&mut *p, 4096, 1024);
+            p.scheduled_note_off(0, 60, None, 3);
+            p.scheduled_note_off(0, 62, None, 4);
+            let latched = render(&mut *p, 8192, 4096);
+            p.midi(0, [0xb2, 64, 127]);
+            p.midi(0, [0xb2, 66, 0]);
+            let both = render(&mut *p, 8192, 4096);
+            p.midi(0, [0xb2, 64, 0]);
+            let after = render(&mut *p, 8192, 4096);
+            (initial, damper_hold, damper_tail, latched, both, after)
+        };
+        assert_eq!(r.plugins.soundfont_file_state(row), Some(bytes));
+        drop(r);
+        drop(s);
+        crate::plugins::sweep_retired();
+        std::fs::remove_dir_all(dir).unwrap();
+        eprintln!("SoundFont pedal peaks: initial {initial:?}, damper {damper_hold:?}, tail {damper_tail:?}, sostenuto {latched:?}, transfer {both:?}, up {after:?}");
+        assert!(initial.iter().all(|v| *v > 0.1));
+        for [left, right] in [damper_hold, latched, both] {
+            assert!(left > 0.1 && right < 1e-6, "only the covered note should sound: {left}, {right}");
+        }
+        assert!(damper_tail[0] > 0.05 && damper_tail[1] < 1e-6 && after == [0.0; 2], "pedal lift should let the release finish");
+    }
 }

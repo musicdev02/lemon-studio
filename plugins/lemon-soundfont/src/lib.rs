@@ -271,9 +271,9 @@ impl Plugin for LemonSoundfont {
         if let Ok(mut q) = self.shared.previews.try_lock() {
             for (key, vel, on) in q.drain(..) {
                 if on {
-                    self.engine.note_on(key, vel, None);
+                    self.engine.note_on_channel(dsp::PREVIEW_CHANNEL, key, vel, None);
                 } else {
-                    self.engine.note_off(key, None);
+                    self.engine.note_off_channel(dsp::PREVIEW_CHANNEL, key, None);
                 }
             }
         }
@@ -299,13 +299,18 @@ impl Plugin for LemonSoundfont {
                 at = t;
             }
             match ev {
-                NoteEvent::NoteOn { note, velocity, voice_id, .. } => self.engine.note_on(note, velocity, voice_id),
-                NoteEvent::NoteOff { note, voice_id, .. } => self.engine.note_off(note, voice_id),
+                NoteEvent::NoteOn { note, velocity, voice_id, channel, .. } => self.engine.note_on_channel(channel, note, velocity, voice_id),
+                NoteEvent::NoteOff { note, voice_id, channel, .. } => self.engine.note_off_channel(channel, note, voice_id),
                 NoteEvent::PolyTuning { note, voice_id, tuning, .. } => self.engine.set_tuning(note, voice_id, f64::from(tuning)),
                 NoteEvent::MidiPitchBend { value, .. } => self.engine.edit_controls(|c| c.bend = value * 2.0 - 1.0),
                 NoteEvent::MidiChannelPressure { pressure, .. } => self.engine.edit_controls(|c| c.pressure = pressure),
                 NoteEvent::MidiCC { cc: 120 | 123, .. } | NoteEvent::Choke { .. } => self.engine.all_off(),
-                NoteEvent::MidiCC { cc, value, .. } if (cc as usize) < 128 && !matches!(cc, 7 | 10 | 11) => {
+                NoteEvent::MidiCC { cc, value, channel, .. } if (cc as usize) < 128 && !matches!(cc, 7 | 10 | 11) => {
+                    match cc {
+                        64 => self.engine.set_sustain(channel, value >= 0.5),
+                        66 => self.engine.set_sostenuto(channel, value >= 0.5),
+                        _ => {}
+                    }
                     self.engine.edit_controls(|c| c.cc[cc as usize] = value);
                 }
                 _ => {}
@@ -318,8 +323,8 @@ impl Plugin for LemonSoundfont {
         ended.extend(self.engine.take_ended());
         // Voice ends go back to the host, at the end of the block (spec: audio/voices.md §4).
         let last = (len as u32).saturating_sub(1);
-        for (note, voice_id) in ended {
-            ctx.send_event(NoteEvent::VoiceTerminated { timing: last, voice_id, channel: 0, note });
+        for (channel, note, voice_id) in ended.into_iter().filter(|&(channel, _, _)| channel < dsp::PREVIEW_CHANNEL) {
+            ctx.send_event(NoteEvent::VoiceTerminated { timing: last, voice_id, channel, note });
         }
         if self.engine.has_voices() { ProcessStatus::KeepAlive } else { ProcessStatus::Normal }
     }
