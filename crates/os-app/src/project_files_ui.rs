@@ -154,6 +154,8 @@ impl App {
     /// new folder its data folder (the used samples copied there while Copy used samples to the project folder is on). A
     /// project file already there is refused.
     pub fn new_folder_chosen(&mut self, root: PathBuf) {
+        use crate::data_folder_ui::{self, SampleCopies};
+
         const TITLE: &str = "Save to new project folder";
         let name = crate::backup::project_name(self.state.session.path.as_deref());
         let dir = root.join(&name);
@@ -164,13 +166,29 @@ impl App {
         if let Err(e) = std::fs::create_dir_all(&dir) {
             return self.tell(Kind::Error, TITLE, spans(&["", &dir.display().to_string(), &format!(" could not be made: {e}")]));
         }
-        if crate::prefs::check(&crate::prefs::COPY_USED_SAMPLES) {
-            self.copy_used_samples_to(&dir);
-        }
+        let copies = if crate::prefs::check(&crate::prefs::COPY_USED_SAMPLES) {
+            SampleCopies::prepare(&mut self.state, &dir)
+        } else {
+            SampleCopies::default()
+        };
         let relative = (crate::data_folder::choice(&self.state.session.project) == DataFolder::NONE).then_some(DataFolder::RELATIVE);
-        crate::data_folder_ui::put(&mut self.state, relative, Some(crate::data_folder::folder_text(&dir)));
-        self.save_to(file);
-        crate::data_folder_ui::reread(&self.state);
+        let folder = crate::data_folder::folder_text(&dir);
+        let mut apply = |project: &mut os_model::Project| {
+            let data = project.data_folder.get_or_insert_with(DataFolder::default);
+            if let Some(choice) = relative {
+                data.choice = choice;
+            }
+            data.folder.clone_from(&folder);
+            copies.write_paths(project);
+        };
+        if !self.save_to_with(file, &mut apply) {
+            return;
+        }
+        copies.adopt(&mut self.state);
+        data_folder_ui::put(&mut self.state, relative, Some(folder.clone()));
+        apply(&mut self.state.session.saved.0);
+        crate::missing_ui::apply(self);
+        data_folder_ui::reread(&self.state);
     }
 
     /// FILE / TOOLS ▸ Clean up and save. An imported FLP first needs a native save.
@@ -417,6 +435,74 @@ mod tests {
         app.new_folder_chosen(dir.clone());
         assert!(app.modal_open(), "already there: refused");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_save_to_new_project_folder_keeps_live_paths_and_can_retry() {
+        use crate::views::menus::{item_at, MenuCmd};
+        use crate::views::settings::InfoField;
+
+        let dir = scratch("new-folder-save-failure");
+        let data = dir.join("Old data");
+        let root = dir.join("New projects");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        let source_wave = data.join("Take.wav");
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&source_wave).unwrap(), 44100, &[0.25; 8192]).unwrap();
+        let wave_bytes = std::fs::read(&source_wave).unwrap();
+        let source = dir.join("Song.lemon");
+        let mut app = App::new(None);
+        let project = crate::projects::empty_project(&app.state.session.settings);
+        app.state.session.project = crate::locked::Locked::new(project);
+        crate::control::command::Command::AddAudioClip {
+            path: source_wave.to_str().unwrap().into(), track: 1, position: 0, mixer: None,
+        }.apply(&mut app.state.session).unwrap();
+        app.set_data_folder(&data);
+        assert!(app.save_to_result(source.clone()));
+        let source_bytes = std::fs::read(&source).unwrap();
+        crate::project_info_ui::set_info(&mut app.state, &[(InfoField::Title, "Edited title")]);
+        let before = app.state.session.project.clone();
+        let history = app.state.session.history.done;
+        let saved = app.state.session.saved.clone();
+        let file = app.state.session.file.clone().unwrap();
+        let mut damaged = file.clone();
+        let header = damaged.chunks.iter().find(|chunk| chunk.tag == os_flp::Tag(*b"FLhd")).unwrap().clone();
+        damaged.chunks.push(header);
+        app.state.session.file = Some(damaged);
+        crate::prefs::set_check(&crate::prefs::COPY_USED_SAMPLES, true);
+        let item = (0..).map_while(|i| item_at(0, i).map(|entry| (i, entry)))
+            .find(|(_, entry)| entry.cmd == MenuCmd::SaveToNewFolder).unwrap().0;
+        let choose = |app: &mut App| {
+            crate::dialog::fake::answer(Some(root.clone()));
+            app.menu_item(0, item);
+        };
+        let target_data = root.join("Song");
+        let target = target_data.join("Song.lemon");
+        let copy = target_data.join("Samples/Take.wav");
+        choose(&mut app);
+        assert!(app.state.message.as_deref().is_some_and(|m| m.starts_with("Save failed")));
+        assert!(!target.exists());
+        assert_eq!(std::fs::read(&copy).unwrap(), wave_bytes);
+        assert_eq!(app.state.session.path.as_deref(), Some(source.as_path()));
+        assert_eq!(app.state.session.project, before);
+        assert_eq!(app.state.session.saved, saved);
+        assert_eq!(app.state.session.history.done, history);
+        assert!(app.unsaved());
+
+        app.state.session.file = Some(file);
+        choose(&mut app);
+        assert_eq!(app.state.session.path.as_deref(), Some(target.as_path()));
+        assert!(!app.unsaved());
+        assert_eq!(app.state.session.history.done, history);
+        assert_eq!(std::fs::read(source).unwrap(), source_bytes);
+        assert_eq!(std::fs::read(source_wave).unwrap(), wave_bytes);
+        let opened = App::new(Some(target));
+        assert_eq!(crate::data_folder_ui::folder(&opened.state), Some(target_data));
+        assert_eq!(opened.state.session.project.info.title.as_deref(), Some("Edited title"));
+        assert_eq!(opened.state.session.project.channels.last().unwrap().sample_path.as_deref(), copy.to_str());
+        assert_eq!(os_engine::sample::load_shared(&copy).unwrap().left[0], 0.25);
+        os_engine::sample::set_thread_search_folders(Vec::new());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Unused files: only the data folder's Samples, Recorded and Rendered, never what the project uses or project files;
