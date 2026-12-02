@@ -254,6 +254,91 @@ mod tests {
     }
 
     #[test]
+    fn quick_record_places_forward_skips_at_the_heard_destination() {
+        use std::time::{Duration, Instant};
+
+        let _one = RECORDING.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("lemon-quick-skip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Quick skip.lemon");
+        let mut app = app();
+        app.state.session.path = Some(path.clone());
+        app.state.session.project.get_mut().data_folder = Some(os_model::DataFolder {
+            choice: os_model::DataFolder::RELATIVE, folder: String::new(),
+        });
+        app.state.set_tempo(120.0);
+        app.state.session.project.get_mut().ppq = 96;
+        app.state.set_song_mode(true);
+        let looping = crate::record::Opt::Loop;
+        if looping.on(&app.state.session.settings) {
+            looping.toggle(&app.state.session.settings);
+        }
+        let steps = app.state.session.history.done();
+        app.one_click_begin(Input { device: "Test ASIO".into(), asio: true, first: 0, stereo: true }, None, false).unwrap();
+        app.state.session.transport.pretend_at(0.0, true);
+        app.state.session.rec.armed = true;
+        app.one_click_tick();
+        capture().push(100, |_, _| 0.99);
+        let value = |segment: usize, channel: usize, frame: usize| {
+            [0.2, 0.6][segment] - 0.1 * channel as f32 + frame as f32 / 1_000_000.0
+        };
+        for (segment, start) in [(0, 0), (1, 192)] {
+            for tick in 0..96 {
+                let frame = tick * 250;
+                app.state.session.transport.pretend_input_tick((start + tick) as u64, (segment * 24_000 + frame) as u64, 48_000);
+                capture().push(250, |channel, f| value(segment, channel, frame + f));
+            }
+        }
+        app.state.session.transport.stop();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while crate::one_click::busy(&app.state.session) && Instant::now() < deadline {
+            app.one_click_tick();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!crate::one_click::busy(&app.state.session));
+        let clips = crate::playlist::clips(&app.state.session);
+        let spans = clips.iter().map(|clip| (clip.position, clip.length, clip.timeline_length)).collect::<Vec<_>>();
+        assert_eq!(spans, [(0, 96, Some(96)), (192, 96, Some(96))], "Quick Record leaves the skipped part of the Playlist empty");
+        assert!(clips.iter().all(|clip| !clip.muted && clip.recording.is_none()));
+        for (segment, clip) in clips.iter().enumerate() {
+            let os_model::ClipSource::Channel(index) = clip.source else { panic!("audio channel") };
+            let channel = app.state.session.project.channel(index).unwrap();
+            let name = crate::plugins::resolve_sample(&app.state.session.settings, channel.sample_path.as_deref().unwrap());
+            let samples = os_engine::sample::load(std::path::Path::new(&name)).unwrap();
+            assert_eq!(samples.frames(), 24_000);
+            assert!(samples.left.iter().enumerate().all(|(f, &sample)| sample == value(segment, 0, f)));
+            assert!(samples.right.iter().enumerate().all(|(f, &sample)| sample == value(segment, 1, f)));
+        }
+        let render = |app: &App| {
+            let mut project = crate::rack::play_project(&app.state);
+            project.arrangement_mut().unwrap().markers.clear();
+            let mut engine = os_engine::Engine::new(&project, &mut os_engine::SampleLibrary::default(), 48_000, os_engine::PlayMode::Song);
+            engine.set_span(0, 288);
+            engine.render_all(512)
+        };
+        let audio = render(&app);
+        assert_eq!(audio[144 * 250 * 2], 0.0);
+        assert!((audio[192 * 250 * 2] - 0.6).abs() < 1e-5);
+        assert_eq!(app.state.session.history.done(), steps + 1);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(RECORDED));
+        assert!(crate::playlist::clips(&app.state.session).is_empty());
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(RECORDED));
+        assert_eq!(render(&app), audio);
+
+        crate::project_io::save(&mut app.state.session, &path).0.unwrap();
+        let mut reopened = self::app();
+        crate::project_io::open_headless(&mut reopened.state.session, &path).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while reopened.state.session.loading.is_some() && Instant::now() < deadline {
+            crate::project_io::host_tick(&mut reopened.state.session);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(reopened.state.session.loading.is_none());
+        assert_eq!(render(&reopened), audio);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn quick_record_keeps_consecutive_inputs_separate_while_writing() {
         let _one = RECORDING.lock().unwrap_or_else(|e| e.into_inner());
         let mut app = app();
@@ -264,18 +349,20 @@ mod tests {
         app.state.session.transport.pretend_at(0.0, true);
         app.state.session.rec.armed = true;
         app.one_click_tick();
-        app.state.session.transport.pretend_input_tick(0, 0, 48000);
-        capture().push(4800, |_, _| 0.25);
-        app.state.session.transport.pretend_input_tick(19, 4750, 48000);
+        for tick in 0..20 {
+            app.state.session.transport.pretend_input_tick(tick, tick * 250, 48000);
+            capture().push(if tick == 19 { 50 } else { 250 }, |_, _| 0.25);
+        }
 
         app.state.session.transport.stop();
         crate::one_click::finish_if_stopped(&mut app.state.session);
         app.one_click_begin(input, None, false).unwrap();
         app.state.session.transport.pretend_at(0.0, true);
         app.one_click_tick();
-        app.state.session.transport.pretend_input_tick(0, 0, 48000);
-        capture().push(4800, |_, _| 0.75);
-        app.state.session.transport.pretend_input_tick(19, 4750, 48000);
+        for tick in 0..20 {
+            app.state.session.transport.pretend_input_tick(tick, tick * 250, 48000);
+            capture().push(if tick == 19 { 50 } else { 250 }, |_, _| 0.75);
+        }
         app.one_click_tick();
         assert_eq!(app.state.session.project.channels.len(), channels);
 
@@ -293,9 +380,9 @@ mod tests {
         let mut paths = Vec::new();
         for (channel, expected) in s.project.channels[channels..].iter().zip([0.25_f32, 0.75]) {
             let path = channel.sample_path.as_ref().unwrap();
-            let bytes = std::fs::read(path).unwrap();
-            assert_eq!(bytes.len(), 44 + 4800 * 8);
-            assert!(bytes[44..].chunks_exact(4).all(|value| value == expected.to_le_bytes()));
+            let wav = os_engine::sample::load(std::path::Path::new(path)).unwrap();
+            assert_eq!(wav.frames(), 4800);
+            assert!(wav.left.iter().chain(&wav.right).all(|&value| value == expected));
             paths.push(path);
         }
         assert_ne!(paths[0], paths[1]);

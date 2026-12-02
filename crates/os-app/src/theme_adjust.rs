@@ -49,11 +49,12 @@ pub const KNOBS: [Knob; 5] = [
 /// Knob travel per pixel of vertical drag: 300 px sweep the whole range.
 pub const KNOB_PER_PX: f32 = 1.0 / 300.0;
 
-/// The applied theme at the start of a knob drag, including any palette loaded from the legacy theme file.
+/// The applied theme and picker value at the start of an adjustment preview.
 #[derive(Debug)]
-pub struct KnobPreview {
+pub struct ThemePreview {
     before: Snap,
     theme: os_theme::Theme,
+    picker_hsv: Option<[f32; 3]>,
 }
 
 impl Knob {
@@ -288,10 +289,7 @@ impl App {
     pub fn theme_knob_press(&mut self, i: usize) {
         let th = FlTheme::parse(&self.theme_text());
         let k = &KNOBS[i];
-        let preview = Rc::new(KnobPreview {
-            before: Snap { text: self.state.fl_text.clone(), base: self.state.theme_base.clone() },
-            theme: self.theme.clone(),
-        });
+        let preview = self.begin_theme_preview();
         self.drag = Some(Drag::ThemeKnob { i, y0: self.mouse.1, p0: k.pos(knob_value(&th, i)), preview });
         self.hint = std::borrow::Cow::Owned(k.text(knob_value(&th, i)));
     }
@@ -301,12 +299,20 @@ impl App {
         self.knob_set(i, KNOBS[i].at(p0 + (y0 - y) * KNOB_PER_PX), None);
     }
 
+    pub(crate) fn begin_theme_preview(&self) -> Rc<ThemePreview> {
+        Rc::new(ThemePreview {
+            before: Snap { text: self.state.fl_text.clone(), base: self.state.theme_base.clone() },
+            theme: self.theme.clone(),
+            picker_hsv: self.state.settings.picker.as_ref().map(|p| p.hsv),
+        })
+    }
+
     /// Finishes the live preview. Only a saved gesture adds an Undo step.
-    pub(crate) fn finish_theme_knob(&mut self, preview: &KnobPreview, commit: bool) {
-        if self.state.fl_text == preview.before.text {
-            return;
-        }
+    pub(crate) fn finish_theme_preview(&mut self, preview: &ThemePreview, commit: bool) {
         if commit {
+            if self.state.fl_text == preview.before.text {
+                return;
+            }
             match crate::theme_library::persist_current(self.state.fl_text.as_deref()) {
                 Ok(()) => return self.theme_mark_from(preview.before.clone(), Step::Other),
                 Err(e) => self.state.message = Some(format!("Could not save theme: {e}")),
@@ -315,16 +321,19 @@ impl App {
         self.theme.clone_from(&preview.theme);
         self.state.fl_text.clone_from(&preview.before.text);
         self.state.theme_base.clone_from(&preview.before.base);
+        if let (Some(picker), Some(hsv)) = (&mut self.state.settings.picker, preview.picker_hsv) {
+            picker.hsv = hsv;
+        }
         os_theme::set_current(&self.theme.colors);
         self.sync_preset();
         self.invalidate();
     }
 
-    pub(crate) fn cancel_theme_knob(&mut self) -> bool {
-        let Some(Drag::ThemeKnob { preview, .. }) = &self.drag else { return false };
+    pub(crate) fn cancel_theme_preview(&mut self) -> bool {
+        let Some(Drag::ThemeKnob { preview, .. } | Drag::PickSv(_, preview) | Drag::PickHue(_, preview)) = &self.drag else { return false };
         let preview = Rc::clone(preview);
         self.drag = None;
-        self.finish_theme_knob(&preview, false);
+        self.finish_theme_preview(&preview, false);
         true
     }
 
@@ -397,7 +406,9 @@ impl App {
     /// Revert (or a click on the old colour): the theme goes back to how it was when the picker opened.
     pub fn picker_revert(&mut self) {
         let Some(p) = self.state.settings.picker.clone() else { return };
-        self.theme_mark(crate::theme_library::Step::Other);
+        if self.state.fl_text == p.before || !self.save_theme_change(p.before.as_deref()) {
+            return;
+        }
         match p.before.clone() {
             Some(text) => self.theme_edit(text),
             None => {
@@ -405,14 +416,6 @@ impl App {
                 os_theme::set_current(&self.theme.colors);
                 self.state.fl_text = None;
                 self.sync_preset();
-            }
-        }
-        match &self.state.fl_text {
-            Some(_) => self.theme_store(),
-            None => {
-                if let Some(d) = crate::user_dir::theme_dir() {
-                    let _ = std::fs::remove_file(d.join("current.flstheme"));
-                }
             }
         }
         let text = self.theme_text();
@@ -559,6 +562,91 @@ mod tests {
         app.settings_act(SAct::Button(THEME_UNDO));
         assert_eq!(std::fs::read_to_string(current).unwrap(), fl::DARK_TEXT);
         assert_eq!(App::new(None).theme.colors, before.colors);
+        crate::user_dir::THEME_DIR.with(|d| *d.borrow_mut() = None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn color_picker_preserves_the_preview_and_history_on_cancellation_or_save_failure() {
+        use crate::app::Action;
+        use crate::keys::{Key, NamedKey};
+        use crate::views::settings::{SAct, THEME, THEME_UNDO};
+
+        let dir = std::env::temp_dir().join(format!("lemon-theme-picker-preview-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::user_dir::THEME_DIR.with(|d| *d.borrow_mut() = Some(dir.clone()));
+        let current = dir.join("current.flstheme");
+        let prior = dir.join("prior.flstheme");
+        std::fs::write(&current, fl::DARK_TEXT).unwrap();
+        let mut app = App::new(None);
+        let mut canvas = os_ui::Canvas::new(1920, 1080, 1.0).unwrap();
+        let hit = |app: &App, action: SAct| app.hits.iter().rev().find(|h| h.action == Action::Settings(action.clone())).unwrap().rect;
+        app.open_settings(THEME);
+        app.paint(&mut canvas, None);
+        let swatch = hit(&app, SAct::Swatch(0, 0));
+        app.mouse_move(swatch.cx(), swatch.cy());
+        app.mouse_down();
+        app.mouse_up();
+        app.paint(&mut canvas, None);
+        let hue = hit(&app, SAct::PickHue);
+        let sv = hit(&app, SAct::PickSv);
+        let original = app.theme.clone();
+        let picker = app.state.settings.picker.clone();
+        let block = || {
+            std::fs::rename(&current, &prior).unwrap();
+            std::fs::create_dir(&current).unwrap();
+        };
+        let unblock = || {
+            std::fs::remove_dir(&current).unwrap();
+            std::fs::rename(&prior, &current).unwrap();
+        };
+        let check_original = |app: &App| {
+            assert_eq!(app.theme, original);
+            assert_eq!(app.state.settings.picker, picker);
+            assert!(app.state.settings.history.undo.is_empty());
+        };
+        block();
+        app.mouse_move(hue.cx(), hue.cy());
+        app.mouse_down();
+        assert_ne!(app.state.settings.picker, picker);
+        app.mouse_up();
+        check_original(&app);
+        assert!(app.state.message.as_deref().is_some_and(|msg| msg.starts_with("Could not save theme")));
+        assert_eq!(std::fs::read_to_string(&prior).unwrap(), fl::DARK_TEXT);
+        unblock();
+
+        let preview = |app: &mut App| {
+            app.mouse_move(sv.cx(), sv.cy());
+            app.mouse_down();
+            app.mouse_move(sv.right() - 1.0, sv.y + 1.0);
+        };
+        preview(&mut app);
+        assert_ne!(app.theme.colors, original.colors);
+        assert_eq!(std::fs::read_to_string(&current).unwrap(), fl::DARK_TEXT);
+        app.key(&Key::Named(NamedKey::Escape), false, false);
+        app.mouse_up();
+        check_original(&app);
+        assert_eq!(std::fs::read_to_string(&current).unwrap(), fl::DARK_TEXT);
+
+        preview(&mut app);
+        app.mouse_up();
+        let edited = std::fs::read_to_string(&current).unwrap();
+        assert_eq!(App::new(None).state.fl_text.as_deref(), Some(edited.as_str()));
+        assert_eq!(app.state.settings.history.undo.len(), 1);
+        let changed_picker = app.state.settings.picker.clone();
+        block();
+        app.settings_act(SAct::PickRevert);
+        assert_eq!(app.state.settings.picker, changed_picker);
+        assert_eq!(app.state.fl_text.as_deref(), Some(edited.as_str()));
+        assert_eq!(app.state.settings.history.undo.len(), 1);
+        assert_eq!(std::fs::read_to_string(&prior).unwrap(), edited);
+        unblock();
+
+        app.settings_act(SAct::PickRevert);
+        assert_eq!(std::fs::read_to_string(&current).unwrap(), fl::DARK_TEXT);
+        assert_eq!(app.state.settings.history.undo.len(), 2);
+        app.settings_act(SAct::Button(THEME_UNDO));
+        assert_eq!(App::new(None).state.fl_text.as_deref(), Some(edited.as_str()));
         crate::user_dir::THEME_DIR.with(|d| *d.borrow_mut() = None);
         std::fs::remove_dir_all(dir).unwrap();
     }

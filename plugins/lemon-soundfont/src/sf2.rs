@@ -133,6 +133,8 @@ impl Modulator {
     }
 }
 
+pub(crate) const DEFAULT_WHEEL_AMOUNT: i16 = 12_700;
+
 /// The default modulators (§8.4).
 pub fn default_modulators() -> Vec<Modulator> {
     vec![
@@ -155,7 +157,7 @@ pub fn default_modulators() -> Vec<Modulator> {
         // CC93 → chorus send, 200
         Modulator { src: 0x00DD, dest: g::CHORUS as u16, amount: 200, amt_src: 0, transform: 0 },
         // pitch wheel × wheel sensitivity → fine tune, 12700
-        Modulator { src: 0x020E, dest: g::FINE_TUNE as u16, amount: 12700, amt_src: 0x0010, transform: 0 },
+        Modulator { src: 0x020E, dest: g::FINE_TUNE as u16, amount: DEFAULT_WHEEL_AMOUNT, amt_src: 0x0010, transform: 0 },
     ]
 }
 
@@ -260,16 +262,17 @@ impl RoundRobinGroup {
     }
 }
 
-/// A whole SoundFont: its presets (sorted by bank, then program), instruments, sample headers and sample data
-/// (16-bit, as floats in −1..1).
+/// A whole SoundFont: its presets (sorted by bank, then program), instruments, sample headers and PCM data.
 #[derive(Debug, Default)]
 pub struct Font {
     pub name: String,
     pub presets: Vec<Preset>,
     pub instruments: Vec<Instrument>,
     pub samples: Vec<SampleHeader>,
-    /// The sample data as stored (16-bit); a voice scales it by 1 / 32768 as it reads.
+    /// The signed high words also serve as the 16-bit fallback sample data.
     pub data: Arc<Vec<i16>>,
+    /// The optional unsigned low bytes of the SoundFont 2.04 PCM data.
+    pub(crate) low_bytes: Option<Arc<[u8]>>,
     pub round_robin: Option<RoundRobin>,
 }
 
@@ -319,6 +322,8 @@ impl Font {
         }
         let mut font = Font::default();
         let (mut smpl, mut pdta): (&[u8], Vec<(&[u8], &[u8])>) = (&[], Vec::new());
+        let mut sm24 = &[][..];
+        let mut supports_sm24 = false;
         let mut round_robin = None;
         for (id, body) in chunks(&b[12..]) {
             if id != b"LIST" || body.len() < 4 {
@@ -327,6 +332,9 @@ impl Font {
             let sub = chunks(&body[4..]);
             match &body[0..4] {
                 b"INFO" => {
+                    if let Some((_, [2, 0, lo, hi])) = sub.iter().find(|(id, _)| *id == b"ifil") {
+                        supports_sm24 = u16::from_le_bytes([*lo, *hi]) >= 4;
+                    }
                     if let Some((_, n)) = sub.iter().find(|(i, _)| *i == b"INAM") {
                         font.name = name20(n);
                     }
@@ -337,6 +345,7 @@ impl Font {
                 b"sdta" => {
                     if let Some((_, s)) = sub.iter().find(|(i, _)| *i == b"smpl") {
                         smpl = s;
+                        sm24 = sub.iter().find(|(id, _)| *id == b"sm24").map_or(&[][..], |(_, bytes)| *bytes);
                     }
                 }
                 b"pdta" => pdta = sub,
@@ -353,6 +362,11 @@ impl Font {
         let (phdr, pbag, pmod, pgen) = (get(b"phdr", 38)?, get(b"pbag", 4)?, get(b"pmod", 10)?, get(b"pgen", 4)?);
         let (inst, ibag, imod, igen, shdr) = (get(b"inst", 22)?, get(b"ibag", 4)?, get(b"imod", 10)?, get(b"igen", 4)?, get(b"shdr", 46)?);
         font.data = Arc::new(smpl.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect());
+        // SoundFont 2.04 §6.2: an invalid or pre-2.04 extension leaves the 16-bit sample pool usable.
+        let points = font.data.len();
+        if supports_sm24 && points != 0 && smpl.len() % 2 == 0 && sm24.len() == points.next_multiple_of(2) {
+            font.low_bytes = Some(Arc::from(&sm24[..points]));
+        }
 
         let zones = |bag: &[u8], gv: &[u8], md: &[u8], first: usize, last: usize, link: usize| -> Vec<(Option<usize>, Zone)> {
             let nbag = bag.len() / 4;

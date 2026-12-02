@@ -40,7 +40,7 @@ fn audio_route_name(s: &State, t: u16, k: u8, endpoint: AudioEndpoint, list: &[M
     match endpoint {
         AudioEndpoint::Input => "Input".into(),
         AudioEndpoint::Output => "Output".into(),
-        AudioEndpoint::OutputAux(bus) => format!("Auxiliary {}", usize::from(bus) + 1),
+        AudioEndpoint::InputAux(bus) | AudioEndpoint::OutputAux(bus) => format!("Auxiliary {}", usize::from(bus) + 1),
         AudioEndpoint::Member(id) => title(id).into(),
         AudioEndpoint::MemberAux(id, bus) => {
             let name = auxiliary_audio_ports(&s.session, t, k, id, true).get(usize::from(bus)).and_then(Option::as_deref);
@@ -73,6 +73,11 @@ pub(crate) fn edit_audio_route(
         (None, None) => return None,
     }
     replace_audio_routes(s, container, Some(routes))
+}
+
+pub(crate) fn edit_channel_output(s: &mut State, container: u32, bus: u8, track: Option<u32>) -> Option<String> {
+    use crate::control::command::Command;
+    member_edit(s, "Container output track", None, false, Command::SetContainerOutputTrack { container, bus, track })
 }
 
 pub(crate) fn edit_note_route(s: &mut State, container: u32, from: u32, to: u32, connected: bool) -> Option<String> {
@@ -501,7 +506,9 @@ impl App {
                 return;
             }
             CAct::AuxiliaryAudioPorts(id, output) => return self.container_auxiliary_audio_menu(id, output),
-            CAct::ContainerAudioOutputs => return self.container_outputs_menu(),
+            CAct::ContainerAudioInputs => return self.container_boundary_audio_menu(true),
+            CAct::ContainerAudioOutputs => return self.container_boundary_audio_menu(false),
+            CAct::ChannelOutputTracks => return self.container_output_tracks_menu(),
             CAct::RestoreSerial => {
                 if audio_routes(&self.state.session, t, k).is_some()
                     && let Some(id) = container_id(&mut self.state, t, k)
@@ -584,7 +591,8 @@ impl App {
             Action::Container(CAct::Open(i) | CAct::Menu(i)) => self.container_act(CAct::Menu(i)),
             Action::Container(CAct::AudioDestination(to)) => self.container_audio_menu(to),
             Action::Container(CAct::AuxiliaryAudioPorts(id, output)) => self.container_auxiliary_audio_menu(id, output),
-            Action::Container(CAct::ContainerAudioOutputs) => self.container_outputs_menu(),
+            Action::Container(CAct::ContainerAudioInputs) => self.container_boundary_audio_menu(true),
+            Action::Container(CAct::ContainerAudioOutputs) => self.container_boundary_audio_menu(false),
             Action::Container(CAct::NoteRouteMenu(from)) => self.container_note_menu(from),
             Action::Container(CAct::MacroMenu(id)) | Action::Knob(KnobId::Macro(_, _, id)) => self.container_act(CAct::MacroMenu(id)),
             Action::Knob(id @ KnobId::Member(..)) => self.state.playlist.popup = knob_menu(&self.state, id, x, y),
@@ -619,33 +627,67 @@ impl App {
         self.invalidate();
     }
 
-    fn container_outputs_menu(&mut self) {
+    fn container_boundary_audio_menu(&mut self, input: bool) {
         use crate::{mixer::MCmd, playlist::Mark};
         let (t, k) = self.state.container.at;
         let s = &self.state;
         let Some(list) = members(&s.session, t, k) else { return };
         let routes = shown_audio_routes(s, t, k, &list);
-        let mut items = vec![PItem::head("Container outputs")];
+        let mut items = vec![PItem::head(if input { "Container inputs" } else { "Container outputs" })];
         let mut unused = Vec::new();
         for bus in 0..os_engine::MAX_HOSTED_AUX_INPUTS as u8 {
-            let to = AudioEndpoint::OutputAux(bus);
-            let wired = routes.iter().any(|route| route.to == to);
-            let name = audio_route_name(s, t, k, to, &list);
-            let item = PItem::new(name, Cmd::Mixer(MCmd::ChooseContainerAudioPort(to, false))).mark(Mark::Check(wired));
+            let port = if input { AudioEndpoint::InputAux(bus) } else { AudioEndpoint::OutputAux(bus) };
+            let wired = routes.iter().any(|route| if input { route.from == port } else { route.to == port });
+            let name = audio_route_name(s, t, k, port, &list);
+            let item = PItem::new(name, Cmd::Mixer(MCmd::ChooseContainerAudioPort(port, input))).mark(Mark::Check(wired));
             if wired {
                 items.push(item);
-            } else if s.container.route_from.is_some() {
+            } else if input || s.container.route_from.is_some() {
                 unused.push(item);
             }
         }
         if !unused.is_empty() {
             items.push(unused.remove(0));
             if !unused.is_empty() {
-                items.push(PItem::sub("More outputs", unused));
+                items.push(PItem::sub(if input { "More inputs" } else { "More outputs" }, unused));
             }
         }
         if items.len() == 1 {
             items.push(PItem::head("Select a source to connect an auxiliary output"));
+        }
+        let (x, y) = self.mouse;
+        self.state.playlist.popup = Some(Popup { x, y, items, sub: None, scroll: [0; 2] });
+        self.invalidate();
+    }
+
+    fn container_output_tracks_menu(&mut self) {
+        use crate::{mixer::MCmd, playlist::Mark};
+        let (row, slot) = self.state.container.at;
+        if slot != CHANNEL {
+            return;
+        }
+        let Some(owner) = container_id(&mut self.state, row, slot) else { return };
+        crate::mixer::track_ids(&mut self.state);
+        let s = &self.state.session;
+        let last = crate::edit::mixer::inserts(s);
+        let tracks = s.project.mixer.iter().filter(|m| m.index <= last);
+        let mut items = vec![PItem::head("Mixer outputs")];
+        for port in channel_output_ports(s, row) {
+            let command = |track| Cmd::Mixer(MCmd::ContainerOutputTrack(owner, port.bus, track));
+            let mut picks = vec![PItem::new("None", command(None)).mark(Mark::Radio(port.track.is_none()))];
+            if port.connected {
+                picks.extend(tracks.clone().map(|m| {
+                    let title = crate::edit::mixer::name(s, m.index);
+                    let choice = Some(m.id.0);
+                    PItem::new(title, command(choice)).mark(Mark::Radio(port.track == choice))
+                }));
+            }
+            let endpoint = AudioEndpoint::OutputAux(port.bus);
+            let title = audio_route_name(&self.state, row, slot, endpoint, &[]);
+            items.push(PItem::sub(title, picks));
+        }
+        if items.len() == 1 {
+            items.push(PItem::head("Connect audio to an auxiliary output first"));
         }
         let (x, y) = self.mouse;
         self.state.playlist.popup = Some(Popup { x, y, items, sub: None, scroll: [0; 2] });
@@ -858,6 +900,12 @@ mod tests {
     fn patcher_state_with_key(
         nodes: &[(&str, &str, &[u8])], links: &[(u32, u32, f32)], key: Option<(usize, u32)>,
     ) -> Vec<u8> {
+        patcher_fixture(nodes, links, key, false)
+    }
+
+    fn patcher_fixture(
+        nodes: &[(&str, &str, &[u8])], links: &[(u32, u32, f32)], key: Option<(usize, u32)>, instrument: bool,
+    ) -> Vec<u8> {
         let chunk = |id: u32, body: &[u8]| -> Vec<u8> { [&id.to_le_bytes()[..], &(body.len() as u64).to_le_bytes(), body].concat() };
         let utf16 = |s: &str| -> Vec<u8> { s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect() };
         let words = |w: &[u32]| -> Vec<u8> { w.iter().flat_map(|x| x.to_le_bytes()).collect() };
@@ -865,12 +913,14 @@ mod tests {
         b.extend(chunk(1000, &[0; 64]));
         for (k, &(plugin, name, state)) in nodes.iter().enumerate() {
             let id = 1002 + 3 * k as u32;
-            let mut g = chunk(5000, &words(&[2, id, 0, 0, 1, 5, 0, 0, 0, 0]));
+            let kind = if instrument { os_flp::patcher::INSTRUMENT_NODE } else { 2 };
+            let input = if instrument { 11 } else { os_flp::patcher::AUDIO_IN };
+            let mut g = chunk(5000, &words(&[kind, id, 0, 0, 1, 5, 0, 0, 0, 0]));
             g.extend(chunk(5004, &utf16(plugin)));
             g.extend(chunk(5008, &utf16(plugin)));
             g.extend(chunk(5010, &utf16(name)));
             g.extend(chunk(5005, state));
-            g.extend(chunk(5009, &words(&[0, 0, id + 1, 0, os_flp::patcher::AUDIO_IN, 0, 0])));
+            g.extend(chunk(5009, &words(&[0, 0, id + 1, 0, input, 0, 0])));
             g.extend(chunk(5009, &words(&[0, 0, id + 2, 0, os_flp::patcher::AUDIO_OUT, 0, 0])));
             if let Some((_, port)) = key.filter(|&(i, _)| i == k) {
                 g.extend(chunk(5009, &words(&[0, 2, port, 0, os_flp::patcher::SIDECHAIN_IN, 0, 0])));
@@ -878,7 +928,8 @@ mod tests {
             g.extend(chunk(5001, &[]));
             b.extend(chunk(0, &g));
         }
-        for (id, name) in [(1000, "Audio input"), (1001, "Audio output")] {
+        let source = if instrument { os_flp::patcher::FL_NOTES } else { os_flp::patcher::FL_AUDIO_IN };
+        for (id, name) in [(1000, source), (1001, os_flp::patcher::FL_AUDIO_OUT)] {
             b.extend(chunk(0, &[chunk(1400, &words(&[id, 0, 0, 7, 2, 0, 0])), chunk(1402, &utf16(name)), chunk(1401, &[])].concat()));
         }
         for &(to, from, level) in links {
@@ -1223,6 +1274,107 @@ mod tests {
     }
 
     #[test]
+    fn effect_container_inputs_follow_independent_mixer_cables() {
+        use crate::{app::Action, control::command::Command};
+        use AudioEndpoint::{InputAux, Output};
+        use os_engine::{Engine, PlayMode, SampleLibrary};
+
+        const RATE: u32 = 48_000;
+        let dir = std::env::temp_dir().join(format!("lemon-container-input-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut project = crate::projects::test_project();
+        let inputs = [[0.125, 0.125], [0.0625, -0.125], [0.25, 0.0625]];
+        for (i, sample) in inputs.into_iter().enumerate() {
+            let wav = dir.join(format!("Input {i}.wav"));
+            let samples = sample.repeat(16_000);
+            os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&wav).unwrap(), RATE, &samples).unwrap();
+            project.channels[i].sample_path = Some(wav.to_string_lossy().into_owned());
+            project.patterns[0].notes.push(os_model::Note { length: 96, ..os_model::Note::step(i as u16, 0) });
+        }
+        for m in &mut project.mixer[2..4] {
+            m.routes = vec![1];
+            m.send_levels = vec![(1, 0.0)];
+        }
+        let mut a = App::new(None);
+        a.state.session.project = crate::locked::Locked::new(project);
+        a.reset_hosted();
+        a.state.session.plugins.set_rate(RATE);
+        let render = |app: &App| {
+            let s = &app.state.session;
+            let mut engine = Engine::new(&s.project, &mut SampleLibrary::new(None), RATE, PlayMode::Pattern(1));
+            crate::effect_ports::attach_effects(&mut engine, &s.project, s.plugins.effects());
+            let out = engine.render_all(512);
+            [out[12_000], out[12_001]]
+        };
+        let reference = render(&a);
+        assert!(reference.iter().all(|v| *v > 0.02), "the main input is audible at {reference:?}");
+        crate::mixer::select(&mut a.state, 1, false);
+        run(&mut a, MCmd::AddContainer(0));
+        tick(&mut a);
+        show(&mut a.state, 1, 0);
+        let mut canvas = os_ui::Canvas::new(1280, 720, 1.0).unwrap();
+        let click = |app: &mut App, canvas: &mut os_ui::Canvas, control| {
+            app.paint(canvas, None);
+            let hit = app.hits.iter().rev().find(|h| h.action == Action::Container(control)).unwrap().rect;
+            app.mouse_move(hit.cx(), hit.cy());
+            app.mouse_down();
+            app.mouse_up();
+        };
+        click(&mut a, &mut canvas, CAct::Panel(Panel::Audio));
+        for name in ["Auxiliary 1", "Auxiliary 3"] {
+            click(&mut a, &mut canvas, CAct::ContainerAudioInputs);
+            let popup = a.state.playlist.popup.take().unwrap();
+            assert!(crate::playlist::run(&mut a, leaf(&popup.items, name).unwrap()).is_none());
+            click(&mut a, &mut canvas, CAct::AudioDestination(Output));
+        }
+        tick(&mut a);
+        let routes = audio_routes(&a.state.session, 1, 0).unwrap();
+        assert!(routes.iter().any(|r| r.from == InputAux(0) && r.to == Output));
+        assert!(routes.iter().any(|r| r.from == InputAux(2) && r.to == Output));
+        assert_eq!(render(&a), reference, "unassigned explicit inputs are silent");
+
+        let menu = crate::mixer::slot_menu(&a, 0, 0.0, 0.0);
+        let choose = |menu: &Popup, title, command: Cmd| {
+            let input = menu.items.iter().find(|item| item.label == title).unwrap();
+            input.children.iter().find(|item| item.enabled && item.cmd == command).unwrap().cmd.clone()
+        };
+        let key = choose(&menu, "Sidechain input", Cmd::Mixer(MCmd::SlotSidechain(0, 1)));
+        let room = choose(&menu, "Input (Auxiliary 3)", Cmd::Mixer(MCmd::SlotAuxInput(0, 3, 2)));
+        assert!(crate::playlist::run(&mut a, key).is_none());
+        tick(&mut a);
+        let keyed = render(&a);
+        assert!((keyed[0] - reference[0] * 1.5).abs() < 1e-6 && keyed[1].abs() < 1e-6);
+        assert!(crate::playlist::run(&mut a, room).is_none());
+        tick(&mut a);
+        let expected = render(&a);
+        assert!((expected[0] - reference[0] * 3.5).abs() < 1e-6 && (expected[1] - reference[1] * 0.5).abs() < 1e-6);
+        assert_eq!(crate::history_ui::undo(&mut a.state).as_deref(), Some("Effect input"));
+        tick(&mut a);
+        assert_eq!(render(&a), keyed);
+        assert_eq!(crate::history_ui::redo(&mut a.state).as_deref(), Some("Effect input"));
+        tick(&mut a);
+
+        let track = a.state.session.project.mixer[2].id.0;
+        let moved = Command::MoveTrack { track, to: 4 };
+        crate::control_ui::command(&mut a.state, moved.name(), None, vec![moved]).unwrap();
+        tick(&mut a);
+        let ports = |app: &App| crate::effect_ports::slot_input_ports(&app.state.session.project, 1, 0);
+        assert_eq!(ports(&a), (0, 2, vec![0, 1]));
+        assert_eq!(render(&a), expected);
+        let path = dir.join("Separate inputs.lemon");
+        a.save_to(path.clone());
+        let mut back = App::new(None);
+        back.state.session.plugins.set_rate(RATE);
+        back.open(path.clone());
+        tick(&mut back);
+        assert_eq!(back.state.session.path.as_deref(), Some(path.as_path()));
+        assert_eq!(audio_routes(&back.state.session, 1, 0), Some(routes));
+        assert_eq!(ports(&back), ports(&a));
+        assert_eq!(render(&back), expected);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn container_audio_ports_edit_route_gain_play_save_and_undo() {
         use crate::app::Action;
         use AudioEndpoint::{Input, Member as Port, Output};
@@ -1538,6 +1690,115 @@ mod tests {
 
     fn ticks(a: &mut App) {
         (0..3).for_each(|_| a.plugin_tick());
+    }
+
+    #[test]
+    fn instrument_container_output_follows_its_mixer_track_and_stays_portable() {
+        use crate::{app::Action, control::command::Command};
+        use AudioEndpoint::{Member, OutputAux};
+        use os_engine::{Engine, PlayMode, SampleLibrary};
+        use os_session::container_preset::{self, Kind};
+
+        let mut a = trio_channel();
+        a.wrap_channel(0);
+        ticks(&mut a);
+        let channel = a.state.session.project.channels[0].index;
+        a.state.session.project.get_mut().patterns[0].notes.push(
+            os_model::Note { length: 96, ..os_model::Note::step(channel, 0) },
+        );
+        let source = usize::from(a.state.session.project.channels[0].mixer_track);
+        assert!(source < 3);
+        let measure = |app: &App| {
+            let s = &app.state.session;
+            let mut engine = Engine::new(&s.project, &mut SampleLibrary::new(None), 48_000, PlayMode::Pattern(1));
+            for (row, plugin) in s.plugins.instruments() {
+                plugin.lock().unwrap().reset();
+                engine.set_instrument(row, plugin);
+            }
+            crate::effect_ports::attach_outputs(&mut engine, &s.project);
+            let mut audio = [0.0; 1024];
+            for _ in 0..20 {
+                engine.process(&mut audio);
+            }
+            let mut peaks = Vec::new();
+            engine.take_track_peaks(&mut peaks);
+            peaks
+        };
+
+        show(&mut a.state, 0, CHANNEL);
+        let mut canvas = os_ui::Canvas::new(1280, 720, 1.0).unwrap();
+        let click = |app: &mut App, canvas: &mut os_ui::Canvas, control| {
+            app.paint(canvas, None);
+            let hit = app.hits.iter().rev().find(|h| h.action == Action::Container(control)).unwrap().rect;
+            app.mouse_move(hit.cx(), hit.cy());
+            app.mouse_down();
+            app.mouse_up();
+        };
+        click(&mut a, &mut canvas, CAct::Panel(Panel::Audio));
+        click(&mut a, &mut canvas, CAct::AudioSource(Member(1)));
+        click(&mut a, &mut canvas, CAct::ContainerAudioOutputs);
+        let popup = a.state.playlist.popup.take().unwrap();
+        assert!(crate::playlist::run(&mut a, leaf(&popup.items, "Auxiliary 2").unwrap()).is_none());
+        ticks(&mut a);
+        let dry = measure(&a);
+        assert!(dry[source][0] > 0.05 && dry[3] == [0.0; 2]);
+
+        click(&mut a, &mut canvas, CAct::ChannelOutputTracks);
+        let track = a.state.session.project.mixer[3].id.0;
+        let owner = place_id(&a.state.session, 0, CHANNEL).unwrap().0;
+        let command = Cmd::Mixer(MCmd::ContainerOutputTrack(owner, 1, Some(track)));
+        let popup = a.state.playlist.popup.take().unwrap();
+        let output = popup.items.iter().find(|item| item.label == "Auxiliary 2").unwrap();
+        assert!(output.children.iter().any(|item| item.cmd == command && item.enabled));
+        assert!(crate::playlist::run(&mut a, command).is_none());
+        ticks(&mut a);
+        let peaks = measure(&a);
+        assert_eq!(peaks[3], peaks[source]);
+        assert_eq!(crate::history_ui::undo(&mut a.state).as_deref(), Some("Container output track"));
+        ticks(&mut a);
+        assert_eq!(measure(&a)[3], [0.0; 2]);
+        assert_eq!(crate::history_ui::redo(&mut a.state).as_deref(), Some("Container output track"));
+        ticks(&mut a);
+
+        let moved = Command::MoveTrack { track, to: 5 };
+        crate::control_ui::command(&mut a.state, moved.name(), None, vec![moved]).unwrap();
+        ticks(&mut a);
+        let peaks = measure(&a);
+        assert_eq!(peaks[3], [0.0; 2]);
+        assert_eq!(peaks[5], peaks[source]);
+
+        let dir = std::env::temp_dir().join(format!("lemon-container-channel-output-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Named outputs.lemon");
+        a.save_to(path.clone());
+        let mut back = App::new(None);
+        back.state.session.plugins.available = crate::plugins::builtin();
+        back.state.session.plugins.effects = crate::plugins::builtin_effects();
+        back.state.session.plugins.set_rate(48_000);
+        back.open(path.clone());
+        ticks(&mut back);
+        assert_eq!(back.state.session.path.as_deref(), Some(path.as_path()));
+        let outs = channel_output_ports(&back.state.session, 0);
+        assert_eq!(outs.len(), 1);
+        assert_eq!((outs[0].bus, outs[0].track), (1, Some(track)));
+        let restored = measure(&back);
+        assert_eq!(restored[3], [0.0; 2]);
+        assert!(restored[5][0] > 0.05);
+        assert_eq!(restored[5], restored[source]);
+
+        let preset = dir.join("Shared.patch");
+        let state = snapshot_state(&back.state.session, 0, CHANNEL).unwrap();
+        container_preset::save(&preset, Kind::Rack, &state).unwrap();
+        let contents = container_preset::read(&preset, Kind::Rack).unwrap();
+        let copy = Command::InsertContainerPreset {
+            target: container_preset::Target::Rack, name: "Shared patch".into(), state: contents,
+        };
+        crate::control_ui::command(&mut back.state, copy.name(), None, vec![copy]).unwrap();
+        let ports = channel_output_ports(&back.state.session, (back.state.session.project.channels.len() - 1) as u16);
+        assert_eq!(ports.len(), 1);
+        assert_eq!((ports[0].bus, ports[0].connected, ports[0].track), (1, true, None));
+        assert!(audio_routes(&back.state.session, 0, CHANNEL).unwrap().iter().any(|r| r.to == OutputAux(1)));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -2141,8 +2402,8 @@ mod tests {
 
     /// An opened project's Patcher slot whose patch is a plain serial chain becomes a container in chain order: an FL
     /// effect Lemon Studio recreates is that effect with its reader's state, a wrapped plugin the plugin found with its
-    /// own state, anything else kept with its stream and passed by. A patch with link levels, and a Patcher channel,
-    /// stay as they were; the hint names each.
+    /// own state, anything else kept with its stream and passed by. The hint identifies an unsupported link level
+    /// and an instrument channel with no patch data.
     #[test]
     fn the_originals_serial_patches_open_as_containers() {
         crate::project_plugins::NATIVE_FIRST.with(|n| n.set(Some(false)));
@@ -2304,6 +2565,70 @@ mod tests {
         assert_eq!(back.state.session.path.as_deref(), Some(path.as_path()));
         assert_eq!(audio_routes(&back.state.session, 2, 0), Some(routes));
         assert!((rms(&back) - ducked).abs() < 1e-6);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "stock-trio")]
+    #[test]
+    fn an_imported_patcher_instrument_plays_its_note_cables_after_reopen() {
+        use os_engine::{Engine, PlayMode, SampleLibrary};
+        use os_model::{ChannelKind, Note};
+
+        let raw = lemon_3x_osc::params::default_state();
+        let nodes = [("3x Osc", "Played oscillator", raw.as_slice()), ("3x Osc", "Idle oscillator", raw.as_slice())];
+        let patch = patcher_fixture(&nodes, &[(1003, 1000, 1.0), (1001, 1004, 0.5), (1001, 1007, 0.5)], None, true);
+        let dir = std::env::temp_dir().join(format!("lemon-patcher-instrument-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let flp = dir.join("Instrument patch.flp");
+        let mut seed = App::new(None);
+        let mut project = crate::projects::test_project();
+        project.channels[0].kind = ChannelKind::Plugin;
+        project.channels[0].plugin = Some(os_flp::patcher::PATCHER.into());
+        project.channels[0].name = Some("Parallel oscillators".into());
+        project.channels[0].plugin_state = Some(patch);
+        project.patterns[0].notes.push(Note { length: 96, key: 69, ..Note::step(0, 0) });
+        seed.state.session.project = crate::locked::Locked::new(project);
+        seed.save_to(flp.clone());
+        let open = |path| {
+            let mut app = App::new(None);
+            app.state.session.plugins.available = crate::plugins::builtin();
+            app.state.session.plugins.set_rate(48_000);
+            app.open(path);
+            ticks(&mut app);
+            app
+        };
+        let mut a = open(flp.clone());
+        assert_eq!(a.state.session.path.as_deref(), Some(flp.as_path()));
+        assert_eq!(a.state.session.project.channels[0].name.as_deref(), Some("Parallel oscillators"));
+        let list = members(&a.state.session, 0, CHANNEL).unwrap();
+        assert_eq!(list.len(), 2);
+        assert!(list.iter().all(|m| m.instrument && m.name == crate::osc3::LEMON_TRIO));
+        assert_eq!(note_inputs(&a.state.session, 0), Some(vec![1]));
+        let render = |app: &App| {
+            let s = &app.state.session;
+            let instruments = s.plugins.instruments();
+            for (_, plugin) in &instruments {
+                plugin.lock().unwrap().reset();
+            }
+            let mut library = SampleLibrary::new(None);
+            let mut engine = Engine::with_instruments(&s.project, &mut library, 48_000, PlayMode::Pattern(1), &instruments);
+            engine.render_all(512)
+        };
+        let before = render(&a);
+        assert!(before.iter().any(|v| v.abs() > 0.05));
+        show(&mut a.state, 0, CHANNEL);
+        a.container_act(CAct::ToggleNoteInput(1));
+        ticks(&mut a);
+        assert!(render(&a).iter().all(|&v| v == 0.0));
+        assert_eq!(crate::history_ui::undo(&mut a.state).as_deref(), Some("Container note inputs"));
+        ticks(&mut a);
+        assert_eq!(render(&a), before);
+        let lemon = dir.join("Instrument patch.lemon");
+        a.save_to(lemon.clone());
+        let back = open(lemon.clone());
+        assert_eq!(back.state.session.path.as_deref(), Some(lemon.as_path()));
+        assert_eq!(note_inputs(&back.state.session, 0), Some(vec![1]));
+        assert_eq!(render(&back), before);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

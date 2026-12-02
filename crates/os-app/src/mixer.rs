@@ -247,6 +247,7 @@ pub enum MCmd {
     MemberReplaceInst(u8, usize, usize),
     ContainerList(u8),
     ContainerAudioRoute(u32, crate::container::AudioEndpoint, crate::container::AudioEndpoint, Option<u8>),
+    ContainerOutputTrack(u32, u8, Option<u32>),
     ChooseContainerAudioPort(crate::container::AudioEndpoint, bool),
     ContainerNoteRoute(u32, u32, u32, bool),
     /// A member window's Rename, color and icon..., Change color... ▸ and Random color on member `.1` (its place) of the
@@ -1535,9 +1536,12 @@ fn sidechain_items(s: &State, slot: u8) -> Vec<PItem> {
 
 fn slot_input_items(s: &State, slot: u8, bus: usize, default: &'static str, command: impl Fn(usize) -> MCmd) -> Vec<PItem> {
     let t = s.selected_mixer;
-    let now = track(&s.session, t).and_then(|m| m.slots.get(usize::from(slot))?.as_ref()).filter(|p| p.name == os_flp::wrapper::WRAPPER).map_or(0, |p| {
-        os_flp::wrapper::input_ports(&p.state).get(bus).map_or(0, |&p| p.max(0) as usize)
-    });
+    let (main, key, aux) = crate::effect_ports::slot_input_ports(&s.session.project, usize::from(t), usize::from(slot));
+    let now = match bus {
+        0 => main,
+        1 => key,
+        _ => aux.get(bus - 2).copied().unwrap_or(0),
+    };
     let mut items = vec![PItem::new(default, Cmd::Mixer(command(0))).mark(Mark::Radio(now == 0))];
     for (i, n) in inputs(&s.session, t).into_iter().enumerate() {
         if bus >= 2 && !crate::effect_ports::valid_output(&s.session.project, n, t) {
@@ -2021,6 +2025,7 @@ fn run_now(app: &mut App, c: MCmd) -> Option<String> {
             None
         }
         MCmd::ContainerAudioRoute(container, from, to, gain) => crate::container_ui::edit_audio_route(s, container, from, to, gain),
+        MCmd::ContainerOutputTrack(container, bus, track) => crate::container_ui::edit_channel_output(s, container, bus, track),
         MCmd::ChooseContainerAudioPort(port, output) => {
             use crate::container::CAct;
             app.container_act(if output { CAct::AudioSource(port) } else { CAct::AudioDestination(port) });

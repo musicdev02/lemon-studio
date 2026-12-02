@@ -27,6 +27,7 @@ pub mod plugin_palette;
 pub mod playlist;
 pub mod project_forms;
 pub mod rack;
+pub(crate) mod script_output;
 pub mod remote_box;
 pub mod export_form;
 pub mod save_form;
@@ -238,6 +239,7 @@ pub fn paint(ui: &mut Ui, s: &State, f: &FrameInfo) -> usize {
             Win::Arp => ui.part(Seg::Win(win), a, |ui| arpeggiate::paint(ui, s, f)),
             Win::PianoDlg => ui.part(Seg::Win(win), a, |ui| piano_dlg::paint(ui, s, f)),
             Win::Events => ui.part(Seg::Win(win), a, |ui| events::paint(ui, s, f)),
+            Win::ScriptOutput => ui.part(Seg::Win(win), a, |ui| script_output::paint(ui, s)),
             Win::Container => ui.part(Seg::Win(win), a, |ui| container::paint(ui, s, f)),
             Win::ControlSurface => ui.part(Seg::Win(win), a, |ui| control_surface::paint(ui, s)),
             Win::PluginPalette => ui.part(Seg::Win(win), a, |ui| plugin_palette::paint(ui, s, f)),

@@ -355,6 +355,9 @@ pub fn tick(app: &mut App) {
     }
     if let Some(parameters) = report.dialog.filter(|_| pending.operation == Operation::Inspect) {
         if !parameters.valid() { return report_failure(app, "Invalid script dialog parameters".into(), &report.output); }
+        if !report.output.trim().is_empty() {
+            app.append_script_output("Piano Roll script setup", &report.output);
+        }
         app.open_piano_tool(crate::piano_dlg::Tool::Script);
         app.state.piano_dlg.script = Some(Form { parameters, busy: false, status: report.output.trim().into(),
             context: Arc::clone(context), program, draft: None });
@@ -365,6 +368,9 @@ pub fn tick(app: &mut App) {
     if pending.operation == Operation::Preview {
         let result = preview(&mut app.state, context, &notes);
         if let Err(error) = result { return report_failure(app, error, &report.output); }
+        if !report.output.trim().is_empty() {
+            app.append_script_output("Piano Roll script preview", &report.output);
+        }
         let form = app.state.piano_dlg.script.as_mut().expect("checked");
         form.status = if report.output.trim().is_empty() { "Preview ready".into() } else { report.output.trim().into() };
         form.draft = Some((notes, report.output));
@@ -409,6 +415,7 @@ fn report(app: &mut App, result: Result<(), String>, output: &str) {
         app.say(text);
     } else {
         let content = if output.trim().is_empty() { text } else { format!("{text}\n\n{output}") };
+        app.append_script_output(title, &content);
         app.tell(kind, title, dialog::spans(&[&message_excerpt(&content)]));
     }
 }
@@ -612,6 +619,67 @@ mod tests {
 
     fn rows(app: &App) -> Vec<(Note, u32)> {
         crate::piano::notes(&app.state.session).iter().map(|note| (*note, note.id.0)).collect()
+    }
+
+    #[test]
+    fn script_output_window_keeps_diagnostics_beyond_the_dialog_excerpt() {
+        use crate::app::Action;
+        use crate::views::{menus, script_output};
+        if !have_python() { return; }
+        let mut app = App::new(None);
+        let ch = crate::piano::channel(&app.state).unwrap();
+        crate::piano::pattern_mut(&mut app.state.session).notes = vec![Note::step(ch, 0)];
+        let script = Script::new(r#"
+def apply(form):
+    for number in range(50):
+        print(f"Output line {number:02} ♫")
+"#);
+        script.choose(&mut app);
+        finish(&mut app);
+        let (_, excerpt) = app.top_message().unwrap();
+        assert!(excerpt.contains("[Output truncated]") && !excerpt.contains("Output line 49"));
+        app.state.dialogs.clear();
+        let menu = (0..).map_while(|i| menus::item_at(menus::VIEW, i).map(|item| (i, item)))
+            .find(|(_, item)| item.label == "Script output").unwrap().0;
+        app.act(Action::MenuItem(menus::VIEW, menu));
+        assert!(app.state.shown(Win::ScriptOutput));
+        let visible = script_output::rows(&app.state);
+        let newest = "Output line 49 ♫";
+        assert_eq!(app.state.script_output.page(visible).last(), Some(newest));
+
+        let mut canvas = os_ui::Canvas::new(1280, 720, 1.0).unwrap();
+        app.paint(&mut canvas, None);
+        let hit = app.hits.iter().rev().find(|h| h.action == Action::ScriptOutputText).unwrap().rect;
+        app.mouse_move(hit.cx(), hit.cy());
+        app.wheel(0.0, 32.0, false, false);
+        assert!(app.state.script_output.page(visible).any(|line| line == "Output line 00 ♫"));
+        for action in [Action::ScriptOutputLatest, Action::CloseWin(Win::ScriptOutput)] {
+            app.paint(&mut canvas, None);
+            let hit = app.hits.iter().rev().find(|h| h.action == action).unwrap().rect;
+            app.mouse_move(hit.cx(), hit.cy());
+            app.mouse_down();
+            app.mouse_up();
+        }
+        assert!(!app.state.shown(Win::ScriptOutput));
+        app.act(Action::MenuItem(menus::VIEW, menu));
+        assert_eq!(app.state.script_output.page(visible).last(), Some(newest));
+        let saved = script.0.with_extension("txt");
+        dialog::fake::answer(Some(saved.clone()));
+        app.act(Action::ScriptOutputSave);
+        let text = std::fs::read_to_string(&saved).unwrap();
+        assert!(text.contains("Output line 00 ♫") && text.contains(newest));
+        std::fs::remove_file(saved).unwrap();
+        app.paint(&mut canvas, None);
+        let clear = app.hits.iter().rev().find(|h| h.action == Action::ScriptOutputClear).unwrap().rect;
+        app.mouse_move(clear.cx(), clear.cy());
+        app.mouse_down();
+        app.mouse_up();
+        assert!(app.state.script_output.is_empty());
+
+        let failure = Script::new("def apply(form):\n    raise ValueError('Captured failure')\n");
+        failure.choose(&mut app);
+        finish(&mut app);
+        assert!(app.state.script_output.page(visible).any(|line| line.contains("Captured failure")));
     }
 
     #[test]

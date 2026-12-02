@@ -39,14 +39,14 @@ pub fn backup_candidates(dirs: &[PathBuf], name: &str) -> Vec<PathBuf> {
                 continue;
             }
             let Some(file) = e.file_name().to_str().map(str::to_string) else { continue };
-            let at = crate::backup::saved_at(&file, name, "autosaved").map(|t| (t, true))
-                .or_else(|| crate::backup::saved_at(&file, name, "overwritten").map(|t| (t, false)));
-            let Some((t, auto)) = at else { continue };
-            found.push((t, auto, e.path()));
+            let at = crate::backup::saved_order(&file, name, "autosaved").map(|(t, n)| (t, true, n))
+                .or_else(|| crate::backup::saved_order(&file, name, "overwritten").map(|(t, n)| (t, false, n)));
+            let Some(order) = at else { continue };
+            found.push((order, e.path()));
         }
     }
-    found.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
-    found.into_iter().map(|(_, _, path)| path).collect()
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.into_iter().map(|(_, path)| path).collect()
 }
 
 /// The newest named backup, without parsing its project data.

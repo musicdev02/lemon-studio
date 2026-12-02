@@ -378,14 +378,15 @@ impl Chain {
         }
     }
 
-    fn run(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], mut key: Option<EffectInput<'_>>, outputs: &mut [f32]) {
+    fn run(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], inputs: &[Option<EffectInput<'_>>], outputs: &mut [f32]) {
         self.apply_macro_pending();
         self.events.flush_releases(&self.members);
         outputs.fill(0.0);
         if let Some(graph) = self.graph.as_mut() {
-            return graph.run(&mut self.members, &mut self.dry, &mut self.events, rate, left, right, key, outputs);
+            return graph.run(&mut self.members, &mut self.dry, &mut self.events, rate, left, right, inputs, outputs);
         }
         let auto = auto_bypass::enabled();
+        let mut key = inputs.first().copied().flatten();
         for member in &mut self.members {
             // The sidechain input is the first effect's, run or not.
             let k = if matches!(member.node, Node::Fx(_)) { key.take() } else { None };
@@ -532,11 +533,15 @@ pub fn serial_audio_routes(ids: impl IntoIterator<Item = u32>) -> Vec<AudioRoute
 
 impl HostedEffect for Chain {
     fn process_fx(&mut self, rate: u32, left: &mut [f32], right: &mut [f32]) {
-        self.run(rate, left, right, None, &mut []);
+        self.run(rate, left, right, &[], &mut []);
     }
 
     fn process_fx_keyed(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], key: (&[f32], &[f32])) {
-        self.run(rate, left, right, Some(key), &mut []);
+        self.run(rate, left, right, &[Some(key)], &mut []);
+    }
+
+    fn key_from_main_fx(&self) -> bool {
+        self.graph.as_ref().is_none_or(|graph| !graph.has_explicit_key())
     }
 
     fn extra_outputs_fx(&self) -> usize {
@@ -544,7 +549,11 @@ impl HostedEffect for Chain {
     }
 
     fn process_fx_extra(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], key: Option<EffectInput<'_>>, extra: &mut [f32]) -> bool {
-        self.run(rate, left, right, key, extra);
+        self.process_fx_buses(rate, left, right, &[key], extra)
+    }
+
+    fn process_fx_buses(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], inputs: &[Option<EffectInput<'_>>], extra: &mut [f32]) -> bool {
+        self.run(rate, left, right, inputs, extra);
         true
     }
 
@@ -650,7 +659,7 @@ impl Instrument for Chain {
     fn process_extra(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], extra: &mut [f32]) {
         left.fill(0.0);
         right.fill(0.0);
-        self.run(rate, left, right, None, extra);
+        self.run(rate, left, right, &[], extra);
         self.sounding = left.iter().chain(right.iter()).chain(extra.iter()).any(|x| x.abs() > QUIET);
     }
 
@@ -969,6 +978,51 @@ mod tests {
         assert_eq!(c.extra_outputs_fx(), 0);
         c.process_fx_extra(48_000, &mut l, &mut r, None, &mut outputs);
         assert_eq!(outputs, [0.0; 36]);
+    }
+
+    #[test]
+    fn container_input_pairs_are_independent_of_the_legacy_key() {
+        use AudioEndpoint::{Input, InputAux, Member as Port, Output, OutputAux};
+
+        struct KeyMix;
+        impl HostedEffect for KeyMix {
+            fn process_fx(&mut self, _: u32, _: &mut [f32], _: &mut [f32]) {}
+            fn process_fx_keyed(&mut self, _: u32, left: &mut [f32], right: &mut [f32], (key_l, key_r): EffectInput<'_>) {
+                for (out, key) in left.iter_mut().zip(key_l).chain(right.iter_mut().zip(key_r)) {
+                    *out += *key;
+                }
+            }
+        }
+
+        let mut c = Chain::new(vec![Member::new(1, Arc::new(Mutex::new(KeyMix)), 1.0, 0.0)]);
+        let cable = |from, to| AudioRoute { from, to, gain: 1.0 };
+        let base = [cable(Input, Port(1)), cable(Port(1), Output)];
+        let routes = [
+            base[0],
+            base[1],
+            cable(InputAux(0), Output),
+            cable(InputAux(2), OutputAux(2)),
+        ];
+        let inputs: [_; 3] = [Some((&[0.25; 4][..], &[-0.25; 4][..])), None,
+            Some((&[0.5; 4][..], &[0.125; 4][..]))];
+        let process = |chain: &mut Chain, inputs: &[Option<EffectInput<'_>>]| {
+            let (mut left, mut right, mut extra) = ([0.125; 4], [0.5; 4], [9.0; 24]);
+            assert!(chain.process_fx_buses(48_000, &mut left, &mut right, inputs, &mut extra));
+            (left, right, extra)
+        };
+        c.set_audio_routes(Some(&routes)).unwrap();
+        let (left, right, extra) = process(&mut c, &inputs);
+        // The explicit first key cable is heard once, not also forwarded to the first member.
+        assert_eq!((left, right), ([0.375; 4], [0.25; 4]));
+        assert_eq!(&extra[..16], &[0.0; 16]);
+        assert_eq!(&extra[16..20], &[0.5; 4]);
+        assert_eq!(&extra[20..], &[0.125; 4]);
+        assert_eq!(process(&mut c, &inputs[..1]).2, [0.0; 24], "disconnected input does not retain audio");
+        assert!(c.set_audio_routes(Some(&[cable(Input, InputAux(2))])).is_err());
+        assert!(c.set_audio_routes(Some(&[cable(InputAux(u8::MAX), Output)])).is_err());
+        c.set_audio_routes(Some(&[base[0], base[1], routes[3]])).unwrap();
+        let (left, right, _) = process(&mut c, &inputs);
+        assert_eq!((left, right), ([0.375; 4], [0.25; 4]), "an unrelated auxiliary cable keeps legacy first-key routing");
     }
 
     #[test]

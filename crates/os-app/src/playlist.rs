@@ -745,7 +745,7 @@ impl PointValueEdit {
 
     fn text(self) -> String {
         match self.unit {
-            PointUnit::Bpm => format!("{:.3} BPM", auto_tempo(self.shown)),
+            PointUnit::Bpm(range) => format!("{:.3} BPM", f64::from(range.value_at(self.shown)) / 1000.0),
             PointUnit::Pitch { min, max } => format!("{:+.0} cents", min + ((max - min) * self.shown).round_ties_even()),
             PointUnit::Normalized => format!("{:.1}%", self.shown * 100.0),
         }
@@ -764,7 +764,7 @@ impl PointValueEdit {
         }
         let value = parse_point_value(self.unit, text).ok_or(match self.unit {
             PointUnit::Normalized => "Enter a percentage or a normalized value",
-            PointUnit::Bpm => "Enter BPM or a percentage",
+            PointUnit::Bpm(_) => "Enter BPM or a percentage",
             PointUnit::Pitch { .. } => "Enter cents, semitones, or a percentage",
         })?;
         if value != auto.points[i].value {
@@ -786,6 +786,7 @@ pub enum EditTarget {
     /// Add two...: the base name of the markers at the time selection's start and end (§7a).
     MarkerTwo(u32, u32),
     InternalMapping(u32),
+    AutomationTempoRange(u32),
     PointValue(PointValueEdit),
     ClipHandleValue(u32, Handle),
     PatternName(u16),
@@ -2185,6 +2186,18 @@ pub fn create_automation(s: &mut State, tgt: u32, name: &str, value: f64) -> u16
 /// source, as ADD > Automation clip makes one; the control's events leave the selected pattern. One undo step.
 /// Returns its rack row.
 pub fn automation_channel(s: &mut State, target: u32, name: &str, points: Vec<os_model::AutoPoint>) -> usize {
+    match converted_automation_channel(s, target, name, points, os_model::TempoRange::LEGACY) {
+        Ok(row) => row,
+        Err(error) => {
+            s.message = Some(error);
+            0
+        }
+    }
+}
+
+pub(crate) fn converted_automation_channel(
+    s: &mut State, target: u32, name: &str, points: Vec<os_model::AutoPoint>, range: os_model::TempoRange,
+) -> Result<usize, String> {
     crate::control_ui::settle_ids(s);
     crate::follow::keep_rack_view(s);
     let name = unique_channel_name(&s.session, name);
@@ -2193,10 +2206,14 @@ pub fn automation_channel(s: &mut State, target: u32, name: &str, points: Vec<os
     let points = points.iter().map(crate::control::command::PointIn::of).collect();
     let first = vec![Command::AddChannel { name: Some(name), plugin: None, sample: None, track: None, kind: Some("automation".into()), color, target: Some(target), points, children: Vec::new() }];
     let n = s.pattern();
-    let made = crate::control_ui::command_then(s, crate::events::TURN_INTO_CLIP, first, |s, r| {
-        let id = r.first().and_then(|v| v["channel"].as_u64()).map(|id| id as u32);
-        let Some(row) = s.session.project.channels.iter().position(|c| Some(c.id.0) == id) else { return Vec::new() };
+    crate::control_ui::command_then(s, crate::events::TURN_INTO_CLIP, first, |s, r| {
+        let Some(id) = r.first().and_then(|v| v["channel"].as_u64()).map(|id| id as u32) else { return Vec::new() };
+        let Some(row) = s.session.project.channels.iter().position(|c| c.id.0 == id) else { return Vec::new() };
         let mut v: Vec<Command> = crate::rack::join_group_cmd(s, row, "Automation").into_iter().collect();
+        if range != os_model::TempoRange::LEGACY {
+            let (min, max) = range.bounds();
+            v.push(Command::SetAutomationTempoRange { channel: id, min, max });
+        }
         // The control's events leave the pattern: the clip drives it now.
         if let Some(p) = s.session.project.pattern(n).filter(|p| p.controls.iter().any(|c| os_model::target::same(c.kind, target))) {
             let kept = p.controls.iter().filter(|c| !os_model::target::same(c.kind, target));
@@ -2204,13 +2221,10 @@ pub fn automation_channel(s: &mut State, target: u32, name: &str, points: Vec<os
             v.push(Command::SetControls { pattern: p.id.0, controls });
         }
         v
-    });
-    if let Err(e) = made {
-        s.message = Some(e);
-    }
+    })?;
     s.playlist.source = Some(ClipSource::Channel(index));
     s.playlist.picker = PickKind::Automation;
-    s.session.project.channels.iter().position(|c| c.index == index).unwrap_or(0)
+    s.session.project.channels.iter().position(|c| c.index == index).ok_or_else(|| "Could not find the new automation clip".into())
 }
 
 /// Where a new automation clip goes without a time selection (spec: ui/settings-choices.md "Miscellaneous: seven
@@ -2326,22 +2340,16 @@ pub fn value_at_y(body: Rect, y: f32) -> f64 {
     f64::from(((body.bottom() - 2.0 - y) / (body.h - 4.0).max(1.0)).clamp(0.0, 1.0))
 }
 
-/// The tempo an automation value stands for: `(10000 + Round(single(v) * 512000)) / 1000` BPM, 10 to 522 (spec:
-/// audio/timing.md "Tempo that changes").
-pub fn auto_tempo(v: f64) -> f64 {
-    (10000.0 + (f64::from(v as f32) * 512000.0).round_ties_even()) / 1000.0
-}
-
 /// The text shown for an automation value: the target's own unit where known (spec: audio/voice-levels.md "Values
 /// from automation").
 pub fn value_text(s: &State, ch: u16, v: f64) -> String {
-    let auto = s.session.project.automation(ch);
-    if auto.is_some_and(|a| a.targets.len() > 1 && point_unit(a) == PointUnit::Normalized) {
+    let Some(auto) = s.session.project.automation(ch) else { return format!("{:.0}%", v * 100.0) };
+    if auto.targets.len() > 1 && point_unit(auto) == PointUnit::Normalized {
         return format!("{:.0}%", v * 100.0);
     }
-    let tgt = auto.and_then(|a| a.target()).map(target::decode);
+    let tgt = auto.target().map(target::decode);
     match tgt {
-        Some(target::Target::Tempo) => format!("{:.3} BPM", auto_tempo(v)),
+        Some(target::Target::Tempo) => format!("{:.3} BPM", f64::from(auto.tempo_range.value_at(v)) / 1000.0),
         Some(target::Target::ChannelPan(_) | target::Target::MixerPan(_)) => crate::knobs::pan_text(((v - 0.5) * 2.0) as f32),
         Some(target::Target::ChannelPitch(_)) => format!("{:+} cents", os_engine::laws::auto_pitch_cents(v)),
         Some(target::Target::MainVolume | target::Target::MixerVolume(_) | target::Target::MixerSend(..)) => crate::views::mixer::fader_db_text(v),
@@ -4041,6 +4049,7 @@ pub fn start_edit(s: &mut State, target: EditTarget, at: (f32, f32)) {
         EditTarget::MarkerName(i) => markers(&s.session).get(i).map(|m| m.name.clone()).unwrap_or_default(),
         EditTarget::NewMarker(_) | EditTarget::MarkerBase(_) | EditTarget::MarkerTwo(..) => String::new(),
         EditTarget::InternalMapping(target) => crate::automation_ui::mapping_text(s, target),
+        EditTarget::AutomationTempoRange(owner) => crate::automation_ui::tempo_range_text(s, owner),
         EditTarget::PointValue(point) => point.text(),
         EditTarget::PatternName(n) => source_name(&s.session, ClipSource::Pattern(n)),
         EditTarget::MixerName(n) => crate::edit::mixer::name(&s.session, n),
@@ -4102,7 +4111,7 @@ pub fn commit_edit(s: &mut State) {
             return;
         }
     }
-    if !matches!(e.target, EditTarget::NoteProperty(_) | EditTarget::ScriptNumber(_) | EditTarget::InternalMapping(_) | EditTarget::PointValue(_)) {
+    if !matches!(e.target, EditTarget::NoteProperty(_) | EditTarget::ScriptNumber(_) | EditTarget::InternalMapping(_) | EditTarget::PointValue(_) | EditTarget::AutomationTempoRange(_)) {
         snapshot(&mut s.session);
     }
     let text = e.text.trim().to_string();
@@ -4156,6 +4165,9 @@ pub fn commit_edit(s: &mut State) {
         }
         EditTarget::InternalMapping(target) => {
             s.message = crate::automation_ui::set_mapping(s, target, Some(e.text), None);
+        }
+        EditTarget::AutomationTempoRange(owner) => {
+            s.message = crate::automation_ui::set_tempo_range(s, owner, &text).err();
         }
         EditTarget::PointValue(point) => {
             if let Err(error) = point.accept(s, &text) {
@@ -5761,7 +5773,7 @@ pub fn key(app: &mut App, key: &crate::keys::Key, ctrl: bool, alt: bool) -> bool
                 }
                 e.text.push_str(if let Key::Character(c) = key { c } else { " " });
             }
-            Key::Character(c) if c.eq_ignore_ascii_case("a") && matches!(e.target, EditTarget::TypeIn(..) | EditTarget::InternalMapping(_) | EditTarget::PointValue(_)) => e.sel = !e.text.is_empty(),
+            Key::Character(c) if c.eq_ignore_ascii_case("a") && matches!(e.target, EditTarget::TypeIn(..) | EditTarget::InternalMapping(_) | EditTarget::PointValue(_) | EditTarget::AutomationTempoRange(_)) => e.sel = !e.text.is_empty(),
             _ => {}
         }
         app.invalidate();
@@ -7599,6 +7611,102 @@ mod tests {
             assert_eq!(app.state.session.project.automation(ch).unwrap().points, points);
             assert_eq!(render(&app.state), before);
         }
+    }
+
+    #[test]
+    fn tempo_range_entry_edits_only_its_source_and_composes_with_min_max_and_lfo() {
+        use crate::app::Action;
+        use crate::keys::{Key, NamedKey};
+        use crate::knobs::{KnobId, LfoKnob};
+        use crate::typein::Target;
+        use os_model::TempoRange;
+
+        let mut app = app();
+        let flat = || vec![AutoPoint::new(0.0, 0.25), AutoPoint::new(1.0, 0.25)];
+        let wide_row = automation_channel(&mut app.state, target::TEMPO, "Wide Tempo", flat());
+        let legacy_row = automation_channel(&mut app.state, target::TEMPO, "Legacy Tempo", flat());
+        let wide = app.state.session.project.channels[wide_row].index;
+        let legacy = app.state.session.project.channels[legacy_row].index;
+        arr_mut(&mut app.state.session).clips.extend([
+            Clip::new(0, 96, 0, ClipSource::Channel(wide)),
+            Clip::new(96, 96, 0, ClipSource::Channel(legacy)),
+        ]);
+        let project = |app: &App| crate::rack::play_project(&app.state);
+        let playing = |p: &os_model::Project| os_engine::Engine::new(p, &mut os_engine::SampleLibrary::default(), 48_000, os_engine::PlayMode::Song);
+        let next = |e: &mut os_engine::Engine| {
+            let length = e.next_tick().unwrap().4;
+            (e.tempo(), length)
+        };
+        let mut sent = project(&app);
+        let mut live = playing(&sent);
+        assert_eq!(next(&mut live).0, 138.0);
+
+        let enter = |app: &mut App, text: &str| {
+            app.act(Action::AutomationTargets(wide));
+            let popup = app.state.playlist.popup.as_ref().unwrap();
+            let at = popup.items.iter().position(|item| item.label == "Tempo range (BPM)...").unwrap();
+            app.act(Action::PlPopup(at));
+            let edit = app.state.playlist.edit.as_ref().unwrap();
+            assert!(edit.sel && matches!(edit.target, EditTarget::AutomationTempoRange(_)));
+            for c in text.chars() {
+                app.key(&Key::Character(c.to_string()), false, false);
+            }
+            app.key(&Key::Named(NamedKey::Enter), false, false);
+        };
+        let send = |sent: &mut os_model::Project, live: &mut os_engine::Engine, app: &App| {
+            for edit in os_engine::live_edits(sent, &project(app)).expect("Tempo bounds should update without rebuilding") {
+                live.apply_edit(edit);
+            }
+        };
+        let steps = app.state.session.history.at();
+        enter(&mut app, "810..10");
+        assert!(app.state.message.as_deref().is_some_and(|m| m.contains("increasing positive BPM")));
+        assert_eq!(app.state.session.history.at(), steps);
+        enter(&mut app, "10..810");
+        assert_eq!(app.state.session.history.at(), steps + 1);
+        send(&mut sent, &mut live, &app);
+        assert_eq!(next(&mut live).0, 210.0);
+        assert!((142..=143).contains(&next(&mut live).1));
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Automation clip Tempo range"));
+        send(&mut sent, &mut live, &app);
+        assert_eq!(next(&mut live).0, 138.0);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some("Automation clip Tempo range"));
+        send(&mut sent, &mut live, &app);
+        assert_eq!(next(&mut live).0, 210.0);
+        assert_eq!(app.state.session.project.automation(legacy).unwrap().tempo_range, TempoRange::LEGACY);
+
+        for row in [wide_row, legacy_row] {
+            for (knob, value) in [
+                (KnobId::ChanPan(row), 0.75), (KnobId::ChanVol(row), 0.25),
+                (KnobId::AutoLfo(row, LfoKnob::On), 1.0), (KnobId::AutoLfo(row, LfoKnob::Mode), 1.0),
+            ] {
+                crate::typein_ui::set_value(&mut app.state, Target::Knob(knob), value);
+            }
+        }
+        let measure = |p: &os_model::Project| {
+            let mut engine = playing(p);
+            (0..192).map(|_| next(&mut engine)).collect::<Vec<_>>()
+        };
+        let edited = project(&app);
+        let rendered = measure(&edited);
+        let wide_range = TempoRange::new(10_000, 810_000).unwrap();
+        assert_eq!(edited.automation(wide).unwrap().tempo_range, wide_range);
+        let lfo = &edited.automation(wide).unwrap().lfo;
+        assert!(lfo.on() && lfo.adds());
+        let out = os_model::clip_lfo::ClipOut::new(lfo, 0.5, 0.25, 96);
+        for tick in [1, 16, 47, 80] {
+            let raw = os_model::clip_lfo::handed_on(out.out(0.25, tick as u64 + 1, 1.0));
+            let level = raw as f64 / 1_073_741_824.0;
+            for (at, range) in [(tick, wide_range), (96 + tick, TempoRange::LEGACY)] {
+                assert_eq!(rendered[at].0, f64::from(range.value_at(level)) / 1000.0);
+            }
+        }
+        assert_ne!(rendered[16].0, rendered[47].0);
+        let path = std::env::temp_dir().join(format!("lemon-tempo-range-editor-{}.lemon", std::process::id()));
+        assert!(app.save_to_result(path.clone()));
+        app.open(path.clone());
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(measure(&project(&app)), rendered);
     }
 
     #[test]

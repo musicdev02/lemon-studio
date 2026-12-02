@@ -30,9 +30,17 @@ pub struct Backup {
     /// The running interval (None: Never) and when it ends.
     every: Option<Duration>,
     due: Option<Instant>,
-    /// The project and tempo of the last backup.
-    last: Option<(Option<PathBuf>, Project, f64)>,
+    /// This session's last backup and the project and tempo it holds.
+    last: Option<LastBackup>,
     recovery: recovery::Journal,
+}
+
+#[derive(Debug)]
+struct LastBackup {
+    source: Option<PathBuf>,
+    target: PathBuf,
+    project: Project,
+    tempo: f64,
 }
 
 impl Backup {
@@ -103,14 +111,27 @@ pub fn autosaved_at(file: &str, name: &str) -> Option<(u32, u32, u32, u32, u32)>
 /// When backup `file` of `name` was written, if it is one of kind `what` ("autosaved" or "overwritten"): (year,
 /// month, day, hour, minute).
 pub fn saved_at(file: &str, name: &str, what: &str) -> Option<(u32, u32, u32, u32, u32)> {
+    saved_order(file, name, what).map(|(minute, _)| minute)
+}
+
+type BackupMinute = (u32, u32, u32, u32, u32);
+
+/// Backups written in the same minute have a numbered suffix, with the first copy unnumbered.
+pub(crate) fn saved_order(file: &str, name: &str, what: &str) -> Option<(BackupMinute, u32)> {
     // Older backups are FLPs.
     let rest = file.strip_prefix(name)?.strip_prefix(" (")?.strip_prefix(what)?.strip_prefix(" on ")?;
     let rest = rest.strip_suffix(").lemon").or_else(|| rest.strip_suffix(").flp"))?;
     let (date, time) = rest.split_once(" at ")?;
+    let (time, sequence) = match time.split_once('+') {
+        Some((time, sequence)) if what == "autosaved" && file.ends_with(".lemon")
+            && sequence.bytes().all(|byte| byte.is_ascii_digit()) => (time, sequence.parse().ok()?),
+        Some(_) => return None,
+        None => (time, 0),
+    };
     let mut d = date.split('-').map(str::parse::<u32>);
     let (Some(Ok(m)), Some(Ok(day)), Some(Ok(y)), None) = (d.next(), d.next(), d.next(), d.next()) else { return None };
     let (h, min) = time.split_once('h')?;
-    Some((y, m, day, h.parse().ok()?, min.parse().ok()?))
+    Some(((y, m, day, h.parse().ok()?, min.parse().ok()?), sequence))
 }
 
 /// Deletes the oldest autosaves of `name` in `dir` beyond `max` (by the time in their names). Other projects' backups
@@ -120,7 +141,7 @@ pub fn prune(dir: &Path, name: &str, max: usize) {
     let mut found: Vec<_> = entries
         .flatten()
         .filter_map(|e| {
-            let at = autosaved_at(e.file_name().to_str()?, name)?;
+            let at = saved_order(e.file_name().to_str()?, name, "autosaved")?;
             Some((at, e.path()))
         })
         .collect();
@@ -169,27 +190,73 @@ pub fn changed_since(ses: &crate::session::Session, unsaved: bool) -> bool {
 
 /// Compares the project that will be backed up, which can omit an interface's audible preview.
 pub fn changed_since_project(ses: &crate::session::Session, unsaved: bool, project: &Project) -> bool {
-    unsaved && ses.backup.last.as_ref().is_none_or(|(path, p, t)| path != &ses.path || p != project || *t != ses.tempo())
+    unsaved && ses.backup.last.as_ref().is_none_or(|last| {
+        last.source != ses.path || &last.project != project || last.tempo != ses.tempo()
+    })
 }
 
 /// Where a backup named for local time `t` goes (`place`).
 pub enum Place {
     /// Write it there; the project and tempo it backs up.
-    Write(PathBuf, (Project, f64)),
-    /// One was written there in the same minute already: not overwritten.
+    Write(BackupTarget, (Project, f64)),
+    /// This session already wrote its copy for this minute.
     Done(PathBuf),
+}
+
+pub struct BackupTarget {
+    dir: PathBuf,
+    title: String,
+    time: NaiveDateTime,
+}
+
+impl BackupTarget {
+    /// Publishes a new copy using an exclusive writer. A concurrent claim advances to the next number.
+    pub fn publish(self, mut write: impl FnMut(PathBuf) -> Option<Result<(), String>>) -> Option<Result<PathBuf, String>> {
+        let stamp = stamp(self.time);
+        let prefix = format!("{} (autosaved on {stamp}", self.title);
+        let end = format!(").{}", crate::project_files::EXT);
+        let entries = match std::fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(error) => return Some(Err(format!("{}: {error}", self.dir.display()))),
+        };
+        // Retention may have removed the unnumbered copy while leaving a newer copy for this minute.
+        let previous = entries.flatten().filter_map(|entry| {
+            let name = entry.file_name();
+            let number = name.to_str()?.strip_prefix(&prefix)?.strip_suffix(&end)?;
+            if number.is_empty() { Some(0) } else { number.strip_prefix('+')?.parse::<u32>().ok() }
+        }).max();
+        let Some(first) = previous.map_or(Some(0), |number| number.checked_add(1)) else {
+            return Some(Err("no free autosave name".into()));
+        };
+        for number in first..=u32::MAX {
+            let suffix = if number == 0 { String::new() } else { format!("+{number}") };
+            let target = self.dir.join(format!("{prefix}{suffix}{end}"));
+            if target.symlink_metadata().is_ok() {
+                continue;
+            }
+            match write(target.clone())? {
+                Ok(()) => return Some(Ok(target)),
+                Err(_) if target.symlink_metadata().is_ok() => continue,
+                Err(error) => return Some(Err(error)),
+            }
+        }
+        Some(Err("no free autosave name".into()))
+    }
 }
 
 /// Where the backup named for local time `t` goes, its folder made.
 pub fn place(ses: &crate::session::Session, t: NaiveDateTime) -> Result<Place, String> {
     let dir = snapshot_folder(ses).ok_or_else(|| "no user folder".to_string())?;
     let name = project_name(ses.path.as_deref());
-    let target = dir.join(file_name(&name, "autosaved", t));
-    if target.exists() {
-        return Ok(Place::Done(target));
+    if let Some(last) = &ses.backup.last
+        && last.source == ses.path && last.target.parent() == Some(dir.as_path()) && last.target.is_file()
+        && last.target.file_name().and_then(|n| autosaved_at(n.to_str()?, &name))
+            == autosaved_at(&file_name(&name, "autosaved", t), &name)
+    {
+        return Ok(Place::Done(last.target.clone()));
     }
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    Ok(Place::Write(target, (ses.project.clone(), ses.tempo())))
+    Ok(Place::Write(BackupTarget { dir, title: name, time: t }, (ses.project.clone(), ses.tempo())))
 }
 
 /// The current project's backup namespace. Unsaved sessions use their own namespace.
@@ -204,7 +271,7 @@ pub fn snapshot_folder(ses: &crate::session::Session) -> Option<PathBuf> {
 
 /// A backup of `snap` was written to `target`: it is the last one, and the oldest autosaves beyond Maximum go.
 pub fn wrote(ses: &mut crate::session::Session, target: &Path, snap: (Project, f64)) -> std::io::Result<()> {
-    ses.backup.last = Some((ses.path.clone(), snap.0, snap.1));
+    ses.backup.last = Some(LastBackup { source: ses.path.clone(), target: target.to_path_buf(), project: snap.0, tempo: snap.1 });
     let recovery = ses.backup.recovery.write(ses.path.as_deref(), target);
     if recovery.is_ok() && let Some(dir) = target.parent() {
         prune(dir, &project_name(ses.path.as_deref()), usize::from(ses.settings.number(&prefs::BACKUP_MAXIMUM)));
@@ -228,13 +295,14 @@ pub fn tick_headless(ses: &mut crate::session::Session, now: Instant) -> Option<
     }
     if changed_since(ses, crate::project_io::unsaved(ses, &crate::lemon_state::Looks::none())) {
         match place(ses, chrono::Local::now().naive_local()) {
-            Ok(Place::Write(target, snap)) => match crate::project_io::copy(ses, &target) {
-                Ok(()) => {
+            Ok(Place::Write(target, snap)) => match target.publish(|path| Some(crate::project_io::copy(ses, &path))) {
+                Some(Ok(target)) => {
                     if let Err(e) = wrote(ses, &target, snap) {
                         failed = Some(recovery_error(&e));
                     }
                 }
-                Err(e) => failed = Some(format!("Backup failed: {e}")),
+                Some(Err(e)) => failed = Some(format!("Backup failed: {e}")),
+                None => return None,
             },
             Ok(Place::Done(_)) => {}
             Err(e) => failed = Some(format!("Backup failed: {e}")),

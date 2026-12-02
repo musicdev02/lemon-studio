@@ -44,6 +44,11 @@ impl<T: Copy + Default> Ring<T> {
         self.head.load(Ordering::Relaxed)
     }
 
+    /// The total items drained. Consumer only.
+    pub(crate) fn consumed(&self) -> usize {
+        self.tail.load(Ordering::Relaxed)
+    }
+
     /// Pushes `n` items, the `k`-th being `at(k)`, as far as there is room; returns how many went in. Producer only.
     pub(crate) fn push_with(&self, n: usize, mut at: impl FnMut(usize) -> T) -> usize {
         let head = self.head.load(Ordering::Relaxed);
@@ -87,9 +92,65 @@ impl<T: Copy + Default> Ring<T> {
     }
 }
 
+/// Gaps in a single PCM stream. The producer publishes each marker before its following samples.
+pub(crate) struct CaptureLoss {
+    gaps: Ring<CaptureGap>,
+    pending: AtomicU64,
+    count: AtomicU64,
+}
+
+impl CaptureLoss {
+    pub(crate) fn new() -> Self {
+        Self { gaps: Ring::new(1024), pending: AtomicU64::new(0), count: AtomicU64::new(0) }
+    }
+
+    fn clear(&self) {
+        self.gaps.clear();
+        self.pending.store(0, Ordering::Relaxed);
+        self.count.store(0, Ordering::Relaxed);
+    }
+
+    pub(crate) fn count(&self) -> u64 {
+        self.count.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn record(&self, frames: u64) {
+        self.count.fetch_add(frames, Ordering::Relaxed);
+        self.pending.fetch_add(frames, Ordering::Relaxed);
+    }
+
+    pub(crate) fn before_audio(&self, accepted: u64) -> bool {
+        let pending = self.pending.load(Ordering::Relaxed);
+        if pending == 0 {
+            return true;
+        }
+        // If the ring cannot publish the marker yet, the producer extends the outstanding gap.
+        if self.gaps.push_with(1, |_| CaptureGap { before: accepted, frames: pending }) == 0 {
+            return false;
+        }
+        self.pending.store(0, Ordering::Relaxed);
+        true
+    }
+
+    pub(crate) fn drain(&self, accepted: u64, gaps: &mut Vec<CaptureGap>, finished: bool) {
+        while let Some(gap) = self.gaps.pop_if(|gap| gap.before <= accepted) {
+            gaps.push(gap);
+        }
+        if finished {
+            let pending = self.pending.swap(0, Ordering::Relaxed);
+            if pending != 0 {
+                gaps.push(CaptureGap { before: accepted, frames: pending });
+            }
+        }
+    }
+}
+
 /// The capture the device's callbacks feed: whether a recording is on, which inputs it takes, and what came in.
 pub struct Capture {
     ring: Ring,
+    /// Accepted sample counter at the beginning of the current generation.
+    origin: AtomicUsize,
+    loss: CaptureLoss,
     /// Serializes consumer-side operations (`drain` and `start`'s `clear`) so `start` never mutates `tail` while a
     /// `Recorder` thread is inside `pop_into`. Never taken on the audio callback (`push`).
     consumer: Mutex<()>,
@@ -101,7 +162,6 @@ pub struct Capture {
     stereo: AtomicBool,
     /// Stereo frames that came in since `start` (the ones the ring had no room for included), and those lost.
     frames: AtomicU64,
-    dropped: AtomicU64,
 }
 
 /// About 20 s of stereo at 48 kHz: the writer drains it every few milliseconds.
@@ -110,30 +170,36 @@ const RING: usize = 1 << 21;
 /// The one capture.
 pub fn capture() -> &'static Capture {
     static C: OnceLock<Capture> = OnceLock::new();
-    C.get_or_init(|| Capture {
-        ring: Ring::new(RING),
-        consumer: Mutex::new(()),
-        on: AtomicBool::new(false),
-        writing: AtomicBool::new(false),
-        generation: AtomicU64::new(0),
-        first: AtomicU32::new(0),
-        stereo: AtomicBool::new(true),
-        frames: AtomicU64::new(0),
-        dropped: AtomicU64::new(0),
-    })
+    C.get_or_init(|| Capture::new(RING))
 }
 
 impl Capture {
+    fn new(capacity: usize) -> Self {
+        Self {
+            ring: Ring::new(capacity),
+            origin: AtomicUsize::new(0),
+            loss: CaptureLoss::new(),
+            consumer: Mutex::new(()),
+            on: AtomicBool::new(false),
+            writing: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
+            first: AtomicU32::new(0),
+            stereo: AtomicBool::new(true),
+            frames: AtomicU64::new(0),
+        }
+    }
+
     /// Starts taking inputs `first` (and `first + 1` when `stereo`) from the next block.
     pub fn start(&self, first: u16, stereo: bool) {
         self.stop();
         let _consumer = self.consumer.lock().unwrap_or_else(|e| e.into_inner());
         self.wait_for_writer();
         self.ring.clear();
+        self.origin.store(self.ring.written(), Ordering::Relaxed);
+        self.loss.clear();
         self.first.store(u32::from(first), Ordering::Relaxed);
         self.stereo.store(stereo, Ordering::Relaxed);
         self.frames.store(0, Ordering::Relaxed);
-        self.dropped.store(0, Ordering::Relaxed);
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.on.store(true, Ordering::Release);
     }
@@ -157,7 +223,7 @@ impl Capture {
     }
 
     pub fn dropped(&self) -> u64 {
-        self.dropped.load(Ordering::Relaxed)
+        self.loss.count()
     }
 
     /// A callback's block of `frames` frames: `at(channel, frame)` is an input's sample. Pushes the chosen inputs as
@@ -170,30 +236,40 @@ impl Capture {
         if self.on.load(Ordering::SeqCst) && self.generation.load(Ordering::SeqCst) == generation {
             let (first, stereo) = self.source();
             let second = if stereo { first + 1 } else { first };
-            let went = self.ring.push_with(2 * frames, |k| at(if k % 2 == 0 { first } else { second }, k / 2));
-            self.dropped.fetch_add(((2 * frames - went) / 2) as u64, Ordering::Relaxed);
+            let accepted = (self.ring.written() - self.origin.load(Ordering::Relaxed)) / 2;
+            let went = if self.loss.before_audio(accepted as u64) {
+                self.ring.push_with(2 * frames, |k| at(if k % 2 == 0 { first } else { second }, k / 2))
+            } else {
+                0
+            };
+            if went < 2 * frames {
+                self.loss.record(((2 * frames - went) / 2) as u64);
+            }
             self.frames.fetch_add(frames as u64, Ordering::AcqRel);
         }
         self.writing.store(false, Ordering::SeqCst);
     }
 
-    fn drain(&self, generation: u64, out: &mut Vec<f32>) {
+    fn drain(&self, generation: u64, out: &mut Vec<f32>, gaps: &mut Vec<CaptureGap>, last: bool) {
         let _consumer = self.consumer.lock().unwrap_or_else(|e| e.into_inner());
         if self.generation.load(Ordering::SeqCst) != generation {
             return;
         }
-        if !self.on.load(Ordering::SeqCst) {
+        let stopped = !self.on.load(Ordering::SeqCst);
+        if stopped {
             self.wait_for_writer();
         }
         self.ring.pop_into(out);
+        let accepted = (self.ring.consumed() - self.origin.load(Ordering::Relaxed)) / 2;
+        self.loss.drain(accepted as u64, gaps, stopped && last);
     }
 
     /// Close the input and hand its unread frames to its own writer before a new take can use the ring.
-    pub(crate) fn finish(&self) -> Vec<f32> {
+    pub(crate) fn finish(&self) -> InputTail {
         self.stop();
-        let mut frames = Vec::new();
-        self.drain(self.generation.load(Ordering::SeqCst), &mut frames);
-        frames
+        let mut tail = InputTail::default();
+        self.drain(self.generation.load(Ordering::SeqCst), &mut tail.samples, &mut tail.gaps, true);
+        tail
     }
 
     fn wait_for_writer(&self) {
@@ -391,8 +467,10 @@ impl PunchRanges {
         if next == 0 { Some(0) } else { self.0[next - 1].1 }
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+    /// The first tick, a change of punch state, or a discontinuity in a recorded section starts a new file.
+    pub fn starts_take(&self, previous: Option<u64>, tick: u64, region: Option<u32>, looping: bool) -> bool {
+        previous.is_none_or(|last| self.at(last) != region
+            || region.is_some() && (tick > last.saturating_add(1) || (looping && tick <= last)))
     }
 }
 
@@ -413,17 +491,31 @@ impl Default for TakeStart {
     }
 }
 
+/// Missing PCM before an accepted frame number in one recorder's stream.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CaptureGap {
+    pub before: u64,
+    pub frames: u64,
+}
+
 pub(crate) struct RecordedTake {
     pub path: PathBuf,
     pub frames: u64,
+    pub lost_frames: u64,
     pub tick: Option<u64>,
     pub region: u32,
     pub timeline_ticks: Option<u32>,
 }
 
 #[derive(Default)]
+pub(crate) struct InputTail {
+    samples: Vec<f32>,
+    gaps: Vec<CaptureGap>,
+}
+
+#[derive(Default)]
 struct InputEnd {
-    tail: Vec<f32>,
+    tail: InputTail,
     starts: Vec<TakeStart>,
     timeline_end: Option<u64>,
 }
@@ -448,8 +540,8 @@ impl Recorder {
 
     pub(crate) fn start_input(file: PathBuf, rate: u32, ppq: u16, timing: Option<Arc<Ring<TakeTick>>>) -> Result<Recorder, String> {
         let generation = capture().generation.load(Ordering::SeqCst);
-        Recorder::start_from(file, rate, ppq, move |out, _, points, _| {
-            capture().drain(generation, out);
+        Recorder::start_from(file, rate, ppq, move |out, _, points, gaps, last| {
+            capture().drain(generation, out, gaps, last);
             if let Some(timing) = &timing {
                 timing.pop_into(points);
             }
@@ -463,7 +555,7 @@ impl Recorder {
         file: PathBuf,
         rate: u32,
         ppq: u16,
-        mut drain: impl FnMut(&mut Vec<f32>, &mut Vec<TakeStart>, &mut Vec<TakeTick>, bool) -> Option<u64> + Send + 'static,
+        mut drain: impl FnMut(&mut Vec<f32>, &mut Vec<TakeStart>, &mut Vec<TakeTick>, &mut Vec<CaptureGap>, bool) -> Option<u64> + Send + 'static,
     ) -> Result<Recorder, String> {
         if let Some(d) = file.parent() {
             std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
@@ -483,32 +575,51 @@ impl Recorder {
                 let mut buf = Vec::with_capacity(1 << 16);
                 let mut starts = Vec::new();
                 let mut points = Vec::new();
+                let mut gaps = Vec::new();
                 let mut samples = 0u64;
+                let mut missing_frames = 0u64;
+                let mut losses: Vec<std::ops::Range<u64>> = Vec::new();
                 let timeline_end = loop {
                     let last = s.load(Ordering::Acquire);
                     buf.clear();
-                    let mut until = drain(&mut buf, &mut starts, &mut points, last);
+                    gaps.clear();
+                    let mut until = drain(&mut buf, &mut starts, &mut points, &mut gaps, last);
                     if last {
                         let mut end = input.lock().unwrap_or_else(|e| e.into_inner());
-                        buf.append(&mut end.tail);
+                        buf.append(&mut end.tail.samples);
+                        gaps.append(&mut end.tail.gaps);
                         if !end.starts.is_empty() {
                             starts = std::mem::take(&mut end.starts);
                         }
                         until = end.timeline_end.or(until);
                     }
-                    for x in &buf {
-                        w.write_all(&x.to_le_bytes()).map_err(|e| format!("{}: {e}", raw_path.display()))?;
-                    }
+                    write_capture(&mut w, &buf, samples / 2, &gaps)
+                        .map_err(|e| format!("{}: {e}", raw_path.display()))?;
                     samples += buf.len() as u64;
+                    for gap in &gaps {
+                        let start = gap.before + missing_frames;
+                        let end = start + gap.frames;
+                        if let Some(last) = losses.last_mut().filter(|last| last.end == start) {
+                            last.end = end;
+                        } else {
+                            losses.push(start..end);
+                        }
+                        missing_frames += gap.frames;
+                    }
                     if last {
                         break until;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 };
                 let raw = w.into_inner().map_err(|e| format!("{}: {e}", raw_path.display()))?;
+                let frames = samples / 2 + missing_frames;
+                if missing_frames != 0 {
+                    // Seeking over a gap leaves it zero-filled, including a gap just before Stop.
+                    raw.set_len(frames * 8).map_err(|e| format!("{}: {e}", raw_path.display()))?;
+                }
                 drop(raw);
-                let timing = CaptureTiming { ppq, points: &points };
-                let takes = finish_takes(&raw_path, &file, r.load(Ordering::Acquire), h.load(Ordering::Acquire), samples / 2, &starts, timeline_end, timing)
+                let timing = CaptureTiming { ppq, points: &points, losses: &losses };
+                let takes = finish_takes(&raw_path, &file, r.load(Ordering::Acquire), h.load(Ordering::Acquire), frames, &starts, timeline_end, timing)
                     .map_err(|e| format!("{}: {e}. Captured audio remains in {}", file.display(), raw_path.display()))?;
                 let _ = std::fs::remove_file(raw_path);
                 Ok(takes)
@@ -529,7 +640,7 @@ impl Recorder {
         self.rate.store(rate, Ordering::Release);
     }
 
-    pub(crate) fn set_input_end(&self, tail: Vec<f32>, starts: Vec<TakeStart>, timeline_end: Option<u64>) {
+    pub(crate) fn set_input_end(&self, tail: InputTail, starts: Vec<TakeStart>, timeline_end: Option<u64>) {
         *self.input_end.lock().unwrap_or_else(|e| e.into_inner()) = InputEnd { tail, starts, timeline_end };
     }
 
@@ -586,10 +697,36 @@ pub(crate) fn suffixed(path: &Path, suffix: &str) -> PathBuf {
     path.with_file_name(name)
 }
 
+fn write_capture(w: &mut BufWriter<File>, pcm: &[f32], first: u64, gaps: &[CaptureGap]) -> io::Result<()> {
+    let mut offset = 0;
+    for gap in gaps {
+        let end = (gap.before.saturating_sub(first).min((pcm.len() / 2) as u64) as usize * 2).max(offset);
+        for sample in &pcm[offset..end] {
+            w.write_all(&sample.to_le_bytes())?;
+        }
+        w.seek(SeekFrom::Current((gap.frames * 8) as i64))?;
+        offset = end;
+    }
+    for sample in &pcm[offset..] {
+        w.write_all(&sample.to_le_bytes())?;
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct CaptureTiming<'a> {
     ppq: u16,
     points: &'a [TakeTick],
+    losses: &'a [std::ops::Range<u64>],
+}
+
+impl CaptureTiming<'_> {
+    fn lost_frames(&self, from: i64, to: i64) -> u64 {
+        let (from, to) = (from.max(0) as u64, to.max(0) as u64);
+        let first = self.losses.partition_point(|gap| gap.end <= from);
+        self.losses[first..].iter().take_while(|gap| gap.start < to)
+            .map(|gap| gap.end.min(to).saturating_sub(gap.start.max(from))).sum()
+    }
 }
 
 fn finish_takes(
@@ -628,7 +765,8 @@ fn finish_takes(
             let _ = std::fs::remove_file(&path);
             return Err(e);
         }
-        takes.push(RecordedTake { path, frames: n, tick: start.tick, region, timeline_ticks });
+        let lost_frames = timing.lost_frames(from, to);
+        takes.push(RecordedTake { path, frames: n, lost_frames, tick: start.tick, region, timeline_ticks });
     }
     Ok(takes)
 }
@@ -679,7 +817,7 @@ mod tests {
             TakeTick { frame: 0, tick: 96 }, TakeTick { frame: 6, tick: 97 },
             TakeTick { frame: 12, tick: 98 }, TakeTick { frame: 14, tick: 99 },
         ];
-        let timing = CaptureTiming { ppq: 96, points: &points };
+        let timing = CaptureTiming { ppq: 96, points: &points, ..Default::default() };
         let take = finish_takes(&part, &dir.join("timed.wav"), 48000, 0, 16, &starts, Some(100), timing).unwrap().remove(0);
         let wave = os_engine::sample::load(&take.path).unwrap();
         assert_eq!(wave.left, source.iter().step_by(2).copied().collect::<Vec<_>>());
@@ -697,7 +835,7 @@ mod tests {
         damaged.pop();
         std::fs::write(&take.path, damaged).unwrap();
         assert!(TakeTiming::read(&take.path, 48000, 16).is_none());
-        let timing = CaptureTiming { ppq: 96, points: &points[..3] };
+        let timing = CaptureTiming { ppq: 96, points: &points[..3], ..Default::default() };
         let take = finish_takes(&part, &dir.join("interrupted.wav"), 48000, 0, 16, &starts, Some(100), timing).unwrap().remove(0);
         assert!(TakeTiming::read(&take.path, 48000, 16).is_none(), "an incomplete clock does not invalidate the take");
         assert_eq!(os_engine::sample::load(&take.path).unwrap().frames(), 16);
@@ -814,17 +952,7 @@ mod tests {
     /// Stereo takes a pair; one input goes to both sides.
     #[test]
     fn a_block_goes_in_as_stereo() {
-        let c = Capture {
-            ring: Ring::new(64),
-            consumer: Mutex::new(()),
-            on: AtomicBool::new(false),
-            writing: AtomicBool::new(false),
-            generation: AtomicU64::new(0),
-            first: AtomicU32::new(0),
-            stereo: AtomicBool::new(true),
-            frames: AtomicU64::new(0),
-            dropped: AtomicU64::new(0),
-        };
+        let c = Capture::new(64);
         c.push(2, |ch, f| (ch * 10 + f) as f32);
         assert_eq!(c.frames(), 0, "off");
         c.start(1, true);
@@ -832,25 +960,84 @@ mod tests {
         c.start(2, false);
         c.push(1, |ch, f| (ch * 10 + f) as f32);
         let mut out = Vec::new();
-        c.drain(c.generation.load(Ordering::SeqCst), &mut out);
+        c.drain(c.generation.load(Ordering::SeqCst), &mut out, &mut Vec::new(), false);
         assert_eq!(out, [20.0, 20.0], "start empties what came before");
         assert_eq!(c.frames(), 1);
+    }
+
+    #[test]
+    fn quick_input_keeps_startup_and_stop_aligned_when_its_ring_overflows() {
+        let c = Capture::new(500);
+        c.start(0, true);
+        let generation = c.generation.load(Ordering::SeqCst);
+        let mut captured = Vec::new();
+        let mut loss = Vec::new();
+        c.push(350, |_, _| 0.99);
+        c.drain(generation, &mut captured, &mut loss, false);
+        let head = c.frames() as i64;
+        assert_eq!(head, 350);
+
+        c.push(250, |channel, _| [0.2, 0.1][channel]);
+        c.push(250, |_, _| 0.3);
+        c.drain(generation, &mut captured, &mut loss, false);
+        c.push(250, |channel, f| [0.6, 0.4][channel] + f as f32 / 1000.0);
+        c.push(100, |_, _| 0.9);
+        let tail = c.finish();
+        assert_eq!(c.dropped(), 450);
+        assert_eq!(c.frames(), 1200);
+        assert_eq!(crate::one_click::with_lost("Recorded".into(), c.dropped()), "Recorded (450 frames were lost: the disk was too slow)");
+
+        c.start(0, true);
+        c.push(300, |_, _| 0.7);
+        let mut stale = Vec::new();
+        c.drain(generation, &mut stale, &mut Vec::new(), false);
+        assert!(stale.is_empty(), "an old writer cannot drain the next source");
+        let next = c.finish();
+        assert_eq!(next.samples, vec![0.7; 500]);
+        assert_eq!(next.gaps.iter().map(|gap| (gap.before, gap.frames)).collect::<Vec<_>>(), [(250, 50)]);
+
+        let dir = tempfile_for_recording("quick_drop_alignment");
+        let writer = Recorder::start_from(dir.join("Quick capture.wav"), 48000, 96, move |out, _, _, gaps, _| {
+            out.append(&mut captured);
+            gaps.append(&mut loss);
+            None
+        }).unwrap();
+        writer.set_head(head);
+        writer.set_input_end(tail, vec![TakeStart { tick: Some(96), ..TakeStart::default() }], Some(100));
+        writer.finish();
+        let take = writer.join_takes().unwrap().remove(0);
+        assert_eq!((take.frames, take.lost_frames, take.tick, take.timeline_ticks), (850, 350, Some(96), Some(4)));
+        let sample = os_engine::sample::load(&take.path).unwrap();
+        assert!(sample.left[..250].iter().all(|&v| v == 0.2));
+        assert!(sample.right[..250].iter().all(|&v| v == 0.1));
+        for (channel, pcm) in [&sample.left, &sample.right].into_iter().enumerate() {
+            assert!(pcm[250..500].iter().all(|&v| v == 0.0));
+            assert!(pcm[500..750].iter().enumerate().all(|(f, &v)| v == [0.6, 0.4][channel] + f as f32 / 1000.0));
+            assert!(pcm[750..].iter().all(|&v| v == 0.0));
+        }
+        let settings = crate::settings_file::SettingsStore::memory();
+        let mut project = crate::projects::default_project(&settings);
+        project.ppq = 96;
+        project.tempo = Some(120.0);
+        let mut session = crate::session::Session::new(project, crate::transport::Transport::new(None), settings);
+        let placement = crate::track_rec::Placement::from_take(take, 96, 96, 96);
+        assert_eq!(crate::track_rec::place_recording(&mut session, [(None, std::slice::from_ref(&placement))], 48000, None), 1);
+        let mut engine = os_engine::Engine::new(&session.project, &mut os_engine::SampleLibrary::default(), 48000, os_engine::PlayMode::Song);
+        engine.set_span(0, 100);
+        let audio = engine.render_all(512);
+        let at = |tick: usize| audio[2 * 250 * tick];
+        assert_eq!(at(95), 0.0);
+        assert!((at(96) - 0.2).abs() < 1e-5);
+        assert_eq!(at(97), 0.0);
+        assert!((at(98) - 0.6).abs() < 1e-5);
+        assert_eq!(at(99), 0.0);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Concurrent `start` (clearing) and `drain` serialize the consumer side while `push` remains lock-free.
     #[test]
     fn start_and_drain_do_not_race() {
-        let c = Arc::new(Capture {
-            ring: Ring::new(256),
-            consumer: Mutex::new(()),
-            on: AtomicBool::new(false),
-            writing: AtomicBool::new(false),
-            generation: AtomicU64::new(0),
-            first: AtomicU32::new(0),
-            stereo: AtomicBool::new(true),
-            frames: AtomicU64::new(0),
-            dropped: AtomicU64::new(0),
-        });
+        let c = Arc::new(Capture::new(256));
         let stop = Arc::new(AtomicBool::new(false));
         let (c1, s1) = (c.clone(), stop.clone());
         let prod = std::thread::spawn(move || {
@@ -861,9 +1048,11 @@ mod tests {
         let (c2, s2) = (c.clone(), stop.clone());
         let cons = std::thread::spawn(move || {
             let mut buf = Vec::with_capacity(256);
+            let mut gaps = Vec::new();
             while !s2.load(Ordering::Relaxed) {
                 buf.clear();
-                c2.drain(c2.generation.load(Ordering::SeqCst), &mut buf);
+                gaps.clear();
+                c2.drain(c2.generation.load(Ordering::SeqCst), &mut buf, &mut gaps, false);
                 assert_eq!(buf.len() % 2, 0, "always whole stereo frames");
             }
         });

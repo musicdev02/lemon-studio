@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -30,6 +31,8 @@ pub struct Probe {
     pub blocks: Vec<i32>,
     /// Each process call's transport: (flags, tempo, quarter notes, frames).
     pub times: Vec<(i32, f64, f64, f64)>,
+    /// The transport queried by a tempo-syncing parameter setter.
+    pub parameter_times: Vec<(i32, f64, f64, f64)>,
     /// Editor idle calls.
     pub idles: usize,
 }
@@ -55,12 +58,18 @@ struct Mock {
     /// `GAIN_ID`, `SYNTH_ID`, or 0 for the shell.
     id: i32,
     params: [f32; 2],
+    sync_param_time: bool,
     program: isize,
     rect: Rect,
     chunk: Vec<u8>,
     shell_next: usize,
     /// The synth's level and the note events of the current block (offset, status, key, velocity).
     level: f32,
+    note_channel: usize,
+    note_key: u8,
+    pressed: bool,
+    sustain: [bool; 16],
+    channel_volume: [f32; 16],
     events: Vec<(i32, u8, u8, u8)>,
 }
 
@@ -112,11 +121,17 @@ fn create(host: HostCallback, id: i32) -> *mut Effect {
         host,
         id,
         params: [0.5, 0.0],
+        sync_param_time: false,
         program: 0,
         rect: Rect { top: 0, left: 0, bottom: EDITOR.1, right: EDITOR.0 },
         chunk: Vec::new(),
         shell_next: 0,
         level: 0.0,
+        note_channel: 0,
+        note_key: 0,
+        pressed: false,
+        sustain: [false; 16],
+        channel_volume: [1.0; 16],
         events: Vec::new(),
     });
     probe(|p| p.live += 1);
@@ -130,6 +145,24 @@ fn create(host: HostCallback, id: i32) -> *mut Effect {
 /// The gain effect's file.
 pub unsafe extern "C" fn gain_main(host: HostCallback) -> *mut Effect {
     create(host, GAIN_ID)
+}
+
+pub unsafe extern "C" fn sync_gain_main(host: HostCallback) -> *mut Effect {
+    let effect = create(host, GAIN_ID);
+    unsafe { mock(effect) }.sync_param_time = true;
+    effect
+}
+
+pub unsafe extern "C" fn multi_gain_main(host: HostCallback) -> *mut Effect {
+    let plugin = create(host, GAIN_ID);
+    unsafe { (*plugin).num_outputs = 4 };
+    plugin
+}
+
+pub unsafe extern "C" fn keyed_gain_main(host: HostCallback) -> *mut Effect {
+    let plugin = create(host, GAIN_ID);
+    unsafe { (*plugin).num_inputs = 5 };
+    plugin
 }
 
 /// The synth's file.
@@ -211,7 +244,8 @@ unsafe extern "C" fn dispatch(e: *mut Effect, opcode: i32, index: i32, value: is
         op::SET_CHUNK => {
             let data = unsafe { std::slice::from_raw_parts(ptr as *const u8, value as usize) };
             log(format!("set chunk {}", data.len()));
-            if let Some(rest) = data.strip_prefix(b"MOCK") {
+            let signature = if index == 1 { b"PRGM" } else { b"MOCK" };
+            if let Some(rest) = data.strip_prefix(signature) {
                 for (p, b) in m.params.iter_mut().zip(rest.chunks_exact(4)) {
                     *p = f32::from_le_bytes(b.try_into().unwrap());
                 }
@@ -252,8 +286,16 @@ unsafe extern "C" fn dispatch(e: *mut Effect, opcode: i32, index: i32, value: is
 
 unsafe extern "C" fn set_parameter(e: *mut Effect, index: i32, value: f32) {
     let m = unsafe { mock(e) };
+    let scale = if m.sync_param_time && index == 0 {
+        let time = unsafe { (m.host)(e, host_op::GET_TIME, 0, 0, std::ptr::null_mut(), 0.0) } as *const TimeInfo;
+        let time = unsafe { &*time };
+        probe(|p| p.parameter_times.push((time.flags, time.tempo, time.ppq_pos, time.sample_pos)));
+        (time.tempo / 120.0) as f32
+    } else {
+        1.0
+    };
     if let Some(p) = m.params.get_mut(index as usize) {
-        *p = value;
+        *p = value * scale;
     }
     // Some plugins report every change, the host's own too.
     unsafe { (m.host)(e, host_op::AUTOMATE, index, 0, std::ptr::null_mut(), value) };
@@ -276,10 +318,16 @@ unsafe extern "C" fn process(e: *mut Effect, inputs: *const *const f32, outputs:
     let outs = m.effect.num_outputs as usize;
     let out: Vec<&mut [f32]> = (0..outs).map(|c| unsafe { std::slice::from_raw_parts_mut(*outputs.add(c), n) }).collect();
     if m.id == GAIN_ID {
-        let gain = m.params[0] * 2.0;
         for (c, o) in out.into_iter().enumerate() {
-            let input = unsafe { std::slice::from_raw_parts(*inputs.add(c.min(m.effect.num_inputs as usize - 1)), n) };
+            let gain = m.params[0] * if c < 2 { 2.0 } else { -1.0 };
+            let channel = (c % 2).min(m.effect.num_inputs as usize - 1);
+            let input = unsafe { std::slice::from_raw_parts(*inputs.add(channel), n) };
             o.iter_mut().zip(input).for_each(|(o, i)| *o = i * gain);
+            if m.effect.num_inputs == 5 {
+                let stereo_key = unsafe { std::slice::from_raw_parts(*inputs.add(c + 2), n) };
+                let mono_key = unsafe { std::slice::from_raw_parts(*inputs.add(4), n) };
+                o.iter_mut().zip(stereo_key.iter().zip(mono_key)).for_each(|(o, (stereo, mono))| *o += stereo + 2.0 * mono);
+            }
         }
         return;
     }
@@ -294,15 +342,36 @@ unsafe extern "C" fn process(e: *mut Effect, inputs: *const *const f32, outputs:
             if at as usize > i {
                 break;
             }
+            let channel = usize::from(status & 15);
             match status & 0xF0 {
-                0x90 => level = m.params[0] * f32::from(vel) / 127.0,
-                0x80 => level = 0.0,
-                0xB0 if key == 120 => level = 0.0,
+                0x90 if vel != 0 => {
+                    m.note_channel = channel;
+                    m.note_key = key;
+                    m.pressed = true;
+                    level = m.params[0] * f32::from(vel) / 127.0;
+                }
+                0x80 | 0x90 if channel == m.note_channel && key == m.note_key => {
+                    m.pressed = false;
+                    if !m.sustain[channel] { level = 0.0; }
+                }
+                0xB0 if key == 7 => m.channel_volume[channel] = f32::from(vel) / 127.0,
+                0xB0 if key == 64 => {
+                    m.sustain[channel] = vel >= 64;
+                    if !m.sustain[channel] && channel == m.note_channel && !m.pressed { level = 0.0; }
+                }
+                0xB0 if key == 120 && channel == m.note_channel => {
+                    m.pressed = false;
+                    level = 0.0;
+                }
+                0xB0 if key == 123 && channel == m.note_channel => {
+                    m.pressed = false;
+                    if !m.sustain[channel] { level = 0.0; }
+                }
                 _ => {}
             }
             next.next();
         }
-        *v = level;
+        *v = level * m.channel_volume[m.note_channel];
     }
     m.level = level;
     for o in out {

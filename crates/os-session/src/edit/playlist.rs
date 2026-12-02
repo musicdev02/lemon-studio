@@ -962,7 +962,7 @@ pub fn delete_point(s: &mut crate::session::Session, ch: u16, i: usize) {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PointUnit {
     Normalized,
-    Bpm,
+    Bpm(os_model::TempoRange),
     Pitch { min: f64, max: f64 },
 }
 
@@ -971,7 +971,7 @@ pub fn point_unit(automation: &Automation) -> PointUnit {
     let unit = |word| {
         let decoded = target::decode(word);
         match decoded {
-            target::Target::Tempo => PointUnit::Bpm,
+            target::Target::Tempo => PointUnit::Bpm(automation.tempo_range),
             target::Target::MainPitch | target::Target::ChannelPitch(_) => {
                 let (min, max) = target::point_range(decoded).unwrap();
                 PointUnit::Pitch { min, max }
@@ -992,14 +992,14 @@ pub fn parse_point_value(unit: PointUnit, text: &str) -> Option<f64> {
     if text.ends_with('%') {
         return number(text).map(|(v, _)| (v / 100.0).clamp(0.0, 1.0));
     }
-    if unit == PointUnit::Bpm {
+    if let PointUnit::Bpm(range) = unit {
         let bare = strip_suffix_ci(text, "bpm");
         let (v, percent) = number(bare)?;
         if percent {
             return None;
         }
         let normalized = bare.len() == text.len() && (0.0..=1.0).contains(&v);
-        return Some(if normalized { v } else { tempo_value(v) });
+        return Some(if normalized { v } else { range.level_of(v * 1000.0) });
     }
     if let PointUnit::Pitch { min, max } = unit {
         for (suffix, scale) in [
@@ -1209,9 +1209,9 @@ pub fn free_group(used: &[u16]) -> u16 {
     (1..=u16::MAX).find(|g| !used.contains(g)).unwrap_or(u16::MAX)
 }
 
-/// The automation value of a tempo (the inverse of [`auto_tempo`]).
+/// A tempo as a normalized level in the legacy automation range.
 pub fn tempo_value(bpm: f64) -> f64 {
-    ((bpm * 1000.0 - 10000.0) / 512000.0).clamp(0.0, 1.0)
+    os_model::TempoRange::LEGACY.level_of(bpm * 1000.0)
 }
 
 /// Gives the audio clips of `arrangements` their lengths from `fits` (`fit_audio`). Returns whether one changed.

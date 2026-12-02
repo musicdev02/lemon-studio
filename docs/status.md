@@ -245,13 +245,18 @@ limits. Disabled controls show their availability in the hint panel. [Project ro
   disconnect a cable. **Aux in** and **Aux out** let you pick a named auxiliary port on a member that exposes one.
   Separate cables can use the main and auxiliary pairs of the same member. The graph is saved in `.lemon` and each
   change has an Undo step. In a mixer Container, the **Aux out** button beside the graph's Output exposes an
-  independent stereo pair. Choose its destination from the mixer's slot menu.
+  independent stereo pair. Choose its destination from the mixer's slot menu. In an instrument Container,
+  **Mixer outputs** assigns each exposed pair to a track and remembers it when the track moves.
+- In a mixer Container, **Aux in** beside the graph's Input lets you connect external stereo pairs separately.
+  Choose each input's sending Mixer track in the slot menu. An unconnected explicit auxiliary input is silent.
 - In a Container's **Macros** panel, one named knob can control several member parameters. Choose **Connect to**
   and pick each destination. Edit the percentages at the two ends of the knob's travel to narrow or reverse the
   range. Macros can drive member wet and dry levels, record pattern events, or follow automation clips. Native
   projects keep the controls and their connections. Removing a connection restores its previous value.
 - Imported Patcher effect slots open as Containers from serial and parallel stereo graphs, including cables to an
   effect's single sidechain input. The import hint identifies external sidechains, event links and ambiguous buses.
+- Patcher instrument channels with direct Notes connections to supported generators open as instrument Containers
+  with the same note destinations and stereo cable gains.
 - Instrument containers: the channel rack menu's Wrap in container (the original's Patcherize) moves a plugin
   channel's instrument, with its state, into a container on the channel, one undo step. The channel stays a channel
   (its name, steps, piano roll, mixer track, volume and pan); the container plays its notes through its plugins in
@@ -443,7 +448,10 @@ clips clears the locks. Both are one undo step, and the locks are saved in `.lem
 TOOLS > Set up for MIDI export asks first, then turns every sampler and instrument channel into a Lemon MIDI Out
 channel (MIDI channel 1, 2, 3 … in rack order, port 0, patch 1, on the master track, each with a cut group of its
 own; names, places and notes kept), as one undo step that brings the channels and their instruments back.
-Not yet (greyed in the menu bar): TOOLS > Control builder; VIEW > Script output.
+**View › Script output** shows diagnostics from Piano Roll scripts, including setup, previews, and Python errors.
+Scroll to earlier output, use **Latest** to return to the end, **Save…** to export text, or **Clear** to empty the log.
+
+**Tools › Control builder** is greyed in the menu bar.
 
 **Window positions.** Where the windows were when Lemon Studio closed comes back at the next start: the main
 window (its place and size, and whether it was maximized; brought back onto a screen if its screen is gone) and the
@@ -746,13 +754,17 @@ and Touch controller. Kept with the program's settings, not the project. Which w
   bends, the tempo changes, time signatures and markers, in a channel group named after the file
 - The modifier held while choosing the file picks whether the form shows (General ▸ Input ▸ Manage shortcuts, MIDI
   import window)
-- FILE ▸ Export MIDI... (Shift+Ctrl+M): the current pattern, or the song's pattern clips, with a track per channel
+- FILE ▸ Export MIDI... (Shift+Ctrl+M): the current pattern, or the song's pattern clips, with a track per channel.
+  MIDI Out tracks use their saved MIDI channel or Piano Roll color channels. Each track starts with the bank,
+  program and controller messages enabled in its On reset settings. Piano Roll MIDI export uses the same note
+  channel mapping for the selected channel.
 - Lemon MIDI Out (ADD ▸ MIDI Out, and a project's MIDI Out channels): a channel's notes go to the MIDI output devices
   whose Port (Settings ▸ MIDI) is the channel's port, on its MIDI channel, while Enable MIDI output is on; starting
   playback sends its pan, volume, pitch-bend range, bank and program, as its On reset settings say. Its window sets
-  the channel, port, patch (with the General MIDI names), bank and its two checks; the file's MIDI Out state is kept
-  byte for byte. Not yet: its knob pages and controllers, Map note color to MIDI channel, fine pitch as pitch bend,
-  and recording what it sends into an exported MIDI file
+  the channel, port, patch (with the General MIDI names), bank and its two checks. **Map note color to MIDI
+  channel** sends each Piano Roll color on its corresponding channel, including same-pitch notes that overlap.
+  The project keeps its MIDI Out state, including imported controller pages. Editing those pages, fine-pitch
+  bends, and MIDI file capture remain open.
 - The piano roll's Tools menu: Import MIDI file... into its channel (replacing or blending), Export as MIDI file...
 - Not yet: FL's FLEX mapping of the mod wheel and sustain pedal
 

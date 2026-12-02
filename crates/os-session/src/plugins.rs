@@ -929,6 +929,11 @@ impl Plugins {
 
     /// Selectable inputs by the instance's physical auxiliary bus ordinal.
     pub fn extra_input_names(&self, key: usize) -> Vec<Option<String>> {
+        if fx_of(key).is_some()
+            && let Some(container) = self.containers.get(&key)
+        {
+            return container.input_names();
+        }
         self.hosted.get(&key).and_then(|h| h.plugin.lock().ok()).map(|p| p.extra_input_names()).unwrap_or_default()
     }
 

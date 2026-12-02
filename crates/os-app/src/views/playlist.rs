@@ -1657,10 +1657,11 @@ pub fn paint_overlays(ui: &mut Ui, s: &State) {
         let width = if matches!(e.target, pl::EditTarget::InternalMapping(_)) { crate::automation_ui::MAPPING_FIELD_WIDTH } else { 150.0 };
         let r = Rect::new(e.at.0, e.at.1, width, 20.0);
         let hint = match e.target {
+            pl::EditTarget::AutomationTempoRange(_) => "Enter the Tempo limits in BPM, such as 10..600.",
             pl::EditTarget::InternalMapping(_) => "Mapping formula using Input, such as 1-Input. Enter applies, Esc cancels.",
             pl::EditTarget::PointValue(point) => match point.unit {
                 pl::PointUnit::Normalized => "Percentage or normalized value (0 to 1). Enter applies, Esc cancels.",
-                pl::PointUnit::Bpm => "Beats per minute, a percentage, or a normalized value (0 to 1). Enter applies, Esc cancels.",
+                pl::PointUnit::Bpm(_) => "Beats per minute, a percentage, or a normalized value (0 to 1). Enter applies, Esc cancels.",
                 pl::PointUnit::Pitch { .. } => "Cents (700 cents), semitones (+7 st), or a percentage. Enter applies, Esc cancels.",
             },
             pl::EditTarget::TrackHeight(_) => "Height in pixels. Enter applies, Esc cancels",
@@ -1908,7 +1909,7 @@ mod tests {
     #[test]
     fn narrow_automation_spikes_are_drawn_whole_at_any_zoom() {
         let points = vec![AutoPoint::new(0.0, 0.0), AutoPoint::new(1.0, 0.0), AutoPoint::new(1.001, 1.0), AutoPoint::new(1.002, 0.0), AutoPoint::new(2.0, 0.0), AutoPoint::new(2.0, 0.5), AutoPoint::new(4.0, 0.5)];
-        let a = Automation { channel: 0, targets: vec![], points, header: vec![], tail: vec![], lfo: Default::default() };
+        let a = Automation { channel: 0, targets: vec![], points, header: vec![], tail: vec![], lfo: Default::default(), tempo_range: Default::default() };
         let y = |v: f64| 100.0 - 100.0 * v as f32;
         for step in 0..40 {
             // From about 20 to 60 px a beat, as an eased zoom passes through.

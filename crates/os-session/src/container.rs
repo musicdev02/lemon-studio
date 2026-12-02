@@ -47,14 +47,17 @@ pub const CONTAINER: &str = "Lemon Container";
 /// The state's first bytes and version (1: without the members' ids; 2: without their kinds; 3: without their CPU
 /// switches, names, colours and icons; 4: without explicit stereo audio routes; 5: without note inputs;
 /// 6: without macros; 7: without connections between note ports; 8: without auxiliary audio ports;
-/// 9: without auxiliary outputs at the container boundary).
+/// 9: without auxiliary outputs at the container boundary; 10: without instrument output assignments;
+/// 11: without auxiliary inputs at the container boundary and mixer input assignments).
 pub const MAGIC: &[u8; 4] = b"LCNT";
 const AUDIO_ROUTES: u32 = 5;
 const NOTE_INPUTS: u32 = 6;
 const MACROS: u32 = 7;
 const NOTE_ROUTES: u32 = 8;
 const AUX_AUDIO: u32 = 9;
-pub const VERSION: u32 = 10;
+const AUX_OUTPUTS: u32 = 10;
+pub(crate) const CHANNEL_OUTPUTS: u32 = 11;
+pub const VERSION: u32 = 12;
 
 /// Optional routing layers. A missing layer keeps the serial stack's original defaults.
 #[derive(Default)]
@@ -63,21 +66,40 @@ pub(crate) struct Wiring {
     pub notes: Option<Vec<u32>>,
     pub macros: Vec<MacroControl>,
     pub note_routes: Vec<NoteRoute>,
+    /// Instrument auxiliary bus to stable Mixer track ID.
+    pub channel_outputs: BTreeMap<u8, u32>,
+    /// Physical effect input bus to the ID of its sending Mixer track. Bus zero is the main input.
+    pub slot_inputs: BTreeMap<u8, u32>,
 }
 
 impl Wiring {
     pub fn uses_auxiliary_audio(&self) -> bool {
         self.audio.iter().flatten().any(|route|
-            matches!(route.from, AudioEndpoint::MemberAux(..))
+            matches!(route.from, AudioEndpoint::MemberAux(..) | AudioEndpoint::InputAux(_))
                 || matches!(route.to, AudioEndpoint::MemberAux(..) | AudioEndpoint::OutputAux(_))
         )
     }
 
-    pub fn output_buses(&self) -> usize {
+    pub fn connected_outputs(&self) -> impl Iterator<Item = u8> + '_ {
         self.audio.iter().flatten().filter_map(|route| match route.to {
-            AudioEndpoint::OutputAux(bus) => Some(usize::from(bus) + 1),
+            AudioEndpoint::OutputAux(bus) => Some(bus),
             _ => None,
-        }).max().unwrap_or(0)
+        })
+    }
+
+    pub fn output_buses(&self) -> usize {
+        self.connected_outputs().max().map_or(0, |bus| usize::from(bus) + 1)
+    }
+
+    pub fn connected_inputs(&self) -> impl Iterator<Item = u8> + '_ {
+        self.audio.iter().flatten().filter_map(|route| match route.from {
+            AudioEndpoint::InputAux(bus) => Some(bus),
+            _ => None,
+        })
+    }
+
+    pub fn uses_input_ports(&self) -> bool {
+        !self.slot_inputs.is_empty() || self.connected_inputs().next().is_some()
     }
 }
 
@@ -138,7 +160,9 @@ pub(crate) fn encode_routed(members: &[Member], routes: Option<&[AudioRoute]>) -
 
 pub(crate) fn encode_with_wiring(members: &[Member], wiring: &Wiring) -> Vec<u8> {
     let mut b = MAGIC.to_vec();
-    let version = if wiring.output_buses() > 0 { VERSION }
+    let version = if wiring.uses_input_ports() { VERSION }
+        else if !wiring.channel_outputs.is_empty() { CHANNEL_OUTPUTS }
+        else if wiring.output_buses() > 0 { AUX_OUTPUTS }
         else if wiring.uses_auxiliary_audio() { AUX_AUDIO }
         else if !wiring.note_routes.is_empty() { NOTE_ROUTES }
         else if !wiring.macros.is_empty() { MACROS }
@@ -170,7 +194,7 @@ pub(crate) fn encode_with_wiring(members: &[Member], wiring: &Wiring) -> Vec<u8>
     if let Some(routes) = &wiring.audio {
         // Zero stands for the container's input in the source column and its output in the destination column.
         let bus = |p| match p {
-            AudioEndpoint::MemberAux(_, bus) | AudioEndpoint::OutputAux(bus) => u32::from(bus) + 1,
+            AudioEndpoint::MemberAux(_, bus) | AudioEndpoint::InputAux(bus) | AudioEndpoint::OutputAux(bus) => u32::from(bus) + 1,
             _ => 0,
         };
         b.extend((routes.len() as u32).to_le_bytes());
@@ -215,6 +239,19 @@ pub(crate) fn encode_with_wiring(members: &[Member], wiring: &Wiring) -> Vec<u8>
             b.extend(route.from.to_le_bytes());
             b.extend(route.to.to_le_bytes());
         }
+    }
+    let mut write_assignments = |choices: &BTreeMap<u8, u32>| {
+        b.extend((choices.len() as u32).to_le_bytes());
+        for (&bus, &track) in choices {
+            b.extend(u32::from(bus).to_le_bytes());
+            b.extend(track.to_le_bytes());
+        }
+    };
+    if version >= CHANNEL_OUTPUTS {
+        write_assignments(&wiring.channel_outputs);
+    }
+    if version == VERSION {
+        write_assignments(&wiring.slot_inputs);
     }
     b
 }
@@ -340,7 +377,8 @@ pub(crate) fn decode_routed(b: &[u8]) -> Option<(Vec<Member>, Wiring)> {
                 }
                 let end = |member, bus: u32, terminal| match (member, bus) {
                     (0, 0) => Some(terminal),
-                    (0, n) if version == VERSION && terminal == AudioEndpoint::Output => Some(AudioEndpoint::OutputAux((n - 1) as u8)),
+                    (0, n) if version >= AUX_OUTPUTS && terminal == AudioEndpoint::Output => Some(AudioEndpoint::OutputAux((n - 1) as u8)),
+                    (0, n) if version == VERSION && terminal == AudioEndpoint::Input => Some(AudioEndpoint::InputAux((n - 1) as u8)),
                     (0, _) => None,
                     (id, 0) => Some(AudioEndpoint::Member(id)),
                     (id, n) => Some(AudioEndpoint::MemberAux(id, (n - 1) as u8)),
@@ -396,7 +434,7 @@ pub(crate) fn decode_routed(b: &[u8]) -> Option<(Vec<Member>, Wiring)> {
         if version >= NOTE_ROUTES {
             let count = usize::try_from(word(&mut at)?).ok()?;
             if (version == NOTE_ROUTES && count == 0) || count > v.len().saturating_mul(v.len().saturating_sub(1))
-                || b.len().checked_sub(at)? != count.checked_mul(8)?
+                || b.len().checked_sub(at)? < count.checked_mul(8)?
             {
                 return None;
             }
@@ -404,7 +442,30 @@ pub(crate) fn decode_routed(b: &[u8]) -> Option<(Vec<Member>, Wiring)> {
                 wiring.note_routes.push(NoteRoute { from: word(&mut at)?, to: word(&mut at)? });
             }
         }
-        if (version == AUX_AUDIO && !wiring.uses_auxiliary_audio()) || (version == VERSION && wiring.output_buses() == 0) {
+        let assignments = |at: &mut usize, limit: usize| -> Option<BTreeMap<u8, u32>> {
+            let count = usize::try_from(word(at)?).ok()?;
+            if count > limit || b.len().checked_sub(*at)? < count * 8 {
+                return None;
+            }
+            let mut choices = BTreeMap::new();
+            for _ in 0..count {
+                let bus = u8::try_from(word(at)?).ok()?;
+                let track = word(at)?;
+                if usize::from(bus) >= limit || track == 0 || choices.insert(bus, track).is_some() {
+                    return None;
+                }
+            }
+            Some(choices)
+        };
+        if version >= CHANNEL_OUTPUTS {
+            wiring.channel_outputs = assignments(&mut at, os_engine::MAX_HOSTED_AUX_INPUTS)?;
+        }
+        if version == VERSION {
+            wiring.slot_inputs = assignments(&mut at, os_engine::MAX_HOSTED_AUX_INPUTS + 1)?;
+        }
+        if (version == AUX_AUDIO && !wiring.uses_auxiliary_audio()) || (version == AUX_OUTPUTS && wiring.output_buses() == 0)
+            || (version == CHANNEL_OUTPUTS && wiring.channel_outputs.is_empty()) || (version == VERSION && !wiring.uses_input_ports())
+        {
             return None;
         }
         validate_wiring(&v, &wiring).ok()?;
@@ -433,6 +494,7 @@ mod routing_tests {
             macros: vec![MacroControl { id: 0, name: "Mix".into(), value: 0.5, links: vec![MacroLink {
                 member: 3, item: MEMBER_WET, low: 0.0, high: 1.0, restore: 0.75,
             }] }],
+            ..Wiring::default()
         };
         let legacy = encode_with_wiring(&members, &wiring);
         assert_eq!(version(&legacy), Some(NOTE_ROUTES));
@@ -452,10 +514,32 @@ mod routing_tests {
             from: AudioEndpoint::MemberAux(2, 1), to: AudioEndpoint::OutputAux(4), gain: 0.5,
         });
         let exposed = encode_with_wiring(&members, &wiring);
-        assert_eq!(version(&exposed), Some(VERSION));
+        assert_eq!(version(&exposed), Some(AUX_OUTPUTS));
         let (_, back) = decode_routed(&exposed).unwrap();
         assert_eq!(back.audio, wiring.audio);
         assert_eq!(back.output_buses(), 5);
+        wiring.channel_outputs.insert(4, 501);
+        let assigned = encode_with_wiring(&members, &wiring);
+        assert_eq!(version(&assigned), Some(CHANNEL_OUTPUTS));
+        let (decoded, back) = decode_routed(&assigned).unwrap();
+        assert_eq!(back.channel_outputs, wiring.channel_outputs);
+        assert_eq!(encode_with_wiring(&decoded, &back), assigned);
+        wiring.audio.as_mut().unwrap().push(AudioRoute {
+            from: AudioEndpoint::InputAux(3), to: AudioEndpoint::MemberAux(3, 0), gain: 1.0,
+        });
+        wiring.slot_inputs.insert(4, 502);
+        let inputs = encode_with_wiring(&members, &wiring);
+        assert_eq!(version(&inputs), Some(VERSION));
+        let (decoded, back) = decode_routed(&inputs).unwrap();
+        assert_eq!(back.slot_inputs, wiring.slot_inputs);
+        assert_eq!(back.channel_outputs, wiring.channel_outputs);
+        assert_eq!(back.audio, wiring.audio);
+        assert_eq!(encode_with_wiring(&decoded, &back), inputs);
+        wiring.slot_inputs.clear();
+        wiring.audio.as_mut().unwrap().pop();
+        assert_eq!(encode_with_wiring(&members, &wiring), assigned);
+        wiring.channel_outputs.clear();
+        assert_eq!(encode_with_wiring(&members, &wiring), exposed);
         wiring.audio.as_mut().unwrap().pop();
         assert_eq!(encode_with_wiring(&members, &wiring), packed);
         wiring.audio.as_mut().unwrap().pop();
@@ -543,6 +627,15 @@ pub struct Live {
 impl Live {
     pub(crate) fn output_names(&self) -> Vec<String> {
         (1..=self.wiring.output_buses()).map(|n| format!("Auxiliary {n}")).collect()
+    }
+
+    pub(crate) fn input_names(&self) -> Vec<Option<String>> {
+        let mut names = Vec::new();
+        for bus in self.wiring.connected_inputs().map(usize::from) {
+            names.resize_with(names.len().max(bus + 1), || None);
+            names[bus] = Some(format!("Auxiliary {}", bus + 1));
+        }
+        names
     }
 }
 
@@ -673,7 +766,9 @@ pub enum CAct {
     AudioSource(AudioEndpoint),
     AudioDestination(AudioEndpoint),
     AuxiliaryAudioPorts(u32, bool),
+    ContainerAudioInputs,
     ContainerAudioOutputs,
+    ChannelOutputTracks,
     RestoreSerial,
     AddMacro,
     MacroMenu(u8),
@@ -882,17 +977,71 @@ fn member_of(n: &os_flp::patcher::Node, effects: &[crate::plugins::Available]) -
         (format!("native:{file}"), if n.display.is_empty() { file.to_string() } else { n.display.clone() }, fl.to_vec())
     };
     // The node's own name in the map, when the user gave it one (spec: plugins/patcher/state.md §3).
-    let own = n.name.trim();
-    let label = (!own.is_empty() && own != name && own != n.plugin && !own.eq_ignore_ascii_case(&n.display)).then(|| own.to_string());
+    let label = imported_member_label(n, &name);
     Member { uid, name, wet: 1.0, dry: 0.0, state, label, ..Member::default() }
 }
 
-/// Open Patcher mixer slots as serial stacks or routed stereo containers when the port types can
-/// be represented. The original slot's controls remain attached to the converted container.
-/// Unsupported patches keep their bytes and are named in the import hint.
+fn imported_member_label(n: &os_flp::patcher::Node, name: &str) -> Option<String> {
+    let own = n.name.trim();
+    (!own.is_empty() && own != name && own != n.plugin && !own.eq_ignore_ascii_case(&n.display)).then(|| own.to_owned())
+}
+
+fn imported_instrument(n: &os_flp::patcher::Node, available: &[crate::plugins::Available]) -> Option<Member> {
+    use crate::project_plugins::{find, find_native, native_first, switched_format};
+    use os_flp::wrapper;
+    let (name, raw) = (n.plugin.as_str(), n.state.as_slice());
+    let native = || find_native(available, name).filter(|&i| available[i].desc.is_instrument());
+    let stock = || -> Option<(&'static str, Vec<u8>)> {
+        match name {
+            #[cfg(feature = "stock-trio")]
+            crate::osc3::FILE_NAME => Some((crate::osc3::LEMON_TRIO, lemon_3x_osc::params::plugin_state_from_fl(raw))),
+            #[cfg(feature = "stock-citrus")]
+            crate::citrus::FILE_NAME => Some((crate::citrus::CITRUS, citrus::plugin_state_from_fl(raw))),
+            #[cfg(feature = "stock-smith")]
+            crate::smith::FILE_NAME => Some((crate::smith::SMITH, smith::plugin_state_from_fl(raw))),
+            _ => None,
+        }
+    };
+    let (index, state) = if let Some(i) = native().filter(|_| native_first()) {
+        (i, raw.to_vec())
+    } else if let Some((i, state)) = stock().and_then(|(plugin, state)| {
+        available.iter().position(|a| a.desc.is_instrument() && a.desc.name == plugin).map(|i| (i, state))
+    }) {
+        (i, state)
+    } else if name == wrapper::WRAPPER {
+        let saved = wrapper::decode(raw)?;
+        let i = find(available, &saved).filter(|&i| available[i].desc.is_instrument())?;
+        (i, if switched_format(&available[i].desc, &saved).is_none() { saved.state } else { Vec::new() })
+    } else {
+        (native()?, raw.to_vec())
+    };
+    let d = &available[index].desc;
+    Some(Member {
+        uid: d.uid(), name: d.name.clone(), label: imported_member_label(n, &d.name),
+        instrument: true, wet: 1.0, dry: 0.0, state, ..Member::default()
+    })
+}
+
+fn patch_member_id(order: &[usize], node: usize) -> u32 {
+    1 + order.binary_search(&node).expect("the graph lists every linked node") as u32
+}
+
+fn patch_routes(graph: &os_flp::patcher::StereoGraph) -> Vec<AudioRoute> {
+    use os_flp::patcher::StereoPort;
+    let port = |endpoint| match endpoint {
+        StereoPort::Input => AudioEndpoint::Input,
+        StereoPort::Output => AudioEndpoint::Output,
+        StereoPort::Node(index) => AudioEndpoint::Member(patch_member_id(&graph.members, index)),
+        StereoPort::NodeKey(index) => AudioEndpoint::MemberAux(patch_member_id(&graph.members, index), 0),
+    };
+    graph.routes.iter().map(|e| AudioRoute { from: port(e.from), to: port(e.to), gain: e.level }).collect()
+}
+
+/// Open Patcher slots and channels whose links can be represented as Containers. Import diagnostics
+/// identify unsupported patches, and slot controls remain attached to the converted effect Container.
 // spec: plugins/patcher/state.md §1 to §7; plugins/patcher/README.md §3.1, §4 slice 5
 pub fn open_patchers(s: &mut crate::session::Session, effects: &[crate::plugins::Available]) -> Option<String> {
-    use os_flp::patcher::{self, NotChain, StereoPort, PATCHER};
+    use os_flp::patcher::{self, PATCHER};
     let mut opened = Vec::new();
     let mut left = Vec::new();
     let places: Vec<(u16, u8)> = s
@@ -908,10 +1057,13 @@ pub fn open_patchers(s: &mut crate::session::Session, effects: &[crate::plugins:
             left.push(format!("{place} (a state Lemon Studio does not read)"));
             continue;
         };
-        let (order, edges) = match patch.serial_chain() {
+        let (order, routes) = match patch.serial_chain() {
             Ok(order) => (order, None),
             Err(_) => match patch.stereo_graph() {
-                Ok(graph) => (graph.members, Some(graph.routes)),
+                Ok(graph) => {
+                    let routes = patch_routes(&graph);
+                    (graph.members, Some(routes))
+                }
                 Err(why) => {
                     left.push(format!("{place} ({})", why.text()));
                     continue;
@@ -923,31 +1075,72 @@ pub fn open_patchers(s: &mut crate::session::Session, effects: &[crate::plugins:
             continue;
         }
         let list: Vec<Member> = order.iter().zip(1..).map(|(&i, id)| Member { id, ..member_of(&patch.nodes[i], effects) }).collect();
-        let routes = if let Some(edges) = edges {
-            let port = |endpoint| match endpoint {
-                StereoPort::Input => AudioEndpoint::Input,
-                StereoPort::Output => AudioEndpoint::Output,
-                StereoPort::Node(index) => AudioEndpoint::Member(1 + order.binary_search(&index).expect("the graph lists every linked effect") as u32),
-                StereoPort::NodeKey(index) => AudioEndpoint::MemberAux(1 + order.binary_search(&index).expect("the graph lists every linked effect") as u32, 0),
-            };
-            let routes = edges.iter().map(|e| AudioRoute { from: port(e.from), to: port(e.to), gain: e.level }).collect::<Vec<_>>();
-            if chain::validate_audio_routes(&list.iter().map(|m| m.id).collect::<Vec<_>>(), &routes).is_err() {
-                left.push(format!("{place} (invalid stereo audio routes)"));
-                continue;
-            }
-            Some(routes)
-        } else {
-            None
-        };
+        if let Some(routes) = &routes
+            && chain::validate_audio_routes(&list.iter().map(|m| m.id).collect::<Vec<_>>(), routes).is_err()
+        {
+            left.push(format!("{place} (invalid stereo audio routes)"));
+            continue;
+        }
         slot.name = CONTAINER.into();
         slot.state = encode_routed(&list, routes.as_deref());
         opened.push(place);
     }
-    for (r, ch) in s.project.channels.iter().enumerate() {
-        if ch.plugin.as_deref() == Some(PATCHER) {
-            let name = ch.name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| format!("channel {}", r + 1));
-            left.push(format!("{name} ({})", NotChain::Instrument.text()));
+    for row in 0..s.project.channels.len() {
+        let ch = &s.project.channels[row];
+        if ch.plugin.as_deref() != Some(PATCHER) {
+            continue;
         }
+        let name = ch.name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| format!("channel {}", row + 1));
+        let Some(raw) = ch.plugin_state.as_deref() else {
+            left.push(format!("{name} ({})", patcher::NotChain::Instrument.text()));
+            continue;
+        };
+        let Some(patch) = patcher::parse(raw) else {
+            left.push(format!("{name} (a state Lemon Studio does not read)"));
+            continue;
+        };
+        let graph = match patch.instrument_graph() {
+            Ok(graph) => graph,
+            Err(why) => {
+                left.push(format!("{name} ({})", why.text()));
+                continue;
+            }
+        };
+        let order = &graph.audio.members;
+        if order.len() > MAX_MEMBERS {
+            left.push(format!("{name} (more than {MAX_MEMBERS} plugins)"));
+            continue;
+        }
+        let list = order.iter().map(|&i| {
+            let n = &patch.nodes[i];
+            let mut member = if n.kind == patcher::INSTRUMENT_NODE {
+                imported_instrument(n, &s.plugins.available).ok_or(n.plugin.as_str())?
+            } else {
+                member_of(n, effects)
+            };
+            member.id = patch_member_id(order, i);
+            Ok(member)
+        }).collect::<Result<Vec<_>, &str>>();
+        let list = match list {
+            Ok(list) => list,
+            Err(plugin) => {
+                left.push(format!("{name} (instrument {plugin} unavailable)"));
+                continue;
+            }
+        };
+        let wiring = Wiring {
+            audio: Some(patch_routes(&graph.audio)),
+            notes: Some(graph.note_inputs.into_iter().map(|i| patch_member_id(order, i)).collect()),
+            ..Wiring::default()
+        };
+        if validate_wiring(&list, &wiring).is_err() {
+            left.push(format!("{name} (invalid Container connections)"));
+            continue;
+        }
+        let ch = &mut s.project.get_mut().channels[row];
+        ch.plugin = Some(CONTAINER.into());
+        ch.plugin_state = Some(encode_with_wiring(&list, &wiring));
+        opened.push(name);
     }
     let mut parts = Vec::new();
     if !opened.is_empty() {

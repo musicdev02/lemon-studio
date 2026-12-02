@@ -11,19 +11,23 @@ use std::ffi::{c_char, c_void, CStr};
 use std::ptr;
 
 use clap_sys::entry::clap_plugin_entry;
-use clap_sys::events::{clap_event_header, clap_event_midi, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI};
+use clap_sys::events::{clap_event_header, clap_event_midi, clap_event_param_value, clap_input_events, clap_output_events, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, CLAP_EVENT_PARAM_VALUE};
 use clap_sys::ext::audio_ports::{clap_audio_port_info, clap_plugin_audio_ports, CLAP_AUDIO_PORT_IS_MAIN, CLAP_EXT_AUDIO_PORTS, CLAP_PORT_MONO, CLAP_PORT_STEREO};
+use clap_sys::ext::params::{clap_param_info, clap_plugin_params, CLAP_EXT_PARAMS, CLAP_PARAM_IS_AUTOMATABLE};
+use clap_sys::ext::state::{clap_plugin_state, CLAP_EXT_STATE};
 use clap_sys::factory::plugin_factory::{clap_plugin_factory, CLAP_PLUGIN_FACTORY_ID};
 use clap_sys::host::clap_host;
 use clap_sys::id::CLAP_INVALID_ID;
 use clap_sys::plugin::{clap_plugin, clap_plugin_descriptor};
 use clap_sys::process::{clap_process, clap_process_status, CLAP_PROCESS_CONTINUE, CLAP_PROCESS_ERROR};
+use clap_sys::stream::{clap_istream, clap_ostream};
 use clap_sys::version::CLAP_VERSION;
 
 pub const ID: &CStr = c"org.lemonstudio.test.multi";
 pub const EFFECT_ID: &CStr = c"org.lemonstudio.test.multi-effect";
 pub const AUX_ONLY_ID: &CStr = c"org.lemonstudio.test.aux-only";
 pub const ERROR_ID: &CStr = c"org.lemonstudio.test.process-error";
+pub const GAIN: u32 = 7;
 
 struct Shared<T>(T);
 // SAFETY: read-only tables of static strings.
@@ -102,6 +106,83 @@ unsafe extern "C" fn port_get(p: *const clap_plugin, index: u32, is_input: bool,
 
 static PORTS: clap_plugin_audio_ports = clap_plugin_audio_ports { count: Some(port_count), get: Some(port_get) };
 
+unsafe fn gain<'a>(plugin: *const clap_plugin) -> &'a mut f64 {
+    // SAFETY: the caller is handling ERROR_ID, whose serialized callbacks own this allocation.
+    unsafe { &mut *(*plugin).plugin_data.cast::<f64>() }
+}
+
+unsafe fn apply_gain(plugin: *const clap_plugin, input: *const clap_input_events) {
+    unsafe {
+        for index in 0..(*input).size.unwrap()(input) {
+            let header = &*(*input).get.unwrap()(input, index);
+            if header.space_id == CLAP_CORE_EVENT_SPACE_ID && header.type_ == CLAP_EVENT_PARAM_VALUE {
+                let event = &*std::ptr::from_ref(header).cast::<clap_event_param_value>();
+                if event.param_id == GAIN {
+                    *gain(plugin) = event.value;
+                }
+            }
+        }
+    }
+}
+
+unsafe extern "C" fn param_count(_: *const clap_plugin) -> u32 { 1 }
+
+unsafe extern "C" fn param_info(_: *const clap_plugin, index: u32, info: *mut clap_param_info) -> bool {
+    if index != 0 { return false; }
+    let info = unsafe { &mut *info };
+    info.id = GAIN;
+    info.flags = CLAP_PARAM_IS_AUTOMATABLE;
+    info.name[..4].copy_from_slice(&[b'G' as c_char, b'a' as c_char, b'i' as c_char, b'n' as c_char]);
+    info.min_value = 0.0;
+    info.max_value = 2.0;
+    info.default_value = 2.0;
+    true
+}
+
+unsafe extern "C" fn param_value(plugin: *const clap_plugin, id: u32, value: *mut f64) -> bool {
+    if id != GAIN { return false; }
+    unsafe { *value = *gain(plugin) };
+    true
+}
+
+unsafe extern "C" fn param_flush(plugin: *const clap_plugin, input: *const clap_input_events, _: *const clap_output_events) {
+    unsafe { apply_gain(plugin, input) };
+}
+
+static PARAMS: clap_plugin_params = clap_plugin_params {
+    count: Some(param_count), get_info: Some(param_info), get_value: Some(param_value),
+    value_to_text: None, text_to_value: None, flush: Some(param_flush),
+};
+
+unsafe extern "C" fn save(plugin: *const clap_plugin, stream: *const clap_ostream) -> bool {
+    // The linked host path expects the length-prefixed JSON used by Lemon's linked plugins.
+    let value = unsafe { gain(plugin) }.to_string();
+    let len = (value.len() as u64).to_le_bytes();
+    let write = unsafe { (*stream).write.unwrap() };
+    unsafe {
+        write(stream, len.as_ptr().cast(), 8) == 8
+            && write(stream, value.as_ptr().cast(), value.len() as u64) == value.len() as i64
+    }
+}
+
+unsafe extern "C" fn load(plugin: *const clap_plugin, stream: *const clap_istream) -> bool {
+    let read = unsafe { (*stream).read.unwrap() };
+    let mut len = [0; 8];
+    if unsafe { read(stream, len.as_mut_ptr().cast(), 8) } != 8 {
+        return false;
+    }
+    let len = u64::from_le_bytes(len);
+    let mut text = [0; 32];
+    if len > text.len() as u64 || unsafe { read(stream, text.as_mut_ptr().cast(), len) } != len as i64 {
+        return false;
+    }
+    let Some(value) = std::str::from_utf8(&text[..len as usize]).ok().and_then(|s| s.parse().ok()) else { return false; };
+    unsafe { *gain(plugin) = value };
+    true
+}
+
+static STATE: clap_plugin_state = clap_plugin_state { save: Some(save), load: Some(load) };
+
 unsafe extern "C" fn yes(_: *const clap_plugin) -> bool {
     true
 }
@@ -109,7 +190,10 @@ unsafe extern "C" fn yes(_: *const clap_plugin) -> bool {
 unsafe extern "C" fn nothing(_: *const clap_plugin) {}
 
 unsafe extern "C" fn destroy(p: *const clap_plugin) {
-    drop(unsafe { Box::from_raw(p as *mut clap_plugin) });
+    let plugin = unsafe { Box::from_raw(p as *mut clap_plugin) };
+    if !plugin.plugin_data.is_null() {
+        drop(unsafe { Box::from_raw(plugin.plugin_data.cast::<f64>()) });
+    }
 }
 
 unsafe extern "C" fn activate(_: *const clap_plugin, _rate: f64, _min: u32, _max: u32) -> bool {
@@ -119,6 +203,16 @@ unsafe extern "C" fn activate(_: *const clap_plugin, _rate: f64, _min: u32, _max
 unsafe extern "C" fn process(plugin: *const clap_plugin, p: *const clap_process) -> clap_process_status {
     let p = unsafe { &*p };
     let n = p.frames_count as usize;
+    let has_gain = !unsafe { (*plugin).plugin_data }.is_null();
+    let rejects = has_gain && n == 17;
+    let multiplier = if has_gain {
+        if !rejects {
+            unsafe { apply_gain(plugin, p.in_events) };
+        }
+        *unsafe { gain(plugin) } as f32
+    } else {
+        2.0
+    };
     let outs = unsafe { std::slice::from_raw_parts(p.audio_outputs, p.audio_outputs_count as usize) };
     for (k, b) in outs.iter().enumerate() {
         let chans = unsafe { std::slice::from_raw_parts(b.data32, b.channel_count as usize) };
@@ -131,7 +225,7 @@ unsafe extern "C" fn process(plugin: *const clap_plugin, p: *const clap_process)
             let output = unsafe { std::slice::from_raw_parts_mut(ch, n) };
             if k == 0 && p.audio_inputs_count > 0 {
                 let input = unsafe { std::slice::from_raw_parts(*(*p.audio_inputs).data32.add(c), n) };
-                output.iter_mut().zip(input).for_each(|(dst, src)| *dst = 2.0 * src);
+                output.iter_mut().zip(input).for_each(|(dst, src)| *dst = multiplier * src);
                 if p.audio_inputs_count == 2 {
                     let second = unsafe { std::slice::from_raw_parts(*(*p.audio_inputs.add(1)).data32.add(c), n) };
                     output.iter_mut().zip(second).for_each(|(dst, src)| *dst += src);
@@ -150,7 +244,7 @@ unsafe extern "C" fn process(plugin: *const clap_plugin, p: *const clap_process)
             }
         }
     }
-    if n == 17 && std::ptr::eq(unsafe { (*plugin).desc }, &ERROR_DESC.0) {
+    if rejects {
         let event = clap_event_midi {
             header: clap_event_header {
                 size: std::mem::size_of::<clap_event_midi>() as u32,
@@ -172,11 +266,13 @@ unsafe extern "C" fn process(plugin: *const clap_plugin, p: *const clap_process)
     CLAP_PROCESS_CONTINUE
 }
 
-unsafe extern "C" fn get_extension(_: *const clap_plugin, id: *const c_char) -> *const c_void {
-    if unsafe { CStr::from_ptr(id) } == CLAP_EXT_AUDIO_PORTS {
-        &PORTS as *const clap_plugin_audio_ports as *const c_void
-    } else {
-        ptr::null()
+unsafe extern "C" fn get_extension(plugin: *const clap_plugin, id: *const c_char) -> *const c_void {
+    let has_gain = !unsafe { (*plugin).plugin_data }.is_null();
+    match unsafe { CStr::from_ptr(id) } {
+        name if name == CLAP_EXT_AUDIO_PORTS => std::ptr::from_ref(&PORTS).cast(),
+        name if has_gain && name == CLAP_EXT_PARAMS => std::ptr::from_ref(&PARAMS).cast(),
+        name if has_gain && name == CLAP_EXT_STATE => std::ptr::from_ref(&STATE).cast(),
+        _ => ptr::null(),
     }
 }
 
@@ -204,7 +300,7 @@ unsafe extern "C" fn create(_: *const clap_plugin_factory, _host: *const clap_ho
     };
     Box::into_raw(Box::new(clap_plugin {
         desc,
-        plugin_data: ptr::null_mut(),
+        plugin_data: if std::ptr::eq(desc, &ERROR_DESC.0) { Box::into_raw(Box::new(2.0f64)).cast() } else { ptr::null_mut() },
         init: Some(yes),
         destroy: Some(destroy),
         activate: Some(activate),

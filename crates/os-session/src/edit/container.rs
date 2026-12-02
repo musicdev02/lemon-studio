@@ -91,6 +91,81 @@ pub fn set_audio_routes(s: &mut crate::session::Session, t: u16, k: u8, routes: 
     Ok(())
 }
 
+pub struct ChannelOutputPort {
+    pub bus: u8,
+    pub connected: bool,
+    pub track: Option<u32>,
+}
+
+pub fn channel_output_ports(s: &crate::session::Session, row: u16) -> Vec<ChannelOutputPort> {
+    let Some((_, wiring)) = state_in(&s.project, row, CHANNEL).and_then(decode_routed) else { return Vec::new() };
+    let mut ports = wiring.channel_outputs.iter().map(|(&bus, &track)| (bus, (false, Some(track))))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    for bus in wiring.connected_outputs() {
+        ports.entry(bus).or_default().0 = true;
+    }
+    ports.into_iter().map(|(bus, (connected, track))| ChannelOutputPort { bus, connected, track }).collect()
+}
+
+pub fn set_channel_output(
+    s: &mut crate::session::Session, row: u16, bus: u8, track: Option<u32>,
+) -> Result<(), String> {
+    let b = state_in(&s.project, row, CHANNEL).ok_or("Channel Container not found")?;
+    let (members, mut wiring) = decode_routed(b).ok_or("Unable to read this Container")?;
+    let before = wiring.channel_outputs.get(&bus).copied();
+    if let Some(id) = track {
+        if !wiring.connected_outputs().any(|b| b == bus) {
+            return Err("Connect audio to this Container output first".into());
+        }
+        let last = super::mixer::max_insert(&s.project);
+        if id == 0 || !s.project.mixer.iter().any(|m| m.id.0 == id && m.index <= last) {
+            return Err("That mixer track is unavailable".into());
+        }
+        wiring.channel_outputs.insert(bus, id);
+    } else {
+        wiring.channel_outputs.remove(&bus);
+    }
+    if before != track {
+        let b = state_in_mut(s.project.get_mut(), row, CHANNEL).ok_or("Channel Container not found")?;
+        *b = encode_with_wiring(&members, &wiring);
+    }
+    Ok(())
+}
+
+pub(crate) fn set_mixer_input(project: &mut Project, track: u16, slot: u8, bus: usize, port: usize) -> Option<()> {
+    if slot == CHANNEL || bus > os_engine::MAX_HOSTED_AUX_INPUTS {
+        return None;
+    }
+    let bus = bus as u8;
+    let (members, mut wiring) = decode_routed(state_in(project, track, slot)?)?;
+    let before = wiring.slot_inputs.get(&bus).copied();
+    let selected = if let Some(port) = port.checked_sub(1) {
+        if bus > 1 && !wiring.connected_inputs().any(|n| n + 1 == bus) {
+            return None;
+        }
+        let from = *super::mixer::inputs_in(project, track).get(port)?;
+        if !crate::effect_ports::valid_output(project, from, track) {
+            return None;
+        }
+        let id = project.mixer.iter().find(|m| m.index == from)?.id.0;
+        if id == 0 {
+            return None;
+        }
+        Some(id)
+    } else {
+        None
+    };
+    if selected != before {
+        if let Some(id) = selected {
+            wiring.slot_inputs.insert(bus, id);
+        } else {
+            wiring.slot_inputs.remove(&bus);
+        }
+        *state_in_mut(project, track, slot)? = encode_with_wiring(&members, &wiring);
+    }
+    Some(())
+}
+
 /// Instrument IDs receiving the channel's notes, or none for the default fan-out.
 pub fn note_inputs(s: &crate::session::Session, row: u16) -> Option<Vec<u32>> {
     let bytes = state_in(&s.project, row, CHANNEL)?;

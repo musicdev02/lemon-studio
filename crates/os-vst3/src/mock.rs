@@ -53,6 +53,7 @@ pub struct Probe {
     pub extra: AtomicBool,
     pub aux_output: AtomicBool,
     pub aux_inputs: AtomicBool,
+    pub mono_main: AtomicBool,
     /// Exposes a note output that sends events only after the host activates it.
     pub event_output: AtomicBool,
     pub transport_gate: AtomicBool,
@@ -307,7 +308,8 @@ impl IComponent for Component {
             info.flags = 0;
             return kResultOk;
         }
-        info.channel_count = if dir == 0 && index == 3 { 1 } else { 2 };
+        let mono = (index == 0 && self.probe.mono_main.load(Ordering::Acquire)) || (dir == 0 && index == 3);
+        info.channel_count = if mono { 1 } else { 2 };
         let name = match (dir, index) {
             (0, 0) => "In",
             (0, 1) => "Key",
@@ -360,7 +362,8 @@ impl IComponent for Component {
 
 impl IAudioProcessor for Component {
     unsafe fn set_bus_arrangements(&self, inputs: *mut SpeakerArrangement, num_ins: i32, outputs: *mut SpeakerArrangement, num_outs: i32) -> tresult {
-        let ok = num_ins == 1 && num_outs == 1 && unsafe { *inputs == 3 && *outputs == 3 };
+        let main = if self.probe.mono_main.load(Ordering::Acquire) { 1 << 19 } else { 3 };
+        let ok = num_ins == 1 && num_outs == 1 && unsafe { *inputs == main && *outputs == main };
         self.probe.log(format!("comp.set_bus_arrangements {ok}"));
         if ok { kResultOk } else { kResultFalse }
     }
@@ -369,7 +372,8 @@ impl IAudioProcessor for Component {
         if index < 0 || index >= unsafe { self.get_bus_count(0, dir) } {
             return kInvalidArgument;
         }
-        unsafe { *arr = if dir == 0 && index == 3 { 1 << 19 } else { 3 } };
+        let mono = (index == 0 && self.probe.mono_main.load(Ordering::Acquire)) || (dir == 0 && index == 3);
+        unsafe { *arr = if mono { 1 << 19 } else { 3 } };
         kResultOk
     }
 
@@ -442,7 +446,11 @@ impl IAudioProcessor for Component {
             let transport_gain = if before_beat && self.probe.transport_gate.load(Ordering::Acquire) { 0.0 } else { 1.0 };
             unsafe {
                 let (ib, ob) = (&*d.inputs, &*d.outputs);
-                for c in 0..2 {
+                let channels = if self.probe.mono_main.load(Ordering::Acquire) { 1 } else { 2 };
+                if ib.num_channels != channels || ob.num_channels != channels {
+                    return kResultFalse;
+                }
+                for c in 0..channels as usize {
                     let i = std::slice::from_raw_parts(*(ib.buffers as *mut *mut f32).add(c), n);
                     let o = std::slice::from_raw_parts_mut(*(ob.buffers as *mut *mut f32).add(c), n);
                     let (mut gc, mut p) = (self.gain.get(), 0);

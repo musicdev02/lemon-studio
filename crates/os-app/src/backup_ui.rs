@@ -45,24 +45,24 @@ impl App {
     }
 
     /// Writes a backup of the project as it is now, named for local time `t`, then deletes its oldest autosaves beyond
-    /// Maximum (`prefs::BACKUP_MAXIMUM`). Returns the file (one already written in the same minute is not
-    /// overwritten); None while the project cannot be written now.
+    /// Maximum (`prefs::BACKUP_MAXIMUM`). Returns this session's file for the minute, or None while the project
+    /// cannot be written now.
     pub fn write_backup(&mut self, t: NaiveDateTime) -> Option<Result<PathBuf, String>> {
         let (target, mut snap) = match place(&self.state.session, t) {
             Ok(Place::Write(target, snap)) => (target, snap),
             Ok(Place::Done(target)) => return Some(Ok(target)),
             Err(e) => return Some(Err(e)),
         };
-        let done = self.save_copy(target.clone())?;
-        if done.is_ok() {
+        let done = target.publish(|path| self.write_copy(path, &mut |_| {}, crate::project_io::WriteKind::Backup))?;
+        if let Ok(target) = &done {
             if let Some(mut pattern) = self.state.piano_dlg.committed_pattern(&snap.0) {
                 pattern.swap(&mut snap.0);
             }
-            if let Err(error) = wrote(&mut self.state.session, &target, snap) {
+            if let Err(error) = wrote(&mut self.state.session, target, snap) {
                 self.state.message = Some(recovery_error(&error));
             }
         }
-        Some(done.map(|()| target))
+        Some(done)
     }
 
     /// Offers a readable autosave from an interrupted run when no project was supplied at launch.
@@ -370,6 +370,73 @@ mod tests {
         assert_eq!(right.state.session.path.as_deref(), Some(right_path.as_path()));
         prefs::set_number(&prefs::BACKUP_MAXIMUM, prefs::BACKUP_MAXIMUM.default);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn two_windows_autosaving_one_project_keep_independent_recovery_audio() {
+        let root = scratch("two-copies");
+        std::fs::create_dir_all(&root).unwrap();
+        let project = root.join("Song.lemon");
+        let mut first = App::new(None);
+        assert!(first.save_to_result(project.clone()));
+        let original = std::fs::read(&project).unwrap();
+        let open = || {
+            let mut app = App::new(Some(project.clone()));
+            let limit = Instant::now() + Duration::from_secs(5);
+            while app.state.session.loading.is_some() {
+                assert!(Instant::now() < limit, "the project should finish opening");
+                app.tick();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            app
+        };
+        let mut second = open();
+        let row = first.state.session.project.channels.len();
+        let t = at(11, 5, 11, 0);
+        let add = |app: &mut App, name: &str, level: f32| {
+            let path = root.join(name);
+            os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&path).unwrap(), 44100, &[level; 512]).unwrap();
+            crate::control::command::Command::AddAudioClip {
+                path: path.to_str().unwrap().into(), track: 1, position: 0, mixer: None,
+            }.apply(&mut app.state.session).unwrap();
+            app.write_backup(t).unwrap().unwrap()
+        };
+        let left = add(&mut first, "Left.wav", 0.25);
+        let left_bytes = std::fs::read(&left).unwrap();
+        let right = add(&mut second, "Right.wav", -0.25);
+        assert_ne!(right, left);
+        assert_eq!(second.write_backup(t), Some(Ok(right.clone())), "the same window reuses its own backup for this minute");
+        assert_eq!(crate::project_files::backup_candidates(&[right.parent().unwrap().to_path_buf()], "Song"), [right.clone(), left.clone()]);
+        assert_eq!(std::fs::read(&left).unwrap(), left_bytes);
+        let right_bytes = std::fs::read(&right).unwrap();
+        recovery::simulate_interruption(&mut second.state.session);
+        drop(second);
+
+        let mut restarted = App::new(None);
+        assert!(restarted.offer_crash_recovery(), "only the interrupted window's snapshot is offered");
+        restarted.dialog_click(crate::dialog::DHit::Button(0));
+        assert_eq!(restarted.state.session.path.as_deref(), Some(project.as_path()));
+        assert!(restarted.unsaved());
+        let stored = restarted.state.session.project.channels[row].sample_path.as_deref().unwrap();
+        let resolved = crate::plugins::resolve_sample(&restarted.state.session.settings, stored);
+        assert_eq!(os_engine::sample::load_shared(Path::new(&resolved)).unwrap().left[0], -0.25);
+        assert_eq!(std::fs::read(&project).unwrap(), original);
+        assert_eq!(std::fs::read(&left).unwrap(), left_bytes);
+        assert_eq!(std::fs::read(&right).unwrap(), right_bytes);
+        drop((first, restarted));
+
+        // Once retention or the user removes the unnumbered path, a new save still sorts after the numbered copy.
+        std::fs::remove_file(&left).unwrap();
+        let mut next = open();
+        next.state.set_tempo(142.0);
+        prefs::set_number(&prefs::BACKUP_MAXIMUM, 1);
+        let latest = next.write_backup(t).unwrap().unwrap();
+        prefs::set_number(&prefs::BACKUP_MAXIMUM, prefs::BACKUP_MAXIMUM.default);
+        assert!(latest.is_file() && latest != left && !right.exists());
+        assert_eq!(crate::project_io::read(&latest).unwrap().1.tempo, Some(142.0));
+        drop(next);
+        os_engine::sample::set_thread_search_folders(Vec::new());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

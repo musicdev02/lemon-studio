@@ -31,6 +31,7 @@ impl From<ContainerAudioRouteIn> for crate::container::AudioRoute {
     fn from(route: ContainerAudioRouteIn) -> Self {
         use crate::container::AudioEndpoint;
         let port = |id, bus, boundary| match (id, bus) {
+            (0, Some(bus)) if boundary == AudioEndpoint::Input => AudioEndpoint::InputAux(bus),
             (0, Some(bus)) if boundary == AudioEndpoint::Output => AudioEndpoint::OutputAux(bus),
             (id, Some(bus)) => AudioEndpoint::MemberAux(id, bus),
             (0, None) => boundary,
@@ -47,7 +48,8 @@ impl From<ContainerAudioRouteIn> for crate::container::AudioRoute {
 impl From<crate::container::AudioRoute> for ContainerAudioRouteIn {
     fn from(route: crate::container::AudioRoute) -> Self {
         let bus = |endpoint| match endpoint {
-            crate::container::AudioEndpoint::MemberAux(_, bus) | crate::container::AudioEndpoint::OutputAux(bus) => Some(bus),
+            crate::container::AudioEndpoint::MemberAux(_, bus) | crate::container::AudioEndpoint::InputAux(bus)
+                | crate::container::AudioEndpoint::OutputAux(bus) => Some(bus),
             _ => None,
         };
         Self {
@@ -579,6 +581,8 @@ pub enum Command {
     SetPoints { channel: u32, points: Vec<PointIn> },
     /// Replace the ordered targets of an automation clip. An empty list unlinks it from every control.
     SetAutomationTargets { channel: u32, targets: Vec<u32> },
+    /// Set the natural Tempo interval of an automation source, in thousandths of a BPM.
+    SetAutomationTempoRange { channel: u32, min: i32, max: i32 },
     /// Link a mixer-slot controller output to a target, or remove the target's link if the source is omitted.
     SetControllerLink {
         target: u32,
@@ -734,6 +738,7 @@ pub enum Command {
     RemoveMember { container: u32, member: u32 },
     /// Explicit stereo routes of a container; null restores the serial chain.
     SetContainerAudioRoutes { container: u32, routes: Option<Vec<ContainerAudioRouteIn>> },
+    SetContainerOutputTrack { container: u32, bus: u8, track: Option<u32> },
     /// Instruments receiving this channel's notes. Null restores the default fan-out.
     SetContainerNoteInputs { container: u32, members: Option<Vec<u32>> },
     /// Connect or disconnect notes between two members of a rack Container.
@@ -1226,6 +1231,7 @@ pub enum Taken {
     Points(u32, Vec<os_model::AutoPoint>),
     /// An automation clip's targets, by its channel's id.
     AutomationTargets(u32, Vec<u32>),
+    AutomationTempoRange(u32, os_model::TempoRange),
     /// The ordered internal link records, including imported formulas and opaque fields.
     ControllerLinks(Vec<os_model::ControllerLink>),
     EffectOutputs(Vec<os_model::EffectOutput>),
@@ -1415,6 +1421,7 @@ impl Taken {
                 | Taken::Locks(_)
                 | Taken::Points(..)
                 | Taken::AutomationTargets(..)
+                | Taken::AutomationTempoRange(..)
                 | Taken::ControllerLinks(_)
                 | Taken::EffectOutputs(_)
                 | Taken::Zips(_)
@@ -1674,6 +1681,7 @@ impl Command {
             Command::AddArrangement { .. } => "Add arrangement",
             Command::SetPoints { .. } => crate::edit::playlist::ARRANGER_EDIT,
             Command::SetAutomationTargets { .. } => "Automation clip targets",
+            Command::SetAutomationTempoRange { .. } => "Automation clip Tempo range",
             Command::SetControllerLink { .. } => "Internal controller link",
             Command::SetControllerMapping { .. } => "Internal controller mapping",
             Command::SetSurfaceControl { .. } => "Edit surface control",
@@ -1697,6 +1705,7 @@ impl Command {
             Command::MoveMember { .. } => crate::container::MOVE,
             Command::RemoveMember { .. } => crate::container::REMOVE,
             Command::SetContainerAudioRoutes { .. } => "Container audio routing",
+            Command::SetContainerOutputTrack { .. } => "Container output track",
             Command::SetContainerNoteInputs { .. } => "Container note inputs",
             Command::SetContainerNoteRoute { .. } => "Container note routing",
             Command::EditContainerMacros { edit, .. } => edit.label(),
@@ -1870,6 +1879,7 @@ impl Command {
             Command::SetArrangement { arrangement, .. } => Taken::Arrangement(Box::new(arrangement_of(p, *arrangement)?.clone())),
             Command::SetPoints { channel, .. } => Taken::Points(*channel, auto_of(p, *channel)?.points.clone()),
             Command::SetAutomationTargets { channel, .. } => Taken::AutomationTargets(*channel, auto_of(p, *channel)?.targets.clone()),
+            Command::SetAutomationTempoRange { channel, .. } => Taken::AutomationTempoRange(*channel, auto_of(p, *channel)?.tempo_range),
             Command::SetControllerLink { .. } | Command::SetControllerMapping { .. } => Taken::ControllerLinks(p.controller_links.clone()),
             Command::SetSurfaceControl { owner, .. } => {
                 let (track, _) = crate::edit::automation::surface_slot(p, *owner).ok_or("the Control Surface slot is gone")?;
@@ -1889,6 +1899,7 @@ impl Command {
             | Command::MoveMember { container, .. }
             | Command::RemoveMember { container, .. }
             | Command::SetContainerAudioRoutes { container, .. }
+            | Command::SetContainerOutputTrack { container, .. }
             | Command::SetContainerNoteInputs { container, .. }
             | Command::SetContainerNoteRoute { container, .. }
             | Command::EditContainerMacros { container, .. }
@@ -1968,6 +1979,7 @@ impl Command {
                 Taken::Swap(c, now) => Taken::Swap(Box::new(p.channels[channel_row(p, *now)?].clone()), c.id.0),
                 Taken::Points(ch, _) => Taken::Points(*ch, auto_of(p, *ch)?.points.clone()),
                 Taken::AutomationTargets(ch, _) => Taken::AutomationTargets(*ch, auto_of(p, *ch)?.targets.clone()),
+                Taken::AutomationTempoRange(ch, _) => Taken::AutomationTempoRange(*ch, auto_of(p, *ch)?.tempo_range),
                 Taken::ControllerLinks(_) => Taken::ControllerLinks(p.controller_links.clone()),
                 Taken::EffectOutputs(_) => Taken::EffectOutputs(p.effect_outputs.clone()),
                 Taken::Removed(r) => Taken::Deleted(r.thing(), r.made(p)),
@@ -2023,6 +2035,7 @@ impl Command {
             | Taken::Row(..)
             | Taken::Points(..)
             | Taken::AutomationTargets(..)
+            | Taken::AutomationTempoRange(..)
             | Taken::ControllerLinks(_)
             | Taken::EffectOutputs(_)
             | Taken::Swap(..) => {}
@@ -2761,7 +2774,10 @@ impl Command {
             }
             Command::InsertContainerPreset { target, name, state } => {
                 use crate::container_preset::Target;
-                crate::container_preset::validate(target.kind(), &state)?;
+                let state = match crate::container_preset::portable_state(target.kind(), &state)? {
+                    std::borrow::Cow::Borrowed(_) => state,
+                    std::borrow::Cow::Owned(bytes) => bytes,
+                };
                 match target {
                     Target::Rack => {
                         let name = text(&name).unwrap_or_else(|| crate::container::CONTAINER.into());
@@ -2940,7 +2956,7 @@ impl Command {
             Command::SetSlotMainInput { track, slot, port } => {
                 let t = track_number(&s.project, track)?;
                 if !crate::project_plugins::set_slot_main_input(s.project.get_mut(), &s.plugins, t, slot, port as usize) {
-                    return Err("This effect does not use the wrapper's main input".into());
+                    return Err("This effect cannot use that main input".into());
                 }
                 none
             }
@@ -3375,6 +3391,15 @@ impl Command {
                 s.control.settle(s.project.get_mut());
                 none
             }
+            Command::SetAutomationTempoRange { channel, min, max } => {
+                let range = os_model::TempoRange::new(min, max).ok_or("Tempo range must be positive and ascending")?;
+                let row = channel_row(&s.project, channel)?;
+                let index = s.project.channels[row].index;
+                let auto = s.project.get_mut().automation_mut(index).ok_or("No automation clip on that channel")?;
+                auto.tempo_range = range;
+                s.touched.repaint = true;
+                none
+            }
             Command::SetAutomationTargets { channel, targets } => {
                 let row = channel_row(&s.project, channel)?;
                 let index = s.project.channels[row].index;
@@ -3775,6 +3800,15 @@ impl Command {
                 s.touched.repaint = true;
                 none
             }
+            Command::SetContainerOutputTrack { container, bus, track } => {
+                let (row, place) = crate::edit::container::id_place(s, container).ok_or_else(|| format!("no container {container}"))?;
+                if place != crate::container::CHANNEL {
+                    return Err("Mixer slot outputs use an existing mixer cable".into());
+                }
+                crate::edit::container::set_channel_output(s, row, bus, track)?;
+                s.touched.repaint = true;
+                none
+            }
             Command::SetContainerNoteInputs { container, members } => {
                 let (row, place) = crate::edit::container::id_place(s, container).ok_or_else(|| format!("no container {container}"))?;
                 if place != crate::container::CHANNEL {
@@ -3944,6 +3978,15 @@ fn put(s: &mut crate::session::Session, t: Taken) {
                     a.points = points;
                 }
                 s.touched.repaint = true;
+            }
+        }
+        Taken::AutomationTempoRange(ch, range) => {
+            if let Ok(row) = channel_row(&s.project, ch) {
+                let index = s.project.channels[row].index;
+                if let Some(a) = s.project.get_mut().automation_mut(index) {
+                    a.tempo_range = range;
+                    s.touched.repaint = true;
+                }
             }
         }
         Taken::AutomationTargets(ch, targets) => {

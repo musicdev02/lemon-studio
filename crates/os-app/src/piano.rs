@@ -835,6 +835,173 @@ pub fn select_range(s: &mut State, a: u32, b: u32) {
     s.piano.range = if b > a { Some((a, b)) } else { None };
 }
 
+/// Select notes by the preview keyboard's inclusive pitch band, within any existing ruler range.
+pub(crate) fn select_pitches(s: &mut State, a: u16, b: u16, base: &[usize]) {
+    let Some(ch) = channel(s) else { return };
+    let pitches = a.min(b)..=a.max(b);
+    let mut sel: Vec<_> = notes(&s.session).iter().enumerate().filter_map(|(i, n)| {
+        (n.channel == ch && pitches.contains(&n.key) && s.piano.range.is_none_or(|(from, to)| (from..to).contains(&n.position))).then_some(i)
+    }).collect();
+    sel.extend_from_slice(base);
+    sel.sort_unstable();
+    sel.dedup();
+    s.piano.select_filtered(s.pattern(), ch, sel);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpaceEdit {
+    Insert { slice: bool },
+    Delete,
+}
+
+struct SpaceContents {
+    notes: Vec<Note>,
+    controls: Vec<os_model::ControlPoint>,
+    length: Option<u32>,
+    control_end: u32,
+}
+
+/// A sliced note keeps its identity on the left and gets a new attack on the right.
+fn insert_space(pattern: &os_model::Pattern, before_length: u32, start: u32, end: u32, slice: bool) -> Result<SpaceContents, &'static str> {
+    let added = end - start;
+    let limit = "The inserted space would move pattern content past the last tick";
+    let shift = |tick: u32| tick.checked_add(added).ok_or(limit);
+    let mut notes = Vec::with_capacity(pattern.notes.len());
+    for &note in &pattern.notes {
+        if note.position >= start {
+            let position = shift(note.position)?;
+            position.checked_add(note.length.max(1)).ok_or(limit)?;
+            notes.push(Note { position, ..note });
+        } else if slice && note.length > start - note.position {
+            let left = start - note.position;
+            let length = note.length - left;
+            end.checked_add(length).ok_or(limit)?;
+            notes.push(Note { length: left, ..note });
+            notes.push(Note { position: end, length, id: os_model::Id::NONE, ..note });
+        } else {
+            notes.push(note);
+        }
+    }
+    let mut controls = pattern.controls.clone();
+    let mut control_end = 0;
+    for point in controls.iter_mut().filter(|p| p.position >= start) {
+        let audible = point.position < before_length;
+        point.position = shift(point.position)?;
+        if audible {
+            control_end = control_end.max(point.position.checked_add(1).ok_or(limit)?);
+        }
+    }
+    let length = pattern.length.map(|l| if start <= l && l > 0 { shift(l) } else { Ok(l) }).transpose()?;
+    Ok(SpaceContents { notes, controls, length, control_end })
+}
+
+/// Cut a half-open interval out of each gate. A note held across the whole interval remains a single note.
+fn delete_space(pattern: &os_model::Pattern, before_length: u32, start: u32, end: u32) -> SpaceContents {
+    let width = u64::from(end - start);
+    let close = |tick: u64| tick - tick.saturating_sub(u64::from(start)).min(width);
+    let notes = pattern.notes.iter().filter_map(|&note| {
+        let position = close(u64::from(note.position)) as u32;
+        if note.length == 0 {
+            return (!(start..end).contains(&note.position)).then_some(Note { position, ..note });
+        }
+        let length = (close(u64::from(note.position) + u64::from(note.length)) - u64::from(position)) as u32;
+        (length != 0).then_some(Note { position, length, ..note })
+    }).collect();
+    let mut control_end = 0;
+    let controls = pattern.controls.iter().filter(|point| !(start..end).contains(&point.position)).map(|&point| {
+        let position = close(u64::from(point.position)) as u32;
+        if point.position < before_length {
+            control_end = control_end.max(position + 1);
+        }
+        os_model::ControlPoint { position, ..point }
+    }).collect();
+    let length = pattern.length.and_then(|l| {
+        let remaining = close(u64::from(l)) as u32;
+        (remaining > 0 || l == 0).then_some(remaining)
+    });
+    SpaceContents { notes, controls, length, control_end }
+}
+
+pub(crate) fn edit_space(s: &mut State, start: u32, end: u32, edit: SpaceEdit) -> Result<bool, &'static str> {
+    use crate::control::command::{Command, Taken};
+    use crate::history::Snap;
+    use os_model::ClipSource;
+
+    crate::history::settle(&mut s.session);
+    crate::control_ui::settle_ids(s);
+    let number = s.pattern();
+    let project = &s.session.project;
+    let Some(pattern) = project.pattern(number) else { return Ok(false) };
+    let before_length = project.pattern_length(number);
+    let SpaceContents { notes, controls, length, control_end } = match edit {
+        SpaceEdit::Insert { slice } => insert_space(pattern, before_length, start, end, slice)?,
+        SpaceEdit::Delete => delete_space(pattern, before_length, start, end),
+    };
+    if notes == pattern.notes && controls == pattern.controls && length == pattern.length {
+        return Ok(false);
+    }
+
+    let before = Snap::pattern(&s.session, number);
+    let pattern = pattern_mut(&mut s.session);
+    (pattern.notes, pattern.controls, pattern.length) = (notes, controls, length);
+    s.piano.clear_selection();
+    s.piano.range = (edit != SpaceEdit::Delete).then_some((start, end));
+    finish_edit(s);
+    let project = &s.session.project;
+    // Auto length ordinarily follows notes. Keep moved control-only material audible if it used to fit the pattern.
+    if length.unwrap_or(0) == 0 && control_end > project.pattern_length(number) {
+        let length = project.pattern_bar_end(number, control_end);
+        pattern_mut(&mut s.session).length = Some(length);
+    }
+
+    let after_length = s.session.project.pattern_length(number);
+    let arrangements: Vec<_> = if after_length == before_length {
+        Vec::new()
+    } else {
+        s.session.project.arrangements.iter().filter(|a| a.clips.iter().any(|c| {
+            c.source == ClipSource::Pattern(number) && c.window.is_none() && c.length == before_length
+        })).map(|a| Command::Put(Box::new(Taken::Arrangement(Box::new(a.clone()))))).collect()
+    };
+    let before = if arrangements.is_empty() { before } else { Snap::Several(vec![before, Snap::Commands(arrangements)]) };
+    crate::edit::playlist::refit_pattern_clips(&mut s.session, number, before_length);
+    crate::control_ui::settle_ids(s);
+    let title = match edit {
+        SpaceEdit::Insert { slice: true } => "Slice and insert Piano Roll space",
+        SpaceEdit::Insert { slice: false } => "Insert Piano Roll space",
+        SpaceEdit::Delete => "Delete Piano Roll space",
+    };
+    crate::history::record(&mut s.session, title, before);
+    crate::history::done_with(&mut s.session);
+    Ok(true)
+}
+
+/// The first onset and last visible end of a phrase that can be stretched with the ruler handle.
+pub(crate) fn stretch_span(s: &crate::session::Session, selection: &[usize]) -> Option<(u32, u32)> {
+    let notes = notes(s);
+    let mut selected = selection.iter().filter_map(|&i| notes.get(i));
+    let first = selected.next()?;
+    let second = selected.next()?;
+    let end = |n: &Note| n.position.saturating_add(shown_len(s, n));
+    let (start, end) = selected.fold((first.position.min(second.position), end(first).max(end(second))), |(start, last), n| {
+        (start.min(n.position), last.max(end(n)))
+    });
+    (start < end).then_some((start, end))
+}
+
+/// Transform both note edges around the first onset. A Rack step keeps its implicit gate.
+pub(crate) fn stretch_note(mut note: Note, span: (u32, u32), edge: u32) -> Note {
+    let (start, end) = span;
+    let width = u64::from(end - start);
+    let target_width = u64::from(edge - start);
+    let at = |tick: u32| start + ((u64::from(tick - start) * target_width + width / 2) / width) as u32;
+    let position = at(note.position).min(u32::MAX - 1);
+    if note.length != 0 {
+        note.length = at(note.position.saturating_add(note.length)).saturating_sub(position).max(1);
+    }
+    note.position = position;
+    note
+}
+
 /// The selection, or every note of the channel when nothing is selected (§9 selection editing).
 pub fn targets(s: &State) -> Vec<usize> {
     let ch = channel(s);

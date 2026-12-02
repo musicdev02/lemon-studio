@@ -880,6 +880,7 @@ pub fn load(file: &FlpFile) -> Result<Project, ProjectError> {
         p.channels.push(ch);
     }
     crate::lemon::load_full_porta(file, &mut p.channels);
+    crate::lemon::load_automation_tempo_ranges(file, &mut p.automations);
     crate::lemon::load_arp_templates(file, &mut p.channels);
     for &i in &l.links {
         let d = events[i].data().unwrap_or(&[]);
@@ -1710,7 +1711,7 @@ fn flat_automation(channel: u16, targets: Vec<u32>, bipolar: bool, value: f64, b
     let mut first = AutoPoint::new(0.0, value);
     first.flag = 0;
     let lfo = ClipLfo { mode: u8::from(bipolar), ..ClipLfo::default() };
-    Automation { channel, targets, points: vec![first, AutoPoint::new(beats.max(0.0), value)], header, tail, lfo }
+    Automation { channel, targets, points: vec![first, AutoPoint::new(beats.max(0.0), value)], header, tail, lfo, tempo_range: Default::default() }
 }
 
 fn le_i32(d: &[u8], o: usize) -> i32 {
@@ -1812,7 +1813,7 @@ fn decode_automation(channel: u16, d: &[u8]) -> Option<Automation> {
     let mut header = d[..AUTO_HEADER_LEN].to_vec();
     header[17..21].fill(0); // the count is written from the points
     let (lfo, tail) = split_lfo(&mut header, &d[end..]);
-    Some(Automation { channel, targets: Vec::new(), points, header, tail, lfo })
+    Some(Automation { channel, targets: Vec::new(), points, header, tail, lfo, tempo_range: Default::default() })
 }
 
 fn encode_automation(a: &Automation) -> Vec<u8> {

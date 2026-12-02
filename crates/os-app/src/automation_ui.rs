@@ -22,6 +22,9 @@ pub enum CmdLink {
     Clip { clip: u16, target: u32, edit: ClipLink },
     Controller { target: u32, source: Option<ControllerSource> },
     EditMapping(u32),
+    EditTempoRange(u32),
+    CopyState(u32),
+    PasteState(u32),
     Smoothing(u32, bool),
     ResetMapping(u32),
 }
@@ -129,10 +132,105 @@ pub fn target_items(s: &State, clip: u16) -> Vec<PItem> {
     }).collect()
 }
 
+fn tempo_range(s: &State, owner: u32) -> Option<os_model::TempoRange> {
+    let clip = clip_by_owner(s, owner)?;
+    clip.targets.iter().any(|&target| same_target(target, os_model::target::TEMPO)).then_some(clip.tempo_range)
+}
+
+pub fn tempo_range_text(s: &State, owner: u32) -> String {
+    tempo_range(s, owner).map(|range| {
+        let (min, max) = range.bounds();
+        format!("{}..{}", f64::from(min) / 1000.0, f64::from(max) / 1000.0)
+    }).unwrap_or_default()
+}
+
+pub fn set_tempo_range(s: &mut State, owner: u32, text: &str) -> Result<(), String> {
+    let old = tempo_range(s, owner).ok_or("This clip no longer has a Tempo target")?;
+    let parse = |word: &str| {
+        let value = word.trim().parse::<f64>().ok()? * 1000.0;
+        let stored = value.round();
+        if !(1.0..=f64::from(i32::MAX)).contains(&stored) || (value - stored).abs() > 0.000_001 {
+            return None;
+        }
+        Some(stored as i32)
+    };
+    let range = text.split_once("..").and_then(|(min, max)| os_model::TempoRange::new(parse(min)?, parse(max)?));
+    let range = range.ok_or("Enter two increasing positive BPM values, such as 10..600, with up to three decimal places")?;
+    if range != old {
+        let (min, max) = range.bounds();
+        let command = Command::SetAutomationTempoRange { channel: owner, min, max };
+        crate::control_ui::command(s, command.name(), None, vec![command])?;
+    }
+    Ok(())
+}
+
+/// Clipboard contents in source beats and normalized levels. The destination keeps its placement and links.
+#[derive(Clone)]
+pub(crate) struct ClipState {
+    points: Vec<os_model::AutoPoint>,
+    lfo: os_model::clip_lfo::ClipLfo,
+}
+
+fn clip_by_owner(s: &State, owner: u32) -> Option<&os_model::Automation> {
+    let project = &s.session.project;
+    let channel = project.channels.iter().find(|channel| channel.id.0 == owner)?;
+    project.automation(channel.index)
+}
+
+fn paste_state(s: &mut State, owner: u32) -> Option<String> {
+    use crate::control::command::Taken;
+
+    let clip = clip_by_owner(s, owner)?;
+    let mut state = s.automation_clipboard.clone()?;
+    let mut commands = Vec::new();
+    if clip.points != state.points {
+        // Point IDs are local to the owner. The pasted curve needs its own IDs.
+        for point in &mut state.points {
+            point.id = os_model::Id::NONE;
+        }
+        commands.push(Command::Put(Box::new(Taken::Points(owner, state.points))));
+    }
+    if clip.lfo != state.lfo {
+        commands.push(Command::Put(Box::new(Taken::Lfo(owner, Box::new(state.lfo)))));
+    }
+    if commands.is_empty() {
+        return None;
+    }
+    match crate::control_ui::command(s, "Paste automation clip state", None, commands) {
+        Ok(_) => {
+            crate::control_ui::settle_ids(s);
+            None
+        }
+        Err(error) => Some(error),
+    }
+}
+
 impl App {
+    pub fn open_automation_clip_options(&mut self, clip: u16) {
+        crate::control_ui::settle_ids(&mut self.state);
+        let project = &self.state.session.project;
+        let Some(channel) = project.channel(clip).filter(|_| project.automation(clip).is_some()) else { return };
+        let owner = channel.id.0;
+        let copy = PItem::new("Copy state", Cmd::Automation(CmdLink::CopyState(owner)));
+        let mut paste = PItem::new("Paste state", Cmd::Automation(CmdLink::PasteState(owner)));
+        if self.state.automation_clipboard.is_none() {
+            paste = paste.off();
+        }
+        let (x, y) = self.mouse;
+        let items = vec![copy, paste];
+        self.state.playlist.popup = Some(Popup { x, y, items, sub: None, scroll: [0; 2] });
+        self.invalidate();
+    }
+
     pub fn open_automation_targets(&mut self, clip: u16) {
+        crate::control_ui::settle_ids(&mut self.state);
         let mut items = vec![PItem::head("Automation targets")];
         items.extend(target_items(&self.state, clip));
+        if let Some(channel) = self.state.session.project.channel(clip)
+            && tempo_range(&self.state, channel.id.0).is_some()
+        {
+            items.push(PItem::new("Tempo range (BPM)...", Cmd::Automation(CmdLink::EditTempoRange(channel.id.0))));
+        }
         if let Some((target, name, _)) = self.state.tweaks.first().and_then(|t| self.tweak_automation(t)) {
             if has_target(&self.state.session.project, target)
                 && self.state.session.project.automation(clip).is_some_and(|a| !a.targets.iter().any(|&t| same_target(t, target)))
@@ -191,6 +289,22 @@ pub fn run(s: &mut State, cmd: CmdLink, at: (f32, f32)) -> Option<String> {
             let x = at.0.min((s.screen.0 - MAPPING_FIELD_WIDTH - 8.0).max(0.0));
             let y = at.1.min((s.screen.1 - 28.0).max(0.0));
             crate::playlist::start_edit(s, EditTarget::InternalMapping(target), (x, y));
+            if let Some(edit) = &mut s.playlist.edit {
+                edit.sel = true;
+            }
+            None
+        }
+        CmdLink::CopyState(owner) => {
+            let clip = clip_by_owner(s, owner)?;
+            s.automation_clipboard = Some(ClipState { points: clip.points.clone(), lfo: clip.lfo.clone() });
+            Some("Copied the automation curve and LFO".into())
+        }
+        CmdLink::PasteState(owner) => paste_state(s, owner),
+        CmdLink::EditTempoRange(owner) => {
+            tempo_range(s, owner)?;
+            let x = at.0.min((s.screen.0 - 158.0).max(0.0));
+            let y = at.1.min((s.screen.1 - 28.0).max(0.0));
+            crate::playlist::start_edit(s, EditTarget::AutomationTempoRange(owner), (x, y));
             if let Some(edit) = &mut s.playlist.edit {
                 edit.sel = true;
             }

@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -142,6 +143,36 @@ fn notes_go_on_their_midi_channel() {
 }
 
 #[test]
+fn a_native_vst2_instrument_applies_volume_to_the_addressed_midi_channel() {
+    let module = if let Some(path) = std::env::var_os("OS_VST2_MIDI_CC_FIXTURE") {
+        Module::load(Path::new(&path)).unwrap()
+    } else {
+        module(mock::synth_main, "Mock Synth.dll")
+    };
+    let shared = module.clone().create(&id_text(SYNTH_ID)).unwrap();
+    let mut plugin = shared.lock().unwrap();
+    assert!(plugin.activate(48_000));
+    let part = |channel| os_engine::NoteLevels { channel, ..Default::default() };
+    plugin.note_start(0, 60, 1.0, 0.0, part(4));
+    plugin.midi(7, [0xb4, 7, 64]); // Channel 5 changes while its note is sounding.
+    plugin.midi(11, [0xb7, 7, 32]); // Channel 8's value should apply only when it sounds.
+    plugin.note_start(19, 62, 1.0, 0.0, part(7));
+    plugin.midi(29, [0xb4, 7, 127]);
+    plugin.midi(41, [0xb7, 7, 127]);
+    let (mut left, mut right) = ([0.0; 64], [0.0; 64]);
+    plugin.process(48_000, &mut left, &mut right);
+    let checkpoints = [0, 7, 11, 19, 29, 41].map(|at| left[at]);
+    eprintln!("VST2 channel 5 and 8 CC7 audio checkpoints {checkpoints:?}");
+    let medium = 0.5 * 64.0 / 127.0;
+    let quiet = 0.5 * 32.0 / 127.0;
+    assert_eq!(checkpoints, [0.5, medium, medium, quiet, quiet, 0.5]);
+    assert_eq!(left, right);
+    for (from, to, gain) in [(0, 7, 0.5), (7, 19, medium), (19, 41, quiet), (41, 64, 0.5)] {
+        assert!(left[from..to].iter().all(|&sample| sample == gain));
+    }
+}
+
+#[test]
 fn notes_reach_the_plugin_at_their_frames() {
     let (_m, mut p) = synth();
     p.activate(48000);
@@ -206,6 +237,83 @@ fn a_stop_ends_held_notes_and_all_sound() {
 }
 
 #[test]
+fn native_vst2_stop_silences_a_sustained_part_and_keeps_other_part_volume() {
+    let module = if let Some(path) = std::env::var_os("OS_VST2_STOP_FIXTURE") {
+        Module::load(Path::new(&path)).unwrap()
+    } else {
+        module(mock::synth_main, "Mock Synth.dll")
+    };
+    let shared = module.clone().create(&id_text(SYNTH_ID)).unwrap();
+    let mut plugin = shared.lock().unwrap();
+    assert!(plugin.activate(48_000));
+    let part = |channel| os_engine::NoteLevels { channel, ..Default::default() };
+    plugin.midi(0, [0xbb, 7, 32]);
+    plugin.midi(1, [0xb4, 64, 127]);
+    plugin.note_start(2, 60, 1.0, 0.0, part(4));
+    plugin.note_off(4, 60);
+    let render = |plugin: &mut dyn os_host::Plugin| {
+        let (mut left, mut right) = ([0.0; 32], [0.0; 32]);
+        plugin.process(48_000, &mut left, &mut right);
+        assert_eq!(left, right);
+        left
+    };
+    assert!(render(&mut *plugin)[4..].iter().all(|&sample| sample == 0.5), "the release is held by sustain");
+
+    plugin.midi(8, [0xbb, 7, 127]);
+    plugin.note_start(9, 63, 1.0, 0.0, part(9));
+    plugin.reset();
+    plugin.reset();
+    let after_stop = render(&mut *plugin);
+    eprintln!("VST2 channel 5 audio immediately after Stop/Play {}", after_stop[0]);
+    assert!(after_stop.iter().all(|&sample| sample == 0.0));
+
+    plugin.note_start(0, 64, 1.0, 0.0, part(11));
+    let after_play = render(&mut *plugin);
+    assert!(after_play.iter().all(|&sample| sample == 0.5 * 32.0 / 127.0),
+        "the earlier channel 12 CC7 persists and the undelivered CC7 was discarded");
+}
+
+#[test]
+fn repeated_vst2_stop_keeps_note_releases_and_recenter_only_where_needed() {
+    let (_m, mut p) = synth();
+    assert!(p.activate(48_000));
+    let part = |channel| os_engine::NoteLevels { channel, ..Default::default() };
+    p.note_start(0, 60, 1.0, 0.0, part(3));
+    p.note_start(1, 62, 1.0, 0.0, part(5));
+    p.midi(2, [0x97, 65, 127]);
+    p.midi(3, [0xbb, 7, 32]);
+    p.set_bend_range(2);
+    p.tune(4, 62, 1.0);
+    let (mut l, mut r) = ([0.0; 16], [0.0; 16]);
+    p.process(48_000, &mut l, &mut r);
+    assert!(probe(|p| p.midi.contains(&(4, 0xe0, 0, 0x60))));
+
+    clear();
+    // A queued note on the same key must neither redirect the held note's release nor mark a channel as used.
+    p.note_start(9, 60, 1.0, 0.0, part(9));
+    p.reset();
+    p.reset();
+    p.process(48_000, &mut l, &mut r);
+    let cleanup = probe(|p| p.midi.clone());
+    eprintln!("VST2 Stop MIDI cleanup {cleanup:?}");
+    assert_eq!(cleanup, [
+        (0, 0x83, 60, 0), (0, 0x85, 62, 0),
+        (0, 0xb3, 120, 0), (0, 0xb3, 123, 0),
+        (0, 0xb5, 120, 0), (0, 0xb5, 123, 0),
+        (0, 0xb7, 120, 0), (0, 0xb7, 123, 0),
+        (0, 0xe0, 0, 64),
+    ]);
+    clear();
+    p.midi(0, [0xe0, 0, 0x70]);
+    p.process(48_000, &mut l, &mut r);
+    assert_eq!(probe(|p| p.midi.clone()), [(0, 0xe0, 0, 0x70)]);
+    clear();
+    p.reset();
+    p.process(48_000, &mut l, &mut r);
+    assert!(probe(|p| p.midi.is_empty()), "no repeated cleanup or recenter of an external bend");
+}
+
+#[test]
 fn automation_splits_blocks_where_values_change() {
     let (_m, mut p) = gain();
     p.activate(48000);
@@ -225,6 +333,50 @@ fn automation_splits_blocks_where_values_change() {
     let (mut l, mut r) = (vec![1.0; 5000], vec![1.0; 5000]);
     p.process_fx(48000, &mut l, &mut r);
     assert_eq!(probe(|p| p.blocks.clone()), [4096, 904]);
+}
+
+#[test]
+fn native_vst2_automation_sees_the_transport_of_its_own_piece() {
+    use abi::time::*;
+    let path = std::env::var_os("OS_VST2_AUTOMATION_TIME_FIXTURE");
+    let module = if let Some(path) = &path {
+        Module::load(Path::new(path)).unwrap()
+    } else {
+        module(mock::sync_gain_main, "Mock Tempo Sync.dll")
+    };
+    let shared = module.create(&id_text(GAIN_ID)).unwrap();
+    let mut plugin = shared.lock().unwrap();
+    assert!(plugin.activate(48_000));
+    let mut song = os_engine::TransportInfo {
+        playing: true, tempo: 120.0, frame: 96_000, beats: 4.0, bar_start: 4.0, bar: 1, numerator: 4, denominator: 4, looping: None,
+    };
+    let render = |plugin: &mut dyn os_host::Plugin, song: &os_engine::TransportInfo| {
+        plugin.transport_fx(song);
+        let (mut left, mut right) = ([0.25; 64], [-0.125; 64]);
+        plugin.process_fx(48_000, &mut left, &mut right);
+        (left, right)
+    };
+    clear();
+    plugin.param_fx(0, 0, 0.5);
+    assert_eq!(render(&mut *plugin, &song), ([0.25; 64], [-0.125; 64]));
+    song = song.advanced(64, 48_000);
+    song.tempo = 180.0;
+    plugin.param_fx(0, 0, 0.5);
+    plugin.param_fx(32, 0, 0.25);
+    let (left, right) = render(&mut *plugin, &song);
+    eprintln!("VST2 tempo-synced parameter audio at tempo boundary and second piece {:?}", [(left[0], right[0]), (left[32], right[32])]);
+    assert_eq!((&left[..32], &right[..32]), (&[0.375; 32][..], &[-0.1875; 32][..]));
+    assert_eq!((&left[32..], &right[32..]), (&[0.1875; 32][..], &[-0.09375; 32][..]));
+
+    if path.is_none() {
+        let got = probe(|p| p.parameter_times.clone());
+        let expected = [(120.0, 4.0, 96_000.0), (180.0, song.beats, 96_064.0), (180.0, song.advanced(32, 48_000).beats, 96_096.0)];
+        assert_eq!(got.len(), expected.len());
+        for ((flags, tempo, ppq, sample), expected) in got.into_iter().zip(expected) {
+            assert_eq!(flags & (PLAYING | TEMPO_VALID | PPQ_POS_VALID), PLAYING | TEMPO_VALID | PPQ_POS_VALID);
+            assert_eq!((tempo, ppq, sample), expected);
+        }
+    }
 }
 
 #[test]
@@ -345,6 +497,51 @@ fn states_round_trip_as_chunks_or_parameter_lists() {
 }
 
 #[test]
+fn a_native_vst2_program_preset_restores_its_audible_state() {
+    let module = if let Some(path) = std::env::var_os("OS_VST2_PROGRAM_PRESET_FIXTURE") {
+        Module::load(Path::new(&path)).unwrap()
+    } else {
+        module(mock::gain_main, "Mock Gain.dll")
+    };
+    let id = &id_text(GAIN_ID);
+    let mut plugin = Plugin::new(&module, id).unwrap();
+    assert!(plugin.activate(48_000));
+    let render = |plugin: &mut Plugin| {
+        let (mut left, mut right) = ([0.25; 32], [-0.125; 32]);
+        plugin.process_fx(48_000, &mut left, &mut right);
+        (left[0], right[31])
+    };
+    let original = render(&mut plugin);
+    assert_eq!(original, (0.25, -0.125));
+    let mut preset = b"CcnK\0\0\0\0FPCh".to_vec();
+    for field in [1, GAIN_ID, 1, 1] {
+        preset.extend(field.to_be_bytes());
+    }
+    preset.extend([0; 28]);
+    preset.extend(8u32.to_be_bytes());
+    preset.extend(b"PRGM");
+    preset.extend(0.75f32.to_le_bytes());
+    let size = (preset.len() - 8) as u32;
+    preset[4..8].copy_from_slice(&size.to_be_bytes());
+    let import = fxp::parse(&preset).unwrap().programs.remove(0).1.to_bytes();
+    assert!(plugin.load_state(&import));
+    let imported = render(&mut plugin);
+    eprintln!("VST2 program preset stereo audio before {original:?}, after {imported:?}");
+    assert_eq!(imported, (0.375, -0.1875));
+    assert_eq!(import, preset, "the original program-preset record is carried to the host");
+
+    let bank = plugin.save_state().unwrap();
+    assert_eq!(&bank[..5], &[0xf7, 0xff, 0xff, 0xff, 12]);
+    let mut reopened = Plugin::new(&module, id).unwrap();
+    assert!(reopened.activate(48_000) && reopened.load_state(&bank));
+    assert_eq!(render(&mut reopened), imported);
+
+    preset[16..20].copy_from_slice(&SYNTH_ID.to_be_bytes());
+    assert!(!reopened.load_state(&preset));
+    assert_eq!(render(&mut reopened), imported);
+}
+
+#[test]
 fn parameters_describe_themselves() {
     let (_m, p) = gain();
     assert_eq!(p.param_count(), 2);
@@ -393,6 +590,82 @@ fn the_editor_opens_in_its_parent_reports_edits_and_follows_resizes() {
     }
     let (_sm, s) = synth();
     assert!(!s.has_editor());
+}
+
+#[test]
+fn a_native_vst2_effect_sends_audio_to_its_extra_outputs() {
+    let module = if let Some(path) = std::env::var_os("OS_VST2_EFFECT_OUTPUT_FIXTURE") {
+        Module::load(Path::new(&path)).unwrap()
+    } else {
+        module(mock::multi_gain_main, "Mock Multi Gain.dll")
+    };
+    let shared = module.clone().create(&id_text(GAIN_ID)).unwrap();
+    let mut effect = shared.lock().unwrap();
+    assert!(effect.activate(48_000));
+    assert_eq!(effect.extra_output_names(), ["Output 2"]);
+    let split = MAX_FRAMES as usize;
+    let frames = split + 17;
+    let (mut left, mut right) = (vec![0.25; frames], vec![-0.125; frames]);
+    left[split..].fill(-0.5);
+    right[split..].fill(0.25);
+    let mut extra = vec![9.0; 2 * frames];
+    assert!(effect.process_fx_buses(48_000, &mut left, &mut right, &[], &mut extra));
+    let actual = (left[0], right[0], extra[0], extra[frames]);
+    eprintln!("VST2 effect main L/R and extra L/R {actual:?}");
+    assert_eq!(actual, (0.25, -0.125, -0.125, 0.0625));
+    assert_eq!(effect.extra_outputs_fx(), 1);
+    for (actual, expected) in [
+        (&left[..split], 0.25), (&right[..split], -0.125),
+        (&extra[..split], -0.125), (&extra[frames..frames + split], 0.0625),
+        (&left[split..], -0.5), (&right[split..], 0.25),
+        (&extra[split..frames], 0.25), (&extra[frames + split..], -0.125),
+    ] {
+        assert!(actual.iter().all(|&sample| sample == expected));
+    }
+
+    assert!(!effect.process_fx_buses(44_100, &mut left, &mut right, &[], &mut extra));
+    assert!(extra.iter().all(|&sample| sample == 0.0));
+    assert_eq!((left[0], right[0], left[split], right[split]), (0.25, -0.125, -0.5, 0.25));
+}
+
+#[test]
+fn a_native_vst2_effect_hears_stereo_and_mono_key_inputs() {
+    let module = if let Some(path) = std::env::var_os("OS_VST2_EFFECT_INPUT_FIXTURE") {
+        Module::load(Path::new(&path)).unwrap()
+    } else {
+        module(mock::keyed_gain_main, "Mock Keyed Gain.dll")
+    };
+    let shared = module.clone().create(&id_text(GAIN_ID)).unwrap();
+    let mut effect = shared.lock().unwrap();
+    assert!(effect.activate(48_000));
+
+    let split = MAX_FRAMES as usize;
+    let automation = split + MIN_SPLIT as usize;
+    let frames = automation + 17;
+    let (mut left, mut right) = (vec![0.125; frames], vec![-0.25; frames]);
+    let (mut stereo_l, mut stereo_r) = (vec![0.25; frames], vec![-0.125; frames]);
+    stereo_l[split..].fill(-0.25);
+    stereo_r[split..].fill(0.125);
+    let (mut mono_l, mut mono_r) = (vec![0.125; frames], vec![0.375; frames]);
+    mono_l[split..].fill(0.0);
+    mono_r[split..].fill(0.25);
+    let inputs = [Some((&stereo_l[..], &stereo_r[..])), Some((&mono_l[..], &mono_r[..]))];
+    effect.param_fx(automation as u32, 0, 0.25);
+    assert!(effect.process_fx_buses(48_000, &mut left, &mut right, &inputs, &mut []));
+    let audible = [(left[0], right[0]), (left[split], right[split]), (left[automation], right[automation])];
+    eprintln!("VST2 main and keyed input at first sample, chunk split, and automation {audible:?}");
+    assert_eq!(audible, [(0.875, 0.125), (0.125, 0.125), (0.0625, 0.25)]);
+    assert_eq!(effect.extra_input_names(), [Some("Inputs 3–4".into()), Some("Input 5".into())]);
+
+    left.fill(0.125);
+    right.fill(-0.25);
+    effect.process_fx_keyed(48_000, &mut left[..64], &mut right[..64], (&stereo_l[..64], &stereo_r[..64]));
+    assert!(left[..64].iter().all(|&s| s == 0.3125) && right[..64].iter().all(|&s| s == -0.25));
+
+    left.fill(0.125);
+    right.fill(-0.25);
+    effect.process_fx(48_000, &mut left, &mut right);
+    assert!(left.iter().all(|&s| s == 0.0625) && right.iter().all(|&s| s == -0.125));
 }
 
 #[test]

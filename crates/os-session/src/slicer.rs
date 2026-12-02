@@ -234,6 +234,190 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+    #[test]
+    fn hosted_slicer_chokes_only_the_addressed_voice_at_its_offset() {
+        let settings = crate::settings_file::SettingsStore::memory();
+        let path = loop_file("addressed-choke");
+        let mut plugins = Plugins::builtins();
+        plugins.set_rate(44100);
+        let index = plugins.index_of(LEMON_SLICER).unwrap();
+        plugins.create_with(1, index, Some(&plugin_state(&settings, &state_for(&path)))).unwrap();
+
+        let (single, cut) = {
+            let mut instrument = plugins.hosted[&1].plugin.lock().unwrap();
+            let render = |instrument: &mut dyn os_engine::Instrument| {
+                let (mut left, mut right) = ([0.0; 256], [0.0; 256]);
+                instrument.process(44100, &mut left, &mut right);
+                left
+            };
+            instrument.scheduled_note_start(5, 61, 0.5, 0.0, Default::default(), 10);
+            let single = render(&mut *instrument);
+            instrument.reset();
+
+            for id in [20, 21] {
+                instrument.scheduled_note_start(5, 61, 0.5, 0.0, Default::default(), id);
+            }
+            instrument.voice_choke(37, 61, 20);
+            (single, render(&mut *instrument))
+        };
+        drop(plugins);
+        crate::plugins::sweep_retired();
+        std::fs::remove_file(path).unwrap();
+        eprintln!("Slicer single / gated around sample 37: {:?} / {:?}", &single[35..40], &cut[35..40]);
+        assert!(single[5..37].iter().any(|sample| sample.abs() > 0.05));
+        assert!(single[37..].iter().any(|sample| sample.abs() > 0.05));
+        assert_eq!(&cut[..5], &[0.0; 5]);
+        assert!(cut[5..37].iter().zip(&single[5..37]).all(|(played, one)| (*played - 2.0 * one).abs() < 1e-6));
+        assert!(cut[37..].iter().zip(&single[37..]).all(|(played, one)| (*played - one).abs() < 1e-6));
+    }
+
+    #[test]
+    fn reopened_slicer_recovers_its_loop_on_preset_and_rate_reactivation() {
+        use crate::{project_io, session::Session};
+
+        let dir = std::env::temp_dir().join(format!("lemon-slicer-loop-retry-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("Returned loop.wav");
+        assert!(!missing.exists());
+
+        let session = |project| {
+            let mut s = Session::new(project, crate::transport::Transport::new(None), crate::settings_file::SettingsStore::memory());
+            s.plugins = Plugins::builtins();
+            s.plugins.set_rate(48000);
+            s
+        };
+        let bytes = state_for(&missing);
+        let mut saved = session(crate::projects::test_project());
+        let row = crate::projects::add_plugin_channel_in(&mut saved, FILE_NAME, "Returned loop".into(), bytes.clone());
+        let native = dir.join("Returned loop.lemon");
+        let snapshot = saved.project.clone();
+        project_io::write_in(&mut saved, &native, snapshot, Vec::new(), project_io::WriteKind::Project, &mut |_| {}).0.unwrap();
+        let (_, project, _) = project_io::read(&native).unwrap();
+        let mut reapplied = session(project.clone());
+        let mut rate_changed = session(project);
+        for s in [&mut reapplied, &mut rate_changed] {
+            sync_slicer(s);
+            assert_eq!(s.plugins.slicer_file_state(row), Some(bytes.clone()));
+        }
+
+        let render = |s: &Session, rate| {
+            let mut player = s.plugins.hosted[&row].plugin.lock().unwrap();
+            let (mut left, mut right) = ([0.0; 4096], [0.0; 4096]);
+            player.note_on(0, 61, 0.75);
+            player.process(rate, &mut left, &mut right);
+            player.reset();
+            let peak = left[512..].iter().fold(0.0f32, |p, v| p.max(v.abs()));
+            let crossings: Vec<_> = left[512..].windows(2).enumerate().filter_map(|(i, v)| {
+                (v[0] < 0.0 && v[1] >= 0.0).then(|| i as f32 - v[0] / (v[1] - v[0]))
+            }).collect();
+            let hz = if crossings.len() >= 2 {
+                rate as f32 * (crossings.len() - 1) as f32 / (crossings.last().unwrap() - crossings[0])
+            } else {
+                0.0
+            };
+            (peak, hz)
+        };
+        assert_eq!(render(&reapplied, 48000), (0.0, 0.0));
+        assert_eq!(render(&rate_changed, 48000), (0.0, 0.0));
+        std::fs::rename(loop_file("restored-source"), &missing).unwrap();
+
+        let state = reapplied.plugins.state(row).unwrap();
+        assert!(reapplied.plugins.set_state(row, &state));
+        rate_changed.plugins.set_rate(44100);
+        let by_preset = render(&reapplied, 48000);
+        let by_rate = render(&rate_changed, 44100);
+        for s in [&reapplied, &rate_changed] {
+            assert_eq!(s.plugins.slicer_file_state(row), Some(bytes.clone()));
+        }
+        drop(reapplied);
+        drop(rate_changed);
+        drop(saved);
+        crate::plugins::sweep_retired();
+        std::fs::remove_dir_all(dir).unwrap();
+        eprintln!("Returned Slicer loop peak and frequency: preset {by_preset:?}, rate {by_rate:?}");
+        for (peak, hz) in [by_preset, by_rate] {
+            assert!((0.3..0.4).contains(&peak) && (350.8..351.1).contains(&hz));
+        }
+    }
+
+    #[test]
+    fn reopened_slicer_plays_the_last_frame_before_each_imported_marker() {
+        use crate::{project_io, session::Session};
+        use lemon_slicer::state::{H_DECAY, T_AUTO_FIT, T_DECLICK};
+
+        let dir = std::env::temp_dir().join(format!("lemon-slicer-marker-edge-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wave = dir.join("Marker edges.wav");
+        let mut pcm = [0.0f32; 128];
+        pcm[62..68].copy_from_slice(&[0.25, -0.5, -0.375, 0.625, 0.75, 0.875]);
+        let mut wav = Vec::new();
+        os_engine::wav::write_f32_stereo(&mut wav, 48000, &pcm).unwrap();
+        wav.extend(b"cue ");
+        wav.extend((4u32 + 3 * 24).to_le_bytes());
+        wav.extend(3u32.to_le_bytes());
+        for (id, frame) in [0u32, 32, 33].into_iter().enumerate() {
+            wav.extend((id as u32).to_le_bytes());
+            wav.extend(frame.to_le_bytes());
+            wav.extend(b"data");
+            wav.extend([0; 8]);
+            wav.extend(frame.to_le_bytes());
+        }
+        let riff_size = (wav.len() - 8) as u32;
+        wav[4..8].copy_from_slice(&riff_size.to_le_bytes());
+        std::fs::write(&wave, wav).unwrap();
+        let (mut state, _) = lemon_slicer::file_state(wave.to_str().unwrap(), State::default()).unwrap();
+        assert_eq!(state.slices.iter().map(|slice| slice.start).collect::<Vec<_>>(), [0, 32, 33]);
+        state.slices[2].flags |= 1;
+        state.set_i32(H_DECAY, 0);
+        state.set_switch(T_DECLICK, false);
+        state.set_switch(T_AUTO_FIT, false);
+
+        let session = |project| {
+            let mut s = Session::new(project, crate::transport::Transport::new(None), crate::settings_file::SettingsStore::memory());
+            s.plugins = Plugins::builtins();
+            s.plugins.set_rate(48000);
+            s
+        };
+        let mut original = session(crate::projects::test_project());
+        let data = state.to_bytes();
+        let row = crate::projects::add_plugin_channel_in(&mut original, FILE_NAME, "Marker edges".into(), data.clone());
+        let native = dir.join("Marker edges.lemon");
+        let snapshot = original.project.clone();
+        project_io::write_in(&mut original, &native, snapshot, Vec::new(), project_io::WriteKind::Project, &mut |_| {}).0.unwrap();
+        let (_, project, _) = project_io::read(&native).unwrap();
+        let mut reopened = session(project);
+        sync_slicer(&mut reopened);
+        let reopened_state = reopened.plugins.slicer_file_state(row).unwrap();
+        assert_eq!(reopened_state, data);
+        let reopened_state = State::parse(&reopened_state).unwrap();
+
+        let notes = {
+            let mut player = reopened.plugins.hosted[&row].plugin.lock().unwrap();
+            [60, 61, 62].map(|key| {
+                let (mut left, mut right) = ([0.0; 40], [0.0; 40]);
+                player.scheduled_note_start(0, key, 1.0, 0.0, Default::default(), u32::from(key));
+                player.process(48000, &mut left, &mut right);
+                left.into_iter().zip(right).enumerate().filter_map(|(frame, (l, r))| {
+                    (l != 0.0 || r != 0.0).then_some((frame, l, r))
+                }).collect::<Vec<_>>()
+            })
+        };
+        let source = os_engine::sample::load_shared(&wave).unwrap();
+        let exported = dir.join("Reversed slice.wav");
+        lemon_slicer::dsp::write_slice_wav(&mut std::fs::File::create(&exported).unwrap(), &source, &reopened_state, 2).unwrap();
+        let exported = os_engine::sample::load_shared(&exported).unwrap();
+        assert_eq!((exported.frames(), exported.rate), (31, 48000));
+        let nonzero: Vec<_> = exported.left.iter().copied().zip(exported.right.iter().copied()).enumerate()
+            .filter_map(|(frame, (l, r))| (l != 0.0 || r != 0.0).then_some((frame, l, r))).collect();
+        drop(reopened);
+        drop(original);
+        crate::plugins::sweep_retired();
+        std::fs::remove_dir_all(dir).unwrap();
+        eprintln!("Hosted marker-defined stereo frames: {notes:?}, exported reversed slice: {nonzero:?}");
+        assert_eq!(notes, [vec![(31, 0.25, -0.5)], vec![(0, -0.375, 0.625)], vec![(30, 0.75, 0.875)]]);
+        assert_eq!(nonzero, notes[2]);
+    }
+
     /// `OS_SLICER_FLP=<a.flp>;<b.flp> cargo test -p os-session corpus_slicer -- --ignored`: every Fruity Slicer channel of
     /// the projects comes back byte for byte through Lemon Slicer, and its loop is found.
     #[test]

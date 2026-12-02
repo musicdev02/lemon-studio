@@ -411,9 +411,11 @@ impl os_host::Library for Module {
 enum NoteKind {
     On,
     Off,
-    /// A controller change: `key` is the controller.
+    /// A cleanup controller change: `key` is the controller.
     Control,
-    /// Another short message as a controller sent it, this status byte (pitch bend, pressure, program change).
+    /// The host's channel-one glide, tracked separately from external pitch bend.
+    Glide,
+    /// An incoming short message with its original status byte, including controller changes.
     Raw(u8),
 }
 
@@ -427,6 +429,8 @@ struct Note {
     value: u8,
     /// A note's MIDI channel, 0..15 (`NoteLevels::channel`); controllers and raw messages carry their own.
     ch: u8,
+    /// Cleanup stays queued when Stop is followed by Play before another process call.
+    cleanup: bool,
 }
 
 impl Note {
@@ -434,7 +438,8 @@ impl Note {
         match self.kind {
             NoteKind::On => [0x90 | self.ch & 15, self.key, self.value],
             NoteKind::Off => [0x80 | self.ch & 15, self.key, self.value],
-            NoteKind::Control => [0xB0, self.key, self.value],
+            NoteKind::Control => [0xB0 | self.ch & 15, self.key, self.value],
+            NoteKind::Glide => [0xE0, self.key, self.value],
             NoteKind::Raw(status) => [status, self.key, self.value],
         }
     }
@@ -481,8 +486,13 @@ pub struct Plugin {
     ledger: os_engine::voices::VoiceLedger,
     /// Glides as pitch bend: VST 2 has no tuning of a note (spec: audio/channel-voices.md).
     bend: os_engine::TuningBend,
-    /// The MIDI channel each key's last note started on: its end goes on the same one (MIDI channel through).
+    /// The plug-in has heard a host glide away from center.
+    glide_bent: bool,
+    /// Planned channels for immediate note-off scheduling, and delivered channels for Stop.
     key_ch: [u8; 128],
+    delivered_key_ch: [u8; 128],
+    /// Channels that heard a note start since the last Stop, including notes still audible under sustain.
+    used_note_channels: u16,
     /// Frames processed since activation.
     steady: u64,
     /// The song position for the next process call (the engine gives it while playing).
@@ -537,7 +547,10 @@ impl Plugin {
             sounding: false,
             ledger: os_engine::voices::VoiceLedger::new(),
             bend: os_engine::TuningBend::default(),
+            glide_bent: false,
             key_ch: [0; 128],
+            delivered_key_ch: [0; 128],
+            used_note_channels: 0,
             steady: 0,
             song: None,
             restarted: false,
@@ -651,10 +664,14 @@ impl Plugin {
         let (key, v) = (key.min(127), (velocity.clamp(0.0, 1.0) * 128.0).round().clamp(1.0, 127.0) as u8);
         // The bend is centred for the new note first (it may still hold the last glide's end).
         if let Some(m) = self.bend.note_on(key) {
-            os_engine::Instrument::midi(self, offset, m);
+            self.queue_glide(offset, m);
         }
         self.key_ch[usize::from(key)] = ch & 15;
-        self.queue(Note { time: offset, kind: NoteKind::On, key, value: v, ch: ch & 15 });
+        self.queue(Note { time: offset, kind: NoteKind::On, key, value: v, ch: ch & 15, cleanup: false });
+    }
+
+    fn queue_glide(&mut self, offset: u32, [_, key, value]: [u8; 3]) {
+        self.queue(Note { time: offset, kind: NoteKind::Glide, key, value, ch: 0, cleanup: false });
     }
 
     fn queue(&mut self, n: Note) {
@@ -690,12 +707,21 @@ impl Plugin {
         for i in 0..self.queue.len() {
             let e = self.queue[i];
             if e.time < end && count < MAX_EVENTS {
-                self.midi[count] = MidiEvent::new(e.time.saturating_sub(at), e.bytes());
+                let bytes = e.bytes();
+                self.midi[count] = MidiEvent::new(e.time.saturating_sub(at), bytes);
                 self.list.events[count] = &mut self.midi[count];
                 count += 1;
+                if bytes[0] & 0xf0 == 0x90 && bytes[2] != 0 {
+                    self.used_note_channels |= 1 << (bytes[0] & 15);
+                }
                 match e.kind {
-                    NoteKind::On => self.ledger.start(e.key, -1),
+                    NoteKind::On => {
+                        self.delivered_key_ch[usize::from(e.key)] = e.ch;
+                        self.ledger.start(e.key, -1);
+                    }
                     NoteKind::Off => self.ledger.release(e.key),
+                    NoteKind::Glide => self.glide_bent = [e.key, e.value] != [0, 64],
+                    NoteKind::Raw(0xe0) => self.glide_bent = false,
                     NoteKind::Control | NoteKind::Raw(_) => {}
                 }
             } else {
@@ -767,14 +793,15 @@ impl Plugin {
         self.restarted = true;
     }
 
-    /// Processes one piece (at most `MAX_FRAMES` frames): `input` is an effect's input, else the inputs are silent.
-    fn run(&mut self, left: &mut [f32], right: &mut [f32], input: Option<(&[f32], &[f32])>) {
+    /// Processes one piece of at most `MAX_FRAMES` frames, with optional main input for this piece and auxiliary
+    /// sources for the whole block. Missing sources supply silence.
+    fn run(&mut self, left: &mut [f32], right: &mut [f32], input: Option<os_engine::EffectInput<'_>>, aux: &[Option<os_engine::EffectInput<'_>>], at: usize) {
         let n = left.len();
         let max = MAX_FRAMES as usize;
         let base = self.scratch.as_mut_ptr();
         self.in_ptrs.clear();
         self.out_ptrs.clear();
-        for c in 0..self.ins {
+        for c in 0..self.ins.min(2) {
             // SAFETY: scratch holds `MAX_FRAMES` frames for every channel.
             let s = unsafe { base.add(c * max) };
             let host = match (input, self.ins, c) {
@@ -792,6 +819,23 @@ impl Plugin {
                 unsafe { std::ptr::write_bytes(s, 0, n) };
                 s
             }));
+        }
+        // VST2 exposes flat input pins. After the main input, route successive pairs by their physical indices.
+        for (bus, start) in (2..self.ins).step_by(2).enumerate() {
+            let source = aux.get(bus).copied().flatten().and_then(|(l, r)| Some((l.get(at..at + n)?, r.get(at..at + n)?)));
+            let width = (self.ins - start).min(2);
+            for side in 0..width {
+                // SAFETY: each input channel has a separate segment of MAX_FRAMES frames.
+                let p = unsafe { base.add((start + side) * max) };
+                let dst = unsafe { std::slice::from_raw_parts_mut(p, n) };
+                match (source, width, side) {
+                    (Some((l, r)), 1, _) => dst.iter_mut().zip(l.iter().zip(r)).for_each(|(m, (a, b))| *m = (a + b) * 0.5),
+                    (Some((l, _)), _, 0) => dst.copy_from_slice(l),
+                    (Some((_, r)), _, _) => dst.copy_from_slice(r),
+                    (None, _, _) => dst.fill(0.0),
+                }
+                self.in_ptrs.push(p);
+            }
         }
         left.fill(0.0);
         right.fill(0.0);
@@ -856,7 +900,7 @@ impl Plugin {
 
     /// Renders a host block in pieces: notes and automation inside it, the transport, an effect's input (`effect`: the
     /// buffers hold it, and get the output).
-    fn render(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], effect: bool, extra: &mut [f32]) {
+    fn render(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], effect: bool, aux: &[Option<os_engine::EffectInput<'_>>], extra: &mut [f32]) {
         self.start_processing();
         // Stable sorts: events at the same time keep their order (a note off before the next note on).
         self.queue.sort_by_key(|e| e.time);
@@ -866,8 +910,9 @@ impl Plugin {
         let (mut il, mut ir) = std::mem::take(&mut self.fx_in);
         let mut at = 0;
         while at < n {
-            let end = self.apply_auto(at, n);
+            // A parameter setter can query the transport before the processor sees this piece.
             self.set_time(song, at, rate);
+            let end = self.apply_auto(at, n);
             self.send_notes(at, end);
             let (a, b) = (at as usize, end as usize);
             if effect {
@@ -875,11 +920,11 @@ impl Plugin {
                 ir.clear();
                 il.extend_from_slice(&left[a..b]);
                 ir.extend_from_slice(&right[a..b]);
-                self.run(&mut left[a..b], &mut right[a..b], Some((&il, &ir)));
+                self.run(&mut left[a..b], &mut right[a..b], Some((&il, &ir)), aux, a);
             } else {
-                self.run(&mut left[a..b], &mut right[a..b], None);
-                self.take_extra(extra, left.len(), a, b - a);
+                self.run(&mut left[a..b], &mut right[a..b], None, &[], a);
             }
+            self.take_extra(extra, left.len(), a, b - a);
             at = end;
         }
         self.fx_in = (il, ir);
@@ -964,13 +1009,16 @@ impl Plugin {
         Some(saved.to_bytes())
     }
 
-    /// Restores a `save_state` blob, one FL Studio saved, or one Lemon Studio's first saves wrote ([`state`]).
+    /// Restores an imported FPCh program or a saved project state ([`state`]).
     pub fn load_state(&mut self, data: &[u8]) -> bool {
-        match Saved::parse(data, self.inst.flags() & flags::CHUNKS != 0) {
-            Some(Saved::Chunk(mut c)) => {
-                let len = c.len() as isize;
-                host::host_edit(|| self.inst.dispatch(op::SET_CHUNK, 0, len, c.as_mut_ptr().cast(), 0.0));
-                true
+        let (index, mut chunk) = match Saved::parse(data, self.inst.flags() & flags::CHUNKS != 0) {
+            Some(Saved::Chunk(bank)) => (0, bank),
+            Some(Saved::ProgramChunk(preset)) => {
+                let Some((id, payload)) = fxp::program_chunk(&preset) else { return false };
+                if id != self.inst.unique_id() {
+                    return false;
+                }
+                (1, payload.to_vec())
             }
             Some(Saved::Params { program, values }) => {
                 if let Some(program) = program.filter(|p| (0..self.inst.num_programs()).contains(p)) {
@@ -979,10 +1027,13 @@ impl Plugin {
                 for (i, v) in (0..self.inst.num_params()).zip(values) {
                     self.inst.set(i, v);
                 }
-                true
+                return true;
             }
-            None => false,
-        }
+            None => return false,
+        };
+        // Some processors return zero even after restoring the chunk.
+        host::host_edit(|| self.inst.dispatch(op::SET_CHUNK, index, chunk.len() as isize, chunk.as_mut_ptr().cast(), 0.0));
+        true
     }
 
     fn debug_level(&mut self, rate: u32, left: &[f32], right: &[f32]) {
@@ -1004,6 +1055,16 @@ impl os_host::Plugin for Plugin {
 
     fn extra_output_names(&self) -> Vec<String> {
         self.extra_names()
+    }
+
+    fn has_main_input(&self) -> bool {
+        self.ins > 0
+    }
+
+    fn extra_input_names(&self) -> Vec<Option<String>> {
+        (2..self.ins).step_by(2).map(|start| {
+            Some(if start + 1 < self.ins { format!("Inputs {}–{}", start + 1, start + 2) } else { format!("Input {}", start + 1) })
+        }).collect()
     }
 
     fn activate(&mut self, rate: u32) -> bool {
@@ -1132,26 +1193,31 @@ impl os_engine::Instrument for Plugin {
         self.ledger.count()
     }
 
-    /// Stop: queued notes are dropped, held notes get their note offs, and all sound and notes are switched off with the
-    /// next block, whose processing starts anew (spec: audio/voices.md §3). The transport is stopped (`stop_time`).
+    /// Stop: discard pending performance events and release used channels at the start of the next block, whose
+    /// processing starts anew (spec: audio/voices.md §3).
     fn reset(&mut self) {
         self.stop_time();
-        self.queue.clear();
+        self.queue.retain(|event| event.cleanup);
         self.sounding = false;
         let mut sent = [false; 128];
         let held: Vec<u8> = self.ledger.held().collect();
         for key in held {
             if !std::mem::replace(&mut sent[usize::from(key.min(127))], true) {
-                let ch = self.key_ch[usize::from(key.min(127))];
-                self.queue(Note { time: 0, kind: NoteKind::Off, key, value: 0, ch });
+                let ch = self.delivered_key_ch[usize::from(key.min(127))];
+                self.queue(Note { time: 0, kind: NoteKind::Off, key, value: 0, ch, cleanup: true });
             }
         }
-        for c in [ALL_SOUND_OFF, ALL_NOTES_OFF] {
-            self.queue(Note { time: 0, kind: NoteKind::Control, key: c, value: 0, ch: 0 });
+        let channels = std::mem::take(&mut self.used_note_channels);
+        for ch in (0..16).filter(|ch| channels & (1 << ch) != 0) {
+            for key in [ALL_SOUND_OFF, ALL_NOTES_OFF] {
+                self.queue(Note { time: 0, kind: NoteKind::Control, key, value: 0, ch, cleanup: true });
+            }
         }
         self.ledger.clear();
-        if let Some(m) = self.bend.reset() {
-            os_engine::Instrument::midi(self, 0, m);
+        // The bend helper can be centered by an event we just discarded. Follow what the plug-in actually heard.
+        let _ = self.bend.reset();
+        if self.glide_bent && !self.queue.iter().any(|event| event.kind == NoteKind::Glide) {
+            self.queue(Note { time: 0, kind: NoteKind::Glide, key: 0, value: 64, ch: 0, cleanup: true });
         }
         // Automation still waiting is a value the parameter should have: it is kept for the next block.
         if self.processing {
@@ -1175,13 +1241,13 @@ impl os_engine::Instrument for Plugin {
 
     fn note_release(&mut self, offset: u32, key: u8, velocity: u8) {
         let key = key.min(127);
-        self.queue(Note { time: offset, kind: NoteKind::Off, key, value: velocity.min(127), ch: self.key_ch[usize::from(key)] });
+        self.queue(Note { time: offset, kind: NoteKind::Off, key, value: velocity.min(127), ch: self.key_ch[usize::from(key)], cleanup: false });
     }
 
     /// A glide step as pitch bend (`TuningBend`).
     fn tune(&mut self, offset: u32, key: u8, semitones: f32) {
         if let Some(m) = self.bend.tune(key, semitones) {
-            os_engine::Instrument::midi(self, offset, m);
+            self.queue_glide(offset, m);
         }
     }
 
@@ -1200,8 +1266,7 @@ impl os_engine::Instrument for Plugin {
 
     fn midi(&mut self, offset: u32, bytes: [u8; 3]) {
         let (key, value) = (bytes[1] & 0x7F, bytes[2] & 0x7F);
-        let kind = if bytes[0] & 0xF0 == 0xB0 { NoteKind::Control } else { NoteKind::Raw(bytes[0]) };
-        self.queue(Note { time: offset, kind, key, value, ch: 0 });
+        self.queue(Note { time: offset, kind: NoteKind::Raw(bytes[0]), key, value, ch: 0, cleanup: false });
     }
 
     fn transport(&mut self, info: &os_engine::TransportInfo) {
@@ -1227,7 +1292,7 @@ impl os_engine::Instrument for Plugin {
             os_host::wake();
             return;
         }
-        self.render(rate, left, right, false, extra);
+        self.render(rate, left, right, false, &[], extra);
     }
 }
 
@@ -1235,13 +1300,31 @@ impl os_engine::Instrument for Plugin {
 // passes through unchanged.
 impl os_engine::HostedEffect for Plugin {
     fn process_fx(&mut self, rate: u32, left: &mut [f32], right: &mut [f32]) {
+        self.process_fx_buses(rate, left, right, &[], &mut []);
+    }
+
+    fn process_fx_keyed(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], key: os_engine::EffectInput<'_>) {
+        self.process_fx_buses(rate, left, right, &[Some(key)], &mut []);
+    }
+
+    fn extra_outputs_fx(&self) -> usize {
+        os_engine::Instrument::extra_outputs(self)
+    }
+
+    fn process_fx_extra(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], key: Option<os_engine::EffectInput<'_>>, extra: &mut [f32]) -> bool {
+        self.process_fx_buses(rate, left, right, &[key], extra)
+    }
+
+    fn process_fx_buses(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], aux: &[Option<os_engine::EffectInput<'_>>], extra: &mut [f32]) -> bool {
+        extra.fill(0.0);
         if self.rate != rate {
             self.wanted_rate.store(rate, Ordering::Release);
             self.inst.shared.attention.raise();
             os_host::wake();
-            return;
+            return false;
         }
-        self.render(rate, left, right, true, &mut []);
+        self.render(rate, left, right, true, aux, extra);
+        true
     }
 
     fn reset_fx(&mut self) {

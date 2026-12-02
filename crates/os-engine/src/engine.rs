@@ -1428,6 +1428,7 @@ pub struct Engine {
     /// The value last handed on per automation target (a value is passed on only when it differs), and the tick from
     /// which values are set in place rather than smoothed (playback's first tick after a start, seek or loop).
     auto_last: Vec<(os_model::target::Target, i64)>,
+    auto_tempo_last: Option<(os_model::TempoRange, i64)>,
     auto_from: u64,
     /// Controller links from slots to targets (spec: plugins/lemon-peak-controller.md "Links").
     ctl_links: Vec<controllers::CtlLink>,
@@ -1913,6 +1914,7 @@ impl Engine {
             autos,
             curves,
             auto_last: Vec::new(),
+            auto_tempo_last: None,
             auto_from: 0,
             ctl_links: controllers::links(project),
             surface_press: None,
@@ -2872,11 +2874,13 @@ impl Engine {
                     active.push(clip);
                 }
                 active.retain(|clip| now < clip.end);
-                if let Some(level) = active.iter_mut().rev().find_map(|clip| {
-                    clip.value_for_tick(&self.curves[clip.curve].points, now, ppq)
-                }).filter(|&level| last_level != Some(level)) {
-                    last_level = Some(level);
-                    tempo = tempo_from_level(level as f64 / 1_073_741_824.0);
+                if let Some((range, level)) = active.iter_mut().rev().find_map(|clip| {
+                    let curve = &self.curves[clip.curve];
+                    let level = clip.value_for_tick(&curve.points, now, ppq)?;
+                    Some((curve.tempo_range, level))
+                }).filter(|&value| last_level != Some(value)) {
+                    last_level = Some((range, level));
+                    tempo = tempo_from_level(range, level);
                 }
                 if tempo != previous {
                     clock.set_tempo(rate, ppq, quarters(tempo));
@@ -2885,10 +2889,7 @@ impl Engine {
             clock
         };
         self.tempo = tempo;
-        self.auto_last.retain(|&(target, _)| target != Target::Tempo);
-        if let Some(level) = last_level {
-            self.auto_last.push((Target::Tempo, level));
-        }
+        self.auto_tempo_last = last_level;
     }
 
     /// Applies the control points due on the tick starting now, smoothing volume and pan; a mixer track's values ramp
@@ -2995,7 +2996,9 @@ impl Engine {
             let Some(level) = os_model::curve::value_at(&self.curves[a.curve].points, a.from_beat + steps as f64 * beat) else { continue };
             let env = a.out.envelope(&mut None, steps, self.ppq);
             let n = os_model::clip_lfo::handed_on(a.out.out(level as f32, steps, env));
-            if param_auto::is_param(t) && !self.is_surface_target(t) {
+            if t == Target::Tempo {
+                self.auto_tempo(self.curves[a.curve].tempo_range, n);
+            } else if param_auto::is_param(t) && !self.is_surface_target(t) {
                 self.params.point(t, n as f64 / 1_073_741_824.0);
             } else {
                 self.auto_value(t, n, 0);
@@ -3015,6 +3018,7 @@ impl Engine {
         }
         // Automation values are handed on again from here, in place.
         self.auto_last.clear();
+        self.auto_tempo_last = None;
         self.auto_from = tick;
         self.next_ctl = 0;
         self.params.points.clear();
@@ -3347,19 +3351,29 @@ impl Engine {
             }
         }
         let mut values: Vec<(Target, i64)> = Vec::new();
+        let mut tempo = None;
         for a in self.autos.iter_mut().rev() {
             // Where clips on one target overlap, the latest decides that target.
-            if now < a.start || now >= a.end || a.targets.iter().all(|t| values.iter().any(|v| v.0 == *t)) {
+            if now < a.start || now >= a.end || a.targets.iter().all(|t| match t {
+                Target::Tempo => tempo.is_some(),
+                _ => values.iter().any(|v| v.0 == *t),
+            }) {
                 continue;
             }
-            let Some(n) = a.value_for_tick(&self.curves[a.curve].points, now, self.ppq) else { continue };
+            let curve = &self.curves[a.curve];
+            let Some(n) = a.value_for_tick(&curve.points, now, self.ppq) else { continue };
             for &t in &a.targets {
-                if !values.iter().any(|v| v.0 == t) {
+                if t == Target::Tempo {
+                    tempo.get_or_insert((curve.tempo_range, n));
+                } else if !values.iter().any(|v| v.0 == t) {
                     values.push((t, n));
                 }
             }
         }
         let len = if now == self.auto_from { 0 } else { len.max(1) as u32 };
+        if let Some((range, n)) = tempo {
+            self.auto_tempo(range, n);
+        }
         self.set_auto_values(values, len);
     }
 
@@ -3378,9 +3392,27 @@ impl Engine {
         }
     }
 
+    /// The tick's frame length is already settled, so this Tempo value takes effect on the next tick.
+    fn auto_tempo(&mut self, range: os_model::TempoRange, level: i64) {
+        let value = (range, level);
+        if self.auto_tempo_last == Some(value) {
+            return;
+        }
+        self.auto_tempo_last = Some(value);
+        let bpm = tempo_from_level(range, level);
+        if bpm != self.tempo {
+            self.tempo = bpm;
+            self.clock.set_tempo(self.rate, self.ppq, self.clock_tempo());
+        }
+    }
+
     /// Passes automation value `n` on to `target` when it differs from the one last passed on (`set_auto_values`).
     fn auto_value(&mut self, target: os_model::target::Target, n: i64, len: u32) {
         use os_model::target::Target;
+        if target == Target::Tempo {
+            self.auto_tempo(os_model::TempoRange::LEGACY, n);
+            return;
+        }
         if self.is_surface_target(target) {
             self.surface_value(target, n as f64 / 1_073_741_824.0);
             return;
@@ -3473,15 +3505,7 @@ impl Engine {
                 }
             }
             // Plugin parameters: sampled through the tick by `run_param_automation`.
-            // The tempo for the ticks after this one: BPM = (10000 + Round(single(v) * 512000)) / 1000 (spec:
-            // audio/timing.md "Tempo that changes"; this tick's length was settled before).
-            Target::Tempo => {
-                let bpm = tempo_from_level(v);
-                if bpm != self.tempo {
-                    self.tempo = bpm;
-                    self.clock.set_tempo(self.rate, self.ppq, self.clock_tempo());
-                }
-            }
+            Target::Tempo => {}
             // The channel rack's swing knob, mixer box and LED (spec: flp/events/automation.md "Targets"): the main
             // swing `v × 128` to the nearest step, the mixer track `v × 500` to the nearest track up to the last insert,
             // the switch on from 0.5.
@@ -3664,6 +3688,11 @@ impl Engine {
     /// Takes a project edit in place (see [`LiveEdit`]), as a new engine for the edited project would have it.
     pub fn apply_edit(&mut self, edit: LiveEdit) {
         match edit {
+            LiveEdit::AutomationTempoRange { channel, range } => {
+                if let Some(curve) = self.curves.iter_mut().find(|curve| curve.channel == channel) {
+                    curve.tempo_range = range;
+                }
+            }
             // What a new start of playback puts back (`ChannelState::reset`, `MixTrack::restore`) changes with each.
             LiveEdit::AutomationRange { channel, pan, volume } => {
                 if let Some(curve) = self.curves.iter().position(|a| a.channel == channel) {
@@ -5643,14 +5672,19 @@ fn run_slot(
             r.extend(src.chunks_exact(2).map(|f| f[1]));
             h.transport_fx(song);
             // The key's two sides go behind the input's in `l` and `r`.
+            let uses_key = key.is_some() || h.key_from_main_fx();
             match key {
                 Some(k) => {
                     l.extend(k.chunks_exact(2).map(|f| f[0]));
                     r.extend(k.chunks_exact(2).map(|f| f[1]));
                 }
-                None => {
+                None if uses_key => {
                     l.extend_from_within(..n);
                     r.extend_from_within(..n);
+                }
+                None => {
+                    l.resize(2 * n, 0.0);
+                    r.resize(2 * n, 0.0);
                 }
             }
             let available = if on && !fx.aux_outputs.is_empty() { h.extra_outputs_fx() } else { 0 };
@@ -5661,16 +5695,20 @@ fn run_slot(
             l.resize((2 + count * 2) * n, 0.0);
             let ((il, rest), (ir, kr)) = (l.split_at_mut(n), r.split_at_mut(n));
             let (kl, aux) = rest.split_at_mut(n);
+            let key = uses_key.then_some((&kl[..], &kr[..]));
             let processed = if fx.aux_inputs.is_empty() {
                 if outputs.is_empty() {
-                    h.process_fx_keyed(rate, il, ir, (kl, kr));
+                    match key {
+                        Some(key) => h.process_fx_keyed(rate, il, ir, key),
+                        None => h.process_fx(rate, il, ir),
+                    }
                     true
                 } else {
-                    h.process_fx_extra(rate, il, ir, Some((kl, kr)), aux)
+                    h.process_fx_extra(rate, il, ir, key, aux)
                 }
             } else {
                 let mut inputs = [None; MAX_HOSTED_AUX_INPUTS];
-                inputs[0] = Some((&kl[..], &kr[..]));
+                inputs[0] = key;
                 let mut end = 1;
                 for route in &fx.aux_inputs {
                     if route.audio.len() == 2 * n {
@@ -5843,6 +5881,8 @@ fn lock_busy<'a, T: ?Sized>(m: &'a Mutex<T>, until: &mut Option<Instant>, wait: 
 pub enum LiveEdit {
     /// Source channel index and its Min and Max controls in the Channel model's units.
     AutomationRange { channel: u16, pan: f64, volume: f64 },
+    /// The source channel's natural range for its Tempo links.
+    AutomationTempoRange { channel: u16, range: os_model::TempoRange },
     ChannelVolume(usize, f64),
     ChannelPan(usize, f64),
     ChannelPitch(usize, i32),
@@ -5872,6 +5912,11 @@ impl LiveEdit {
             }
         };
         match self {
+            LiveEdit::AutomationTempoRange { channel, range } => {
+                if let Some(source) = project.automation_mut(channel) {
+                    source.tempo_range = range;
+                }
+            }
             LiveEdit::AutomationRange { channel, pan, volume } => {
                 if let Some(ch) = project.channels.iter_mut().find(|ch| ch.index == channel && ch.kind == ChannelKind::Automation) {
                     (ch.pan, ch.volume) = (pan, volume);
@@ -5945,6 +5990,11 @@ pub fn live_edits(sent: &mut Project, new: &Project) -> Option<Vec<LiveEdit>> {
         return None;
     }
     let mut edits = Vec::new();
+    for (a, b) in sent.automations.iter().zip(&new.automations) {
+        if a.channel == b.channel && a.tempo_range != b.tempo_range {
+            edits.push(LiveEdit::AutomationTempoRange { channel: b.channel, range: b.tempo_range });
+        }
+    }
     for (c, (a, b)) in sent.channels.iter().zip(&new.channels).enumerate() {
         if b.kind == ChannelKind::Automation {
             if a.volume != b.volume || a.pan != b.pan {
@@ -6319,8 +6369,8 @@ fn point_level(t: Target, value: i32) -> Option<f64> {
     })
 }
 
-fn tempo_from_level(level: f64) -> f64 {
-    (10000.0 + (f64::from(level as f32) * 512000.0).round_ties_even()) / 1000.0
+fn tempo_from_level(range: os_model::TempoRange, level: i64) -> f64 {
+    f64::from(range.value_at(level as f64 / 1_073_741_824.0)) / 1000.0
 }
 
 fn main_gain(volume: u16) -> f32 {
@@ -6979,7 +7029,7 @@ mod tests {
             (c.pan, c.volume) = (-1.0, 1.0);
             p.channels.push(c);
             let points = vec![AutoPoint::new(0.0, v), AutoPoint::new(8.0, v)];
-            p.automations.push(Automation { channel: index, targets: vec![target::channel(0, id)], points, header: vec![0; 21], tail: vec![], lfo: Default::default() });
+            p.automations.push(Automation { channel: index, targets: vec![target::channel(0, id)], points, header: vec![0; 21], tail: vec![], lfo: Default::default(), tempo_range: Default::default() });
             p.arrangements[0].clips.push(Clip::new(384, 768, index, ClipSource::Channel(index)));
         }
         let (out, levels) = render(&p);
@@ -9747,7 +9797,7 @@ mod tests {
         (auto_ch.pan, auto_ch.volume) = (-1.0, 1.0);
         p.channels.push(auto_ch);
         // A flat tempo clip at 0.25: (10000 + Round(0.25 * 512000)) / 1000 = 138 BPM.
-        p.automations.push(Automation { channel: 1, targets: vec![target::TEMPO], points: vec![AutoPoint::new(0.0, 0.25), AutoPoint::new(16.0, 0.25)], header: vec![0; 21], tail: vec![], lfo: Default::default() });
+        p.automations.push(Automation { channel: 1, targets: vec![target::TEMPO], points: vec![AutoPoint::new(0.0, 0.25), AutoPoint::new(16.0, 0.25)], header: vec![0; 21], tail: vec![], lfo: Default::default(), tempo_range: Default::default() });
         p.arrangements[0].clips.push(Clip::new(0, 384 * 4, 1, ClipSource::Channel(1)));
         let mut lib = SampleLibrary::new(None);
         let mut e = Engine::new(&p, &mut lib, 48000, PlayMode::Song);
@@ -9782,7 +9832,7 @@ mod tests {
             .map(os_model::MixerTrack::new)
             .collect();
         // Channel volume falls from 1.0 to 0.0 over 8 beats, starting at bar 2.
-        let a = Automation { channel: 1, targets: vec![target::channel(0, 0)], points: vec![AutoPoint::new(0.0, 1.0), AutoPoint::new(8.0, 0.0)], header: vec![0; 21], tail: vec![], lfo: Default::default() };
+        let a = Automation { channel: 1, targets: vec![target::channel(0, 0)], points: vec![AutoPoint::new(0.0, 1.0), AutoPoint::new(8.0, 0.0)], header: vec![0; 21], tail: vec![], lfo: Default::default(), tempo_range: Default::default() };
         p.automations.push(a);
         p.arrangements[0].clips.push(Clip::new(384, 768, 1, ClipSource::Channel(1)));
         let mut lib = SampleLibrary::new(None);
@@ -9888,7 +9938,7 @@ mod tests {
         // A new clip's range, 0..1 (stored pan 0, volume 12800).
         (c.pan, c.volume) = (-1.0, 1.0);
         p.channels.push(c);
-        p.automations.push(Automation { channel: index, targets: vec![target], points, header: vec![0; 21], tail: vec![], lfo: Default::default() });
+        p.automations.push(Automation { channel: index, targets: vec![target], points, header: vec![0; 21], tail: vec![], lfo: Default::default(), tempo_range: Default::default() });
         p.arrangements[0].clips.push(Clip::new(start, len, 1, ClipSource::Channel(index)));
     }
 
@@ -10022,6 +10072,59 @@ mod tests {
         assert!(rms(&out[out.len() / 2..]) < 1e-6, "off");
     }
 
+    #[test]
+    fn native_tempo_range_preserves_other_links_and_reconstructs_the_tick_clock() {
+        use os_model::{target, AutoPoint, Automation, Clip, ClipSource, TempoRange};
+        let mut p = song(vec![], vec![Clip::new(0, 24, 0, ClipSource::Pattern(1))]);
+        let legacy = Automation {
+            channel: 1,
+            targets: vec![target::TEMPO],
+            points: vec![AutoPoint::new(0.0, 1.0), AutoPoint::new(1.0, 1.0)],
+            header: Vec::new(),
+            tail: Vec::new(),
+            lfo: Default::default(),
+            tempo_range: TempoRange::LEGACY,
+        };
+        let mut native = Automation { channel: 2, ..legacy.clone() };
+        for index in [1, 2] {
+            let mut source = channel();
+            source.index = index;
+            source.kind = ChannelKind::Automation;
+            (source.pan, source.volume) = (-1.0, 1.0);
+            p.channels.push(source);
+        }
+        native.tempo_range = TempoRange::new(10_000, 600_000).unwrap();
+        native.targets.push(target::MAIN_VOLUME);
+        p.automations.extend([legacy, native]);
+        p.arrangements[0].clips.extend([
+            Clip::new(0, 16, 1, ClipSource::Channel(1)),
+            Clip::new(4, 8, 2, ClipSource::Channel(2)),
+        ]);
+        let make = || Engine::new(&p, &mut SampleLibrary::new(None), 48_000, PlayMode::Song);
+        let mut live = make();
+        let mut starts = Vec::new();
+        for tick in 0..20 {
+            starts.push(live.clock.next_start());
+            let _ = live.next_tick().unwrap();
+            let expected = if (4..12).contains(&tick) { 600.0 } else { 522.0 };
+            assert_eq!(live.tempo(), expected, "tick {tick}");
+            if tick >= 4 {
+                assert_eq!(live.main_gain, main_gain(16_000), "the linked volume stays normalized");
+            }
+        }
+        assert_eq!(starts[6] - starts[5], 50);
+        assert_eq!(starts[10] - starts[9], 50);
+        for tick in [0, 4, 5, 11, 12, 16, 19] {
+            let mut sought = make();
+            sought.seek_tick(tick);
+            assert_eq!(sought.clock.next_start(), starts[tick as usize], "seek at {tick}");
+            let _ = sought.next_tick().unwrap();
+            if tick < 19 {
+                assert_eq!(sought.clock.next_start(), starts[tick as usize + 1], "tick after seek at {tick}");
+            }
+        }
+    }
+
     // spec: flp/events/automation.md "Event 227" (one link per target); audio/automation.md "The link", "When a clip acts"
     #[test]
     fn an_automation_clip_drives_every_target_it_is_linked_to() {
@@ -10039,9 +10142,9 @@ mod tests {
         let flat = |v| vec![AutoPoint::new(0.0, v), AutoPoint::new(8.0, v)];
         // One clip on the channel volume and two mixer volumes, an unknown target among them.
         let targets = vec![target::channel(0, 0), target::mixer(1, target::MIXER_VOLUME), 0x7FFF_FFFF, target::mixer(2, target::MIXER_VOLUME)];
-        p.automations.push(Automation { channel: 1, targets, points: flat(0.25), header: vec![0; 21], tail: vec![], lfo: Default::default() });
+        p.automations.push(Automation { channel: 1, targets, points: flat(0.25), header: vec![0; 21], tail: vec![], lfo: Default::default(), tempo_range: Default::default() });
         // A later clip on mixer track 2 only: it decides that target while the first keeps the others.
-        p.automations.push(Automation { channel: 2, targets: vec![target::mixer(2, target::MIXER_VOLUME)], points: flat(0.5), header: vec![0; 21], tail: vec![], lfo: Default::default() });
+        p.automations.push(Automation { channel: 2, targets: vec![target::mixer(2, target::MIXER_VOLUME)], points: flat(0.5), header: vec![0; 21], tail: vec![], lfo: Default::default(), tempo_range: Default::default() });
         p.arrangements[0].clips.push(Clip::new(0, 768, 1, ClipSource::Channel(1)));
         p.arrangements[0].clips.push(Clip::new(96, 768, 2, ClipSource::Channel(2)));
         let mut lib = SampleLibrary::new(None);
@@ -10099,7 +10202,7 @@ mod tests {
             (c.pan, c.volume) = (-1.0, 1.0);
             p.channels.push(c);
             let points = vec![AutoPoint::new(0.0, v), AutoPoint::new(8.0, v)];
-            p.automations.push(Automation { channel: index, targets: vec![t], points, header: vec![0; 21], tail: vec![], lfo: Default::default() });
+            p.automations.push(Automation { channel: index, targets: vec![t], points, header: vec![0; 21], tail: vec![], lfo: Default::default(), tempo_range: Default::default() });
             p.arrangements[0].clips.push(Clip::new(384, 768, index, ClipSource::Channel(index)));
         }
         let mut lib = SampleLibrary::new(None);
@@ -10165,7 +10268,7 @@ mod tests {
         // beat, then falling to 0.75 at beat 2.
         let jump = AutoPoint { mode: AutoMode::Hold, ..AutoPoint::new(1.0, 1.0) };
         let points = vec![AutoPoint::new(0.0, 0.0), jump, AutoPoint::new(1.5, 1.0), AutoPoint::new(2.0, 0.75)];
-        let a = Automation { channel: 1, targets: vec![target::channel(0, target::CHANNEL_PITCH)], points, header: vec![0; 21], tail: vec![], lfo: Default::default() };
+        let a = Automation { channel: 1, targets: vec![target::channel(0, target::CHANNEL_PITCH)], points, header: vec![0; 21], tail: vec![], lfo: Default::default(), tempo_range: Default::default() };
         p.automations.push(a);
         p.arrangements[0].clips.push(Clip::new(384, 768, 1, ClipSource::Channel(1)));
         let mut lib = SampleLibrary::new(None);
@@ -10224,7 +10327,7 @@ mod tests {
         (auto_ch.pan, auto_ch.volume) = (-1.0, 1.0);
         p.channels.push(auto_ch);
         let points = vec![AutoPoint::new(0.0, 0.0), AutoPoint::new(4.0, 1.0)];
-        p.automations.push(Automation { channel: 1, targets: vec![target::channel(0, target::CHANNEL_PAN)], points, header: vec![0; 21], tail: vec![], lfo: Default::default() });
+        p.automations.push(Automation { channel: 1, targets: vec![target::channel(0, target::CHANNEL_PAN)], points, header: vec![0; 21], tail: vec![], lfo: Default::default(), tempo_range: Default::default() });
         p.arrangements[0].clips.push(Clip::new(0, 384 * 4, 1, ClipSource::Channel(1)));
         // The pan sweeps: frame to frame the output moves by a small part of what it moves in a tick.
         let ticks = run(&p);
@@ -10256,7 +10359,7 @@ mod tests {
             (auto_ch.pan, auto_ch.volume) = (pan, volume);
             p.channels.push(auto_ch);
             let points = vec![AutoPoint::new(0.0, 0.5), AutoPoint::new(16.0, 0.5)];
-            p.automations.push(Automation { channel: 1, targets: vec![tgt], points, header: vec![0; 21], tail: vec![], lfo });
+            p.automations.push(Automation { channel: 1, targets: vec![tgt], points, header: vec![0; 21], tail: vec![], lfo, tempo_range: Default::default() });
             p.arrangements[0].clips.push(clip);
             p
         };
@@ -10596,7 +10699,7 @@ mod tests {
         (auto_ch.pan, auto_ch.volume) = (-1.0, 1.0);
         p.channels.push(auto_ch);
         let points = vec![AutoPoint::new(0.0, 0.75), AutoPoint::new(4.0, 0.75)];
-        p.automations.push(Automation { channel: 1, targets: vec![target::channel(0, target::CHANNEL_PITCH)], points, header: vec![0; 21], tail: vec![], lfo: Default::default() });
+        p.automations.push(Automation { channel: 1, targets: vec![target::channel(0, target::CHANNEL_PITCH)], points, header: vec![0; 21], tail: vec![], lfo: Default::default(), tempo_range: Default::default() });
         p.arrangements[0].clips.push(Clip::new(0, 384, 1, ClipSource::Channel(1)));
         let mut lib = SampleLibrary::new(None);
         let to_loop = |e: &mut Engine| {
@@ -10703,7 +10806,7 @@ mod tests {
             (auto_ch.pan, auto_ch.volume) = (-1.0, 1.0);
             p.channels.push(auto_ch);
             let points = vec![AutoPoint::new(0.0, level), AutoPoint::new(4.0, level)];
-            p.automations.push(Automation { channel: index, targets: vec![target::channel(0, target::CHANNEL_PITCH)], points, header: vec![0; 21], tail: vec![], lfo: Default::default() });
+            p.automations.push(Automation { channel: index, targets: vec![target::channel(0, target::CHANNEL_PITCH)], points, header: vec![0; 21], tail: vec![], lfo: Default::default(), tempo_range: Default::default() });
         }
         p.arrangements[0].clips.push(Clip::new(96, 96, 1, ClipSource::Channel(1)));
         p.arrangements[0].clips.push(Clip::new(480, 96, 1, ClipSource::Channel(2)));
@@ -11866,6 +11969,7 @@ mod tests {
             header: vec![0; 21],
             tail: Vec::new(),
             lfo: Default::default(),
+            tempo_range: Default::default(),
         });
         clips.arrangements[0].clips.push(Clip::new(0, 384, 1, ClipSource::Channel(1)));
         assert_eq!(live(&clips), quiet, "clip uses the same gain law");
@@ -12382,7 +12486,7 @@ mod tests {
             channel: 2,
             targets: vec![target::channel(1, target::CHANNEL_MIXER_TRACK)],
             points: vec![AutoPoint::new(0.0, value), AutoPoint::new(1.0, value)],
-            header: vec![0; 21], tail: vec![], lfo: Default::default(),
+            header: vec![0; 21], tail: vec![], lfo: Default::default(), tempo_range: Default::default(),
         });
         p.arrangements = vec![os_model::Arrangement {
             clips: vec![Clip::new(0, 384, 0, ClipSource::Pattern(1)), Clip::new(96, 96, 1, ClipSource::Channel(2))],

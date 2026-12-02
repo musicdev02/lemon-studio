@@ -233,7 +233,7 @@ pub fn wrapped_slot(s: &SlotPlugin) -> Option<PluginRef> {
     (s.name == WRAPPER).then(|| wrapper::decode(&s.state)).flatten()
 }
 
-/// Whether the slot edits a main input through the wrapper, including a newly added hosted effect.
+/// Whether the slot can select a separate Mixer cable for its main stereo input.
 pub fn slot_has_main_input(project: &Project, plugins: &Plugins, track: u16, slot: u8) -> bool {
     let key = crate::plugins::fx_key(track, slot);
     slot_has_wrapped_inputs(project, plugins, track, slot)
@@ -242,6 +242,9 @@ pub fn slot_has_main_input(project: &Project, plugins: &Plugins, track: u16, slo
 
 fn slot_has_wrapped_inputs(project: &Project, plugins: &Plugins, track: u16, slot: u8) -> bool {
     let Some(s) = project.mixer.iter().find(|m| m.index == track).and_then(|m| m.slots.get(usize::from(slot))?.as_ref()) else { return false };
+    if s.name == crate::container::CONTAINER {
+        return crate::container::version(&s.state).is_some();
+    }
     if s.name == WRAPPER {
         return wrapper::Records::parse(&s.state).is_some();
     }
@@ -275,6 +278,9 @@ pub fn set_slot_aux_input(proj: &mut Project, plugins: &Plugins, track: u16, slo
 }
 
 fn set_slot_port(proj: &mut Project, plugins: &Plugins, track: u16, slot: u8, bus: usize, port: usize) -> bool {
+    if slot != crate::container::CHANNEL && crate::container::state_in(proj, track, slot).is_some() {
+        return crate::container::set_mixer_input(proj, track, slot, bus, port).is_some();
+    }
     let key = crate::plugins::fx_key(track, slot);
     let Some(s) = proj.mixer.iter_mut().find(|m| m.index == track).and_then(|m| m.slots.get_mut(usize::from(slot))?.as_mut()) else {
         return false;

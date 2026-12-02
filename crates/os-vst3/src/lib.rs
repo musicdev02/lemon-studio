@@ -566,6 +566,8 @@ pub struct Plugin {
     note_tuning: bool,
     /// Scheduled automation and mapped MIDI values waiting for processing.
     auto: Vec<QueuedParam>,
+    /// Manual edits awaiting an accepted process call, including edits from a rejected audio block.
+    manual_edits: Vec<(u32, f64)>,
     /// Unit id -> group path (IUnitInfo).
     units: Vec<(i32, String)>,
     latency: u32,
@@ -677,6 +679,7 @@ impl Plugin {
                 bend_range: os_engine::instrument::DEFAULT_BEND_RANGE,
                 note_tuning: false,
                 auto: Vec::with_capacity(MAX_AUTO),
+                manual_edits: Vec::with_capacity(256),
                 units: Vec::new(),
                 latency: 0,
                 tail: 0,
@@ -845,6 +848,7 @@ impl Plugin {
         self.known_ids = self.param_ids.iter().map(|p| p.0).collect();
         self.known_ids.sort_unstable();
         self.known_ids.dedup();
+        self.manual_edits.reserve(self.known_ids.len().saturating_sub(self.manual_edits.len()));
         if let Ok(mut a) = self.shared.automatable.lock() {
             *a = automatable;
         }
@@ -1004,7 +1008,9 @@ impl Plugin {
         }
         // Edits only reach a processor in `process`: without a stream, flush them with an empty block so the sound
         // and the saved state follow (spec §5).
-        let waiting = self.auto.iter().any(|p| !p.waits_for_audio) || self.shared.to_processor.lock().is_ok_and(|q| !q.is_empty());
+        let waiting = !self.manual_edits.is_empty()
+            || self.auto.iter().any(|p| !p.waits_for_audio)
+            || self.shared.to_processor.lock().is_ok_and(|q| !q.is_empty());
         if !waiting || self.idle_flush_refused {
             self.pending_since = None;
         } else if self.rate != 0 {
@@ -1032,7 +1038,7 @@ impl Plugin {
             Err(_) => return false,
         };
         let immediate = self.auto.iter().filter(|p| !p.waits_for_audio);
-        if waiting.is_empty() && (!include_immediate || immediate.clone().next().is_none()) {
+        if self.manual_edits.is_empty() && waiting.is_empty() && (!include_immediate || immediate.clone().next().is_none()) {
             return true;
         }
         if self.rate == 0 {
@@ -1040,7 +1046,7 @@ impl Plugin {
         }
         let params = self.params_in.get();
         params.clear();
-        for &(id, value) in &waiting {
+        for &(id, value) in self.manual_edits.iter().chain(&waiting) {
             params.add(id, 0, value);
         }
         if include_immediate {
@@ -1053,6 +1059,7 @@ impl Plugin {
         if !applied {
             return false;
         }
+        self.manual_edits.clear();
         if include_immediate {
             self.auto.retain(|p| p.waits_for_audio);
         }
@@ -1093,9 +1100,22 @@ impl Plugin {
         let pin = self.params_in.get();
         pin.clear();
         if let Ok(mut q) = self.shared.to_processor.try_lock() {
-            for (id, v) in q.drain(..) {
-                pin.add(id, 0, v);
-            }
+            let pending = &mut self.manual_edits;
+            let retrying = pending.len();
+            q.retain(|&(id, value)| {
+                if let Some(edit) = pending[..retrying].iter_mut().find(|edit| edit.0 == id) {
+                    edit.1 = value;
+                } else if pending.len() < pending.capacity() {
+                    pending.push((id, value));
+                } else {
+                    // Leave unprocessed edits available for the next block without allocating here.
+                    return true;
+                }
+                false
+            });
+        }
+        for &(id, value) in &self.manual_edits {
+            pin.add(id, 0, value);
         }
     }
 
@@ -1292,6 +1312,7 @@ impl Plugin {
         }
         // Reports from blocks before the restore must not overwrite the restored controller. Keep the timeline
         // automation still waiting for its audio block.
+        self.manual_edits.clear();
         self.from_processor.clear();
         self.pending_since = None;
         self.shared.attention.raise();
@@ -1377,6 +1398,13 @@ impl Plugin {
         let base = self.scratch.as_mut_ptr();
         let mut k = 0;
         let (il, ir) = match input {
+            Some((l, r)) if self.ins.first() == Some(&1) => {
+                // The mono main input uses its scratch channel. Keep both original sides for processor failure.
+                // SAFETY: scratch has one full segment per channel, and this block fits in the first segment.
+                let mono = unsafe { std::slice::from_raw_parts_mut(base, n) };
+                mono.iter_mut().zip(l.iter().zip(r.iter())).for_each(|(m, (a, b))| *m = (a + b) * 0.5);
+                (base, std::ptr::null_mut())
+            }
             Some((l, r)) => (l.as_mut_ptr(), r.as_mut_ptr()),
             None => (std::ptr::null_mut(), std::ptr::null_mut()),
         };
@@ -1454,6 +1482,7 @@ impl Plugin {
         let valid = unsafe { self.processor.process(&mut data) } == kResultOk;
         self.advance_auto(n as u32, valid);
         if valid {
+            self.manual_edits.clear();
             self.idle_flush_refused = false;
             if self.capture {
                 let room = MAX_NOTES_OUT.saturating_sub(self.notes_out.len());
@@ -1728,7 +1757,9 @@ impl os_host::Plugin for Plugin {
         // A single-component plugin can defer setParamNormalized until it receives the processor block. The UI
         // reads that queued value so an Undo or a second gesture sees what was just requested.
         let queued = self.shared.to_processor.lock().ok().and_then(|q| q.iter().find(|(param, _)| *param == id).map(|&(_, value)| value));
-        queued.or_else(|| Some(unsafe { c.get_param_normalized(id) }))
+        queued
+            .or_else(|| self.manual_edits.iter().find(|(param, _)| *param == id).map(|&(_, value)| value))
+            .or_else(|| Some(unsafe { c.get_param_normalized(id) }))
     }
 
     fn param_text(&self, id: u32, value: f64) -> Option<String> {
@@ -2015,7 +2046,8 @@ impl Plugin {
 // passes through unchanged.
 impl os_engine::HostedEffect for Plugin {
     fn process_requested_fx(&self) -> bool {
-        self.needs_effect_block || !self.auto.is_empty() || self.shared.to_processor.try_lock().is_ok_and(|queue| !queue.is_empty())
+        self.needs_effect_block || !self.auto.is_empty() || !self.manual_edits.is_empty()
+            || self.shared.to_processor.try_lock().is_ok_and(|queue| !queue.is_empty())
     }
 
     fn process_fx(&mut self, rate: u32, left: &mut [f32], right: &mut [f32]) {

@@ -26,6 +26,14 @@ pub(super) enum Dest {
     Slot(usize, usize),
 }
 
+fn address(target: Target) -> Option<(Dest, u32)> {
+    match target {
+        Target::ChannelParam(c, k) => Some((Dest::Channel(usize::from(c)), u32::from(k))),
+        Target::SlotParam(t, s, k) => Some((Dest::Slot(usize::from(t), usize::from(s)), u32::from(k))),
+        _ => None,
+    }
+}
+
 /// One parameter change inside the current block.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct ParamEvent {
@@ -45,6 +53,9 @@ pub(super) struct ParamAuto {
     pub events: Vec<ParamEvent>,
     /// Last value sent per target (a value is only sent again when it changes).
     last: Vec<(Target, f64)>,
+    /// Controller-owned values from the previous block and this one, before those values reach the host.
+    previous_controls: Vec<(Target, i64)>,
+    controls: Vec<(Target, i64)>,
     /// Scratch: targets already handled at the current step.
     done: Vec<Target>,
     /// The playlist has clips on plugin parameters at all.
@@ -65,6 +76,8 @@ impl ParamAuto {
         ParamAuto {
             events: Vec::with_capacity(256),
             last: Vec::with_capacity(16),
+            previous_controls: Vec::with_capacity(16),
+            controls: Vec::with_capacity(16),
             done: Vec::with_capacity(16),
             any,
             ticks: Vec::with_capacity(16),
@@ -90,16 +103,12 @@ impl ParamAuto {
     /// This tick's points for the other plugins, at the tick's first frame; then they are done.
     fn point_events(&mut self) {
         for (target, level) in std::mem::take(&mut self.points) {
-            let (dest, index) = match target {
-                Target::ChannelParam(c, k) => (Dest::Channel(usize::from(c)), k),
-                Target::SlotParam(t, s, k) => (Dest::Slot(usize::from(t), usize::from(s)), k),
-                _ => continue,
-            };
+            let Some((dest, index)) = address(target) else { continue };
             match self.last.iter_mut().find(|(t, _)| *t == target) {
                 Some((_, last)) => *last = level,
                 None => self.last.push((target, level)),
             }
-            self.events.push(ParamEvent { dest, offset: 0, index: u32::from(index), value: level });
+            self.events.push(ParamEvent { dest, offset: 0, index, value: level });
         }
     }
 
@@ -107,23 +116,51 @@ impl ParamAuto {
     pub fn forget(&mut self) {
         self.last.clear();
         self.last_tick.clear();
+        self.previous_controls.clear();
+        self.controls.clear();
     }
 
     /// The value `n` (`Round(level * 2^30)`) an automation clip hands on to plugin parameter `target` for the tick
     /// starting now. Returns whether the value was queued for per-tick plugins.
     pub fn tick_value(&mut self, target: Target, n: i64) -> bool {
-        let (dest, index) = match target {
-            Target::ChannelParam(c, k) => (Dest::Channel(usize::from(c)), k),
-            Target::SlotParam(t, s, k) => (Dest::Slot(usize::from(t), usize::from(s)), k),
-            _ => return false,
-        };
+        let Some((dest, index)) = address(target) else { return false };
         match self.last_tick.iter_mut().find(|(t, _)| *t == target) {
             Some((_, last)) if *last == n => return false,
             Some((_, last)) => *last = n,
             None => self.last_tick.push((target, n)),
         }
-        self.ticks.push(ParamEvent { dest, offset: 0, index: u32::from(index), value: n as f64 / 1_073_741_824.0 });
+        self.ticks.push(ParamEvent { dest, offset: 0, index, value: n as f64 / 1_073_741_824.0 });
         true
+    }
+
+    pub fn begin_controllers(&mut self) {
+        std::mem::swap(&mut self.previous_controls, &mut self.controls);
+        self.controls.clear();
+    }
+
+    /// A readable controller owns its parameter for the entire tick. Discard lower-priority events at every
+    /// offset and compare against the previous block's controller value, before clip sampling touched the caches.
+    pub fn controller_value(&mut self, target: Target, n: i64) {
+        let Some((dest, index)) = address(target) else { return };
+        let matches = |event: &ParamEvent| event.dest == dest && event.index == index;
+        self.ticks.retain(|event| !matches(event));
+        self.events.retain(|event| !matches(event));
+        self.controls.retain(|&(other, _)| other != target);
+        self.controls.push((target, n));
+
+        // The next block's clips and pattern points compare against the value the controller left on the host.
+        let value = n as f64 / 1_073_741_824.0;
+        self.last.retain(|&(other, _)| other != target);
+        self.last.push((target, value));
+        self.last_tick.retain(|&(other, _)| other != target);
+        self.last_tick.push((target, n));
+
+        if !self.previous_controls.contains(&(target, n)) {
+            let event = ParamEvent { dest, offset: 0, index, value };
+            self.ticks.push(event);
+            let at = self.events.partition_point(|event| event.offset == 0);
+            self.events.insert(at, event);
+        }
     }
 
     /// Channel `c`'s per-tick values for this tick.
@@ -147,6 +184,7 @@ impl ParamAuto {
                 let mine = |tg: &Target| matches!(*tg, Target::SlotParam(a, b, _) if usize::from(a) == t && usize::from(b) == fx.slot);
                 self.last.retain(|(tg, _)| !mine(tg));
                 self.last_tick.retain(|(tg, _)| !mine(tg));
+                self.controls.retain(|(tg, _)| !mine(tg));
                 continue;
             };
             // Each parameter from the list its plugin takes (a container's members may differ: `tick_params_at`).
@@ -174,6 +212,7 @@ impl ParamAuto {
         let mine = |tg: &Target| matches!(*tg, Target::ChannelParam(ch, _) if usize::from(ch) == c);
         self.last.retain(|(tg, _)| !mine(tg));
         self.last_tick.retain(|(tg, _)| !mine(tg));
+        self.controls.retain(|(tg, _)| !mine(tg));
     }
 }
 
@@ -233,12 +272,8 @@ impl Engine {
                         Some((_, last)) => *last = v,
                         None => pa.last.push((target, v)),
                     }
-                    let (dest, index) = match target {
-                        Target::ChannelParam(c, k) => (Dest::Channel(usize::from(c)), k),
-                        Target::SlotParam(t, s, k) => (Dest::Slot(usize::from(t), usize::from(s)), k),
-                        _ => continue,
-                    };
-                    pa.events.push(ParamEvent { dest, offset: step as u32, index: u32::from(index), value: v });
+                    let Some((dest, index)) = address(target) else { continue };
+                    pa.events.push(ParamEvent { dest, offset: step as u32, index, value: v });
                 }
             }
         }
@@ -406,6 +441,7 @@ mod tests {
             header: vec![0; 21],
             tail: vec![],
             lfo: Default::default(),
+            tempo_range: Default::default(),
         };
         Project {
             ppq: 96,

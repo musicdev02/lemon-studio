@@ -203,7 +203,7 @@ fn auxiliary_port_button(row: Rect, output: bool) -> Rect {
 }
 
 fn routing(ui: &mut Ui, s: &State, win: Rect, list: &[Member]) {
-    use AudioEndpoint::{Input, Member as Port, MemberAux as Aux, Output, OutputAux};
+    use AudioEndpoint::{Input, InputAux, Member as Port, MemberAux as Aux, Output, OutputAux};
 
     let (t, k) = s.container.at;
     let routes = crate::container_ui::shown_audio_routes(s, t, k, list);
@@ -220,11 +220,12 @@ fn routing(ui: &mut Ui, s: &State, win: Rect, list: &[Member]) {
     ui.c.text_clip(Font::new(13), win.x + 9.0, win.y + TITLE_H, win.w - 18.0, ui.t.text_dim, note);
     let point = |endpoint: AudioEndpoint, output: bool| {
         let row = match endpoint {
+            InputAux(_) => Input,
             OutputAux(_) => Output,
             _ => endpoint.member().map_or(endpoint, Port),
         };
         let rect = nodes.iter().find(|(id, _, _)| *id == row)?.2;
-        let x = if matches!(endpoint, Aux(..) | OutputAux(_)) {
+        let x = if matches!(endpoint, Aux(..) | InputAux(_) | OutputAux(_)) {
             let button = auxiliary_port_button(rect, output);
             if output { button.right() + 2.0 } else { button.x - 2.0 }
         } else if output { rect.right() + 10.0 } else { rect.x - 10.0 };
@@ -261,7 +262,10 @@ fn routing(ui: &mut Ui, s: &State, win: Rect, list: &[Member]) {
             let selected = s.container.route_from == Some(endpoint);
             ui.c.fill_circle(x, y, 4.0, if hovered || selected { ui.t.accent } else { ui.t.text_dim });
         }
-        if endpoint == Output && k != crate::container::CHANNEL {
+        if endpoint == Input && k != crate::container::CHANNEL {
+            routing_button(ui, auxiliary_port_button(rect, true), CAct::ContainerAudioInputs, "Aux in", true);
+        }
+        if endpoint == Output {
             routing_button(ui, auxiliary_port_button(rect, false), CAct::ContainerAudioOutputs, "Aux out", true);
         }
         if let Port(id) = endpoint {
@@ -279,6 +283,10 @@ fn routing(ui: &mut Ui, s: &State, win: Rect, list: &[Member]) {
     }
     let y = win.bottom() - 30.0;
     routing_button(ui, Rect::new(win.x + 10.0, y, 90.0, 24.0), CAct::Panel(Panel::Members), "Members", true);
+    if k == crate::container::CHANNEL {
+        let outputs = Rect::new(win.x + 108.0, y, 108.0, 24.0);
+        routing_button(ui, outputs, CAct::ChannelOutputTracks, "Mixer outputs", true);
+    }
     let explicit = crate::container::audio_routes(&s.session, t, k).is_some();
     routing_button(ui, Rect::new(win.right() - 145.0, y, 135.0, 24.0), CAct::RestoreSerial, "Restore serial chain", explicit);
 }

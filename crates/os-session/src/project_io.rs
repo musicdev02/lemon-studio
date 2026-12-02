@@ -72,14 +72,16 @@ pub fn store_builtin_states(ses: &mut Session) {
 #[derive(Clone, Copy)]
 pub enum WriteKind<'a> {
     Project,
+    NewProject,
     FolderRename(&'a crate::project_files::FolderMedia),
     Copy,
+    Backup,
     Archive,
 }
 
 impl WriteKind<'_> {
     pub fn is_project(self) -> bool {
-        matches!(self, Self::Project | Self::FolderRename(_))
+        matches!(self, Self::Project | Self::NewProject | Self::FolderRename(_))
     }
 }
 
@@ -128,7 +130,7 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut
     let relocated = match kind {
         WriteKind::Archive => Ok(Vec::new()),
         WriteKind::FolderRename(media) => media.apply(&mut proj),
-        WriteKind::Project | WriteKind::Copy => rebase_package_media(
+        WriteKind::Project | WriteKind::NewProject | WriteKind::Copy | WriteKind::Backup => rebase_package_media(
             &mut proj, &ses.settings, ses.path.as_deref().or(ses.template_source.as_deref()), target,
         ),
     };
@@ -150,6 +152,9 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut
     if crate::project_files::is_flp(target) && crate::remote::project_links(ses).next().is_some() {
         lost.push("project MIDI links");
     }
+    if crate::project_files::is_flp(target) && proj.automations.iter().any(|a| a.tempo_range != os_model::TempoRange::LEGACY) {
+        lost.push("automation clip Tempo ranges");
+    }
     let mut backup_error = None;
     // Added mixer tracks are written before the hidden last track (spec: flp/events/mixer.md "Adding tracks").
     let result = os_flp::project::apply(&proj, &mut file)
@@ -165,11 +170,16 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut
                 extra.push(os_flp::lemon::arp_templates_event(&proj));
                 extra.push(crate::lemon_state::effect_outputs(&proj));
                 extra.extend(crate::lemon_state::project_midi_links(ses));
+                extra.push(os_flp::lemon::automation_tempo_ranges_event(&proj));
             }
             crate::project_io::lemon_or_flp(&mut file, target, extra)
         })
         .and_then(|()| file.to_bytes().map_err(|e| e.to_string()))
         .and_then(|b| {
+            if matches!(kind, WriteKind::NewProject | WriteKind::Backup) {
+                return crate::replace_file::create_new(target, &b)
+                    .map(|()| b.len() as u64).map_err(|e| format!("{}: {e}", target.display()));
+            }
             if !matches!(kind, WriteKind::Archive) {
                 backup_error = crate::backup::keep_overwritten(
                     target, crate::data_folder::backup_folder_for(&ses.settings, &proj, Some(target)),
@@ -267,6 +277,10 @@ pub fn reset_hosted(ses: &mut Session) {
 /// plugins stop, and what the session remembers of the old project goes: a recording take (unwritten), what
 /// performance mode launched, the playback positions, the history and the control plane.
 pub fn leave_in(ses: &mut Session) {
+    // A pending ZIP import can no longer choose the active project after another project has taken its place.
+    if ses.zipping.as_ref().is_some_and(|zip| zip.job == crate::zipped::Job::Import) {
+        ses.zipping = None;
+    }
     crate::one_click::finish_without_placing(ses);
     crate::track_rec::finish_without_placing(ses);
     ses.transport.silence();
@@ -470,7 +484,7 @@ pub fn copy(ses: &mut Session, target: &Path) -> Result<(), String> {
     store_samplers(ses);
     let before = ses.project.clone();
     let extra = crate::lemon_state::events_in(ses, &ses.plugins, &crate::lemon_state::Looks::none());
-    let (result, message) = write_in(ses, target, before, extra, WriteKind::Copy, &mut |_| {});
+    let (result, message) = write_in(ses, target, before, extra, WriteKind::Backup, &mut |_| {});
     kept.put(ses);
     result.map(|_| ()).map_err(|_| message.trim_start_matches("Save failed: ").to_string())
 }

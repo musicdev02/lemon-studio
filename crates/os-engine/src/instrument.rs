@@ -504,6 +504,10 @@ pub trait HostedEffect: Send {
         let _ = key;
         self.process_fx(rate, left, right);
     }
+    /// Whether an unassigned first auxiliary input hears the effect's main input.
+    fn key_from_main_fx(&self) -> bool {
+        true
+    }
     /// Number of stereo output pairs after the main output. Valid after plugin activation.
     fn extra_outputs_fx(&self) -> usize {
         0

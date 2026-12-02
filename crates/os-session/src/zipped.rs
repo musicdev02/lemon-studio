@@ -31,17 +31,41 @@ const STORED: &[&str] = &["mp3", "ogg", "flac", "m4a", "aac", "opus", "zip"];
 /// A zip being unzipped or written: the panel's title and file, and the bytes done of the total.
 pub struct Zipping {
     pub rx: Receiver<Result<Done, String>>,
-    pub title: &'static str,
+    pub job: Job,
     pub name: String,
     pub done: Arc<AtomicU64>,
     pub total: Arc<AtomicU64>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Job {
+    Import,
+    Export,
+}
+
+impl Job {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Import => "Unzipping project",
+            Self::Export => "Zipping project",
+        }
+    }
+}
+
 pub enum Done {
-    /// The project file unzipped.
-    Unzipped(PathBuf),
+    /// The project file unzipped, with any changes that were already in the active project when it started.
+    Unzipped { project: PathBuf, approved: Option<Box<OpenBaseline>> },
     /// The zip written, how many samples it holds, and the samples not found (not in it).
     Zipped { zip: PathBuf, samples: usize, missing: Vec<String> },
+}
+
+/// The active project's unsaved state already considered by the open request, before the extraction worker started.
+pub struct OpenBaseline {
+    pub project: os_model::Project,
+    pub tempo: f64,
+    pub form: Vec<u8>,
+    pub plugin_edited: bool,
+    pub history: u64,
 }
 
 /// The file name of a stored sample path (either slash).
@@ -58,14 +82,14 @@ fn is_project(p: &Path) -> bool {
 /// A file in the zip: its index, its path inside the zip, its size.
 type Entry = (usize, PathBuf, u64);
 
-/// Upper bounds on an untrusted zip project archive: entry count and total extracted bytes (2 GiB).
+/// A portable project archive's entry count and total uncompressed bytes (2 GiB).
 const MAX_ENTRIES: usize = 10_000;
-const MAX_UNZIP_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Unzips `zip` into a folder beside it named after it (`unzip_into`), else under `fallback`; returns the project file:
 /// the one nearest the top of the zip (then by name). Names that would leave the folder are skipped.
 pub fn unzip(zip: &Path, fallback: Option<&Path>, done: &AtomicU64, total: &AtomicU64) -> Result<PathBuf, String> {
-    unzip_with_limits(zip, fallback, done, total, MAX_ENTRIES, MAX_UNZIP_BYTES)
+    unzip_with_limits(zip, fallback, done, total, MAX_ENTRIES, MAX_ARCHIVE_BYTES)
 }
 
 fn unzip_with_limits(
@@ -245,24 +269,8 @@ fn unzip_into<R: Read + io::Seek>(
     Ok(())
 }
 
-/// Copies `r` into `w`, counting the bytes into `done`.
-fn copy(r: &mut impl Read, mut w: impl Write, done: &AtomicU64) -> io::Result<()> {
-    let mut buf = vec![0u8; 256 * 1024];
-    loop {
-        let n = match r.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        };
-        w.write_all(&buf[..n])?;
-        done.fetch_add(n as u64, Ordering::Relaxed);
-    }
-    w.flush()
-}
-
 /// Copies up to `limit` bytes from `r` into `w` using `Read::take(limit + 1)`, failing if the stream yields more bytes
-/// than `limit` (protects against zip bombs and spoofed uncompressed-size headers).
+/// than `limit`. Used for extraction and for media whose length may change while an export is running.
 fn copy_limited(r: &mut impl Read, mut w: impl Write, done: &AtomicU64, limit: u64) -> io::Result<u64> {
     let mut limited = r.take(limit.saturating_add(1));
     let mut buf = vec![0u8; 256 * 1024];
@@ -276,7 +284,7 @@ fn copy_limited(r: &mut impl Read, mut w: impl Write, done: &AtomicU64, limit: u
         };
         copied = copied.saturating_add(n as u64);
         if copied > limit {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "unzipped data exceeds size limit"));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "archive entry exceeds its size limit"));
         }
         w.write_all(&buf[..n])?;
         done.fetch_add(n as u64, Ordering::Relaxed);
@@ -389,8 +397,23 @@ fn portable_name(name: &str) -> bool {
 
 /// Writes the zip: the project file, then the samples, side by side at its top. Written beside `zip`, then moved in.
 pub fn write_zip(zip: &Path, flp: &[u8], pack: &Pack, done: &AtomicU64, total: &AtomicU64) -> Result<(), String> {
+    write_zip_with_limits(zip, flp, pack, done, total, MAX_ENTRIES, MAX_ARCHIVE_BYTES)
+}
+
+fn write_zip_with_limits(
+    zip: &Path,
+    flp: &[u8],
+    pack: &Pack,
+    done: &AtomicU64,
+    total: &AtomicU64,
+    max_entries: usize,
+    max_bytes: u64,
+) -> Result<(), String> {
     use zip::write::SimpleFileOptions;
     use zip::CompressionMethod;
+    if pack.files.len() >= max_entries {
+        return Err(format!("a zipped project can contain at most {max_entries} files, including the project file"));
+    }
     if let Some((_, name)) = pack.files.iter().find(|(_, name)| is_project(Path::new(name))) {
         return Err(format!("Cannot store sample {name:?} with a project filename"));
     }
@@ -400,8 +423,23 @@ pub fn write_zip(zip: &Path, flp: &[u8], pack: &Pack, done: &AtomicU64, total: &
             return Err(format!("Cannot store {name:?} as a unique portable archive filename"));
         }
     }
-    let sizes: Vec<u64> = pack.files.iter().map(|(f, _)| std::fs::metadata(f).map_or(0, |m| m.len())).collect();
-    total.store(flp.len() as u64 + sizes.iter().sum::<u64>(), Ordering::Relaxed);
+    let mut bytes = flp.len() as u64;
+    let mut sizes = Vec::with_capacity(pack.files.len());
+    let size_error = || format!("a zipped project can contain at most {max_bytes} uncompressed bytes");
+    if bytes > max_bytes {
+        return Err(size_error());
+    }
+    for (path, _) in &pack.files {
+        let metadata = std::fs::metadata(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        if !metadata.is_file() {
+            return Err(format!("{} is not a file", path.display()));
+        }
+        let size = metadata.len();
+        bytes = bytes.checked_add(size).filter(|&size| size <= max_bytes).ok_or_else(size_error)?;
+        sizes.push(size);
+    }
+    done.store(0, Ordering::Relaxed);
+    total.store(bytes, Ordering::Relaxed);
     let options = |name: &str, size: u64| {
         let stored = Path::new(name).extension().is_some_and(|e| STORED.iter().any(|s| e.eq_ignore_ascii_case(s)));
         SimpleFileOptions::default()
@@ -417,7 +455,10 @@ pub fn write_zip(zip: &Path, flp: &[u8], pack: &Pack, done: &AtomicU64, total: &
             let with_path = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", file.display()));
             let mut r = File::open(file).map_err(with_path)?;
             w.start_file(name.as_str(), options(name, *size))?;
-            copy(&mut r, &mut w, done).map_err(with_path)?;
+            let copied = copy_limited(&mut r, &mut w, done, *size).map_err(with_path)?;
+            if copied != *size {
+                return Err(with_path(io::Error::new(io::ErrorKind::UnexpectedEof, "media became shorter during export")));
+            }
         }
         w.finish()?.flush()
     }).map_err(|e| format!("{}: {e}", zip.display()))
@@ -817,6 +858,48 @@ mod tests {
         write_zip(&zip, b"song", &pack, &done, &total).unwrap();
         assert_eq!(std::fs::read(&part).unwrap(), b"already here");
         assert_eq!(names(&zip), ["Song.lemon"]);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn export_rejects_more_entries_than_lemon_can_reopen() {
+        let d = temp("export-entries");
+        let source = d.join("Take.wav");
+        os_engine::wav::write_f32_stereo(&mut File::create(&source).unwrap(), 44_100, &[0.25; 512]).unwrap();
+        let wave = std::fs::read(&source).unwrap();
+        let zip = d.join("Portable.zip");
+        let settings = crate::settings_file::SettingsStore::memory();
+        let mut session = crate::session::Session::new(crate::projects::test_project(),
+            crate::transport::Transport::new(None), settings.clone());
+        session.project.get_mut().channels[0].sample_path = Some("./Take.wav".into());
+        let seed = d.join("Song.lemon");
+        assert!(crate::project_io::save(&mut session, &seed).0.is_ok());
+        let project = std::fs::read(&seed).unwrap();
+        let (done, total) = (AtomicU64::new(0), AtomicU64::new(0));
+        let mut pack = Pack { project: "Song.lemon".into(), files: vec![(source.clone(), "Take.wav".into())], ..Default::default() };
+        write_zip(&zip, &project, &pack, &done, &total).unwrap();
+        let previous = std::fs::read(&zip).unwrap();
+        pack.files.extend((1..MAX_ENTRIES).map(|n| (source.clone(), format!("Take_{n}.wav"))));
+        let failed = write_zip(&zip, &project, &pack, &done, &total);
+        assert!(failed.is_err_and(|error| error.contains("10000 files")), "Lemon must refuse to export a package it cannot reopen");
+        assert_eq!(std::fs::read(&zip).unwrap(), previous);
+
+        pack.files.truncate(1);
+        let size = (project.len() + wave.len()) as u64;
+        let failed = write_zip_with_limits(&zip, &project, &pack, &done, &total, 2, size - 1);
+        assert!(failed.is_err_and(|error| error.contains("uncompressed bytes")));
+        assert_eq!(std::fs::read(&zip).unwrap(), previous);
+
+        write_zip_with_limits(&zip, &project, &pack, &done, &total, 2, size).unwrap();
+        assert_eq!(done.load(Ordering::Relaxed), total.load(Ordering::Relaxed));
+        let opened = unzip_with_limits(&zip, None, &done, &total, 2, size).unwrap();
+        assert_eq!(std::fs::read(&opened).unwrap(), project);
+        crate::project_io::open_headless(&mut session, &opened).unwrap();
+        let stored = session.project.channels[0].sample_path.as_deref().unwrap();
+        let resolved = PathBuf::from(crate::plugins::resolve_sample(&settings, stored));
+        assert_eq!(std::fs::read(&resolved).unwrap(), wave);
+        assert_eq!(os_engine::sample::load_shared(&resolved).unwrap().left[0], 0.25);
+        os_engine::sample::set_thread_search_folders(Vec::new());
         std::fs::remove_dir_all(d).unwrap();
     }
 

@@ -11,7 +11,7 @@
 #![allow(unused_imports)]
 
 use std::collections::HashMap;
-use os_model::{MixerTrack, Rgb};
+use os_model::{MixerTrack, Project, Rgb};
 use crate::control::command::Region;
 use crate::knob_id::KnobId;
 
@@ -487,7 +487,11 @@ pub fn open_state(s: &mut crate::session::Session, n: u16, path: &std::path::Pat
 
 /// The tracks routed into track `n`, in track order: its inputs, numbered from 1 (spec: audio/sidechain.md "Settings").
 pub fn inputs(s: &crate::session::Session, n: u16) -> Vec<u16> {
-    let mut ins: Vec<u16> = s.project.mixer.iter().filter(|m| m.index != 0 && m.index != n && m.routes.contains(&n)).map(|m| m.index).collect();
+    inputs_in(&s.project, n)
+}
+
+pub(crate) fn inputs_in(project: &Project, n: u16) -> Vec<u16> {
+    let mut ins: Vec<u16> = project.mixer.iter().filter(|m| m.index != 0 && m.index != n && m.routes.contains(&n)).map(|m| m.index).collect();
     ins.sort_unstable();
     ins
 }
