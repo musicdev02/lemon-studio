@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -127,18 +128,44 @@ pub fn call<R, F: FnOnce() -> R>(module: &Module, f: F) -> Result<R, u32> {
     if let Some(c) = module.crashed() {
         return Err(c);
     }
-    catch(f).inspect_err(|&c| module.trip(c))
+    catch_for(Some(module), f).inspect_err(|&c| module.trip(c))
+}
+
+/// Calls code of `module` under the guard, using the current frame on Unix if it already belongs to that
+/// module. A failure inside that frame abandons the whole owning call. Use this for foreign reference
+/// releases made during teardown.
+#[cfg(target_os = "linux")]
+pub fn call_during_teardown<R>(module: &Module, f: impl FnOnce() -> R) -> Result<R, u32> {
+    if let Some(c) = module.crashed() {
+        return Err(c);
+    }
+    // SAFETY: the C guard compares addresses with its current frame on this thread.
+    #[cfg(plugin_guard)]
+    if unsafe { os_host_guard_is_current((module as *const Module).cast()) } != 0 {
+        return Ok(f());
+    }
+    call(module, f)
 }
 
 /// Calls `f` under the guard: a crash inside comes back as its exception code. For plugin code no [`Module`] stands for
 /// yet (a plugin file being loaded); [`call`] otherwise.
 pub fn catch<R, F: FnOnce() -> R>(f: F) -> Result<R, u32> {
+    catch_for(None, f)
+}
+
+fn catch_for<R, F: FnOnce() -> R>(_module: Option<&Module>, f: F) -> Result<R, u32> {
     #[cfg(plugin_guard)]
     {
         let mut slot = Slot::<R, F> { f: Some(f), r: None, #[cfg(unix)] panic: None };
         let mut fault = Fault { code: 0, message: [0; 256] };
         // SAFETY: the trampoline gets the slot it was instantiated for, alive for the whole call.
+        #[cfg(windows)]
         let done = unsafe { os_host_guarded_call(trampoline::<R, F>, (&raw mut slot).cast(), &mut fault) } != 0;
+        #[cfg(unix)]
+        let done = unsafe {
+            let module = _module.map_or(std::ptr::null(), |m| (m as *const Module).cast());
+            os_host_guarded_call(trampoline::<R, F>, (&raw mut slot).cast(), &mut fault, module)
+        } != 0;
         #[cfg(unix)]
         if let Some(p) = slot.panic.take() {
             std::panic::resume_unwind(p);
@@ -187,7 +214,9 @@ unsafe extern "C-unwind" {
 unsafe extern "C" {
     /// `guard_unix.c`: calls `f(ctx)`; 0 and the crash in `fault` when a fault signal inside ended it. Nothing may
     /// unwind into it.
-    fn os_host_guarded_call(f: extern "C" fn(*mut c_void), ctx: *mut c_void, fault: *mut Fault) -> i32;
+    fn os_host_guarded_call(f: extern "C" fn(*mut c_void), ctx: *mut c_void, fault: *mut Fault, module: *const c_void) -> i32;
+    #[cfg(target_os = "linux")]
+    fn os_host_guard_is_current(module: *const c_void) -> i32;
 }
 
 /// Runs the closure in `catch`'s slot. Rust code between the guard and the plugin unwinds like a panic would.

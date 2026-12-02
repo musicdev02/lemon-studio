@@ -1,4 +1,5 @@
 /* Copyright (C) 2026 ItsAlphaNeon
+ * Copyright (C) 2026 OpenAI
  * SPDX-License-Identifier: GPL-3.0-or-later
  * This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
  */
@@ -47,6 +48,7 @@ typedef struct {
 typedef struct os_host_frame {
     sigjmp_buf env;
     struct os_host_frame *prev;
+    const void *module;
     /* The signal that ended the call, and what the system said about it. */
     volatile int sig;
     volatile int sig_code;
@@ -60,6 +62,11 @@ typedef struct os_host_frame {
 #endif
 
 static TLS os_host_frame *current;
+
+int os_host_guard_is_current(const void *module)
+{
+    return current != NULL && current->module == module;
+}
 /* This thread has an alternate signal stack (its own, or one from `ensure_stack`). */
 static TLS int stack_ready;
 
@@ -197,12 +204,13 @@ static unsigned int code_of(int sig, int sig_code)
  *
  * Between this frame and the fault, frames are abandoned without running any cleanup: `f` must not let a Rust panic
  * or a C++ exception unwind into this frame either (`guard.rs` catches panics before they get here). */
-int os_host_guarded_call(os_host_guarded_fn f, void *ctx, os_host_fault *fault)
+int os_host_guarded_call(os_host_guarded_fn f, void *ctx, os_host_fault *fault, const void *module)
 {
     pthread_once(&installed, install);
     ensure_stack();
     os_host_frame fr;
     fr.prev = current;
+    fr.module = module;
     fr.sig = 0;
     fr.sig_code = 0;
     if (sigsetjmp(fr.env, 1) == 0) {

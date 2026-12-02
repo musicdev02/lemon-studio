@@ -398,21 +398,17 @@ impl Frame {
     /// Drops what a closed editor left registered with the run loop (it should have unregistered in `removed`).
     pub fn clear_run_loop(&self) {
         let gone = self.run.lock().map(|mut r| std::mem::take(&mut *r)).unwrap_or_default();
-        for (_, token) in gone {
-            #[cfg(target_os = "linux")]
-            os_host::runloop::remove(token);
-            #[cfg(not(target_os = "linux"))]
-            let _ = token;
-        }
+        #[cfg(target_os = "linux")]
+        os_host::runloop::remove_all(gone.into_iter().map(|(_, token)| token));
+        #[cfg(not(target_os = "linux"))]
+        let _ = gone;
     }
 
     /// Removes the run loop entries of the handler or timer object at `key`.
     #[cfg(target_os = "linux")]
     fn unregister(&self, key: usize) {
         let gone: Vec<_> = self.run.lock().map(|mut r| r.extract_if(.., |(k, _)| *k == key).collect()).unwrap_or_default();
-        for (_, token) in gone {
-            os_host::runloop::remove(token);
-        }
+        os_host::runloop::remove_all(gone.into_iter().map(|(_, token)| token));
     }
 
     /// Keeps a run loop registration of the handler or timer object at `key`.
@@ -446,7 +442,7 @@ impl<I: ComInterface + ?Sized> RunLoopTarget<I> {
 impl<I: ComInterface + ?Sized> Drop for RunLoopTarget<I> {
     fn drop(&mut self) {
         // A stopped module never runs Release. If Release itself faults, the same guard stops the module.
-        if os_host::guard::call(&self.shared.guard, || {
+        if os_host::guard::call_during_teardown(&self.shared.guard, || {
             // SAFETY: this is the sole owner of the retained interface reference.
             unsafe { std::mem::ManuallyDrop::drop(&mut self.ptr) };
         }).is_err() {
@@ -462,9 +458,7 @@ impl<I: ComInterface + ?Sized> Drop for RunLoopTarget<I> {
 fn guarded(shared: &Shared, run: &Mutex<Vec<(usize, u64)>>, f: impl FnOnce()) {
     if os_host::guard::call(&shared.guard, f).is_err() {
         let gone = run.lock().map(|mut r| std::mem::take(&mut *r)).unwrap_or_default();
-        for (_, token) in gone {
-            os_host::runloop::remove(token);
-        }
+        os_host::runloop::remove_all(gone.into_iter().map(|(_, token)| token));
         shared.attention.raise();
     }
 }
@@ -870,6 +864,28 @@ mod tests {
         assert_eq!(shared.guard.crashed(), Some(0xC000_0005));
         assert!(shared.attention.count() > before, "the host can report the stopped module");
         assert!(!os_host::runloop::active());
+    }
+
+    #[test]
+    fn a_timer_release_fault_aborts_the_surrounding_plugin_teardown() {
+        if !os_host::guard::contained() {
+            return;
+        }
+        let shared = Arc::new(Shared::default());
+        let frame = Frame::create(shared.clone());
+        let timer = Com::new(FaultyTimer::allocate(Arc::new(AtomicBool::new(true)), Arc::default(), Arc::default()));
+        assert_eq!(unsafe { frame.get().register_timer(timer.shared(), 1) }, kResultOk);
+        let other = Com::new(FaultyTimer::allocate(Arc::default(), Arc::default(), Arc::default()));
+        assert_eq!(unsafe { frame.get().register_timer(other.shared(), 1) }, kResultOk);
+        drop(timer);
+        let continued = Cell::new(false);
+        let teardown = os_host::guard::call(&shared.guard, || {
+            frame.get().clear_run_loop();
+            continued.set(true);
+        });
+        assert_eq!(teardown, Err(0xC000_0005));
+        assert!(!continued.get(), "teardown stopped at the first fault");
+        assert!(!os_host::runloop::active(), "all registrations were detached before release");
     }
 
     /// A crash in an editor's run loop callback stops the instance like a crash in any other call: the editor's

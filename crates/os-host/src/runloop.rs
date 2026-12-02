@@ -83,13 +83,23 @@ pub fn add_timer(period: Duration, call: impl FnMut() + 'static) -> Token {
 /// Removes a descriptor or timer; whether it was registered.
 pub fn remove(token: Token) -> bool {
     // Dropping a registration can release a plugin interface whose callback reenters the run loop.
-    let (fd, timer) = LOOP.with(|l| {
-        let mut l = l.borrow_mut();
-        let fd = l.fds.iter().position(|f| f.token == token).map(|i| l.fds.remove(i));
-        let timer = l.timers.iter().position(|t| t.token == token).map(|i| l.timers.remove(i));
-        (fd, timer)
-    });
+    let (fd, timer) = LOOP.with(|l| unlink(&mut l.borrow_mut(), token));
     fd.is_some() || timer.is_some()
+}
+
+/// Detaches all these registrations before releasing a target, which may fault during editor teardown.
+pub fn remove_all(tokens: impl IntoIterator<Item = Token>) {
+    let removed: Vec<_> = LOOP.with(|l| {
+        let mut l = l.borrow_mut();
+        tokens.into_iter().map(|token| unlink(&mut l, token)).collect()
+    });
+    drop(removed);
+}
+
+fn unlink(run: &mut Loop, token: Token) -> (Option<Fd>, Option<Timer>) {
+    let fd = run.fds.iter().position(|f| f.token == token).map(|i| run.fds.remove(i));
+    let timer = run.timers.iter().position(|t| t.token == token).map(|i| run.timers.remove(i));
+    (fd, timer)
 }
 
 /// Anything registered: the app ticks at frame rate while it is, so editors stay responsive.
