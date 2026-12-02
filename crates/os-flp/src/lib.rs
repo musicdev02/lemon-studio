@@ -21,6 +21,7 @@ mod event;
 pub mod lemon;
 pub mod patcher;
 pub mod project;
+pub mod score;
 pub mod wrapper;
 
 pub use check::{AlignmentIssue, TEXT_RUN_MIN, check_alignment};
