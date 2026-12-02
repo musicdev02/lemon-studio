@@ -885,9 +885,16 @@ impl Ui {
 /// The × button: the notes as they were before the dialog opened.
 pub fn cancel(s: &mut State) {
     restore(s);
-    s.piano_dlg.session = None;
-    s.piano_dlg.properties = None;
-    s.piano_dlg.riff_place = None;
+    s.piano_dlg.discard_preview();
+}
+
+impl Ui {
+    /// A project was replaced, so the dialog has nothing to restore into the new one.
+    pub(crate) fn discard_preview(&mut self) {
+        self.session = None;
+        self.properties = None;
+        self.riff_place = None;
+    }
 }
 
 /// A dialog control: a switch flips (Preserve start times only while Flip horizontally is on), Reset puts the open

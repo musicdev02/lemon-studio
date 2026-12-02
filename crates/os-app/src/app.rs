@@ -2452,7 +2452,8 @@ impl App {
         s.rack_scroll_x = 0.0;
         s.mixer_scroll = 0.0;
         s.rack.reset();
-        for w in [Win::Plugin, Win::Events, Win::Container, Win::PluginPalette] {
+        s.piano_dlg.discard_preview();
+        for w in [Win::Plugin, Win::Events, Win::Container, Win::PluginPalette, Win::PianoDlg] {
             s.hide(w);
         }
         s.events_back = None;
@@ -17243,6 +17244,39 @@ mod tests {
         assert!(!app.state.shown(Win::PianoDlg));
         assert!(!app.state.piano_dlg.session_open());
         assert_eq!(app.state.session.history.done, history);
+    }
+
+    #[test]
+    fn piano_phrasing_does_not_restore_into_a_newly_opened_project() {
+        use crate::piano_dlg::Tool as Dialog;
+
+        let (mut app, _) = piano_with_note(100);
+        let pattern = app.state.pattern();
+        let mut target = piano::notes(&app.state.session)[0];
+        target.length = 72;
+        piano::pattern_mut(&mut app.state.session).notes = vec![target];
+        app.mark_saved();
+        let target = piano::notes(&app.state.session)[0];
+        let path = std::env::temp_dir().join(format!("lemon-piano-project-replacement-{}.lemon", std::process::id()));
+        app.save_to(path.clone());
+
+        let source = Note { length: 96, id: app.state.session.control.fresh_note(), ..target };
+        assert_ne!(source.id.0, target.id.0);
+        piano::pattern_mut(&mut app.state.session).notes = vec![source];
+        app.state.piano.select(pattern, source.channel, vec![0]);
+        app.open_piano_tool(Dialog::Articulate);
+        assert_eq!(piano::notes(&app.state.session), [target]);
+        assert_eq!(piano::notes(&app.state.session)[0].id.0, source.id.0);
+
+        app.open(path.clone());
+        std::fs::remove_file(path).unwrap();
+        app.state.set_pattern(pattern);
+        assert!(!app.state.piano_dlg.session_open());
+        assert!(!app.state.shown(Win::PianoDlg));
+        app.act(Action::CloseWin(Win::PianoDlg));
+        assert_eq!(piano::notes(&app.state.session), [target]);
+        assert_eq!(piano::notes(&app.state.session)[0].id.0, target.id.0);
+        assert_eq!(app.state.session.history.done, 0);
     }
 
     /// A clicked note sounds at its own velocity, and keeps it when dragged to other keys (issue #384).
