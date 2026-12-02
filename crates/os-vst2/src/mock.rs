@@ -61,6 +61,8 @@ struct Mock {
     sync_param_time: bool,
     program: isize,
     audible_program: bool,
+    switchable_layout: bool,
+    awaiting_layout_refresh: bool,
     rect: Rect,
     chunk: Vec<u8>,
     shell_next: usize,
@@ -125,6 +127,8 @@ fn create(host: HostCallback, id: i32) -> *mut Effect {
         sync_param_time: false,
         program: 0,
         audible_program: false,
+        switchable_layout: false,
+        awaiting_layout_refresh: false,
         rect: Rect { top: 0, left: 0, bottom: EDITOR.1, right: EDITOR.0 },
         chunk: Vec::new(),
         shell_next: 0,
@@ -147,6 +151,12 @@ fn create(host: HostCallback, id: i32) -> *mut Effect {
 /// The gain effect's file.
 pub unsafe extern "C" fn gain_main(host: HostCallback) -> *mut Effect {
     create(host, GAIN_ID)
+}
+
+pub unsafe extern "C" fn layout_gain_main(host: HostCallback) -> *mut Effect {
+    let effect = create(host, GAIN_ID);
+    unsafe { mock(effect) }.switchable_layout = true;
+    effect
 }
 
 pub unsafe extern "C" fn sync_gain_main(host: HostCallback) -> *mut Effect {
@@ -224,6 +234,9 @@ unsafe extern "C" fn dispatch(e: *mut Effect, opcode: i32, index: i32, value: is
         op::SET_BLOCK_SIZE => log(format!("block {value}")),
         op::SUSPEND_RESUME => {
             log(format!("resume {value}"));
+            if value == 0 {
+                m.awaiting_layout_refresh = false;
+            }
             if value == 1 && gain && m.effect.delay == 0 {
                 m.effect.delay = 64;
             }
@@ -305,6 +318,14 @@ unsafe extern "C" fn set_parameter(e: *mut Effect, index: i32, value: f32) {
     if let Some(p) = m.params.get_mut(index as usize) {
         *p = value * scale;
     }
+    if m.switchable_layout && index == 1 {
+        let outputs = if value >= 0.5 { 4 } else { 2 };
+        if m.effect.num_outputs != outputs {
+            m.effect.num_outputs = outputs;
+            m.awaiting_layout_refresh = true;
+            unsafe { (m.host)(e, host_op::IO_CHANGED, 0, 0, std::ptr::null_mut(), 0.0) };
+        }
+    }
     // Some plugins report every change, the host's own too.
     unsafe { (m.host)(e, host_op::AUTOMATE, index, 0, std::ptr::null_mut(), value) };
     log(format!("set {index} {value}"));
@@ -317,6 +338,13 @@ unsafe extern "C" fn get_parameter(e: *mut Effect, index: i32) -> f32 {
 unsafe extern "C" fn process(e: *mut Effect, inputs: *const *const f32, outputs: *mut *mut f32, frames: i32) {
     let m = unsafe { mock(e) };
     let n = frames as usize;
+    if m.awaiting_layout_refresh {
+        // Audible marker for a host that supplies stale buffers. The first pair exists in both layouts.
+        for c in 0..2 {
+            unsafe { std::slice::from_raw_parts_mut(*outputs.add(c), n) }.fill(0.875);
+        }
+        return;
+    }
     let t = unsafe { (m.host)(e, host_op::GET_TIME, 0, 0, std::ptr::null_mut(), 0.0) } as *const TimeInfo;
     let time = unsafe { t.as_ref() }.map(|t| (t.flags, t.tempo, t.ppq_pos, t.sample_pos)).unwrap_or_default();
     probe(|p| {

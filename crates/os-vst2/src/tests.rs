@@ -699,6 +699,58 @@ fn a_native_vst2_effect_hears_stereo_and_mono_key_inputs() {
 }
 
 #[test]
+fn native_vst2_layout_change_waits_for_idle_before_processing_new_pins() {
+    let (_module, mut effect) = layout_effect();
+    assert!(effect.set_param(0, 0.75));
+    assert!(effect.set_param(1, 1.0)); // The native instance now announces four outputs.
+    let (mut left, mut right) = ([0.25; 64], [-0.125; 64]);
+    let mut extra = [9.0; 128];
+    let processed = effect.process_fx_buses(48_000, &mut left, &mut right, &[], &mut extra);
+    eprintln!("VST2 audio while native layout refresh is pending, processed {processed}, main {:?}", (left[0], right[0]));
+    assert!(!processed);
+    assert_eq!((left, right, extra), ([0.25; 64], [-0.125; 64], [0.0; 128]));
+    assert_eq!(effect.extra_outputs_fx(), 0);
+
+    effect.idle();
+    assert_eq!(effect.extra_outputs_fx(), 1);
+    assert!(effect.process_fx_buses(48_000, &mut left, &mut right, &[], &mut extra));
+    assert_eq!((left, right), ([0.375; 64], [-0.1875; 64]));
+    assert_eq!((&extra[..64], &extra[64..]), (&[-0.1875; 64][..], &[0.09375; 64][..]));
+}
+
+#[test]
+fn automated_vst2_layout_change_keeps_the_dry_remainder_and_pending_point() {
+    let (_module, mut effect) = layout_effect();
+    assert!(effect.set_param(0, 0.75));
+    effect.param_fx(32, 1, 1.0);
+    effect.param_fx(64, 0, 0.25);
+    let (mut left, mut right) = ([0.25; 96], [-0.125; 96]);
+    let mut extra = [9.0; 192];
+    assert!(effect.process_fx_buses(48_000, &mut left, &mut right, &[], &mut extra));
+    eprintln!("VST2 main audio before and after automated layout change {:?}", [(left[31], right[31]), (left[32], right[32])]);
+    assert_eq!((&left[..32], &right[..32]), (&[0.375; 32][..], &[-0.1875; 32][..]));
+    assert_eq!((&left[32..], &right[32..]), (&[0.25; 64][..], &[-0.125; 64][..]));
+    assert!(extra.iter().all(|&sample| sample == 0.0));
+
+    effect.idle();
+    let (mut left, mut right) = ([0.25; 64], [-0.125; 64]);
+    assert!(effect.process_fx_buses(48_000, &mut left, &mut right, &[], &mut extra[..128]));
+    assert_eq!((left, right), ([0.125; 64], [-0.0625; 64]));
+    assert_eq!((&extra[..64], &extra[64..128]), (&[-0.0625; 64][..], &[0.03125; 64][..]));
+}
+
+fn layout_effect() -> (Arc<Module>, Plugin) {
+    let module = if let Some(path) = std::env::var_os("OS_VST2_DYNAMIC_LAYOUT_FIXTURE") {
+        Module::load(Path::new(&path)).unwrap()
+    } else {
+        module(mock::layout_gain_main, "Mock Layout Gain.dll")
+    };
+    let mut effect = Plugin::new(&module, &id_text(GAIN_ID)).unwrap();
+    assert!(effect.activate(48_000));
+    (module, effect)
+}
+
+#[test]
 fn a_change_of_outputs_and_latency_is_taken_on_idle() {
     let (_m, mut p) = gain();
     p.activate(48000);

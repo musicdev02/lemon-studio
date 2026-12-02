@@ -626,6 +626,19 @@ impl Plugin {
         }
     }
 
+    /// A notified pin change must reach idle before the processor receives the channel arrays again.
+    fn layout_pending(&self) -> bool {
+        if !self.inst.shared.io_changed.load(Ordering::Acquire) {
+            return false;
+        }
+        // The 32-bit bridge can forward the notification before its proxy has updated the channel counts.
+        #[cfg(windows)]
+        if matches!(self._module.entry, Entry::Bridged { .. }) {
+            return true;
+        }
+        self.inst.channels() != (self.ins, self.outs)
+    }
+
     /// UI-thread housekeeping: a new rate, a change of channels or latency, and the editor's idle call.
     pub fn idle(&mut self) {
         let wanted = self.wanted_rate.swap(0, Ordering::AcqRel);
@@ -900,20 +913,30 @@ impl Plugin {
 
     /// Renders a host block in pieces: notes and automation inside it, the transport, an effect's input (`effect`: the
     /// buffers hold it, and get the output).
-    fn render(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], effect: bool, aux: &[Option<os_engine::EffectInput<'_>>], extra: &mut [f32]) {
+    fn render(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], effect: bool, aux: &[Option<os_engine::EffectInput<'_>>], extra: &mut [f32]) -> bool {
+        let song = self.song.take();
+        let n = left.len() as u32;
+        if self.layout_pending() {
+            self.carry(n);
+            return false;
+        }
         self.start_processing();
         // Stable sorts: events at the same time keep their order (a note off before the next note on).
         self.queue.sort_by_key(|e| e.time);
         self.auto.sort_by_key(|a| a.0);
-        let song = self.song.take();
-        let n = left.len() as u32;
         let (mut il, mut ir) = std::mem::take(&mut self.fx_in);
         let mut at = 0;
-        while at < n {
+        while at < n && !self.layout_pending() {
             // A parameter setter can query the transport before the processor sees this piece.
             self.set_time(song, at, rate);
             let end = self.apply_auto(at, n);
+            if self.layout_pending() {
+                break;
+            }
             self.send_notes(at, end);
+            if self.layout_pending() {
+                break;
+            }
             let (a, b) = (at as usize, end as usize);
             if effect {
                 il.clear();
@@ -930,6 +953,7 @@ impl Plugin {
         self.fx_in = (il, ir);
         self.carry(n);
         self.debug_level(rate, left, right);
+        at != 0 || n == 0
     }
 
     /// The editor's rectangle as the plugin reports it (width, height).
@@ -1336,8 +1360,7 @@ impl os_engine::HostedEffect for Plugin {
             os_host::wake();
             return false;
         }
-        self.render(rate, left, right, true, aux, extra);
-        true
+        self.render(rate, left, right, true, aux, extra)
     }
 
     fn reset_fx(&mut self) {
