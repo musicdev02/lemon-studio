@@ -659,6 +659,48 @@ mod separate {
     }
 
     #[test]
+    fn failed_vst3_process_chunks_discard_their_outputs_and_recover() {
+        let module = if let Some(path) = std::env::var_os("OS_VST3_PROCESS_ERROR_FIXTURE") {
+            Module::load(Path::new(&path)).unwrap()
+        } else {
+            let probe = Arc::new(Probe::default());
+            probe.aux_output.store(true, Ordering::Release);
+            probe.reject_process.store(true, Ordering::Release);
+            test_module(&probe)
+        };
+        let shared = module.clone().create(&module.plugins()[0].id).unwrap();
+        let mut plugin = shared.lock().unwrap();
+        let rate = 48000;
+        assert!(plugin.activate(rate) && plugin.set_param(GAIN, 0.75));
+        let split = MAX_FRAMES as usize;
+        let frames = split + 17;
+        let (mut left, mut right) = (vec![0.25; frames], vec![-0.125; frames]);
+        let mut aux = vec![9.0; 2 * frames];
+        // That automation belongs only to the chunk the processor rejects.
+        plugin.param_fx(split as u32, 0, 0.875);
+        assert!(plugin.process_fx_extra(rate, &mut left, &mut right, None, &mut aux));
+        assert_eq!((left[split - 1], right[split - 1], aux[split - 1], aux[frames + split - 1]),
+            (0.375, -0.1875, 0.5, -0.5));
+        assert_eq!((left[split], right[split], aux[split], aux[frames + split]), (0.25, -0.125, 0.0, 0.0));
+        plugin.idle();
+        assert_eq!((plugin.param_value(GAIN), plugin.param_value(PEAK)), (Some(0.75), Some(0.375)));
+
+        assert!(!plugin.process_fx_extra(rate, &mut left[split..], &mut right[split..], None, &mut aux[..34]));
+        assert!(aux[..34].iter().all(|&v| v == 0.0));
+        plugin.process_extra(rate, &mut left[split..], &mut right[split..], &mut aux[..34]);
+        assert!(left[split..].iter().chain(&right[split..]).chain(&aux[..34]).all(|&v| v == 0.0));
+
+        // The failed zero-frame save flush must not publish its meter or consume the pending edit.
+        assert!(plugin.set_param(GAIN, 0.25) && plugin.save_state_now().is_none());
+        plugin.idle();
+        assert_eq!(plugin.param_value(PEAK), Some(0.375));
+        left[..64].fill(0.25);
+        right[..64].fill(-0.125);
+        plugin.process_fx(rate, &mut left[..64], &mut right[..64]);
+        assert_eq!((left[0], right[0]), (0.125, -0.0625));
+    }
+
+    #[test]
     fn a_hosted_effect_reads_auxiliary_inputs_around_a_disabled_bus() {
         let probe = Arc::new(Probe::default());
         probe.aux_inputs.store(true, Ordering::Release);

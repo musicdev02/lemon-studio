@@ -54,6 +54,7 @@ pub struct Probe {
     pub aux_output: AtomicBool,
     pub aux_inputs: AtomicBool,
     pub transport_gate: AtomicBool,
+    pub reject_process: AtomicBool,
     pub refuse_offline: AtomicBool,
     pub edit_during_restore: AtomicBool,
     /// The processor received these process modes and frame counts (zero for a parameter flush).
@@ -404,6 +405,7 @@ impl IAudioProcessor for Component {
         }
         self.probe.gain_points.lock().unwrap().extend_from_slice(&points);
         let n = d.num_samples.max(0) as usize;
+        let rejected = (n == 0 || n == 17) && self.probe.reject_process.load(Ordering::Acquire);
         let mut peak = 0f32;
         let mut g = self.gain.get();
         if n > 0 && d.num_inputs > 0 && d.num_outputs > 0 {
@@ -444,21 +446,30 @@ impl IAudioProcessor for Component {
                 std::slice::from_raw_parts_mut(*aux.add(1), n).fill(-0.5);
             }
         }
-        if let Some(&(_, v)) = points.last() {
-            g = v;
+        if rejected && n > 0 && d.num_outputs > 0 {
+            unsafe {
+                let main = (*d.outputs).buffers as *mut *mut f32;
+                std::slice::from_raw_parts_mut(*main, n).fill(0.9375);
+                std::slice::from_raw_parts_mut(*main.add(1), n).fill(-0.9375);
+            }
         }
-        self.gain.set(g);
-        if n > 0 {
+        if !rejected {
+            if let Some(&(_, v)) = points.last() {
+                g = v;
+            }
+            self.gain.set(g);
+        }
+        if n > 0 || rejected {
             unsafe {
                 if let Some(out) = d.output_param_changes.upgrade() {
                     let mut index = 0;
                     if let Some(q) = out.add_parameter_data(&PEAK, &mut index).upgrade() {
-                        q.add_point(0, f64::from(peak.min(1.0)), &mut index);
+                        q.add_point(0, if rejected { 0.99 } else { f64::from(peak.min(1.0)) }, &mut index);
                     }
                 }
             }
         }
-        kResultOk
+        if rejected { kResultFalse } else { kResultOk }
     }
 
     unsafe fn get_tail_samples(&self) -> u32 {

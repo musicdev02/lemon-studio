@@ -1019,7 +1019,9 @@ impl Plugin {
             context: &mut self.context,
         };
         let applied = unsafe { self.processor.process(&mut data) } == kResultOk;
-        self.take_outputs();
+        if applied {
+            self.take_outputs();
+        }
         applied
     }
 
@@ -1049,39 +1051,44 @@ impl Plugin {
         self.shared.attention.raise();
     }
 
-    /// This chunk's automation (offset < `n`) into the input parameter changes, after the host edits at offset 0; the
-    /// controller hears the last values too. Later values move on by `n` frames. No allocation.
-    fn fill_auto(&mut self, n: u32) {
+    /// This chunk's automation (offset < `n`), after the host edits at offset 0.
+    fn fill_auto(&self, n: u32) {
         let pin = self.params_in.get();
-        let out = &mut self.from_processor;
-        let mut kept = 0;
-        for i in 0..self.auto.len() {
-            let (t, id, v) = self.auto[i];
-            if t < n {
-                pin.add(id, t as i32, v);
-                if let Some(e) = out.iter_mut().find(|e| e.0 == id) {
-                    e.1 = v;
-                } else if out.len() < out.capacity() {
-                    out.push((id, v));
-                }
-            } else {
-                self.auto[kept] = (t - n, id, v);
-                kept += 1;
+        for &(offset, id, value) in &self.auto {
+            if offset < n {
+                pin.add(id, offset as i32, value);
             }
         }
-        self.auto.truncate(kept);
+    }
+
+    /// The controller hears automation only after the processor accepts the block. Later values keep their offsets
+    /// relative to the next block even when this one failed.
+    fn advance_auto(&mut self, n: u32, valid: bool) {
+        let out = &mut self.from_processor;
+        self.auto.retain_mut(|(offset, id, value)| {
+            if *offset >= n {
+                *offset -= n;
+                return true;
+            }
+            if valid {
+                Self::remember_param(out, *id, *value);
+            }
+            false
+        });
+    }
+
+    fn remember_param(out: &mut Vec<(u32, f64)>, id: u32, value: f64) {
+        if let Some(entry) = out.iter_mut().find(|e| e.0 == id) {
+            entry.1 = value;
+        } else if out.len() < out.capacity() {
+            out.push((id, value));
+        }
     }
 
     /// Parameter values the processor reported, for the controller.
     fn take_outputs(&mut self) {
         let out = &mut self.from_processor;
-        self.params_out.get().for_each_last(|id, v| {
-            if let Some(e) = out.iter_mut().find(|e| e.0 == id) {
-                e.1 = v;
-            } else if out.len() < out.capacity() {
-                out.push((id, v));
-            }
-        });
+        self.params_out.get().for_each_last(|id, v| Self::remember_param(out, id, v));
         // The controller hears them on the UI thread.
         if !self.from_processor.is_empty() {
             self.shared.attention.raise();
@@ -1261,9 +1268,9 @@ impl Plugin {
         }
     }
 
-    /// Processes up to `max_frames` frames: queued notes inside them, waiting parameter changes, the given audio, and
-    /// `key` in the first auxiliary input bus.
-    fn process_chunk(&mut self, left: &mut [f32], right: &mut [f32], input: Option<(&mut [f32], &mut [f32])>, aux: &[Option<os_engine::EffectInput<'_>>], at: usize) {
+    /// Processes up to `max_frames` frames with their notes, parameter changes and input buses.
+    /// Returns whether this chunk's output is valid.
+    fn process_chunk(&mut self, left: &mut [f32], right: &mut [f32], input: Option<(&mut [f32], &mut [f32])>, aux: &[Option<os_engine::EffectInput<'_>>], at: usize) -> bool {
         let n = left.len();
         let max = self.max_frames as usize;
         // Notes of this chunk; later ones move on.
@@ -1381,28 +1388,36 @@ impl Plugin {
             output_events,
             context: &mut self.context,
         };
-        unsafe { self.processor.process(&mut data) };
-        if self.capture {
-            let room = MAX_NOTES_OUT.saturating_sub(self.notes_out.len());
-            let notes = &mut self.notes_out;
-            self.events_out.get().drain(|events| notes.extend(notes_of(events).take(room)));
+        let valid = unsafe { self.processor.process(&mut data) } == kResultOk;
+        self.advance_auto(n as u32, valid);
+        if valid {
+            if self.capture {
+                let room = MAX_NOTES_OUT.saturating_sub(self.notes_out.len());
+                let notes = &mut self.notes_out;
+                self.events_out.get().drain(|events| notes.extend(notes_of(events).take(room)));
+            }
+            if self.outs.first() == Some(&1) {
+                right.copy_from_slice(left);
+            }
+            self.take_outputs();
+            // Sound on an extra output bus counts too (a drum's own output).
+            let first_extra = self.ins.iter().sum::<usize>() + self.outs.first().copied().unwrap_or(0);
+            let extra_channels = self.outs.iter().skip(1).sum::<usize>();
+            let extra = (first_extra..first_extra + extra_channels)
+                .any(|c| self.scratch[c * max..c * max + n].iter().any(|v| v.abs() > 1e-5));
+            let loud = extra || left.iter().chain(right.iter()).any(|v| v.abs() > 1e-5);
+            self.sounding = self.tail == INFINITE_TAIL || loud;
+        } else {
+            self.events_out.get().clear();
+            self.sounding = false;
         }
-        if self.outs.first() == Some(&1) {
-            right.copy_from_slice(left);
-        }
-        self.take_outputs();
-        // Sound on an extra output bus counts too (a drum's own output).
-        let first_extra = self.ins.iter().sum::<usize>() + self.outs.first().copied().unwrap_or(0);
-        let extra_channels = self.outs.iter().skip(1).sum::<usize>();
-        let extra = (first_extra..first_extra + extra_channels).any(|c| self.scratch[c * max..c * max + n].iter().any(|v| v.abs() > 1e-5));
-        let loud = extra || left.iter().chain(right.iter()).any(|v| v.abs() > 1e-5);
-        self.sounding = self.tail == INFINITE_TAIL || loud;
         self.steady += n as i64;
         // Quiet output ends the released voices (not with an infinite tail: such a plug-in may sound later).
         if !self.sounding {
             self.ledger.quiet(false);
         }
         self.ledger.advance(n as f64 / f64::from(self.rate.max(1)));
+        valid
     }
 
     fn debug_level(&mut self, rate: u32, left: &[f32], right: &[f32]) {
@@ -1900,8 +1915,13 @@ impl Plugin {
         while at < left.len() {
             let n = (left.len() - at).min(max);
             self.set_context(song.map(|s| s.advanced(at as u64, rate)));
-            self.process_chunk(&mut left[at..at + n], &mut right[at..at + n], None, &[], 0);
-            self.take_extra(extra, left.len(), at, n);
+            let (l, r) = (&mut left[at..at + n], &mut right[at..at + n]);
+            if self.process_chunk(l, r, None, &[], 0) {
+                self.take_extra(extra, left.len(), at, n);
+            } else {
+                l.fill(0.0);
+                r.fill(0.0);
+            }
             at += n;
         }
         self.debug_level(rate, left, right);
@@ -1985,6 +2005,7 @@ impl Plugin {
         let song = self.song.take();
         let max = self.max_frames as usize;
         let mut at = 0;
+        let mut processed = left.is_empty();
         if !left.is_empty() {
             self.needs_effect_block = false;
         }
@@ -1995,12 +2016,18 @@ impl Plugin {
             ir.clear();
             il.extend_from_slice(&left[at..at + n]);
             ir.extend_from_slice(&right[at..at + n]);
-            self.process_chunk(&mut left[at..at + n], &mut right[at..at + n], Some((&mut il[..], &mut ir[..])), aux, at);
-            self.take_extra(extra, left.len(), at, n);
+            let (l, r) = (&mut left[at..at + n], &mut right[at..at + n]);
+            if self.process_chunk(l, r, Some((&mut il, &mut ir)), aux, at) {
+                processed = true;
+                self.take_extra(extra, left.len(), at, n);
+            } else {
+                l.copy_from_slice(&il);
+                r.copy_from_slice(&ir);
+            }
             at += n;
         }
         self.fx_in = (il, ir);
-        true
+        processed
     }
 }
 
