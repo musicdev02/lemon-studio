@@ -2978,6 +2978,10 @@ impl Engine {
         self.looping = old.looping;
         self.loop_range = old.loop_range;
         self.truncated_on_transport = old.truncated_on_transport;
+        self.quantized_jump = old.quantized_jump.take();
+        if self.quantized_jump.is_some() {
+            self.landed = old.landed;
+        }
         // The metronome carries on, with a click that is sounding (rebuilt at a new rate).
         self.metronome = old.metronome.take().map(|m| if m.rate() == self.rate { m } else { crate::metronome::Metronome::new(m.switch().clone(), self.rate) });
         // So does a tap's click (a tap usually changes the tempo while its click sounds).
@@ -10203,6 +10207,29 @@ mod tests {
         }
         e.jump_on(96, 0);
         assert_eq!(e.next_tick().unwrap().1 as u64, 0, "on the unit: at once");
+    }
+
+    #[test]
+    fn a_quantized_jump_survives_a_playing_project_rebuild() {
+        let p = marker_song(&[]);
+        let mut library = SampleLibrary::new(None);
+        for handoff in [382, 384] {
+            let mut before = Engine::new(&p, &mut library, 48_000, PlayMode::Song);
+            before.set_looping(true);
+            before.seek_tick(380);
+            assert_eq!(before.next_tick().unwrap().1, 380.0);
+            before.jump_on(384, 1130);
+            for tick in 381..handoff {
+                assert_eq!(before.next_tick().unwrap().1, f64::from(tick));
+            }
+
+            let mut after = Engine::new(&p, &mut library, 48_000, PlayMode::Song);
+            after.continue_from(&mut before);
+            let expected = (handoff..384).chain([1130, 1131]);
+            for tick in expected {
+                assert_eq!(after.next_tick().unwrap().1, f64::from(tick), "handoff at {handoff}");
+            }
+        }
     }
 
     /// A Marker pause holds playback on the marker (the fade ends there), once; Resume plays on from it. A Start
