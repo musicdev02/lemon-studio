@@ -367,6 +367,11 @@ impl App {
             return "Nothing is being recorded".into();
         }
         let since = r.since;
+        let captured_audio = self.state.session.audio_rec.is_some() || self.state.session.track_rec.is_some();
+        self.host(|session| {
+            crate::one_click::finish_without_placing(session);
+            crate::track_rec::finish_without_placing(session);
+        });
         self.state.session.rec.held.clear();
         self.state.session.rec.take = None;
         self.state.session.rec.waiting = false;
@@ -380,11 +385,15 @@ impl App {
         self.state.session.rec.since = None;
         self.state.session.dirty = true;
         self.invalidate();
-        match undone {
+        let mut message = match undone {
             0 => "Recording canceled".into(),
             1 => "Recording canceled: 1 take undone".into(),
             n => format!("Recording canceled: {n} takes undone"),
+        };
+        if captured_audio {
+            message.push_str(". Captured audio is kept in the Recorded folder");
         }
+        message
     }
 }
 

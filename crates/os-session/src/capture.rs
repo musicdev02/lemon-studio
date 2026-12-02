@@ -76,6 +76,8 @@ pub struct Capture {
     /// `Recorder` thread is inside `pop_into`. Never taken on the audio callback (`push`).
     consumer: Mutex<()>,
     on: AtomicBool,
+    writing: AtomicBool,
+    generation: AtomicU64,
     /// The first input (0-based) and whether its next one makes a stereo pair (`set_source`).
     first: AtomicU32,
     stereo: AtomicBool,
@@ -94,6 +96,8 @@ pub fn capture() -> &'static Capture {
         ring: Ring::new(RING),
         consumer: Mutex::new(()),
         on: AtomicBool::new(false),
+        writing: AtomicBool::new(false),
+        generation: AtomicU64::new(0),
         first: AtomicU32::new(0),
         stereo: AtomicBool::new(true),
         frames: AtomicU64::new(0),
@@ -104,18 +108,20 @@ pub fn capture() -> &'static Capture {
 impl Capture {
     /// Starts taking inputs `first` (and `first + 1` when `stereo`) from the next block.
     pub fn start(&self, first: u16, stereo: bool) {
-        self.on.store(false, Ordering::Release);
+        self.stop();
         let _consumer = self.consumer.lock().unwrap_or_else(|e| e.into_inner());
+        self.wait_for_writer();
         self.ring.clear();
         self.first.store(u32::from(first), Ordering::Relaxed);
         self.stereo.store(stereo, Ordering::Relaxed);
         self.frames.store(0, Ordering::Relaxed);
         self.dropped.store(0, Ordering::Relaxed);
+        self.generation.fetch_add(1, Ordering::SeqCst);
         self.on.store(true, Ordering::Release);
     }
 
     pub fn stop(&self) {
-        self.on.store(false, Ordering::Release);
+        self.on.store(false, Ordering::SeqCst);
     }
 
     pub fn on(&self) -> bool {
@@ -139,19 +145,43 @@ impl Capture {
     /// A callback's block of `frames` frames: `at(channel, frame)` is an input's sample. Pushes the chosen inputs as
     /// stereo (one input on both sides). The audio callback calls it; it neither locks nor allocates.
     pub fn push(&self, frames: usize, at: impl Fn(usize, usize) -> f32) {
-        if !self.on() {
+        let generation = self.generation.load(Ordering::SeqCst);
+        if !self.on() || self.writing.compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed).is_err() {
             return;
         }
-        let (first, stereo) = self.source();
-        let second = if stereo { first + 1 } else { first };
-        let went = self.ring.push_with(2 * frames, |k| at(if k % 2 == 0 { first } else { second }, k / 2));
-        self.dropped.fetch_add(((2 * frames - went) / 2) as u64, Ordering::Relaxed);
-        self.frames.fetch_add(frames as u64, Ordering::AcqRel);
+        if self.on.load(Ordering::SeqCst) && self.generation.load(Ordering::SeqCst) == generation {
+            let (first, stereo) = self.source();
+            let second = if stereo { first + 1 } else { first };
+            let went = self.ring.push_with(2 * frames, |k| at(if k % 2 == 0 { first } else { second }, k / 2));
+            self.dropped.fetch_add(((2 * frames - went) / 2) as u64, Ordering::Relaxed);
+            self.frames.fetch_add(frames as u64, Ordering::AcqRel);
+        }
+        self.writing.store(false, Ordering::SeqCst);
     }
 
-    fn drain(&self, out: &mut Vec<f32>) {
+    fn drain(&self, generation: u64, out: &mut Vec<f32>) {
         let _consumer = self.consumer.lock().unwrap_or_else(|e| e.into_inner());
+        if self.generation.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        if !self.on.load(Ordering::SeqCst) {
+            self.wait_for_writer();
+        }
         self.ring.pop_into(out);
+    }
+
+    /// Close the input and hand its unread frames to its own writer before a new take can use the ring.
+    pub(crate) fn finish(&self) -> Vec<f32> {
+        self.stop();
+        let mut frames = Vec::new();
+        self.drain(self.generation.load(Ordering::SeqCst), &mut frames);
+        frames
+    }
+
+    fn wait_for_writer(&self) {
+        while self.writing.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
     }
 }
 
@@ -325,6 +355,12 @@ pub(crate) struct RecordedTake {
     pub tick: Option<u64>,
 }
 
+#[derive(Default)]
+struct InputEnd {
+    tail: Vec<f32>,
+    starts: Vec<TakeStart>,
+}
+
 /// The writer drains the capture into a raw file, then makes a WAV for each pass.
 pub struct Recorder {
     stop: Arc<AtomicBool>,
@@ -332,13 +368,16 @@ pub struct Recorder {
     head: Arc<AtomicI64>,
     /// The WAV's rate, set before `finish` when it was not known at the start (an ASIO driver's).
     rate: Arc<AtomicU32>,
+    /// Passes timed from the output clock when the input has its own callback.
+    input_end: Arc<Mutex<InputEnd>>,
     thread: Option<std::thread::JoinHandle<Result<Vec<RecordedTake>, String>>>,
 }
 
 impl Recorder {
     /// Starts writing what the capture takes in into `file` (a WAV at `rate` once finished).
     pub fn start(file: PathBuf, rate: u32) -> Result<Recorder, String> {
-        Recorder::start_from(file, rate, |out, _| capture().drain(out))
+        let generation = capture().generation.load(Ordering::SeqCst);
+        Recorder::start_from(file, rate, move |out, _| capture().drain(generation, out))
     }
 
     /// The drain appends the waiting stereo samples and any new take boundaries.
@@ -354,7 +393,9 @@ impl Recorder {
         let stop = Arc::new(AtomicBool::new(false));
         let head = Arc::new(AtomicI64::new(0));
         let rate = Arc::new(AtomicU32::new(rate));
+        let input_end = Arc::new(Mutex::new(InputEnd::default()));
         let (s, h, r) = (stop.clone(), head.clone(), rate.clone());
+        let input = input_end.clone();
         let raw_path = part.clone();
         let thread = std::thread::Builder::new()
             .name("audio recorder".into())
@@ -367,6 +408,13 @@ impl Recorder {
                     let last = s.load(Ordering::Acquire);
                     buf.clear();
                     drain(&mut buf, &mut starts);
+                    if last {
+                        let mut end = input.lock().unwrap_or_else(|e| e.into_inner());
+                        buf.append(&mut end.tail);
+                        if !end.starts.is_empty() {
+                            starts = std::mem::take(&mut end.starts);
+                        }
+                    }
                     for x in &buf {
                         w.write_all(&x.to_le_bytes()).map_err(|e| format!("{}: {e}", raw_path.display()))?;
                     }
@@ -387,7 +435,7 @@ impl Recorder {
                 let _ = std::fs::remove_file(part);
                 e.to_string()
             })?;
-        Ok(Recorder { stop, head, rate, thread: Some(thread) })
+        Ok(Recorder { stop, head, rate, input_end, thread: Some(thread) })
     }
 
     /// The take starts at frame `head` of what came in (negative: that much silence first).
@@ -397,6 +445,10 @@ impl Recorder {
 
     pub fn set_rate(&self, rate: u32) {
         self.rate.store(rate, Ordering::Release);
+    }
+
+    pub(crate) fn set_input_end(&self, tail: Vec<f32>, starts: Vec<TakeStart>) {
+        *self.input_end.lock().unwrap_or_else(|e| e.into_inner()) = InputEnd { tail, starts };
     }
 
     /// Stops taking in; the WAV is made on the writer thread (`done`, then `join`).
@@ -588,6 +640,8 @@ mod tests {
             ring: Ring::new(64),
             consumer: Mutex::new(()),
             on: AtomicBool::new(false),
+            writing: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
             first: AtomicU32::new(0),
             stereo: AtomicBool::new(true),
             frames: AtomicU64::new(0),
@@ -600,7 +654,7 @@ mod tests {
         c.start(2, false);
         c.push(1, |ch, f| (ch * 10 + f) as f32);
         let mut out = Vec::new();
-        c.drain(&mut out);
+        c.drain(c.generation.load(Ordering::SeqCst), &mut out);
         assert_eq!(out, [20.0, 20.0], "start empties what came before");
         assert_eq!(c.frames(), 1);
     }
@@ -612,6 +666,8 @@ mod tests {
             ring: Ring::new(256),
             consumer: Mutex::new(()),
             on: AtomicBool::new(false),
+            writing: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
             first: AtomicU32::new(0),
             stereo: AtomicBool::new(true),
             frames: AtomicU64::new(0),
@@ -629,7 +685,7 @@ mod tests {
             let mut buf = Vec::with_capacity(256);
             while !s2.load(Ordering::Relaxed) {
                 buf.clear();
-                c2.drain(&mut buf);
+                c2.drain(c2.generation.load(Ordering::SeqCst), &mut buf);
                 assert_eq!(buf.len() % 2, 0, "always whole stereo frames");
             }
         });

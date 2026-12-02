@@ -113,10 +113,20 @@ pub fn folder(s: &Session) -> std::path::PathBuf {
     crate::data_folder::resolve(&s.project, s.path.as_deref()).or_else(crate::user_dir::theme_dir).unwrap_or_else(std::env::temp_dir).join("Recorded")
 }
 
-/// Whether the armed tracks record now: Record armed with Audio in the filter, playing, not paused or counting in.
-fn live(s: &Session) -> bool {
-    let r = &s.rec;
-    r.armed && r.count.is_none() && Opt::Audio.on(&s.settings) && s.transport.playing() && !s.transport.paused()
+fn enabled(s: &Session) -> bool {
+    s.rec.armed && Opt::Audio.on(&s.settings)
+}
+
+pub fn armed_to_record(s: &Session) -> bool {
+    enabled(s) && s.project.mixer.iter().any(|m| m.armed)
+}
+
+/// Open the writers before the feeder starts. The engine only taps playing ticks, so the same
+/// tap can already be attached during count-in without recording the count.
+pub fn prepare(s: &mut Session, song_position: u32) {
+    if s.track_rec.is_none() && armed_to_record(s) {
+        begin(s, song_position);
+    }
 }
 
 /// Every tick: starts a take when the armed tracks start recording, ends it when they stop, and places its files
@@ -124,7 +134,7 @@ fn live(s: &Session) -> bool {
 /// `pos` is the song position (a take in PAT mode goes there), `brush` the playlist's clip brush
 /// (`playlist::place_in`).
 pub fn tick_in(s: &mut Session, pos: u32, brush: Option<crate::edit::playlist::Brush>) {
-    let live = live(s);
+    let live = enabled(s) && s.transport.playing() && !s.transport.paused();
     match &s.track_rec {
         None if live => begin(s, pos),
         Some(r) if !r.ending && !live => end(s),
@@ -185,10 +195,14 @@ fn end(s: &mut Session) {
     let tempo = p.tick_tempo(s.tempo().max(1.0));
     let Some(r) = s.track_rec.as_mut() else { return };
     r.takes.on.store(false, Ordering::SeqCst);
+    if let Some(device) = s.transport.opened() {
+        r.rate = device.rate;
+    }
     let tick = os_engine::laws::tick_to_frame(1.0, p.ppq.max(1), tempo, r.rate).max(1);
     let delay = s.transport.input_delay(tick) as i64;
     for (t, w) in &r.recs {
         let Some(w) = w else { continue };
+        w.set_rate(r.rate);
         let m = p.mixer.iter().find(|m| m.index == *t);
         // The track's input latency setting moves the take on top of that ("Adjust position of recorded audio").
         let head = m.filter(|m| m.audio_in >= 0).map_or(0, |m| delay + (f64::from(m.latency_in) * f64::from(r.rate) / 1000.0).round() as i64);
@@ -197,6 +211,14 @@ fn end(s: &mut Session) {
     }
     r.ending = true;
     s.touched.repaint = true;
+}
+
+/// Finish an in-progress recording to disk without attaching its files to a different project.
+pub fn finish_without_placing(s: &mut Session) {
+    if s.track_rec.as_ref().is_some_and(|r| !r.ending) {
+        end(s);
+    }
+    s.track_rec = None;
 }
 
 /// The take's files as audio clips where it started, each on the first playlist track free there, its channel on
@@ -265,6 +287,10 @@ pub(crate) fn place_recording<'a>(
     let ticks_per_frame = s.project.tick_tempo(s.tempo().max(1.0)) / 60.0 * f64::from(s.project.ppq.max(1)) / f64::from(rate.max(1));
     let mut placed = 0;
     for (mixer, takes) in recordings {
+        let mixer = mixer.or_else(|| {
+            let next = s.project.channels.iter().map(|c| c.mixer_track).max().unwrap_or(0).saturating_add(1);
+            Some(next.min(crate::edit::mixer::max_insert(&s.project)))
+        });
         let mut clips = Vec::new();
         let mut next_row = None;
         for take in takes {

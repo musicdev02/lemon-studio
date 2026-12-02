@@ -1549,7 +1549,7 @@ pub struct App {
 /// as a song (unless one-click recording is starting).
 pub fn play_in(ses: &mut crate::session::Session, sel: Option<(u32, u32)>, bars: u32) {
     let song = ses.song_mode();
-    let audio_starting = ses.audio_rec.as_ref().is_some_and(|r| !r.ending());
+    let audio_starting = ses.audio_rec.as_ref().is_some_and(|r| !r.ending()) || crate::track_rec::armed_to_record(ses);
     if song && !audio_starting && ses.project.arrangement().is_none_or(|a| a.clips.is_empty()) {
         ses.touched.views.push(crate::session::View::Message("The arranger is empty: nothing to play as a song".into()));
         ses.touched.repaint = true;
@@ -1572,6 +1572,9 @@ pub fn play_in(ses: &mut crate::session::Session, sel: Option<(u32, u32)>, bars:
     };
     // The engine gets the loop range before its first tick.
     ses.transport.set_loop(sel);
+    let run_on = ses.rec.armed && !crate::record::Opt::Loop.on(&ses.settings);
+    crate::transport::run_on_flag().store(run_on, std::sync::atomic::Ordering::Relaxed);
+    crate::track_rec::prepare(ses, ses.song_pos);
     let mode = if song { PlayMode::Song } else { PlayMode::Pattern(ses.pattern()) };
     ses.transport.play_counted(&p, mode, start, bars);
 }

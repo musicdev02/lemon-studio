@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -31,6 +32,7 @@ pub struct AudioRec {
     pub ending: bool,
     /// The take goes into Tesla on the master track instead of the playlist.
     editor: bool,
+    unmarked_passes: usize,
 }
 
 impl AudioRec {
@@ -82,7 +84,9 @@ pub fn begin_in(s: &mut Session, input: Input, stream: Option<InputStream>, edit
     let tempo = p.tick_tempo(s.tempo().max(1.0));
     let start_secs = os_engine::laws::tick_to_frame(f64::from(start_tick), p.ppq.max(1), tempo, 48000) as f64 / 48000.0;
     s.rec.audio = true;
-    s.audio_rec = Some(AudioRec { stream, recorder: Some(recorder), rate, start_tick, start_secs, est: (0.0, 0), ending: false, editor });
+    let split = !editor && crate::record::Opt::Loop.on(&s.settings);
+    s.transport.begin_input_recording(split, rate);
+    s.audio_rec = Some(AudioRec { stream, recorder: Some(recorder), rate, start_tick, start_secs, est: (0.0, 0), ending: false, editor, unmarked_passes: 0 });
     Ok(())
 }
 
@@ -92,6 +96,44 @@ pub fn with_lost(placed: String) -> String {
         0 => placed,
         lost => format!("{placed} ({lost} frames were lost: the disk was too slow)"),
     }
+}
+
+/// Close the device and let the writer finish the WAVs.
+fn finish(s: &mut Session) {
+    let Some(r) = s.audio_rec.as_mut().filter(|r| !r.ending) else { return };
+    let t = &s.transport;
+    let device = t.opened();
+    let rate = r.rate.or(device.as_ref().map(|d| d.rate)).unwrap_or(48000);
+    // The input heard with the song's start came in after the output's and the input's latencies (ASIO).
+    let latency = match (&r.rate, device.filter(|d| d.host == crate::device::ASIO)) {
+        (None, Some(d)) => i64::from(d.latency.unwrap_or(0)) + i64::from(d.input_latency.unwrap_or(0)),
+        _ => 0,
+    };
+    let clock = t.end_input_recording();
+    let (head, passes) = clock.as_ref().and_then(|c| c.boundaries(rate)).unwrap_or_else(|| {
+        let head = if r.est.1 > 0 { (r.est.0 / f64::from(r.est.1)).round() as i64 } else { capture().frames() as i64 };
+        (head, Vec::new())
+    });
+    r.unmarked_passes = clock.map_or(0, |c| c.omitted);
+    capture().stop();
+    r.stream = None;
+    let tail = capture().finish();
+    r.rate = Some(rate);
+    if let Some(w) = &r.recorder {
+        w.set_rate(rate);
+        w.set_head(head.saturating_add(latency));
+        w.set_input_end(tail, passes);
+        w.finish();
+    }
+    r.ending = true;
+    s.rec.audio = false;
+    s.touched.repaint = true;
+}
+
+/// Finish any captured audio to disk without placing it in the project or editor.
+pub fn finish_without_placing(s: &mut Session) {
+    finish(s);
+    s.audio_rec = None;
 }
 
 /// Every tick: follows where the song's start falls in the input; on stop, pause or disarm finishes the file;
@@ -111,23 +153,7 @@ pub fn tick_in(s: &mut Session, lock_len: Option<(os_model::ClipSource, u32)>) -
         if t.playing() && !t.paused() && s.rec.armed {
             return None;
         }
-        // The input heard with the song's start came in after the output's and the input's latencies (ASIO).
-        let latency = match (&r.rate, device.filter(|d| d.host == crate::device::ASIO)) {
-            (None, Some(d)) => i64::from(d.latency.unwrap_or(0)) + i64::from(d.input_latency.unwrap_or(0)),
-            _ => 0,
-        };
-        let head = if r.est.1 > 0 { (r.est.0 / f64::from(r.est.1)).round() as i64 + latency } else { capture().frames() as i64 };
-        capture().stop();
-        r.stream = None;
-        r.rate = Some(rate);
-        if let Some(w) = &r.recorder {
-            w.set_rate(rate);
-            w.set_head(head);
-            w.finish();
-        }
-        r.ending = true;
-        s.rec.audio = false;
-        s.touched.repaint = true;
+        finish(s);
         return None;
     }
     if !r.recorder.as_ref().is_none_or(Recorder::done) {
@@ -135,16 +161,37 @@ pub fn tick_in(s: &mut Session, lock_len: Option<(os_model::ClipSource, u32)>) -
     }
     let Some(r) = s.audio_rec.take() else { return None };
     let rate = r.rate.unwrap_or(48000).max(1);
-    let message = match r.recorder.map_or(Err("no recorder".into()), Recorder::join) {
-        Ok((path, frames)) if frames * 1000 >= u64::from(rate) => {
-            if r.editor {
-                return Some(path);
+    let message = match r.recorder.map_or(Err("no recorder".into()), Recorder::join_takes) {
+        Ok(takes) => {
+            let mut made = Vec::new();
+            for take in takes {
+                if take.frames * 1000 < u64::from(rate) {
+                    let _ = std::fs::remove_file(take.path);
+                } else {
+                    let position = take.tick.and_then(|t| u32::try_from(t).ok()).unwrap_or(r.start_tick);
+                    made.push(crate::track_rec::Placement { path: take.path, frames: take.frames, position });
+                }
             }
-            with_lost(place_take(s, &path, frames, rate, r.start_tick, lock_len))
-        }
-        Ok((path, _)) => {
-            let _ = std::fs::remove_file(path);
-            "Nothing was recorded".into()
+            match made.len() {
+                0 => "Nothing was recorded".into(),
+                1 if r.editor => return made.pop().map(|take| take.path),
+                1 => {
+                    let take = &made[0];
+                    with_lost(place_take(s, &take.path, take.frames, rate, take.position, lock_len))
+                }
+                n => {
+                    let placed = crate::track_rec::place_recording(s, [(None, made.as_slice())], rate, None);
+                    let mut message = if placed == n {
+                        format!("Recorded {n} takes")
+                    } else {
+                        format!("Placed {placed} of {n} takes. All recorded files are in the Recorded folder")
+                    };
+                    if r.unmarked_passes > 0 {
+                        message.push_str(&format!(". {} additional passes share the final file", r.unmarked_passes));
+                    }
+                    with_lost(message)
+                }
+            }
         }
         Err(e) => format!("Audio recording: {e}"),
     };
