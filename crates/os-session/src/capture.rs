@@ -501,6 +501,7 @@ pub(crate) struct CaptureGap {
 pub(crate) struct RecordedTake {
     pub path: PathBuf,
     pub frames: u64,
+    pub lost_frames: u64,
     pub tick: Option<u64>,
     pub region: u32,
     pub timeline_ticks: Option<u32>,
@@ -577,6 +578,7 @@ impl Recorder {
                 let mut gaps = Vec::new();
                 let mut samples = 0u64;
                 let mut missing_frames = 0u64;
+                let mut losses: Vec<std::ops::Range<u64>> = Vec::new();
                 let timeline_end = loop {
                     let last = s.load(Ordering::Acquire);
                     buf.clear();
@@ -594,7 +596,16 @@ impl Recorder {
                     write_capture(&mut w, &buf, samples / 2, &gaps)
                         .map_err(|e| format!("{}: {e}", raw_path.display()))?;
                     samples += buf.len() as u64;
-                    missing_frames += gaps.iter().map(|gap| gap.frames).sum::<u64>();
+                    for gap in &gaps {
+                        let start = gap.before + missing_frames;
+                        let end = start + gap.frames;
+                        if let Some(last) = losses.last_mut().filter(|last| last.end == start) {
+                            last.end = end;
+                        } else {
+                            losses.push(start..end);
+                        }
+                        missing_frames += gap.frames;
+                    }
                     if last {
                         break until;
                     }
@@ -607,7 +618,7 @@ impl Recorder {
                     raw.set_len(frames * 8).map_err(|e| format!("{}: {e}", raw_path.display()))?;
                 }
                 drop(raw);
-                let timing = CaptureTiming { ppq, points: &points };
+                let timing = CaptureTiming { ppq, points: &points, losses: &losses };
                 let takes = finish_takes(&raw_path, &file, r.load(Ordering::Acquire), h.load(Ordering::Acquire), frames, &starts, timeline_end, timing)
                     .map_err(|e| format!("{}: {e}. Captured audio remains in {}", file.display(), raw_path.display()))?;
                 let _ = std::fs::remove_file(raw_path);
@@ -706,6 +717,16 @@ fn write_capture(w: &mut BufWriter<File>, pcm: &[f32], first: u64, gaps: &[Captu
 struct CaptureTiming<'a> {
     ppq: u16,
     points: &'a [TakeTick],
+    losses: &'a [std::ops::Range<u64>],
+}
+
+impl CaptureTiming<'_> {
+    fn lost_frames(&self, from: i64, to: i64) -> u64 {
+        let (from, to) = (from.max(0) as u64, to.max(0) as u64);
+        let first = self.losses.partition_point(|gap| gap.end <= from);
+        self.losses[first..].iter().take_while(|gap| gap.start < to)
+            .map(|gap| gap.end.min(to).saturating_sub(gap.start.max(from))).sum()
+    }
 }
 
 fn finish_takes(
@@ -744,7 +765,8 @@ fn finish_takes(
             let _ = std::fs::remove_file(&path);
             return Err(e);
         }
-        takes.push(RecordedTake { path, frames: n, tick: start.tick, region, timeline_ticks });
+        let lost_frames = timing.lost_frames(from, to);
+        takes.push(RecordedTake { path, frames: n, lost_frames, tick: start.tick, region, timeline_ticks });
     }
     Ok(takes)
 }
@@ -795,7 +817,7 @@ mod tests {
             TakeTick { frame: 0, tick: 96 }, TakeTick { frame: 6, tick: 97 },
             TakeTick { frame: 12, tick: 98 }, TakeTick { frame: 14, tick: 99 },
         ];
-        let timing = CaptureTiming { ppq: 96, points: &points };
+        let timing = CaptureTiming { ppq: 96, points: &points, ..Default::default() };
         let take = finish_takes(&part, &dir.join("timed.wav"), 48000, 0, 16, &starts, Some(100), timing).unwrap().remove(0);
         let wave = os_engine::sample::load(&take.path).unwrap();
         assert_eq!(wave.left, source.iter().step_by(2).copied().collect::<Vec<_>>());
@@ -813,7 +835,7 @@ mod tests {
         damaged.pop();
         std::fs::write(&take.path, damaged).unwrap();
         assert!(TakeTiming::read(&take.path, 48000, 16).is_none());
-        let timing = CaptureTiming { ppq: 96, points: &points[..3] };
+        let timing = CaptureTiming { ppq: 96, points: &points[..3], ..Default::default() };
         let take = finish_takes(&part, &dir.join("interrupted.wav"), 48000, 0, 16, &starts, Some(100), timing).unwrap().remove(0);
         assert!(TakeTiming::read(&take.path, 48000, 16).is_none(), "an incomplete clock does not invalidate the take");
         assert_eq!(os_engine::sample::load(&take.path).unwrap().frames(), 16);
@@ -984,7 +1006,7 @@ mod tests {
         writer.set_input_end(tail, vec![TakeStart { tick: Some(96), ..TakeStart::default() }], Some(100));
         writer.finish();
         let take = writer.join_takes().unwrap().remove(0);
-        assert_eq!((take.frames, take.tick, take.timeline_ticks), (850, Some(96), Some(4)));
+        assert_eq!((take.frames, take.lost_frames, take.tick, take.timeline_ticks), (850, 350, Some(96), Some(4)));
         let sample = os_engine::sample::load(&take.path).unwrap();
         assert!(sample.left[..250].iter().all(|&v| v == 0.2));
         assert!(sample.right[..250].iter().all(|&v| v == 0.1));
