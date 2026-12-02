@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -211,7 +212,8 @@ unsafe extern "C" fn dispatch(e: *mut Effect, opcode: i32, index: i32, value: is
         op::SET_CHUNK => {
             let data = unsafe { std::slice::from_raw_parts(ptr as *const u8, value as usize) };
             log(format!("set chunk {}", data.len()));
-            if let Some(rest) = data.strip_prefix(b"MOCK") {
+            let signature = if index == 1 { b"PRGM" } else { b"MOCK" };
+            if let Some(rest) = data.strip_prefix(signature) {
                 for (p, b) in m.params.iter_mut().zip(rest.chunks_exact(4)) {
                     *p = f32::from_le_bytes(b.try_into().unwrap());
                 }

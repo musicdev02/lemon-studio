@@ -964,13 +964,16 @@ impl Plugin {
         Some(saved.to_bytes())
     }
 
-    /// Restores a `save_state` blob, one FL Studio saved, or one Lemon Studio's first saves wrote ([`state`]).
+    /// Restores an imported FPCh program or a saved project state ([`state`]).
     pub fn load_state(&mut self, data: &[u8]) -> bool {
-        match Saved::parse(data, self.inst.flags() & flags::CHUNKS != 0) {
-            Some(Saved::Chunk(mut c)) => {
-                let len = c.len() as isize;
-                host::host_edit(|| self.inst.dispatch(op::SET_CHUNK, 0, len, c.as_mut_ptr().cast(), 0.0));
-                true
+        let (index, mut chunk) = match Saved::parse(data, self.inst.flags() & flags::CHUNKS != 0) {
+            Some(Saved::Chunk(bank)) => (0, bank),
+            Some(Saved::ProgramChunk(preset)) => {
+                let Some((id, payload)) = fxp::program_chunk(&preset) else { return false };
+                if id != self.inst.unique_id() {
+                    return false;
+                }
+                (1, payload.to_vec())
             }
             Some(Saved::Params { program, values }) => {
                 if let Some(program) = program.filter(|p| (0..self.inst.num_programs()).contains(p)) {
@@ -979,10 +982,13 @@ impl Plugin {
                 for (i, v) in (0..self.inst.num_params()).zip(values) {
                     self.inst.set(i, v);
                 }
-                true
+                return true;
             }
-            None => false,
-        }
+            None => return false,
+        };
+        // Some processors return zero even after restoring the chunk.
+        host::host_edit(|| self.inst.dispatch(op::SET_CHUNK, index, chunk.len() as isize, chunk.as_mut_ptr().cast(), 0.0));
+        true
     }
 
     fn debug_level(&mut self, rate: u32, left: &[f32], right: &[f32]) {

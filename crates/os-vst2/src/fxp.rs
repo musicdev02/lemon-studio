@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -14,8 +15,8 @@
 
 use crate::state::Saved;
 
-/// A preset file's contents: the plugin's unique id and its programs (name, state). A program's state is a
-/// parameter list without a program number, or the plugin's chunk.
+/// A preset file's contents: the plugin's unique id and its entries (name, state). Program chunks keep their
+/// native record so they can be sent as program state, even when extracted from a bank.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Fxp {
     pub unique_id: i32,
@@ -33,6 +34,16 @@ fn count(data: &[u8], at: usize) -> Option<usize> {
     usize::try_from(be(data, at)?).ok()
 }
 
+/// The owning plugin ID and payload of an FPCh program record.
+pub(crate) fn program_chunk(data: &[u8]) -> Option<(i32, &[u8])> {
+    if data.get(..4)? != b"CcnK" || data.get(8..12)? != b"FPCh" {
+        return None;
+    }
+    let at = PROGRAM_HEAD + 4;
+    let len = count(data, PROGRAM_HEAD)?;
+    Some((be(data, 16)?, data.get(at..at.checked_add(len)?)?))
+}
+
 /// One program record at the start of `data`: (name, state, its length).
 fn program(data: &[u8]) -> Option<(String, Saved, usize)> {
     if data.get(..4)? != b"CcnK" {
@@ -48,10 +59,9 @@ fn program(data: &[u8]) -> Option<(String, Saved, usize)> {
             Some((name, Saved::Params { program: None, values }, PROGRAM_HEAD + n * 4))
         }
         b"FPCh" => {
-            let n = count(data, PROGRAM_HEAD)?;
-            let at = PROGRAM_HEAD + 4;
-            let chunk = data.get(at..at.checked_add(n)?)?;
-            Some((name, Saved::Chunk(chunk.to_vec()), at + n))
+            let (_, payload) = program_chunk(data)?;
+            let end = PROGRAM_HEAD + 4 + payload.len();
+            Some((name, Saved::ProgramChunk(data[..end].to_vec()), end))
         }
         _ => None,
     }
@@ -122,13 +132,19 @@ mod tests {
         let mut c = named(head(b"FPCh", 7, 0), "Chunky");
         c.extend(3i32.to_be_bytes());
         c.extend([1, 2, 3]);
-        assert_eq!(parse(&c).unwrap().programs, [("Chunky".to_string(), Saved::Chunk(vec![1, 2, 3]))]);
+        assert_eq!(parse(&c).unwrap().programs, [("Chunky".to_string(), Saved::ProgramChunk(c.clone()))]);
+        assert_eq!(Saved::parse(&c, true), Some(Saved::ProgramChunk(c.clone())));
+        assert_eq!(Saved::parse(&c, false), None);
         let mut bank = head(b"FxBk", 0x41424344, 2);
         bank.extend([0u8; 128]);
         bank.extend(params("One", &[0.1]));
         bank.extend(params("Two", &[0.2]));
         let names: Vec<String> = parse(&bank).unwrap().programs.into_iter().map(|(n, _)| n).collect();
         assert_eq!(names, ["One", "Two"]);
+        let mut bank = head(b"FxBk", 7, 1);
+        bank.extend([0u8; 128]);
+        bank.extend(&c);
+        assert_eq!(parse(&bank).unwrap().programs, [("Chunky".to_string(), Saved::ProgramChunk(c))]);
         let mut bc = head(b"FBCh", 9, 4);
         bc.extend([0u8; 128]);
         bc.extend(2i32.to_be_bytes());

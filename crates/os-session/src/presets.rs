@@ -814,6 +814,16 @@ mod tests {
         assert_eq!(got[0].1, Body::State(os_vst2::state::Saved::Params { program: None, values: vec![0.25] }.to_bytes()));
         assert_eq!(uid_of(&f).as_deref(), Some("vst2:41424344"));
         assert!(read_any(&f, &vst3).is_err());
+        let mut chunk = b"CcnK\0\0\0\0FPCh".to_vec();
+        for field in [1i32, 0x41424344, 1, 1] {
+            chunk.extend(field.to_be_bytes());
+        }
+        chunk.extend([0u8; 28]);
+        chunk.extend(4u32.to_be_bytes());
+        chunk.extend(b"Data");
+        let path = dir.join("Program.fxp");
+        std::fs::write(&path, &chunk).unwrap();
+        assert_eq!(read_any(&path, &vst2).unwrap(), [("Program".into(), Body::State(chunk))]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

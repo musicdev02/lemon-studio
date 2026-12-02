@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -342,6 +343,51 @@ fn states_round_trip_as_chunks_or_parameter_lists() {
     assert_eq!(logged("program"), ["program 2"]);
     // Another plugin's chunk is not taken as a parameter list.
     assert!(!t.load_state(&p.save_state().unwrap()));
+}
+
+#[test]
+fn a_native_vst2_program_preset_restores_its_audible_state() {
+    let module = if let Some(path) = std::env::var_os("OS_VST2_PROGRAM_PRESET_FIXTURE") {
+        Module::load(Path::new(&path)).unwrap()
+    } else {
+        module(mock::gain_main, "Mock Gain.dll")
+    };
+    let id = &id_text(GAIN_ID);
+    let mut plugin = Plugin::new(&module, id).unwrap();
+    assert!(plugin.activate(48_000));
+    let render = |plugin: &mut Plugin| {
+        let (mut left, mut right) = ([0.25; 32], [-0.125; 32]);
+        plugin.process_fx(48_000, &mut left, &mut right);
+        (left[0], right[31])
+    };
+    let original = render(&mut plugin);
+    assert_eq!(original, (0.25, -0.125));
+    let mut preset = b"CcnK\0\0\0\0FPCh".to_vec();
+    for field in [1, GAIN_ID, 1, 1] {
+        preset.extend(field.to_be_bytes());
+    }
+    preset.extend([0; 28]);
+    preset.extend(8u32.to_be_bytes());
+    preset.extend(b"PRGM");
+    preset.extend(0.75f32.to_le_bytes());
+    let size = (preset.len() - 8) as u32;
+    preset[4..8].copy_from_slice(&size.to_be_bytes());
+    let import = fxp::parse(&preset).unwrap().programs.remove(0).1.to_bytes();
+    assert!(plugin.load_state(&import));
+    let imported = render(&mut plugin);
+    eprintln!("VST2 program preset stereo audio before {original:?}, after {imported:?}");
+    assert_eq!(imported, (0.375, -0.1875));
+    assert_eq!(import, preset, "the original program-preset record is carried to the host");
+
+    let bank = plugin.save_state().unwrap();
+    assert_eq!(&bank[..5], &[0xf7, 0xff, 0xff, 0xff, 12]);
+    let mut reopened = Plugin::new(&module, id).unwrap();
+    assert!(reopened.activate(48_000) && reopened.load_state(&bank));
+    assert_eq!(render(&mut reopened), imported);
+
+    preset[16..20].copy_from_slice(&SYNTH_ID.to_be_bytes());
+    assert!(!reopened.load_state(&preset));
+    assert_eq!(render(&mut reopened), imported);
 }
 
 #[test]

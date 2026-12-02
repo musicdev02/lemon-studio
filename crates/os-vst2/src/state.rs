@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -36,18 +37,21 @@ const LIST_TAG: &[u8; 4] = b"LSVP";
 /// A VST 2 instance's saved state.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Saved {
-    /// The plugin's own chunk (a plugin with `flags::CHUNKS`).
+    /// The plugin's bank/project chunk (a plugin with `flags::CHUNKS`).
     Chunk(Vec<u8>),
+    /// A complete native FPCh preset record, including the owning plugin ID.
+    ProgramChunk(Vec<u8>),
     /// Every parameter's value (any other plugin), and the program where the state tells it (only Lemon Studio's first
     /// list does).
     Params { program: Option<i32>, values: Vec<f32> },
 }
 
 impl Saved {
-    /// The bytes FL Studio writes for this state. A parameter list's program is not written.
+    /// A native FPCh preset record or the FL-compatible project wrapper. The wrapper omits a parameter list's program.
     pub fn to_bytes(&self) -> Vec<u8> {
         let (kind, size, body) = match self {
             Saved::Chunk(c) => (KIND_CHUNK, c.len() as u32, c.clone()),
+            Saved::ProgramChunk(preset) => return preset.clone(),
             Saved::Params { values, .. } => {
                 let mut b = (values.len() as u32).to_le_bytes().to_vec();
                 values.iter().for_each(|v| b.extend(v.to_le_bytes()));
@@ -64,9 +68,12 @@ impl Saved {
         out
     }
 
-    /// Reads a saved state. `chunks`: the plugin keeps a chunk (another plugin's chunk is never taken as a parameter
-    /// list; a list is taken by any plugin). `None` when `data` is not this layout.
+    /// Reads a saved state, including native FPCh for plugins that accept chunks. A parameter list is taken by any
+    /// plugin. `None` when `data` is not a supported layout.
     pub fn parse(data: &[u8], chunks: bool) -> Option<Saved> {
+        if chunks && crate::fxp::program_chunk(data).is_some() {
+            return Some(Saved::ProgramChunk(data.to_vec()));
+        }
         let i32_at = |p: usize| Some(i32::from_le_bytes(data.get(p..p + 4)?.try_into().ok()?));
         let len_at = |p: usize| usize::try_from(u32::from_le_bytes(data.get(p..p + 4)?.try_into().ok()?)).ok();
         let floats = |from: usize, count: usize| -> Option<Vec<f32>> {
