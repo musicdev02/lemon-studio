@@ -16493,7 +16493,7 @@ mod tests {
         assert_eq!(pop.items[0].children[7].cmd, Cmd::Piano(NCmd::Colour(7)));
         let pick = |app: &mut App, cmd| crate::playlist::run(app, Cmd::Piano(cmd));
         pick(&mut app, NCmd::Colour(7));
-        app.mouse_move(600.0, 500.0);
+        app.mouse_move(800.0, 500.0);
         app.mouse_down();
         app.mouse_up();
         pick(&mut app, NCmd::SelectColour(7));
@@ -16538,8 +16538,8 @@ mod tests {
 
         let g = app.piano_geom().unwrap();
         let root = g.key_at(500.0) as u16;
-        let expected_start = crate::piano_snap::place(&app.state, &g, g.tick_at(600.0), false);
-        app.mouse_move(600.0, 500.0);
+        let expected_start = crate::piano_snap::place(&app.state, &g, g.tick_at(800.0), false);
+        app.mouse_move(800.0, 500.0);
         app.mouse_down();
         app.mouse_up();
         let notes = piano::notes(&app.state.session);
@@ -16569,11 +16569,15 @@ mod tests {
         let chromatic = (lo + 1..hi).find(|k| k.rem_euclid(12) == 1).unwrap();
         let y = g.y_of(chromatic) + g.row / 2.0;
         for (x, alt, expected) in [(600.0, false, chromatic - 1), (700.0, true, chromatic)] {
+            let tick = crate::piano_snap::place(&app.state, &g, g.tick_at(x), alt);
+            let matching = |app: &App| piano::notes(&app.state.session).iter()
+                .filter(|n| n.position == tick && i32::from(n.key) == expected).count();
+            let before = matching(&app);
             app.alt = alt;
             app.mouse_move(x, y);
             app.mouse_down();
             app.mouse_up();
-            assert_eq!(i32::from(piano::notes(&app.state.session).last().unwrap().key), expected);
+            assert_eq!(matching(&app), before + 1);
         }
     }
 
@@ -16598,8 +16602,12 @@ mod tests {
         frame(&mut app, &mut c, None);
         let note = hit_rect(&app, &Action::PianoNote(0));
         let note_body = Rect::new(note.x + 3.0, note.y, 2.0, note.h);
-        click(&mut app, &mut c, note_body);
-        click(&mut app, &mut c, note_body);
+        app.mouse_move(note_body.cx(), note_body.cy());
+        for _ in 0..2 {
+            app.mouse_down();
+            app.mouse_up();
+        }
+        frame(&mut app, &mut c, None);
         let slide = hit_rect(&app, &Action::PianoDlg(Act::PropertyFlag(Flag::Slide)));
         click(&mut app, &mut c, slide);
         app.key(&Key::Named(NamedKey::Enter), false, false);
