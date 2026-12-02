@@ -48,6 +48,8 @@ pub enum NCmd {
     SelectColour(u8),
     ScaleRoot(u8),
     Scale(usize),
+    SnapPitches,
+    IdentifyScale,
     Stamp(usize),
     Properties,
     SelectAll,
@@ -103,7 +105,14 @@ pub fn helpers_menu(s: &State, x: f32, y: f32) -> Popup {
         }
         stamps.push(item(chords::label(k), NCmd::Stamp(k)).mark(Mark::Radio(s.piano.stamp == k)));
     }
-    let items = vec![PItem::sub("Scale root", roots), PItem::sub("Scale highlighting", scales), PItem::sub("Chord stamp", stamps)];
+    let items = vec![
+        PItem::sub("Scale root", roots),
+        PItem::sub("Scale highlighting", scales),
+        PItem::sub("Chord stamp", stamps),
+        PItem::sep(),
+        item("Snap pitches to scale", NCmd::SnapPitches).mark(Mark::Check(s.piano.snap_pitches && s.piano.scale != 0)),
+        item("Suggest scale from notes", NCmd::IdentifyScale),
+    ];
     Popup { x, y, items, sub: None, scroll: [0; 2] }
 }
 
@@ -477,6 +486,14 @@ pub fn run(app: &mut App, cmd: NCmd) -> Option<String> {
             s.piano.scale = scale;
             return None;
         }
+        NCmd::SnapPitches => {
+            s.piano.snap_pitches = !(s.piano.snap_pitches && s.piano.scale != 0);
+            if s.piano.snap_pitches && s.piano.scale == 0 {
+                s.piano.scale = crate::chords::FIRST_SCALE;
+            }
+            return None;
+        }
+        NCmd::IdentifyScale => return Some(identify_scale(s)),
         NCmd::Stamp(stamp) => {
             s.piano.stamp = stamp;
             s.piano.tool = piano::Tool::Draw;
@@ -519,6 +536,35 @@ pub fn run(app: &mut App, cmd: NCmd) -> Option<String> {
     };
     s.session.dirty = true;
     Some(msg)
+}
+
+fn identify_scale(s: &mut State) -> String {
+    use crate::chords;
+    let notes = piano::notes(&s.session);
+    let mut count = [0usize; 12];
+    let mut first = None;
+    for note in piano::targets(s).into_iter().filter_map(|i| notes.get(i)).filter(|n| !n.muted() && !n.slide()) {
+        let key = usize::from(note.key % 12);
+        count[key] += 1;
+        let onset = (note.position, key);
+        first = Some(first.map_or(onset, |f: (u32, usize)| f.min(onset)));
+    }
+    if count.iter().filter(|&&n| n > 0).count() < 3 {
+        return "Use at least three different pitches to suggest a scale".into();
+    }
+    let Some((_, first)) = first else { return "Select notes to suggest a scale".into() };
+    let candidates = (chords::FIRST_SCALE..=chords::ENTRIES.len()).flat_map(|scale| (0..12u8).map(move |root| (scale, root)));
+    let score = |&(scale, root): &(usize, u8)| {
+        let classes = chords::classes(scale, root);
+        let outside: usize = (0..12).filter(|&k| !classes[k]).map(|k| count[k]).sum();
+        let unused = (0..12).filter(|&k| classes[k] && count[k] == 0).count();
+        (outside, unused, usize::from(root) != first, std::cmp::Reverse(count[usize::from(root)]), scale, root)
+    };
+    if let Some((scale, root)) = candidates.min_by_key(score) {
+        s.piano.scale = scale;
+        s.piano.scale_root = root;
+    }
+    format!("Suggested scale {} {}", os_model::NOTE_NAMES[usize::from(s.piano.scale_root)], chords::label(s.piano.scale))
 }
 
 pub fn select_all(s: &mut State) {

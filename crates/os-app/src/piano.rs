@@ -100,6 +100,7 @@ pub struct PianoState {
     /// Root pitch class and scale entry used to highlight the grid. Scale 0 disables highlighting.
     pub scale_root: u8,
     pub scale: usize,
+    pub snap_pitches: bool,
     /// Chord entry stamped by Draw on the grid, or 0 for a single note.
     pub stamp: usize,
     note_click: Option<NoteClick>,
@@ -153,6 +154,7 @@ impl Default for PianoState {
             colour: 0,
             scale_root: 0,
             scale: 0,
+            snap_pitches: false,
             stamp: 0,
             note_click: None,
             held: None,
@@ -179,6 +181,17 @@ impl Default for PianoState {
 }
 
 impl PianoState {
+    /// Constrain one pitch to the highlighted scale within the allowed range. Moving a chord constrains only its
+    /// anchor so the distances between notes do not change.
+    pub fn snap_key(&self, key: i32, lo: i32, hi: i32) -> i32 {
+        let key = key.clamp(lo, hi);
+        if !self.snap_pitches || self.scale == 0 {
+            return key;
+        }
+        let classes = crate::chords::classes(self.scale, self.scale_root);
+        (lo..=hi).filter(|&k| classes[k.rem_euclid(12) as usize]).min_by_key(|&k| (k - key).abs()).unwrap_or(key)
+    }
+
     pub fn note_double_click(&mut self, pattern: u16, index: usize, note: Note, point: (f32, f32)) -> bool {
         let at = std::time::Instant::now();
         let double = self.note_click.is_some_and(|p| p.pattern == pattern && p.index == index && p.note == note

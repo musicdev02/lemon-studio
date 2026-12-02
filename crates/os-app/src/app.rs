@@ -7150,7 +7150,16 @@ impl App {
             dt = dt.max(-min_pos);
             let lo = orig.iter().map(|(_, o)| i32::from(o.key)).min().unwrap_or(0);
             let hi = orig.iter().map(|(_, o)| i32::from(o.key)).max().unwrap_or(0);
-            let dk = dk.clamp(-lo, crate::piano::TOP_KEY - hi);
+            let (low, high) = (-lo, piano::TOP_KEY - hi);
+            let dk = if low <= high { dk.clamp(low, high) } else { 0 };
+            let dk = if dk != 0 && !self.alt {
+                orig.first().map_or(dk, |(_, note)| {
+                    let key = i32::from(note.key);
+                    s.piano.snap_key(key + dk, key + low, key + high) - key
+                })
+            } else {
+                dk
+            };
             // The grabbed note (first) is auditioned again whenever its key changes (§8).
             if let Some(&(_, o)) = orig.first() {
                 let k = i32::from(o.key) + dk;
@@ -8435,6 +8444,11 @@ impl App {
             && !self.pl_focus()
     }
 
+    fn piano_draw_key(s: &State, g: &Geom, y: f32, alt: bool) -> i32 {
+        let key = g.key_at(y).clamp(0, piano::TOP_KEY);
+        if alt { key } else { s.piano.snap_key(key, 0, piano::TOP_KEY) }
+    }
+
     /// Left click in the piano roll (spec: ui/piano-roll.md §8 Draw tool, §9 other tools).
     fn piano_click(&mut self, a: &Action) {
         let (x, y) = self.mouse;
@@ -8489,7 +8503,7 @@ impl App {
                 Tool::Paint if note.is_none() => {
                     piano::snapshot_as(&mut s.session, "Piano roll add note");
                     s.piano.clear_selection();
-                    let key = g.key_at(y).clamp(0, crate::piano::TOP_KEY);
+                    let key = Self::piano_draw_key(s, &g, y, self.alt);
                     let start = crate::piano_snap::place(s, &g, g.tick_at(x), self.alt);
                     let i = piano::add_note(s, ch, start, key);
                     let i = piano::paint_mono(s, i);
@@ -8554,7 +8568,8 @@ impl App {
         match *a {
             Action::PianoGrid if s.piano.stamp != 0 => {
                 let tick = crate::piano_snap::place(s, &g, g.tick_at(x), self.alt);
-                let added = piano::stamp_chord(s, ch, tick, g.key_at(y));
+                let key = Self::piano_draw_key(s, &g, y, self.alt);
+                let added = piano::stamp_chord(s, ch, tick, key);
                 let row = s.selected_channel;
                 if !added.is_empty() && self.audition() {
                     self.preview_piano_notes(added.iter().filter(|n| !n.slide()).map(|n| (row, n.key, n.velocity)).collect());
@@ -8564,7 +8579,8 @@ impl App {
             Action::PianoGrid => {
                 piano::snapshot_as(&mut s.session, "Piano roll add note");
                 s.piano.clear_selection();
-                let i = piano::add_note(s, ch, crate::piano_snap::place(s, &g, g.tick_at(x), self.alt), g.key_at(y));
+                let key = Self::piano_draw_key(s, &g, y, self.alt);
+                let i = piano::add_note(s, ch, crate::piano_snap::place(s, &g, g.tick_at(x), self.alt), key);
                 let i = piano::paint_mono(s, i);
                 let n = piano::notes(&s.session)[i];
                 s.piano.last_len = n.length;
@@ -16454,6 +16470,32 @@ mod tests {
         assert_eq!(chord, [(expected_start, root), (expected_start, root + 4), (expected_start, root + 7)]);
         app.undo_key(false);
         assert_eq!(piano::notes(&app.state.session).len(), 1);
+    }
+
+    #[test]
+    fn piano_suggests_a_scale_and_snaps_pitch_with_alt_override() {
+        use crate::piano_tools::NCmd;
+        use crate::playlist::Cmd;
+        let (mut app, mut c) = piano_with_note(100);
+        let ch = piano::channel(&app.state).unwrap();
+        let major = [60, 62, 64, 65, 67, 69, 71];
+        let notes = major.into_iter().enumerate().map(|(i, key)| Note { key, length: 24, ..Note::step(ch, i as u32 * 24) }).collect();
+        piano::pattern_mut(&mut app.state.session).notes = notes;
+        crate::playlist::run(&mut app, Cmd::Piano(NCmd::IdentifyScale));
+        assert_eq!((app.state.piano.scale_root, app.state.piano.scale), (0, crate::chords::FIRST_SCALE));
+        crate::playlist::run(&mut app, Cmd::Piano(NCmd::SnapPitches));
+        frame(&mut app, &mut c, None);
+        let g = app.piano_geom().unwrap();
+        let (lo, hi) = g.visible_keys();
+        let chromatic = (lo + 1..hi).find(|k| k.rem_euclid(12) == 1).unwrap();
+        let y = g.y_of(chromatic) + g.row / 2.0;
+        for (x, alt, expected) in [(600.0, false, chromatic - 1), (700.0, true, chromatic)] {
+            app.alt = alt;
+            app.mouse_move(x, y);
+            app.mouse_down();
+            app.mouse_up();
+            assert_eq!(i32::from(piano::notes(&app.state.session).last().unwrap().key), expected);
+        }
     }
 
     #[test]
