@@ -1799,18 +1799,24 @@ fn make_unique(s: &mut State, idx: &[usize]) -> Result<Option<ClipSource>, Strin
     Ok(source)
 }
 
-fn change_clip_source(s: &State, clip: u32, channel: Option<u32>, window: Option<(f64, f64)>) -> Command {
+#[derive(Clone, Copy)]
+struct ClipSourceWindow {
+    span: (f64, f64),
+    keep_timeline_length: bool,
+}
+
+fn change_clip_source(s: &State, clip: u32, channel: Option<u32>, window: Option<ClipSourceWindow>) -> Command {
     let p = &s.session.project;
     let list = clips(&s.session).iter().map(|x| {
         let mut c = crate::control::command::ClipIn::of(x, p);
         if x.id.0 == clip {
             if let Some(channel) = channel {
                 c.channel = Some(channel);
-                if window.is_none() {
-                    c.copy_timeline_length(x);
-                }
             }
-            if let Some((a, b)) = window {
+            if (channel.is_some() && window.is_none()) || window.is_some_and(|window| window.keep_timeline_length) {
+                c.copy_timeline_length(x);
+            }
+            if let Some(ClipSourceWindow { span: (a, b), .. }) = window {
                 c.window = Some(vec![a, b]);
             }
         }
@@ -1825,7 +1831,7 @@ fn clone_clip_source(
     channel: u32,
     clip: u32,
     name: &'static str,
-    window: Option<(f64, f64)>,
+    window: Option<ClipSourceWindow>,
     change: impl FnOnce(&State, u32) -> Vec<Command>,
 ) -> Result<u32, String> {
     let then = move |s: &State, r: &[serde_json::Value]| {
@@ -1879,18 +1885,7 @@ fn reverse_window(s: &State, clip: &Clip, channel: &os_model::Channel) -> Result
     if clip.window.is_none() && offset == 0.0 {
         return Ok((None, false));
     }
-    let mut fx = channel.sound.fx;
-    let defaults = os_model::SampleFx::default();
-    // Per-sample gain, polarity, clipping and stereo swap, and whole-sample normalization commute with reversal.
-    fx.flags &= !(os_model::SampleFx::REVERSE | os_model::SampleFx::CLIP | os_model::SampleFx::SWAP);
-    fx.boost = 0;
-    fx.polarity = false;
-    fx.normalize = false;
-    fx.remove_dc = false;
-    fx.loop_follows_reverse = false;
-    fx.ring_freq = defaults.ring_freq;
-    fx.reverb_type = defaults.reverb_type;
-    if fx != defaults {
+    if !reversible_sample_fx(channel.sound.fx) {
         return Err("Reverse with a trim or start offset requires time-dependent sample preprocessing to be off.".into());
     }
     let sound = &channel.sound;
@@ -1945,6 +1940,11 @@ pub fn edit_clip_playback(s: &mut State, id: u32, playback: AudioClipPlayback) -
     } else {
         (None, false)
     };
+    let window = window.map(|span| ClipSourceWindow {
+        span,
+        keep_timeline_length: was.pitch == playback.pitch && clip.timeline_length == Some(clip.length)
+            && crate::track_rec::has_capture_clock(&s.session, ch.index),
+    });
     let src = clip.source;
     let row_id = ch.id.0;
     let index = ch.index;
@@ -6568,6 +6568,112 @@ mod tests {
             wav.extend_from_slice(&value.to_le_bytes());
         }
         std::fs::write(path, wav).unwrap();
+    }
+
+    #[test]
+    fn comping_a_reversed_recording_uses_the_capture_clock_backwards() {
+        use crate::dialog::DHit;
+        use crate::project_forms::FHit;
+
+        const RATE: u32 = 48_000;
+        let dir = std::env::temp_dir().join(format!("lemon-reversed-take-comp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let take_path = dir.join("Alternate.wav");
+        write_measured_take(&take_path, RATE);
+        let active_path = dir.join("Active.wav");
+        let mut file = std::io::BufWriter::new(std::fs::File::create(&active_path).unwrap());
+        os_engine::wav::write_f32_stereo(&mut file, RATE, &vec![0.15; RATE as usize * 2]).unwrap();
+        std::io::Write::flush(&mut file).unwrap();
+        let mut app = app();
+        app.state.set_tempo(240.0);
+        app.state.session.project.get_mut().ppq = 96;
+        app.state.session.project.get_mut().auto_crossfades = Some(false);
+        let active = add_audio_clip(&mut app.state, &active_path.to_string_lossy(), 0, 0).unwrap();
+        let donor = add_audio_clip(&mut app.state, &take_path.to_string_lossy(), 1, 0).unwrap();
+        assert!(preserve_timeline_length(&mut app.state.session, active, 192));
+        assert!(preserve_timeline_length(&mut app.state.session, donor, 144));
+        let take = os_model::RecordingTake { group: 7, lane: 2 };
+        let arrangement = arr_mut(&mut app.state.session);
+        arrangement.clips[active].recording = Some(os_model::RecordingTake { group: take.group, lane: 1 });
+        arrangement.clips[donor].recording = Some(take);
+        arrangement.clips[donor].muted = true;
+        arrangement.clips[donor].window = Some((250.0, 750.0));
+        crate::control_ui::settle_ids(&mut app.state);
+        let before = clips(&app.state.session).to_vec();
+        let steps = app.state.session.history.done();
+        run(&mut app, Cmd::ClipProperties(donor));
+        app.dialog_click(DHit::Form(FHit::Check(0)));
+        app.dialog_click(DHit::Form(FHit::Main));
+        assert!(app.state.dialogs.is_empty());
+        let reversed = clips(&app.state.session).to_vec();
+        assert!(clip_playback(&app.state, donor).unwrap().1.reversed);
+        assert_eq!((reversed[donor].id.0, reversed[donor].recording), (before[donor].id.0, Some(take)));
+        assert_eq!((reversed[donor].window, reversed[donor].timeline_length), (Some((0.0, 500.0)), Some(144)));
+        assert_eq!(app.state.session.history.done(), steps + 1);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Clip properties"));
+        assert_eq!(clips(&app.state.session), before);
+        assert!(!clip_playback(&app.state, donor).unwrap().1.reversed);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some("Clip properties"));
+        assert_eq!(clips(&app.state.session), reversed);
+
+        let grid = Rect::new(150.0, 100.0, 850.0, 360.0);
+        let geom = PGeom::new(&app.state, grid);
+        app.alt = true;
+        app.mouse = (geom.x_of(24.0), grid.y - 6.0);
+        press_ruler(&mut app, grid, true);
+        let Drag::Pl(drag) = app.drag.take().unwrap() else { panic!("ruler time selection") };
+        app.mouse.0 = geom.x_of(72.0);
+        drag_move(&mut app, drag.clone(), grid);
+        drag_end(&mut app, drag, grid);
+        app.alt = false;
+        assert_eq!(app.state.playlist.range, Some((24, 72)));
+        let title = geom.clip_rect(&reversed[donor]);
+        app.mouse = (title.x + 6.0, title.y + 4.0);
+        press_grid(&mut app, grid, false);
+        let promote = app.state.playlist.popup.as_ref().unwrap().items.iter()
+            .find(|item| item.label == "Use take in time selection").unwrap().clone();
+        assert!(promote.enabled);
+        assert!(run(&mut app, promote.cmd).unwrap().contains("promoted"));
+        let after = clips(&app.state.session).to_vec();
+        let part = after.iter().find(|clip| clip.recording == Some(take) && !clip.muted).unwrap();
+        assert_eq!((part.position, part.length, part.window, part.timeline_length),
+            (24, 48, Some((62.5, 187.5)), Some(48)));
+        assert_eq!(app.state.session.history.done(), steps + 2);
+        let play = |state: &State| {
+            let mut engine = os_engine::Engine::new(&crate::rack::play_project(state), &mut os_engine::SampleLibrary::default(), RATE, os_engine::PlayMode::Song);
+            engine.set_span(0, 192);
+            engine.render_all(512)
+        };
+        let rendered = play(&app.state);
+        let sample = |tick: usize| rendered[tick * 125 * 2];
+        assert!((sample(23) - 0.15).abs() < 1e-4);
+        assert!((sample(24) - 0.42999).abs() < 1e-4, "the comp starts at reversed source frame 32,999");
+        assert!((sample(71) - 0.37124).abs() < 1e-4);
+        assert!((sample(72) - 0.15).abs() < 1e-4);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Comp recording take"));
+        assert_eq!(clips(&app.state.session), reversed);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some("Comp recording take"));
+        assert_eq!(clips(&app.state.session), after);
+
+        let path = dir.join("Reversed comp.lemon");
+        crate::project_io::save(&mut app.state.session, &path).0.unwrap();
+        let mut reopened = self::app();
+        crate::project_io::open_headless(&mut reopened.state.session, &path).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while reopened.state.session.loading.is_some() && std::time::Instant::now() < deadline {
+            crate::project_io::host_tick(&mut reopened.state.session);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(reopened.state.session.loading.is_none());
+        let fields = |c: &Clip| (c.position, c.length, c.track, c.source, c.muted, c.timeline_length, c.window, c.recording);
+        let saved = clips(&reopened.state.session);
+        assert_eq!(saved.len(), after.len());
+        for clip in &after {
+            let reopened_clip = saved.iter().find(|other| other.id.0 == clip.id.0).expect("saved clip ID");
+            assert_eq!(fields(reopened_clip), fields(clip));
+        }
+        assert_eq!(play(&reopened.state), rendered);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -498,12 +498,18 @@ pub fn comp_take(s: &Session, index: usize, selection: (u32, u32)) -> Result<Opt
     Ok((out != clips).then_some(out))
 }
 
+/// Whether the sample keeps its capture clock after the channel's source processing.
+pub fn has_capture_clock(s: &Session, index: u16) -> bool {
+    take_timing(s, index).is_some()
+}
+
 pub(crate) fn take_timing(s: &Session, index: u16) -> Option<std::rc::Rc<TakeTiming>> {
     let channel = s.project.channel(index)?;
     let sound = &channel.sound;
     let fx = &sound.fx;
     if !playlist::natural_audio_rate(s, channel) || sound.start_offset() != 0.0 || sound.loop_points.is_some()
-        || fx.flags & os_model::SampleFx::REVERSE != 0 || fx.trim != 0
+        || (fx.flags & os_model::SampleFx::REVERSE != 0 && !playlist::reversible_sample_fx(*fx))
+        || fx.trim != 0
         || fx.start() != 0.0 || fx.length() != 1.0 || fx.pogo != 256
     {
         return None;
@@ -514,6 +520,11 @@ pub(crate) fn take_timing(s: &Session, index: u16) -> Option<std::rc::Rc<TakeTim
 }
 
 pub(crate) fn take_window(s: &Session, original: &Clip, start: u32, end: u32, timing: Option<&TakeTiming>) -> (f64, f64) {
+    let reversed = timing.is_some()
+        && match original.source {
+            ClipSource::Channel(ch) => s.project.channel(ch).is_some_and(|channel| channel.sound.fx.flags & os_model::SampleFx::REVERSE != 0),
+            ClipSource::Pattern(_) => false,
+        };
     let (source_start, source_end) = playlist::window(s, original);
     let source_at = |tick| {
         if tick == original.position {
@@ -521,7 +532,13 @@ pub(crate) fn take_window(s: &Session, original: &Clip, start: u32, end: u32, ti
         } else if tick == original.end() {
             source_end
         } else if let Some(timing) = timing.filter(|_| source_start.is_finite() && source_start <= source_end) {
-            timing.source_ms(source_start, tick - original.position, s.project.ppq).clamp(source_start, source_end)
+            let offset = tick - original.position;
+            let source = if reversed {
+                timing.reversed_source_ms(source_start, offset, s.project.ppq)
+            } else {
+                timing.source_ms(source_start, offset, s.project.ppq)
+            };
+            source.clamp(source_start, source_end)
         } else {
             source_start + playlist::clip_to_src(s, original, f64::from(tick - original.position))
         }

@@ -121,12 +121,22 @@ impl TakeTiming {
     /// Offset measured from a piece's source start, in the current project timebase. Existing trims can start
     /// between recorded ticks. Snap a persisted offset back to its captured frame within rounding precision.
     pub fn source_ms(&self, start_ms: f64, ticks: u32, project_ppq: u16) -> f64 {
+        self.move_source_ms(start_ms, f64::from(ticks), project_ppq)
+    }
+
+    /// The same boundaries in the reversed sampler buffer. Its first boundary is the original file's end.
+    pub fn reversed_source_ms(&self, start_ms: f64, ticks: u32, project_ppq: u16) -> f64 {
+        let duration = f64::from(*self.frames.last().expect("validated timing boundaries")) * 1000.0 / f64::from(self.rate);
+        duration - self.move_source_ms(duration - start_ms, -f64::from(ticks), project_ppq)
+    }
+
+    fn move_source_ms(&self, start_ms: f64, ticks: f64, project_ppq: u16) -> f64 {
         let frame = (start_ms * f64::from(self.rate) / 1000.0).round().max(0.0) as u32;
         let hi = self.frames.partition_point(|&p| p < frame).clamp(1, self.frames.len() - 1);
         let (a, b) = (self.frames[hi - 1], self.frames[hi]);
         let origin = (hi - 1) as f64 + f64::from(frame.saturating_sub(a)) / f64::from(b - a);
-        let tick = (origin + f64::from(ticks) * f64::from(self.ppq) / f64::from(project_ppq.max(1)))
-            .min((self.frames.len() - 1) as f64);
+        let tick = (origin + ticks * f64::from(self.ppq) / f64::from(project_ppq.max(1)))
+            .clamp(0.0, (self.frames.len() - 1) as f64);
         let left = tick.floor() as usize;
         let a = f64::from(self.frames[left]);
         let b = f64::from(self.frames[(left + 1).min(self.frames.len() - 1)]);

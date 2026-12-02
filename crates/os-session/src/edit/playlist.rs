@@ -449,6 +449,21 @@ pub(crate) fn natural_audio_rate(s: &crate::session::Session, channel: &os_model
     channel.sound.stretch_time().is_none() && (audio_speed(s, ClipSource::Channel(channel.index)) - 1.0).abs() < 1e-9
 }
 
+/// Sample effects that preserve an audio interval under reversal. Whole-file gain, DC removal, peak
+/// normalization and per-sample polarity, clipping, and swap commute with reversal.
+pub fn reversible_sample_fx(mut fx: os_model::SampleFx) -> bool {
+    let defaults = os_model::SampleFx::default();
+    fx.flags &= !(os_model::SampleFx::REVERSE | os_model::SampleFx::CLIP | os_model::SampleFx::SWAP);
+    fx.boost = 0;
+    fx.polarity = false;
+    fx.normalize = false;
+    fx.remove_dc = false;
+    fx.loop_follows_reverse = false;
+    fx.ring_freq = defaults.ring_freq;
+    fx.reverb_type = defaults.reverb_type;
+    fx == defaults
+}
+
 /// Source units per clip tick. A measured placement uses the duration of its sample or explicit source window.
 pub fn clip_to_src(s: &crate::session::Session, c: &Clip, ticks: f64) -> f64 {
     if let (Some(length), ClipSource::Channel(ch)) = (c.timeline_length, c.source)
