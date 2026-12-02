@@ -108,6 +108,7 @@ pub struct Session {
     pub rec: crate::record::Rec,
     /// One-click audio recording under way (spec: ui/one-click-recording.md §2).
     pub audio_rec: Option<crate::one_click::AudioRec>,
+    pub(crate) audio_rec_finishing: std::collections::VecDeque<crate::one_click::AudioRec>,
     /// Disk recording into the armed mixer tracks under way (spec: audio/track-io.md §2.5).
     pub track_rec: Option<crate::track_rec::TrackRec>,
     pub(crate) track_rec_finishing: std::collections::VecDeque<crate::track_rec::TrackRec>,
@@ -232,6 +233,7 @@ impl Session {
             pat_pos: 0,
             rec: Default::default(),
             audio_rec: None,
+            audio_rec_finishing: Default::default(),
             track_rec: None,
             track_rec_finishing: Default::default(),
             transport,

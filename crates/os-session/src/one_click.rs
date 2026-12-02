@@ -33,6 +33,7 @@ pub struct AudioRec {
     /// The take goes into Tesla on the master track instead of the playlist.
     editor: bool,
     unmarked_passes: usize,
+    dropped: u64,
 }
 
 impl AudioRec {
@@ -68,6 +69,9 @@ pub fn devices() -> Vec<(String, bool, u16)> {
 
 /// `begin`'s work for `App::one_click_begin`: `pos` is the song position, where the clip goes.
 pub fn begin_in(s: &mut Session, input: Input, stream: Option<InputStream>, editor: bool, pos: u32) -> Result<(), String> {
+    if s.audio_rec.as_ref().is_some_and(|r| !r.ending) {
+        return Err("Already recording audio".into());
+    }
     let rate = stream.as_ref().map(|s| s.rate);
     let dir = crate::data_folder::resolve(&s.project, s.path.as_deref()).or_else(crate::user_dir::theme_dir).unwrap_or_else(std::env::temp_dir).join("Recorded");
     let name = capture::file_name(&crate::backup::project_name(s.path.as_deref()), chrono::Local::now().naive_local());
@@ -87,13 +91,19 @@ pub fn begin_in(s: &mut Session, input: Input, stream: Option<InputStream>, edit
     let split = !editor && crate::record::Opt::Loop.on(&s.settings);
     let punches = if editor { Default::default() } else { crate::capture::PunchRanges::of(&s.project) };
     s.transport.begin_input_recording(split, rate, punches);
-    s.audio_rec = Some(AudioRec { stream, recorder: Some(recorder), rate, start_tick, start_secs, est: (0.0, 0), ending: false, editor, unmarked_passes: 0 });
+    if let Some(previous) = s.audio_rec.take() {
+        s.audio_rec_finishing.push_back(previous);
+    }
+    s.audio_rec = Some(AudioRec {
+        stream, recorder: Some(recorder), rate, start_tick, start_secs, est: (0.0, 0), ending: false,
+        editor, unmarked_passes: 0, dropped: 0,
+    });
     Ok(())
 }
 
 /// A take's message, with the frames the disk lost.
-pub fn with_lost(placed: String) -> String {
-    match capture().dropped() {
+pub fn with_lost(placed: String, dropped: u64) -> String {
+    match dropped {
         0 => placed,
         lost => format!("{placed} ({lost} frames were lost: the disk was too slow)"),
     }
@@ -119,6 +129,7 @@ fn finish(s: &mut Session) {
     capture().stop();
     r.stream = None;
     let tail = capture().finish();
+    r.dropped = capture().dropped();
     r.rate = Some(rate);
     if let Some(w) = &r.recorder {
         w.set_rate(rate);
@@ -131,18 +142,38 @@ fn finish(s: &mut Session) {
     s.touched.repaint = true;
 }
 
-/// Finish any captured audio to disk without placing it in the project or editor.
-pub fn finish_without_placing(s: &mut Session) {
+/// Close the old input if Stop was pressed before the next recording tick.
+pub fn finish_if_stopped(s: &mut Session) {
+    if !s.transport.playing() || s.transport.paused() {
+        finish(s);
+    }
+}
+
+/// An input is open or a finished take is waiting to be placed.
+pub fn busy(s: &Session) -> bool {
+    s.audio_rec.is_some() || !s.audio_rec_finishing.is_empty()
+}
+
+/// Finish the current input to disk without placing it.
+pub fn cancel_in(s: &mut Session) {
     finish(s);
     s.audio_rec = None;
 }
 
-/// Every tick: follows where the song's start falls in the input; on stop, pause or disarm finishes the file;
-/// once it is made, places it (spec §2 The take).
-/// `lock_len`: the clip brush's source and the length its next clip gets (the interface's `playlist::brush_len`). A finished take for the audio editor comes back for the interface.
-pub fn tick_in(s: &mut Session, lock_len: Option<(os_model::ClipSource, u32)>) -> Option<std::path::PathBuf> {
-    let Some(r) = s.audio_rec.as_mut() else { return None };
-    if !r.ending {
+/// Keep the captured files on disk when the project is replaced.
+pub fn finish_without_placing(s: &mut Session) {
+    cancel_in(s);
+    s.audio_rec_finishing.clear();
+}
+
+fn complete(r: &AudioRec) -> bool {
+    r.ending && r.recorder.as_ref().is_none_or(Recorder::done)
+}
+
+/// Tracks the input during playback, closes it on Stop, and places completed recordings in order.
+/// A take for the audio editor is returned with its dropped-frame count.
+pub fn tick_in(s: &mut Session, lock_len: Option<(os_model::ClipSource, u32)>) -> Option<(std::path::PathBuf, u64)> {
+    if let Some(r) = s.audio_rec.as_mut().filter(|r| !r.ending) {
         let t = &s.transport;
         let live = t.playing() && !t.paused() && s.rec.count.is_none();
         let device = t.opened();
@@ -157,10 +188,16 @@ pub fn tick_in(s: &mut Session, lock_len: Option<(os_model::ClipSource, u32)>) -
         finish(s);
         return None;
     }
-    if !r.recorder.as_ref().is_none_or(Recorder::done) {
+    // Adding a previous take during a new recording would feed it back into the live mixer.
+    if s.rec.armed && s.transport.playing() && !s.transport.paused() {
         return None;
     }
-    let Some(r) = s.audio_rec.take() else { return None };
+    let finished = match s.audio_rec_finishing.front() {
+        Some(previous) if complete(previous) => s.audio_rec_finishing.pop_front(),
+        None if s.audio_rec.as_ref().is_some_and(complete) => s.audio_rec.take(),
+        _ => None,
+    };
+    let r = finished?;
     let rate = r.rate.unwrap_or(48000).max(1);
     let message = match r.recorder.map_or(Err("no recorder".into()), Recorder::join_takes) {
         Ok(takes) => {
@@ -175,10 +212,10 @@ pub fn tick_in(s: &mut Session, lock_len: Option<(os_model::ClipSource, u32)>) -
             }
             match made.len() {
                 0 => "Nothing was recorded".into(),
-                1 if r.editor => return made.pop().map(|take| take.path),
+                1 if r.editor => return made.pop().map(|take| (take.path, r.dropped)),
                 1 => {
                     let take = &made[0];
-                    with_lost(place_take(s, &take.path, take.frames, rate, take.position, lock_len))
+                    with_lost(place_take(s, &take.path, take.frames, rate, take.position, lock_len), r.dropped)
                 }
                 n => {
                     let placed = crate::track_rec::place_recording(s, [(None, made.as_slice())], rate, None);
@@ -190,7 +227,7 @@ pub fn tick_in(s: &mut Session, lock_len: Option<(os_model::ClipSource, u32)>) -
                     if r.unmarked_passes > 0 {
                         message.push_str(&format!(". {} additional passes share the final file", r.unmarked_passes));
                     }
-                    with_lost(message)
+                    with_lost(message, r.dropped)
                 }
             }
         }

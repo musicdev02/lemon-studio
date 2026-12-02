@@ -464,7 +464,7 @@ impl crate::app::App {
                 }
             }
         }
-        let recording = self.state.session.audio_rec.is_some() || crate::track_rec::busy(&self.state.session);
+        let recording = crate::one_click::busy(&self.state.session) || crate::track_rec::busy(&self.state.session);
         if self.updates.offer_due && !self.modal_open() && !recording {
             self.updates.offer_due = false;
             if let Some(f) = self.updates.offer.clone() {

@@ -394,7 +394,7 @@ impl App {
         let since = r.since;
         let captured_audio = self.state.session.audio_rec.is_some() || self.state.session.track_rec.is_some();
         self.host(|session| {
-            crate::one_click::finish_without_placing(session);
+            crate::one_click::cancel_in(session);
             crate::track_rec::cancel_in(session);
         });
         self.state.session.rec.held.clear();

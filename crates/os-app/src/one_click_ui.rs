@@ -24,6 +24,7 @@ pub fn items(_: &State) -> Vec<PItem> {
 impl App {
     /// The microphone: stops a recording, else opens the menu under the button.
     pub fn one_click_button(&mut self) {
+        self.host(finish_if_stopped);
         if self.state.session.audio_rec.as_ref().is_some_and(|r| !r.ending) {
             return self.act(Action::Stop);
         }
@@ -43,7 +44,8 @@ impl App {
     /// An input picked: records it from the song position, as Play from stopped with Record armed (spec §2); the take
     /// goes into the audio editor (`editor`) or the playlist.
     pub fn one_click_start(&mut self, input: Input, editor: bool) {
-        if self.state.session.audio_rec.is_some() {
+        self.host(finish_if_stopped);
+        if self.state.session.audio_rec.as_ref().is_some_and(|r| !r.ending) {
             self.state.message = Some("Already recording audio".into());
             return self.invalidate();
         }
@@ -84,9 +86,9 @@ impl App {
     /// Every tick: the session's `tick_in`; a take for the audio editor goes there.
     pub fn one_click_tick(&mut self) {
         let lock = crate::playlist::brush_len(&self.state);
-        let Some(path) = self.host(|ses| tick_in(ses, lock)) else { return };
+        let Some((path, dropped)) = self.host(|ses| tick_in(ses, lock)) else { return };
         let placed = self.take_to_editor(&path);
-        self.state.message = Some(with_lost(placed));
+        self.state.message = Some(with_lost(placed, dropped));
         self.invalidate();
     }
 
@@ -249,6 +251,53 @@ mod tests {
         assert_eq!(clip.position, 0);
         assert!(app.state.session.history.entries(&crate::settings_file::store()).iter().any(|e| e.1 == RECORDED));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn quick_record_keeps_consecutive_inputs_separate_while_writing() {
+        let _one = RECORDING.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = app();
+        let channels = app.state.session.project.channels.len();
+        let input = Input { device: "Test ASIO".into(), asio: true, first: 0, stereo: true };
+        app.state.set_song_mode(true);
+        app.one_click_begin(input.clone(), None, false).unwrap();
+        app.state.session.transport.pretend_at(0.0, true);
+        app.state.session.rec.armed = true;
+        app.one_click_tick();
+        capture().push(4800, |_, _| 0.25);
+
+        app.state.session.transport.stop();
+        crate::one_click::finish_if_stopped(&mut app.state.session);
+        app.one_click_begin(input, None, false).unwrap();
+        app.state.session.transport.pretend_at(0.0, true);
+        app.one_click_tick();
+        capture().push(4800, |_, _| 0.75);
+        app.one_click_tick();
+        assert_eq!(app.state.session.project.channels.len(), channels);
+
+        app.state.session.transport.stop();
+        for _ in 0..500 {
+            app.one_click_tick();
+            if !crate::one_click::busy(&app.state.session) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let s = &app.state.session;
+        assert!(!crate::one_click::busy(s));
+        assert_eq!(s.project.channels.len(), channels + 2);
+        let mut paths = Vec::new();
+        for (channel, expected) in s.project.channels[channels..].iter().zip([0.25_f32, 0.75]) {
+            let path = channel.sample_path.as_ref().unwrap();
+            let bytes = std::fs::read(path).unwrap();
+            assert_eq!(bytes.len(), 44 + 4800 * 8);
+            assert!(bytes[44..].chunks_exact(4).all(|value| value == expected.to_le_bytes()));
+            paths.push(path);
+        }
+        assert_ne!(paths[0], paths[1]);
+        for path in paths {
+            std::fs::remove_file(path).unwrap();
+        }
     }
 
     #[test]
