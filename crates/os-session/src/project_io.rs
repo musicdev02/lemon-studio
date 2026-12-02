@@ -190,6 +190,7 @@ pub fn open_in(ses: &mut Session, file: os_flp::FlpFile, mut project: os_model::
 
 /// The opened project's samples start decoding and its plugins starting (`loading::tick`).
 pub fn start_loading(ses: &mut Session) {
+    ses.plugins.set_resampling(&ses.settings);
     ses.loading = Some(crate::loading::Loading::start(&ses.settings, &ses.project));
     ses.samples.wait = true;
 }

@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -178,6 +179,8 @@ impl Session {
     pub fn new(project: os_model::Project, mut transport: crate::transport::Transport, settings: crate::settings_file::SettingsStore) -> Self {
         transport.set_settings(settings.clone());
         crate::metronome::switch().set_track(settings.number(&crate::prefs::METRONOME_TRACK));
+        let plugins = crate::plugins::Plugins::default();
+        plugins.set_resampling(&settings);
         Session {
             project: crate::locked::Locked::new(project),
             settings,
@@ -196,7 +199,7 @@ impl Session {
             fx_requests: Vec::new(),
             link_moves: Vec::new(),
             plugin_members: Default::default(),
-            plugins: crate::plugins::Plugins::default(),
+            plugins,
             hosted_rows: Vec::new(),
             pending_plugin: None,
             pending_open: None,

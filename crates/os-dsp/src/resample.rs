@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -10,11 +11,11 @@
 //! a    = pi (ratio <= 1), pi / ratio (ratio > 1)
 //! ```
 //!
-//! Two ways to get the weights:
+//! The default window has two ways to get weights:
 //! - [`Quality::Exact`] evaluates the formula for every output sample (sines and cosines stepped from tap to tap in
 //!   doubles). Exports use it.
 //! - [`Quality::Table`] reads the weights from tables made once, interpolated linearly: within about 4e-7 of the
-//!   formula and several times cheaper. Live playback uses it.
+//!   formula and several times cheaper. Live playback uses it by default.
 //!
 // spec: audio/sampler.md ("The resampler", "How many frames", "Frames outside the data")
 
@@ -26,7 +27,7 @@ pub const N_MIN: usize = 16;
 /// Most frames either side (a ratio of 509 and above).
 pub const N_MAX: usize = 512;
 
-/// How the weights are obtained.
+/// The interpolation kernel and how its weights are calculated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Quality {
     /// Tables with linear interpolation (live playback).
@@ -34,6 +35,33 @@ pub enum Quality {
     Table,
     /// The formula for every sample (export).
     Exact,
+    /// Two-point linear interpolation.
+    Linear,
+    /// Cubic Hermite interpolation with slopes estimated from six points.
+    Hermite,
+    /// Table-based sinc over the selected number of source points.
+    Sinc(u16),
+}
+
+impl Quality {
+    pub fn from_points(points: u16) -> Self {
+        match points {
+            0 => Self::Table,
+            2 => Self::Linear,
+            6 => Self::Hermite,
+            points => Self::Sinc(points),
+        }
+    }
+
+    /// Frames on each side of a fractional position.
+    pub fn half_width(self, ratio: f64) -> usize {
+        match self {
+            Self::Table | Self::Exact => half_width(ratio),
+            Self::Linear => 1,
+            Self::Hermite => 3,
+            Self::Sinc(points) => usize::from(points / 2).clamp(1, MAX_SINC_HALF),
+        }
+    }
 }
 
 /// Frames either side at playback ratio `ratio` (source frames per output sample): 16 up to 16.5, then `Round(ratio)
@@ -60,8 +88,10 @@ const PHASES: usize = 1024;
 /// Table points per unit of `sinc` and per unit of `|u| / N` of the window.
 const SINC_RES: usize = 1024;
 const WIN_RES: usize = 4096;
-/// The sinc table covers 0..=SINC_SPAN (`|u| / ratio` stays below 16 above a ratio of 1).
-const SINC_SPAN: usize = 17;
+/// The 512-point option's support on either side of the read position.
+const MAX_SINC_HALF: usize = 256;
+/// The largest input to lookup, with room to interpolate at the last tap.
+const SINC_SPAN: usize = MAX_SINC_HALF + 1;
 
 struct Tables {
     poly: Vec<[f32; 2 * N_MIN]>,
@@ -93,6 +123,11 @@ fn tables() -> &'static Tables {
     })
 }
 
+/// Builds the sinc tables before playback so the audio thread only reads them.
+pub fn prepare_tables() {
+    tables();
+}
+
 /// Linear interpolation in `table` at `x` table points.
 #[inline]
 fn lerp(table: &[f32], x: f32) -> f32 {
@@ -103,13 +138,13 @@ fn lerp(table: &[f32], x: f32) -> f32 {
     }
 }
 
-/// The `2 n` weights of a read at fraction `f` (0 <= f < 1) past frame `k0`, for ratio `ratio` and `n` =
-/// [`half_width`]: weight `t` belongs to frame `k0 - n + 1 + t`.
+/// The `2 n` weights of a read at fraction `f` (0 <= f < 1) past frame `k0`, for ratio `ratio`.
+/// Weight `t` belongs to frame `k0 - n + 1 + t`.
 pub fn weights(f: f64, ratio: f64, n: usize, quality: Quality, w: &mut [f32]) {
     let w = &mut w[..2 * n];
     let ratio = ratio.abs();
     match quality {
-        Quality::Table if n == N_MIN && ratio <= 1.0 => {
+        Quality::Table | Quality::Sinc(_) if n == N_MIN && ratio <= 1.0 => {
             let t = tables();
             let x = f * PHASES as f64;
             let j = (x as usize).min(PHASES - 1);
@@ -119,7 +154,7 @@ pub fn weights(f: f64, ratio: f64, n: usize, quality: Quality, w: &mut [f32]) {
                 w[i] = a[i] + (b[i] - a[i]) * fr;
             }
         }
-        Quality::Table => {
+        Quality::Table | Quality::Sinc(_) => {
             // sinc(u / ratio) / ratio * window(u / N), from the two tables.
             let t = tables();
             let r = ratio.max(1.0);
@@ -155,7 +190,36 @@ pub fn weights(f: f64, ratio: f64, n: usize, quality: Quality, w: &mut [f32]) {
                 (hs, h) = (hs * cb - h * sb, h * cb + hs * sb);
             }
         }
+        Quality::Linear | Quality::Hermite => {
+            for (i, w) in w.iter_mut().enumerate() {
+                *w = interpolate(f as f32, quality, |j| if j == i { 1.0 } else { 0.0 });
+            }
+        }
     }
+    if matches!(quality, Quality::Sinc(_)) {
+        // A window shorter than the adaptive kernel loses gain at high playback ratios.
+        // Normalize the chosen kernel to keep DC at the same level.
+        let gain: f32 = w.iter().sum();
+        if gain.abs() > f32::EPSILON {
+            let scale = gain.recip();
+            for weight in w {
+                *weight *= scale;
+            }
+        }
+    }
+}
+
+fn interpolate(f: f32, quality: Quality, at: impl Fn(usize) -> f32) -> f32 {
+    if quality == Quality::Linear {
+        let a = at(0);
+        return a + (at(1) - a) * f;
+    }
+    let (a, b) = (at(2), at(3));
+    // Fourth-order central differences give the slopes at the middle two points.
+    let m0 = (at(0) - 8.0 * at(1) + 8.0 * b - at(4)) / 12.0;
+    let m1 = (at(1) - 8.0 * a + 8.0 * at(4) - at(5)) / 12.0;
+    let d = b - a;
+    a + f * (m0 + f * (3.0 * d - 2.0 * m0 - m1 + f * (m0 + m1 - 2.0 * d)))
 }
 
 /// One stereo frame read at source position `pos` (>= 0) and ratio `ratio`. Frames before the first read the first
@@ -172,7 +236,10 @@ pub fn read(left: &[f32], right: &[f32], pos: f64, ratio: f64, quality: Quality)
         let i = (k0 as usize).min(len - 1);
         return (left[i], right[i]);
     }
-    let n = half_width(ratio);
+    let n = quality.half_width(ratio);
+    if matches!(quality, Quality::Linear | Quality::Hermite) {
+        return read_by(len, pos, ratio, quality, |i| (left[i], right[i]));
+    }
     let mut small = [0.0f32; 2 * N_MIN];
     let mut big;
     let w: &mut [f32] = if n == N_MIN {
@@ -202,6 +269,11 @@ pub fn read(left: &[f32], right: &[f32], pos: f64, ratio: f64, quality: Quality)
 
 /// The frames a [`read`] at `pos` and `ratio` of a sample of `len` frames uses: the first and the last (inclusive).
 pub fn reach(len: usize, pos: f64, ratio: f64) -> (usize, usize) {
+    reach_with_quality(len, pos, ratio, Quality::Table)
+}
+
+/// The frames read by the selected kernel.
+pub fn reach_with_quality(len: usize, pos: f64, ratio: f64, quality: Quality) -> (usize, usize) {
     if len == 0 {
         return (0, 0);
     }
@@ -213,7 +285,7 @@ pub fn reach(len: usize, pos: f64, ratio: f64) -> (usize, usize) {
         let i = k0.min(last) as usize;
         return (i, i);
     }
-    let n = half_width(ratio) as i64;
+    let n = quality.half_width(ratio) as i64;
     ((k0 - n + 1).clamp(0, last) as usize, (k0 + n).clamp(0, last) as usize)
 }
 
@@ -229,7 +301,16 @@ pub fn read_by(len: usize, pos: f64, ratio: f64, quality: Quality, at: impl Fn(u
     if f == 0.0 && ratio.abs() == 1.0 {
         return at((k0 as usize).min(len - 1));
     }
-    let n = half_width(ratio);
+    let n = quality.half_width(ratio);
+    let first = k0 - n as i64 + 1;
+    if matches!(quality, Quality::Linear | Quality::Hermite) {
+        let mut frames = [(0.0, 0.0); 6];
+        for (i, frame) in frames[..2 * n].iter_mut().enumerate() {
+            *frame = at((first + i as i64).clamp(0, len as i64 - 1) as usize);
+        }
+        let f = f as f32;
+        return (interpolate(f, quality, |i| frames[i].0), interpolate(f, quality, |i| frames[i].1));
+    }
     let mut small = [0.0f32; 2 * N_MIN];
     let mut big;
     let w: &mut [f32] = if n == N_MIN {
@@ -239,7 +320,6 @@ pub fn read_by(len: usize, pos: f64, ratio: f64, quality: Quality, at: impl Fn(u
         &mut big[..2 * n]
     };
     weights(f, ratio, n, quality, w);
-    let first = k0 - n as i64 + 1;
     let (mut l, mut r) = (0.0f32, 0.0f32);
     for (t, &w) in w.iter().enumerate() {
         let (a, b) = at((first + t as i64).clamp(0, len as i64 - 1) as usize);
@@ -325,10 +405,10 @@ mod tests {
     fn a_read_by_frames_is_the_slice_read() {
         let left: Vec<f32> = (0..3000).map(|i| ((i * 7919) % 1000) as f32 / 1000.0 - 0.5).collect();
         let right: Vec<f32> = left.iter().rev().copied().collect();
-        for q in [Quality::Table, Quality::Exact] {
+        for q in [Quality::Table, Quality::Exact, Quality::Linear, Quality::Hermite, Quality::Sinc(16), Quality::Sinc(24), Quality::Sinc(512)] {
             for &ratio in &[0.5, 1.0, 1.0884, 3.0, 17.0, 40.0, 900.0] {
                 for &pos in &[0.0, 0.25, 7.0, 15.5, 1000.0, 1000.3, 2990.7, 2999.0, 3200.5] {
-                    let (lo, hi) = reach(left.len(), pos, ratio);
+                    let (lo, hi) = reach_with_quality(left.len(), pos, ratio, q);
                     let at = |i: usize| {
                         assert!(i >= lo && i <= hi, "{i} outside {lo}..={hi}");
                         (left[i], right[i])
@@ -339,5 +419,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn live_kernels_use_the_selected_number_of_taps() {
+        let input: Vec<_> = (0..1024).map(|i| if i % 7 == 0 { 1.0 } else { 0.0 }).collect();
+        let qualities = [2, 6, 16, 24, 32, 64, 128, 256, 512];
+        let mut output = Vec::new();
+        for points in qualities {
+            let q = Quality::from_points(points);
+            let (first, last) = reach_with_quality(input.len(), 512.25, 1.7, q);
+            assert_eq!(last - first + 1, usize::from(points));
+            output.push(read(&input, &input, 512.25, 1.7, q).0.to_bits());
+            let ones = [1.0; 1024];
+            assert!((read(&ones, &ones, 512.25, 32.0, q).0 - 1.0).abs() < 1e-5);
+        }
+        output.sort_unstable();
+        output.dedup();
+        assert_eq!(output.len(), qualities.len());
     }
 }

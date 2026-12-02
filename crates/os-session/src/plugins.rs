@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // Copyright (C) 2026 thacer13
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
@@ -224,6 +225,8 @@ pub fn fx_of(key: usize) -> Option<(u16, u8)> {
 
 #[derive(Default)]
 pub struct Plugins {
+    /// One setting shared by this session's built-in Lemon Sampler instances.
+    live_resampling: lemon_sampler::LiveResampling,
     pub available: Vec<Available>,
     /// Effect plugins found (offered for mixer slots).
     pub effects: Vec<Available>,
@@ -286,6 +289,9 @@ pub struct Plugins {
 }
 
 impl Plugins {
+    pub fn set_resampling(&self, st: &crate::settings_file::SettingsStore) {
+        self.live_resampling.set_points(crate::prefs::resampling_points(st));
+    }
     /// One instance's tick on the UI thread (`EditorHost::idle`, and without windows `idle_headless`): its plugin's
     /// idle, a crash told once, and what its editor shows. `menu_at` places a menu the plugin asks for (`None`: no
     /// window to show it over, closed at once); `size` takes the editor size the plugin asks for. Returns what to tell
@@ -638,7 +644,12 @@ impl Plugins {
     pub fn instantiate(&mut self, index: usize, state: Option<&[u8]>) -> Result<(SharedPlugin, String), String> {
         let a = self.available.get(index).ok_or("no such plugin")?.clone();
         self.native_check(&a.desc)?;
-        let plugin = a.lib.clone().create(&a.desc.id)?;
+        let create = || a.lib.clone().create(&a.desc.id);
+        let plugin = if a.desc.name == LEMON_SAMPLER && crate::project_plugins::is_builtin(&a.desc) {
+            self.live_resampling.instantiate(create)
+        } else {
+            create()
+        }?;
         let mut p = plugin.lock().map_err(|_| "plugin busy")?;
         if let Some(st) = state {
             if !p.load_state(st) {

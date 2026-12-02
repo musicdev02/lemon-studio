@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -729,7 +730,7 @@ impl Played {
     /// (an offline render) the frames are read now instead.
     pub fn read(&self, feed: &mut Feed, pos: f64, ratio: f64, quality: Quality, wait: bool) -> Option<(f32, f32)> {
         let n = self.frames();
-        let (lo, hi) = resample::reach(n, pos, ratio);
+        let (lo, hi) = resample::reach_with_quality(n, pos, ratio, quality);
         loop {
             // The voice's ring, once the frames are in.
             if let Some(i) = feed.slot {

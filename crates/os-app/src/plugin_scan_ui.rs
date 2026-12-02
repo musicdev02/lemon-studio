@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -30,6 +31,7 @@ impl App {
     pub fn load_plugins(&mut self) -> bool {
         let (owner, scale) = (self.state.session.plugins.owner, self.state.session.plugins.scale);
         self.state.session.plugins = crate::plugins::Plugins::builtins();
+        self.state.session.plugins.set_resampling(&self.state.session.settings);
         (self.state.session.plugins.owner, self.state.session.plugins.scale) = (owner, scale);
         let db = &mut self.state.plugdb;
         db.prefs = db::Prefs::load();

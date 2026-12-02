@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -418,9 +419,8 @@ pub const MULTITHREADED_GENERATORS: Check =
 /// audio/multicore.md "Only when needed".
 pub const MULTITHREADED_AUTO: Check = Check { key: "multithreaded_auto", label: "Extra cores only when needed", default: true };
 
-/// Audio ▸ Mixer: stored and shown only. The sampler keeps the one kernel audio/sampler.md gives, whatever is chosen;
-/// when the live kernels are measured, the choice will pick among them. Its menu groups the choices under grey
-/// headings (`headings`). Spec: as above.
+/// Audio ▸ Mixer: live interpolation for Lemon Sampler. Its menu groups the choices by playback cost.
+/// Offline rendering has a separate quality setting.
 pub const RESAMPLING_QUALITY: Combo = Combo {
     key: "resampling_quality",
     label: "Resampling quality",
@@ -437,6 +437,10 @@ pub const RESAMPLING_QUALITY: Combo = Combo {
     ],
     default: 3,
 };
+
+pub fn resampling_points(st: &crate::settings_file::SettingsStore) -> u16 {
+    [2, 6, 16, 24, 32, 64, 128, 256, 512][st.index(&RESAMPLING_QUALITY)]
+}
 
 /// General ▸ Hints and warnings: after a save writes a project file over this size (MB = 1024 × 1024 bytes), an
 /// information message says so (`crate::messages`); "Don't warn me" never warns. FL's choices. Spec:

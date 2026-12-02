@@ -19,10 +19,11 @@ pub mod view;
 use std::num::NonZeroU32;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nih_plug::prelude::*;
+use os_dsp::resample::Quality;
 use os_engine::Sample;
 use os_plugkit::levels::Levels;
 
@@ -245,6 +246,37 @@ thread_local! {
     /// their played sample on build threads instead of in `initialize` (spec: ui/project-loading.md §2): the host's
     /// window keeps painting.
     static DEFER_BUILDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Passed only to the factory call that constructs a built-in instance.
+    static HOST_RESAMPLING: std::cell::RefCell<Option<LiveResampling>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The live playback setting shared by the samplers of one Lemon Studio session.
+#[derive(Debug, Clone, Default)]
+pub struct LiveResampling(Arc<AtomicU16>);
+
+impl LiveResampling {
+    pub fn set_points(&self, points: u16) {
+        if matches!(Quality::from_points(points), Quality::Table | Quality::Sinc(_)) {
+            os_dsp::resample::prepare_tables();
+        }
+        self.0.store(points, Ordering::Relaxed);
+    }
+
+    fn quality(&self) -> Quality {
+        Quality::from_points(self.0.load(Ordering::Relaxed))
+    }
+
+    /// Supplies this session's setting while the linked CLAP factory constructs its sampler.
+    pub fn instantiate<R>(&self, create: impl FnOnce() -> R) -> R {
+        struct Restore(Option<LiveResampling>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                HOST_RESAMPLING.with(|current| current.replace(self.0.take()));
+            }
+        }
+        let _restore = Restore(HOST_RESAMPLING.with(|current| current.replace(Some(self.clone()))));
+        create()
+    }
 }
 /// Ticks per quarter note of the project when Lemon Studio hosts the plugin (0: another host). Lemon Studio hands its
 /// instruments one tick per `process` call (spec: audio/conventions.md "Tick"), and the voices then step on those calls
@@ -650,6 +682,8 @@ pub struct LemonSampler {
     bend: f64,
     /// The host renders offline (an export): voices wait for frames from disk.
     offline: bool,
+    /// Set by Lemon Studio when this is a built-in instance.
+    live_resampling: Option<LiveResampling>,
 }
 
 impl Default for LemonSampler {
@@ -662,6 +696,7 @@ impl Default for LemonSampler {
             current: None,
             bend: 0.0,
             offline: false,
+            live_resampling: HOST_RESAMPLING.with(|current| current.borrow().clone()),
         }
     }
 }
@@ -805,9 +840,7 @@ impl Plugin for LemonSampler {
     fn initialize(&mut self, _layout: &AudioIOLayout, config: &BufferConfig, _ctx: &mut impl InitContext<Self>) -> bool {
         self.engine.set_rate(config.sample_rate);
         self.shared.set_rate(config.sample_rate.round() as u32);
-        // An offline render (an export) gets the resampler's exact weights; live playback the tables.
         self.offline = config.process_mode == ProcessMode::Offline;
-        self.engine.quality = if self.offline { os_dsp::resample::Quality::Exact } else { os_dsp::resample::Quality::Table };
         // A restored state names a sample: load it now (initialize may block); while the host opens a project, the
         // played sample is built on a build thread and taken when it is ready (`pick_up_sample`).
         let path = self.params.sample_path.read().map(|p| p.clone()).unwrap_or_default();
@@ -842,6 +875,11 @@ impl Plugin for LemonSampler {
         // An offline render or an export waits for frames from disk (spec: plugins/lemon-sampler.md "Keep on disk
         // (Lemon Studio)").
         self.engine.wait = self.offline || stream::exporting();
+        self.engine.quality = if self.offline {
+            Quality::Exact
+        } else {
+            self.live_resampling.as_ref().map_or(Quality::Table, LiveResampling::quality)
+        };
         self.engine.begin(buffer.samples(), time(ctx.transport()));
         let tempo = self.shared.tempo();
         let mut blk = block(&self.params, tempo, self.bend);
@@ -910,6 +948,24 @@ os_plugkit::linked_clap_entry!(LemonSampler);
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hosted_live_quality_follows_its_session_after_instantiation() {
+        use super::{LemonSampler, LiveResampling, Quality};
+        let first = LiveResampling::default();
+        let second = LiveResampling::default();
+        first.set_points(2);
+        second.set_points(24);
+        let a = first.instantiate(LemonSampler::default);
+        let b = second.instantiate(LemonSampler::default);
+        let standalone = LemonSampler::default();
+        assert!(standalone.live_resampling.is_none());
+        assert_eq!(a.live_resampling.as_ref().unwrap().quality(), Quality::Linear);
+        assert_eq!(b.live_resampling.as_ref().unwrap().quality(), Quality::Sinc(24));
+        first.set_points(6);
+        assert_eq!(a.live_resampling.as_ref().unwrap().quality(), Quality::Hermite);
+        assert_eq!(b.live_resampling.as_ref().unwrap().quality(), Quality::Sinc(24));
+    }
+
     use super::*;
 
     /// Instances that play the same file with the same settings share one played sample; one that is the file's

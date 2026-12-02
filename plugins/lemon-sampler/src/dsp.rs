@@ -1216,7 +1216,7 @@ fn start_tick(v: &mut Voice, mut rt: Option<&mut Rt>, src: &Src, b: &Block, cx: 
     let ramp = |k: usize| Ramp::new(gain[k], glide_step(gain[k], plain[k] * corr, cx.nominal, cx.limit), len);
     // Near an edge of the sample or of its loop the positions are summed sample by sample.
     let (ls, le) = cx.lp;
-    let n = resample::half_width(ratio) as f64;
+    let n = cx.quality.half_width(ratio) as f64;
     let first = if v.looped { ls } else { 0.0 };
     let end = le.unwrap_or_else(|| v.end.unwrap_or(src.frames() as f64));
     let near = v.pos.round_ties_even() < first + n + 2.0 || v.pos + ratio * f64::from(len) >= end - n - 3.0;
