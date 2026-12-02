@@ -145,6 +145,8 @@ pub const PROJECT_MIDI_LINKS: u8 = 214;
 pub const PROJECT_EXPRESSIVE_MIDI_LINKS: u8 = 215;
 /// Native Tempo ranges for automation sources, keyed by the same channel number as their links.
 pub const AUTOMATION_TEMPO_RANGES: u8 = 216;
+/// Native active programs of hosted VST2 parameter-only plug-ins.
+pub const VST2_PROGRAMS: u8 = 217;
 
 /// Version 1 followed by channel (u16), minimum and maximum thousandths of a BPM (i32).
 pub fn automation_tempo_ranges_event(project: &os_model::Project) -> Event {

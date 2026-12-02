@@ -58,14 +58,29 @@ impl Saved {
                 (KIND_PARAMS, 0, b)
             }
         };
-        let mut out = Vec::with_capacity(HEADER + body.len());
-        out.extend(HEAD.to_le_bytes());
-        out.push(kind);
-        out.extend(HEAD_2.to_le_bytes());
-        out.extend(size.to_le_bytes());
-        out.extend([0; 8]);
-        out.extend(body);
-        out
+        encode(kind, size, &body)
+    }
+
+    /// An in-memory/preset snapshot may also keep a program in Lemon's earlier LSVP parameter layout.
+    pub fn to_lemon_bytes(&self) -> Vec<u8> {
+        let Saved::Params { program: Some(program), values } = self else { return self.to_bytes() };
+        let mut body = LIST_TAG.to_vec();
+        body.extend(program.to_le_bytes());
+        body.extend((values.len() as u32).to_le_bytes());
+        values.iter().for_each(|value| body.extend(value.to_le_bytes()));
+        encode(KIND_CHUNK_13, body.len() as u32, &body)
+    }
+
+    /// Only Lemon's own program-bearing parameter state, without treating a saved bank as a parameter list.
+    pub fn program_snapshot(data: &[u8]) -> Option<(i32, Saved)> {
+        if data.get(4) != Some(&KIND_CHUNK_13) || data.get(HEADER..HEADER + LIST_TAG.len())? != LIST_TAG {
+            return None;
+        }
+        let state = Self::parse(data, false)?;
+        match state {
+            Saved::Params { program: Some(program), .. } => Some((program, state)),
+            _ => None,
+        }
     }
 
     /// Reads a saved state, including native FPCh for plugins that accept chunks. A parameter list is taken by any
@@ -98,6 +113,17 @@ impl Saved {
             _ => None,
         }
     }
+}
+
+fn encode(kind: u8, size: u32, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(HEADER + body.len());
+    out.extend(HEAD.to_le_bytes());
+    out.push(kind);
+    out.extend(HEAD_2.to_le_bytes());
+    out.extend(size.to_le_bytes());
+    out.extend([0; 8]);
+    out.extend(body);
+    out
 }
 
 #[cfg(test)]

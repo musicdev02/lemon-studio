@@ -497,6 +497,36 @@ fn states_round_trip_as_chunks_or_parameter_lists() {
 }
 
 #[test]
+fn a_native_vst2_parameter_only_snapshot_remembers_its_program() {
+    let module = if let Some(path) = std::env::var_os("OS_VST2_ACTIVE_PROGRAM_FIXTURE") {
+        Module::load(Path::new(&path)).unwrap()
+    } else {
+        module(mock::program_synth_main, "Mock Program Synth.dll")
+    };
+    let create = || module.clone().create(&id_text(SYNTH_ID)).unwrap();
+    let shared = create();
+    let mut plugin = shared.lock().unwrap();
+    assert!(plugin.activate(48_000));
+    let render = |p: &mut dyn os_host::Plugin| {
+        p.note_on(1, 62, 1.0);
+        let (mut left, mut right) = ([0.0; 32], [0.0; 32]);
+        p.process(48_000, &mut left, &mut right);
+        assert_eq!(left, right);
+        left[1]
+    };
+    plugin.midi(0, [0xc0, 2, 0]);
+    assert_eq!(render(&mut *plugin), 0.75);
+    let state = plugin.save_state_now().unwrap();
+    let reopened = create();
+    let mut reopened = reopened.lock().unwrap();
+    assert!(reopened.load_state(&state) && reopened.activate(48_000));
+    let restored = render(&mut *reopened);
+    eprintln!("VST2 nonchunk program 2 before save 0.75, reopened {restored}");
+    assert_eq!(restored, 0.75);
+    assert_eq!(&plugin.save_state().unwrap()[..5], &[0xf7, 0xff, 0xff, 0xff, 4]);
+}
+
+#[test]
 fn a_native_vst2_program_preset_restores_its_audible_state() {
     let module = if let Some(path) = std::env::var_os("OS_VST2_PROGRAM_PRESET_FIXTURE") {
         Module::load(Path::new(&path)).unwrap()

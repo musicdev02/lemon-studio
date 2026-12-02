@@ -126,7 +126,8 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut
     ses.project.write_if(|p| control.settle(p));
     let mut proj = ses.project.clone();
     crate::edit::rack::as_saved(&mut proj);
-    let previous_plugin_states = crate::project_plugins::store_hosted_for_save(&mut proj, &ses.plugins);
+    let mut programs = crate::vst2_programs::Programs::read(ses.file.as_ref());
+    let previous_plugin_states = crate::project_plugins::store_hosted_for_save(&mut proj, &ses.plugins, &mut programs);
     let relocated = match kind {
         WriteKind::Archive => Ok(Vec::new()),
         WriteKind::FolderRename(media) => media.apply(&mut proj),
@@ -139,6 +140,7 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut
         Err(e) => return (Err(e.into()), format!("Save failed: {e}")),
     };
     edit(&mut proj);
+    programs.retain_for(&proj);
     if let Err(e) = os_flp::project::complete_layout(&proj, &mut file) {
         return (Err(e.to_string()), format!("Save failed: {e}"));
     }
@@ -154,6 +156,9 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut
     }
     if crate::project_files::is_flp(target) && proj.automations.iter().any(|a| a.tempo_range != os_model::TempoRange::LEGACY) {
         lost.push("automation clip Tempo ranges");
+    }
+    if crate::project_files::is_flp(target) && programs.has_programs() {
+        lost.push("active programs of VST2 parameter-only plugins");
     }
     let mut backup_error = None;
     // Added mixer tracks are written before the hidden last track (spec: flp/events/mixer.md "Adding tracks").
@@ -171,6 +176,7 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut
                 extra.push(crate::lemon_state::effect_outputs(&proj));
                 extra.extend(crate::lemon_state::project_midi_links(ses));
                 extra.push(os_flp::lemon::automation_tempo_ranges_event(&proj));
+                extra.extend(programs.event());
             }
             crate::project_io::lemon_or_flp(&mut file, target, extra)
         })
