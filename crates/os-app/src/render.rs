@@ -1,5 +1,6 @@
 // Copyright (C) 2026 ItsAlphaNeon
 // Copyright (C) 2026 thacer13
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -150,18 +151,9 @@ pub fn render(o: &Opts) -> Result<(), String> {
         // As the export: from the start marker, jumping at skips (spec: audio/song-structure.md "Time markers").
         e.follow_markers();
     }
-    let rate = u64::from(o.rate);
-    let len = e.length().max(1);
-    let limit = o.seconds.map_or(u64::MAX, |s| (s.max(0.0) * rate as f64) as u64);
-    let cap = (len + rate * 30).min(limit);
-    let mut audio: Vec<f32> = Vec::new();
     let t1 = Instant::now();
-    loop {
-        let done = e.render_ticks(32, &mut audio);
-        if done || audio.len() as u64 / 2 >= cap {
-            break;
-        }
-    }
+    let (audio, len) = render_audio(&mut e, o.rate, o.seconds);
+    let rate = u64::from(o.rate);
     drop(e);
     let written = std::fs::File::create(&o.out).and_then(|file| {
         let mut w = std::io::BufWriter::new(file);
@@ -172,6 +164,32 @@ pub fn render(o: &Opts) -> Result<(), String> {
     eprintln!("RENDERED {:.2} s (song {:.2} s) at {} Hz in {:.1} s, peak {peak:.3}", audio.len() as f64 / 2.0 / rate as f64, len as f64 / rate as f64, o.rate, t1.elapsed().as_secs_f64());
     crate::project_io::reset_hosted(&mut ses);
     written.map_err(|e| format!("{}: {e}", o.out.display()))
+}
+
+/// Uses the rendered song end before capping its tail. The optional duration caps the entire output.
+fn render_audio(engine: &mut Engine, rate: u32, seconds: Option<f64>) -> (Vec<f32>, u64) {
+    let start = engine.position();
+    let estimate = engine.frames_left().max(1);
+    let tail = u64::from(rate) * 30;
+    let limit = seconds.map_or(u64::MAX, |seconds| (seconds.max(0.0) * f64::from(rate)) as u64);
+    let mut song = engine.past_end().then_some(0u64);
+    let mut cap = song.map_or(limit, |_| limit.min(tail));
+    let mut audio = Vec::new();
+    while ((audio.len() / 2) as u64) < cap {
+        let done = engine.render_ticks(32, &mut audio);
+        if song.is_none() && let Some(end) = engine.song_end_frame() {
+            let frames = end.saturating_sub(start);
+            song = Some(frames);
+            cap = limit.min(frames.saturating_add(tail));
+        }
+        if done {
+            break;
+        }
+    }
+    if (audio.len() / 2) as u64 > cap {
+        audio.truncate(cap as usize * 2);
+    }
+    (audio, song.unwrap_or(estimate))
 }
 
 /// What plays each channel and mixer slot: the hosted plugin (name, format) or the engine.
@@ -247,6 +265,45 @@ mod tests {
         assert!(parse(&args(&["a.flp", "b.wav", "--rate", "fast"])).is_err());
         assert!(parse(&args(&["a.flp", "b.wav", "--rate", "100"])).is_err());
         assert!(parse(&args(&["a.flp", "b.wav", "--loud"])).is_err());
+    }
+
+    #[test]
+    fn cli_render_measures_the_tempo_span_and_honors_the_seconds_cap() {
+        use os_engine::SampleLibrary;
+        use os_model::{target, Arrangement, ChannelKind, Clip, ClipSource};
+
+        const RATE: u32 = 8000;
+        const TICKS: u32 = 2 * 384;
+        let mut p = crate::projects::test_project();
+        p.channels.truncate(1);
+        let channel = &mut p.channels[0];
+        channel.kind = ChannelKind::Automation;
+        (channel.pan, channel.volume) = (-1.0, 1.0);
+        p.automations.push(os_flp::project::new_automation(channel.index, target::TEMPO, 0.0, 8.0));
+        p.patterns[0].length = Some(TICKS);
+        p.arrangements = vec![Arrangement {
+            clips: vec![Clip::new(0, TICKS, 0, ClipSource::Pattern(1)), Clip::new(0, TICKS, 1, ClipSource::Channel(channel.index))],
+            ..Default::default()
+        }];
+
+        let mut library = SampleLibrary::new(None);
+        let mut engine = Engine::new(&p, &mut library, RATE, PlayMode::Song);
+        let estimate = engine.length();
+        let (full, song) = render_audio(&mut engine, RATE, None);
+        // At 8 kHz and PPQ 96, the first tick at 130 BPM takes 38 frames. The remainder is at 10 BPM.
+        assert_eq!(song, 38 + u64::from(TICKS - 1) * 500);
+        assert!(song > estimate + u64::from(RATE) * 30);
+        assert!(full.len() as u64 / 2 >= song);
+
+        let mut engine = Engine::new(&p, &mut library, RATE, PlayMode::Song);
+        engine.seek_tick(u64::from(TICKS / 2));
+        let (_, from_middle) = render_audio(&mut engine, RATE, None);
+        assert_eq!(from_middle, u64::from(TICKS / 2) * 500);
+
+        let mut engine = Engine::new(&p, &mut library, RATE, PlayMode::Song);
+        let (capped, _) = render_audio(&mut engine, RATE, Some(0.125));
+        assert_eq!(capped.len(), 1000 * 2);
+        assert_eq!(capped, full[..capped.len()]);
     }
 
     /// A project written from the model renders to a WAV of the song's length, with no window and no device.
