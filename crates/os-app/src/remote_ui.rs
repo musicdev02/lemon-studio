@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -206,8 +207,10 @@ impl App {
             }
             // One undo step for each track the box moves to, and each switch of the LED (`typein::set_value`).
             Target::RackTrack(_) | Target::RackLed(_) => {
+                let before = crate::typein_ui::get(&self.state, t);
                 let to = crate::typein_ui::at_position(&self.state, t, f64::from(v));
                 crate::typein_ui::set_value(&mut self.state, t, to);
+                self.record_value_change(t, before);
             }
             // The tempo over its range (10-522 BPM): one undo step while the controller keeps moving it; recorded as the
             // tempo display's changes.

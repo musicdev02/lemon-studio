@@ -3875,6 +3875,18 @@ fn set_track_height(s: &mut State, track: u16, pixels: u16) -> Option<String> {
     arr_apply(s, "Playlist track height", vec![command])
 }
 
+/// Accept a text edit from the interface and capture a typed control move during recording.
+pub fn commit_edit_app(app: &mut App) {
+    let value = app.state.playlist.edit.as_ref().and_then(|edit| match edit.target {
+        EditTarget::TypeIn(t, _) => Some((t, crate::typein_ui::get(&app.state, t))),
+        _ => None,
+    });
+    commit_edit(&mut app.state);
+    if let Some((t, before)) = value {
+        app.record_value_change(t, before);
+    }
+}
+
 /// Enter in the text box.
 pub fn commit_edit(s: &mut State) {
     let Some(e) = s.playlist.edit.take() else { return };
@@ -5512,7 +5524,7 @@ pub fn key(app: &mut App, key: &crate::keys::Key, ctrl: bool, alt: bool) -> bool
     if app.state.playlist.edit.is_some() {
         let e = app.state.playlist.edit.as_mut().expect("checked");
         match key {
-            Key::Named(NamedKey::Enter) => commit_edit(&mut app.state),
+            Key::Named(NamedKey::Enter) => commit_edit_app(app),
             Key::Named(NamedKey::Escape) => app.state.playlist.edit = None,
             // A selected text goes as a whole (the value box, spec: ui/type-in-value.md §1, §8).
             Key::Named(NamedKey::Backspace) => {

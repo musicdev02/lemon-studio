@@ -2772,9 +2772,7 @@ impl App {
                     }
                     // The channel's controls in a plugin window's strip or card: undo steps, a drag or a run of wheel
                     // notches of one knob one step (`control::run_edit`).
-                    Request::ToggleOn(row) => {
-                        crate::rack::toggle_on(&mut self.state, row)
-                    }
+                    Request::ToggleOn(row) => self.toggle_channel_mute(row),
                     Request::Volume(row, v) => self.channel_control(row, ChannelControl::Volume, |c| c.volume = v),
                     Request::Pan(row, v) => self.channel_control(row, ChannelControl::Pan, |c| c.pan = v),
                     Request::PitchCents(row, v) => self.channel_control(row, ChannelControl::Pitch, |c| c.pitch_cents = v),
@@ -2864,6 +2862,13 @@ impl App {
     /// box): an undo step, a run of changes of one control one step, none with Undo knob tweaks off (FL's "Knob tweak
     /// (channel volume)" ... "(target mixer track)", spec: ui/undo-steps.md).
     pub fn channel_control(&mut self, row: usize, which: ChannelControl, f: impl FnOnce(&mut os_model::Channel)) {
+        use crate::knobs::KnobId;
+        let value = |c: &os_model::Channel| match which {
+            ChannelControl::Volume => c.volume,
+            ChannelControl::Pan => c.pan,
+            ChannelControl::Pitch => f64::from(c.pitch_cents),
+            ChannelControl::Track => f64::from(c.mixer_track),
+        };
         let name = match which {
             ChannelControl::Volume => "Channel volume",
             ChannelControl::Pan => "Channel panning",
@@ -2874,6 +2879,7 @@ impl App {
         let s = &mut self.state;
         crate::mixer::track_ids(s);
         let Some(mut ch) = s.session.project.channels.get(row).cloned() else { return };
+        let before = value(&ch);
         f(&mut ch);
         let mut c = crate::control::command::Command::set_channel(ch.id.0);
         if let crate::control::command::Command::SetChannel { volume, pan, pitch, track, .. } = &mut c {
@@ -2889,6 +2895,24 @@ impl App {
         }
         if let Err(e) = crate::control_ui::knob_command(s, name, Some(run), vec![c]) {
             s.message = Some(e);
+            return;
+        }
+        if s.session.project.channels.get(row).is_some_and(|ch| value(ch) != before) {
+            match which {
+                ChannelControl::Volume => self.record_knob(KnobId::ChanVol(row)),
+                ChannelControl::Pan => self.record_knob(KnobId::ChanPan(row)),
+                ChannelControl::Pitch => self.record_channel_pitch(row),
+                ChannelControl::Track => self.record_control(&Action::RackMixer(row)),
+            }
+        }
+    }
+
+    /// The rack LED and the channel window's switch share a mute action and its recorded target.
+    fn toggle_channel_mute(&mut self, row: usize) {
+        let before = self.state.session.project.channels.get(row).map(|c| c.enabled);
+        crate::rack::toggle_on(&mut self.state, row);
+        if self.state.session.project.channels.get(row).is_some_and(|c| Some(c.enabled) != before) {
+            self.record_control(&Action::ChannelEnable(row));
         }
     }
 
@@ -6484,7 +6508,7 @@ impl App {
             return;
         }
         if self.state.playlist.edit.is_some() {
-            crate::playlist::commit_edit(&mut self.state);
+            crate::playlist::commit_edit_app(self);
         }
         // A click anywhere but the Info box being edited accepts it (spec: ui/settings.md "Info").
         if self.state.settings.info_edit.as_ref().is_some_and(|e| action != Some(Action::Settings(views::settings::SAct::Info(e.field)))) {
@@ -6901,7 +6925,7 @@ impl App {
             }
         }
         if self.state.playlist.edit.is_some() {
-            crate::playlist::commit_edit(&mut self.state);
+            crate::playlist::commit_edit_app(self);
         }
         self.raise_under_mouse();
         if let Some(Action::Scrollbar(t)) = action {
@@ -9482,7 +9506,7 @@ impl App {
                 } else if shift {
                     s.message = rk::lock(s, i).or(s.message.take());
                 } else {
-                    rk::toggle_mute(s, i);
+                    self.toggle_channel_mute(i);
                 }
             }
             Action::Step(i, k) => self.rack_step(i, k, false),

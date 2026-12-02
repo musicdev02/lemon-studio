@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -242,12 +243,13 @@ pub fn point_in(s: &mut Session, kind: u32, value: i32) {
     let Some(at) = rec_pattern_tick_in(s, t, song) else { return };
     let tick = at.max(0.0).round() as u32;
     let Some(take) = s.rec.take.as_mut() else { return };
-    let last = take.controls.iter().find(|c| c.0 == kind).map(|c| c.1);
-    take.controls.retain(|c| c.0 != kind);
+    let same = |target| os_model::target::same(target, kind);
+    let last = take.controls.iter().find(|c| same(c.0)).map(|c| c.1);
+    take.controls.retain(|c| !same(c.0));
     take.controls.push((kind, tick));
     if let Some(last) = last.filter(|&l| l < tick && !Opt::Blend.on(&s.settings)) {
         let p = crate::edit::notes::pattern_mut(s);
-        p.controls.retain(|c| !(c.kind == kind && c.position > last && c.position < tick));
+        p.controls.retain(|c| !(c.position > last && c.position < tick && same(c.kind)));
     }
     crate::edit::notes::set_control(s, (kind >> 16) as u16, kind as u16, tick, value);
     s.dirty = true;

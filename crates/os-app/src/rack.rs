@@ -2043,7 +2043,19 @@ pub fn sample_chosen(app: &mut App, r: usize, p: std::path::PathBuf) {
 
 /// Run a rack menu command. Returns a status message.
 pub fn run(app: &mut App, c: RCmd) -> Option<String> {
-    run_now(app, c)
+    use crate::typein::Target;
+    let target = match &c {
+        RCmd::PasteValue(k) | RCmd::SetValue(k, _) => Some(Target::Knob(*k)),
+        RCmd::PasteBox(t) | RCmd::SetBox(t, _) => Some(*t),
+        RCmd::MixerReset(r) => Some(Target::RackTrack(*r)),
+        _ => None,
+    };
+    let before = target.and_then(|t| crate::typein_ui::get(&app.state, t));
+    let result = run_now(app, c);
+    if let Some(t) = target {
+        app.record_value_change(t, before);
+    }
+    result
 }
 
 fn run_now(app: &mut App, c: RCmd) -> Option<String> {
