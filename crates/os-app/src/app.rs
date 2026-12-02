@@ -201,6 +201,7 @@ pub enum Action {
     ScriptOutputText,
     ScriptOutputClear,
     ScriptOutputLatest,
+    ScriptOutputSave,
     /// The event editor's buttons and areas (spec: ui/event-editor.md).
     Events(crate::events::EvAct),
     /// Monitor debug panel: a slider (index into `monitor::PARAMS`), Reset, Save, Close.
@@ -399,6 +400,7 @@ pub enum Scroll {
     /// The plugin palette's list (spec: ui/plugin-menu.md §6.2).
     Palette,
     SurfaceRows,
+    ScriptLog,
 }
 
 /// A scroll bar painted this frame.
@@ -479,6 +481,7 @@ pub fn scroll_win(t: Scroll) -> Option<Win> {
         Scroll::RackX | Scroll::RackY => Some(Win::ChannelRack),
         Scroll::Palette => Some(Win::PluginPalette),
         Scroll::SurfaceRows => Some(Win::ControlSurface),
+        Scroll::ScriptLog => Some(Win::ScriptOutput),
         Scroll::Settings | Scroll::PlugTable | Scroll::Popup | Scroll::PopupSub => None,
     }
 }
@@ -2468,6 +2471,14 @@ impl App {
             Then::SaveContainerPreset(owner) => {
                 if let Some(path) = file {
                     self.state.message = Some(crate::container_presets::save(&self.state, owner, path));
+                }
+            }
+            Then::SaveScriptOutput(text) => {
+                if let Some(path) = file {
+                    self.state.message = Some(match os_session::replace_file::replace(&path, text.as_bytes()) {
+                        Ok(()) => "Saved script output".into(),
+                        Err(error) => format!("Could not save script output to {} ({error})", path.display()),
+                    });
                 }
             }
             Then::OpenContainerPreset(target) => {
@@ -7084,6 +7095,7 @@ impl App {
             Scroll::PlugTable => s.plugdb.top as f32 * views::settings::TABLE_ROW_H,
             Scroll::Palette => s.palette.scroll,
             Scroll::SurfaceRows => s.control_surface.scroll.min(self.bar(t).map_or(0.0, |bar| bar.max)),
+            Scroll::ScriptLog => s.script_output.top(views::script_output::rows(s)) as f32 * views::script_output::ROW,
             Scroll::Popup | Scroll::PopupSub => s.playlist.popup.as_ref().map_or(0.0, |p| p.scroll[usize::from(t == Scroll::PopupSub)] as f32),
         }
     }
@@ -7108,6 +7120,10 @@ impl App {
             Scroll::PlugTable => s.plugdb.top = (v / views::settings::TABLE_ROW_H).round() as usize,
             Scroll::Palette => s.palette.scroll = v,
             Scroll::SurfaceRows => s.control_surface.scroll = v.round(),
+            Scroll::ScriptLog => {
+                let rows = views::script_output::rows(s);
+                s.script_output.set_top(rows, (v / views::script_output::ROW).round() as usize);
+            }
             Scroll::Popup | Scroll::PopupSub => {
                 let Some(p) = s.playlist.popup.as_mut() else { return };
                 let (k, col) = (usize::from(t == Scroll::PopupSub), v.round() as usize);
@@ -8241,7 +8257,7 @@ impl App {
     fn wheel_act(&mut self, dx: f32, dy: f32, shift: bool, ctrl: bool) -> Option<Win> {
         let (x, y) = self.mouse;
         let area = self.top_hit(x, y).map(|h| h.action.clone());
-        if matches!(area, Some(Action::ScriptOutputText)) {
+        if matches!(area, Some(Action::ScriptOutputText | Action::Scrollbar(Scroll::ScriptLog))) {
             let rows = views::script_output::rows(&self.state);
             self.state.script_output.scroll(((dy + dx) * 3.0).round() as isize, rows);
             return Some(Win::ScriptOutput);
@@ -9566,6 +9582,7 @@ impl App {
             Action::ScriptOutputText => {}
             Action::ScriptOutputClear => s.script_output.clear(),
             Action::ScriptOutputLatest => s.script_output.latest(),
+            Action::ScriptOutputSave => self.save_script_output(),
             Action::Events(a) => self.events_act(a),
             Action::Placeholder(name) => s.message = Some(off_text(name)),
             Action::Monitor => {

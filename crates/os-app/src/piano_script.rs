@@ -663,6 +663,12 @@ def apply(form):
         assert!(!app.state.shown(Win::ScriptOutput));
         app.act(Action::MenuItem(menus::VIEW, menu));
         assert_eq!(app.state.script_output.page(visible).last(), Some(newest));
+        let saved = script.0.with_extension("txt");
+        dialog::fake::answer(Some(saved.clone()));
+        app.act(Action::ScriptOutputSave);
+        let text = std::fs::read_to_string(&saved).unwrap();
+        assert!(text.contains("Output line 00 ♫") && text.contains(newest));
+        std::fs::remove_file(saved).unwrap();
         app.paint(&mut canvas, None);
         let clear = app.hits.iter().rev().find(|h| h.action == Action::ScriptOutputClear).unwrap().rect;
         app.mouse_move(clear.cx(), clear.cy());

@@ -27,6 +27,19 @@ impl Log {
         self.lines.is_empty()
     }
 
+    pub fn line_count(&self) -> usize {
+        self.lines.len()
+    }
+
+    pub fn text(&self) -> String {
+        let mut text = String::with_capacity(self.bytes + self.lines.len());
+        for line in &self.lines {
+            text.push_str(line);
+            text.push('\n');
+        }
+        text
+    }
+
     pub fn append(&mut self, title: &str, content: &str) {
         let before = self.lines.len();
         for text in std::iter::once(title).chain(content.lines()) {
@@ -56,6 +69,14 @@ impl Log {
         self.offset = self.offset.saturating_add_signed(lines).min(self.lines.len().saturating_sub(rows));
     }
 
+    pub fn top(&self, rows: usize) -> usize {
+        self.lines.len().saturating_sub(rows).saturating_sub(self.offset)
+    }
+
+    pub fn set_top(&mut self, rows: usize, top: usize) {
+        self.offset = self.lines.len().saturating_sub(rows).saturating_sub(top);
+    }
+
     pub fn page(&self, rows: usize) -> impl Iterator<Item = &str> {
         let until = self.lines.len() - self.offset.min(self.lines.len().saturating_sub(rows));
         let start = until.saturating_sub(rows);
@@ -69,5 +90,15 @@ impl crate::app::App {
         if self.state.shown(crate::app::Win::ScriptOutput) {
             self.invalidate();
         }
+    }
+
+    pub(crate) fn save_script_output(&mut self) {
+        use crate::{dialog::Then, filedlg::{FileDlg, Mode}};
+        if self.state.script_output.is_empty() {
+            return;
+        }
+        let dlg = FileDlg::new(Mode::Save, "Save script output", "txt", Then::SaveScriptOutput(self.state.script_output.text()))
+            .filter("Text files", &["txt"]).name("Script output.txt");
+        self.file_dialog(dlg);
     }
 }

@@ -449,7 +449,7 @@ TOOLS > Set up for MIDI export asks first, then turns every sampler and instrume
 channel (MIDI channel 1, 2, 3 … in rack order, port 0, patch 1, on the master track, each with a cut group of its
 own; names, places and notes kept), as one undo step that brings the channels and their instruments back.
 **View › Script output** shows diagnostics from Piano Roll scripts, including setup, previews, and Python errors.
-Scroll to earlier output, use **Latest** to return to the end, or **Clear** to empty the session log.
+Scroll to earlier output, use **Latest** to return to the end, **Save…** to export text, or **Clear** to empty the log.
 
 **Tools › Control builder** is greyed in the menu bar.
 

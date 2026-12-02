@@ -90,6 +90,7 @@ pub enum Then {
     SaveSurfacePreset(u32),
     OpenSurfacePreset(u32),
     SaveContainerPreset(u32),
+    SaveScriptOutput(String),
     OpenContainerPreset(os_session::container_preset::Target),
     /// Save channel state as... for this rack row (`crate::channel_states`).
     SaveChannelState(usize),
