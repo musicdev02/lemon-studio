@@ -24,7 +24,7 @@ use crate::piano_dlg::{self as dlg, Act, KB_W, KEY_W, Knob, Tool};
 use crate::views::piano::{TOP_KEY, is_black, key_name};
 
 /// Each dialog's size, by `Tool::index`; Limit's with both sections open.
-const SIZES: [(f32, f32); Tool::COUNT] = [(198.0, 241.0), (162.0, 160.0), (172.0, 277.0), (432.0, 295.0), (172.0, 245.0), (212.0, 323.0), (281.0, 309.0), (281.0, 296.0), (281.0, 439.0), (382.0, 266.0), (250.0, 145.0), (290.0, 236.0), (430.0, 260.0)];
+const SIZES: [(f32, f32); Tool::COUNT] = [(198.0, 241.0), (162.0, 160.0), (172.0, 277.0), (432.0, 295.0), (172.0, 245.0), (212.0, 323.0), (281.0, 309.0), (281.0, 296.0), (281.0, 439.0), (382.0, 266.0), (250.0, 145.0), (290.0, 306.0), (430.0, 260.0)];
 
 /// The panel heights under Limit's two section headers (piano-limit.md §1): a collapsed section's comes off the window.
 const PANELS: [f32; 2] = [67.0, 110.0];
@@ -204,18 +204,21 @@ fn riff(ui: &mut Ui, s: &State, x: f32, y: f32) {
     let octave = set.octave.to_string();
     let scale = crate::chords::label(set.scale);
     let fields = [
-        ("Style", set.style.title(), Act::RiffStyle, "Choose a rhythmic and melodic style"),
+        ("Motif", set.style.title(), Act::RiffStyle, "Choose the source phrase"),
         ("Root", os_model::NOTE_NAMES[usize::from(set.root)], Act::KeyMenu, "Choose the riff's tonic"),
         ("Scale", scale, Act::ScaleMenu, "Choose the scale for the riff"),
         ("Bars", &bars, Act::RiffBars, "Choose the maximum phrase length in bars"),
         ("Octave", &octave, Act::RiffOctave, "Choose the base octave"),
+        ("Harmony", set.harmony.title(), Act::RiffHarmony, "Choose the scale degrees that anchor each bar"),
+        ("Rhythm", set.rhythm.title(), Act::RiffRhythm, "Choose where the motif's notes fall"),
+        ("Gate", set.gate.title(), Act::RiffGate, "Choose how much of each gap a note plays"),
     ];
     for (i, (title, value, action, hint)) in fields.into_iter().enumerate() {
         let row = y + 35.0 + i as f32 * 24.0;
         label(ui, f, x + 16.0, row + 10.0, -1, t.text, title);
         phrase_menu(ui, Rect::new(x + 94.0, row, 177.0, 20.0), action, value, hint);
     }
-    let cy = y + 166.0;
+    let cy = y + 238.0;
     label(ui, f, x + 16.0, cy, -1, t.text, "Variation");
     label(ui, f, x + 180.0, cy, 0, t.text, &set.seed.to_string());
     for (up, bx, sign) in [(false, x + 94.0, "‹"), (true, x + 251.0, "›")] {
@@ -224,7 +227,7 @@ fn riff(ui: &mut Ui, s: &State, x: f32, y: f32) {
         super::button_face(ui, r, if hover { Look::Hover } else { Look::Off });
         label(ui, f, r.cx(), r.cy(), 0, t.text, sign);
     }
-    label(ui, Font::new(13), x + 16.0, y + 188.0, -1, t.text_dim, "Adds notes at the cursor or selection start");
+    label(ui, Font::new(13), x + 16.0, y + 260.0, -1, t.text_dim, "Adds notes at the cursor or selection start");
 }
 
 fn properties(ui: &mut Ui, s: &State, x: f32, y: f32) {

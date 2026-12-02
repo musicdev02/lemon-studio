@@ -17,7 +17,7 @@ use crate::app::{State, Win};
 use crate::piano::{self, Lane};
 use crate::playlist::{Cmd, Mark, PItem};
 use crate::{chop, chords, claw, flam, flip, levels, lfo, limit, quantize, randomize};
-use crate::piano_phrasing::{Riff, RiffChange, RiffPlace, Style};
+use crate::piano_phrasing::{Gate, Harmony, Rhythm, Riff, RiffChange, RiffPlace, Style};
 
 /// Which dialog the window shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -215,6 +215,9 @@ pub enum Act {
     GateMenu,
     GateToOnset,
     RiffStyle,
+    RiffHarmony,
+    RiffRhythm,
+    RiffGate,
     ScriptPreview,
     ScriptAdjust(u8, bool),
     ScriptNumber(u8),
@@ -1075,6 +1078,15 @@ pub fn riff_menu(set: Riff, menu: Act) -> Vec<PItem> {
     match menu {
         Act::RiffStyle => Style::ALL.into_iter().map(|style| {
             PItem::new(style.title(), cmd(RiffChange::Style(style))).mark(Mark::Radio(style == set.style))
+        }).collect(),
+        Act::RiffHarmony => Harmony::ALL.into_iter().map(|harmony| {
+            PItem::new(harmony.title(), cmd(RiffChange::Harmony(harmony))).mark(Mark::Radio(harmony == set.harmony))
+        }).collect(),
+        Act::RiffRhythm => Rhythm::ALL.into_iter().map(|rhythm| {
+            PItem::new(rhythm.title(), cmd(RiffChange::Rhythm(rhythm))).mark(Mark::Radio(rhythm == set.rhythm))
+        }).collect(),
+        Act::RiffGate => Gate::ALL.into_iter().map(|gate| {
+            PItem::new(gate.title(), cmd(RiffChange::Gate(gate))).mark(Mark::Radio(gate == set.gate))
         }).collect(),
         Act::RiffBars => [1, 2, 4, 8].into_iter().map(|n| {
             PItem::new(n.to_string(), cmd(RiffChange::Bars(n))).mark(Mark::Radio(n == set.bars))

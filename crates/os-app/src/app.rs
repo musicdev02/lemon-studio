@@ -3892,7 +3892,7 @@ impl App {
                 }
             }
             Act::Options | Act::KeyMenu | Act::ScaleMenu | Act::SnapMenu | Act::PeriodMenu | Act::TrashMenu | Act::ShapeMenu
-            | Act::TemplateMenu | Act::DurMenu | Act::GateMenu | Act::RiffStyle | Act::RiffBars | Act::RiffOctave => {
+            | Act::TemplateMenu | Act::DurMenu | Act::GateMenu | Act::RiffStyle | Act::RiffBars | Act::RiffOctave | Act::RiffHarmony | Act::RiffRhythm | Act::RiffGate => {
                 let (x, y) = self.mouse;
                 let items = match a {
                     Act::KeyMenu => dlg::key_menu(dlg::key_scale(&s.piano_dlg).0),
@@ -3906,7 +3906,7 @@ impl App {
                     Act::TemplateMenu => crate::quantize::template_menu(&s.piano_dlg.quant_tpl, &crate::quantize::folder()),
                     Act::DurMenu => crate::quantize::mode_menu(&s.piano_dlg.quant),
                     Act::GateMenu => dlg::gate_menu(&s.piano_dlg.articulation),
-                    Act::RiffStyle | Act::RiffBars | Act::RiffOctave => dlg::riff_menu(s.piano_dlg.riff, a),
+                    Act::RiffStyle | Act::RiffBars | Act::RiffOctave | Act::RiffHarmony | Act::RiffRhythm | Act::RiffGate => dlg::riff_menu(s.piano_dlg.riff, a),
                     _ => dlg::options_menu(),
                 };
                 s.playlist.popup = Some(crate::playlist::Popup { x, y, items, sub: None, scroll: [0; 2] });
@@ -17626,6 +17626,116 @@ mod tests {
         assert_eq!(draft(&app), first);
         app.undo_key(false);
         assert_eq!(piano::notes(&app.state.session), [original]);
+    }
+
+    #[test]
+    fn piano_riff_stages_shape_notes_and_native_audio_in_variable_meter() {
+        use crate::piano_dlg::{Act, LCmd, Tool as Dialog};
+        use crate::piano_phrasing::{Gate, Harmony, Rhythm, RiffChange};
+        use crate::piano_tools::NCmd;
+        use crate::playlist::Cmd;
+        use os_engine::{Engine, PlayMode, SampleLibrary, scheduled_notes};
+        use os_model::{ChannelKind, Envelope, TimeMarker};
+
+        let (mut app, mut canvas) = piano_with_note(100);
+        let pattern = app.state.pattern();
+        let channel = &mut app.state.session.project.get_mut().channels[app.state.selected_channel];
+        channel.kind = ChannelKind::Sampler;
+        channel.plugin = None;
+        channel.plugin_state = None;
+        channel.sample_path = None;
+        channel.enabled = true;
+        channel.mixer_track = 0;
+        channel.envelopes[Envelope::VOLUME] = Envelope {
+            enabled: true, delay: 100, attack: 100, hold: 100, decay: 100, sustain: 128, release: 100,
+            ..Envelope::default()
+        };
+        let ch = channel.index;
+        let data = piano::pattern_mut(&mut app.state.session);
+        let signature = |position, numerator| TimeMarker {
+            kind: TimeMarker::SIGNATURE, numerator, denominator: 8, ..TimeMarker::new(position, "Meter")
+        };
+        data.markers = vec![signature(0, 7), signature(355, 5)];
+        data.notes = vec![Note { length: 24, key: 68, ..Note::step(ch, 720) }];
+        app.state.piano.range = Some((0, 595));
+        app.state.piano.colour = 5;
+        app.mark_saved();
+        let original = piano::notes(&app.state.session)[0];
+        let original_id = original.id.0;
+        let history = app.state.session.history.done;
+        let render = |app: &App| {
+            let mut lib = SampleLibrary::new(None);
+            let mut engine = Engine::new(&app.state.session.project, &mut lib, 22050, PlayMode::Pattern(pattern));
+            let mut audio = Vec::new();
+            engine.render_ticks(595, &mut audio);
+            audio
+        };
+        let silence = render(&app);
+        assert!(silence.iter().all(|sample| sample.abs() < 1e-6));
+
+        let choose = |app: &mut App, canvas: &mut Canvas, button, command| {
+            frame(app, canvas, None);
+            let button = hit_rect(app, &button);
+            click(app, canvas, button);
+            let popup = app.state.playlist.popup.as_ref().unwrap();
+            let index = popup.items.iter().position(|item| item.cmd == command).unwrap();
+            let rect = hit_rect(app, &Action::PlPopup(index));
+            click(app, canvas, rect);
+        };
+        let open = |app: &mut App, canvas: &mut Canvas| choose(
+            app, canvas, Action::PianoToolsMenu, Cmd::Piano(NCmd::Dialog(Dialog::Riff)),
+        );
+        let stage = |app: &mut App, canvas: &mut Canvas, control, stage| {
+            choose(app, canvas, Action::PianoDlg(control), Cmd::Piano(NCmd::RiffChange(stage)));
+        };
+        open(&mut app, &mut canvas);
+        choose(&mut app, &mut canvas, Action::PianoDlg(Act::KeyMenu), Cmd::Limit(LCmd::Key(2)));
+        let scale = crate::chords::ENTRIES.iter().position(|e| e.name == "Dorian").expect("Dorian scale") + 1;
+        choose(&mut app, &mut canvas, Action::PianoDlg(Act::ScaleMenu), Cmd::Limit(LCmd::Scale(scale)));
+        stage(&mut app, &mut canvas, Act::RiffBars, RiffChange::Bars(4));
+        stage(&mut app, &mut canvas, Act::RiffHarmony, RiffChange::Harmony(Harmony::Tonic));
+        stage(&mut app, &mut canvas, Act::RiffRhythm, RiffChange::Rhythm(Rhythm::Even));
+        let natural_audio = render(&app);
+        stage(&mut app, &mut canvas, Act::RiffGate, RiffChange::Gate(Gate::Short));
+
+        let riff = |app: &App| piano::notes(&app.state.session).iter().copied().filter(|note| note.position < 595).collect::<Vec<_>>();
+        let first = riff(&app);
+        let ticks = [0, 42, 105, 168, 210, 273, 336, 338, 341, 345, 347, 351, 355, 385, 430, 475, 505, 550];
+        assert_eq!(first.iter().map(|note| note.position).collect::<Vec<_>>(), ticks);
+        assert_eq!(first[0].length, 16);
+        let classes = crate::chords::classes(scale, 2);
+        assert!(first.iter().all(|note| classes[usize::from(note.key % 12)] && note.colour() == 5));
+        for index in [0, 6, 12] {
+            assert_eq!(first[index].key % 12, 2, "each block starts on the tonic");
+        }
+        let span = [336, 355, 595];
+        assert!(first.iter().enumerate().all(|(i, note)| note.position + note.length <= span[i / 6]));
+        let scheduled = scheduled_notes(&app.state.session.project, PlayMode::Pattern(pattern));
+        let scheduled = scheduled.iter().filter(|n| n.0 < 595).map(|&(tick, length, _, key, velocity)| (tick, length, key, velocity)).collect::<Vec<_>>();
+        let expected = first.iter().map(|n| (u64::from(n.position), u64::from(n.length), n.key, n.velocity)).collect::<Vec<_>>();
+        assert_eq!(scheduled, expected);
+        let draft_audio = render(&app);
+        assert!(draft_audio.iter().any(|sample| sample.abs() > 1e-3));
+        assert!(draft_audio != natural_audio, "gate settings change native rendered audio");
+        assert_eq!(app.state.session.history.done, history);
+        assert!(!app.unsaved());
+
+        app.act(Action::PianoDlg(Act::RiffSeed(true)));
+        assert_ne!(riff(&app), first);
+        app.act(Action::PianoDlg(Act::RiffSeed(false)));
+        assert_eq!(riff(&app), first);
+        assert!(render(&app) == draft_audio, "the same riff renders the same waveform");
+        frame(&mut app, &mut canvas, None);
+        let accept = hit_rect(&app, &Action::PianoDlg(Act::Accept));
+        click(&mut app, &mut canvas, accept);
+        assert_eq!(riff(&app), first);
+        assert!(render(&app) == draft_audio, "the same riff renders the same waveform");
+        assert_eq!(piano::notes(&app.state.session).last().unwrap().id.0, original_id);
+        assert_eq!(app.state.session.history.done, history + 1);
+        app.undo_key(false);
+        assert_eq!(piano::notes(&app.state.session), [original]);
+        assert_eq!(piano::notes(&app.state.session)[0].id.0, original_id);
+        assert!(render(&app) == silence, "Undo restores the original waveform");
     }
 
     #[test]

@@ -67,6 +67,88 @@ impl Style {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Harmony {
+    Progression,
+    Tonic,
+    Turnaround,
+}
+
+impl Harmony {
+    pub const ALL: [Self; 3] = [Self::Progression, Self::Tonic, Self::Turnaround];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Progression => "Home progression",
+            Self::Tonic => "Tonic pedal",
+            Self::Turnaround => "Turnaround",
+        }
+    }
+
+    fn degree(self, bar: u8) -> usize {
+        let steps = match self {
+            Self::Progression => [0, 3, 4, 0],
+            Self::Tonic => [0, 0, 0, 0],
+            Self::Turnaround => [0, 5, 3, 4],
+        };
+        steps[usize::from(bar % 4)]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rhythm {
+    Motif,
+    Even,
+    Anticipated,
+}
+
+impl Rhythm {
+    pub const ALL: [Self; 3] = [Self::Motif, Self::Even, Self::Anticipated];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Motif => "Motif accents",
+            Self::Even => "Even spacing",
+            Self::Anticipated => "Ahead of the beat",
+        }
+    }
+
+    fn slot(self, original: u32, index: usize, notes: usize) -> u32 {
+        match self {
+            Self::Motif => original,
+            Self::Even => (16 * index / notes) as u32,
+            Self::Anticipated => original.saturating_sub((index % 2) as u32),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gate {
+    Short,
+    Natural,
+    Connected,
+}
+
+impl Gate {
+    pub const ALL: [Self; 3] = [Self::Short, Self::Natural, Self::Connected];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Short => "Short (40%)",
+            Self::Natural => "Natural (75%)",
+            Self::Connected => "Connected (100%)",
+        }
+    }
+
+    fn percent(self) -> u64 {
+        match self {
+            Self::Short => 40,
+            Self::Natural => 75,
+            Self::Connected => 100,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Riff {
     pub root: u8,
@@ -74,12 +156,18 @@ pub struct Riff {
     pub bars: u8,
     pub octave: u8,
     pub style: Style,
+    pub harmony: Harmony,
+    pub rhythm: Rhythm,
+    pub gate: Gate,
     pub seed: u32,
 }
 
 impl Default for Riff {
     fn default() -> Self {
-        Self { root: 0, scale: chords::FIRST_SCALE, bars: 2, octave: 5, style: Style::Melody, seed: 1 }
+        Self {
+            root: 0, scale: chords::FIRST_SCALE, bars: 2, octave: 5, style: Style::Melody, seed: 1,
+            harmony: Harmony::Progression, rhythm: Rhythm::Motif, gate: Gate::Natural,
+        }
     }
 }
 
@@ -88,6 +176,9 @@ pub enum RiffChange {
     Bars(u8),
     Octave(u8),
     Style(Style),
+    Harmony(Harmony),
+    Rhythm(Rhythm),
+    Gate(Gate),
 }
 
 impl Riff {
@@ -96,6 +187,9 @@ impl Riff {
             RiffChange::Bars(n) => self.bars = n.clamp(1, 8),
             RiffChange::Octave(n) => self.octave = n.min(9),
             RiffChange::Style(s) => self.style = s,
+            RiffChange::Harmony(harmony) => self.harmony = harmony,
+            RiffChange::Rhythm(rhythm) => self.rhythm = rhythm,
+            RiffChange::Gate(gate) => self.gate = gate,
         }
     }
 }
@@ -126,7 +220,10 @@ impl RiffPlace {
         let key = i32::from(set.root % 12);
         let classes = chords::classes(set.scale, set.root);
         let pitches: Vec<i32> = (0..12).filter(|&offset| classes[((key + offset) % 12) as usize]).collect();
-        let motif = set.style.motif();
+        let source = set.style.motif();
+        let motif: Vec<_> = source.iter().enumerate()
+            .map(|(i, &(slot, degree))| (set.rhythm.slot(slot, i, source.len()), degree))
+            .collect();
         let mut rng = (u64::from(set.seed) << 32) | 1;
         let regs = project.pattern_bars(self.pattern);
         let mut start = self.start;
@@ -137,7 +234,7 @@ impl RiffPlace {
             }
             let reg = regs.partition_point(|r| r.0 <= start).saturating_sub(1);
             let size = regs[reg].1.min(regs.get(reg + 1).map_or(u32::MAX, |r| r.0 - start));
-            let chord = [0, 3, 4, 0][usize::from(bar % 4)];
+            let chord = set.harmony.degree(bar);
             let at = |slot: u32| start.saturating_add((u64::from(slot) * u64::from(size) / 16) as u32);
             let end = at(16).min(self.cap);
             for (i, &(slot, degree)) in motif.iter().enumerate() {
@@ -151,7 +248,8 @@ impl RiffPlace {
                 let extra_octaves = ((raw_key - piano::TOP_KEY).max(0) + 11) / 12;
                 let pitch = raw_key - 12 * extra_octaves;
                 let next = at(motif.get(i + 1).map_or(16, |m| m.0)).min(end);
-                let length = ((next.saturating_sub(tick) * 3 / 4).max(1)).min(end - tick);
+                let gap = u64::from(next.saturating_sub(tick));
+                let length = (gap * set.gate.percent() / 100).max(1).min(u64::from(end - tick)) as u32;
                 let velocity = if slot % 4 == 0 { 104 } else { 87 } + (variation % 12) as u8;
                 let mut note = Note { length, key: pitch as u16, velocity, ..Note::step(self.channel, tick) };
                 note.set_colour(colour);
