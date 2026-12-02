@@ -4997,9 +4997,7 @@ impl App {
             Some(Ok(crate::slicer::LoadedLoop { state, slices, notes })) => {
                 crate::control_ui::settle_ids(&mut self.state);
                 let owner = self.state.session.project.channels[row].id.0;
-                let mut commands = vec![crate::control::command::Command::SetPluginState { owner, state }];
-                commands.extend(crate::slicer_ui::auto_dump_on_drop(&self.state.session, owner, &notes));
-                match crate::control_ui::command(&mut self.state, crate::control::command::PLUGIN_STATE, None, commands) {
+                match crate::slicer_ui::apply_dropped_loop(&mut self.state, owner, state, &notes) {
                     Ok(_) => {
                         self.state.session.plugin_edited = true;
                         format!("{stem} loaded in {} ({slices} slices)", crate::slicer::LEMON_SLICER)

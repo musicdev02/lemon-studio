@@ -13,8 +13,23 @@ use crate::slicer::*;
 
 use crate::control::command::{Command, NoteIn};
 
+/// Loads the loop and changes its pattern together, creating the selected pattern when it is still empty.
+pub fn apply_dropped_loop(state: &mut crate::app::State, owner: u32, plugin: Vec<u8>, notes: &[os_hostlink::NoteOut]) -> Result<(), String> {
+    const NAME: &str = crate::control::command::PLUGIN_STATE;
+    let mut commands = vec![Command::SetPluginState { owner, state: plugin }];
+    if let Some(dump) = auto_dump_on_drop(&state.session, owner, notes) {
+        commands.push(dump);
+    } else if !notes.is_empty() {
+        commands.push(Command::AddPattern { name: None, color: None, number: Some(state.session.pattern()) });
+        return crate::control_ui::command_then(state, NAME, commands, |state, _| {
+            auto_dump_on_drop(&state.session, owner, notes).into_iter().collect()
+        }).map(|_| ());
+    }
+    crate::control_ui::command(state, NAME, None, commands).map(|_| ())
+}
+
 /// Sends a newly dropped loop's Auto dump to the current pattern as part of the load's undo step.
-pub fn auto_dump_on_drop(session: &crate::session::Session, owner: u32, notes: &[os_hostlink::NoteOut]) -> Option<Command> {
+fn auto_dump_on_drop(session: &crate::session::Session, owner: u32, notes: &[os_hostlink::NoteOut]) -> Option<Command> {
     if notes.is_empty() {
         return None;
     }
@@ -239,6 +254,17 @@ mod tests {
         assert_eq!(loaded(&a).path(), dropped.to_string_lossy(), "the loop stays");
         assert!(a.state.message.as_deref().is_some_and(|m| m.starts_with("Lemon Slicer: ")), "{:?}", a.state.message);
         assert!(!a.loop_to_slicer(0, &dropped.to_string_lossy()), "row 0 hosts no Lemon Slicer");
+
+        a.state.session.set_pattern(4);
+        assert!(a.state.session.project.pattern(4).is_none());
+        assert!(a.loop_to_slicer(row, &first.to_string_lossy()));
+        a.host_commands();
+        assert_eq!(notes(&a).len(), 2);
+        crate::history_ui::undo(&mut a.state);
+        a.host_commands();
+        assert!(a.state.session.project.pattern(4).is_none());
+        assert_eq!(loaded(&a).path(), dropped.to_string_lossy());
+
         for p in [first, dropped, bad] {
             let _ = std::fs::remove_file(p);
         }
