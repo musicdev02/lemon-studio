@@ -240,9 +240,9 @@ impl Plugin for LemonSlicer {
         if let Ok(mut q) = self.shared.previews.try_lock() {
             for (key, vel, on) in q.drain(..) {
                 if on {
-                    self.engine.note_on(kit.as_deref(), key, vel, None);
+                    self.engine.note_on(kit.as_deref(), None, key, vel, None);
                 } else {
-                    self.engine.note_off(key, None, &blk);
+                    self.engine.note_off(None, key, None, &blk);
                 }
             }
         }
@@ -263,11 +263,12 @@ impl Plugin for LemonSlicer {
                 at = t;
             }
             match ev {
-                NoteEvent::NoteOn { note, velocity, voice_id, .. } => self.engine.note_on(kit.as_deref(), note, velocity, voice_id),
-                NoteEvent::NoteOff { note, voice_id, .. } => self.engine.note_off(note, voice_id, &blk),
-                NoteEvent::PolyTuning { note, voice_id, tuning, .. } => self.engine.tune(note, voice_id, f64::from(tuning)),
-                NoteEvent::PolyPan { note, voice_id, pan, .. } => self.engine.pan(note, voice_id, pan),
-                NoteEvent::Choke { .. } | NoteEvent::MidiCC { cc: 120 | 123, .. } => self.engine.all_off(),
+                NoteEvent::NoteOn { channel, note, velocity, voice_id, .. } => self.engine.note_on(kit.as_deref(), Some(channel), note, velocity, voice_id),
+                NoteEvent::NoteOff { channel, note, voice_id, .. } => self.engine.note_off(Some(channel), note, voice_id, &blk),
+                NoteEvent::PolyTuning { channel, note, voice_id, tuning, .. } => self.engine.tune(channel, note, voice_id, f64::from(tuning)),
+                NoteEvent::PolyPan { channel, note, voice_id, pan, .. } => self.engine.pan(channel, note, voice_id, pan),
+                NoteEvent::Choke { channel, note, voice_id, .. } => self.engine.choke(channel, note, voice_id),
+                NoteEvent::MidiCC { cc: 120 | 123, .. } => self.engine.all_off(),
                 _ => {}
             }
         }
@@ -277,8 +278,8 @@ impl Plugin for LemonSlicer {
         }
         // Voice ends go back to the host, at the end of the block (spec: audio/voices.md §4).
         let last = (len as u32).saturating_sub(1);
-        for (note, voice_id) in self.engine.take_ended() {
-            ctx.send_event(NoteEvent::VoiceTerminated { timing: last, voice_id, channel: 0, note });
+        for (channel, note, voice_id) in self.engine.take_ended() {
+            ctx.send_event(NoteEvent::VoiceTerminated { timing: last, voice_id, channel, note });
         }
         if self.engine.has_voices() { ProcessStatus::KeepAlive } else { ProcessStatus::Normal }
     }
@@ -358,7 +359,7 @@ pub(crate) mod tests {
         let kit = sh.kit.lock().unwrap().clone().unwrap();
         assert_eq!(kit.keys[63], Some(3));
         let mut e = dsp::Engine::new(44100.0);
-        e.note_on(Some(&kit), 61, 1.0, None);
+        e.note_on(Some(&kit), Some(0), 61, 1.0, None);
         let (mut l, mut r) = (vec![0.0; 300], vec![0.0; 300]);
         e.render(Some(&kit), &mut l, &mut r, &dsp::Block::default());
         assert!(l.iter().any(|v| v.abs() > 0.3));

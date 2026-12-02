@@ -235,6 +235,43 @@ mod tests {
     }
 
     #[test]
+    fn hosted_slicer_chokes_only_the_addressed_voice_at_its_offset() {
+        let settings = crate::settings_file::SettingsStore::memory();
+        let path = loop_file("addressed-choke");
+        let mut plugins = Plugins::builtins();
+        plugins.set_rate(44100);
+        let index = plugins.index_of(LEMON_SLICER).unwrap();
+        plugins.create_with(1, index, Some(&plugin_state(&settings, &state_for(&path)))).unwrap();
+
+        let (single, cut) = {
+            let mut instrument = plugins.hosted[&1].plugin.lock().unwrap();
+            let render = |instrument: &mut dyn os_engine::Instrument| {
+                let (mut left, mut right) = ([0.0; 256], [0.0; 256]);
+                instrument.process(44100, &mut left, &mut right);
+                left
+            };
+            instrument.scheduled_note_start(5, 61, 0.5, 0.0, Default::default(), 10);
+            let single = render(&mut *instrument);
+            instrument.reset();
+
+            for id in [20, 21] {
+                instrument.scheduled_note_start(5, 61, 0.5, 0.0, Default::default(), id);
+            }
+            instrument.voice_choke(37, 61, 20);
+            (single, render(&mut *instrument))
+        };
+        drop(plugins);
+        crate::plugins::sweep_retired();
+        std::fs::remove_file(path).unwrap();
+        eprintln!("Slicer single / gated around sample 37: {:?} / {:?}", &single[35..40], &cut[35..40]);
+        assert!(single[5..37].iter().any(|sample| sample.abs() > 0.05));
+        assert!(single[37..].iter().any(|sample| sample.abs() > 0.05));
+        assert_eq!(&cut[..5], &[0.0; 5]);
+        assert!(cut[5..37].iter().zip(&single[5..37]).all(|(played, one)| (*played - 2.0 * one).abs() < 1e-6));
+        assert!(cut[37..].iter().zip(&single[37..]).all(|(played, one)| (*played - one).abs() < 1e-6));
+    }
+
+    #[test]
     fn reopened_slicer_plays_the_last_frame_before_each_imported_marker() {
         use crate::{project_io, session::Session};
         use lemon_slicer::state::{H_DECAY, T_AUTO_FIT, T_DECLICK};

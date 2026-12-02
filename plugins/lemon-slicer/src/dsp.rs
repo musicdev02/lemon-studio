@@ -215,6 +215,8 @@ impl Grains {
 
 #[derive(Clone, Debug)]
 struct Voice {
+    /// Editor previews have no host address.
+    channel: Option<u8>,
     key: u8,
     id: Option<i32>,
     slice: usize,
@@ -229,11 +231,24 @@ struct Voice {
     age: u64,
 }
 
+impl Voice {
+    fn matches(&self, channel: Option<u8>, key: u8, id: Option<i32>) -> bool {
+        // NIH-plug represents CLAP's channel/key wildcard (-1) as u8::MAX.
+        (self.channel == channel || (channel == Some(u8::MAX) && self.channel.is_some()))
+            && (key == u8::MAX || self.key == key)
+            && (id.is_none() || self.id == id)
+    }
+
+    fn host_address(&self) -> Option<(u8, u8, Option<i32>)> {
+        self.channel.map(|channel| (channel, self.key, self.id))
+    }
+}
+
 pub struct Engine {
     rate: f32,
     voices: Vec<Voice>,
     clock: u64,
-    ended: Vec<(u8, Option<i32>)>,
+    ended: Vec<(u8, u8, Option<i32>)>,
 }
 
 impl Engine {
@@ -257,54 +272,66 @@ impl Engine {
         self.voices.iter().filter(|v| v.release.is_none()).map(|v| v.key)
     }
 
-    /// Voices that ended since the last call (key, host voice id).
-    pub fn take_ended(&mut self) -> Vec<(u8, Option<i32>)> {
+    /// Hosted voices that ended since the last call (MIDI channel, key, host voice id).
+    pub fn take_ended(&mut self) -> Vec<(u8, u8, Option<i32>)> {
         std::mem::take(&mut self.ended)
     }
 
     /// Starts a voice for `key`; keys without a slice are silent.
-    pub fn note_on(&mut self, kit: Option<&Kit>, key: u8, velocity: f32, id: Option<i32>) {
+    pub fn note_on(&mut self, kit: Option<&Kit>, channel: Option<u8>, key: u8, velocity: f32, id: Option<i32>) {
         let Some(slice) = kit.and_then(|k| k.keys.get(usize::from(key)).copied().flatten()) else { return };
         if self.voices.len() >= VOICES
             && let Some(i) = (0..self.voices.len()).min_by_key(|&i| self.voices[i].age)
         {
             let v = self.voices.remove(i);
-            self.ended.push((v.key, v.id));
+            self.ended.extend(v.host_address());
         }
         self.clock += 1;
-        self.voices.push(Voice { key, id, slice: usize::from(slice), pos: 0.0, grains: None, gain: velocity.clamp(0.0, 1.0), tuning: 0.0, pan: 0.0, release: None, age: self.clock });
+        self.voices.push(Voice { channel, key, id, slice: usize::from(slice), pos: 0.0, grains: None, gain: velocity.clamp(0.0, 1.0), tuning: 0.0, pan: 0.0, release: None, age: self.clock });
     }
 
     /// The note ends: its voices fade out.
-    pub fn note_off(&mut self, key: u8, id: Option<i32>, b: &Block) {
+    pub fn note_off(&mut self, channel: Option<u8>, key: u8, id: Option<i32>, b: &Block) {
         let n = ((RELEASE_S + if b.declick { DECLICK_S } else { 0.0 }) * f64::from(self.rate)).round().max(1.0) as u32;
         for v in &mut self.voices {
-            if v.key == key && v.release.is_none() && (id.is_none() || v.id.is_none() || v.id == id) {
+            if v.release.is_none() && v.matches(channel, key, id) {
                 v.release = Some((n, n));
             }
         }
     }
 
-    pub fn tune(&mut self, key: u8, id: Option<i32>, semitones: f64) {
+    pub fn tune(&mut self, channel: u8, key: u8, id: Option<i32>, semitones: f64) {
         for voice in &mut self.voices {
-            if voice.key == key && (id.is_none() || voice.id == id) {
+            if voice.matches(Some(channel), key, id) {
                 voice.tuning = if semitones.is_finite() { semitones.clamp(-48.0, 48.0) } else { 0.0 };
             }
         }
     }
 
-    pub fn pan(&mut self, key: u8, id: Option<i32>, pan: f32) {
+    pub fn pan(&mut self, channel: u8, key: u8, id: Option<i32>, pan: f32) {
         for voice in &mut self.voices {
-            if voice.key == key && (id.is_none() || voice.id == id) {
+            if voice.matches(Some(channel), key, id) {
                 voice.pan = if pan.is_finite() { pan.clamp(-1.0, 1.0) } else { 0.0 };
             }
         }
     }
 
+    /// Cut the addressed host voices immediately.
+    pub fn choke(&mut self, channel: u8, key: u8, id: Option<i32>) {
+        self.voices.retain(|voice| {
+            if voice.matches(Some(channel), key, id) {
+                self.ended.extend(voice.host_address());
+                false
+            } else {
+                true
+            }
+        });
+    }
+
     /// Every voice stops at once.
     pub fn all_off(&mut self) {
         for v in self.voices.drain(..) {
-            self.ended.push((v.key, v.id));
+            self.ended.extend(v.host_address());
         }
     }
 
@@ -374,7 +401,7 @@ impl Engine {
             let len = kit.spans.get(v.slice).map_or(0.0, |sp| ((if b.to_end { frames } else { sp.next }).saturating_sub(sp.start)) as f64);
             let done = v.pos >= len || v.release.is_some_and(|(n, _)| n == 0);
             if done {
-                ended.push((v.key, v.id));
+                ended.extend(v.host_address());
             }
             !done
         });
@@ -411,15 +438,15 @@ mod tests {
         let k = kit();
         assert_eq!((k.keys[60], k.keys[61], k.keys[62], k.keys[63]), (Some(0), Some(1), Some(2), None));
         let mut e = Engine::new(1000.0);
-        e.note_on(Some(&k), 61, 1.0, None);
+        e.note_on(Some(&k), Some(0), 61, 1.0, None);
         let out = play(&mut e, &k, 250, &plain());
         assert!((out[0] - 0.1).abs() < 1e-6 && (out[10] - 0.11).abs() < 1e-6);
         // The frame before the next marker still belongs to this slice.
         assert_eq!((out[199], out[200]), (0.299, 0.0));
         assert!(!e.has_voices());
-        assert_eq!(e.take_ended(), vec![(61, None)]);
+        assert_eq!(e.take_ended(), vec![(0, 61, None)]);
         // Keys without a slice are silent.
-        e.note_on(Some(&k), 63, 1.0, None);
+        e.note_on(Some(&k), Some(0), 63, 1.0, None);
         assert!(!e.has_voices());
     }
 
@@ -427,11 +454,11 @@ mod tests {
     fn reversed_slices_play_backwards_and_pitch_changes_the_read_rate() {
         let k = kit();
         let mut e = Engine::new(1000.0);
-        e.note_on(Some(&k), 62, 0.5, None);
+        e.note_on(Some(&k), Some(0), 62, 0.5, None);
         let out = play(&mut e, &k, 4, &plain());
         assert!((out[0] - 0.5 * 0.999).abs() < 1e-6 && (out[1] - 0.5 * 0.998).abs() < 1e-6, "{out:?}");
         let mut e = Engine::new(1000.0);
-        e.note_on(Some(&k), 60, 1.0, None);
+        e.note_on(Some(&k), Some(0), 60, 1.0, None);
         let out = play(&mut e, &k, 4, &Block { cents: 1200.0, ..plain() });
         assert!((out[1] - 0.002).abs() < 1e-6 && (out[2] - 0.004).abs() < 1e-6, "an octave up reads two frames a sample");
     }
@@ -444,38 +471,63 @@ mod tests {
         let kit = Kit::new(Arc::new(Sample { rate: 1000, right: left.clone(), left }), &state);
 
         let mut e = Engine::new(2000.0);
-        e.note_on(Some(&kit), 60, 1.0, Some(7));
+        e.note_on(Some(&kit), Some(0), 60, 1.0, Some(7));
         assert_eq!(play(&mut e, &kit, 3, &plain()), [0.75, 0.5, 0.25]);
         assert!(e.take_ended().is_empty());
         assert_eq!(play(&mut e, &kit, 2, &plain()), [0.25, 0.0]);
-        assert_eq!(e.take_ended(), [(60, Some(7))]);
+        assert_eq!(e.take_ended(), [(0, 60, Some(7))]);
 
         e.set_rate(1000.0);
-        e.note_on(Some(&kit), 61, 1.0, Some(8));
+        e.note_on(Some(&kit), Some(0), 61, 1.0, Some(8));
         assert_eq!(play(&mut e, &kit, 1, &plain()), [0.625]);
-        assert_eq!(e.take_ended(), [(61, Some(8))]);
+        assert_eq!(e.take_ended(), [(0, 61, Some(8))]);
 
-        e.note_on(Some(&kit), 61, 1.0, Some(9));
+        e.note_on(Some(&kit), Some(0), 61, 1.0, Some(9));
         let to_end = Block { to_end: true, ..plain() };
         assert_eq!(play(&mut e, &kit, 3, &to_end), [0.625, 0.5, 0.0]);
-        assert_eq!(e.take_ended(), [(61, Some(9))]);
+        assert_eq!(e.take_ended(), [(0, 61, Some(9))]);
+    }
+
+    #[test]
+    fn addressed_gates_keep_other_channels_and_editor_previews() {
+        let k = kit();
+        let mut e = Engine::new(1000.0);
+        e.note_on(Some(&k), Some(1), 61, 1.0, Some(7));
+        e.note_on(Some(&k), Some(2), 61, 1.0, Some(7));
+        e.note_on(Some(&k), None, 61, 1.0, None);
+
+        e.choke(1, 61, Some(7));
+        assert_eq!(e.take_ended(), [(1, 61, Some(7))]);
+        assert_eq!(e.sounding().count(), 2);
+        e.note_off(Some(2), 61, Some(7), &plain());
+        assert_eq!(e.sounding().count(), 1);
+        assert!(play(&mut e, &k, 6, &plain())[5] > 0.1, "preview still plays after the host release");
+        assert_eq!(e.take_ended(), [(2, 61, Some(7))]);
+
+        e.note_on(Some(&k), Some(3), 62, 1.0, None);
+        e.choke(u8::MAX, u8::MAX, None);
+        assert_eq!(e.take_ended(), [(3, 62, None)]);
+        assert_eq!(e.sounding().collect::<Vec<_>>(), [61]);
+        assert!(play(&mut e, &k, 200, &plain()).iter().any(|v| *v > 0.1));
+        assert!(!e.has_voices());
+        assert!(e.take_ended().is_empty(), "editor previews never report host note ends");
     }
 
     #[test]
     fn fades_and_note_ends() {
         let k = kit();
         let mut e = Engine::new(1000.0);
-        e.note_on(Some(&k), 61, 1.0, None);
+        e.note_on(Some(&k), Some(0), 61, 1.0, None);
         // Attack 10 ms: half way up after 5 frames.
         let out = play(&mut e, &k, 6, &Block { attack_ms: 10.0, ..plain() });
         assert!((out[5] - 0.105 * 0.5).abs() < 1e-6, "{}", out[5]);
         // The note ends: 5 ms (5 samples at 1 kHz) to silence.
-        e.note_off(61, None, &plain());
+        e.note_off(Some(0), 61, None, &plain());
         let out = play(&mut e, &k, 8, &plain());
         assert!(out[0] > 0.0 && out[5] == 0.0, "{out:?}");
         assert!(!e.has_voices());
         // PLAY TO END: slice 0 plays on past 100.
-        e.note_on(Some(&k), 60, 1.0, None);
+        e.note_on(Some(&k), Some(0), 60, 1.0, None);
         let out = play(&mut e, &k, 400, &Block { to_end: true, ..plain() });
         assert!(out[350] > 0.34);
     }
@@ -495,11 +547,11 @@ mod tests {
             (Block { fit_tempo: Some(180.0), cents: 1200.0, ..plain() }, 32000, 880),
         ] {
             let mut e = Engine::new(rate as f32);
-            e.note_on(Some(&kit), 60, 1.0, Some(42));
+            e.note_on(Some(&kit), Some(0), 60, 1.0, Some(42));
             let l = play(&mut e, &kit, end + 10, &b);
             assert!(l[end - 40..end - 4].iter().any(|x| x.abs() > 0.4));
             assert!(l[end..].iter().all(|&x| x == 0.0));
-            assert_eq!(e.take_ended(), [(60, Some(42))]);
+            assert_eq!(e.take_ended(), [(0, 60, Some(42))]);
             let period_count = l[4800..14400].windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count() as i32;
             assert!((period_count * 5 - frequency).abs() < 20, "{period_count} crossings");
         }
@@ -510,7 +562,7 @@ mod tests {
         let k = kit();
         let mut e = Engine::new(1000.0);
         for _ in 0..VOICES + 1 {
-            e.note_on(Some(&k), 60, 1.0, None);
+            e.note_on(Some(&k), Some(0), 60, 1.0, None);
         }
         assert_eq!(e.voices.len(), VOICES);
         assert_eq!(e.take_ended().len(), 1);
