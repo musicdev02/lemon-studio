@@ -664,7 +664,7 @@ pub enum Command {
 }
 
 /// A note as commands give it. Keys are MIDI numbers (60 = C5); velocity 0..=128 (100 by default), pan 0..=128 (64
-/// = centre), fine pitch 0..=240 (120 = none), release, mod X and Y 0..=128, repeat 0..=14 (0 = off), colour group
+/// = centre), fine pitch 0..=240 (120 = none), release 0..=128, mod X and Y 0..=255, repeat 0..=14 (0 = off), colour group
 /// 0..=15. In `set_notes`, a note named by the id of a note the pattern holds keeps that note's values for what is not
 /// given.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3623,8 +3623,8 @@ fn notes_of(p: &Project, notes: &[NoteIn], held: &[Note]) -> Result<Vec<Note>, E
             x.pan = keep(n.pan.map(|v| v.min(128)), x.pan, 64);
             x.fine_pitch = keep(check("fine pitch", n.fine_pitch, 240)?, x.fine_pitch, x.fine_pitch);
             x.release = keep(check("release", n.release, 128)?, x.release, x.release);
-            x.mod_x = keep(check("mod X", n.mod_x, 128)?, x.mod_x, x.mod_x);
-            x.mod_y = keep(check("mod Y", n.mod_y, 128)?, x.mod_y, x.mod_y);
+            x.mod_x = n.mod_x.unwrap_or(x.mod_x);
+            x.mod_y = n.mod_y.unwrap_or(x.mod_y);
             x.repeat = keep(check("repeat", n.repeat, 14)?, x.repeat, x.repeat);
             if let Some([flags, group, unk14]) = n.raw {
                 (x.flags, x.group, x.unk14) = (flags, group as u8, unk14);

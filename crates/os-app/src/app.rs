@@ -1037,7 +1037,7 @@ pub enum Drag {
     RackDots { x0: f32, p0: u32 },
     RackLen { y0: f32, v0: u32 },
     RackLoopLen { row: usize, y0: f32, v0: i32 },
-    RackGraph,
+    RackGraph { row: usize, pattern: u16, tab: crate::rack::Tab, last: Option<(u32, f32)> },
     /// A dialog's caption (offset of the mouse from its top-left), the file list's scroll bar (`ratio` = list pixels
     /// per pixel moved), spec: ui/dialogs.md.
     Dialog { dx: f32, dy: f32 },
@@ -5959,7 +5959,7 @@ impl App {
                     self.hint = Cow::Owned(hint);
                     self.invalidate();
                 }
-                Drag::RackGraph => self.rack_graph_at((x, y)),
+                Drag::RackGraph { .. } => self.rack_graph_at((x, y)),
                 Drag::Dialog { dx, dy } => self.dialog_drag(x - dx, y - dy),
                 Drag::DialogBar { y0, s0, ratio } => self.dialog_scroll(s0 + (y - y0) * ratio),
                 Drag::PatternBox { y0, p0 } => {
@@ -9245,14 +9245,35 @@ impl App {
         }
     }
 
-    /// Graph editor click / drag at a screen point (spec: ui/channel-rack.md §14).
+    fn rack_graph_press(&mut self) {
+        crate::control_ui::settle_ids(&mut self.state);
+        self.state.session.history.end_run_of(crate::history::Run::Graph);
+        self.drag = Some(Drag::RackGraph {
+            row: self.state.selected_channel,
+            pattern: self.state.pattern(),
+            tab: self.state.rack.graph_tab,
+            last: None,
+        });
+        self.rack_graph_at(self.mouse);
+    }
+
+    /// A graph stroke belongs to the channel, pattern and tab that were showing on its press.
     fn rack_graph_at(&mut self, (x, y): (f32, f32)) {
-        let Some(b) = views::rack::graph_bars(&self.state) else { return };
-        let Some(k) = views::rack::step_at(&self.state, x) else { return };
-        let v = ((b.bottom() - y) / b.h).clamp(0.0, 1.0);
-        if let Some(t) = crate::rack::graph_set(&mut self.state, k, v) {
-            self.hint = Cow::Owned(t);
+        let Some(Drag::RackGraph { row, pattern, tab, last }) = self.drag else { return };
+        if (row, pattern, tab) != (self.state.selected_channel, self.state.pattern(), self.state.rack.graph_tab) {
+            self.state.session.history.end_run_of(crate::history::Run::Graph);
+            self.drag = None;
+            return;
         }
+        let Some(bars) = views::rack::graph_bars(&self.state) else { return };
+        let x = x.clamp(bars.x + 2.0, bars.right() - 2.0);
+        let Some(step) = views::rack::step_at(&self.state, x) else { return };
+        let value = ((bars.bottom() - y) / bars.h).clamp(0.0, 1.0);
+        let point = (step, value);
+        if let Some(text) = crate::rack::graph_set(&mut self.state, last.unwrap_or(point), point) {
+            self.hint = Cow::Owned(text);
+        }
+        self.drag = Some(Drag::RackGraph { row, pattern, tab, last: Some(point) });
         self.invalidate();
     }
 
@@ -9331,11 +9352,7 @@ impl App {
                 self.state.session.history.end_run_of(crate::history::Run::Loop(i));
                 self.drag = Some(Drag::RackLoopLen { row: i, y0: mouse.1, v0: rk::loop_box_value(&self.state.session, i) });
             }
-            Action::RackGraphArea => {
-                crate::rack::graph_step(&mut self.state);
-                self.rack_graph_at(mouse);
-                self.drag = Some(Drag::RackGraph);
-            }
+            Action::RackGraphArea => self.rack_graph_press(),
             Action::RackGraphTab(i) => self.state.rack.graph_tab = rk::Tab::ALL[i.min(rk::Tab::ALL.len() - 1)],
             Action::RackFill(h) => rk::fill_hit(&mut self.state, h),
             _ => return false,
@@ -9370,9 +9387,7 @@ impl App {
                 return true;
             }
             Action::RackGraphArea => {
-                crate::rack::graph_step(&mut self.state);
-                self.rack_graph_at((x, y));
-                self.drag = Some(Drag::RackGraph);
+                self.rack_graph_press();
                 return true;
             }
             _ => return false,
@@ -13209,6 +13224,52 @@ mod tests {
         app.mouse_down();
         app.mouse_up();
         assert_eq!((app.state.session.history.done(), vel(&app)), (steps, before), "a press in a pattern without steps changes nothing");
+    }
+
+    #[test]
+    fn rack_graph_keeps_full_modulation_values_through_undo_and_redo() {
+        let mut app = App::new(None);
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        app.state.raise(Win::ChannelRack);
+        app.state.rack.graph_open = true;
+        app.state.rack.graph_tab = crate::rack::Tab::X;
+        app.state.selected_channel = 0;
+        let ch = app.state.session.project.channels[0].index;
+        let n = app.state.pattern().max(1);
+        let step = crate::edit::rack::per_step(&app.state.session);
+        let notes = (0..3).map(|i| Note { mod_y: 220, ..Note::step(ch, i * step) }).collect();
+        crate::edit::patterns::pat_mut(&mut app.state.session, n).notes = notes;
+        frame(&mut app, &mut c, None);
+        let bars = hit_rect(&app, &Action::RackGraphArea);
+        let x = |i| hit_rect(&app, &Action::Step(0, i)).cx();
+        let (first, third) = (x(0), x(2));
+        let levels = |app: &App| app.state.session.project.pattern(n).unwrap().notes.iter().map(|n| (n.mod_x, n.mod_y)).collect::<Vec<_>>();
+        let before = levels(&app);
+        let count = app.state.session.history.done();
+
+        app.mouse_move(first, bars.y + 0.25 * bars.h);
+        app.mouse_down();
+        app.mouse_move(third, bars.y + 0.05 * bars.h);
+        app.mouse_up();
+        let after = levels(&app);
+        assert_eq!(after, [(191, 220), (217, 220), (242, 220)]);
+        assert_eq!(app.state.session.history.done(), count + 1);
+        assert_eq!(app.state.session.history.newest_done(), Some("Graph editor change mod X"));
+        assert!(crate::history_ui::undo(&mut app.state).is_some());
+        assert_eq!(levels(&app), before);
+        assert!(crate::history_ui::redo(&mut app.state).is_some());
+        assert_eq!(levels(&app), after);
+
+        app.mouse_move(first, bars.y + 0.25 * bars.h);
+        app.mouse_down();
+        app.mouse_up();
+        assert_eq!(app.state.session.history.done(), count + 1, "a no-op click leaves the undo history alone");
+        app.mouse_move(first, bars.y + 0.5 * bars.h);
+        app.mouse_down();
+        app.mouse_up();
+        assert_eq!(app.state.session.history.done(), count + 2, "the next stroke has its own undo step");
+        assert!(crate::history_ui::undo(&mut app.state).is_some());
+        assert_eq!(levels(&app), after);
     }
 
     fn hit_rect(app: &App, a: &Action) -> Rect {

@@ -1,5 +1,6 @@
 // Copyright (C) 2026 ItsAlphaNeon
 // Copyright (C) 2026 thacer13
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -2621,32 +2622,54 @@ pub fn fill_hit(s: &mut State, h: FillHit) {
 pub const LOOP_MODE_STEP: &str = "Set pattern loop mode";
 pub const LOOP_POINT_STEP: &str = "Set advanced looping settings";
 
-/// A press in the graph editor (§14): one undo step for the drag, dropped on release when it changed nothing (spec:
-/// ui/undo-steps.md, "Graph editor change velocity", one per drag). Only the velocity tab's name was measured.
-pub fn graph_step(s: &mut State) {
-    s.session.history.end_run_of(crate::history::Run::Graph);
-}
-
-/// Graph editor (§14): set step `k`'s value of the focused channel from 0..1; a column without a step edits the
-/// nearest step note to its left.
-/// A press and its drag are one undo step (`Run::Graph`; `graph_step` ends the one before).
-pub fn graph_set(s: &mut State, k: u32, v: f32) -> Option<String> {
-    let r = s.selected_channel;
-    let ch = ch_index(&s.session, r)?;
-    let ps = per_step(&s.session);
+/// The points crossed by a graph editor gesture take the interpolated value between consecutive cursor positions.
+pub fn graph_set(s: &mut State, (first, a): (u32, f32), (last, b): (u32, f32)) -> Option<String> {
+    let row = s.selected_channel;
     let tab = s.rack.graph_tab;
-    let mut notes = row_notes(&s.session, r);
-    let idx = notes.iter().enumerate().filter(|(_, x)| x.channel == ch && x.position / ps <= k).max_by_key(|(_, x)| x.position).map(|(i, _)| i)?;
-    tab.set(&mut notes[idx], v, ps);
-    let text = tab.text(&notes[idx], ps);
+    let ps = per_step(&s.session);
     crate::mixer::track_ids(s);
-    let channel = ch_id(s, r)?;
-    let name = if tab == Tab::Vel { "Graph editor change velocity" } else { "Graph editor change" };
-    let set = move |_: &State, pattern| vec![Command::SetNotes { pattern, channel: Some(channel), notes: notes.iter().map(|n| crate::control::command::NoteIn::of(n, channel)).collect() }];
-    if let Some(e) = on_pattern(s, name, Some(crate::history::Run::Graph), false, set) {
-        s.message = Some(e);
+    let channel = ch_id(s, row)?;
+    let notes = row_notes(&s.session, row);
+    let mut edited = notes.clone();
+    let mut text = None;
+    let mut seen = None;
+    for note in edited.iter_mut() {
+        let step = note.position / ps;
+        if step < first.min(last) || step > first.max(last) || seen == Some(step) {
+            continue;
+        }
+        seen = Some(step);
+        let value = if first == last { b } else {
+            let part = (f64::from(step) - f64::from(first)) / (f64::from(last) - f64::from(first));
+            a + part as f32 * (b - a)
+        };
+        tab.set(note, value, ps);
+        text = Some(tab.text(note, ps));
     }
-    Some(text)
+    // A press over an empty column adjusts the preceding note, as before.
+    if text.is_none() && first == last {
+        let note = edited.iter_mut().filter(|n| n.position / ps <= last).max_by_key(|n| n.position)?;
+        tab.set(note, b, ps);
+        text = Some(tab.text(note, ps));
+    }
+    if edited != notes {
+        let name = match tab {
+            Tab::Note => "Graph editor change note",
+            Tab::Vel => "Graph editor change velocity",
+            Tab::Rel => "Graph editor change release",
+            Tab::Fine => "Graph editor change fine pitch",
+            Tab::Pan => "Graph editor change pan",
+            Tab::X => "Graph editor change mod X",
+            Tab::Y => "Graph editor change mod Y",
+            Tab::Shift => "Graph editor change time shift",
+            Tab::Rep => "Graph editor change repeat",
+        };
+        let set = move |_: &State, pattern| vec![Command::SetNotes { pattern, channel: Some(channel), notes: edited.iter().map(|n| crate::control::command::NoteIn::of(n, channel)).collect() }];
+        if let Some(e) = on_pattern(s, name, Some(crate::history::Run::Graph), false, set) {
+            s.message = Some(e);
+        }
+    }
+    text
 }
 
 // ---------------------------------------------------------------------------------------------------------
