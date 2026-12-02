@@ -293,11 +293,12 @@ pub fn reset_messages(l: &Live) -> Vec<([u8; 3], u8)> {
     let on = |bit: u32| s.unticked & bit == 0;
     let cc = |n: u8, v: u8| ([0xb0 | ch, n, v.min(127)], 3u8);
     let mut v = Vec::new();
+    let [volume, pan] = control_values(l.volume, l.pan);
     if s.send_levels && on(RESET_PAN) {
-        v.push(cc(10, (64.0 + l.pan * 64.0).round().clamp(0.0, 127.0) as u8));
+        v.push(cc(10, pan));
     }
     if s.send_levels && on(RESET_VOLUME) {
-        v.push(cc(7, (l.volume * 128.0).round().clamp(0.0, 127.0) as u8));
+        v.push(cc(7, volume));
     }
     if s.send_levels && on(RESET_PITCH) {
         v.push(([0xe0 | ch, 0x00, 0x40], 3));
@@ -319,6 +320,13 @@ pub fn reset_messages(l: &Live) -> Vec<([u8; 3], u8)> {
     v
 }
 
+fn control_values(volume: f64, pan: f64) -> [u8; 2] {
+    [
+        (volume * 128.0).round().clamp(0.0, 127.0) as u8,
+        (64.0 + pan * 64.0).round().clamp(0.0, 127.0) as u8,
+    ]
+}
+
 /// The instrument of one MIDI Out channel.
 pub struct MidiOutInstrument {
     pub live: Live,
@@ -326,7 +334,7 @@ pub struct MidiOutInstrument {
     /// The keys sounding (note on sent, no note off yet), with the channel and port they went to.
     held: Vec<HeldNote>,
     pending: Option<NoteAttack>,
-    bends: Vec<BendState>,
+    routes: Vec<RouteState>,
     /// The song is playing (the last `transport` said so) and where it was.
     playing: bool,
     last_frame: u64,
@@ -349,11 +357,12 @@ struct NoteAttack {
 }
 
 #[derive(Clone, Copy)]
-struct BendState {
+struct RouteState {
     port: u8,
     channel: u8,
     range: Option<u8>,
     value: u16,
+    controls: [u8; 2],
 }
 
 const BEND_CENTER: u16 = 8192;
@@ -361,7 +370,7 @@ const BEND_CENTER: u16 = 8192;
 impl MidiOutInstrument {
     pub fn new(live: Live, sink: Arc<ArrayQueue<Out>>) -> MidiOutInstrument {
         MidiOutInstrument {
-            live, sink, held: Vec::with_capacity(16), pending: None, bends: Vec::with_capacity(16),
+            live, sink, held: Vec::with_capacity(16), pending: None, routes: Vec::with_capacity(16),
             playing: false, last_frame: 0, told: false,
         }
     }
@@ -398,12 +407,19 @@ impl MidiOutInstrument {
         }
         let s = self.live.settings;
         let range = self.live.bend_range.clamp(1, 127);
-        let state = self.bend_state(s.port, s.channel & 15);
+        let [volume, pan] = control_values(self.live.volume, self.live.pan);
+        let state = self.route_state(s.port, s.note_channel(None));
         if s.unticked & RESET_RANGE == 0 {
             state.range = Some(range);
         }
         if s.send_levels && s.unticked & RESET_PITCH == 0 {
             state.value = BEND_CENTER;
+        }
+        if s.send_levels && s.unticked & RESET_VOLUME == 0 {
+            state.controls[0] = volume;
+        }
+        if s.send_levels && s.unticked & RESET_PAN == 0 {
+            state.controls[1] = pan;
         }
     }
 
@@ -444,12 +460,13 @@ impl MidiOutInstrument {
         self.held.push(attack.note);
     }
 
-    fn bend_state(&mut self, port: u8, channel: u8) -> &mut BendState {
-        let index = self.bends.iter().position(|b| (b.port, b.channel) == (port, channel)).unwrap_or_else(|| {
-            self.bends.push(BendState { port, channel, range: None, value: BEND_CENTER });
-            self.bends.len() - 1
+    fn route_state(&mut self, port: u8, channel: u8) -> &mut RouteState {
+        let index = self.routes.iter().position(|r| (r.port, r.channel) == (port, channel)).unwrap_or_else(|| {
+            let controls = control_values(self.live.volume, self.live.pan);
+            self.routes.push(RouteState { port, channel, range: None, value: BEND_CENTER, controls });
+            self.routes.len() - 1
         });
-        &mut self.bends[index]
+        &mut self.routes[index]
     }
 
     fn apply_bend(&mut self, port: u8, channel: u8, semitones: f32) {
@@ -460,7 +477,7 @@ impl MidiOutInstrument {
         let center = f64::from(BEND_CENTER);
         let value = (center + f64::from(semitones) * center / f64::from(range)).round().clamp(0.0, 16383.0) as u16;
         let may_set_range = self.live.settings.unticked & RESET_RANGE == 0;
-        let state = self.bend_state(port, channel);
+        let state = self.route_state(port, channel);
         let set_range = may_set_range && value != BEND_CENTER && state.range != Some(range);
         if set_range {
             state.range = Some(range);
@@ -492,11 +509,11 @@ impl MidiOutInstrument {
         if self.live.settings.unticked & RESET_PITCH != 0 {
             return;
         }
-        for i in 0..self.bends.len() {
-            let bend = self.bends[i];
+        for i in 0..self.routes.len() {
+            let bend = self.routes[i];
             if bend.value != BEND_CENTER {
                 self.push(bend.port, [0xe0 | bend.channel, 0, 64], 3);
-                self.bends[i].value = BEND_CENTER;
+                self.routes[i].value = BEND_CENTER;
             }
         }
     }
@@ -515,6 +532,26 @@ impl Drop for MidiOutInstrument {
 }
 
 impl Instrument for MidiOutInstrument {
+    fn active(&self) -> bool {
+        !self.held.is_empty()
+    }
+
+    fn midi_control_levels(&mut self, volume: f64, pan: f64) {
+        let settings = self.live.settings;
+        if !settings.send_levels || offline() {
+            return;
+        }
+        let channel = settings.note_channel(None);
+        let current = control_values(volume, pan);
+        let state = self.route_state(settings.port, channel);
+        let previous = std::mem::replace(&mut state.controls, current);
+        for (i, controller) in [7, 10].into_iter().enumerate() {
+            if previous[i] != current[i] {
+                self.push(settings.port, [0xb0 | channel, controller, current[i]], 3);
+            }
+        }
+    }
+
     fn note_on(&mut self, offset: u32, key: u8, velocity: f32) {
         self.queue_note(offset, key, velocity, None, None);
         self.flush_note();
@@ -920,6 +957,7 @@ mod tests {
         assert_eq!(got, [(9, [0xe5, 0, 72]), (9, [0x95, 60, 64]), (9, [0x85, 60, 64])]);
 
         inst.live.settings.send_levels = false;
+        inst.midi_control_levels(0.25, -0.5);
         inst.note_start(6, 64, 0.5, 0.0, levels(2));
         inst.tune(6, 64, -0.25);
         inst.process(48_000, &mut [0.0; 32], &mut [0.0; 32]);
@@ -931,7 +969,7 @@ mod tests {
     fn color_mapped_project_runs_same_key_notes_and_bends_on_independent_channels() {
         use crate::{project_io, session::Session, settings_file::SettingsStore, transport::Transport};
         use os_engine::{Engine, PlayMode, SampleLibrary};
-        use os_model::{Note, Project};
+        use os_model::{ControlPoint, Note, Project};
 
         let dir = std::env::temp_dir().join(format!("lemon-midi-out-colors-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -939,6 +977,8 @@ mod tests {
         let mut p = crate::projects::test_project();
         p.tempo = Some(120.0);
         make_midi_out(&mut p.channels[0], &Settings { channel: 4, port: 7, map_color: true, ..Settings::default() });
+        p.channels[0].volume = 0.5;
+        p.channels[0].pan = 0.0;
         p.channels[0].misc.pitch_range = 2;
         let index = p.channels[0].index;
         let note = |position, color, fine_pitch| {
@@ -947,6 +987,12 @@ mod tests {
             note
         };
         p.patterns[0].notes = vec![note(0, 2, 124), note(12, 9, 116)];
+        p.patterns[0].controls = vec![
+            ControlPoint::new(4, index, ControlPoint::VOLUME, 3600),
+            ControlPoint::new(8, index, ControlPoint::PAN, 9600),
+            ControlPoint::new(9, index, ControlPoint::VOLUME, 3600),
+            ControlPoint::new(20, index, ControlPoint::VOLUME, 10_000),
+        ];
         let state = p.channels[0].plugin_state.clone();
         let mut session = Session::new(p, Transport::new(None), SettingsStore::memory());
         let (saved, message) = project_io::save(&mut session, &path);
@@ -961,6 +1007,7 @@ mod tests {
         engine.set_instrument(0, Arc::new(std::sync::Mutex::new(inst)));
         let mut notes = Vec::new();
         let mut bends = Vec::new();
+        let mut controls = Vec::new();
         for tick in 0..40 {
             engine.process(&mut [0.0; 500]);
             while let Some(out) = q.pop() {
@@ -969,12 +1016,17 @@ mod tests {
                         notes.push((tick, out.port, status, key, bends.len()));
                     }
                     [0xe2 | 0xe9, ..] => bends.push((tick, out.port, out.bytes)),
+                    [0xb4, 7 | 10, _] => controls.push((tick, out.port, out.bytes)),
                     _ => {}
                 }
             }
         }
         assert_eq!(bends, [(0, 7, [0xe2, 102, 76]), (12, 7, [0xe9, 26, 51])]);
         assert_eq!(notes, [(0, 7, 0x92, 69, 1), (12, 7, 0x99, 69, 2), (24, 7, 0x82, 69, 2), (36, 7, 0x89, 69, 2)]);
+        assert_eq!(controls, [
+            (0, 7, [0xb4, 10, 64]), (0, 7, [0xb4, 7, 64]), (4, 7, [0xb4, 7, 36]),
+            (8, 7, [0xb4, 10, 96]), (20, 7, [0xb4, 7, 100]),
+        ]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

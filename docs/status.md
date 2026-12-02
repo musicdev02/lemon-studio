@@ -767,6 +767,7 @@ and Touch controller. Kept with the program's settings, not the project. Which w
   With **Send pan, volume and pitch** enabled, fine pitch is sent before the note starts. Each MIDI channel has
   an independent bend, and stopping playback centers used bends when the pitch reset is enabled.
   **On reset** edits the six reset options. **Send current values** applies the enabled choices immediately.
+  Pattern volume and pan changes send CC7 and CC10 on the configured MIDI channel.
   The project keeps its MIDI Out state, including imported controller pages. Editing those pages and capturing
   live MIDI output to files remain open.
 - The piano roll's Tools menu: Import MIDI file... into its channel (replacing or blending), Export as MIDI file...

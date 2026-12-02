@@ -629,8 +629,12 @@ impl ChannelState {
     /// and its output gain's.
     fn levels(&self) -> crate::instrument::ChannelLevels {
         let (mod_x, mod_y) = self.adjust.mods();
-        let (v, p) = self.ramp.map_or((self.vol_v, self.pan), |r| (r.v1, r.p1));
+        let (v, p) = self.level_targets();
         crate::instrument::ChannelLevels { volume: self.vol_gain(v) as f32, pan: self.pan_of(p) as f32, mod_x, mod_y }
+    }
+
+    fn level_targets(&self) -> (f64, f64) {
+        self.ramp.map_or((self.vol_v, self.pan), |r| (r.v1, r.p1))
     }
 
     /// A value for one of the channel's filter knobs or level adjustments from an automation clip (`v` 0..1, spec:
@@ -5413,6 +5417,8 @@ fn instrument_job(cx: &InstCx, lane: InstLane, sc: &mut multicore::MixScratch) {
         }
     }
     inst.transport(cx.song);
+    let (volume, pan) = ch.level_targets();
+    inst.midi_control_levels(if ch.enabled { volume } else { 0.0 }, ch.pan_of(pan));
     // Controller messages before this tick's notes.
     for &(_, bytes) in cx.midi.iter().filter(|m| m.0 == c) {
         inst.midi(0, bytes);
