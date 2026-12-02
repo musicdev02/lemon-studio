@@ -1291,6 +1291,10 @@ fn notes_among_output_events() {
     let off = Event { type_: NOTE_OFF_EVENT, event: EventData { note_off: NoteOffEvent { channel: 3, pitch: 60, velocity: 0.0, note_id: -1, tuning: 0.0 } }, ..on(9, 0, 0.0) };
     let other = Event { type_: 4, ..on(5, 61, 1.0) };
     let list = EventList::create();
+    list.get().set_discard(true);
+    assert_eq!(unsafe { list.get().add_event(&mut on(0, 57, 1.0)) }, kResultOk);
+    assert!(list.get().take().is_empty());
+    list.get().set_discard(false);
     for e in [on(2, 60, 0.5), other, on(6, 64, 0.0), off] {
         list.get().push(e);
     }

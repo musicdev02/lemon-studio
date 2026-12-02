@@ -1310,6 +1310,14 @@ impl Plugin {
             }
             self.bus_out.push(AudioBusBuffers { num_channels: ch as i32, silence_flags: 0, buffers: unsafe { self.ptrs.as_mut_ptr().add(start) } });
         }
+        // Give processors a sink whenever they can emit events. Some retain pending notes if given a null list,
+        // which would replay ordinary playback when capture starts.
+        let output_events = if self.note_outputs || self.capture {
+            self.events_out.get().set_discard(!self.capture);
+            self.events_out.static_ptr()
+        } else {
+            null_static()
+        };
         let mut data = ProcessData {
             process_mode: 0,
             symbolic_sample_size: 0,
@@ -1321,7 +1329,7 @@ impl Plugin {
             input_param_changes: self.params_in.static_ptr(),
             output_param_changes: self.params_out.static_ptr(),
             input_events: if self.takes_notes { self.events.static_ptr() } else { null_static() },
-            output_events: if self.capture { self.events_out.static_ptr() } else { null_static() },
+            output_events,
             context: &mut self.context,
         };
         unsafe { self.processor.process(&mut data) };
@@ -1458,7 +1466,7 @@ impl os_host::Plugin for Plugin {
     fn capture_notes(&mut self, on: bool) {
         self.capture = on;
         self.notes_out.clear();
-        self.events_out.get().take();
+        self.events_out.get().clear();
     }
 
     fn take_notes_out(&mut self) -> Vec<os_host::NoteOut> {

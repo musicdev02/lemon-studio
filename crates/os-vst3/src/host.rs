@@ -615,11 +615,12 @@ impl IBStream for Stream {
 #[VST3(implements(IEventList))]
 pub struct EventList {
     events: RefCell<Vec<Event>>,
+    discard: Cell<bool>,
 }
 
 impl EventList {
     pub fn create() -> Com<EventList> {
-        Com::new(EventList::allocate(RefCell::new(Vec::with_capacity(256))))
+        Com::new(EventList::allocate(RefCell::new(Vec::with_capacity(256)), Cell::new(false)))
     }
 
     pub fn clear(&self) {
@@ -628,6 +629,11 @@ impl EventList {
 
     pub fn push(&self, e: Event) {
         self.events.borrow_mut().push(e);
+    }
+
+    /// Accept the processor's output without retaining any events.
+    pub fn set_discard(&self, discard: bool) {
+        self.discard.set(discard);
     }
 
     /// The events added since the last call (a processor's output events), oldest first.
@@ -655,7 +661,9 @@ impl IEventList for EventList {
         if e.is_null() {
             return kInvalidArgument;
         }
-        self.events.borrow_mut().push(unsafe { *e });
+        if !self.discard.get() {
+            self.events.borrow_mut().push(unsafe { *e });
+        }
         kResultOk
     }
 }

@@ -625,8 +625,8 @@ mod tests {
                 drop(engine);
 
                 let hint = app.burn_midi(row, false).unwrap();
-                assert!(hint.starts_with("2 notes"), "{format:?} {rate}: {hint}");
                 let burnt = notes_of(&app, cur, row);
+                assert!(hint.starts_with("2 notes"), "{format:?} {rate}: {hint}, notes {burnt:?}");
                 assert_eq!(keys(&burnt), [(0, 48, 67), (48, 24, 65)], "{format:?} at {rate}");
                 assert!(burnt.iter().all(|note| note.velocity == 28), "{format:?}: {burnt:?}");
                 crate::history_ui::undo(&mut app.state);
