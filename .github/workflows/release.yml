@@ -129,7 +129,7 @@ jobs:
     strategy:
       fail-fast: ${{ !inputs.branch_preview }}
       matrix:
-        include: ${{ fromJSON(inputs.preview_source_run != '' && inputs.preview_platforms == 'macos' && '[{"name":"macOS","os":"macos-15","platform":"macos-aarch64"}]' || inputs.preview_source_run != '' && '[{"name":"Windows","os":"windows-latest","platform":"windows-x86_64"},{"name":"Linux","os":"ubuntu-22.04","platform":"linux-x86_64"}]' || '[{"name":"Windows","os":"windows-latest","platform":"windows-x86_64"},{"name":"Linux","os":"ubuntu-22.04","platform":"linux-x86_64"},{"name":"macOS","os":"macos-latest","platform":"macos-aarch64"}]') }}
+        include: ${{ fromJSON(inputs.preview_source_run != '' && inputs.preview_platforms == 'macos' && '[{"name":"macOS","os":"macos-15-intel","platform":"macos-aarch64"}]' || inputs.preview_source_run != '' && '[{"name":"Windows","os":"windows-latest","platform":"windows-x86_64"},{"name":"Linux","os":"ubuntu-22.04","platform":"linux-x86_64"}]' || '[{"name":"Windows","os":"windows-latest","platform":"windows-x86_64"},{"name":"Linux","os":"ubuntu-22.04","platform":"linux-x86_64"},{"name":"macOS","os":"macos-latest","platform":"macos-aarch64"}]') }}
     env:
       LEMON_CHANNEL: ${{ needs.plan.outputs.channel }}
       LEMON_VERSION: ${{ needs.plan.outputs.version }}
@@ -179,7 +179,19 @@ jobs:
             export LEMON_BRIDGE32="$GITHUB_WORKSPACE/target/i686-pc-windows-msvc/release/lemonstudio-bridge32.exe"
           fi
           if [ "$RUNNER_OS" = macOS ]; then
-            cargo run --release --locked -p bundle-app
+            if [ "$RUNNER_ARCH" = X64 ] && [ -n "${{ needs.plan.outputs.source_sha }}" ]; then
+              # Apple silicon preview from the separate Intel runner pool.
+              export CARGO_BUILD_TARGET=aarch64-apple-darwin
+              rustup target add "$CARGO_BUILD_TARGET"
+              cargo build --release --locked -p lemonstudio
+              mkdir -p target/release
+              cp "target/$CARGO_BUILD_TARGET/release/lemonstudio" target/release/lemonstudio
+              cargo run --release --locked --target x86_64-apple-darwin -p bundle-app
+              lipo -verify_arch arm64 "target/bundled/Lemon Studio.app/Contents/MacOS/lemonstudio"
+              codesign --verify "target/bundled/Lemon Studio.app"
+            else
+              cargo run --release --locked -p bundle-app
+            fi
           else
             cargo build --release --locked -p lemonstudio
           fi
