@@ -776,8 +776,8 @@ pub fn finish_edit(s: &mut State) {
 }
 
 pub(crate) fn finish_edit_in(s: &mut State, pattern: u16) {
-    if let Some(p) = s.session.project.get_mut().patterns.iter_mut().find(|p| p.number == pattern) {
-        order_notes(p, &mut s.piano);
+    if s.session.project.patterns.iter().any(|p| p.number == pattern) {
+        order_notes(crate::edit::patterns::pat_mut(&mut s.session, pattern), &mut s.piano);
     }
 }
 
