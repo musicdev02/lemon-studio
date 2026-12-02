@@ -29,7 +29,7 @@ pub fn clip_items(s: &State, target: u32) -> Vec<PItem> {
     let mut clips = Vec::new();
     let mut moves = Vec::new();
     let p = &s.session.project;
-    let mut linked = false;
+    let mut linked = 0;
     for ch in &p.channels {
         let Some(a) = p.automation(ch.index) else { continue };
         let name = crate::edit::playlist::source_name(&s.session, ClipSource::Channel(ch.index));
@@ -37,17 +37,18 @@ pub fn clip_items(s: &State, target: u32) -> Vec<PItem> {
         let item = |edit| PItem::new(name.clone(), Cmd::Automation(CmdLink::Clip { clip: ch.index, target, edit }));
         let edit = if on { ClipLink::Remove } else { ClipLink::Add };
         clips.push(item(edit).mark(Mark::Check(on)));
-        linked |= on;
-        if !on {
-            moves.push(item(ClipLink::Move));
-        }
+        linked += usize::from(on);
+        moves.push((on, item(ClipLink::Move)));
     }
     let mut items = Vec::new();
     if !clips.is_empty() {
         items.push(PItem::sub("Link automation clips", clips));
     }
-    if linked && !moves.is_empty() {
-        items.push(PItem::sub("Reassign automation to clip", moves));
+    if linked > 0 {
+        let choices: Vec<_> = moves.into_iter().filter_map(|(on, item)| (!on || linked > 1).then_some(item)).collect();
+        if !choices.is_empty() {
+            items.push(PItem::sub("Reassign automation to clip", choices));
+        }
     }
     items
 }
@@ -119,6 +120,7 @@ pub fn run(s: &mut State, cmd: CmdLink) -> Option<String> {
         CmdLink::Clip { clip, target, edit } => {
             crate::control_ui::settle_ids(s);
             let p = &s.session.project;
+            p.channel(clip)?;
             let selected = p.automation(clip)?;
             let name = crate::init_ui::name(s, target);
             let clip_name = crate::edit::playlist::source_name(&s.session, ClipSource::Channel(clip));

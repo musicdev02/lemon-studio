@@ -3096,13 +3096,12 @@ impl Command {
                 let before = &auto_of(&s.project, channel)?.targets;
                 // An imported target we do not understand can stay, or be removed.
                 for (i, &target) in targets.iter().enumerate() {
-                    if before.contains(&target) {
-                        continue;
-                    }
-                    if !crate::edit::automation::has_target(&s.project, target) {
+                    if !before.contains(&target) && !crate::edit::automation::has_target(&s.project, target) {
                         return Err(format!("no automatable control for target {target:#010x}"));
                     }
-                    if targets.iter().enumerate().any(|(j, &other)| i != j && crate::edit::automation::same_target(target, other)) {
+                    let same = |&&other| crate::edit::automation::same_target(target, other);
+                    let previous_count = before.iter().filter(same).count().max(1);
+                    if targets[..i].iter().filter(same).count() >= previous_count {
                         return Err(format!("target {target:#010x} is already linked"));
                     }
                 }
