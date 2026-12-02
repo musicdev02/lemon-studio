@@ -12,7 +12,7 @@ use os_model::{AutoMode, AutoPoint};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-use crate::app::{App, State, Win};
+use crate::app::{Action, App, State, Win};
 use crate::piano;
 use crate::playlist::{Cmd, Mark, PItem, Popup, Snap};
 use crate::snap::EditorSnap;
@@ -25,7 +25,7 @@ pub enum Tool {
     Draw,
     /// Draw, ignoring the snap: an event on every tick.
     Paint,
-    /// Left drag deletes the events it passes over.
+    /// Left drag deletes the events it passes over, at project-tick resolution.
     Erase,
     /// A drag gives the events under it the levels of a straight line (right drag: a smooth one).
     Interpolate,
@@ -33,6 +33,13 @@ pub enum Tool {
     Select,
     /// A click zooms in about it, a drag zooms on the stretch dragged over, a right click zooms out.
     Zoom,
+}
+
+impl Tool {
+    /// These tools edit the ticks under the pointer, regardless of the pencil's grid.
+    fn bypasses_snap(self) -> bool {
+        matches!(self, Self::Paint | Self::Erase | Self::Interpolate)
+    }
 }
 
 /// The window's buttons and areas.
@@ -60,8 +67,7 @@ pub enum EvCmd {
     SelectAll,
     /// The selection's events, or every event of the control without one.
     Delete,
-    /// An event with the control's value as it was when the editor opened, at the selection's start (or the
-    /// pattern's).
+    /// An event with the control's current value, at the selection's start (or the pattern's).
     InsertValue,
     /// The selection's events copied right after it.
     Duplicate,
@@ -82,8 +88,10 @@ pub enum EvCmd {
     Lfo,
     ImportEvents,
     ExportEvents,
-    /// Move the selected levels around the center of the value range.
+    /// Center the current pattern's playhead in the editor.
     Center,
+    /// Move the selected levels around the center of the value range.
+    CenterLevels,
     /// Remove this target's events outside the selected time range.
     TrimSelection,
     ToggleSmoothing,
@@ -121,8 +129,8 @@ pub struct EventsUi {
     pub sel: Option<(u32, u32)>,
     /// A right-button line being drawn: its start and its end (tick, level).
     pub line: Option<((u32, f64), (u32, f64))>,
-    /// Cut or copied events: (ticks from the selection's start, level), and the selection's length.
-    pub clipboard: Option<(Vec<(u32, f64)>, u32)>,
+    /// Selection data from Copy or Cut, shared by the editors.
+    pub clipboard: Option<EventFile>,
     /// Relocate events (§4): Paste makes room for what it pastes, Cut and Delete pull the later events back.
     pub relocate: bool,
     /// The editor's snap can follow the main setting or use its own grid.
@@ -227,6 +235,12 @@ pub fn close(s: &mut State) {
 
 /// Both editors follow the controls they display. A missing control closes only its own editor.
 pub fn follow_targets(s: &mut State, target: impl Fn(u32) -> Option<u32>) {
+    if let Some(data) = &mut s.events.clipboard {
+        data.raw = data.raw.take().and_then(|mut raw| {
+            raw.target = target(raw.target)?;
+            Some(raw)
+        });
+    }
     s.events_back = s.events_back.take().and_then(|mut editor| {
         editor.target = target(editor.target)?;
         Some(editor)
@@ -256,10 +270,11 @@ pub fn rescale(s: &mut State, from: u16, to: u16) {
             end.0 = rescale_tick(end.0, from, to);
         }
     }
-    if let Some((events, length)) = &mut s.events.clipboard {
-        *length = rescale_length(*length, from, to).max(1);
-        for (offset, _) in events {
-            *offset = rescale_tick(*offset, from, to).min(*length - 1);
+    if let Some(data) = &mut s.events.clipboard {
+        data.ppq = to;
+        data.length = rescale_length(data.length, from, to).max(1);
+        for (offset, _) in &mut data.points {
+            *offset = rescale_tick(*offset, from, to).min(data.length - 1);
         }
     }
 }
@@ -448,17 +463,16 @@ pub fn select_all(s: &mut State) {
     s.events.sel = Some((0, end.max(1)));
 }
 
-/// Edit ▸ Copy: the selection's events (all of them without one) as levels, from the selection's start.
+/// Edit ▸ Copy: the selection's events (all of them without one), relative to the selection's start.
 pub fn copy(s: &mut State) -> bool {
-    let Some((events, len)) = copy_selection(s) else { return false };
-    s.events.clipboard = Some((events, len));
+    let Some(data) = EventFile::from_selection(s) else { return false };
+    s.events.clipboard = Some(data);
     true
 }
 
-fn copy_selection(s: &State) -> Option<(Vec<(u32, f64)>, u32)> {
-    let range = s.events.range;
+fn selected_points(s: &State) -> Option<(Vec<(u32, i32)>, u32)> {
     let (a, b) = s.events.sel.unwrap_or_else(|| whole(s));
-    let events: Vec<(u32, f64)> = points(s).into_iter().filter(|p| (a..b).contains(&p.0)).map(|(t, v)| (t - a, level(range, v))).collect();
+    let events: Vec<_> = points(s).into_iter().filter(|p| (a..b).contains(&p.0)).map(|(t, v)| (t - a, v)).collect();
     (!events.is_empty()).then_some((events, b - a))
 }
 
@@ -466,43 +480,62 @@ fn copy_selection(s: &State) -> Option<(Vec<(u32, f64)>, u32)> {
 /// stretch it covers replaced; the stretch becomes the selection. With Relocate events on, the events from there on
 /// move later by its length first, so none is replaced.
 pub fn paste(s: &mut State) -> bool {
-    let Some((events, len)) = s.events.clipboard.clone() else { return false };
-    paste_events(s, &events, len);
+    let Some(data) = s.events.clipboard.as_ref() else { return false };
+    let length = data.length;
+    let events: Vec<_> = data.for_target(s.events.target, s.events.range).collect();
+    paste_events(s, events, length);
     true
 }
 
-fn paste_events(s: &mut State, events: &[(u32, f64)], len: u32) {
+fn paste_events(s: &mut State, events: impl IntoIterator<Item = (u32, i32)>, len: u32) {
     let at = s.events.sel.map_or(0, |(a, _)| a);
     if s.events.relocate {
         s.events.sel = Some((at, at + len.max(1)));
         space(s, true);
     }
     erase(s, at, at + len.max(1) - 1);
-    for &(t, l) in events {
-        set(s, at + t, l);
+    for (t, v) in events {
+        set_value(s, at + t, v);
     }
     s.events.sel = Some((at, at + len.max(1)));
 }
 
-/// Lemon event data carries normalized levels so it can be loaded into a different control, plus
-/// the source tick resolution so it takes the same amount of musical time in another project.
+/// Exact stored values for a known built-in control. The normalized points still let the file transfer to other controls.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct RawEvents {
+    target: u32,
+    range: (f64, f64),
+    values: Vec<i32>,
+}
+
+/// Selection data for the clipboard and Lemon event files. The optional raw array preserves native values when
+/// pasted back into the source control, including imported values beyond the editor's display range.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EventFile {
     version: u8,
     ppq: u16,
     length: u32,
     points: Vec<(u32, f64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    raw: Option<RawEvents>,
 }
 
 impl EventFile {
     fn from_selection(s: &State) -> Option<Self> {
-        let (points, length) = copy_selection(s)?;
-        Some(Self { version: 1, ppq: s.session.project.ppq.max(4), length, points })
+        use os_model::target;
+        let (events, length) = selected_points(s)?;
+        let (word, range) = (s.events.target, s.events.range);
+        let raw = (target::point_range(target::decode(word)) == Some(range)).then(|| RawEvents {
+            target: word, range, values: events.iter().map(|&(_, value)| value).collect(),
+        });
+        let points = events.into_iter().map(|(tick, value)| (tick, level(range, value))).collect();
+        Some(Self { version: 1, ppq: s.session.project.ppq.max(4), length, points, raw })
     }
 
     fn scaled(mut self, ppq: u16, at: u32) -> Result<Self, String> {
         let invalid = self.version != 1 || self.ppq == 0 || self.length == 0 || self.points.is_empty()
-            || self.points.iter().any(|&(tick, v)| tick >= self.length || !(0.0..=1.0).contains(&v));
+            || self.points.iter().any(|&(tick, v)| tick >= self.length || !(0.0..=1.0).contains(&v))
+            || self.raw.as_ref().is_some_and(|raw| raw.values.len() != self.points.len());
         if invalid {
             return Err("Invalid Lemon event data".into());
         }
@@ -519,13 +552,73 @@ impl EventFile {
         }
         Ok(self)
     }
+
+    fn for_target(&self, word: u32, range: (f64, f64)) -> impl Iterator<Item = (u32, i32)> + '_ {
+        use os_model::target;
+        let raw = self.raw.as_ref().filter(|raw| raw.range == range && target::same(raw.target, word)
+            && target::point_range(target::decode(word)) == Some(range));
+        self.points.iter().enumerate().map(move |(i, &(tick, level))| {
+            (tick, raw.map_or_else(|| value(range, level), |r| r.values[i]))
+        })
+    }
+}
+
+/// The level of the editor's target, independent of which control was last tweaked.
+fn current_level(s: &State, target: os_model::target::Target) -> Option<f64> {
+    use crate::knobs::KnobId;
+    use os_model::target::{Target, mixer_track_level};
+
+    let session = &s.session;
+    let channel = |id| session.project.channel(id);
+    if let Some((m, k, id, wet)) = crate::edit::container::level_of(session, target) {
+        return Some(f64::from(s.knob(KnobId::Member(m, k, id, wet))));
+    }
+    if let Some((m, k, id)) = crate::container::target_place(session, target)
+        && let Ok(id) = u8::try_from(id)
+        && let Some((_, _, level)) = crate::container_ui::macro_automation(s, m, k, id)
+    {
+        return Some(level);
+    }
+    let knob = match target {
+        Target::ChannelVolume(ch) => return Some(channel(ch)?.volume),
+        Target::ChannelPan(ch) => return Some(0.5 + channel(ch)?.pan / 2.0),
+        Target::ChannelOn(ch) => return Some(f64::from(u8::from(channel(ch)?.enabled))),
+        Target::ChannelMixerTrack(ch) => return Some(mixer_track_level(channel(ch)?.mixer_track)),
+        Target::MixerVolume(m) => return crate::typein_ui::get(s, crate::typein::Target::Fader(m)),
+        Target::SlotOn(m, k) => {
+            let on = crate::mixer::track(session, m)?.slot_on.get(usize::from(k))?;
+            return Some(f64::from(u8::from(*on)));
+        }
+        Target::MixerPan(m) => KnobId::MixPan(m),
+        Target::MixerSeparation(m) => KnobId::MixSep(m),
+        Target::MixerEq(m, b, f) => KnobId::Eq(m, b, f),
+        Target::MixerSend(m, dest) => KnobId::Send(m, dest),
+        Target::SlotMix(m, k) => KnobId::SlotMix(m, k),
+        Target::MainVolume => KnobId::MasterVol,
+        Target::MainPitch => KnobId::MasterPitch,
+        Target::MainSwing => KnobId::Swing,
+        _ => {
+            let (key, index) = crate::params::key_of(session, target)?;
+            return crate::params_ui::param_value(s, key, index);
+        }
+    };
+    session.knob(knob).map(f64::from)
 }
 
 /// Edit ▸ Insert current controller value.
 pub fn insert_value(s: &mut State) {
+    use os_model::target::{Target, decode};
+
     let at = s.events.sel.map_or(0, |(a, _)| a);
-    let level = s.events.value;
-    set(s, at, level);
+    let target = decode(s.events.target);
+    // Tempo and pitch are already in the control point's unit, including values beyond the graph's range.
+    let raw = match target {
+        Target::Tempo => Some((s.session.transport.tempo().unwrap_or_else(|| s.tempo()) * 1000.0).round() as i32),
+        Target::ChannelPitch(ch) => s.session.project.channel(ch).map(|c| c.pitch_cents),
+        _ => None,
+    };
+    let v = raw.unwrap_or_else(|| value(s.events.range, current_level(s, target).unwrap_or(s.events.value)));
+    set_value(s, at, v);
 }
 
 /// How far (in level) a clip made of the events may stray from them: Turn into automation clip keeps the fewest
@@ -590,7 +683,7 @@ fn simplify(line: &[(f64, f64)], tol: f64) -> Vec<usize> {
 }
 
 /// Center the minimum and maximum of the selected events without changing their distances.
-fn center(s: &mut State) {
+fn center_levels(s: &mut State) {
     let (start, end) = s.events.sel.unwrap_or_else(|| whole(s));
     let points: Vec<_> = points(s).into_iter().filter(|p| (start..end).contains(&p.0)).collect();
     let Some(min) = points.iter().map(|p| p.1).min() else { return };
@@ -707,8 +800,9 @@ pub fn menu(s: &State, x: f32, y: f32) -> Popup {
         }).into()),
         PItem::head("Tools"),
         check("Auto smoothing", EvCmd::ToggleSmoothing, s.events.auto_smooth),
+        PItem::new("Center", Cmd::Events(EvCmd::Center)).key("0"),
         {
-            let item = PItem::new("Center", Cmd::Events(EvCmd::Center));
+            let item = PItem::new("Center levels", Cmd::Events(EvCmd::CenterLevels));
             if any { item } else { item.off() }
         },
         {
@@ -871,8 +965,9 @@ impl App {
                 if s.events.relocate && points(s).last().is_some_and(|p| u64::from(p.0) + u64::from(len) > 1 << 30) {
                     return self.say("Relocating the event data would exceed the last project tick".into());
                 }
+                let imported = data.for_target(s.events.target, s.events.range);
                 piano::snapshot_as(&mut s.session, EDIT);
-                paste_events(s, &data.points, len);
+                paste_events(s, imported, len);
                 self.say(format!("Opened event data from {}", path.display()));
             }
             Err(e) => self.say(format!("Could not open event data: {e}")),
@@ -953,8 +1048,8 @@ impl App {
         let (x, y) = self.mouse;
         let ctrl = self.ctrl;
         let s = &mut self.state;
-        let alt = self.alt || s.events.tool == Tool::Paint;
-        let tick = snapped(s, crate::views::events::tick_at(s, x), alt);
+        let free = self.alt || s.events.tool.bypasses_snap();
+        let tick = snapped(s, crate::views::events::tick_at(s, x), free);
         let level = crate::views::events::level_at(s, y);
         let stroke = if ruler || ctrl || (!right && s.events.tool == Tool::Select) {
             s.events.sel = None;
@@ -975,12 +1070,12 @@ impl App {
             Stroke::Line
         } else if s.events.tool == Tool::Erase {
             piano::snapshot_as(&mut s.session, EDIT);
-            let u = unit(s, alt);
+            let u = unit(s, free);
             erase(s, tick, tick + u - 1);
             Stroke::Erase(tick)
         } else {
             piano::snapshot_as(&mut s.session, EDIT);
-            let u = unit(s, alt);
+            let u = unit(s, free);
             draw(s, (tick, level), (tick, level), u);
             Stroke::Draw { last: (tick, level), span: (tick, tick) }
         };
@@ -991,10 +1086,10 @@ impl App {
     /// The mouse moved during a stroke.
     pub fn events_drag(&mut self, stroke: Stroke, x: f32, y: f32) {
         let s = &mut self.state;
-        let alt = self.alt || s.events.tool == Tool::Paint;
-        let tick = snapped(s, crate::views::events::tick_at(s, x), alt);
+        let free = self.alt || s.events.tool.bypasses_snap();
+        let tick = snapped(s, crate::views::events::tick_at(s, x), free);
         let level = crate::views::events::level_at(s, y);
-        let u = unit(s, alt);
+        let u = unit(s, free);
         let next = match stroke {
             Stroke::Draw { last, span } => {
                 draw(s, last, (tick, level), u);
@@ -1028,7 +1123,7 @@ impl App {
     /// The button went up: a line is drawn, or the events under it interpolated (one undo step).
     pub fn events_release(&mut self, stroke: Stroke) {
         let s = &mut self.state;
-        let alt = self.alt || s.events.tool == Tool::Paint;
+        let free = self.alt || s.events.tool.bypasses_snap();
         // Zoom: a drag of 4 px or more zooms on its stretch, a click zooms in about it; the selection comes back.
         if let Stroke::Zoom(anchor, kept) = stroke {
             let dragged = s.events.sel.take().filter(|(a, b)| {
@@ -1065,7 +1160,7 @@ impl App {
                     interpolate(s, a, b, smooth);
                 }
                 _ => {
-                    let u = unit(s, alt);
+                    let u = unit(s, free);
                     draw(s, a, b, u);
                 }
             }
@@ -1147,7 +1242,15 @@ impl App {
                 None
             }
             EvCmd::Center => {
-                center(s);
+                if let Some(tick) = self.event_playhead() {
+                    let s = &mut self.state;
+                    let middle = crate::views::events::graph(s).cx();
+                    s.events.scroll = (tick - (crate::views::events::tick_at(s, middle) - s.events.scroll)).max(0.0);
+                }
+                None
+            }
+            EvCmd::CenterLevels => {
+                center_levels(s);
                 None
             }
             EvCmd::TrimSelection => {
@@ -1216,15 +1319,24 @@ impl App {
     }
 
     /// The editor's keys while it is in front (§4): Del, Ctrl+X / C / V, Ctrl+A, Ctrl+I, Ctrl+B, Ctrl+Ins / Del,
-    /// Ctrl+Left / Right, PgUp / PgDn, Shift+5.
+    /// Ctrl+Left / Right, PgUp / PgDn, Shift+5, and 0.
     pub fn events_key(&mut self, key: &crate::keys::Key, ctrl: bool, alt: bool) -> bool {
         use crate::keys::{Key, NamedKey};
         let shift = self.shift;
         let c = match key {
             Key::Named(NamedKey::ArrowLeft) if ctrl && !alt => EvCmd::SelectPrev,
             Key::Named(NamedKey::ArrowRight) if ctrl && !alt => EvCmd::SelectNext,
-            Key::Named(NamedKey::PageUp) if !ctrl && !alt => EvCmd::ZoomIn,
-            Key::Named(NamedKey::PageDown) if !ctrl && !alt => EvCmd::ZoomOut,
+            Key::Named(key @ (NamedKey::PageUp | NamedKey::PageDown)) if !ctrl && !alt => {
+                let factor = if matches!(key, NamedKey::PageUp) { ZOOM_STEP } else { 1.0 / ZOOM_STEP };
+                let (x, y) = self.mouse;
+                if self.top_hit(x, y).is_some_and(|hit| matches!(hit.action, Action::Events(EvAct::Graph | EvAct::Ruler))) {
+                    zoom_about(&mut self.state, factor, x);
+                } else {
+                    zoom(&mut self.state, factor);
+                }
+                self.damage_win(Win::Events);
+                return true;
+            }
             _ if shift && !ctrl && !alt && self.shift_digit(key, 5) => EvCmd::ZoomSelection,
             Key::Named(NamedKey::Delete) if !ctrl && !alt => EvCmd::Delete,
             Key::Named(NamedKey::Delete) if ctrl && !alt => EvCmd::DeleteSpace,
@@ -1236,6 +1348,7 @@ impl App {
             Key::Character(c) if ctrl && !alt && c.eq_ignore_ascii_case("a") => EvCmd::SelectAll,
             Key::Character(c) if ctrl && !alt && c.eq_ignore_ascii_case("i") => EvCmd::InsertValue,
             Key::Character(c) if ctrl && !alt && c.eq_ignore_ascii_case("l") => EvCmd::Lfo,
+            Key::Character(c) if !ctrl && !alt && !shift && c == "0" => EvCmd::Center,
             // Z: the Zoom tool (the original's key).
             Key::Character(c) if !ctrl && !alt && !shift && c.eq_ignore_ascii_case("z") => {
                 self.state.events.tool = Tool::Zoom;
@@ -1322,6 +1435,136 @@ mod tests {
     }
 
     #[test]
+    fn center_event_editor_follows_the_pattern_playhead_without_editing_values() {
+        use crate::app::Shown;
+        use crate::keys::Key;
+        use crate::views::events::{graph, x_of};
+        use os_model::target::TEMPO;
+
+        let mut app = App::new(None);
+        let mut project = test_project();
+        project.patterns[0].length = Some(768);
+        app.state.session.project = crate::locked::Locked::new(project);
+        app.edit_events(TEMPO, "Tempo", 0.5, None);
+        let original = [(0, 130_000), (288, 600_000), (672, 160_000)];
+        for (tick, value) in original {
+            set_value(&mut app.state, tick, value);
+        }
+        app.state.events.sel = Some((0, 400));
+        app.state.events.px_per_beat = 120.0;
+        let history = app.state.session.history.at();
+        let clock = |project: &os_model::Project| {
+            let mut engine = os_engine::Engine::new(project, &mut os_engine::SampleLibrary::default(), 48_000, os_engine::PlayMode::Pattern(1));
+            (0..700).map(|_| {
+                let (_, _, frame, _, length) = engine.next_tick().unwrap();
+                (frame, length, engine.tempo())
+            }).collect::<Vec<_>>()
+        };
+        let before = clock(&app.state.session.project);
+        assert_eq!((before[288].2, before[289].1), (600.0, 50));
+        let mut canvas = Canvas::new(1920, 1080, 1.0).unwrap();
+        app.show_playback(Shown { playing: true, tick: 620.0, ..Shown::default() });
+        app.paint(&mut canvas, None);
+        choose(&mut app, None, "Center");
+        let after = clock(&app.state.session.project);
+        assert_eq!((after[288].2, after[289].1), (600.0, 50));
+        assert_eq!(after, before);
+        assert!((x_of(&app.state, 620.0) - graph(&app.state).cx()).abs() < 0.01);
+        assert_eq!(app.state.events.sel, Some((0, 400)));
+        assert_eq!(app.state.session.history.at(), history);
+
+        choose(&mut app, None, "Center levels");
+        let transformed = clock(&app.state.session.project);
+        assert_eq!(transformed[288].2, 462.0);
+        assert!((64..=65).contains(&transformed[289].1));
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(EDIT));
+        assert_eq!(clock(&app.state.session.project), before);
+
+        let mut clip = os_model::Clip::new(1200, 384, 0, os_model::ClipSource::Pattern(1));
+        clip.window = Some((384.0, 768.0));
+        crate::playlist::arr_mut(&mut app.state.session).clips.push(clip);
+        app.set_detached(Win::Events, true);
+        let mut surface = Canvas::new(820, 360, 1.0).unwrap();
+        app.show_playback(Shown { playing: true, tick: 1480.0, song: true, ..Shown::default() });
+        app.paint_detached(Win::Events, &mut surface);
+        app.key_on(Some(Win::Events), &Key::Character("0".into()), false, false);
+        let (x, y) = app.on_surface(Win::Events, |app| {
+            let viewport = graph(&app.state);
+            assert!((x_of(&app.state, 664.0) - viewport.cx()).abs() < 0.01);
+            (viewport.cx() as usize, viewport.y as usize + 8)
+        });
+        app.paint_detached(Win::Events, &mut surface);
+        let centered = surface.pixmap.pixels()[y * 820 + x];
+        app.show_playback(Shown { playing: true, tick: 1484.0, song: true, ..Shown::default() });
+        app.paint_detached(Win::Events, &mut surface);
+        assert_ne!(surface.pixmap.pixels()[y * 820 + x], centered, "the marker moves with the current pattern position");
+        assert_eq!(app.state.session.history.at(), history);
+        assert_eq!(points(&app.state), original);
+    }
+
+    #[test]
+    fn event_keyboard_zoom_keeps_the_tick_at_the_cursor() {
+        use crate::keys::{Key, NamedKey};
+        use crate::views::events::{graph, tick_at};
+        use os_model::target::{MAIN_VOLUME, TEMPO};
+
+        let mut app = App::new(None);
+        app.state.session.project = crate::locked::Locked::new(test_project());
+        app.edit_events(MAIN_VOLUME, "Main volume", 0.8, None);
+        set_value(&mut app.state, 80, 10000);
+        app.state.events.scroll = 25.0;
+        app.edit_events_window(TEMPO, "Tempo", 0.5, None);
+        set_value(&mut app.state, 236, 600_000);
+        app.state.events.scroll = 140.0;
+        app.state.events.px_per_beat = 96.0;
+        app.state.events.sel = Some((214, 240));
+        app.set_detached(Win::Events, true);
+        let mut canvas = Canvas::new(820, 360, 1.0).unwrap();
+        app.paint_detached(Win::Events, &mut canvas);
+        let (x, y) = app.on_surface(Win::Events, |app| {
+            let g = graph(&app.state);
+            (g.x + 96.0, g.cy())
+        });
+        app.on_surface(Win::Events, |app| app.mouse_move(x, y));
+        let read_tick = |app: &mut App| app.on_surface(Win::Events, |app| tick_at(&app.state, x));
+        assert_eq!(read_tick(&mut app), 236.0);
+        let history = app.state.session.history.at();
+        let up = Key::Named(NamedKey::PageUp);
+        let down = Key::Named(NamedKey::PageDown);
+
+        app.key_on(Some(Win::Events), &up, false, false);
+        assert_eq!(app.state.events.px_per_beat, 144.0);
+        assert!((read_tick(&mut app) - 236.0).abs() < 1e-6, "the event stays under the cursor");
+        assert_eq!(app.state.events.scroll, 172.0);
+        app.on_surface(Win::Events, |app| app.mouse_move(x, graph(&app.state).y - 8.0));
+        app.key_on(Some(Win::Events), &down, false, false);
+        assert_eq!((app.state.events.px_per_beat, app.state.events.scroll), (96.0, 140.0));
+        for _ in 0..10 {
+            app.key_on(Some(Win::Events), &up, false, false);
+        }
+        assert_eq!(app.state.events.px_per_beat, ZOOM.1);
+        assert!((read_tick(&mut app) - 236.0).abs() < 1e-6);
+        for _ in 0..20 {
+            app.key_on(Some(Win::Events), &down, false, false);
+        }
+        assert_eq!((app.state.events.px_per_beat, app.state.events.scroll), (ZOOM.0, 0.0));
+        assert_eq!(app.state.events_back.as_ref().unwrap().scroll, 25.0);
+        assert_eq!(app.state.events.sel, Some((214, 240)));
+        assert_eq!(app.state.session.history.at(), history);
+        assert_eq!(points(&app.state), [(236, 600_000)]);
+        assert_eq!(points_of(&app.state, MAIN_VOLUME), [(80, 10000)]);
+
+        let mut engine = os_engine::Engine::new(&app.state.session.project, &mut os_engine::SampleLibrary::default(), 48_000, os_engine::PlayMode::Pattern(1));
+        for _ in 0..236 {
+            engine.next_tick().unwrap();
+        }
+        assert_eq!(engine.tempo(), 130.0);
+        assert_eq!(engine.next_tick().unwrap().1, 236.0);
+        assert_eq!(engine.tempo(), 600.0);
+        assert_eq!(engine.next_tick().unwrap().4, 50);
+    }
+
+    #[test]
     fn event_editor_tools_and_detached_view() {
         use os_model::target;
         let mut app = App::new(None);
@@ -1344,7 +1587,7 @@ mod tests {
         app.state.events.sel = Some((0, 25));
         choose(&mut app, None, "Trim selection");
         assert_eq!(points(&app.state), [(0, 4000), (24, 8000)]);
-        choose(&mut app, None, "Center");
+        choose(&mut app, None, "Center levels");
         assert_eq!(points(&app.state), [(0, 6000), (24, 10000)]);
         assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(EDIT));
         assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(EDIT));
@@ -1402,7 +1645,8 @@ mod tests {
         app.key_on(Some(Win::Events), &cut, true, false);
         assert!(points(&app.state).is_empty());
         assert_eq!(points_of(&app.state, MAIN_VOLUME), [(0, 4000)]);
-        assert_eq!(app.state.events.clipboard, Some((vec![(24, 0.75)], 48)));
+        let data = app.state.events.clipboard.as_ref().unwrap();
+        assert_eq!((data.points.as_slice(), data.length), (&[(24, 0.75)][..], 48));
 
         app.on_surface(Win::Events, |app| choose(app, Some("View"), "Show other event editor"));
         assert_eq!(app.state.events.target, MAIN_VOLUME);
@@ -1502,7 +1746,10 @@ mod tests {
             assert_eq!(back.sel, Some((24 * scale, 72 * scale)));
             assert_eq!(s.events.scroll, 34.5 * f64::from(scale));
             assert_eq!(back.scroll, 12.5 * f64::from(scale));
-            assert_eq!(s.events.clipboard, Some((vec![(12 * scale, 0.75)], 48 * scale)));
+            let data = s.events.clipboard.as_ref().unwrap();
+            assert_eq!(u32::from(data.ppq), 96 * scale);
+            assert_eq!((data.points.as_slice(), data.length), (&[(12 * scale, 0.75)][..], 48 * scale));
+            assert_eq!(data.raw.as_ref().unwrap().values, [12000]);
             assert!(back.clipboard.is_none());
             assert_eq!(points(s), [(96 * scale, -600)]);
             assert_eq!(points_of(s, MAIN_VOLUME), [(36 * scale, 12000)]);
@@ -1531,6 +1778,9 @@ mod tests {
         let rack_id = app.state.session.project.channels[2].id.0;
         let mixer_id = app.state.session.project.mixer[1].id.0;
         app.edit_events(channel(2, CHANNEL_VOLUME), "Channel volume", 0.8, None);
+        set_value(&mut app.state, 0, 20_000);
+        app.state.events.sel = Some((0, 12));
+        app.events_cmd(EvCmd::Copy);
         app.edit_events_window(mixer(1, MIXER_VOLUME), "Mixer volume", 0.8, None);
         app.set_detached(Win::Events, true);
         let command = Command::MoveChannel { channel: rack_id, row: 1 };
@@ -1538,6 +1788,9 @@ mod tests {
         assert_eq!(app.state.events_back.as_ref().map(|e| e.target), Some(channel(1, CHANNEL_VOLUME)));
 
         app.on_surface(Win::Events, |app| choose(app, Some("View"), "Show other event editor"));
+        app.state.events.sel = Some((24, 48));
+        app.on_surface(Win::Events, |app| choose(app, None, "Paste"));
+        assert_eq!(points(&app.state), [(0, 20_000), (24, 20_000)]);
         crate::mixer::run(&mut app, crate::mixer::MCmd::MoveRight(1));
         assert_eq!(app.state.session.project.mixer[2].id.0, mixer_id);
         assert_eq!(app.state.events_back.as_ref().map(|e| e.target), Some(mixer(2, MIXER_VOLUME)));
@@ -1547,6 +1800,187 @@ mod tests {
         assert!(app.state.shown(Win::Events));
         assert_eq!(app.state.events.target, mixer(2, MIXER_VOLUME));
         assert!(app.state.events_back.is_none());
+    }
+
+    #[test]
+    fn insert_current_value_captures_live_midi_tempo_in_the_active_editor() {
+        use crate::midi_in::{self, Ev};
+        use crate::remote::{RAct, RCmd};
+        use os_model::target::{MAIN_VOLUME, TEMPO};
+
+        let mut app = App::new(None);
+        app.state.session.project = crate::locked::Locked::new(test_project());
+        let device = "Event editor tempo controller";
+        let settings = &app.state.session.settings;
+        crate::midi_cfg::set_input(settings, device, crate::midi_cfg::InCfg { enabled: true, port: Some(7) });
+        crate::midi_cfg::Switch::Remote.set(settings, true);
+        crate::prefs::set_check(&crate::prefs::PICKUP, false);
+        let send = |app: &mut App, level| app.midi_events(vec![Ev {
+            dev: std::sync::Arc::from(device),
+            msg: midi_in::parse(&[0xb1, 74, level]).unwrap(),
+            at: std::time::Instant::now(),
+        }]);
+        app.remote_cmd(RCmd::Link(crate::typein::Target::Tempo));
+        send(&mut app, 20);
+        if app.state.link_box.is_some() {
+            app.act(Action::Remote(RAct::Accept));
+        }
+
+        let base = 130.0;
+        app.state.set_tempo(base);
+        app.edit_events(TEMPO, "Tempo", crate::playlist::tempo_value(base), None);
+        app.state.events.sel = Some((24, 48));
+        app.edit_events_window(MAIN_VOLUME, "Main volume", 0.8, None);
+        set_value(&mut app.state, 12, 6400);
+        send(&mut app, 127);
+        assert_eq!(app.state.tempo(), 522.0);
+        choose(&mut app, Some("View"), "Show other event editor");
+        assert_eq!(app.state.events.target, TEMPO);
+        assert_eq!(app.state.events.value, crate::playlist::tempo_value(base));
+        choose(&mut app, None, "Insert current controller value");
+        assert_eq!(points(&app.state), [(24, 522_000)]);
+        assert_eq!(points_of(&app.state, MAIN_VOLUME), [(12, 6400)]);
+
+        // Clear the manual tempo change without adding an Undo entry, so playback must change tempo at the event.
+        app.state.set_tempo(base);
+        let sample_clock = |project: &os_model::Project| {
+            let mut engine = os_engine::Engine::new(project, &mut os_engine::SampleLibrary::new(None), 48_000, os_engine::PlayMode::Pattern(1));
+            (0..60).map(|_| {
+                let (_, _, frame, _, length) = engine.next_tick().unwrap();
+                (frame, length, engine.tempo())
+            }).collect::<Vec<_>>()
+        };
+        let before = sample_clock(&app.state.session.project);
+        assert_eq!(before[23].2, base);
+        assert_eq!(before[24].2, 522.0);
+        assert!((230..=231).contains(&before[24].1));
+        assert!((57..=58).contains(&before[25].1));
+
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(EDIT));
+        assert!(points(&app.state).is_empty());
+        assert!((230..=231).contains(&sample_clock(&app.state.session.project)[25].1));
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(EDIT));
+        let path = std::env::temp_dir().join(format!("lemon-insert-current-{}.lemon", std::process::id()));
+        assert!(app.save_to_result(path.clone()));
+        app.open(path.clone());
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(points_of(&app.state, TEMPO), [(24, 522_000)]);
+        assert_eq!(points_of(&app.state, MAIN_VOLUME), [(12, 6400)]);
+        assert_eq!(sample_clock(&app.state.session.project), before);
+    }
+
+    #[test]
+    fn event_clipboard_preserves_native_tempo_and_converts_other_targets() {
+        use os_model::target::{MAIN_VOLUME, TEMPO};
+
+        let mut app = App::new(None);
+        app.state.session.project = crate::locked::Locked::new(test_project());
+        app.edit_events(TEMPO, "Tempo", 0.5, None);
+        set_value(&mut app.state, 24, 600_000);
+        set_value(&mut app.state, 48, 130_000);
+        app.state.events.sel = Some((20, 48));
+        choose(&mut app, None, "Copy");
+
+        app.edit_events_window(MAIN_VOLUME, "Main volume", 0.8, None);
+        app.state.events.sel = Some((40, 68));
+        choose(&mut app, None, "Paste");
+        assert_eq!(points(&app.state), [(44, 16000)]);
+        choose(&mut app, Some("View"), "Show other event editor");
+        assert_eq!(app.state.events.target, TEMPO);
+        app.state.events.sel = Some((80, 108));
+        choose(&mut app, None, "Paste");
+
+        let clock = |project: &os_model::Project| {
+            let mut engine = os_engine::Engine::new(project, &mut os_engine::SampleLibrary::default(), 48_000, os_engine::PlayMode::Pattern(1));
+            (0..110).map(|_| {
+                let (_, _, frame, _, length) = engine.next_tick().unwrap();
+                (frame, length, engine.tempo())
+            }).collect::<Vec<_>>()
+        };
+        let actual = clock(&app.state.session.project);
+        assert_eq!(actual[25].1, 50);
+        assert_eq!(actual[83].2, 130.0);
+        assert_eq!((actual[84].2, actual[85].1), (600.0, 50));
+        let copied = [(24, 600_000), (48, 130_000), (84, 600_000)];
+        assert_eq!(points(&app.state), copied);
+        assert_eq!(points_of(&app.state, MAIN_VOLUME), [(44, 16000)]);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(EDIT));
+        assert_eq!(points(&app.state), copied[..2]);
+        assert!((230..=231).contains(&clock(&app.state.session.project)[85].1));
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(EDIT));
+
+        let path = std::env::temp_dir().join(format!("lemon-event-clipboard-{}.lemon", std::process::id()));
+        assert!(app.save_to_result(path.clone()));
+        app.open(path.clone());
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(points_of(&app.state, TEMPO), copied);
+        assert_eq!(points_of(&app.state, MAIN_VOLUME), [(44, 16000)]);
+        assert_eq!(clock(&app.state.session.project), actual);
+    }
+
+    #[test]
+    fn event_file_round_trip_preserves_exact_native_tempo_and_selection() {
+        use os_model::target::TEMPO;
+
+        let dir = std::env::temp_dir().join(format!("lemon-event-raw-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Tempo.lemonevents");
+        let legacy = dir.join("Normalized.lemonevents");
+        let project = dir.join("Restored.lemon");
+        let mut app = App::new(None);
+        app.state.session.project = crate::locked::Locked::new(test_project());
+        app.edit_events(TEMPO, "Tempo", 0.5, None);
+        let original = [(8, 110_000), (24, 600_000), (49, 300_000), (98, 180_000)];
+        for (tick, value) in original {
+            set_value(&mut app.state, tick, value);
+        }
+        let sample_clock = |project: &os_model::Project| {
+            let mut engine = os_engine::Engine::new(project, &mut os_engine::SampleLibrary::new(None), 48_000, os_engine::PlayMode::Pattern(1));
+            (0..110).map(|_| {
+                let (_, _, frame, _, length) = engine.next_tick().unwrap();
+                (frame, length, engine.tempo())
+            }).collect::<Vec<_>>()
+        };
+        let before = sample_clock(&app.state.session.project);
+        assert_eq!(before[24].2, 600.0);
+        assert_eq!(before[25].1, 50);
+
+        app.state.events.sel = Some((20, 84));
+        crate::dialog::fake::answer(Some(path.clone()));
+        choose(&mut app, Some("File"), "Save event data as...");
+        let mut old: EventFile = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!((old.version, old.length, old.points[0]), (1, 64, (4, 1.0)));
+        assert_eq!(old.points[1].0, 29);
+        assert_eq!(old.raw.take().unwrap().values, [600_000, 300_000]);
+        // An older transfer contains only the normalized projection of the same selection.
+        std::fs::write(&legacy, serde_json::to_vec(&old).unwrap()).unwrap();
+        assert_eq!(erase(&mut app.state, 20, 83), 2);
+        let outside = [(8, 110_000), (98, 180_000)];
+        let load = |app: &mut App, path: &Path| {
+            crate::dialog::fake::answer(Some(path.to_path_buf()));
+            choose(app, Some("File"), "Open event data...");
+        };
+        load(&mut app, &legacy);
+        assert_eq!(point(&app.state, 24), Some(522_000));
+        let clipped = sample_clock(&app.state.session.project);
+        assert_eq!(clipped[24].2, 522.0);
+        assert!((57..=58).contains(&clipped[25].1));
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(EDIT));
+        assert_eq!(points(&app.state), outside);
+
+        load(&mut app, &path);
+        assert_eq!(app.state.events.sel, Some((20, 84)));
+        assert_eq!(points(&app.state), original);
+        assert_eq!(sample_clock(&app.state.session.project), before);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(EDIT));
+        assert_eq!(points(&app.state), outside);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(EDIT));
+
+        assert!(app.save_to_result(project.clone()));
+        app.open(project);
+        assert_eq!(points_of(&app.state, TEMPO), original);
+        assert_eq!(sample_clock(&app.state.session.project), before);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1594,8 +2028,9 @@ mod tests {
         assert_eq!(delete(s), 2);
         assert_eq!(points(s), vec![(96, 12800)]);
         s.events.sel = None;
+        s.session.project.get_mut().channels[0].volume = 0.625;
         insert_value(s);
-        assert_eq!(point(s, 0), Some(6400), "the value it had when the editor opened");
+        assert_eq!(point(s, 0), Some(8000), "the channel's current volume");
         // Copy and paste: the selection's events from its start, pasted over the stretch they cover.
         draw(s, (24, 0.25), (48, 0.5), 24);
         s.events.sel = Some((24, 72));
@@ -1648,6 +2083,81 @@ mod tests {
         assert_eq!(points(s), vec![(0, 0), (24, 1875), (48, 12800)]);
         s.events.sel = None;
         assert!(!space(s, true), "needs a selection");
+    }
+
+    #[test]
+    fn erase_and_spline_interpolation_use_exact_tempo_event_ticks_with_beat_snap() {
+        use os_model::target::{MAIN_VOLUME, TEMPO};
+
+        let mut app = App::new(None);
+        app.state.session.project = crate::locked::Locked::new(test_project());
+        assert_eq!(app.state.session.project.ppq, 96);
+        app.edit_events(TEMPO, "Tempo", 0.5, None);
+        choose(&mut app, Some("Snap"), "Beat");
+        assert_eq!(unit(&app.state, false), 96);
+        let original = [(24, 90_000), (31, 138_000), (37, 400_000), (43, 300_000), (55, 394_000), (72, 122_000)];
+        for (tick, value) in original {
+            set_value(&mut app.state, tick, value);
+        }
+        piano::set_control(&mut app.state.session, (MAIN_VOLUME >> 16) as u16, MAIN_VOLUME as u16, 37, 9600);
+
+        let clock = |project: &os_model::Project| {
+            let mut e = os_engine::Engine::new(project, &mut os_engine::SampleLibrary::new(None), 48_000, os_engine::PlayMode::Pattern(1));
+            (0..80).map(|i| {
+                let (_, tick, frame, _, len) = e.next_tick().unwrap();
+                assert_eq!(tick, f64::from(i));
+                (frame, len, e.tempo())
+            }).collect::<Vec<_>>()
+        };
+        let before = clock(&app.state.session.project);
+        assert_eq!(before[43].2, 300.0);
+        assert_eq!(before[44].1, 100);
+        let mut c = Canvas::new(1920, 1080, 1.0).unwrap();
+        let move_to = |app: &mut App, tick: u32, level: f32| {
+            let g = hit_rect(app, &Action::Events(EvAct::Graph));
+            app.mouse_move(crate::views::events::x_of(&app.state, f64::from(tick) + 0.25), g.bottom() - g.h * level);
+        };
+
+        app.act(Action::Events(EvAct::Tool(Tool::Interpolate)));
+        app.paint(&mut c, None);
+        move_to(&mut app, 31, 0.25);
+        app.mouse_down_right();
+        move_to(&mut app, 55, 0.75);
+        app.mouse_up();
+        let spline = points(&app.state);
+        assert_eq!(spline, [(24, 90_000), (31, 138_000), (37, 175_490), (43, 266_000), (55, 394_000), (72, 122_000)]);
+        let interpolated = clock(&app.state.session.project);
+        assert_eq!(interpolated[43].2, 266.0);
+        assert!((112..=113).contains(&interpolated[44].1));
+        assert_eq!(interpolated[..32], before[..32], "earlier events and timing stay exact");
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(EDIT));
+        assert_eq!(points(&app.state), original);
+        assert_eq!(clock(&app.state.session.project), before);
+
+        app.act(Action::Events(EvAct::Tool(Tool::Erase)));
+        app.paint(&mut c, None);
+        move_to(&mut app, 31, 0.5);
+        app.mouse_down();
+        move_to(&mut app, 43, 0.5);
+        app.mouse_up();
+        let erased = [(24, 90_000), (55, 394_000), (72, 122_000)];
+        assert_eq!(points(&app.state), erased);
+        assert_eq!(points_of(&app.state, MAIN_VOLUME), [(37, 9600)]);
+        let after = clock(&app.state.session.project);
+        assert_eq!(after[43].2, 90.0, "playback holds the preceding off-grid tempo");
+        assert!((333..=334).contains(&after[44].1));
+        assert_eq!(after[55].2, 394.0, "the later point in the same beat survived");
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(EDIT));
+        assert_eq!(clock(&app.state.session.project), before);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(EDIT));
+
+        let path = std::env::temp_dir().join(format!("lemon-event-ticks-{}.lemon", std::process::id()));
+        assert!(app.save_to_result(path.clone()));
+        app.open(path.clone());
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(points_of(&app.state, TEMPO), erased);
+        assert_eq!(points_of(&app.state, MAIN_VOLUME), [(37, 9600)]);
+        assert_eq!(clock(&app.state.session.project), after);
     }
 
     /// Tools ▸ Scale levels and LFO: the piano roll's dialogs preview on the control's events, Accept is one undo step

@@ -214,6 +214,7 @@ pub enum Act {
     PropertyFlag(crate::note_properties::Flag),
     GateMenu,
     GateToOnset,
+    GateOnlySelection,
     RiffStyle,
     RiffHarmony,
     RiffRhythm,
@@ -342,6 +343,11 @@ fn pct(v: f32) -> i64 {
 }
 
 impl Ui {
+    pub(crate) fn notes_before_preview(&self, pattern: u16, notes: &[Note]) -> Option<&[Note]> {
+        let se = self.session.as_ref()?;
+        (se.pattern == pattern && se.shown && se.last == notes).then_some(&se.base)
+    }
+
     pub(crate) fn committed_pattern(&self, project: &os_model::Project) -> Option<CommittedPattern> {
         let se = self.session.as_ref()?;
         let pattern = project.pattern(se.pattern)?;
@@ -473,6 +479,8 @@ impl Ui {
         let chop = self.tool == Tool::Chop;
         let r = &self.rand;
         match a {
+            Act::GateToOnset => self.articulation.to_onset,
+            Act::GateOnlySelection => self.articulation.selected_onsets,
             Act::RandPattern => r.pattern,
             Act::RandLevels => r.levels,
             Act::Porta => r.porta,
@@ -660,13 +668,18 @@ fn run(s: &mut State, step: Option<&'static str>) -> bool {
         Tool::Riff => riff_notes(s, step),
         Tool::Articulate => {
             let set = d.articulation;
-            let ch = piano::channel(s);
-            let mut onsets: Vec<u32> = piano::notes(&s.session).iter().filter(|n| Some(n.channel) == ch && !n.muted() && !n.slide())
-                .map(|n| n.position).collect();
-            onsets.sort_unstable();
-            onsets.dedup();
             let unit = u32::from((s.session.project.ppq / 4).max(1));
-            crate::piano_tools::apply_as(s, |_, notes| set.apply(notes, &onsets, unit), step)
+            crate::piano_tools::apply_as(s, |s, notes| {
+                let mut onsets = Vec::new();
+                if set.to_onset {
+                    let ch = piano::channel(s);
+                    let guides: &[Note] = if set.selected_onsets { &notes } else { piano::notes(&s.session) };
+                    onsets.extend(guides.iter().filter(|n| Some(n.channel) == ch && !n.muted() && !n.slide()).map(|n| n.position));
+                    onsets.sort_unstable();
+                    onsets.dedup();
+                }
+                set.apply(notes, &onsets, unit)
+            }, step)
         }
         Tool::Flam => {
             let set = d.flam;
@@ -1007,10 +1020,13 @@ impl Ui {
 pub fn act(s: &mut State, a: Act) {
     if let Some(draft) = s.piano_dlg.properties.as_mut() {
         match a {
-            Act::Reset => draft.note = draft.original,
-            Act::PropertyFlag(flag) => flag.toggle(&mut draft.note),
+            Act::Reset => draft.reset(),
+            Act::PropertyFlag(flag) => draft.toggle_flag(flag),
             _ => {}
         }
+        return;
+    }
+    if a == Act::GateOnlySelection && !gate_selection_available(s) {
         return;
     }
     let span = limit::span(&base_targets(s));
@@ -1036,6 +1052,7 @@ pub fn act(s: &mut State, a: Act) {
         },
         Act::RandPattern => d.rand.pattern = !d.rand.pattern,
         Act::GateToOnset => d.articulation.to_onset = !d.articulation.to_onset,
+        Act::GateOnlySelection => d.articulation.selected_onsets = !d.articulation.selected_onsets,
         Act::RiffSeed(up) => {
             d.riff.seed = if up { d.riff.seed.wrapping_add(1) } else { d.riff.seed.wrapping_sub(1) };
         }
@@ -1114,6 +1131,11 @@ pub fn gate_menu(set: &crate::piano_phrasing::Articulation) -> Vec<PItem> {
     [25, 50, 75, 90, 100, 110, 125].into_iter().map(|gate| {
         PItem::new(format!("{gate}%"), Cmd::Piano(crate::piano_tools::NCmd::ArticulateGate(gate))).mark(Mark::Radio(set.gate == gate))
     }).collect()
+}
+
+pub(crate) fn gate_selection_available(s: &State) -> bool {
+    s.piano_dlg.tool == Tool::Articulate && s.piano_dlg.articulation.to_onset
+        && !s.piano.selection(s.pattern(), piano::channel(s)).is_empty()
 }
 
 pub fn riff_menu(d: &Ui, menu: Act) -> Vec<PItem> {

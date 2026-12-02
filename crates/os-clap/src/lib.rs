@@ -28,7 +28,7 @@ use clap_sys::events::{
     CLAP_TRANSPORT_HAS_TEMPO, CLAP_TRANSPORT_HAS_TIME_SIGNATURE, CLAP_TRANSPORT_IS_LOOP_ACTIVE, CLAP_TRANSPORT_IS_PLAYING,
 };
 use clap_sys::fixedpoint::{CLAP_BEATTIME_FACTOR, CLAP_SECTIME_FACTOR};
-use clap_sys::ext::audio_ports::{clap_audio_port_info, clap_plugin_audio_ports, CLAP_EXT_AUDIO_PORTS};
+use clap_sys::ext::audio_ports::{clap_audio_port_info, clap_plugin_audio_ports, CLAP_AUDIO_PORT_IS_MAIN, CLAP_EXT_AUDIO_PORTS};
 use clap_sys::ext::gui::{clap_host_gui, clap_plugin_gui, clap_window, clap_window_handle, CLAP_EXT_GUI, CLAP_WINDOW_API_COCOA, CLAP_WINDOW_API_WIN32, CLAP_WINDOW_API_X11};
 use clap_sys::ext::latency::{clap_host_latency, clap_plugin_latency, CLAP_EXT_LATENCY};
 use clap_sys::ext::note_ports::{clap_note_port_info, clap_plugin_note_ports, CLAP_EXT_NOTE_PORTS, CLAP_NOTE_DIALECT_CLAP};
@@ -43,7 +43,7 @@ use clap_sys::ext::voice_info::{clap_host_voice_info, clap_plugin_voice_info, cl
 use clap_sys::factory::plugin_factory::{clap_plugin_factory, CLAP_PLUGIN_FACTORY_ID};
 use clap_sys::host::clap_host;
 use clap_sys::plugin::clap_plugin;
-use clap_sys::process::{clap_process, CLAP_PROCESS_CONTINUE, CLAP_PROCESS_CONTINUE_IF_NOT_QUIET, CLAP_PROCESS_TAIL};
+use clap_sys::process::{clap_process, CLAP_PROCESS_CONTINUE, CLAP_PROCESS_CONTINUE_IF_NOT_QUIET, CLAP_PROCESS_ERROR, CLAP_PROCESS_TAIL};
 use clap_sys::stream::{clap_istream, clap_ostream};
 use clap_sys::version::{clap_version_is_compatible, CLAP_VERSION};
 use os_engine::voices::VoiceLedger;
@@ -774,9 +774,9 @@ pub struct Plugin {
     /// audio-ports extension is taken as stereo in and out.
     ins: usize,
     outs: usize,
-    /// Channels of the ports after the main ones (a sidechain input, extra outputs). CLAP wants a buffer for every
-    /// port it declares: the first extra input gets the slot's sidechain input when it has one, the others silence;
-    /// extra outputs get unheard scratch (spec: audio/sidechain.md "Hosted plugins' input buses").
+    has_main_input: bool,
+    /// Channels of the auxiliary ports in physical order, including input port zero on an aux-only effect.
+    /// CLAP wants a buffer for every declared port, including an unassigned auxiliary input.
     aux_ins: Vec<usize>,
     aux_in_names: Vec<Option<String>>,
     aux_outs: Vec<usize>,
@@ -1096,7 +1096,7 @@ impl Plugin {
                     numerator: 4,
                     denominator: 4,
                     looping: None,
-                }),
+                }, 1),
                 sounding: false,
                 dbg_peak: 0.0,
                 dbg_frames: 0,
@@ -1106,6 +1106,7 @@ impl Plugin {
                 audio_ports,
                 ins: 2,
                 outs: 2,
+                has_main_input: true,
                 aux_ins: Vec::new(),
                 aux_in_names: Vec::new(),
                 aux_outs: Vec::new(),
@@ -1191,10 +1192,11 @@ impl Plugin {
         };
     }
 
-    /// The channels of the plugin's input and output ports, the main one first (main thread, inactive: ports only
-    /// change then), and buffers for them. Without the audio-ports extension the plugin is taken as stereo in and out.
+    /// The channels of the plugin's input and output ports, and buffers for them (main thread, inactive).
+    /// A CLAP main input is explicitly flagged at index 0. When no input is flagged, every input is auxiliary.
+    /// Without the audio-ports extension the plugin is taken as stereo in and out.
     fn read_ports(&mut self) {
-        let ports = |is_input: bool| -> Option<Vec<(usize, Option<String>)>> {
+        let ports = |is_input: bool| -> Option<Vec<(usize, Option<String>, bool)>> {
             let ports = unsafe { self.audio_ports.as_ref() }?;
             let count = unsafe { ports.count.map_or(0, |c| c(self.plugin, is_input)) }.min(MAX_PORTS);
             Some(
@@ -1204,18 +1206,21 @@ impl Plugin {
                         let mut info: clap_audio_port_info = unsafe { std::mem::zeroed() };
                         let ok = unsafe { ports.get.is_some_and(|g| g(self.plugin, i, is_input, &mut info)) };
                         match ok {
-                            true => ((info.channel_count as usize).min(64), Some(fixed_str(&info.name))),
-                            false => (2, None),
+                            true => ((info.channel_count as usize).min(64), Some(fixed_str(&info.name)), info.flags & CLAP_AUDIO_PORT_IS_MAIN != 0),
+                            false => (2, None, i == 0),
                         }
                     })
                     .collect(),
             )
         };
-        let stereo = || vec![(2, None)];
+        let stereo = || vec![(2, None, true)];
         let (ins, outs) = (ports(true).unwrap_or_else(stereo), ports(false).unwrap_or_else(stereo));
-        (self.ins, self.outs) = (ins.first().map_or(0, |p| p.0), outs.first().map_or(0, |p| p.0));
-        self.aux_ins = ins.iter().skip(1).map(|p| p.0).collect();
-        self.aux_in_names = ins.iter().enumerate().skip(1).map(|(bus, (channels, name))| {
+        self.has_main_input = ins.first().is_some_and(|p| p.2);
+        self.ins = ins.first().filter(|p| p.2).map_or(0, |p| p.0);
+        self.outs = outs.first().map_or(0, |p| p.0);
+        let first_aux_input = usize::from(self.has_main_input);
+        self.aux_ins = ins.iter().skip(first_aux_input).map(|p| p.0).collect();
+        self.aux_in_names = ins.iter().enumerate().skip(first_aux_input).map(|(bus, (channels, name, _))| {
             (*channels > 0).then_some(name.as_deref()).flatten().map(|name| {
                 let name = name.trim();
                 if name.is_empty() { format!("Input {}", bus + 1) } else { name.into() }
@@ -1296,13 +1301,13 @@ impl Plugin {
                 }
             }
         }
-        self.take_note_ends(before);
+        self.take_note_ends(before, 0);
         self.order.clear();
     }
 
     /// Moves the voice ends the plugin reported since `param_out` held `from` events into the voice list, keeping the
     /// parameter events for the app (spec: audio/voices.md §2.4).
-    fn take_note_ends(&mut self, from: usize) {
+    fn take_note_ends(&mut self, from: usize, block_offset: u32) {
         let mut w = from;
         for r in from..self.param_out.len() {
             match self.param_out[r] {
@@ -1323,8 +1328,9 @@ impl Plugin {
                         c.1 = Some(bits);
                     }
                 }
-                OutEv::Note(note) => {
+                OutEv::Note(mut note) => {
                     if self.capture && self.notes_out.len() < MAX_OUT {
+                        note.offset = note.offset.saturating_add(block_offset);
                         self.notes_out.push(note);
                     }
                 }
@@ -1661,7 +1667,15 @@ impl Plugin {
         };
         let mut r = Reader(data, 0);
         let stream = clap_istream { ctx: &mut r as *mut Reader as *mut c_void, read: Some(read) };
-        unsafe { (*self.state).load.is_some_and(|f| f(self.plugin, &stream)) }
+        let restored = unsafe { (*self.state).load.is_some_and(|f| f(self.plugin, &stream)) };
+        if restored {
+            // The restored state supersedes pending edits and reports from before the load. Keep gesture boundaries
+            // so the UI can close an open edit, and leave scheduled timeline automation in its own queue.
+            self.param_queue.clear();
+            self.param_out.retain(|event| !matches!(event, OutEv::Value(..)));
+            self.host_data.attention.raise();
+        }
+        restored
     }
 
     /// Copies the output ports after the main one, as the chunk of `n` frames just processed left them in scratch, to
@@ -1686,11 +1700,6 @@ impl Plugin {
         }
     }
 
-    /// Processes `n` frames (≤ max) with the queued events whose time falls inside them.
-    fn process_chunk(&mut self, left: &mut [f32], right: &mut [f32]) {
-        self.process_chunk_in(left, right, None, &[], 0);
-    }
-
     /// The plugin reported that it is done (no CONTINUE / TAIL, and quiet output with CONTINUE_IF_NOT_QUIET) and
     /// nothing is queued for it: no notes, no parameter changes, no automation, no request to be processed. CLAP lets
     /// the host stop calling such an instance until something arrives (or, for an effect, until its input is not
@@ -1704,9 +1713,9 @@ impl Plugin {
             && self.midi_queue.is_empty() && self.levels_due.is_none()
     }
 
-    /// `process_chunk` with an audio input (effects): `input` holds the frames to process, `left` / `right` receive
-    /// the output. `aux` holds each auxiliary bus for the whole block and `at` is this chunk's start in it.
-    fn process_chunk_in(&mut self, left: &mut [f32], right: &mut [f32], input: Option<(&mut [f32], &mut [f32])>, aux: &[Option<os_engine::EffectInput<'_>>], at: usize) {
+    /// Processes a chunk with its queued events and optional audio input. `aux` holds each auxiliary bus for the
+    /// whole block and `at` is this chunk's start in it. Returns whether this chunk's outputs are valid.
+    fn process_chunk_in(&mut self, left: &mut [f32], right: &mut [f32], input: Option<(&mut [f32], &mut [f32])>, aux: &[Option<os_engine::EffectInput<'_>>], at: usize) -> bool {
         let n = left.len() as u32;
         // This block answers a request to be processed; one made while it runs asks for the next.
         self.host_data.process.store(false, Ordering::Release);
@@ -1981,7 +1990,7 @@ impl Plugin {
         }
         self.out_ptrs.extend((0..self.aux_outs.iter().sum::<usize>()).map(|c| spare(aux_out_at + c)));
         self.in_ptrs.clear();
-        let has_in = input.is_some() && (self.ins > 0 || !self.aux_ins.is_empty());
+        let has_in = input.is_some() && (self.has_main_input || !self.aux_ins.is_empty());
         if let Some((l, r)) = input.filter(|_| self.ins > 0) {
             if self.ins == 1 {
                 let s = spare(0);
@@ -2035,7 +2044,7 @@ impl Plugin {
         self.in_bufs.clear();
         if has_in {
             let mut at = 0;
-            for ch in std::iter::once(self.ins).chain(self.aux_ins.iter().copied()) {
+            for ch in self.has_main_input.then_some(self.ins).into_iter().chain(self.aux_ins.iter().copied()) {
                 // SAFETY: `in_ptrs` holds the main port's channels, then every other port's.
                 self.in_bufs.push(port(unsafe { self.in_ptrs.as_mut_ptr().add(at) }, ch));
                 at += ch;
@@ -2044,7 +2053,7 @@ impl Plugin {
         // The engine's transport while playing; without one the host is free running (spec: plugins/vst3-hosting.md §1).
         let transport = match self.chunk_song {
             Some(t) => {
-                self.transport_ev = transport_event(&t);
+                self.transport_ev = transport_event(&t, self.rate);
                 &self.transport_ev as *const clap_event_transport
             }
             None => ptr::null(),
@@ -2062,22 +2071,30 @@ impl Plugin {
         };
         let before = self.param_out.len();
         let status = unsafe { (*self.plugin).process.map_or(CLAP_PROCESS_CONTINUE, |f| f(self.plugin, &p)) };
-        // A mono output is heard on both sides.
-        if self.outs == 1 {
-            right.copy_from_slice(left);
+        let valid = status != CLAP_PROCESS_ERROR;
+        if valid {
+            // A mono output is heard on both sides.
+            if self.outs == 1 {
+                right.copy_from_slice(left);
+            }
+            // Sound on an extra output port counts too (a drum's own output).
+            let extra = (aux_out_at..aux_out_at + self.aux_outs.iter().sum::<usize>())
+                .any(|c| self.scratch[c * max..c * max + frames].iter().any(|v| v.abs() > QUIET));
+            let loud = extra || left.iter().chain(right.iter()).any(|v| v.abs() > QUIET);
+            self.sounding = status == CLAP_PROCESS_CONTINUE || status == CLAP_PROCESS_TAIL
+                || (status == CLAP_PROCESS_CONTINUE_IF_NOT_QUIET && loud);
+            self.take_note_ends(before, u32::try_from(at).unwrap_or(u32::MAX));
+        } else {
+            // A failed process call has no usable output. Leave the events from earlier, successful chunks alone.
+            self.param_out.truncate(before);
+            self.sounding = false;
         }
-        // CONTINUE / TAIL: the plugin says it is still going; CONTINUE_IF_NOT_QUIET: while its output is not silent.
-        // Sound on an extra output port counts too (a drum's own output).
-        let extra = (aux_out_at..aux_out_at + self.aux_outs.iter().sum::<usize>()).any(|c| self.scratch[c * max..c * max + frames].iter().any(|v| v.abs() > QUIET));
-        let loud = extra || left.iter().chain(right.iter()).any(|v| v.abs() > QUIET);
-        self.sounding = status == CLAP_PROCESS_CONTINUE || status == CLAP_PROCESS_TAIL || (status == CLAP_PROCESS_CONTINUE_IF_NOT_QUIET && loud);
         self.steady += i64::from(n);
-        // Voices: the ends it reported, none once it sleeps, released voices ringing out (spec: audio/voices.md §2).
-        self.take_note_ends(before);
         if !self.sounding {
             self.ledger.quiet(true);
         }
         self.ledger.advance(f64::from(n) / f64::from(self.rate.max(1)));
+        valid
     }
 }
 
@@ -2260,6 +2277,9 @@ impl os_host::Plugin for Plugin {
     fn extra_output_names(&self) -> Vec<String> {
         self.aux_out_names.clone()
     }
+    fn has_main_input(&self) -> bool {
+        self.has_main_input && self.ins > 0
+    }
     fn extra_input_names(&self) -> Vec<Option<String>> {
         self.aux_in_names.clone()
     }
@@ -2290,7 +2310,7 @@ impl os_host::Plugin for Plugin {
 
 impl os_engine::Instrument for Plugin {
     fn note_only(&self) -> bool {
-        self.note_outputs && self.ins == 0 && self.outs == 0
+        self.note_outputs && self.ins == 0 && self.aux_ins.iter().all(|&channels| channels == 0) && self.outs == 0
             && self.aux_ins.iter().chain(&self.aux_outs).all(|&width| width == 0)
     }
 
@@ -2308,6 +2328,7 @@ impl os_engine::Instrument for Plugin {
 
     fn reset(&mut self) {
         self.queue.clear();
+        self.midi_queue.clear();
         self.sounding = false;
         self.ledger.clear();
         if let Some(m) = self.bend.as_mut().and_then(|b| b.reset()) {
@@ -2538,8 +2559,12 @@ impl Plugin {
             let n = (left.len() - at).min(max);
             self.chunk_song = song.map(|s| s.advanced(at as u64, rate));
             let (l, r) = (&mut left[at..at + n], &mut right[at..at + n]);
-            self.process_chunk(l, r);
-            self.take_extra(extra, left.len(), at, n);
+            if self.process_chunk_in(l, r, None, &[], at) {
+                self.take_extra(extra, left.len(), at, n);
+            } else {
+                l.fill(0.0);
+                r.fill(0.0);
+            }
             at += n;
         }
         if debug() {
@@ -2640,6 +2665,7 @@ impl Plugin {
         let song = self.song.take();
         let max = self.max_frames as usize;
         let mut at = 0;
+        let mut processed = left.is_empty();
         if !left.is_empty() {
             self.needs_effect_block = false;
         }
@@ -2650,18 +2676,24 @@ impl Plugin {
             ir.clear();
             il.extend_from_slice(&left[at..at + n]);
             ir.extend_from_slice(&right[at..at + n]);
-            self.process_chunk_in(&mut left[at..at + n], &mut right[at..at + n], Some((&mut il[..], &mut ir[..])), aux, at);
-            self.take_extra(extra, left.len(), at, n);
+            let (l, r) = (&mut left[at..at + n], &mut right[at..at + n]);
+            if self.process_chunk_in(l, r, Some((&mut il, &mut ir)), aux, at) {
+                processed = true;
+                self.take_extra(extra, left.len(), at, n);
+            } else {
+                l.copy_from_slice(&il);
+                r.copy_from_slice(&ir);
+            }
             at += n;
         }
         self.fx_in = (il, ir);
-        true
+        processed
     }
 }
 
 /// The CLAP transport event of an engine transport (spec: plugins/vst3-hosting.md §1): tempo, beat and seconds
 /// timelines, time signature, bar start and number, playing, the loop.
-fn transport_event(t: &os_engine::TransportInfo) -> clap_event_transport {
+fn transport_event(t: &os_engine::TransportInfo, rate: u32) -> clap_event_transport {
     let beats = |b: f64| (b * CLAP_BEATTIME_FACTOR as f64).round() as i64;
     let secs = |b: f64| (b * 60.0 / t.tempo.max(1.0) * CLAP_SECTIME_FACTOR as f64).round() as i64;
     let mut flags = CLAP_TRANSPORT_HAS_TEMPO | CLAP_TRANSPORT_HAS_BEATS_TIMELINE | CLAP_TRANSPORT_HAS_SECONDS_TIMELINE | CLAP_TRANSPORT_HAS_TIME_SIGNATURE;
@@ -2682,7 +2714,7 @@ fn transport_event(t: &os_engine::TransportInfo) -> clap_event_transport {
         },
         flags,
         song_pos_beats: beats(t.beats),
-        song_pos_seconds: secs(t.beats),
+        song_pos_seconds: (t.frame as f64 / f64::from(rate.max(1)) * CLAP_SECTIME_FACTOR as f64).round() as i64,
         tempo: t.tempo,
         tempo_inc: 0.0,
         loop_start_beats: beats(ls),
@@ -2859,6 +2891,94 @@ mod tests {
     }
 
     #[test]
+    fn restored_clap_state_supersedes_a_queued_edit_and_keeps_timeline_automation() {
+        use os_host::Library as _;
+        let shared = if let Some(path) = std::env::var_os("OS_CLAP_PRESET_FIXTURE") {
+            let module = Library::load(Path::new(&path)).unwrap();
+            let id = module.plugins()[0].id.clone();
+            module.create(&id).unwrap()
+        } else {
+            lemon_eq()
+        };
+        let mut plugin = shared.lock().unwrap();
+        let rate = 48000;
+        assert!(plugin.activate(rate));
+        let (index, info) = (0..plugin.param_count()).filter_map(|i| plugin.param_info(i).map(|p| (i, p)))
+            .find(|(_, p)| matches!(p.name.as_str(), "Main level" | "Gain")).unwrap();
+        let render = |plugin: &mut dyn os_host::Plugin| {
+            let mut left: Vec<_> = (0..4096).map(|n| (n as f32 * 0.125).sin() * 0.2).collect();
+            let mut right = left.clone();
+            plugin.process_fx(rate, &mut left, &mut right);
+            left[3072..].iter().fold(0.0f32, |peak, sample| peak.max(sample.abs()))
+        };
+        assert!(plugin.set_param(info.id, 0.25));
+        let quiet = render(&mut *plugin);
+        let saved = plugin.save_state().unwrap();
+        assert!(plugin.set_param(info.id, 0.95));
+        plugin.param_fx(4096, index as u32, 0.75);
+        assert!(plugin.load_state(&saved));
+        let parameter = plugin.param_value(info.id).unwrap();
+        let restored = render(&mut *plugin);
+        let later = render(&mut *plugin);
+        eprintln!("CLAP preset original peak {quiet}, restored {restored}, future automation {later}, restored parameter {parameter}");
+        assert!((parameter - 0.25).abs() < 0.002 && (restored - quiet).abs() < 0.001);
+        assert!(later > quiet * 1.5, "future automation was preserved");
+
+        assert!(plugin.set_param(info.id, 0.25));
+        // NIH's state stream has an eight-byte length followed by JSON. An empty JSON payload must be refused.
+        assert!(!plugin.load_state(&[0; 8]));
+        assert!((plugin.param_value(info.id).unwrap() - 0.25).abs() < 0.002);
+        assert!((render(&mut *plugin) - quiet).abs() < 0.001);
+    }
+
+    #[test]
+    fn a_clap_preset_drops_obsolete_values_and_closes_open_gestures() {
+        use os_host::{ParamEvent, Plugin as _};
+        let entry = &lemon_parametric_eq_2::LINKED_CLAP_ENTRY as *const _ as *const c_void;
+        let library = unsafe { Library::from_entry(entry, Path::new("Lemon Parametric EQ.clap")) }.unwrap();
+        let mut plugin = Plugin::new(&library, &library.plugins[0].id).unwrap();
+        let state = plugin.save_state().unwrap();
+        let id = plugin.param_info(0).unwrap().id;
+        plugin.param_out.extend([OutEv::Begin(id), OutEv::Value(id, 0.95), OutEv::End(id)]);
+        assert!(plugin.load_state(&state));
+        assert_eq!(plugin.take_param_events(), [ParamEvent::Begin(id), ParamEvent::End(id)]);
+    }
+
+    #[test]
+    fn a_failed_process_chunk_never_publishes_audio_or_controller_output() {
+        use os_host::Library as _;
+        let lib = match std::env::var_os("OS_CLAP_PROCESS_ERROR_FIXTURE") {
+            Some(path) => Library::load(Path::new(&path)),
+            None => unsafe {
+                Library::from_entry((&multi_mock::ENTRY as *const clap_plugin_entry).cast(), Path::new("Process Error Test.clap"))
+            },
+        }.unwrap();
+        let shared = lib.create(multi_mock::ERROR_ID.to_str().unwrap()).unwrap();
+        let mut plugin = shared.lock().unwrap();
+        assert!(plugin.activate(48_000));
+        let split = MAX_FRAMES as usize;
+        let frames = split + 17;
+        let (mut left, mut right) = (vec![0.25; frames], vec![-0.125; frames]);
+        let mut aux = vec![9.0; 2 * frames];
+        assert!(plugin.process_fx_extra(48_000, &mut left, &mut right, None, &mut aux));
+        assert_eq!((left[split - 1], right[split - 1], aux[split - 1], aux[frames + split - 1]),
+            (0.5, -0.25, 0.5, -0.5));
+        assert_eq!((left[split], right[split], aux[split], aux[frames + split]), (0.25, -0.125, 0.0, 0.0));
+        assert_eq!(plugin.control_fx(0), None);
+
+        assert!(!plugin.process_fx_extra(48_000, &mut left[split..], &mut right[split..], None, &mut aux[..34]));
+        assert!(aux[..34].iter().all(|&v| v == 0.0));
+
+        // The same failed callback also has to be silent on an instrument path, which has no dry input.
+        plugin.note_on(0, 60, 1.0);
+        plugin.process_extra(48_000, &mut left, &mut right, &mut aux);
+        assert_eq!((left[split - 1], right[split - 1], aux[split - 1], aux[frames + split - 1]),
+            (0.25, 0.25, 0.5, -0.5));
+        assert_eq!((left[split], right[split], aux[split], aux[frames + split]), (0.0, 0.0, 0.0, 0.0));
+        assert_eq!(plugin.control_fx(0), None);
+    }
+
+    #[test]
     fn a_hosted_effect_reads_sparse_auxiliary_inputs_in_physical_order() {
         use os_host::Library as _;
         let lib = match std::env::var_os("OS_CLAP_AUX_INPUT_FIXTURE") {
@@ -2886,6 +3006,33 @@ mod tests {
         r.fill(0.0);
         effect.process_fx_keyed(48_000, &mut l, &mut r, (&key_l, &key_r));
         assert_eq!((l, r), (key_l, key_r));
+    }
+
+    #[test]
+    fn an_effect_without_a_main_input_hears_only_its_auxiliary_inputs() {
+        use os_host::Library as _;
+        let lib = match std::env::var_os("OS_CLAP_AUX_ONLY_FIXTURE") {
+            Some(path) => Library::load(Path::new(&path)),
+            None => unsafe { Library::from_entry((&multi_mock::ENTRY as *const clap_plugin_entry).cast(), Path::new("Aux Only Test.clap")) },
+        }.unwrap();
+        let effect = lib.create(multi_mock::AUX_ONLY_ID.to_str().unwrap()).unwrap();
+        let mut effect = effect.lock().unwrap();
+        let n = MAX_FRAMES as usize + 17;
+        let (source_l, source_r) = (vec![0.125; n], vec![-0.25; n]);
+        let (room_l, room_r) = (vec![0.5; n], vec![0.125; n]);
+
+        for rate in [48_000, 44_100] {
+            assert!(effect.activate(rate));
+            let (mut l, mut r) = (vec![0.875; n], vec![-0.5; n]);
+            let inputs = [Some((&source_l[..], &source_r[..])), Some((&room_l[..], &room_r[..]))];
+            assert!(effect.process_fx_buses(rate, &mut l, &mut r, &inputs, &mut []));
+            assert!(l.iter().all(|&out| out == 0.75) && r.iter().all(|&out| out == -0.375),
+                "the output is twice the first aux plus the second, got {} / {}", l[0], r[0]);
+            assert!(!effect.has_main_input());
+            assert_eq!(effect.extra_input_names(), [Some("External".into()), Some("Ambience".into())]);
+            effect.process_fx(rate, &mut l, &mut r);
+            assert!(l.iter().chain(&r).all(|&out| out == 0.0), "unassigned auxiliary inputs must be silent");
+        }
     }
 
     /// A second output port is the plugin's first extra output, by its port's name: `process` leaves it out, and
@@ -2997,6 +3144,47 @@ mod tests {
         assert_eq!(p.notes.iter().map(|n| (n.key, n.channel)).collect::<Vec<_>>(), [(60, 3)]);
     }
 
+    #[test]
+    fn reset_drops_queued_midi_and_keeps_the_bend_recenter() {
+        use crate::mono_mock::ENTRY;
+        let entry = (&ENTRY as *const clap_plugin_entry).cast();
+        let library = unsafe { Library::from_entry(entry, Path::new("Mono Test.clap")) }.unwrap();
+        let mut plugin = Plugin::new(&library, &library.plugins[0].id).unwrap();
+        assert!(plugin.activate(48000));
+        let mut bend = os_engine::TuningBend::default();
+        let pitch = bend.tune(60, 3.0).unwrap();
+        plugin.bend = Some(bend);
+        plugin.midi(40, pitch);
+        plugin.midi(73, [0x90, 60, 100]);
+        plugin.midi(80, [0xb0, 64, 127]);
+        plugin.reset();
+        assert_eq!(plugin.midi_queue, [(0, [0xe0, 0, 64])]);
+    }
+
+    #[test]
+    fn an_installed_note_effect_drops_midi_from_before_reset() {
+        use os_host::Library as _;
+        let Some(path) = std::env::var_os("OS_CLAP_MIDI_RESET_FIXTURE") else { return };
+        let library = Library::load(Path::new(&path)).unwrap();
+        let shared = library.clone().create(&library.plugins()[0].id).unwrap();
+        let mut plugin = shared.lock().unwrap();
+        assert!(plugin.activate(48000) && plugin.capture_note_output(true));
+        plugin.midi(37, [0x92, 60, 96]);
+        let (mut left, mut right) = ([0.0; 64], [0.0; 64]);
+        plugin.process(48000, &mut left[..16], &mut right[..16]);
+        let mut notes = Vec::new();
+        assert!(plugin.drain_note_output(&mut notes) && notes.is_empty());
+        plugin.reset();
+        plugin.process(48000, &mut left, &mut right);
+        assert!(plugin.drain_note_output(&mut notes) && notes.is_empty(), "old MIDI replayed: {notes:?}");
+
+        plugin.midi(9, [0x93, 61, 100]);
+        plugin.process(48000, &mut left, &mut right);
+        assert!(plugin.drain_note_output(&mut notes));
+        assert_eq!(notes.len(), 1);
+        assert_eq!((notes[0].offset, notes[0].key, notes[0].channel, notes[0].on), (9, 66, 12, true));
+    }
+
     /// A note's own levels (`use_note_levels`): the pan as a pan note expression with the note's id right after its
     /// note on, the mods (plus the channel's) as per-note modulation of the mod parameters; when the channel's mods
     /// change, the sounding voice is sent its new amount. Without `use_note_levels` nothing of it is sent.
@@ -3039,7 +3227,7 @@ mod tests {
         assert_eq!((p.mods[0].note_id, p.mods[0].header.time, p.mods[0].amount), (id, 0, 0.0));
         // The voice ends: nothing more to resend.
         p.param_out.push(OutEv::NoteEnd(61, id));
-        p.take_note_ends(0);
+        p.take_note_ends(0, 0);
         p.channel_levels(os_engine::ChannelLevels { mod_x: 0.5, ..Default::default() });
         assert!(p.mod_resend.is_empty());
     }
@@ -3091,16 +3279,39 @@ mod tests {
         p.param_out.push(OutEv::Bend(1, 8192));
         p.param_out.push(OutEv::Bend(2, 16383));
         p.param_out.push(OutEv::Fine(2, 127));
-        p.take_note_ends(0);
+        p.take_note_ends(0, 0);
         assert_eq!(p.control_fx(1), Some((8192.0 / 16383.0) as f32));
         assert_eq!(p.control_fx(2), Some(1.0));
         assert_eq!(p.control_fx(0), None);
         assert_eq!(p.param_out.len(), 1, "only the parameter event is kept");
         // A new bend drops the old fine bits.
         p.param_out.push(OutEv::Bend(2, 0));
-        p.take_note_ends(0);
+        p.take_note_ends(0, 0);
         assert_eq!(p.control_fx(2), Some(0.0));
         assert_eq!(control_value(4096, Some(64)), ((4096.0 * 128.0 + 64.0) / 2097151.0) as f32);
+    }
+
+    #[test]
+    fn installed_generated_notes_keep_offsets_across_native_chunks() {
+        use os_host::Library as _;
+        let Some(path) = std::env::var_os("OS_HOST_NOTE_OFFSET_FIXTURE") else { return };
+        let module = Library::load(Path::new(&path)).unwrap();
+        let plugin = module.clone().create(&module.plugins()[0].id).unwrap();
+        let mut plugin = plugin.lock().unwrap();
+        assert!(plugin.activate(48000) && plugin.capture_note_output(true));
+        let levels = os_engine::NoteLevels { channel: 2, ..Default::default() };
+        plugin.scheduled_note_start(3, 62, 0.75, 0.0, levels, 11);
+        plugin.scheduled_note_start(MAX_FRAMES + 7, 60, 0.75, 0.0, levels, 12);
+        plugin.scheduled_note_off(MAX_FRAMES + 13, 60, Some(64), 12);
+        let frames = MAX_FRAMES as usize + 32;
+        let (mut left, mut right) = (vec![0.0; frames], vec![0.0; frames]);
+        plugin.process(48000, &mut left, &mut right);
+        let mut notes = Vec::new();
+        assert!(plugin.drain_note_output(&mut notes));
+        let offsets: Vec<_> = notes.iter().map(|n| (n.offset, n.key, n.channel, n.on)).collect();
+        eprintln!("native MIDI Inverter offsets {offsets:?}");
+        assert_eq!(offsets, [(3, 65, 13, true), (MAX_FRAMES + 7, 67, 13, true), (MAX_FRAMES + 13, 67, 13, false)]);
+        assert!(notes[1].voice.is_some() && notes[2].releases(&notes[1]));
     }
 
     /// The notes a plugin puts out (CLAP note events or MIDI) are kept while capturing, with their frames, and dropped
@@ -3129,14 +3340,14 @@ mod tests {
             for h in [&on.header, &mon.header, &moff.header, &off.header] {
                 assert!(unsafe { push_out(&outs, h) });
             }
-            p.take_note_ends(0);
+            p.take_note_ends(0, 16);
         };
         push(&mut p);
         assert!(p.take_notes_out().is_empty() && p.param_out.is_empty(), "not capturing");
         p.capture_notes(true);
         push(&mut p);
         let got: Vec<_> = p.take_notes_out().iter().map(|n| (n.offset, n.key, n.channel, n.on, n.velocity)).collect();
-        assert_eq!(got, [(3, 60, 2, true, 0.5), (4, 64, 1, true, 1.0), (7, 64, 1, false, 0.0), (9, 60, 2, false, 0.0)]);
+        assert_eq!(got, [(19, 60, 2, true, 0.5), (20, 64, 1, true, 1.0), (23, 64, 1, false, 0.0), (25, 60, 2, false, 0.0)]);
         assert!(p.param_out.is_empty() && p.take_param_events().is_empty());
         p.capture_notes(false);
         push(&mut p);
@@ -3256,7 +3467,7 @@ mod tests {
             denominator: 4,
             looping: Some((0.0, 8.0)),
         };
-        let e = transport_event(&song);
+        let e = transport_event(&song, 48000);
         assert_eq!((e.header.type_, e.header.space_id, e.header.time), (CLAP_EVENT_TRANSPORT, CLAP_CORE_EVENT_SPACE_ID, 0));
         assert_eq!(e.header.size as usize, std::mem::size_of::<clap_event_transport>());
         let all = CLAP_TRANSPORT_HAS_TEMPO
@@ -3270,7 +3481,9 @@ mod tests {
         assert_eq!((e.song_pos_beats, e.song_pos_seconds), (5 * CLAP_BEATTIME_FACTOR, 5 * CLAP_SECTIME_FACTOR / 2));
         assert_eq!((e.loop_start_beats, e.loop_end_beats, e.loop_end_seconds), (0, 8 * CLAP_BEATTIME_FACTOR, 4 * CLAP_SECTIME_FACTOR));
         assert_eq!((e.bar_start, e.bar_number, e.tsig_num, e.tsig_denom), (4 * CLAP_BEATTIME_FACTOR, 1, 3, 4));
-        let stopped = transport_event(&os_engine::TransportInfo { playing: false, looping: None, ..song });
+        let changed = transport_event(&os_engine::TransportInfo { tempo: 60.0, ..song }, 48000);
+        assert_eq!((changed.song_pos_beats, changed.song_pos_seconds), (e.song_pos_beats, e.song_pos_seconds));
+        let stopped = transport_event(&os_engine::TransportInfo { playing: false, looping: None, ..song }, 48000);
         assert_eq!(stopped.flags & (CLAP_TRANSPORT_IS_PLAYING | CLAP_TRANSPORT_IS_LOOP_ACTIVE), 0);
         // A plugin processes with it (and without it on the next block).
         let p = lemon_eq();

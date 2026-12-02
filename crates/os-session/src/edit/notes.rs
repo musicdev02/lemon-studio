@@ -52,26 +52,28 @@ pub fn song_tick_of(s: &crate::session::Session, t: u32, near: u32) -> Option<u3
         .map(place)
 }
 
-/// What the Playback tool's line sounds on channel `ch` moving from tick `from` to `to` (the same tick for a press): the
-/// What the Playback tool's line sounds moving from tick `from` to `to` (the same tick for a press): the notes it is on
-/// now and those whose start it just passed, as (channel, key, velocity), a key once per channel at its loudest note's
-/// velocity. Channel `ch`'s notes, and with `ghosts` (the ghost notes shown) the other channels' notes of the pattern
-/// too (spec: ui/piano-roll.md §9).
-pub fn scrub_keys(s: &crate::session::Session, ch: u16, ghosts: bool, from: f32, to: f32) -> Vec<(u16, u16, u8)> {
-    let (a, b) = (from.min(to), from.max(to));
-    let mut keys: Vec<(u16, u16, u8)> = notes(s)
+/// Whether a note produces its own attack when auditioned.
+pub fn auditionable(n: &Note) -> bool {
+    !n.muted() && !n.slide()
+}
+
+/// The score note for each scrubbed key on each visible channel. At the destination, the loudest playing note wins.
+/// A note whose start the line jumped past can sound until the next move if no note of its key is at the destination.
+pub fn scrub_notes(s: &crate::session::Session, ch: u16, ghosts: bool, from: f32, to: f32) -> Vec<(usize, &Note)> {
+    let mut keys: Vec<_> = notes(s)
         .iter()
-        .filter(|n| (n.channel == ch || ghosts) && !n.muted())
-        .filter(|n| {
+        .enumerate()
+        .filter(|(_, n)| (n.channel == ch || ghosts) && auditionable(n))
+        .filter_map(|(i, n)| {
             let p = n.position as f32;
             let on = p <= to && to < p + shown_len(s, n) as f32;
-            on || (p > a && p <= b)
+            let crossed = (p > from && p <= to) || (p < from && p >= to);
+            (on || crossed).then_some((i, n, on))
         })
-        .map(|n| (n.channel, n.key, n.velocity))
         .collect();
-    keys.sort_unstable_by_key(|&(c, k, v)| (c, k, std::cmp::Reverse(v)));
-    keys.dedup_by_key(|n| (n.0, n.1));
-    keys
+    keys.sort_unstable_by_key(|&(i, n, on)| (n.channel, n.key, !on, std::cmp::Reverse(n.velocity), n.position, i));
+    keys.dedup_by_key(|(_, n, _)| (n.channel, n.key));
+    keys.into_iter().map(|(i, n, _)| (i, n)).collect()
 }
 
 /// Length used for drawing: a plain step (length 0) is shown one step long (Lemon Studio choice).

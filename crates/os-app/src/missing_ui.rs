@@ -19,7 +19,9 @@ use crate::missing::*;
 /// its data folder and that folder's Samples folder.
 pub fn search_folders(s: &State) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
-    let project = s.session.path.as_deref().and_then(|p| p.parent()).filter(|d| !d.as_os_str().is_empty()).map(PathBuf::from);
+    let source = s.session.path.as_deref().or(s.session.template_source.as_deref());
+    let project = source.and_then(|p| p.parent())
+        .map(|d| if d.as_os_str().is_empty() { PathBuf::from(".") } else { d.to_path_buf() });
     let data = crate::data_folder_ui::folder(s);
     let samples = data.as_ref().map(|d| d.join(crate::data_folder::SAMPLES_DIR));
     for d in project.into_iter().chain(data).chain(samples) {

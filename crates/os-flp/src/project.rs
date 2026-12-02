@@ -195,7 +195,7 @@ mod id {
     pub const MX_COUNT: u8 = 103;
 }
 
-const NOTE_LEN: usize = 24;
+pub(super) const NOTE_LEN: usize = 24;
 /// Clip record lengths: 88 bytes in files of FL 26, 80 bytes in files of FL 24.2 to 25, 60 bytes in files of FL 21
 /// to 24.1 (20.99 betas included), 32 bytes up to FL 20 (spec: flp/layouts.md, "Playlist clip records").
 const CLIP_LEN: usize = 88;
@@ -1475,7 +1475,7 @@ fn decode_note(r: &[u8]) -> Note {
     }
 }
 
-fn decode_notes(data: &[u8]) -> Vec<Note> {
+pub(super) fn decode_notes(data: &[u8]) -> Vec<Note> {
     data.chunks_exact(NOTE_LEN).map(decode_note).collect()
 }
 
@@ -3913,7 +3913,7 @@ fn restructure(project: &Project, file: &mut FlpFile) -> Result<(), ProjectError
 }
 
 /// Notes as 24-byte records, sorted by position.
-fn encode_notes(notes: &[Note]) -> Vec<u8> {
+pub(super) fn encode_notes(notes: &[Note]) -> Vec<u8> {
     let mut sorted = notes.to_vec();
     sorted.sort_by_key(|n| n.position);
     sorted.iter().flat_map(encode_note).collect()
@@ -3984,7 +3984,7 @@ fn meta_block_events(pat: &Pattern, enc: TextEnc) -> Vec<Event> {
 }
 
 /// Version Lemon Studio writes as "saved by" (spec: flp/events/project-info.md; FL 26 opens it without a warning).
-const COMPAT_VERSION: &str = "26.1.7.5653";
+pub(super) const COMPAT_VERSION: &str = "26.1.7.5653";
 const COMPAT_BUILD: u32 = 5653;
 /// A channel's color when none is set.
 const CHANNEL_COLOR_DEFAULT: u32 = 0x0034_3330;

@@ -16,11 +16,14 @@ use serde::{Deserialize, Serialize};
 use crate::session::Session;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
+const PREVIOUS_SNAPSHOTS: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Record {
     project: Option<PathBuf>,
     backup: PathBuf,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    previous: Vec<PathBuf>,
 }
 
 /// An autosave from a session that no longer holds its recovery lock.
@@ -28,6 +31,7 @@ struct Record {
 pub struct Snapshot {
     index: PathBuf,
     record: Record,
+    fallback: Option<usize>,
 }
 
 impl Snapshot {
@@ -36,7 +40,22 @@ impl Snapshot {
     }
 
     pub fn backup(&self) -> &Path {
-        &self.record.backup
+        self.fallback.map_or(self.record.backup.as_path(), |index| self.record.previous[index].as_path())
+    }
+
+    /// Chooses the first readable backup written by this session, including across data folder changes.
+    pub fn readable(mut self) -> Option<Self> {
+        if crate::project_io::read(&self.record.backup).is_ok() {
+            self.fallback = None;
+            return Some(self);
+        }
+        self.fallback = Some(self.record.previous.iter().take(PREVIOUS_SNAPSHOTS)
+            .position(|path| crate::project_io::read(path).is_ok())?);
+        Some(self)
+    }
+
+    pub fn is_fallback(&self) -> bool {
+        self.fallback.is_some()
     }
 
     /// Guards against two started windows opening the same recovery snapshot.
@@ -85,9 +104,10 @@ impl Default for Journal {
 impl Journal {
     pub(super) fn write(&mut self, project: Option<&Path>, backup: &Path) -> io::Result<()> {
         let Some(dir) = directory() else { return Ok(()) };
-        let record = Record {
+        let mut record = Record {
             project: project.map(std::path::absolute).transpose()?,
             backup: std::path::absolute(backup)?,
+            previous: Vec::new(),
         };
         if self.lease.is_none() {
             fs::create_dir_all(&dir)?;
@@ -102,6 +122,11 @@ impl Journal {
             self.lease = Some(Lease { index, lock: Some(lock), clear: true });
         }
         let index = &self.lease.as_ref().expect("the session holds its recovery lock").index;
+        // A journal keeps only backups it has committed for this project, regardless of their directories.
+        if let Ok(old) = read(index) && old.project == record.project {
+            record.previous = std::iter::once(old.backup).chain(old.previous)
+                .filter(|path| *path != record.backup).take(PREVIOUS_SNAPSHOTS).collect();
+        }
         crate::replace_file::replace(index, &serde_json::to_vec(&record)?)
     }
 }
@@ -138,7 +163,7 @@ pub fn pending() -> Vec<Snapshot> {
         let _lock = available(&index).ok()??;
         let record = read(&index).ok()?;
         let modified = entry.metadata().ok()?.modified().ok()?;
-        Some((modified, Snapshot { index, record }))
+        Some((modified, Snapshot { index, record, fallback: None }))
     }).collect();
     pending.sort_by(|a, b| b.0.cmp(&a.0));
     pending.into_iter().map(|(_, snapshot)| snapshot).collect()

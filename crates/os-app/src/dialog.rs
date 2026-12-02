@@ -130,6 +130,8 @@ pub enum Then {
     ReplaceSignature(u16),
     /// The time signature dialog: Accept (Ok) puts numerator / denominator at the start of this pattern (§2).
     Signature(u16, u8, u8),
+    /// The same dialog for a point or range on the Piano Roll ruler.
+    PianoSignature(u16, u32, Option<u32>, u8, u8),
     /// The same for a song time marker (spec: ui/playlist.md §7a).
     SongSignature(crate::timesig::SongSig, u8, u8),
     /// The project's data folder: its questions and folder pickers (`crate::data_folder`).
@@ -141,6 +143,8 @@ pub enum Then {
     /// The MIDI file to import (`crate::midi_file`); true: from the piano roll.
     MidiImport(bool),
     NoteBatch(crate::note_batch::Target),
+    OpenPianoScore(crate::note_batch::Target),
+    SavePianoScore(os_flp::score::Score),
     PianoScript(crate::note_batch::Target),
     /// Where to export a MIDI file; true: the piano roll's channel.
     MidiExport(bool),
@@ -536,9 +540,11 @@ impl App {
             Body::TimeSig(f) => {
                 // Its value list goes with it.
                 self.state.playlist.popup = None;
-                match f.song {
-                    Some(at) => Then::SongSignature(at, f.num, f.den),
-                    None => Then::Signature(f.pattern, f.num, f.den),
+                use crate::timesig::SigTarget;
+                match f.target {
+                    SigTarget::Song(at) => Then::SongSignature(at, f.num, f.den),
+                    SigTarget::PatternStart(n) => Then::Signature(n, f.num, f.den),
+                    SigTarget::Piano(n, at, end) => Then::PianoSignature(n, at, end, f.num, f.den),
                 }
             }
             Body::Markers(f) => {

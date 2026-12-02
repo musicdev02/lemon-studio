@@ -35,11 +35,20 @@ pub(crate) fn shown_audio_routes(s: &State, t: u16, k: u8, list: &[Member]) -> V
     audio_routes(&s.session, t, k).unwrap_or_else(|| chain::serial_audio_routes(list.iter().map(|m| m.id)))
 }
 
-fn audio_route_name(endpoint: AudioEndpoint, list: &[Member]) -> &str {
+fn audio_route_name(s: &State, t: u16, k: u8, endpoint: AudioEndpoint, list: &[Member]) -> String {
+    let title = |id| list.iter().find(|m| m.id == id).map_or("Member", Member::shown);
     match endpoint {
-        AudioEndpoint::Input => "Input",
-        AudioEndpoint::Output => "Output",
-        AudioEndpoint::Member(id) => list.iter().find(|m| m.id == id).map_or("Member", Member::shown),
+        AudioEndpoint::Input => "Input".into(),
+        AudioEndpoint::Output => "Output".into(),
+        AudioEndpoint::OutputAux(bus) => format!("Auxiliary {}", usize::from(bus) + 1),
+        AudioEndpoint::Member(id) => title(id).into(),
+        AudioEndpoint::MemberAux(id, bus) => {
+            let name = auxiliary_audio_ports(&s.session, t, k, id, true).get(usize::from(bus)).and_then(Option::as_deref);
+            match name {
+                Some(name) => format!("{} · {name}", title(id)),
+                None => format!("{} · Auxiliary {}", title(id), usize::from(bus) + 1),
+            }
+        }
     }
 }
 
@@ -491,6 +500,8 @@ impl App {
                 }
                 return;
             }
+            CAct::AuxiliaryAudioPorts(id, output) => return self.container_auxiliary_audio_menu(id, output),
+            CAct::ContainerAudioOutputs => return self.container_outputs_menu(),
             CAct::RestoreSerial => {
                 if audio_routes(&self.state.session, t, k).is_some()
                     && let Some(id) = container_id(&mut self.state, t, k)
@@ -572,6 +583,8 @@ impl App {
         match *a {
             Action::Container(CAct::Open(i) | CAct::Menu(i)) => self.container_act(CAct::Menu(i)),
             Action::Container(CAct::AudioDestination(to)) => self.container_audio_menu(to),
+            Action::Container(CAct::AuxiliaryAudioPorts(id, output)) => self.container_auxiliary_audio_menu(id, output),
+            Action::Container(CAct::ContainerAudioOutputs) => self.container_outputs_menu(),
             Action::Container(CAct::NoteRouteMenu(from)) => self.container_note_menu(from),
             Action::Container(CAct::MacroMenu(id)) | Action::Knob(KnobId::Macro(_, _, id)) => self.container_act(CAct::MacroMenu(id)),
             Action::Knob(id @ KnobId::Member(..)) => self.state.playlist.popup = knob_menu(&self.state, id, x, y),
@@ -592,7 +605,7 @@ impl App {
                 let mark = crate::playlist::Mark::Radio(i32::from(gain) == pct(route.gain));
                 PItem::new(format!("{gain}%"), change(Some(gain))).mark(mark)
             }).collect();
-            let name = audio_route_name(route.from, &list);
+            let name = audio_route_name(&self.state, t, k, route.from, &list);
             items.push(PItem::sub(format!("{name}  {}%", pct(route.gain)), vec![
                 PItem::sub("Gain", gains),
                 PItem::new("Disconnect", change(None)),
@@ -600,6 +613,70 @@ impl App {
         }
         if items.is_empty() {
             items.push(PItem::head("No incoming audio cables"));
+        }
+        let (x, y) = self.mouse;
+        self.state.playlist.popup = Some(Popup { x, y, items, sub: None, scroll: [0; 2] });
+        self.invalidate();
+    }
+
+    fn container_outputs_menu(&mut self) {
+        use crate::{mixer::MCmd, playlist::Mark};
+        let (t, k) = self.state.container.at;
+        let s = &self.state;
+        let Some(list) = members(&s.session, t, k) else { return };
+        let routes = shown_audio_routes(s, t, k, &list);
+        let mut items = vec![PItem::head("Container outputs")];
+        let mut unused = Vec::new();
+        for bus in 0..os_engine::MAX_HOSTED_AUX_INPUTS as u8 {
+            let to = AudioEndpoint::OutputAux(bus);
+            let wired = routes.iter().any(|route| route.to == to);
+            let name = audio_route_name(s, t, k, to, &list);
+            let item = PItem::new(name, Cmd::Mixer(MCmd::ChooseContainerAudioPort(to, false))).mark(Mark::Check(wired));
+            if wired {
+                items.push(item);
+            } else if s.container.route_from.is_some() {
+                unused.push(item);
+            }
+        }
+        if !unused.is_empty() {
+            items.push(unused.remove(0));
+            if !unused.is_empty() {
+                items.push(PItem::sub("More outputs", unused));
+            }
+        }
+        if items.len() == 1 {
+            items.push(PItem::head("Select a source to connect an auxiliary output"));
+        }
+        let (x, y) = self.mouse;
+        self.state.playlist.popup = Some(Popup { x, y, items, sub: None, scroll: [0; 2] });
+        self.invalidate();
+    }
+
+    fn container_auxiliary_audio_menu(&mut self, member: u32, output: bool) {
+        let (t, k) = self.state.container.at;
+        let s = &self.state;
+        let Some(list) = members(&s.session, t, k) else { return };
+        let named = auxiliary_audio_ports(&s.session, t, k, member, output);
+        let mut ports: BTreeMap<u8, (String, bool)> = named.iter().enumerate()
+            .filter_map(|(bus, name)| Some((u8::try_from(bus).ok()?, (name.as_ref()?.clone(), true)))).collect();
+        for route in shown_audio_routes(s, t, k, &list) {
+            let endpoint = if output { route.from } else { route.to };
+            if let AudioEndpoint::MemberAux(id, bus) = endpoint
+                && id == member
+            {
+                ports.entry(bus).or_insert_with(|| (format!("Auxiliary {} (unavailable)", usize::from(bus) + 1), false));
+            }
+        }
+        let selected = s.container.route_from;
+        let mut items = vec![PItem::head(if output { "Auxiliary outputs" } else { "Auxiliary inputs" })];
+        for (bus, (name, available)) in ports {
+            let port = AudioEndpoint::MemberAux(member, bus);
+            let command = Cmd::Mixer(crate::mixer::MCmd::ChooseContainerAudioPort(port, output));
+            let item = PItem::new(name, command).mark(crate::playlist::Mark::Check(output && selected == Some(port)));
+            items.push(if available || (!output && selected.is_none()) { item } else { item.off() });
+        }
+        if items.len() == 1 {
+            items.push(PItem::head("No auxiliary ports available"));
         }
         let (x, y) = self.mouse;
         self.state.playlist.popup = Some(Popup { x, y, items, sub: None, scroll: [0; 2] });
@@ -775,6 +852,12 @@ mod tests {
     /// node's own name, its state), node k with id 1002 + 3k, its audio input 1003 + 3k and output 1004 + 3k; Audio
     /// input 1000 and Audio output 1001; then `links` as (to, from, level).
     fn patcher_state(nodes: &[(&str, &str, &[u8])], links: &[(u32, u32, f32)]) -> Vec<u8> {
+        patcher_state_with_key(nodes, links, None)
+    }
+
+    fn patcher_state_with_key(
+        nodes: &[(&str, &str, &[u8])], links: &[(u32, u32, f32)], key: Option<(usize, u32)>,
+    ) -> Vec<u8> {
         let chunk = |id: u32, body: &[u8]| -> Vec<u8> { [&id.to_le_bytes()[..], &(body.len() as u64).to_le_bytes(), body].concat() };
         let utf16 = |s: &str| -> Vec<u8> { s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect() };
         let words = |w: &[u32]| -> Vec<u8> { w.iter().flat_map(|x| x.to_le_bytes()).collect() };
@@ -789,6 +872,9 @@ mod tests {
             g.extend(chunk(5005, state));
             g.extend(chunk(5009, &words(&[0, 0, id + 1, 0, os_flp::patcher::AUDIO_IN, 0, 0])));
             g.extend(chunk(5009, &words(&[0, 0, id + 2, 0, os_flp::patcher::AUDIO_OUT, 0, 0])));
+            if let Some((_, port)) = key.filter(|&(i, _)| i == k) {
+                g.extend(chunk(5009, &words(&[0, 2, port, 0, os_flp::patcher::SIDECHAIN_IN, 0, 0])));
+            }
             g.extend(chunk(5001, &[]));
             b.extend(chunk(0, &g));
         }
@@ -931,6 +1017,209 @@ mod tests {
         assert!(reopened.state.session.project.automations.iter().any(|clip| clip.targets.contains(&macro_target)));
         assert_eq!(audio(&reopened), heard);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[cfg(all(feature = "stock-stereo-shaper", feature = "stock-limiter"))]
+    #[test]
+    fn container_named_auxiliary_ports_preserve_audio_and_reopen() {
+        use crate::app::Action;
+        use os_engine::HostedEffect;
+        use AudioEndpoint::{Input, MemberAux as Aux, Output};
+
+        let mut a = App::new(None);
+        a.state.session.project = crate::locked::Locked::new(crate::projects::test_project());
+        a.reset_hosted();
+        a.state.session.plugins.effects = crate::plugins::builtin_effects();
+        a.state.session.plugins.set_rate(48_000);
+        let shaper = a.state.session.plugins.effect_index("Lemon Stereo Shaper").unwrap();
+        let limiter = a.state.session.plugins.effect_index("Lemon Limiter").unwrap();
+        crate::mixer::select(&mut a.state, 2, false);
+        run(&mut a, MCmd::AddEffect(0, shaper));
+        tick(&mut a);
+        crate::playlist::run(&mut a, Cmd::Mixer(MCmd::Wrap(0, false)));
+        tick(&mut a);
+        a.add_member(0, limiter, false);
+        tick(&mut a);
+        set_level(&mut a.state, 2, 0, 2, true, 0.0);
+        set_level(&mut a.state, 2, 0, 2, false, 1.0);
+        tick(&mut a);
+        let key = member_key(&a.state.session, fx_key(2, 0), 1).unwrap();
+        let left_id = a.state.session.plugins.param_infos(key).into_iter().find(|p| p.name == "Left").unwrap().id;
+        assert!(a.state.session.plugins.hosted[&key].plugin.lock().unwrap().set_param(left_id, 0.5));
+        let audio = |app: &App| {
+            let mut chain = app.state.session.plugins.containers[&fx_key(2, 0)].fx.lock().unwrap();
+            let (mut l, mut r) = ([0.0; 512], [0.0; 512]);
+            for _ in 0..12 {
+                l.fill(0.3125);
+                r.fill(-0.25);
+                chain.process_fx(48_000, &mut l, &mut r);
+            }
+            (l, r)
+        };
+        assert_eq!(audio(&a), ([0.0; 512], [-0.25; 512]));
+
+        let mut canvas = os_ui::Canvas::new(1280, 720, 1.0).unwrap();
+        let click = |app: &mut App, canvas: &mut os_ui::Canvas, action| {
+            app.paint(canvas, None);
+            let rect = app.hits.iter().rev().find(|h| h.action == Action::Container(action)).unwrap().rect;
+            app.mouse_move(rect.cx(), rect.cy());
+            app.mouse_down();
+            app.mouse_up();
+        };
+        let choose = |app: &mut App, active: &str| {
+            let items = app.state.playlist.popup.take().expect("the port chooser").items;
+            let command = cmd_of(&items, active);
+            assert!(crate::playlist::run(app, command).is_none());
+        };
+        a.state.session.history.reset();
+        show(&mut a.state, 2, 0);
+        click(&mut a, &mut canvas, CAct::Panel(Panel::Audio));
+        click(&mut a, &mut canvas, CAct::AuxiliaryAudioPorts(1, true));
+        choose(&mut a, "Difference");
+        assert_eq!(a.state.container.route_from, Some(Aux(1, 0)));
+        click(&mut a, &mut canvas, CAct::AudioDestination(Output));
+        tick(&mut a);
+        assert_eq!(audio(&a), ([0.3125; 512], [-0.25; 512]));
+        assert_eq!(a.state.session.history.len(), 1);
+        assert_eq!(crate::history_ui::undo(&mut a.state).as_deref(), Some("Container audio routing"));
+        tick(&mut a);
+        assert_eq!(audio(&a), ([0.0; 512], [-0.25; 512]));
+        assert_eq!(crate::history_ui::redo(&mut a.state).as_deref(), Some("Container audio routing"));
+        tick(&mut a);
+
+        let key_port = auxiliary_audio_ports(&a.state.session, 2, 0, 2, false)
+            .first().and_then(Option::as_ref).expect("the Limiter's auxiliary input").clone();
+        click(&mut a, &mut canvas, CAct::AudioSource(Input));
+        click(&mut a, &mut canvas, CAct::AuxiliaryAudioPorts(2, false));
+        choose(&mut a, &key_port);
+        tick(&mut a);
+        let routes = audio_routes(&a.state.session, 2, 0).unwrap();
+        assert!(routes.contains(&AudioRoute { from: Aux(1, 0), to: Output, gain: 1.0 }));
+        assert!(routes.contains(&AudioRoute { from: Input, to: Aux(2, 0), gain: 1.0 }));
+        let bytes = state_in(&a.state.session.project, 2, 0).unwrap();
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 9);
+        assert_eq!(audio(&a), ([0.3125; 512], [-0.25; 512]));
+
+        let path = std::env::temp_dir().join(format!("lemon-container-aux-{}.lemon", std::process::id()));
+        a.save_to(path.clone());
+        let mut back = App::new(None);
+        back.state.session.plugins.effects = crate::plugins::builtin_effects();
+        back.state.session.plugins.set_rate(48_000);
+        back.open(path.clone());
+        tick(&mut back);
+        assert_eq!(back.state.session.path.as_deref(), Some(path.as_path()));
+        assert_eq!(audio_routes(&back.state.session, 2, 0), Some(routes));
+        assert_eq!(audio(&back), ([0.3125; 512], [-0.25; 512]));
+        a.container_audio_menu(Output);
+        let items = a.state.playlist.popup.take().unwrap().items;
+        assert!(items.iter().any(|it| it.label.contains("Difference") && leaf(&it.children, "Disconnect").is_some()));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[cfg(feature = "stock-stereo-shaper")]
+    #[test]
+    fn container_output_feeds_a_mixer_bus_after_undo_and_reopen() {
+        use crate::app::Action;
+        use AudioEndpoint::{MemberAux, OutputAux};
+        use os_engine::{Engine, PlayMode, SampleLibrary};
+
+        const RATE: u32 = 48_000;
+        let dir = std::env::temp_dir().join(format!("lemon-container-output-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("Source.wav");
+        let samples: Vec<_> = (0..16_000).flat_map(|i| {
+            let wave = (std::f32::consts::TAU * i as f32 / 96.0).sin();
+            [wave * 0.25, wave * -0.125]
+        }).collect();
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&wav).unwrap(), RATE, &samples).unwrap();
+        let mut project = crate::projects::test_project();
+        project.channels[0].mixer_track = 2;
+        project.channels[0].sample_path = Some(wav.to_string_lossy().into_owned());
+        project.patterns[0].notes.push(os_model::Note { length: 96, ..os_model::Note::step(0, 0) });
+        project.mixer[2].routes.push(3);
+        project.mixer[2].send_levels.push((3, 0.0));
+        let mut a = App::new(None);
+        a.state.session.project = crate::locked::Locked::new(project);
+        a.reset_hosted();
+        a.state.session.plugins.effects = crate::plugins::builtin_effects();
+        a.state.session.plugins.set_rate(RATE);
+        let render = |app: &App| {
+            let s = &app.state.session;
+            let mut engine = Engine::new(&s.project, &mut SampleLibrary::new(None), RATE, PlayMode::Pattern(1));
+            crate::effect_ports::attach_effects(&mut engine, &s.project, s.plugins.effects());
+            engine.render_all(512)[8192..24_000].to_vec()
+        };
+        let reference = render(&a);
+        let peak = reference.iter().step_by(2).fold(0.0_f32, |peak, v| peak.max(v.abs()));
+        assert!(peak > 0.02, "the reference is audible, peak {peak}");
+        let shaper = a.state.session.plugins.effect_index("Lemon Stereo Shaper").unwrap();
+        crate::mixer::select(&mut a.state, 2, false);
+        run(&mut a, MCmd::AddEffect(0, shaper));
+        tick(&mut a);
+        crate::playlist::run(&mut a, Cmd::Mixer(MCmd::Wrap(0, false)));
+        tick(&mut a);
+        let key = member_key(&a.state.session, fx_key(2, 0), 1).unwrap();
+        let left = a.state.session.plugins.param_infos(key).into_iter().find(|p| p.name == "Left").unwrap().id;
+        assert!(a.state.session.plugins.hosted[&key].plugin.lock().unwrap().set_param(left, 0.5));
+        let main_only = render(&a);
+        for (main, input) in main_only.chunks_exact(2).zip(reference.chunks_exact(2)) {
+            assert!(main[0].abs() < 1e-6 && (main[1] - input[1]).abs() < 1e-6);
+        }
+
+        let mut canvas = os_ui::Canvas::new(1280, 720, 1.0).unwrap();
+        let click = |app: &mut App, canvas: &mut os_ui::Canvas, control| {
+            app.paint(canvas, None);
+            let rect = app.hits.iter().rev().find(|h| h.action == Action::Container(control)).unwrap().rect;
+            app.mouse_move(rect.cx(), rect.cy());
+            app.mouse_down();
+            app.mouse_up();
+        };
+        let choose = |app: &mut App, label: &str| {
+            let popup = app.state.playlist.popup.take().unwrap();
+            let command = leaf(&popup.items, label).expect("the requested Container port");
+            assert!(crate::playlist::run(app, command).is_none());
+        };
+        show(&mut a.state, 2, 0);
+        click(&mut a, &mut canvas, CAct::Panel(Panel::Audio));
+        click(&mut a, &mut canvas, CAct::AuxiliaryAudioPorts(1, true));
+        choose(&mut a, "Difference");
+        click(&mut a, &mut canvas, CAct::ContainerAudioOutputs);
+        choose(&mut a, "Auxiliary 3");
+        tick(&mut a);
+        assert!(audio_routes(&a.state.session, 2, 0).unwrap().contains(
+            &AudioRoute { from: MemberAux(1, 0), to: OutputAux(2), gain: 1.0 }));
+        assert_eq!(render(&a), main_only);
+        let menu = crate::mixer::slot_menu(&a, 0, 0.0, 0.0);
+        let output = menu.items.iter().find(|item| item.label == "Output (Auxiliary 3)").unwrap();
+        let command = Cmd::Mixer(MCmd::SlotOutput(0, 2, Some(3)));
+        assert!(output.children.iter().any(|item| item.cmd == command && item.enabled));
+        assert!(crate::playlist::run(&mut a, command).is_none());
+        tick(&mut a);
+        let assert_restored = |app: &App| {
+            let got = render(app);
+            assert!(got.iter().zip(&reference).all(|(actual, original)| (actual - original).abs() < 1e-6));
+        };
+        assert_restored(&a);
+        assert_eq!(crate::history_ui::undo(&mut a.state).as_deref(), Some("Effect output"));
+        tick(&mut a);
+        assert_eq!(render(&a), main_only);
+        assert_eq!(crate::history_ui::redo(&mut a.state).as_deref(), Some("Effect output"));
+        tick(&mut a);
+        assert_restored(&a);
+
+        let path = dir.join("Auxiliary Container.lemon");
+        a.save_to(path.clone());
+        let mut back = App::new(None);
+        back.state.session.plugins.effects = crate::plugins::builtin_effects();
+        back.state.session.plugins.set_rate(RATE);
+        back.open(path.clone());
+        tick(&mut back);
+        assert_eq!(back.state.session.path.as_deref(), Some(path.as_path()));
+        let bytes = state_in(&back.state.session.project, 2, 0).unwrap();
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 10);
+        assert_eq!(crate::effect_ports::slot_output(&back.state.session.project, 2, 0, 2), Some(3));
+        assert_restored(&back);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1946,6 +2235,74 @@ mod tests {
         a.state.session.plugins.containers[&fx_key(2, 0)].fx.lock().unwrap().process_fx(48_000, &mut left, &mut right);
         assert_eq!(left, [0.3125, -0.625]);
         assert_eq!(right, [0.15625, 0.0]);
+    }
+
+    #[cfg(feature = "stock-limiter")]
+    #[test]
+    fn imported_patcher_sidechain_ducks_and_survives_project_reopen() {
+        use AudioEndpoint::{Input, MemberAux};
+        use os_engine::{HostedEffect, effects::dynamics::{COMP_REL, COMP_RATIO, COMP_THRES, LIM_ATT}};
+
+        let mut state = lemon_limiter::params::default_state();
+        for (param, value) in [(COMP_THRES, 170), (COMP_RATIO, 1000), (COMP_REL, 2500), (LIM_ATT, 0)] {
+            lemon_limiter::params::set_field(&mut state, param + 1, value);
+        }
+        let patch = patcher_state_with_key(
+            &[("Fruity Limiter", "Keyed limiter", &state)],
+            &[(1003, 1000, 0.125), (1012, 1000, 1.0), (1001, 1004, 1.0)],
+            Some((0, 1012)),
+        );
+        let dir = std::env::temp_dir().join(format!("lemon-patcher-key-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let flp = dir.join("Extra input.flp");
+        let mut seed = App::new(None);
+        seed.state.session.project = crate::locked::Locked::new(crate::projects::test_project());
+        let slot = &mut seed.state.session.project.get_mut().mixer[2].slots[0];
+        *slot = Some(SlotPlugin { id: Id::NONE, name: os_flp::patcher::PATCHER.into(), state: patch });
+        seed.save_to(flp.clone());
+        let open = |path| {
+            let mut app = App::new(None);
+            app.state.session.plugins.effects = crate::plugins::builtin_effects();
+            app.state.session.plugins.set_rate(48_000);
+            app.open(path);
+            tick(&mut app);
+            app
+        };
+        let mut a = open(flp.clone());
+        assert_eq!(a.state.session.path.as_deref(), Some(flp.as_path()));
+        let port = MemberAux(1, 0);
+        let cable = AudioRoute { from: Input, to: port, gain: 1.0 };
+        let routes = audio_routes(&a.state.session, 2, 0).expect("imported Patcher audio graph");
+        assert!(routes.contains(&cable));
+        let rms = |app: &App| {
+            let mut chain = app.state.session.plugins.containers[&fx_key(2, 0)].fx.lock().unwrap();
+            chain.reset_fx();
+            let (mut left, mut right) = ([0.0_f32; 512], [0.0_f32; 512]);
+            for block in 0..32 {
+                for (i, (l, r)) in left.iter_mut().zip(&mut right).enumerate() {
+                    *l = 0.9 * (std::f32::consts::TAU * (block * 512 + i) as f32 / 96.0).sin();
+                    *r = *l;
+                }
+                chain.process_fx(48_000, &mut left, &mut right);
+            }
+            (left.iter().map(|v| v * v).sum::<f32>() / left.len() as f32).sqrt()
+        };
+        let ducked = rms(&a);
+        let owner = container_id(&mut a.state, 2, 0).unwrap();
+        assert!(edit_audio_route(&mut a.state, owner, Input, port, None).is_none());
+        tick(&mut a);
+        let unkeyed = rms(&a);
+        assert!(ducked > 1e-4 && unkeyed > 2.0 * ducked, "ducked {ducked}, unkeyed {unkeyed}");
+        assert_eq!(crate::history_ui::undo(&mut a.state).as_deref(), Some("Container audio routing"));
+        tick(&mut a);
+        assert!((rms(&a) - ducked).abs() < 1e-6);
+        let path = dir.join("Keyed limiter.lemon");
+        a.save_to(path.clone());
+        let back = open(path.clone());
+        assert_eq!(back.state.session.path.as_deref(), Some(path.as_path()));
+        assert_eq!(audio_routes(&back.state.session, 2, 0), Some(routes));
+        assert!((rms(&back) - ducked).abs() < 1e-6);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     // spec: plugins/patcher/README.md "3.3 Patcherize (slot menu, channel menu)" (Shift+drop), "2.8 Presets and Patcherize"

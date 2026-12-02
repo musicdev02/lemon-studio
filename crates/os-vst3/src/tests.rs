@@ -481,6 +481,154 @@ fn hosts_a_plugin_from_env() {
     }
 }
 
+/// An installed standalone Sampler selects its exact resampler for HQ and restores its live one afterwards.
+#[test]
+fn installed_sampler_switches_resampling_quality_with_the_process_mode() {
+    let Some(path) = std::env::var_os("OS_VST3_QUALITY_SAMPLER") else { return };
+    let module = Module::load(Path::new(&path)).unwrap();
+    let desc = module.plugins().iter().find(|d| d.name == "Lemon Sampler").unwrap();
+    let shared = module.clone().create(&desc.id).unwrap();
+    let mut plugin = shared.lock().unwrap();
+    let wave = tone("os-vst3-mode.wav", 16000);
+    assert!(plugin.load_state(&sampler_state(&wave, "")));
+    let rate = 48000;
+    assert!(plugin.activate(rate));
+    let mut render = |offline| {
+        plugin.set_offline(offline);
+        plugin.note_on(0, 67, 100.0 / 128.0);
+        let (mut left, mut right) = (vec![0.0; 1024], vec![0.0; 1024]);
+        plugin.process(rate, &mut left, &mut right);
+        assert!(peak(&left) > 0.1);
+        left
+    };
+    let live = render(false);
+    let hq = render(true);
+    let restored = render(false);
+    let max_delta = |a: &[f32], b: &[f32]| {
+        a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max)
+    };
+    let (hq_delta, restored_delta) = (max_delta(&live, &hq), max_delta(&live, &restored));
+    eprintln!("Lemon Sampler live vs HQ max delta {hq_delta}, live vs restored {restored_delta}");
+    std::fs::remove_file(wave).unwrap();
+    assert!(hq_delta > 0.0 && restored_delta == 0.0, "HQ delta {hq_delta}, restored live delta {restored_delta}");
+}
+
+#[test]
+fn installed_gain_applies_automation_in_offline_and_realtime_modes() {
+    let Some(path) = std::env::var_os("OS_VST3_OFFLINE_FIXTURE") else { return };
+    let module = Module::load(Path::new(&path)).unwrap();
+    let desc = module.plugins().iter().find(|d| d.name == "Test Gain").unwrap();
+    let shared = module.clone().create(&desc.id).unwrap();
+    let mut plugin = shared.lock().unwrap();
+    let rate = 48000;
+    assert!(plugin.activate(rate));
+    for (offline, gain, expected) in [(false, 0.5, 0.5), (true, 0.75, 0.375), (false, 0.25, 0.25)] {
+        plugin.set_offline(offline);
+        plugin.param_fx(17, 0, gain);
+        let (mut left, mut right) = (vec![0.5; 64], vec![-0.5; 64]);
+        plugin.process_fx(rate, &mut left, &mut right);
+        assert!(left[17..].iter().all(|&v| v == expected));
+        assert!(right[17..].iter().all(|&v| v == -expected));
+    }
+}
+
+#[test]
+fn installed_eq_automation_remains_audible_across_process_modes() {
+    let Some(path) = std::env::var_os("OS_VST3_PLUGIN") else { return };
+    let module = Module::load(Path::new(&path)).unwrap();
+    let Some(desc) = module.plugins().iter().find(|d| d.name.contains("Lemon Parametric EQ")) else { return };
+    let shared = module.clone().create(&desc.id).unwrap();
+    let mut plugin = shared.lock().unwrap();
+    let rate = 48000;
+    assert!(plugin.activate(rate));
+    let index = (0..plugin.param_count())
+        .find(|&i| plugin.param_info(i).is_some_and(|p| p.name == "Main level")).unwrap();
+    let input: Vec<_> = (0..2048).map(|n| (n as f32 * 0.125).sin() * 0.2).collect();
+    let mut render = |offline, gain| {
+        plugin.set_offline(offline);
+        plugin.param_fx(0, index as u32, gain);
+        let (mut left, mut right) = (input.clone(), input.clone());
+        plugin.process_fx(rate, &mut left, &mut right);
+        peak(&left[1024..])
+    };
+    let quiet = render(false, 0.25);
+    let loud = render(true, 0.75);
+    let realtime = render(false, 0.25);
+    assert!(quiet > 0.0 && loud > 1.5 * quiet && (realtime - quiet).abs() < 0.01,
+        "realtime / offline / restored realtime peaks {quiet} / {loud} / {realtime}");
+}
+
+#[test]
+fn installed_eq_restore_supersedes_an_unsent_parameter_edit() {
+    let Some(path) = std::env::var_os("OS_VST3_PLUGIN") else { return };
+    let module = Module::load(Path::new(&path)).unwrap();
+    let Some(desc) = module.plugins().iter().find(|d| d.name.contains("Lemon Parametric EQ")) else { return };
+    let shared = module.clone().create(&desc.id).unwrap();
+    let mut plugin = shared.lock().unwrap();
+    let rate = 48000;
+    assert!(plugin.activate(rate));
+    let info = (0..plugin.param_count()).filter_map(|i| plugin.param_info(i))
+        .find(|p| p.name == "Main level").unwrap();
+    let render = |plugin: &mut dyn os_host::Plugin| {
+        let mut left: Vec<_> = (0..4096).map(|n| (n as f32 * 0.125).sin() * 0.2).collect();
+        let mut right = left.clone();
+        plugin.process_fx(rate, &mut left, &mut right);
+        peak(&left[3072..])
+    };
+    assert!(plugin.set_param(info.id, 0.25));
+    let quiet = render(&mut *plugin);
+    let saved = plugin.save_state().unwrap();
+
+    assert!(plugin.set_param(info.id, 0.95));
+    assert!(plugin.load_state(&saved));
+    let restored_param = plugin.param_value(info.id).unwrap();
+    let restored = render(&mut *plugin);
+    eprintln!("Lemon EQ quiet peak {quiet}, restored peak {restored}, parameter {restored_param}");
+    assert!((restored_param - 0.25).abs() < 0.002 && (restored - quiet).abs() < 0.001);
+}
+
+#[test]
+fn an_installed_vst3_effect_accepts_and_saves_a_stopped_edit() {
+    use os_host::Plugin as _;
+    let Some(path) = std::env::var_os("OS_VST3_IDLE_SAVE_FIXTURE") else { return };
+    let module = Module::load(Path::new(&path)).unwrap();
+    let mut plugin = Plugin::new(&module, &module.plugins()[0].id).unwrap();
+    assert!(plugin.activate(48000));
+    let gain = (0..plugin.param_count()).filter_map(|i| plugin.param_info(i))
+        .find(|p| p.name == "Gain").unwrap();
+    assert!(plugin.set_param(gain.id, 0.25));
+    plugin.pending_since = Some(Instant::now() - std::time::Duration::from_millis(60));
+    plugin.idle();
+    assert!(plugin.shared.to_processor.lock().unwrap().is_empty());
+    let state = plugin.save_state().unwrap();
+    let mut reopened = Plugin::new(&module, &module.plugins()[0].id).unwrap();
+    assert!(reopened.activate(48000) && reopened.load_state(&state));
+    let restored = reopened.param_value(gain.id).unwrap();
+    assert!((restored - 0.25).abs() < 0.002, "restored idle edit {restored}");
+}
+
+#[test]
+fn an_installed_vst3_idle_flush_keeps_automation_at_its_audio_offset() {
+    use os_engine::HostedEffect as _;
+    use os_host::Plugin as _;
+    let Some(path) = std::env::var_os("OS_VST3_IDLE_SAVE_FIXTURE") else { return };
+    let module = Module::load(Path::new(&path)).unwrap();
+    let mut plugin = Plugin::new(&module, &module.plugins()[0].id).unwrap();
+    assert!(plugin.activate(48000));
+    let (index, gain) = (0..plugin.param_count()).filter_map(|i| plugin.param_info(i).map(|p| (i, p)))
+        .find(|(_, p)| p.name == "Gain").unwrap();
+    assert!(plugin.set_param(gain.id, 0.25));
+    plugin.param_fx(37, index as u32, 0.75);
+    plugin.pending_since = Some(Instant::now() - std::time::Duration::from_millis(60));
+    plugin.idle();
+    let idle = processor_input_points(&plugin);
+    plugin.process_fx(48000, &mut [0.25; 64], &mut [0.25; 64]);
+    let audio = processor_input_points(&plugin);
+    eprintln!("Moist Gain parameter packets, stopped {idle:?}, first audio block {audio:?}");
+    assert_eq!(idle, [(gain.id, 0, 0.25)]);
+    assert_eq!(audio, [(gain.id, 37, 0.75)]);
+}
+
 #[test]
 fn installed_eq_saves_a_queued_edit_without_advancing_automation() {
     use os_host::Plugin as _;
@@ -550,6 +698,120 @@ mod separate {
         assert!(aux.iter().all(|&v| v == 0.0));
         p.process_fx(48000, &mut l, &mut r);
         assert!(l.iter().chain(&r).any(|&v| v != 0.0));
+    }
+
+    #[test]
+    fn activates_vst3_event_output_before_processing() {
+        let module = if let Some(path) = std::env::var_os("OS_VST3_EVENT_OUTPUT_FIXTURE") {
+            Module::load(Path::new(&path)).unwrap()
+        } else {
+            let probe = Arc::new(Probe::default());
+            probe.event_output.store(true, Ordering::Release);
+            test_module(&probe)
+        };
+        let mut plugin = Plugin::new(&module, &module.plugins()[0].id).unwrap();
+        assert!(plugin.activate(48000) && plugin.capture_note_output(true));
+        let levels = os_engine::NoteLevels { channel: 4, ..Default::default() };
+        plugin.scheduled_note_start(7, 62, 0.75, 0.0, levels, 11);
+        plugin.scheduled_note_off(19, 62, Some(64), 11);
+        let (mut left, mut right) = (vec![0.0; 32], vec![0.0; 32]);
+        plugin.process(48000, &mut left, &mut right);
+        let mut notes = Vec::new();
+        assert!(plugin.drain_note_output(&mut notes));
+        let events: Vec<_> = notes.iter().map(|n| (n.offset, n.key, n.channel, n.on)).collect();
+        eprintln!("VST3 output event bus delivered {events:?}");
+        assert_eq!(events, [(7, 62, 4, true), (19, 62, 4, false)]);
+        assert!(notes[0].voice.is_some() && notes[1].releases(&notes[0]));
+        assert!(left.iter().chain(&right).all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn a_refused_idle_flush_keeps_edits_for_the_next_audio_block() {
+        let module = if let Some(path) = std::env::var_os("OS_VST3_PROCESS_ERROR_FIXTURE") {
+            Module::load(Path::new(&path)).unwrap()
+        } else {
+            let probe = Arc::new(Probe::default());
+            probe.reject_process.store(true, Ordering::Release);
+            test_module(&probe)
+        };
+        let mut plugin = Plugin::new(&module, &module.plugins()[0].id).unwrap();
+        assert!(plugin.activate(48000) && plugin.set_param(GAIN, 0.75));
+        plugin.param_fx(31, 0, 0.875);
+        plugin.pending_since = Some(Instant::now() - std::time::Duration::from_millis(60));
+        plugin.idle();
+        let attention = plugin.shared.attention.count();
+        plugin.idle();
+        assert_eq!(plugin.shared.attention.count(), attention, "a refusing plugin does not keep waking the UI");
+        let saved = plugin.save_state_now();
+        let (mut left, mut right) = ones(64);
+        plugin.process_fx(48000, &mut left, &mut right);
+        let before = left[30];
+        let after = right[31];
+        eprintln!("after the refused idle flush: stale save {}, audio before/after automation {before}/{after}", saved.is_some());
+        assert_eq!((before, after), (1.5, 1.75));
+        assert!(saved.is_none(), "an unapplied edit must not serialize as if it succeeded");
+        plugin.idle();
+        assert_eq!(plugin.param_value(GAIN), Some(0.875));
+    }
+
+    #[test]
+    fn idle_keeps_a_timed_parameter_waiting_at_the_next_block_boundary() {
+        let probe = Arc::new(Probe::default());
+        let (_m, mut plugin) = instance(&probe);
+        assert!(plugin.activate(48000));
+        plugin.param_fx(32, 0, 0.875);
+        let (mut left, mut right) = ones(32);
+        plugin.process_fx(48000, &mut left, &mut right);
+        assert_eq!((left[31], right[31]), (1.0, 1.0));
+
+        plugin.pending_since = Some(Instant::now() - std::time::Duration::from_millis(60));
+        plugin.idle();
+        (left, right) = ones(32);
+        plugin.process_fx(48000, &mut left, &mut right);
+        assert_eq!((left[0], right[31]), (1.75, 1.75));
+        assert_eq!(processor_input_points(&plugin), [(GAIN, 0, 0.875)]);
+    }
+
+    #[test]
+    fn failed_vst3_process_chunks_discard_their_outputs_and_recover() {
+        let module = if let Some(path) = std::env::var_os("OS_VST3_PROCESS_ERROR_FIXTURE") {
+            Module::load(Path::new(&path)).unwrap()
+        } else {
+            let probe = Arc::new(Probe::default());
+            probe.aux_output.store(true, Ordering::Release);
+            probe.reject_process.store(true, Ordering::Release);
+            test_module(&probe)
+        };
+        let shared = module.clone().create(&module.plugins()[0].id).unwrap();
+        let mut plugin = shared.lock().unwrap();
+        let rate = 48000;
+        assert!(plugin.activate(rate) && plugin.set_param(GAIN, 0.75));
+        let split = MAX_FRAMES as usize;
+        let frames = split + 17;
+        let (mut left, mut right) = (vec![0.25; frames], vec![-0.125; frames]);
+        let mut aux = vec![9.0; 2 * frames];
+        // That automation belongs only to the chunk the processor rejects.
+        plugin.param_fx(split as u32, 0, 0.875);
+        assert!(plugin.process_fx_extra(rate, &mut left, &mut right, None, &mut aux));
+        assert_eq!((left[split - 1], right[split - 1], aux[split - 1], aux[frames + split - 1]),
+            (0.375, -0.1875, 0.5, -0.5));
+        assert_eq!((left[split], right[split], aux[split], aux[frames + split]), (0.25, -0.125, 0.0, 0.0));
+        plugin.idle();
+        assert_eq!((plugin.param_value(GAIN), plugin.param_value(PEAK)), (Some(0.75), Some(0.375)));
+
+        assert!(!plugin.process_fx_extra(rate, &mut left[split..], &mut right[split..], None, &mut aux[..34]));
+        assert!(aux[..34].iter().all(|&v| v == 0.0));
+        plugin.process_extra(rate, &mut left[split..], &mut right[split..], &mut aux[..34]);
+        assert!(left[split..].iter().chain(&right[split..]).chain(&aux[..34]).all(|&v| v == 0.0));
+
+        // The failed zero-frame save flush must not publish its meter or consume the pending edit.
+        assert!(plugin.set_param(GAIN, 0.25) && plugin.save_state_now().is_none());
+        plugin.idle();
+        assert_eq!(plugin.param_value(PEAK), Some(0.375));
+        left[..64].fill(0.25);
+        right[..64].fill(-0.125);
+        plugin.process_fx(rate, &mut left[..64], &mut right[..64]);
+        assert_eq!((left[0], right[0]), (0.125, -0.0625));
     }
 
     #[test]
@@ -717,6 +979,149 @@ mod separate {
     }
 
     #[test]
+    fn restored_state_clears_older_processor_values_but_keeps_future_automation() {
+        let probe = Arc::new(Probe::default());
+        let (_m, mut p) = instance(&probe);
+        assert!(p.activate(48000));
+        p.param_fx(0, 0, 0.875);
+        let (mut l, mut r) = ones(64);
+        p.process_fx(48000, &mut l, &mut r);
+        assert_eq!(l[0], 1.75);
+
+        p.param_fx(41, 0, 0.25);
+        assert!(p.load_state(&0.5f64.to_le_bytes()));
+        p.idle();
+        assert_eq!(p.param_value(GAIN), Some(0.5));
+        (l, r) = ones(64);
+        p.process_fx(48000, &mut l, &mut r);
+        assert_eq!((l[40], l[41], r[63]), (1.0, 0.5, 0.5));
+        p.idle();
+        assert_eq!(p.param_value(GAIN), Some(0.25));
+    }
+
+    #[test]
+    fn a_callback_generated_during_restore_can_update_the_processor() {
+        let probe = Arc::new(Probe::default());
+        let (_m, mut p) = instance(&probe);
+        assert!(p.activate(48000));
+        assert!(p.set_param(GAIN, 0.875));
+        probe.edit_during_restore.store(true, Ordering::Release);
+        assert!(p.load_state(&0.5f64.to_le_bytes()));
+        let (mut l, mut r) = ones(64);
+        p.process_fx(48000, &mut l, &mut r);
+        assert_eq!(l[0], 1.25);
+    }
+
+    #[test]
+    fn failed_state_restore_keeps_the_pending_parameter_edit() {
+        let probe = Arc::new(Probe::default());
+        let (_m, mut p) = instance(&probe);
+        assert!(p.activate(48000));
+        assert!(p.set_param(GAIN, 0.875));
+        assert!(!p.load_state(&[0, 1, 2]));
+        assert_eq!(p.param_value(GAIN), Some(0.875));
+        let (mut l, mut r) = ones(64);
+        p.process_fx(48000, &mut l, &mut r);
+        assert_eq!(l[0], 1.75);
+    }
+
+    #[test]
+    fn offline_setup_processing_and_flush_share_the_same_mode() {
+        use vst3_sys::vst::ProcessModes;
+        let realtime = ProcessModes::kRealtime as i32;
+        let offline = ProcessModes::kOffline as i32;
+        let probe = Arc::new(Probe::default());
+        let (_m, mut p) = instance(&probe);
+        let rate = 48000;
+        assert!(p.activate(rate));
+        let (mut l, mut r) = ones(32);
+        p.process_fx(rate, &mut l, &mut r);
+        assert_eq!(l[31], 1.0);
+
+        p.set_offline(true);
+        p.param_fx(15, 0, 0.75);
+        (l, r) = ones(32);
+        p.process_fx(rate, &mut l, &mut r);
+        assert_eq!((l[14], l[15], r[31]), (0.5, 0.75, 0.75));
+        assert!(p.set_param(GAIN, 0.25));
+        assert!(p.save_state_now().is_some());
+        assert_eq!(probe.process_modes.lock().unwrap().as_slice(),
+            [(realtime, 32), (offline, 32), (offline, 0)]);
+
+        probe.controller().restart(LATENCY_CHANGED);
+        p.idle();
+        (l, r) = ones(32);
+        p.process_fx(rate, &mut l, &mut r);
+        assert_eq!((l[0], r[31]), (0.25, 0.25));
+        p.set_offline(false);
+        (l, r) = ones(32);
+        p.process_fx(rate, &mut l, &mut r);
+        assert_eq!((l[0], r[31]), (0.5, 0.5));
+        assert_eq!(probe.logged("comp.process_mode"), [
+            "comp.process_mode 0", "comp.process_mode 2", "comp.process_mode 2", "comp.process_mode 0",
+        ]);
+    }
+
+    #[test]
+    fn an_effect_that_refuses_offline_remains_audible_in_realtime_mode() {
+        let probe = Arc::new(Probe::default());
+        probe.refuse_offline.store(true, Ordering::Release);
+        let (_m, mut p) = instance(&probe);
+        p.set_offline(true);
+        assert!(p.activate(48000));
+        p.param_fx(0, 0, 0.25);
+        let (mut l, mut r) = ones(32);
+        p.process_fx(48000, &mut l, &mut r);
+        assert_eq!((l[0], r[31]), (0.5, 0.5));
+        p.set_offline(false);
+        assert_eq!(probe.logged("comp.process_mode"), ["comp.process_mode 2", "comp.process_mode 0"]);
+    }
+
+    #[test]
+    fn a_channel_specific_controller_changes_audio_and_refreshes_on_restart() {
+        let probe = Arc::new(Probe::default());
+        probe.midi_channel.store(5, Ordering::Release);
+        let (_m, mut plugin) = instance(&probe);
+        assert!(plugin.activate(48000));
+        plugin.midi(2, [0xb0, 74, 0]);
+        plugin.midi(7, [0xb4, 74, 127]);
+        let (mut left, mut right) = ones(64);
+        plugin.process_fx(48000, &mut left, &mut right);
+        assert_eq!((left[6], left[7]), (1.0, 2.0));
+
+        probe.midi_channel.store(10, Ordering::Release);
+        probe.controller().restart(1 << 5); // kMidiCCAssignmentChanged
+        plugin.idle();
+        assert!(plugin.processing);
+        plugin.midi(2, [0xb4, 74, 0]);
+        plugin.midi(11, [0xb9, 74, 0]);
+        (left, right) = ones(64);
+        plugin.process_fx(48000, &mut left, &mut right);
+        assert_eq!((left[10], left[11]), (2.0, 0.0));
+    }
+
+    #[test]
+    fn repeated_reset_keeps_the_pitch_bend_recenter() {
+        let probe = Arc::new(Probe::default());
+        let (_m, mut plugin) = instance(&probe);
+        assert!(plugin.activate(48000));
+        plugin.midi_map = vec![[u32::MAX; 130]];
+        plugin.midi_map[0][129] = crate::mock::GAIN;
+        plugin.bend = Some(os_engine::TuningBend::default());
+        plugin.tune(0, 60, 3.0);
+        let (mut left, mut right) = ones(16);
+        plugin.process_fx(48000, &mut left, &mut right);
+        assert!(left[0] > 1.1, "the sounding bend reached the mapped gain");
+
+        plugin.reset();
+        plugin.reset();
+        (left, right) = ones(16);
+        plugin.process_fx(48000, &mut left, &mut right);
+        let center = (2.0 * 8192.0 / 16383.0) as f32;
+        assert_eq!((left[0], right[15]), (center, center));
+    }
+
+    #[test]
     fn restart_requests_are_handled_on_idle() {
         let probe = Arc::new(Probe::default());
         let (_m, mut p) = instance(&probe);
@@ -750,6 +1155,48 @@ mod separate {
 
     /// The engine's transport becomes the process context: playing, tempo, musical position (per chunk of a long
     /// block), bar start and loop; without one the transport reads as stopped (spec §5).
+    #[test]
+    fn a_tempo_change_does_not_retrigger_a_beat_synced_effect() {
+        use os_model::{Channel, ChannelKind, ControlPoint, Id, Note, Pattern, Project, target};
+        let module = if let Some(path) = std::env::var_os("OS_VST3_TRANSPORT_FIXTURE") {
+            Module::load(Path::new(&path)).unwrap()
+        } else {
+            let probe = Arc::new(Probe::default());
+            probe.transport_gate.store(true, Ordering::Release);
+            test_module(&probe)
+        };
+        let effect = module.clone().create(&module.plugins()[0].id).unwrap();
+        assert!(effect.lock().unwrap().activate(48000));
+        let wave = tone("os-vst3-transport-gate.wav", 96000);
+        let channel = Channel {
+            id: Id::NONE, index: 0, kind: ChannelKind::Sampler, name: None, plugin: None, plugin_state: None,
+            color: None, enabled: true, volume: 0.78125, pan: 0.0, pitch_cents: 0, mixer_track: 0,
+            sample_path: Some(wave.to_string_lossy().into_owned()), layer_children: Vec::new(),
+            envelopes: Default::default(), rack: Default::default(), misc: Default::default(),
+            sound: Default::default(), lemon_icon: None,
+        };
+        let pattern = Pattern {
+            number: 1, notes: vec![Note { length: 384, ..Note::step(0, 0) }],
+            controls: vec![ControlPoint { id: Id::NONE, position: 96, kind: target::TEMPO, value: 60_000 }],
+            ..Pattern::default()
+        };
+        let project = Project {
+            ppq: 96, tempo: Some(120.0), channels: vec![channel], patterns: vec![pattern],
+            ..Project::default()
+        };
+        let mut engine = os_engine::Engine::new(&project, &mut os_engine::SampleLibrary::default(),
+            48000, os_engine::PlayMode::Pattern(1));
+        engine.set_effect(0, 0, effect);
+        let mut audio = Vec::new();
+        engine.render_ticks(130, &mut audio);
+        let first = peak(&audio[12000..16000]);
+        let beat_one = peak(&audio[48000..48500]);
+        let after_tempo_change = peak(&audio[60000..65000]);
+        std::fs::remove_file(wave).unwrap();
+        eprintln!("beat gate peaks before beat 1, at beat 1, and after the tempo change: {first} / {beat_one} / {after_tempo_change}");
+        assert!(first < 1e-6 && beat_one > 0.05 && after_tempo_change > 0.05);
+    }
+
     #[test]
     fn the_transport_reaches_the_process_context() {
         let probe = Arc::new(Probe::default());
@@ -1326,6 +1773,98 @@ fn notes_go_on_their_midi_channel() {
     }
 }
 
+#[test]
+fn installed_generated_notes_keep_offsets_across_native_chunks() {
+    let Some(path) = std::env::var_os("OS_HOST_NOTE_OFFSET_FIXTURE") else { return };
+    let module = Module::load(Path::new(&path)).unwrap();
+    let plugin = module.clone().create(&module.plugins()[0].id).unwrap();
+    let mut plugin = plugin.lock().unwrap();
+    assert!(plugin.activate(48000) && plugin.capture_note_output(true));
+    let levels = os_engine::NoteLevels { channel: 2, ..Default::default() };
+    plugin.scheduled_note_start(3, 62, 0.75, 0.0, levels, 11);
+    plugin.scheduled_note_start(MAX_FRAMES + 7, 60, 0.75, 0.0, levels, 12);
+    plugin.scheduled_note_off(MAX_FRAMES + 13, 60, Some(64), 12);
+    let frames = MAX_FRAMES as usize + 32;
+    let (mut left, mut right) = (vec![0.0; frames], vec![0.0; frames]);
+    plugin.process(48000, &mut left, &mut right);
+    let mut notes = Vec::new();
+    assert!(plugin.drain_note_output(&mut notes));
+    let offsets: Vec<_> = notes.iter().map(|n| (n.offset, n.key, n.channel, n.on)).collect();
+    eprintln!("native MIDI Inverter offsets {offsets:?}");
+    assert_eq!(offsets, [(3, 65, 13, true), (MAX_FRAMES + 7, 67, 13, true), (MAX_FRAMES + 13, 67, 13, false)]);
+    assert!(notes[1].voice.is_some() && notes[2].releases(&notes[1]));
+}
+
+#[test]
+fn an_installed_vst3_instrument_receives_each_channels_mapped_midi() {
+    use os_engine::Instrument as _;
+    let Some(path) = std::env::var_os("OS_VST3_MIDI_CHANNEL_FIXTURE") else { return };
+    let module = Module::load(Path::new(&path)).unwrap();
+    let mut plugin = Plugin::new(&module, &module.plugins()[0].id).unwrap();
+    assert!(plugin.activate(48000));
+    let mapping = plugin.controller.as_ref().unwrap().cast::<dyn IMidiMapping>().unwrap();
+    let mut expected = Vec::new();
+    for (offset, controller, raw, value) in [
+        (7, 74, [0xb4, 74, 100], 100.0 / 127.0),
+        (19, 128, [0xd5, 85, 0], 85.0 / 127.0),
+        (31, 129, [0xe9, 127, 95], 12287.0 / 16383.0),
+    ] {
+        let mut id = u32::MAX;
+        let channel = i16::from(raw[0] & 15);
+        assert_eq!(unsafe { mapping.get_midi_controller_assignment(0, channel, controller, &mut id) }, kResultOk);
+        expected.push((id, offset, value));
+        plugin.midi(offset as u32, raw);
+    }
+    plugin.process(48000, &mut [0.0; 64], &mut [0.0; 64]);
+    let got = processor_input_points(&plugin);
+    eprintln!("MIDI Inverter mapped packets (parameter ID, offset, value) {got:?}; native assignments {expected:?}");
+    assert_eq!(got, expected);
+}
+
+#[test]
+fn reset_drops_pending_midi_and_preserves_project_automation_for_an_installed_vst3() {
+    use os_engine::Instrument as _;
+    let Some(path) = std::env::var_os("OS_VST3_MIDI_CHANNEL_FIXTURE") else { return };
+    let module = Module::load(Path::new(&path)).unwrap();
+    let mut plugin = Plugin::new(&module, &module.plugins()[0].id).unwrap();
+    assert!(plugin.activate(48000));
+    let mapping = plugin.controller.as_ref().unwrap().cast::<dyn IMidiMapping>().unwrap();
+    let mapped_id = |cc| {
+        let mut id = u32::MAX;
+        assert_eq!(unsafe { mapping.get_midi_controller_assignment(0, 0, cc, &mut id) }, kResultOk);
+        id
+    };
+    let live = mapped_id(74);
+    let automated = mapped_id(75);
+    let index = plugin.param_ids.iter().position(|&(id, _)| id == automated).unwrap();
+    plugin.midi(37, [0xb0, 74, 127]);
+    plugin.param(41, index as u32, 0.75);
+    plugin.process(48000, &mut [0.0; 16], &mut [0.0; 16]);
+    plugin.reset();
+    plugin.reset();
+    plugin.process(48000, &mut [0.0; 64], &mut [0.0; 64]);
+    let after_reset = processor_input_points(&plugin);
+    eprintln!("MIDI Inverter input after Stop/Play {after_reset:?}");
+    assert_eq!(after_reset, [(automated, 25, 0.75)]);
+
+    plugin.midi(9, [0xb0, 74, 127]);
+    plugin.process(48000, &mut [0.0; 64], &mut [0.0; 64]);
+    assert_eq!(processor_input_points(&plugin), [(live, 9, 1.0)]);
+}
+
+fn processor_input_points(plugin: &Plugin) -> Vec<(u32, i32, f64)> {
+    use vst3_sys::vst::{IParameterChanges, IParamValueQueue};
+    let parameters = plugin.params_in.get();
+    unsafe {
+        (0..parameters.get_parameter_count()).map(|i| {
+            let queue = parameters.get_parameter_data(i).upgrade().unwrap();
+            let (mut offset, mut value) = (0, 0.0);
+            assert_eq!(queue.get_point(0, &mut offset, &mut value), kResultOk);
+            (queue.get_parameter_id(), offset, value)
+        }).collect()
+    }
+}
+
 /// The notes among a processor's output events: ons, offs and a note on of velocity 0 as an off; other events are
 /// passed over (Burn MIDI to, spec: ui/channel-rack.md §18).
 #[test]
@@ -1350,7 +1889,7 @@ fn notes_among_output_events() {
     for e in [on(2, 60, 0.5), other, on(6, 64, 0.0), off] {
         list.get().push(e);
     }
-    let got: Vec<_> = notes_of(&list.get().take()).map(|n| (n.offset, n.key, n.channel, n.on, n.velocity)).collect();
-    assert_eq!(got, [(2, 60, 3, true, 0.5), (6, 64, 3, false, 0.0), (9, 60, 3, false, 0.0)]);
+    let got: Vec<_> = notes_of(&list.get().take(), 16).map(|n| (n.offset, n.key, n.channel, n.on, n.velocity)).collect();
+    assert_eq!(got, [(18, 60, 3, true, 0.5), (22, 64, 3, false, 0.0), (25, 60, 3, false, 0.0)]);
     assert!(list.get().take().is_empty());
 }

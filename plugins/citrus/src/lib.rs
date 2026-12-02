@@ -190,6 +190,16 @@ struct Held {
     tune: f32,
 }
 
+impl Held {
+    fn matches_tuning(&self, note: u8, channel: u8, voice_id: Option<i32>) -> bool {
+        // CLAP's unspecified channel or key (-1) comes through NIH-plug as u8::MAX.
+        self.channel != PREVIEW
+            && (channel == u8::MAX || self.channel == channel)
+            && (note == u8::MAX || self.note == note)
+            && (voice_id.is_none() || self.voice_id == voice_id)
+    }
+}
+
 /// A note's pitch in cents from key 60: its key, the pitch bend and the host's tuning.
 fn note_pitch(h: &Held, bend: f32) -> f32 {
     (f32::from(h.note) - 60.0) * 100.0 + bend + h.tune
@@ -203,19 +213,25 @@ const RINGING: usize = 64;
 const MOD_X_POLY: u32 = 1;
 const MOD_Y_POLY: u32 = 2;
 
-/// The mod X / Y offsets the host gives voice `id` right after its note-on at `timing` (the events after it, `rest`):
-/// the note's voices start with them.
-fn start_mods(rest: &[NoteEvent<ChannelLevels>], timing: u32, id: i32) -> [f32; 2] {
+/// Expressions sent with the note-on, before any audio is rendered. The pitch envelope and its portamento interval
+/// take the initial tuning at voice creation, just as the voice takes the initial Mod X / Y offsets.
+fn start_expressions(rest: &[NoteEvent<ChannelLevels>], timing: u32, held: &Held) -> ([f32; 2], f32) {
     let mut mods = [0.0; 2];
+    let mut tune = 0.0;
     for e in rest.iter().take_while(|e| e.timing() == timing) {
-        if let NoteEvent::PolyModulation { voice_id, poly_modulation_id, normalized_offset, .. } = *e
-            && voice_id == id
-            && let Some(k) = [MOD_X_POLY, MOD_Y_POLY].iter().position(|&p| p == poly_modulation_id)
-        {
-            mods[k] = normalized_offset;
+        match *e {
+            NoteEvent::PolyModulation { voice_id, poly_modulation_id, normalized_offset, .. }
+                if held.voice_id == Some(voice_id) => {
+                    if let Some(k) = [MOD_X_POLY, MOD_Y_POLY].iter().position(|&p| p == poly_modulation_id) {
+                        mods[k] = normalized_offset;
+                    }
+                }
+            NoteEvent::PolyTuning { note, channel, voice_id, tuning, .. }
+                if held.matches_tuning(note, channel, voice_id) => tune = tuning * 100.0,
+            _ => {}
         }
     }
-    mods
+    (mods, tune)
 }
 
 pub struct CitrusPlugin {
@@ -304,10 +320,8 @@ impl CitrusPlugin {
         let v = if link { (velocity * 128.0).round().min(128.0) * 0.01 } else { 1.0 };
         Levels {
             vol: os_dsp::level::curve(v),
-            pan: 0.0,
             pitch: note_pitch(&Held { note, channel: 0, voice_id: None, id: 0, tune: 0.0 }, self.bend),
-            mod_x: self.params.mod_x.value(),
-            mod_y: self.params.mod_y.value(),
+            ..Levels::default()
         }
     }
 }
@@ -354,6 +368,7 @@ impl Plugin for CitrusPlugin {
 
     fn process(&mut self, buffer: &mut Buffer, _aux: &mut AuxiliaryBuffers, ctx: &mut impl ProcessContext<Self>) -> ProcessStatus {
         self.pick_up_state();
+        self.engine.set_host_mod([self.params.mod_x.value(), self.params.mod_y.value()]);
         self.pick_up_edits();
         if let Some(bpm) = ctx.transport().tempo {
             self.engine.set_tempo(bpm);
@@ -378,13 +393,14 @@ impl Plugin for CitrusPlugin {
             }
             match ev {
                 NoteEvent::NoteOn { timing, note, velocity, voice_id, channel } => {
+                    let mut h = Held { note, channel, voice_id, id: 0, tune: 0.0 };
+                    let ([x, y], tune) = start_expressions(&self.events[i + 1..], timing, &h);
+                    h.tune = tune;
                     let mut levels = self.levels(note, velocity);
-                    if let Some(v) = voice_id {
-                        let [x, y] = start_mods(&self.events[i + 1..], timing, v);
-                        (levels.mod_x, levels.mod_y) = (levels.mod_x + x, levels.mod_y + y);
-                    }
-                    let id = self.engine.note_on(NoteOn { levels, velocity, release: 0.5 });
-                    self.held.push(Held { note, channel, voice_id, id, tune: 0.0 });
+                    levels.pitch = note_pitch(&h, self.bend);
+                    (levels.mod_x, levels.mod_y) = (x, y);
+                    h.id = self.engine.note_on(NoteOn { levels, velocity, release: 0.5 });
+                    self.held.push(h);
                 }
                 NoteEvent::NoteOff { note, voice_id, channel, velocity, .. } => {
                     if let Some(i) = self.held.iter().position(|h| match voice_id {
@@ -407,14 +423,10 @@ impl Plugin for CitrusPlugin {
                 // Portamento and slide notes (spec: audio/channel-voices.md): the host's tuning of a key's notes, the
                 // one its id names or else every note of the key, ringing ones too.
                 NoteEvent::PolyTuning { note, voice_id, channel, tuning, .. } => {
-                    let named = voice_id.is_some_and(|v| self.held.iter().chain(&self.ringing).any(|h| h.voice_id == Some(v)));
                     let bend = self.bend;
-                    for h in self.held.iter_mut().chain(self.ringing.iter_mut()) {
-                        let hit = if named { h.voice_id == voice_id } else { h.note == note && h.channel == channel };
-                        if hit {
-                            h.tune = tuning * 100.0;
-                            self.engine.bend(h.id, note_pitch(h, bend));
-                        }
+                    for h in self.held.iter_mut().chain(&mut self.ringing).filter(|h| h.matches_tuning(note, channel, voice_id)) {
+                        h.tune = tuning * 100.0;
+                        self.engine.bend(h.id, note_pitch(h, bend));
                     }
                 }
                 // A note's own pan (a note expression): the note its id names, or else every note of the key.
@@ -426,16 +438,15 @@ impl Plugin for CitrusPlugin {
                         }
                     }
                 }
-                // A note's mod X / Y (the host's per-note modulation of Mod X / Mod Y), added to the parameter.
+                // A note's mod X / Y offset stays independent of subsequent changes to the parameter.
                 NoteEvent::PolyModulation { voice_id, poly_modulation_id, normalized_offset, .. } => {
                     let k = match poly_modulation_id {
                         MOD_X_POLY => 0,
                         MOD_Y_POLY => 1,
                         _ => continue,
                     };
-                    let value = [&self.params.mod_x, &self.params.mod_y][k].value() + normalized_offset;
                     for h in self.held.iter().chain(&self.ringing).filter(|h| h.voice_id == Some(voice_id)) {
-                        self.engine.note_mod(h.id, k, value);
+                        self.engine.note_mod(h.id, k, normalized_offset);
                     }
                 }
                 // The channel's volume and pan from Lemon Studio (spec: plugins/host-link.md "Channel levels").
@@ -498,22 +509,33 @@ fn playing_bits(notes: impl Iterator<Item = u8>) -> [u64; 2] {
 mod tests {
     use super::*;
 
-    /// A note's mods are the per-note modulation right after its note-on, at the same time and for its voice.
     #[test]
-    fn a_note_starts_with_its_mods() {
+    fn notes_use_their_same_frame_mods_and_tuning_at_start() {
         let m = |timing, voice_id, poly_modulation_id, normalized_offset| {
             NoteEvent::PolyModulation { timing, voice_id, poly_modulation_id, normalized_offset }
         };
+        let tune = |timing, voice_id, channel, tuning| NoteEvent::PolyTuning { timing, voice_id, channel, note: 60, tuning };
         let rest = [
             m(5, 7, MOD_X_POLY, 0.25),
             m(5, 8, MOD_Y_POLY, 0.5),
-            NoteEvent::PolyPan { timing: 5, voice_id: Some(7), channel: 0, note: 60, pan: 1.0 },
+            tune(5, None, 0, 0.3),
+            tune(5, Some(7), 0, 0.4),
+            tune(5, Some(7), 1, 2.0),
+            tune(5, Some(8), 0, -0.5),
             m(5, 7, MOD_Y_POLY, -0.5),
-            m(6, 7, MOD_X_POLY, 1.0),
+            tune(6, Some(7), 0, 1.5),
         ];
-        assert_eq!(start_mods(&rest, 5, 7), [0.25, -0.5]);
-        assert_eq!(start_mods(&rest, 5, 9), [0.0, 0.0]);
-        assert_eq!(start_mods(&rest[4..], 5, 7), [0.0, 0.0], "a later one is a change, not the start");
+        let h = Held { note: 60, channel: 0, voice_id: Some(7), id: 10, tune: 0.0 };
+        assert_eq!(start_expressions(&rest, 5, &h), ([0.25, -0.5], 40.0));
+        let sibling = Held { voice_id: Some(8), ..h };
+        assert_eq!(start_expressions(&rest, 5, &sibling), ([0.0, 0.5], -50.0));
+        let unaddressed = Held { voice_id: None, ..h };
+        let (initial, cents) = start_expressions(&rest, 5, &unaddressed);
+        assert_eq!(initial, [0.0, 0.0]);
+        assert!((cents - 30.0).abs() < 1e-5);
+        assert_eq!(start_expressions(&rest[7..], 5, &h), ([0.0, 0.0], 0.0), "later tuning updates an existing voice");
+        assert!(!h.matches_tuning(60, 0, Some(8)));
+        assert!(h.matches_tuning(u8::MAX, u8::MAX, Some(7)));
     }
 
     #[test]

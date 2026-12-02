@@ -2088,10 +2088,14 @@ impl Engine {
             let replaced = ch.instrument.0.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &inst));
             ch.plugin = true;
             ch.rules.addressed_tuning = ch.own_tuning.then_some(false);
-            if let Ok(h) = inst.try_lock() {
-                ch.rules.addressed_tuning = Some(!ch.own_tuning && h.tunes_scheduled());
+            {
+                let host = inst.try_lock().ok();
+                if let Some(h) = &host {
+                    ch.rules.addressed_tuning = Some(!ch.own_tuning && h.tunes_scheduled());
+                }
                 let mine = |g: Target| matches!(g, Target::ChannelParam(c, _) if usize::from(c) == channel);
-                param_points(&mut self.controls, mine, |k| h.param_range(k));
+                // A held new instance must never inherit the old parent's decoded levels.
+                param_points(&mut self.controls, mine, |k| host.as_ref()?.param_range(k));
             }
             ch.instrument = Slot(Some(inst));
             if replaced && let Some(tuning) = self.inst_tuning.get_mut(channel) {
@@ -2115,9 +2119,10 @@ impl Engine {
         }
         t.effects.retain(|e| e.slot != slot);
         let at = t.effects.partition_point(|e| e.slot < slot);
-        if let Ok(h) = fx.try_lock() {
+        {
+            let host = fx.try_lock().ok();
             let mine = |g: Target| matches!(g, Target::SlotParam(a, b, _) if usize::from(a) == track && usize::from(b) == slot);
-            param_points(&mut self.controls, mine, |k| h.param_range_fx(k));
+            param_points(&mut self.controls, mine, |k| host.as_ref()?.param_range_fx(k));
         }
         t.effects.insert(at, FxSlot::new(slot, t.slot_on[slot], t.slot_mix[slot], t.slot_smart[slot], Fx::Hosted(fx)));
         self.pdc.due = true;
@@ -2493,16 +2498,30 @@ impl Engine {
     /// `note_on` on MIDI channel `midi` (0..15): an instrument channel's plugin gets the note, and its end, on it (MIDI
     /// channel through, spec: ui/channel-rack.md §18); other channels ignore it.
     pub fn note_on_midi(&mut self, channel: usize, key: u16, velocity: u8, midi: u8) {
+        let note = os_model::Note { key, velocity, group: midi & 15, ..os_model::Note::step(channel as u16, 0) };
+        self.start_live_note(channel, note, false);
+    }
+
+    /// Audition a score note through the live instrument with its own pitch and levels. The caller releases the note
+    /// with `note_off_midi` on the note's color channel when its audition ends.
+    pub fn audition_note(&mut self, channel: usize, note: os_model::Note) {
+        if !note.muted() && !note.slide() {
+            self.start_live_note(channel, note, true);
+        }
+    }
+
+    fn start_live_note(&mut self, channel: usize, note: os_model::Note, audition: bool) {
         if channel >= self.channels.len() {
             return;
         }
+        let os_model::Note { key, velocity, .. } = note;
+        let midi = note.colour();
         // A second press retriggers the same input key. Note-addressable hosts can hold that key independently on
         // several MIDI channels, even when the rack processors turn it into other keys.
         self.note_off_midi(channel, key, midi);
         let Some(ch) = self.channels.get(channel).filter(|ch| channel_notes::key_in_range(&ch.misc, key)) else { return };
         let input_channel = self.live_key_channel(channel, midi);
         self.tail_done = false;
-        let note = os_model::Note { key, velocity, group: midi & 15, ..os_model::Note::step(channel as u16, 0) };
         let is_layer = ch.layer.is_some();
         if (is_layer || ch.instrument.0.is_some() || ch.sample.is_some())
             && self.rack_live.start(channel, note, input_channel, &ch.misc, ch.pan as f32, self.ppq, is_layer) {
@@ -2514,7 +2533,12 @@ impl Engine {
             self.inst_keys.insert((channel, key, input_channel), id);
             let mut event = notes::Event::on(channel, 0, key.min(127) as u8, f32::from(velocity) / 128.0);
             event.scheduled = Some(id);
-            event.levels.channel = midi & 15;
+            if audition {
+                event.levels = channel_notes::tracked_levels(&ch.misc.tracking, key, velocity, crate::NoteLevels::of_bytes(note.pan, note.mod_x, note.mod_y));
+                event.fine = laws::fine_pitch_cents(note.fine_pitch) as f32 / 100.0;
+                event.porta = note.porta();
+            }
+            event.levels.channel = midi;
             event.colour = input_channel;
             self.inst_live.push(event);
             if !self.sounding.contains(&(channel, key, u64::MAX)) {
@@ -2905,9 +2929,29 @@ impl Engine {
             CtlTo::Param(t, _) if self.is_surface_target(t) => {
                 self.surface_value(t, os_model::target::plugin_point_level(0.0, 1.0, e.value));
             }
-            CtlTo::Param(t, Some(v)) => self.params.point(t, v),
-            CtlTo::Param(_, None) => {}
+            CtlTo::Param(t, known) => {
+                if let Some(level) = known.or_else(|| self.hosted_point_level(t, e.value)) {
+                    self.params.point(t, level);
+                }
+            }
         }
+    }
+
+    /// Decode a raw point whose parent couldn't supply metadata at attachment. The audio thread cannot wait for it.
+    fn hosted_point_level(&self, target: Target, value: i32) -> Option<f64> {
+        let (min, max) = match target {
+            Target::ChannelParam(channel, index) => {
+                let host = self.channels.get(usize::from(channel))?.instrument.0.as_ref()?;
+                host.try_lock().ok()?.param_range(usize::from(index))?
+            }
+            Target::SlotParam(track, slot, index) => {
+                let effect = self.tracks.get(usize::from(track))?.effects.iter().find(|e| e.slot == usize::from(slot))?;
+                let Fx::Hosted(host) = &effect.fx else { return None };
+                host.try_lock().ok()?.param_range_fx(usize::from(index))?
+            }
+            _ => return None,
+        };
+        Some(os_model::target::plugin_point_level(min, max, value))
     }
 
     /// What the completed automation clips before `tick` have left on their targets (spec: audio/automation.md
@@ -3621,6 +3665,14 @@ impl Engine {
     pub fn apply_edit(&mut self, edit: LiveEdit) {
         match edit {
             // What a new start of playback puts back (`ChannelState::reset`, `MixTrack::restore`) changes with each.
+            LiveEdit::AutomationRange { channel, pan, volume } => {
+                if let Some(curve) = self.curves.iter().position(|a| a.channel == channel) {
+                    let lfo = &self.curves[curve].lfo;
+                    for clip in self.autos.iter_mut().filter(|clip| clip.curve == curve) {
+                        clip.out.set_range(lfo, pan, volume);
+                    }
+                }
+            }
             LiveEdit::ChannelVolume(c, v) => {
                 if let Some(ch) = self.channels.get_mut(c) {
                     ch.glide(Some(v), None, 0);
@@ -4687,7 +4739,7 @@ impl Engine {
         }
     }
 
-    /// The transport hosted plugins see at `frame` (spec: plugins/vst3-hosting.md Â§1): playing at the project tempo,
+    /// The transport hosted plugins see at `frame` (spec: plugins/vst3-hosting.md §1): playing at the project tempo,
     /// in the project's time signature, with the pattern loop while looping. The tempo is the one the ticks run at, in
     /// quarter notes (`tick_tempo`): what FL tells plugins in a bar of other than 4 steps per beat is not measured.
     fn transport_at(&self, frame: u64) -> TransportInfo {
@@ -4702,15 +4754,16 @@ impl Engine {
             denominator: self.signature.1,
             looping: None,
         };
+        let ppq = f64::from(self.ppq);
         if self.looping {
-            let ppq = f64::from(self.ppq);
             match self.loop_range {
                 Some((a, b)) => start.looping = Some((a as f64 / ppq, b as f64 / ppq)),
                 None if self.end_tick > 0 => start.looping = Some((0.0, self.end_tick as f64 / ppq)),
                 None => {}
             }
         }
-        start.advanced(frame, self.rate)
+        // Earlier audio may have played at other tempos. The tick is already in the song's musical timeline.
+        start.at_position(frame, self.tick as f64 / ppq)
     }
 
     /// Loop point or marker jump: on to tick `to`, back or forward (sounding notes keep their remaining length). Away
@@ -5783,11 +5836,13 @@ fn lock_busy<'a, T: ?Sized>(m: &'a Mutex<T>, until: &mut Option<Instant>, wait: 
 }
 
 /// A project edit a playing engine can take in place ([`Engine::apply_edit`]), so that moving a knob or a switch does
-/// not build a new engine: the channels' volume, pan and pitch knobs and switch, and the mixer tracks' volume, pan,
+/// not build a new engine: the channels' volume, pan and pitch knobs and switch, automation clip ranges, and the mixer tracks' volume, pan,
 /// separation, switch, effects switch, slot switches and mix levels and send levels, by index, as `Channel` and
 /// `MixerTrack` hold them. Each holds when playback starts again elsewhere, as the project's own value would.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum LiveEdit {
+    /// Source channel index and its Min and Max controls in the Channel model's units.
+    AutomationRange { channel: u16, pan: f64, volume: f64 },
     ChannelVolume(usize, f64),
     ChannelPan(usize, f64),
     ChannelPitch(usize, i32),
@@ -5817,6 +5872,11 @@ impl LiveEdit {
             }
         };
         match self {
+            LiveEdit::AutomationRange { channel, pan, volume } => {
+                if let Some(ch) = project.channels.iter_mut().find(|ch| ch.index == channel && ch.kind == ChannelKind::Automation) {
+                    (ch.pan, ch.volume) = (pan, volume);
+                }
+            }
             LiveEdit::ChannelVolume(c, v) => channel(project, c, &mut |ch| ch.volume = v),
             LiveEdit::ChannelPan(c, p) => channel(project, c, &mut |ch| ch.pan = p),
             LiveEdit::ChannelPitch(c, cents) => channel(project, c, &mut |ch| ch.pitch_cents = cents),
@@ -5886,11 +5946,17 @@ pub fn live_edits(sent: &mut Project, new: &Project) -> Option<Vec<LiveEdit>> {
     }
     let mut edits = Vec::new();
     for (c, (a, b)) in sent.channels.iter().zip(&new.channels).enumerate() {
-        if a.volume != b.volume {
-            edits.push(LiveEdit::ChannelVolume(c, b.volume));
-        }
-        if a.pan != b.pan {
-            edits.push(LiveEdit::ChannelPan(c, b.pan));
+        if b.kind == ChannelKind::Automation {
+            if a.volume != b.volume || a.pan != b.pan {
+                edits.push(LiveEdit::AutomationRange { channel: b.index, pan: b.pan, volume: b.volume });
+            }
+        } else {
+            if a.volume != b.volume {
+                edits.push(LiveEdit::ChannelVolume(c, b.volume));
+            }
+            if a.pan != b.pan {
+                edits.push(LiveEdit::ChannelPan(c, b.pan));
+            }
         }
         if a.pitch_cents != b.pitch_cents {
             edits.push(LiveEdit::ChannelPitch(c, b.pitch_cents));
@@ -6603,13 +6669,13 @@ mod tests {
         assert!((end as f64 - bar).abs() < 2.0, "one bar: {end} frames");
         for (who, seen) in [("instrument", &inst.lock().unwrap().seen), ("effect", &fx.lock().unwrap().seen)] {
             let mut frame = 0u64;
-            for (t, n) in seen.iter() {
+            for (tick, (t, n)) in seen.iter().enumerate() {
                 if frame >= end {
                     frame -= end;
                 }
                 assert!(t.playing && t.tempo == 130.0 && (t.numerator, t.denominator) == (4, 4), "{who} {t:?}");
                 assert_eq!(t.frame, frame, "{who}");
-                assert!((t.beats - frame as f64 / fpb).abs() < 1e-9, "{who} {t:?}");
+                assert_eq!(t.beats, (tick % 384) as f64 / 96.0, "{who} {t:?}");
                 assert_eq!((t.bar, t.bar_start), (0, 0.0), "{who}: a one-bar loop stays in bar 0");
                 // The loop is the pattern's length in beats: 384 ticks at 96 PPQ.
                 let (a, b) = t.looping.expect("pattern playback loops");
@@ -6626,6 +6692,31 @@ mod tests {
         let later = t.advanced(48000 * 3, 48000);
         assert_eq!((later.frame, later.bar), (144000, 1));
         assert!((later.beats - 6.5).abs() < 1e-9 && (later.bar_start - 4.0).abs() < 1e-9, "{later:?}");
+    }
+
+    #[test]
+    fn hosted_transport_keeps_musical_positions_across_tempo_changes_seeks_and_loops() {
+        use os_model::target;
+        for (bpm, frames_per_tick) in [(60, 500), (240, 125)] {
+            let mut p = project(vec![long_note(0, 480, 0)], vec![
+                ControlPoint { id: os_model::Id::NONE, position: 96, kind: target::TEMPO, value: bpm * 1000 },
+            ]);
+            p.tempo = Some(120.0);
+            let mut library = SampleLibrary::default();
+            let mut engine = Engine::new(&p, &mut library, 48000, PlayMode::Pattern(1));
+            let effect = Arc::new(std::sync::Mutex::new(Clock::default()));
+            engine.set_effect(0, 0, effect.clone());
+            engine.seek_tick(144);
+            engine.set_looping(true);
+            engine.set_loop_range(Some((120, 145)));
+            engine.next_tick().unwrap();
+            engine.next_tick().unwrap();
+            let effect = effect.lock().unwrap();
+            let seek = effect.seen[0].0;
+            assert_eq!((seek.tempo, seek.frame, seek.beats), (f64::from(bpm), 24250 + 47 * frames_per_tick, 1.5));
+            let wrapped = effect.seen[1].0;
+            assert_eq!((wrapped.beats, wrapped.looping), (1.25, Some((1.25, 145.0 / 96.0))));
+        }
     }
 
     /// spec: plugins/vst3-hosting.md §1: the transport carries the project's time signature, and its bars and the
@@ -8107,14 +8198,16 @@ mod tests {
     #[test]
     fn live_notes_carry_their_midi_channel() {
         #[derive(Default)]
-        struct Log(Vec<(u8, u8)>);
+        struct Log(Vec<(u8, crate::NoteLevels)>, Vec<u8>);
         impl crate::Instrument for Log {
             fn note_on(&mut self, _o: u32, _k: u8, _v: f32) {
                 panic!("notes start with their levels");
             }
-            fn note_off(&mut self, _o: u32, _k: u8) {}
+            fn note_off(&mut self, _o: u32, key: u8) {
+                self.1.push(key);
+            }
             fn note_start(&mut self, _o: u32, key: u8, _v: f32, _start: f32, levels: crate::NoteLevels) {
-                self.0.push((key, levels.channel));
+                self.0.push((key, levels));
             }
             fn process(&mut self, _rate: u32, _l: &mut [f32], _r: &mut [f32]) {}
         }
@@ -8126,9 +8219,16 @@ mod tests {
         e.note_on_midi(0, 64, 100, 5);
         e.note_on(0, 67, 100);
         e.note_on_midi(0, 69, 100, 0x13);
+        let note = Note { key: 72, pan: 32, mod_x: 160, mod_y: 64, group: 9, ..Note::step(0, 0) };
+        e.audition_note(0, note);
         let mut out = vec![0.0f32; 256];
         e.process(&mut out);
-        assert_eq!(log.lock().unwrap().0, [(64, 5), (67, 0), (69, 3)], "the channel's low nibble");
+        let levels = |channel| crate::NoteLevels { channel, ..Default::default() };
+        let score = crate::NoteLevels { channel: 9, pan: -0.5, mod_x: 0.25, mod_y: -0.5 };
+        assert_eq!(log.lock().unwrap().0, [(64, levels(5)), (67, levels(0)), (69, levels(3)), (72, score)]);
+        e.note_off_midi(0, 72, 9);
+        e.process(&mut out);
+        assert_eq!(log.lock().unwrap().1, [72]);
     }
 
     /// A pattern note reaches a hosted instrument on the MIDI channel of its colour group, as FL sends it (measured on

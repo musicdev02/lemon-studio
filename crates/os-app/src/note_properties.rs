@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
-//! The piano roll's draft and numerical fields for editing one note.
+//! The piano roll's draft and numerical fields for editing a note or a selected group.
 
 use os_model::Note;
 
@@ -60,6 +60,11 @@ impl Field {
         let (min, max) = self.limits(note);
         let value = text.parse::<u32>().ok().filter(|n| (min..=max).contains(n))
             .ok_or_else(|| format!("Enter a whole number from {min} to {max} for {}", self.name()))?;
+        self.assign(note, value);
+        Ok(())
+    }
+
+    fn assign(self, note: &mut Note, value: u32) {
         match self {
             Self::Position => note.position = value,
             Self::Length => note.length = value,
@@ -67,7 +72,6 @@ impl Field {
             Self::Color => note.set_colour((value - 1) as u8),
             Self::Level(lane) => lane.set(note, value as u8),
         }
-        Ok(())
     }
 }
 
@@ -98,7 +102,10 @@ impl Flag {
     }
 
     pub fn toggle(self, note: &mut Note) {
-        let on = !self.is_on(note);
+        self.set(note, !self.is_on(note));
+    }
+
+    fn set(self, note: &mut Note, on: bool) {
         match self {
             Self::Slide => note.set_slide(on),
             Self::Portamento => note.set_porta(on),
@@ -109,40 +116,104 @@ impl Flag {
 
 pub struct Draft {
     pattern: u16,
-    index: usize,
-    pub original: Note,
+    original: Note,
     pub note: Note,
+    targets: Vec<Note>,
+    selection: piano::SelectionSnapshot,
+    fields: Vec<Field>,
+    flags: Vec<Flag>,
 }
 
 impl Draft {
-    /// Use an explicit hit, the single selected note, the last touched note, or the channel's only note.
-    pub fn open(s: &State, index: Option<usize>) -> Option<Self> {
+    /// When the clicked note is selected, its properties are the starting point for editing the selected notes.
+    pub fn open(s: &State, requested: Option<u32>) -> Option<Self> {
         let ch = piano::channel(s)?;
         let pattern = s.pattern();
         let notes = piano::notes(&s.session);
-        let selection = s.piano.selection(pattern, Some(ch));
-        let selected = match selection.as_slice() { [i] => Some(*i), _ => None };
-        let last = || s.piano.last_controls.and_then(|n| notes.iter().position(|m| m == &n));
+        let mut selection = s.piano.selection_snapshot(pattern, ch);
+        selection.notes.retain(|&i| notes.get(i).is_some_and(|n| n.channel == ch));
+        let at_id = |id| notes.iter().position(|n| n.id.0 == id && n.channel == ch);
+        let last = || s.piano.last_controls.filter(|n| !n.id.is_none()).and_then(|n| at_id(n.id.0));
         let only = || {
             let mut own = notes.iter().enumerate().filter(|(_, n)| n.channel == ch);
             own.next().and_then(|(i, _)| own.next().is_none().then_some(i))
         };
-        let index = index.or(selected).or_else(last).or_else(only)?;
-        Self::at(notes, pattern, ch, index)
-    }
-
-    fn at(notes: &[Note], pattern: u16, channel: u16, index: usize) -> Option<Self> {
-        let note = *notes.get(index)?;
-        (note.channel == channel).then_some(Self { pattern, index, original: note, note })
-    }
-
-    pub fn apply(self, s: &mut State) -> &'static str {
-        if self.pattern != s.pattern() || piano::channel(s) != Some(self.original.channel)
-            || piano::notes(&s.session).get(self.index) != Some(&self.original)
-        {
-            return "The note changed while Note properties was open";
+        let index = match requested {
+            Some(id) => at_id(id)?,
+            None => selection.notes.first().copied().or_else(last).or_else(only)?,
+        };
+        if !selection.notes.contains(&index) || selection.notes.len() == 1 {
+            selection = piano::SelectionSnapshot { notes: vec![index], filtered: false, range: None };
         }
-        if self.note == self.original {
+        let original = notes[index];
+        let targets = selection.notes.iter().map(|&i| notes[i]).collect();
+        Some(Self { pattern, original, note: original, targets, selection, fields: Vec::new(), flags: Vec::new() })
+    }
+
+    pub fn count(&self) -> usize {
+        self.targets.len()
+    }
+
+    pub fn allows(&self, field: Field) -> bool {
+        self.count() == 1 || matches!(field, Field::Color | Field::Level(_))
+    }
+
+    pub fn mixed(&self, field: Field) -> bool {
+        !self.fields.contains(&field) && self.targets.iter().any(|n| field.value(n) != field.value(&self.note))
+    }
+
+    pub fn mixed_flag(&self, flag: Flag) -> bool {
+        !self.flags.contains(&flag) && self.targets.iter().any(|n| flag.is_on(n) != flag.is_on(&self.note))
+    }
+
+    pub fn toggle_flag(&mut self, flag: Flag) {
+        let on = self.mixed_flag(flag) || !flag.is_on(&self.note);
+        flag.set(&mut self.note, on);
+        if !self.flags.contains(&flag) {
+            self.flags.push(flag);
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.note = self.original;
+        self.fields.clear();
+        self.flags.clear();
+    }
+
+    fn edit(&mut self, field: Field, text: &str) -> Result<(), String> {
+        if !self.allows(field) {
+            return Err("Edit one note to change its time or pitch".into());
+        }
+        field.set(&mut self.note, text)?;
+        if !self.fields.contains(&field) {
+            self.fields.push(field);
+        }
+        Ok(())
+    }
+
+    pub fn apply(mut self, s: &mut State) -> &'static str {
+        const STALE: &str = "A target note changed while Note properties was open";
+        if self.pattern != s.pattern() || piano::channel(s) != Some(self.original.channel) {
+            return STALE;
+        }
+        let by_id: std::collections::HashMap<_, _> = piano::notes(&s.session).iter().enumerate().map(|(i, n)| (n.id.0, (i, n))).collect();
+        let mut edits = Vec::new();
+        self.selection.notes.clear();
+        for original in &self.targets {
+            let Some(&(index, current)) = by_id.get(&original.id.0).filter(|(_, n)| *n == original) else { return STALE };
+            let mut note = *current;
+            for &field in &self.fields {
+                field.assign(&mut note, field.value(&self.note));
+            }
+            for &flag in &self.flags {
+                flag.set(&mut note, flag.is_on(&self.note));
+            }
+            if note != *current {
+                edits.push((index, note));
+            }
+            self.selection.notes.push(index);
+        }
+        if edits.is_empty() {
             return "Note properties unchanged";
         }
         let step = "Piano roll note properties";
@@ -155,12 +226,15 @@ impl Draft {
         if before.is_none() {
             piano::snapshot_as(&mut s.session, step);
         }
-        piano::pattern_mut(&mut s.session).notes[self.index] = self.note;
+        let p = piano::pattern_mut(&mut s.session);
+        for (index, note) in edits {
+            p.notes[index] = note;
+        }
         if let Some(before) = before {
             crate::playlist::refit_pattern_clips(&mut s.session, self.pattern, old_length);
             crate::control::record_edit(&mut s.session, step, before);
         }
-        s.piano.select(self.pattern, self.note.channel, vec![self.index]);
+        s.piano.restore_selection(self.pattern, self.note.channel, self.selection);
         s.piano.last_controls = Some(self.note);
         piano::finish_edit(s);
         s.session.dirty = true;
@@ -174,7 +248,7 @@ pub fn field_text(s: &State, field: Field) -> String {
 
 pub fn field_edit(s: &mut State, field: Field, text: &str) {
     if let Some(p) = &mut s.piano_dlg.properties {
-        if let Err(message) = field.set(&mut p.note, text) {
+        if let Err(message) = p.edit(field, text) {
             s.message = Some(message);
         }
     }

@@ -398,6 +398,9 @@ impl<P: Plugin> Plugin for Guarded<P> {
     fn extra_output_names(&self) -> Vec<String> {
         self.look(Vec::new(), |p| p.extra_output_names())
     }
+    fn has_main_input(&self) -> bool {
+        self.look(false, |p| p.has_main_input())
+    }
     fn extra_input_names(&self) -> Vec<Option<String>> {
         self.look(Vec::new(), |p| p.extra_input_names())
     }

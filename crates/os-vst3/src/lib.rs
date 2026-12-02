@@ -30,7 +30,7 @@ use vst3_sys::gui::{IPlugView, IPlugViewContentScaleSupport, ViewRect};
 use vst3_sys::utils::SharedVstPtr;
 use vst3_sys::vst::{
     AudioBusBuffers, BusInfo, Event, EventData, IAudioProcessor, IComponent, IConnectionPoint, IEditController, IMidiMapping, INoteExpressionController,
-    IUnitInfo, NoteExpressionTypeInfo, NoteExpressionValueEvent, NoteOffEvent, NoteOnEvent, ParameterInfo, ProcessContext, ProcessData, ProcessSetup, UnitInfo,
+    IUnitInfo, NoteExpressionTypeInfo, NoteExpressionValueEvent, NoteOffEvent, NoteOnEvent, ParameterInfo, ProcessContext, ProcessData, ProcessModes, ProcessSetup, UnitInfo,
 };
 use vst3_sys::{c_void, ComInterface, VstPtr, IID};
 
@@ -52,6 +52,7 @@ const RELOAD_COMPONENT: i32 = 1;
 const IO_CHANGED: i32 = 2;
 const LATENCY_CHANGED: i32 = 8;
 const PARAM_TITLES_CHANGED: i32 = 16;
+const MIDI_CC_ASSIGNMENTS_CHANGED: i32 = 32;
 
 // `ProcessContext::state` flags (spec §5).
 const PLAYING: u32 = 1 << 1;
@@ -227,6 +228,8 @@ pub struct Module {
     factory: Option<VstPtr<dyn IPluginFactory>>,
     host: Com<HostApp>,
     lib: Option<libloading::Library>,
+    /// This factory explicitly declares that its pinned NIH adapter caches the previous VST 3 process mode.
+    prime_mode_setup: bool,
     /// An address in the module's code (its factory's method table): which module the crash guard stops when it
     /// crashes.
     code: usize,
@@ -261,7 +264,9 @@ impl Module {
         unsafe {
             let code = if factory.is_null() { 0 } else { *(factory as *const usize) };
             let factory = owned::<dyn IPluginFactory>(factory);
-            let mut m = Module { path: path.to_path_buf(), plugins: Vec::new(), classes: Vec::new(), factory: None, host: HostApp::create(), lib, code, url: String::new() };
+            let prime_mode_setup = lib.as_ref().is_some_and(|l| l.get::<*const u8>(b"LEMON_SAMPLER_VST3_MODE_SETUP_V1\0").is_ok());
+            let mut m = Module { path: path.to_path_buf(), plugins: Vec::new(), classes: Vec::new(),
+                factory: None, host: HostApp::create(), lib, prime_mode_setup, code, url: String::new() };
             let Some(factory) = factory else { return Err(format!("{}: no plug-in factory", file.display())) };
             if let Some(f3) = factory.cast::<dyn IPluginFactory3>() {
                 f3.set_host_context(m.host.raw());
@@ -467,6 +472,23 @@ const NOTE_OFF_EVENT: u16 = 1;
 const NOTE_EXPRESSION_VALUE_EVENT: u16 = 4;
 const TUNING_TYPE_ID: u32 = 2;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ParamSource {
+    Automation,
+    Midi,
+    BendReset,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct QueuedParam {
+    offset: u32,
+    id: u32,
+    value: f64,
+    source: ParamSource,
+    /// A point scheduled ahead belongs to an audio block, even when preceding blocks reduce its offset to zero.
+    waits_for_audio: bool,
+}
+
 /// A running VST 3 instance.
 pub struct Plugin {
     // Interface pointers first: they are released (in this order) before the module.
@@ -500,6 +522,9 @@ pub struct Plugin {
     can_edit: bool,
     /// Active at this rate (0 = inactive).
     rate: u32,
+    process_mode: i32,
+    /// The last successful setup's mode for a factory that opts in to priming on mode changes.
+    last_setup_mode: Option<i32>,
     wanted_rate: AtomicU32,
     processing: bool,
     max_frames: u32,
@@ -522,6 +547,8 @@ pub struct Plugin {
     from_processor: Vec<(u32, f64)>,
     /// Host / editor edits have waited for a `process` call since then (a flush is due without a stream).
     pending_since: Option<Instant>,
+    /// A parameter-only block was refused. Keep its edits queued without polling until accepted audio or activation.
+    idle_flush_refused: bool,
     /// A parameter-only flush that still needs a block with audio frames to apply DSP changes.
     needs_effect_block: bool,
     /// (id, step count) of each parameter in list order: the position is the automation index. A parameter whose
@@ -529,16 +556,16 @@ pub struct Plugin {
     param_ids: Vec<(u32, i32)>,
     /// The ids of `param_ids`, sorted: `known` searches them (a plugin can have thousands of parameters).
     known_ids: Vec<u32>,
-    /// The parameter the controller maps each MIDI controller to (IMidiMapping, MIDI channel 1): controllers 0..127,
-    /// then channel pressure (128) and pitch bend (129); `u32::MAX` = none (spec: ui/midi-settings.md §4).
-    midi_map: Vec<u32>,
+    /// MIDI controller assignments (IMidiMapping) by channel of event input bus zero: CC 0..127, channel pressure
+    /// (128) and pitch bend (129). A controller without an assignment has `u32::MAX`.
+    midi_map: Vec<[u32; 130]>,
     /// Glides as pitch bend (through `midi_map`) for a plug-in whose controller lists no tuning note expression (spec:
     /// audio/channel-voices.md); `None`: glides are tuning expressions. `bend_range` survives a new reading.
     bend: Option<os_engine::TuningBend>,
     bend_range: u32,
     note_tuning: bool,
-    /// Automation values (frame offset, id, normalized) for the next process call.
-    auto: Vec<(u32, u32, f64)>,
+    /// Scheduled automation and mapped MIDI values waiting for processing.
+    auto: Vec<QueuedParam>,
     /// Unit id -> group path (IUnitInfo).
     units: Vec<(i32, String)>,
     latency: u32,
@@ -622,6 +649,8 @@ impl Plugin {
                 editor_scale: 1.0,
                 can_edit: false,
                 rate: 0,
+                process_mode: ProcessModes::kRealtime as i32,
+                last_setup_mode: module.prime_mode_setup.then_some(ProcessModes::kRealtime as i32),
                 wanted_rate: AtomicU32::new(0),
                 processing: false,
                 max_frames: MAX_FRAMES,
@@ -639,6 +668,7 @@ impl Plugin {
                 fx_in: (Vec::new(), Vec::new()),
                 from_processor: Vec::with_capacity(256),
                 pending_since: None,
+                idle_flush_refused: false,
                 needs_effect_block: false,
                 param_ids: Vec::new(),
                 known_ids: Vec::new(),
@@ -693,7 +723,7 @@ impl Plugin {
     }
 
     /// Bus arrangements and activation (spec §4.5): stereo main buses, independent auxiliary audio inputs, and the
-    /// first event input. Unavailable auxiliary buses still occupy their physical index.
+    /// first event input and output. Unavailable auxiliary audio buses still occupy their physical index.
     fn setup_buses(&mut self) {
         unsafe {
             let c = &self.component;
@@ -722,6 +752,9 @@ impl Plugin {
             self.note_outputs = c.get_bus_count(EVENT, OUTPUT) > 0;
             if self.takes_notes {
                 c.activate_bus(EVENT, INPUT, 0, 1);
+            }
+            if self.note_outputs {
+                c.activate_bus(EVENT, OUTPUT, 0, 1);
             }
             let channels = |dir: i32, n: usize| -> Vec<usize> {
                 (0..n)
@@ -815,14 +848,6 @@ impl Plugin {
         if let Ok(mut a) = self.shared.automatable.lock() {
             *a = automatable;
         }
-        self.midi_map.clear();
-        if let Some(m) = c.cast::<dyn IMidiMapping>() {
-            for cc in 0..130i16 {
-                let mut id = u32::MAX;
-                let ok = unsafe { m.get_midi_controller_assignment(0, 0, cc, &mut id) } == kResultOk;
-                self.midi_map.push(if ok { id } else { u32::MAX });
-            }
-        }
         // A plug-in that lists the tuning expression takes glides as one; another glides by pitch bend when it maps
         // pitch bend to a parameter, else not at all.
         let tuning = c.cast::<dyn INoteExpressionController>().is_some_and(|x| unsafe {
@@ -832,7 +857,23 @@ impl Plugin {
             })
         });
         self.note_tuning = tuning;
-        self.bend = (!tuning && self.midi_map.get(129).is_some_and(|&id| id != u32::MAX)).then(|| {
+        self.refresh_midi_map();
+    }
+
+    fn refresh_midi_map(&mut self) {
+        self.midi_map.clear();
+        if let Some(m) = self.controller.as_ref().and_then(|c| c.cast::<dyn IMidiMapping>()) {
+            for channel in 0..16 {
+                let controls = std::array::from_fn(|cc| {
+                    let mut id = u32::MAX;
+                    let ok = unsafe { m.get_midi_controller_assignment(0, channel, cc as i16, &mut id) } == kResultOk;
+                    if ok { id } else { u32::MAX }
+                });
+                self.midi_map.push(controls);
+            }
+        }
+        let has_bend = self.midi_map.first().is_some_and(|controls| controls[129] != u32::MAX);
+        self.bend = (!self.note_tuning && has_bend).then(|| {
             let mut b = os_engine::TuningBend::default();
             b.set_range(self.bend_range);
             b
@@ -845,13 +886,40 @@ impl Plugin {
             return true;
         }
         self.deactivate();
-        let setup = ProcessSetup { process_mode: 0, symbolic_sample_size: 0, max_samples_per_block: self.max_frames as i32, sample_rate: f64::from(rate) };
+        if self.activate_at(rate) {
+            return true;
+        }
+        // A plug-in that rejects offline setup can still render in its ordinary realtime mode.
+        if self.process_mode != ProcessModes::kOffline as i32 {
+            return false;
+        }
+        self.process_mode = ProcessModes::kRealtime as i32;
+        self.activate_at(rate)
+    }
+
+    /// Applies the current VST 3 mode while the component is inactive.
+    fn activate_at(&mut self, rate: u32) -> bool {
+        let setup = ProcessSetup {
+            process_mode: self.process_mode,
+            symbolic_sample_size: 0,
+            max_samples_per_block: self.max_frames as i32,
+            sample_rate: f64::from(rate),
+        };
         unsafe {
             if self.processor.setup_processing(&setup) != kResultOk {
                 if debug() {
-                    eprintln!("[os-vst3] {} refused {rate} Hz", self.desc.name);
+                    eprintln!("[os-vst3] {} refused {rate} Hz in process mode {}", self.desc.name, self.process_mode);
                 }
                 return false;
+            }
+            if let Some(last_mode) = &mut self.last_setup_mode {
+                // NIH's VST 3 adapter writes the old mode to BufferConfig before updating its current mode.
+                // A second setup copies the requested mode into BufferConfig before initialize reads it.
+                if std::mem::replace(last_mode, self.process_mode) != self.process_mode
+                    && self.processor.setup_processing(&setup) != kResultOk
+                {
+                    return false;
+                }
             }
             if self.component.set_active(1) != kResultOk {
                 return false;
@@ -860,6 +928,7 @@ impl Plugin {
             self.tail = self.processor.get_tail_samples();
         }
         self.rate = rate;
+        self.idle_flush_refused = false;
         self.ledger.clear();
         self.ledger.set_tail(match self.tail {
             0 | INFINITE_TAIL => None,
@@ -925,6 +994,8 @@ impl Plugin {
         }
         if flags & (RELOAD_COMPONENT | PARAM_TITLES_CHANGED) != 0 {
             self.refresh_param_ids();
+        } else if flags & MIDI_CC_ASSIGNMENTS_CHANGED != 0 {
+            self.refresh_midi_map();
         }
         if let Some(c) = &self.controller {
             for (id, v) in self.from_processor.drain(..) {
@@ -933,14 +1004,14 @@ impl Plugin {
         }
         // Edits only reach a processor in `process`: without a stream, flush them with an empty block so the sound
         // and the saved state follow (spec §5).
-        let waiting = !self.auto.is_empty() || self.shared.to_processor.lock().is_ok_and(|q| !q.is_empty());
-        if !waiting {
+        let waiting = self.auto.iter().any(|p| !p.waits_for_audio) || self.shared.to_processor.lock().is_ok_and(|q| !q.is_empty());
+        if !waiting || self.idle_flush_refused {
             self.pending_since = None;
         } else if self.rate != 0 {
             match self.pending_since {
                 None => self.pending_since = Some(Instant::now()),
                 Some(t) if t.elapsed().as_millis() >= 50 => {
-                    self.flush();
+                    self.flush_pending_parameters(true);
                     self.needs_effect_block = true;
                     self.pending_since = None;
                 }
@@ -953,15 +1024,43 @@ impl Plugin {
         }
     }
 
-    /// A `process` call without audio, carrying the waiting parameter changes.
-    fn flush(&mut self) {
-        self.fill_params();
-        // Automation that waited: the newest value of each parameter, now.
-        for &(_, id, v) in &self.auto {
-            self.params_in.get().add(id, 0, v);
+    /// Sends a snapshot of pending edits without audio. Idle can include immediate points from the process queue;
+    /// a save only requests manual edits. Remove the snapshot only after the processor accepts it.
+    fn flush_pending_parameters(&mut self, include_immediate: bool) -> bool {
+        let waiting = match self.shared.to_processor.lock() {
+            Ok(q) => q.clone(),
+            Err(_) => return false,
+        };
+        let immediate = self.auto.iter().filter(|p| !p.waits_for_audio);
+        if waiting.is_empty() && (!include_immediate || immediate.clone().next().is_none()) {
+            return true;
         }
-        self.auto.clear();
-        self.process_param_flush();
+        if self.rate == 0 {
+            return false;
+        }
+        let params = self.params_in.get();
+        params.clear();
+        for &(id, value) in &waiting {
+            params.add(id, 0, value);
+        }
+        if include_immediate {
+            for &QueuedParam { id, value, .. } in immediate {
+                params.add(id, 0, value);
+            }
+        }
+        let applied = self.process_param_flush();
+        self.idle_flush_refused = !applied;
+        if !applied {
+            return false;
+        }
+        if include_immediate {
+            self.auto.retain(|p| p.waits_for_audio);
+        }
+        // Newer values arriving during the callback still belong to the next audio block.
+        self.shared.to_processor.lock().is_ok_and(|mut queue| {
+            queue.retain(|edit| !waiting.contains(edit));
+            true
+        })
     }
 
     /// Apply the prepared parameter packet without advancing the song, notes or automation.
@@ -969,7 +1068,7 @@ impl Plugin {
         self.start_processing();
         self.params_out.get().clear();
         let mut data = ProcessData {
-            process_mode: 0,
+            process_mode: self.process_mode,
             symbolic_sample_size: 0,
             num_samples: 0,
             num_inputs: 0,
@@ -983,7 +1082,9 @@ impl Plugin {
             context: &mut self.context,
         };
         let applied = unsafe { self.processor.process(&mut data) } == kResultOk;
-        self.take_outputs();
+        if applied {
+            self.take_outputs();
+        }
         applied
     }
 
@@ -1009,43 +1110,48 @@ impl Plugin {
         if steps > 0 {
             v = (v * f64::from(steps)).round() / f64::from(steps);
         }
-        self.auto.push((offset, id, v));
+        self.auto.push(QueuedParam { offset, id, value: v, source: ParamSource::Automation, waits_for_audio: offset != 0 });
         self.shared.attention.raise();
     }
 
-    /// This chunk's automation (offset < `n`) into the input parameter changes, after the host edits at offset 0; the
-    /// controller hears the last values too. Later values move on by `n` frames. No allocation.
-    fn fill_auto(&mut self, n: u32) {
+    /// This chunk's automation (offset < `n`), after the host edits at offset 0.
+    fn fill_auto(&self, n: u32) {
         let pin = self.params_in.get();
-        let out = &mut self.from_processor;
-        let mut kept = 0;
-        for i in 0..self.auto.len() {
-            let (t, id, v) = self.auto[i];
-            if t < n {
-                pin.add(id, t as i32, v);
-                if let Some(e) = out.iter_mut().find(|e| e.0 == id) {
-                    e.1 = v;
-                } else if out.len() < out.capacity() {
-                    out.push((id, v));
-                }
-            } else {
-                self.auto[kept] = (t - n, id, v);
-                kept += 1;
+        for &QueuedParam { offset, id, value, .. } in &self.auto {
+            if offset < n {
+                pin.add(id, offset as i32, value);
             }
         }
-        self.auto.truncate(kept);
+    }
+
+    /// The controller hears automation only after the processor accepts the block. Later values keep their offsets
+    /// relative to the next block even when this one failed.
+    fn advance_auto(&mut self, n: u32, valid: bool) {
+        let out = &mut self.from_processor;
+        self.auto.retain_mut(|QueuedParam { offset, id, value, .. }| {
+            if *offset >= n {
+                *offset -= n;
+                return true;
+            }
+            if valid {
+                Self::remember_param(out, *id, *value);
+            }
+            false
+        });
+    }
+
+    fn remember_param(out: &mut Vec<(u32, f64)>, id: u32, value: f64) {
+        if let Some(entry) = out.iter_mut().find(|e| e.0 == id) {
+            entry.1 = value;
+        } else if out.len() < out.capacity() {
+            out.push((id, value));
+        }
     }
 
     /// Parameter values the processor reported, for the controller.
     fn take_outputs(&mut self) {
         let out = &mut self.from_processor;
-        self.params_out.get().for_each_last(|id, v| {
-            if let Some(e) = out.iter_mut().find(|e| e.0 == id) {
-                e.1 = v;
-            } else if out.len() < out.capacity() {
-                out.push((id, v));
-            }
-        });
+        self.params_out.get().for_each_last(|id, v| Self::remember_param(out, id, v));
         // The controller hears them on the UI thread.
         if !self.from_processor.is_empty() {
             self.shared.attention.raise();
@@ -1162,9 +1268,17 @@ impl Plugin {
         } else {
             preset::Preset { class_id: self.desc.id.clone(), component: data.to_vec(), controller: Vec::new() }
         };
+        // Pending host/editor edits precede this restore. Stage them separately so new callbacks during setState
+        // can still queue changes without holding the host lock across plugin code.
+        let before = self.shared.to_processor.lock().ok().map(|mut q| std::mem::take(&mut *q));
         unsafe {
             let s = Stream::create(p.component.clone());
             if self.component.set_state(s.shared()) != kResultOk {
+                if let (Some(mut before), Ok(mut now)) = (before, self.shared.to_processor.lock()) {
+                    before.retain(|&(id, _)| !now.iter().any(|&(new, _)| new == id));
+                    before.append(&mut now);
+                    *now = before;
+                }
                 return false;
             }
             if let (Some(c), true) = (&self.controller, self.separate) {
@@ -1176,6 +1290,11 @@ impl Plugin {
                 }
             }
         }
+        // Reports from blocks before the restore must not overwrite the restored controller. Keep the timeline
+        // automation still waiting for its audio block.
+        self.from_processor.clear();
+        self.pending_since = None;
+        self.shared.attention.raise();
         true
     }
 
@@ -1212,9 +1331,9 @@ impl Plugin {
         }
     }
 
-    /// Processes up to `max_frames` frames: queued notes inside them, waiting parameter changes, the given audio, and
-    /// `key` in the first auxiliary input bus.
-    fn process_chunk(&mut self, left: &mut [f32], right: &mut [f32], input: Option<(&mut [f32], &mut [f32])>, aux: &[Option<os_engine::EffectInput<'_>>], at: usize) {
+    /// Processes up to `max_frames` frames with their notes, parameter changes and input buses.
+    /// Returns whether this chunk's output is valid.
+    fn process_chunk(&mut self, left: &mut [f32], right: &mut [f32], input: Option<(&mut [f32], &mut [f32])>, aux: &[Option<os_engine::EffectInput<'_>>], at: usize) -> bool {
         let n = left.len();
         let max = self.max_frames as usize;
         // Notes of this chunk; later ones move on.
@@ -1319,7 +1438,7 @@ impl Plugin {
             null_static()
         };
         let mut data = ProcessData {
-            process_mode: 0,
+            process_mode: self.process_mode,
             symbolic_sample_size: 0,
             num_samples: n as i32,
             num_inputs: self.bus_in.len() as i32,
@@ -1332,28 +1451,38 @@ impl Plugin {
             output_events,
             context: &mut self.context,
         };
-        unsafe { self.processor.process(&mut data) };
-        if self.capture {
-            let room = MAX_NOTES_OUT.saturating_sub(self.notes_out.len());
-            let notes = &mut self.notes_out;
-            self.events_out.get().drain(|events| notes.extend(notes_of(events).take(room)));
+        let valid = unsafe { self.processor.process(&mut data) } == kResultOk;
+        self.advance_auto(n as u32, valid);
+        if valid {
+            self.idle_flush_refused = false;
+            if self.capture {
+                let room = MAX_NOTES_OUT.saturating_sub(self.notes_out.len());
+                let notes = &mut self.notes_out;
+                let block_offset = u32::try_from(at).unwrap_or(u32::MAX);
+                self.events_out.get().drain(|events| notes.extend(notes_of(events, block_offset).take(room)));
+            }
+            if self.outs.first() == Some(&1) {
+                right.copy_from_slice(left);
+            }
+            self.take_outputs();
+            // Sound on an extra output bus counts too (a drum's own output).
+            let first_extra = self.ins.iter().sum::<usize>() + self.outs.first().copied().unwrap_or(0);
+            let extra_channels = self.outs.iter().skip(1).sum::<usize>();
+            let extra = (first_extra..first_extra + extra_channels)
+                .any(|c| self.scratch[c * max..c * max + n].iter().any(|v| v.abs() > 1e-5));
+            let loud = extra || left.iter().chain(right.iter()).any(|v| v.abs() > 1e-5);
+            self.sounding = self.tail == INFINITE_TAIL || loud;
+        } else {
+            self.events_out.get().clear();
+            self.sounding = false;
         }
-        if self.outs.first() == Some(&1) {
-            right.copy_from_slice(left);
-        }
-        self.take_outputs();
-        // Sound on an extra output bus counts too (a drum's own output).
-        let first_extra = self.ins.iter().sum::<usize>() + self.outs.first().copied().unwrap_or(0);
-        let extra_channels = self.outs.iter().skip(1).sum::<usize>();
-        let extra = (first_extra..first_extra + extra_channels).any(|c| self.scratch[c * max..c * max + n].iter().any(|v| v.abs() > 1e-5));
-        let loud = extra || left.iter().chain(right.iter()).any(|v| v.abs() > 1e-5);
-        self.sounding = self.tail == INFINITE_TAIL || loud;
         self.steady += n as i64;
         // Quiet output ends the released voices (not with an infinite tail: such a plug-in may sound later).
         if !self.sounding {
             self.ledger.quiet(false);
         }
         self.ledger.advance(n as f64 / f64::from(self.rate.max(1)));
+        valid
     }
 
     fn debug_level(&mut self, rate: u32, left: &[f32], right: &[f32]) {
@@ -1440,9 +1569,9 @@ impl NoteIds {
 const MAX_NOTES_OUT: usize = 4096;
 
 /// The notes among a processor's output events: note ons (a velocity of 0 is a note off) and offs.
-fn notes_of(events: &[Event]) -> impl Iterator<Item = os_host::NoteOut> + '_ {
-    events.iter().filter_map(|e| {
-        let offset = e.sample_offset.max(0) as u32;
+fn notes_of(events: &[Event], block_offset: u32) -> impl Iterator<Item = os_host::NoteOut> + '_ {
+    events.iter().filter_map(move |e| {
+        let offset = block_offset.saturating_add(e.sample_offset.max(0) as u32);
         // SAFETY: the union member read is the one the event's type names.
         let (on, key, channel, velocity, voice) = match e.type_ {
             NOTE_ON_EVENT => {
@@ -1505,6 +1634,19 @@ impl os_host::Plugin for Plugin {
         Plugin::activate(self, rate)
     }
 
+    fn set_offline(&mut self, offline: bool) {
+        let mode = if offline { ProcessModes::kOffline } else { ProcessModes::kRealtime } as i32;
+        if self.process_mode == mode {
+            return;
+        }
+        let rate = self.rate;
+        self.deactivate();
+        self.process_mode = mode;
+        if rate != 0 {
+            self.activate(rate);
+        }
+    }
+
     fn idle(&mut self) {
         Plugin::idle(self)
     }
@@ -1534,21 +1676,8 @@ impl os_host::Plugin for Plugin {
     }
 
     fn save_state_now(&mut self) -> Option<Vec<u8>> {
-        let waiting = self.shared.to_processor.lock().ok()?.clone();
-        if !waiting.is_empty() {
-            if self.rate == 0 {
-                return None;
-            }
-            let params = self.params_in.get();
-            params.clear();
-            for &(id, value) in &waiting {
-                params.add(id, 0, value);
-            }
-            if !self.process_param_flush() {
-                return None;
-            }
-            // A newer value arriving during the callback is still due for the next audio block.
-            self.shared.to_processor.lock().ok()?.retain(|edit| !waiting.contains(edit));
+        if !self.flush_pending_parameters(false) {
+            return None;
         }
         self.save_state()
     }
@@ -1652,6 +1781,25 @@ impl Plugin {
         }
         self.queue.push(Note { time: offset, kind: NoteKind::On, key, velocity: velocity.clamp(0.0, 1.0), ch, scheduled });
     }
+
+    /// VST3 delivers MIDI CC, channel pressure and pitch bend through the parameter assigned by IMidiMapping.
+    fn mapped_midi(&mut self, offset: u32, bytes: [u8; 3], source: ParamSource) {
+        let (d1, d2) = (bytes[1] & 0x7F, bytes[2] & 0x7F);
+        let (cc, value) = match bytes[0] & 0xF0 {
+            0xB0 => (usize::from(d1), f64::from(d2) / 127.0),
+            0xD0 => (128, f64::from(d1) / 127.0),
+            0xE0 => (129, f64::from(u16::from(d1) | u16::from(d2) << 7) / 16383.0),
+            _ => return,
+        };
+        let channel = usize::from(bytes[0] & 0x0F);
+        let Some(controls) = self.midi_map.get(channel) else { return };
+        let id = controls[cc];
+        if id == u32::MAX || self.auto.len() >= MAX_AUTO {
+            return;
+        }
+        self.auto.push(QueuedParam { offset, id, value, source, waits_for_audio: offset != 0 });
+        self.shared.attention.raise();
+    }
 }
 
 impl os_engine::Instrument for Plugin {
@@ -1693,10 +1841,12 @@ impl os_engine::Instrument for Plugin {
             }
         }
         self.ledger.clear();
+        // Live MIDI ends at this transport boundary. Keep project automation and a recenter queued by an earlier
+        // reset, since Stop and Play can both reset before the plug-in processes another block.
+        self.auto.retain(|param| param.source != ParamSource::Midi);
         if let Some(m) = self.bend.as_mut().and_then(|b| b.reset()) {
-            os_engine::Instrument::midi(self, 0, m);
+            self.mapped_midi(0, m, ParamSource::BendReset);
         }
-        // Automation still waiting is a value the parameter should have: it is kept for the next block / flush.
         if self.processing {
             unsafe { self.processor.set_processing(0) };
             self.processing = false;
@@ -1734,19 +1884,7 @@ impl os_engine::Instrument for Plugin {
     /// the parameters its controller maps them to (IMidiMapping); other messages, and controllers it maps nowhere, are
     /// dropped.
     fn midi(&mut self, offset: u32, bytes: [u8; 3]) {
-        let (d1, d2) = (bytes[1] & 0x7F, bytes[2] & 0x7F);
-        let (cc, v) = match bytes[0] & 0xF0 {
-            0xB0 => (usize::from(d1), f64::from(d2) / 127.0),
-            0xD0 => (128, f64::from(d1) / 127.0),
-            0xE0 => (129, f64::from(u16::from(d1) | u16::from(d2) << 7) / 16383.0),
-            _ => return,
-        };
-        let Some(&id) = self.midi_map.get(cc) else { return };
-        if id == u32::MAX || self.auto.len() >= MAX_AUTO {
-            return;
-        }
-        self.auto.push((offset, id, v));
-        self.shared.attention.raise();
+        self.mapped_midi(offset, bytes, ParamSource::Midi);
     }
 
     fn capture_note_output(&mut self, enabled: bool) -> bool {
@@ -1838,8 +1976,13 @@ impl Plugin {
         while at < left.len() {
             let n = (left.len() - at).min(max);
             self.set_context(song.map(|s| s.advanced(at as u64, rate)));
-            self.process_chunk(&mut left[at..at + n], &mut right[at..at + n], None, &[], 0);
-            self.take_extra(extra, left.len(), at, n);
+            let (l, r) = (&mut left[at..at + n], &mut right[at..at + n]);
+            if self.process_chunk(l, r, None, &[], at) {
+                self.take_extra(extra, left.len(), at, n);
+            } else {
+                l.fill(0.0);
+                r.fill(0.0);
+            }
             at += n;
         }
         self.debug_level(rate, left, right);
@@ -1923,6 +2066,7 @@ impl Plugin {
         let song = self.song.take();
         let max = self.max_frames as usize;
         let mut at = 0;
+        let mut processed = left.is_empty();
         if !left.is_empty() {
             self.needs_effect_block = false;
         }
@@ -1933,12 +2077,18 @@ impl Plugin {
             ir.clear();
             il.extend_from_slice(&left[at..at + n]);
             ir.extend_from_slice(&right[at..at + n]);
-            self.process_chunk(&mut left[at..at + n], &mut right[at..at + n], Some((&mut il[..], &mut ir[..])), aux, at);
-            self.take_extra(extra, left.len(), at, n);
+            let (l, r) = (&mut left[at..at + n], &mut right[at..at + n]);
+            if self.process_chunk(l, r, Some((&mut il, &mut ir)), aux, at) {
+                processed = true;
+                self.take_extra(extra, left.len(), at, n);
+            } else {
+                l.copy_from_slice(&il);
+                r.copy_from_slice(&ir);
+            }
             at += n;
         }
         self.fx_in = (il, ir);
-        true
+        processed
     }
 }
 

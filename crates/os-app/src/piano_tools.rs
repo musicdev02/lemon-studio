@@ -38,7 +38,9 @@ pub enum NCmd {
     Dialog(crate::piano_dlg::Tool),
     Ghosts,
     EditableGhosts,
+    PreviewDuringPlayback,
     AddMarker,
+    TimeSignature,
     /// The magnet button's menus (spec: ui/piano-snap.md): the snap setting, a stock length for new notes.
     Snap(crate::snap::EditorSnap),
     StockLength(crate::playlist::Snap),
@@ -64,6 +66,8 @@ pub enum NCmd {
     ArticulateGate(u8),
     RiffChange(crate::piano_phrasing::RiffChange),
     ImportNoteBatch,
+    OpenScore,
+    SaveScore,
     RunScript,
 }
 
@@ -112,17 +116,19 @@ pub fn helpers_menu(s: &State, x: f32, y: f32) -> Popup {
     scales.extend((chords::FIRST_SCALE..=chords::ENTRIES.len()).map(|k| {
         item(chords::label(k), NCmd::Scale(k)).mark(Mark::Radio(s.piano.scale == k))
     }));
+    let stamp = |k| item(chords::label(k), NCmd::Stamp(k)).mark(Mark::Radio(s.piano.stamp == k));
     let mut stamps = vec![item("Single note", NCmd::Stamp(0)).mark(Mark::Radio(s.piano.stamp == 0)), PItem::sep()];
     for k in 1..chords::FIRST_SCALE {
         if k == 23 || k == 45 {
             stamps.push(PItem::col());
         }
-        stamps.push(item(chords::label(k), NCmd::Stamp(k)).mark(Mark::Radio(s.piano.stamp == k)));
+        stamps.push(stamp(k));
     }
     let items = vec![
         PItem::sub("Scale root", roots),
         PItem::sub("Scale highlighting", scales),
         PItem::sub("Chord stamp", stamps),
+        PItem::sub("Scale stamp", (chords::FIRST_SCALE..=chords::ENTRIES.len()).map(stamp).collect()),
         PItem::sep(),
         item("Snap pitches to scale", NCmd::SnapPitches).mark(Mark::Check(s.piano.snap_pitches && s.piano.scale != 0)),
         item("Suggest scale from notes", NCmd::IdentifyScale),
@@ -134,14 +140,18 @@ pub fn options_menu(s: &State, x: f32, y: f32) -> Popup {
     use crate::note_properties::Flag;
     use NCmd::*;
     let on = |flag: Flag| s.piano.last_controls.is_some_and(|n| flag.is_on(&n));
+    let signature = item("Set time signature...", TimeSignature).key("Shift+Alt+T");
     let items = vec![
         PItem::head("File"),
+        item("Open score...", OpenScore),
+        item("Save score as...", SaveScore),
         PItem::new("Import MIDI file...", Cmd::MidiImport(true)),
         PItem::new("Export as MIDI file...", Cmd::MidiExport(true)),
         item("Apply note commands (JSON)...", ImportNoteBatch),
         PItem::head("Edit"),
         item("Note properties...", Properties),
         item("Duplicate", Duplicate).key("Ctrl+B"),
+        if s.song_mode() { signature.off() } else { signature },
         item("Group selected notes", Group(true)),
         item("Ungroup selected notes", Group(false)),
         PItem::head("Select"),
@@ -154,6 +164,8 @@ pub fn options_menu(s: &State, x: f32, y: f32) -> Popup {
         PItem::head("View"),
         item("Ghost channels", Ghosts).key("Alt+V").mark(Mark::Check(s.piano.ghosts)),
         item("Editable ghost notes", EditableGhosts).key("Ctrl+Alt+V").mark(Mark::Check(s.piano.editable_ghosts)),
+        item(crate::prefs::PIANO_PREVIEW_DURING_PLAYBACK.label, PreviewDuringPlayback)
+            .mark(Mark::Check(s.session.settings.check(&crate::prefs::PIANO_PREVIEW_DURING_PLAYBACK))),
         item("Event panel", EventPanel).mark(Mark::Check(!s.piano.split.panel_collapsed())),
         item("Fit notes", FitNotes),
         item("Add time marker", AddMarker).key("Alt+T"),
@@ -245,6 +257,7 @@ pub fn key(app: &mut App, key: &crate::keys::Key, ctrl: bool, alt: bool) -> bool
         Key::Character(c) if alt && ctrl && !shift && is(c, "v") => NCmd::EditableGhosts,
         Key::Character(c) if alt && !ctrl && is(c, "v") => NCmd::Ghosts,
         Key::Character(c) if alt && !ctrl && !shift && is(c, "t") => NCmd::AddMarker,
+        Key::Character(c) if alt && !ctrl && shift && !app.state.song_mode() && is(c, "t") => NCmd::TimeSignature,
         Key::Character(c) if ctrl && !alt && is(c, "d") => {
             app.state.piano.clear_selection();
             app.invalidate();
@@ -417,7 +430,9 @@ pub fn target_menu(s: &State, x: f32, y: f32) -> Popup {
 /// Run a command; returns a status message.
 pub fn run(app: &mut App, cmd: NCmd) -> Option<String> {
     app.state.playlist.popup = None;
-    crate::piano_dlg::cancel_script_audition(&mut app.state);
+    if !matches!(cmd, NCmd::OpenScore | NCmd::SaveScore) {
+        crate::piano_dlg::cancel_script_audition(&mut app.state);
+    }
     let s = &mut app.state;
     // Quick quantize, Discard lengths and Quick chop use the piano roll's snap (spec: ui/piano-snap.md §6,
     // ui/global-snap.md §3).
@@ -477,9 +492,19 @@ pub fn run(app: &mut App, cmd: NCmd) -> Option<String> {
                 "Editable ghost notes off".into()
             }
         }
+        NCmd::PreviewDuringPlayback => {
+            s.session.settings.toggle(&crate::prefs::PIANO_PREVIEW_DURING_PLAYBACK);
+            return None;
+        }
         NCmd::AddMarker => {
             let tick = if app.state.session.transport.playing() && !app.state.session.transport.song() { app.state.session.transport.tick() as u32 } else { app.state.session.pat_pos };
             return Some(add_marker(&mut app.state, tick));
+        }
+        NCmd::TimeSignature => {
+            if !s.song_mode() {
+                app.open_piano_signature();
+            }
+            return None;
         }
         NCmd::Snap(p) => return Some(crate::piano_snap::set(s, p)),
         NCmd::StockLength(sn) => return Some(crate::piano_snap::set_length(s, sn)),
@@ -589,6 +614,14 @@ pub fn run(app: &mut App, cmd: NCmd) -> Option<String> {
         }
         NCmd::ImportNoteBatch => {
             crate::note_batch::choose(app);
+            return None;
+        }
+        NCmd::OpenScore => {
+            crate::piano_score::choose_open(app);
+            return None;
+        }
+        NCmd::SaveScore => {
+            crate::piano_score::choose_save(app);
             return None;
         }
     };

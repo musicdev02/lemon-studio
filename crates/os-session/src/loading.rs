@@ -255,4 +255,154 @@ fn host_plugins(ses: &mut crate::session::Session, deadline: std::time::Instant,
     !more
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reopened_realtime_sampler_starts_at_its_looped_offset() {
+        use crate::{plugins::Plugins, project_io, session::Session};
+        use os_engine::{Engine, PlayMode, SampleLibrary};
+        use os_model::{Note, Pattern, stretch_mode};
+        use std::io::Write;
+
+        let dir = std::env::temp_dir().join(format!("lemon-realtime-offset-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = crate::settings_file::SettingsStore::memory();
+        let mut project = crate::projects::test_project();
+        project.channels.truncate(2);
+        project.tempo = Some(120.0);
+        project.patterns.clear();
+        for (row, tail) in [[0.0, 0.0], [0.7, -0.4]].into_iter().enumerate() {
+            let path = dir.join(format!("Loop {row}.wav"));
+            let frames = 1 << 20;
+            let mut file = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+            os_engine::wav::write_f32_stereo_header_with_trailing_bytes(&mut file, 48000, frames, 68).unwrap();
+            for i in 0..frames {
+                let stereo = if (1024..1088).contains(&i) {
+                    let phase = (i - 1024) as f32 * std::f32::consts::TAU / 64.0;
+                    [0.25 * phase.sin(), 0.125 * phase.cos()]
+                } else if i >= 1088 {
+                    tail
+                } else {
+                    [0.0; 2]
+                };
+                for v in stereo { file.write_all(&v.to_le_bytes()).unwrap(); }
+            }
+            file.write_all(b"smpl").unwrap();
+            file.write_all(&60u32.to_le_bytes()).unwrap();
+            for v in [0u32, 0, 20833, 60, 0, 0, 0, 1, 0, 0, 0, 1024, 1087, 0, 0] {
+                file.write_all(&v.to_le_bytes()).unwrap();
+            }
+            file.flush().unwrap();
+            let ch = &mut project.channels[row];
+            ch.mixer_track = 0;
+            ch.sample_path = Some(path.to_string_lossy().into_owned());
+            ch.sound.start_offset_bits = 0.875f64.to_bits();
+            ch.sound.set_stretch_multiplier(1.5);
+            ch.sound.stretch[3] = stretch_mode::STRETCH as u32;
+            project.patterns.push(Pattern { number: row as u16 + 1,
+                notes: vec![Note { key: 60, length: 48, ..Note::step(row as u16, 0) }], ..Default::default() });
+        }
+        let session = |project, rate| {
+            let mut s = Session::new(project, crate::transport::Transport::new(None), settings.clone());
+            s.plugins = Plugins::builtins();
+            s.plugins.set_rate(rate);
+            s
+        };
+        let mut s = session(project, 48000);
+        let native = dir.join("Looped start offset.lemon");
+        let before = s.project.clone();
+        project_io::write_in(&mut s, &native, before, Vec::new(), project_io::WriteKind::Project, &mut |_| {}).0.unwrap();
+        let (_, reopened, _) = project_io::read(&native).unwrap();
+        assert!(reopened.channels.iter().all(|ch| ch.sound.start_offset() == 0.875 && ch.sound.stretch_mode() == stretch_mode::STRETCH));
+        let measured: Vec<_> = [44100, 48000].into_iter().map(|rate| {
+            let mut r = session(reopened.clone(), rate);
+            assert!(sync_samplers(&mut r, None));
+            assert_eq!(r.hosted_rows.len(), 2);
+            let render = |pattern| Engine::with_instruments(&r.project, &mut SampleLibrary::default(), rate,
+                PlayMode::Pattern(pattern), &r.plugins.instruments()).render_all(512);
+            let a = render(1);
+            let b = render(2);
+            let window = &a[..8192];
+            let rms = (window.iter().map(|v| v * v).sum::<f32>() / window.len() as f32).sqrt();
+            let delta = window.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max);
+            (rate, rms, delta)
+        }).collect();
+        drop(s);
+        crate::plugins::sweep_retired();
+        std::fs::remove_dir_all(dir).unwrap();
+        for &(rate, rms, delta) in &measured {
+            eprintln!("Hosted Loop/Stretch offset at {rate} Hz: loop RMS {rms}, outside-loop difference {delta}");
+        }
+        assert!(measured.iter().all(|&(_, rms, delta)| rms > 0.03 && delta < 1e-7), "only the shared loop should sound");
+    }
+
+    #[test]
+    fn reopened_disk_audio_clip_ends_at_its_non_bleeding_trim() {
+        use crate::{plugins::Plugins, project_io, session::Session};
+        use os_engine::{Engine, PlayMode, SampleLibrary};
+        use os_model::ChannelSound;
+
+        let dir = std::env::temp_dir().join(format!("lemon-disk-trim-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("Sound after trim.wav");
+        let audio: Vec<_> = (0..24000).flat_map(|frame| {
+            let value = match frame {
+                0..6000 => (frame as f32 * 0.08).sin() * 0.25,
+                6000..12000 => 0.0,
+                _ => 0.75,
+            };
+            [value, -value]
+        }).collect();
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&wav).unwrap(), 48000, &audio).unwrap();
+        let session = |project| {
+            let mut s = Session::new(project, crate::transport::Transport::new(None), crate::settings_file::SettingsStore::memory());
+            s.plugins = Plugins::builtins();
+            s.plugins.set_rate(48000);
+            s
+        };
+        let mut s = session(crate::projects::empty_project(&crate::settings_file::SettingsStore::memory()));
+        let clip = crate::edit::playlist::add_audio_clip_on(&mut s, wav.to_str().unwrap(), 0, 0, Some(0), None).unwrap();
+        let row = s.project.channels.len() - 1;
+        let render_rate = 48000;
+        let save = dir.join("Sound after trim.lemon");
+        let before = s.project.clone();
+        project_io::write_in(&mut s, &save, before, Vec::new(), project_io::WriteKind::Project, &mut |snapshot| {
+            snapshot.tempo = Some(120.0);
+            snapshot.channels[row].sound.declick = 0;
+            let length = u32::from(snapshot.ppq) / 2;
+            let placed = &mut snapshot.arrangements[0].clips[clip];
+            placed.length = length;
+            placed.window = Some((0.0, 250.0));
+            let silent = os_model::Clip { id: os_model::Id::NONE, position: length, muted: true, ..*placed };
+            snapshot.arrangements[0].clips.push(silent);
+        }).0.unwrap();
+        let (_, reopened, _) = project_io::read(&save).unwrap();
+        assert_eq!(reopened.arrangements[0].clips[clip].window, Some((0.0, 250.0)));
+        assert_ne!(reopened.channels[row].sound.sampler_flags.unwrap() & ChannelSound::KEEP_ON_DISK, 0);
+        let mut r = session(reopened);
+        let render = |s: &mut Session| {
+            assert!(sync_samplers(s, None));
+            assert!(s.hosted_rows.contains(&row));
+            s.plugins.set_offline(true);
+            Engine::with_instruments(&s.project, &mut SampleLibrary::default(), render_rate, PlayMode::Song, &s.plugins.instruments()).render_all(512)
+        };
+        let disk = render(&mut r);
+        let mut ram_project = r.project.clone();
+        *ram_project.channels[row].sound.sampler_flags.as_mut().unwrap() &= !ChannelSound::KEEP_ON_DISK;
+        let mut ram = session(ram_project);
+        let from_ram = render(&mut ram);
+        let peak = |audio: &[f32]| audio.iter().map(|v| v.abs()).fold(0.0, f32::max);
+        let (disk_end, ram_end) = (peak(&disk[24000..25000]), peak(&from_ram[24000..25000]));
+        drop(ram);
+        drop(r);
+        drop(s);
+        crate::plugins::sweep_retired();
+        std::fs::remove_dir_all(dir).unwrap();
+        eprintln!("Trimmed Song close at 48 kHz: RAM peak {ram_end}, disk peak {disk_end}");
+        assert!(peak(&disk[..10000]) > 0.05 && ram_end < 1e-7);
+        assert!(disk_end < 1e-7 && disk == from_ram, "Keep on disk must respect the same trim as memory: {disk_end}, {ram_end}");
+    }
+}
 

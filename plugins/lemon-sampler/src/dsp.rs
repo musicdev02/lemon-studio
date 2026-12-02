@@ -506,7 +506,8 @@ impl Rt {
         if let Some(le) = le {
             let (ls, le) = (ls as i64, le as i64);
             if self.rpos >= le {
-                self.rpos -= le - ls;
+                // A start offset can seek many passes beyond the loop end.
+                self.rpos = ls + (self.rpos - ls) % (le - ls);
             }
         }
         let (a, b) = match usize::try_from(self.rpos) {
@@ -1310,7 +1311,7 @@ fn render_voice(
             (_, Src::Ram(s)) => resample::read(&s.left[..kept], &s.right[..kept], pos, ratio, cx.quality),
             // From disk: the same frames read the same way. While its frames are late (live playback) the voice is
             // silent and keeps time (the frames are skipped); it fades back in once they are there.
-            (_, Src::Disk(d)) => match d.read(&mut v.feed, pos, ratio, cx.quality, cx.wait) {
+            (_, Src::Disk(d)) => match d.read(&mut v.feed, kept, pos, ratio, cx.quality, cx.wait) {
                 Some((a, b)) if v.gap > 0 => {
                     let g = 1.0 - v.gap as f32 / GAP as f32;
                     v.gap -= 1;
@@ -1901,6 +1902,41 @@ mod tests {
             e.reset();
         }
         assert!(e.streams.iter().all(|r| !r.busy), "stretchers freed");
+    }
+
+    #[test]
+    fn a_realtime_voice_starts_inside_its_loop_after_a_far_offset() {
+        const FRAMES: usize = 1 << 20;
+        let mut l = vec![0.0f32; FRAMES];
+        let mut r = vec![0.0f32; FRAMES];
+        for i in 0..64 {
+            let phase = i as f32 * std::f32::consts::TAU / 64.0;
+            (l[1024 + i], r[1024 + i]) = (0.25 * phase.sin(), 0.125 * phase.cos());
+        }
+        let quiet = Arc::new(Sample { rate: 48000, left: l.clone(), right: r.clone() });
+        l[1088..].fill(0.7);
+        r[1088..].fill(-0.4);
+        let loud = Arc::new(Sample { rate: 48000, left: l, right: r });
+        let settings = Block { realtime: true, ts_ratio: 1.5, start_offset: 0.875, loop_on: true, ..Block::default() };
+        for rate in [44100.0, 48000.0] {
+            let render = |sample: Arc<Sample>| {
+                let mut e = Engine::new(rate);
+                e.sample = Some(sample);
+                e.looped = Some((1024, 1087));
+                e.note_on(60, 100.0 / 128.0, &settings);
+                let mut stereo = [vec![0.0; 4096], vec![0.0; 4096]];
+                let [left, right] = &mut stereo;
+                e.render(left, right, &settings);
+                assert!(e.streams.iter().any(|r| r.started));
+                stereo
+            };
+            let a = render(quiet.clone());
+            let b = render(loud.clone());
+            let delta = |side: usize| a[side].iter().zip(&b[side]).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max);
+            eprintln!("Realtime loop startup at {rate} Hz: left difference {}, right difference {}", delta(0), delta(1));
+            assert!(a.iter().all(|side| rms(side) > 0.03));
+            assert_eq!((delta(0), delta(1)), (0.0, 0.0), "only frames inside the loop should reach the stretcher");
+        }
     }
 
     // spec: audio/time-stretch.md "Lemon Studio" (OS): a realtime voice with nothing to stretch plays the sample as

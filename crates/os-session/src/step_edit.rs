@@ -83,8 +83,9 @@ impl Chord {
         !self.held.is_empty()
     }
 
-    pub fn extend(&mut self, ticks: u32) -> u32 {
-        self.extra_ticks = self.extra_ticks.saturating_add(ticks);
+    /// Adds the next step after earlier extensions and returns the extra duration accumulated so far.
+    pub fn extend(&mut self, ticks_at_end: impl FnOnce(u32) -> u32) -> u32 {
+        self.extra_ticks = self.extra_ticks.saturating_add(ticks_at_end(self.extra_ticks));
         self.extra_ticks
     }
 

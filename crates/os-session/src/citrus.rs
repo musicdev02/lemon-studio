@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -206,6 +207,242 @@ mod tests {
         i.note_off(0, 69);
         drop(i);
         assert_eq!(pl.sytrus_file_state(99), None);
+    }
+
+    fn portamento_patch() -> Vec<u8> {
+        use citrus::state::OP_PITCH;
+        use os_dsp::curve::Point;
+
+        let mut patch = citrus::preset::default_patch();
+        patch.switches[4] = 1; // Pitch-envelope portamento.
+        patch.switches[5] = 0; // Fixed glide time.
+        let art = &mut patch.modules[0].arts[OP_PITCH];
+        art.env_amount = 1.0;
+        let pitch = &mut art.env;
+        pitch.enabled = true;
+        pitch.decay = 1;
+        pitch.points = vec![
+            Point { level: 0.5, ..Point::default() },
+            Point { dist: 0.45, level: 0.5, ..Point::default() },
+        ];
+        pitch.keep_sytrus();
+        patch.to_bytes(None)
+    }
+
+    fn session_at_48k(project: Project) -> crate::session::Session {
+        let mut s = crate::session::Session::new(project, crate::transport::Transport::new(None), crate::settings_file::SettingsStore::memory());
+        s.plugins = Plugins::builtins();
+        s.plugins.set_rate(48000);
+        s
+    }
+
+    fn render_pattern(s: &crate::session::Session) -> Vec<f32> {
+        use os_engine::{Engine, PlayMode, SampleLibrary};
+
+        let mut engine = Engine::with_instruments(&s.project, &mut SampleLibrary::default(), 48000,
+            PlayMode::Pattern(1), &s.plugins.instruments());
+        engine.render_all(512)
+    }
+
+    fn frequency(out: &[f32], frame: usize) -> f32 {
+        let samples: Vec<_> = out.chunks_exact(2).skip(frame + 128).take(2048).map(|x| x[0]).collect();
+        assert!(samples.iter().any(|v| v.abs() > 0.01));
+        let crossings: Vec<_> = samples.windows(2).enumerate().filter_map(|(i, v)| {
+            (v[0] <= 0.0 && v[1] > 0.0).then(|| i as f32 - v[0] / (v[1] - v[0]))
+        }).collect();
+        48000.0 * (crossings.len() - 1) as f32 / (crossings.last().unwrap() - crossings[0])
+    }
+
+    #[test]
+    fn citrus_portamento_starts_from_the_tuned_previous_note_after_native_reopen() {
+        use crate::project_io;
+        use crate::session::Session;
+        use os_model::Note;
+
+        let mut s = session_at_48k(crate::projects::test_project());
+        let row = crate::projects::add_plugin_channel_in(&mut s, FILE_NAME, "Citrus glide".into(), portamento_patch());
+        s.project.get_mut().tempo = Some(120.0);
+        s.project.get_mut().patterns[0].notes = vec![
+            Note { key: 67, fine_pitch: 124, length: 24, ..Note::step(row as u16, 0) },
+            Note { key: 72, length: 96, ..Note::step(row as u16, 96) },
+        ];
+        let render = |s: &mut Session| {
+            sync_citrus(s);
+            let out = render_pattern(s);
+            [frequency(&out, 0), frequency(&out, 24000)]
+        };
+
+        // Compare the same phrase with 40 cents of per-note tuning on the first note.
+        let mut reference = s.project.clone();
+        reference.patterns[0].notes[0].fine_pitch = 120;
+        let mut reference = session_at_48k(reference);
+        let want = render(&mut reference);
+        assert!((0.97..1.25).contains(&(want[1] / want[0])), "the reference glides from the previous tone: {want:?}");
+        let path = std::env::temp_dir().join(format!("lemon-citrus-ported-{}.lemon", std::process::id()));
+        let p = s.project.clone();
+        project_io::write_in(&mut s, &path, p, Vec::new(), project_io::WriteKind::Project, &mut |_| {}).0.unwrap();
+        let (_, reopened, _) = project_io::read(&path).unwrap();
+        assert_eq!(reopened.patterns[0].notes[0].fine_pitch, 124);
+        let mut loaded = session_at_48k(reopened);
+        let got = render(&mut loaded);
+        let pitch_difference = got[0] - want[0];
+        assert!(pitch_difference > 7.0, "the first note should be fine tuned: {want:?}, {got:?}");
+        assert!((0.6..1.25).contains(&((got[1] - want[1]) / pitch_difference)),
+            "the reopened glide should start from the tuned note: {want:?}, {got:?}");
+        drop(loaded);
+        drop(reference);
+        drop(s);
+        crate::plugins::sweep_retired();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn citrus_portamento_history_ends_on_host_reset_and_preset_load() {
+        use crate::project_io;
+        use os_model::Note;
+
+        let mut s = session_at_48k(crate::projects::test_project());
+        let row = crate::projects::add_plugin_channel_in(&mut s, FILE_NAME, "Citrus restart".into(), portamento_patch());
+        s.project.get_mut().tempo = Some(120.0);
+        s.project.get_mut().patterns[0].notes = vec![
+            Note { key: 60, length: 24, ..Note::step(row as u16, 0) },
+            Note { key: 72, length: 96, ..Note::step(row as u16, 96) },
+        ];
+        let path = std::env::temp_dir().join(format!("lemon-citrus-restart-{}.lemon", std::process::id()));
+        let p = s.project.clone();
+        project_io::write_in(&mut s, &path, p, Vec::new(), project_io::WriteKind::Project, &mut |_| {}).0.unwrap();
+        let (_, reopened, _) = project_io::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let mut loaded = session_at_48k(reopened);
+        sync_citrus(&mut loaded);
+
+        let cold = render_pattern(&loaded);
+        let first = frequency(&cold, 0);
+        let glide = frequency(&cold, 24000);
+        let target = frequency(&cold, 38000);
+        // The transport calls this entry when starting playback with a fresh instrument.
+        let host = loaded.plugins.hosted[&row].plugin.clone() as SharedInstrument;
+        host.lock().unwrap().reset();
+        let reset = frequency(&render_pattern(&loaded), 0);
+        let state = loaded.plugins.state(row).unwrap();
+        assert!(loaded.plugins.set_state(row, &state));
+        let preset = frequency(&render_pattern(&loaded), 0);
+
+        drop(host);
+        drop(loaded);
+        drop(s);
+        crate::plugins::sweep_retired();
+        eprintln!("cold {first:.3} Hz, second-note glide {glide:.3} Hz to {target:.3} Hz, reset {reset:.3} Hz, preset {preset:.3} Hz");
+        assert!((260.0..264.0).contains(&first), "cold note {first:.3} Hz");
+        assert!((1.02..1.22).contains(&(glide / first)) && (1.98..2.02).contains(&(target / first)),
+            "phrase starts at {first:.3} Hz, glides through {glide:.3} Hz, and settles at {target:.3} Hz");
+        assert!((reset - first).abs() < 1.0 && (preset - first).abs() < 1.0,
+            "first note {first:.3} Hz cold, {reset:.3} Hz after host reset, {preset:.3} Hz after preset load");
+    }
+
+    #[test]
+    fn a_hosted_citrus_mod_knob_moves_held_notes_with_their_own_offsets() {
+        use citrus::state::{MAP_X, OP_PAN};
+        use os_dsp::curve::Point;
+        use os_engine::NoteLevels;
+
+        let mut patch = citrus::preset::default_patch();
+        patch.s[25] = 256;
+        let pan = &mut patch.modules[0].arts[OP_PAN].maps[MAP_X];
+        pan.points = vec![Point { level: 0.0, ..Point::default() }, Point { dist: 1.0, level: 1.0, ..Point::default() }];
+        pan.keep_sytrus();
+        let bytes = patch.to_bytes(None);
+        let mut s = session_at_48k(crate::projects::test_project());
+        let row = crate::projects::add_plugin_channel_in(&mut s, FILE_NAME, "Citrus pan map".into(), bytes.clone());
+        sync_citrus(&mut s);
+        assert_eq!(s.plugins.sytrus_file_state(row), Some(bytes));
+        let param = s.plugins.param_infos(row).into_iter().find(|p| p.name == "Mod A").unwrap().id;
+        let host = s.plugins.hosted[&row].plugin.clone() as SharedInstrument;
+        let balance = || {
+            let (mut l, mut r) = (vec![0.0f32; 8192], vec![0.0f32; 8192]);
+            host.lock().unwrap().process(48000, &mut l, &mut r);
+            let [left, right] = [&l[4096..], &r[4096..]].map(|side| side.iter().map(|v| v * v).sum::<f32>());
+            assert!(left + right > 0.1, "held note sounds");
+            (right - left) / (left + right)
+        };
+        let measure = |id, mod_x| {
+            assert!(s.plugins.hosted[&row].plugin.lock().unwrap().set_param(param, 0.5));
+            host.lock().unwrap().scheduled_note_start(0, 60, 100.0 / 128.0, 0.0, NoteLevels { mod_x, ..Default::default() }, id);
+            let before = balance();
+            assert!(s.plugins.hosted[&row].plugin.lock().unwrap().set_param(param, 0.75));
+            let after = balance();
+            host.lock().unwrap().reset();
+            (before, after)
+        };
+        let plain = measure(1, 0.0);
+        let offset = measure(2, -0.5);
+        drop(host);
+        drop(s);
+        crate::plugins::sweep_retired();
+        eprintln!("held-note stereo balance with global Mod A 0.0 → 0.5, plain {plain:?}, offset {offset:?}");
+        assert!(plain.0.abs() < 0.01 && plain.1 > 0.5, "plain held note should move from centre to right: {plain:?}");
+        assert!(offset.0 < -0.5 && offset.1.abs() < 0.01, "offset held note should move from left to centre: {offset:?}");
+    }
+
+    #[test]
+    fn global_citrus_operator_envelopes_retrigger_held_notes() {
+        use citrus::state::OP_VOLUME;
+        use os_dsp::curve::{GLOBAL, Point};
+        use os_engine::NoteLevels;
+
+        let run = |global| {
+            let mut patch = citrus::preset::default_patch();
+            // Match the local envelope's master attack and release scales to the global envelope's.
+            (patch.s[0], patch.s[3]) = (128, 128);
+            let art = &mut patch.modules[0].arts[OP_VOLUME];
+            art.env_amount = 1.0;
+            art.env.enabled = true;
+            art.env.flags = if global { GLOBAL } else { 0 };
+            art.env.decay = 1;
+            art.env.sustain = 1;
+            art.env.points = vec![
+                Point { level: 0.0, ..Point::default() },
+                Point { dist: 0.45, level: 1.0, ..Point::default() },
+                Point { dist: 0.2, level: 0.0, ..Point::default() },
+            ];
+            art.env.keep_sytrus();
+            let mut s = session_at_48k(crate::projects::test_project());
+            let bytes = patch.to_bytes(None);
+            let row = crate::projects::add_plugin_channel_in(&mut s, FILE_NAME, "Citrus gated sine".into(), bytes.clone());
+            sync_citrus(&mut s);
+            assert_eq!(s.plugins.sytrus_file_state(row), Some(bytes));
+            let host = s.plugins.hosted[&row].plugin.clone() as SharedInstrument;
+            let attack = |id, pan| {
+                host.lock().unwrap().scheduled_note_start(0, 60, 100.0 / 128.0, 0.0, NoteLevels { pan, ..Default::default() }, id);
+            };
+            let peak = |frames| {
+                let (mut l, mut r) = (vec![0.0f32; frames], vec![0.0f32; frames]);
+                host.lock().unwrap().process(48000, &mut l, &mut r);
+                [&l[frames - 1024..], &r[frames - 1024..]].map(|side| side.iter().fold(0.0f32, |p, v| p.max(v.abs())))
+            };
+
+            attack(1, -1.0);
+            let held = peak(14000);
+            attack(2, 1.0);
+            let overlap = peak(2048);
+            let settled = peak(14000);
+            host.lock().unwrap().scheduled_note_off(0, 60, None, 1);
+            attack(3, 1.0);
+            let after_release = peak(8000);
+            eprintln!("Citrus with shared envelopes {global}: held {held:?}, reattacked {overlap:?}, sustained {settled:?}, released left {after_release:?}");
+            assert!(after_release[0] < 0.01 && after_release[1] > 0.1, "release should finish under the next attack: {after_release:?}");
+            drop(host);
+            drop(s);
+            crate::plugins::sweep_retired();
+            (held, overlap, settled)
+        };
+        let (held, local, local_sustain) = run(false);
+        let (global_held, global, global_sustain) = run(true);
+        assert!(held[0] > 0.1 && held[1] < 1e-5 && (held[0] - global_held[0]).abs() < 0.01);
+        assert!(local[0] > held[0] * 0.95 && (0.02..0.4).contains(&(local[1] / held[0])) && local_sustain[1] > held[0] * 0.95);
+        assert!(global[0] < global_held[0] * 0.4 && (global[1] - global[0]).abs() < global_held[0] * 0.04,
+            "held notes should share the second attack: {global:?} after {global_held:?}");
+        assert!(global_sustain.iter().all(|p| *p > held[0] * 0.95), "both notes should reach sustain: {global_sustain:?}");
     }
 
     /// A state Citrus cannot read is played as the default patch and still saved as it came.

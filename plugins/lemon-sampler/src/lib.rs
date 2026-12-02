@@ -951,6 +951,13 @@ impl Vst3Plugin for LemonSampler {
 nih_export_clap!(LemonSampler);
 #[cfg(not(feature = "linked"))]
 nih_export_vst3!(LemonSampler);
+
+/// VST3 host compatibility marker for this bundle's pinned NIH adapter. After a process-mode change, one extra
+/// setup before activation puts the new mode into the adapter's BufferConfig, which otherwise holds the prior mode.
+#[cfg(not(feature = "linked"))]
+#[unsafe(no_mangle)]
+pub static LEMON_SAMPLER_VST3_MODE_SETUP_V1: u8 = 1;
+
 os_plugkit::linked_clap_entry!(LemonSampler);
 
 #[cfg(test)]
@@ -1365,6 +1372,38 @@ mod tests {
             assert!(played.disk().frames_read() > 300_000, "{what}: {}", played.disk().frames_read());
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_trimmed_sample_on_disk_obeys_the_declick_boundary() {
+        let dir = test_dir("disk-trim");
+        let path = dir.join("a.wav");
+        let half = 48000; // Past the initial held block, so the closing reads the streamed ring.
+        let audio: Vec<_> = (0..2 * half).flat_map(|frame| {
+            let value = if frame < half / 2 { 0.25 } else if frame < half { 0.0 } else { 0.75 };
+            [value, -value]
+        }).collect();
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&path).unwrap(), 48000, &audio).unwrap();
+        for (key, declick, closing, bleeds) in [(60, 0, half, false), (72, 0, half / 2, false), (60, 3, half, true)] {
+            let render = |keep| {
+                let mut rig = Rig::new(&path, keep, |_| {});
+                assert_eq!(rig.shared.on_disk().is_some(), keep);
+                rig.engine.wait = true;
+                let b = dsp::Block { declick, ..dsp::Block::default() };
+                rig.engine.note_on_id(key, 100.0 / 128.0, Some(1), &b);
+                rig.engine.end_at(1, 0.5, &b);
+                let (mut l, mut r) = (vec![0.0; half + 2000], vec![0.0; half + 2000]);
+                rig.engine.render(&mut l, &mut r, &b);
+                (l, r)
+            };
+            let ram = render(false);
+            let disk = render(true);
+            let closing_peak = |a: &[f32]| a[closing..].iter().map(|v| v.abs()).fold(0.0, f32::max);
+            eprintln!("Key {key}, declick mode {declick}: RAM peak {}, disk peak {}", closing_peak(&ram.0), closing_peak(&disk.0));
+            assert_eq!(closing_peak(&ram.0) > 0.1, bleeds);
+            same("trimmed closing", &ram, &disk);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     // A step that needs the whole file (reverse) or a realtime stretch method keeps the played sample in memory, with

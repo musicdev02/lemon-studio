@@ -81,6 +81,27 @@ fn x_in(s: &State, e: &EventsUi, tick: f64) -> f32 {
     graph_of(s, e).x + ((tick - e.scroll) * f64::from(e.px_per_beat) / ppq(s)) as f32
 }
 
+/// The playback marker in the current pattern, mapped from a Playlist clip in song mode.
+pub(crate) fn playhead(s: &State, playing: bool, song: bool, tick: f64) -> Option<f64> {
+    let start = f64::from(s.session.pat_pos);
+    if song {
+        let at = if playing { tick } else { f64::from(s.session.song_pos) };
+        crate::piano::pattern_tick_in_song(&s.session, at).or_else(|| (!playing).then_some(start))
+    } else {
+        Some(if playing { tick } else { start })
+    }
+}
+
+/// The graph strips that can show the marker, for repainting attached editors.
+pub(crate) fn playhead_strips(s: &State, tick: f64) -> [Option<Rect>; 2] {
+    let strip = |e: &EventsUi| {
+        let g = graph_of(s, e);
+        let x = x_in(s, e, tick).floor();
+        (x >= g.x && x < g.right()).then_some(Rect::new(x, g.y, 2.0, g.h).intersect(&g))
+    };
+    [strip(&s.events), s.events_back.as_ref().and_then(strip)]
+}
+
 /// The level (0..1) under y.
 pub fn level_at(s: &State, y: f32) -> f64 {
     let g = graph(s);
@@ -116,16 +137,19 @@ fn button(ui: &mut Ui, live: bool, r: Rect, a: Action, hint: &'static str, face:
     }
 }
 
-pub fn paint(ui: &mut Ui, s: &State, _f: &FrameInfo) {
+pub fn paint(ui: &mut Ui, s: &State, f: &FrameInfo) {
+    let head = playhead(s, f.playing, f.song, f.tick);
+    let ink = if f.playing { ui.t.playhead } else { ui.t.text_dim };
+    let marker = head.map(|tick| (tick, ink));
     // Edit automation in a window: the second editor, behind the first (spec: ui/event-editor.md §3a).
     if let Some(back) = s.events_back.as_ref().filter(|_| s.surface != Some(Win::Events)) {
-        paint_one(ui, s, back, false);
+        paint_one(ui, s, back, false, marker);
     }
-    paint_one(ui, s, &s.events, true);
+    paint_one(ui, s, &s.events, true, marker);
 }
 
 /// Editor `e`'s window. `front`: the editor edited; the one behind only takes a click, which brings it in front.
-fn paint_one(ui: &mut Ui, s: &State, e: &EventsUi, front: bool) {
+fn paint_one(ui: &mut Ui, s: &State, e: &EventsUi, front: bool, marker: Option<(f64, Color)>) {
     let t = ui.t;
     let win = rect_of(s, e);
     let (x0, y0) = (win.x, win.y);
@@ -263,6 +287,10 @@ fn paint_one(ui: &mut Ui, s: &State, e: &EventsUi, front: bool) {
     if let Some(((ta, la), (tb, lb))) = e.line {
         let (xa, xb) = (x_in(s, e, f64::from(ta)), x_in(s, e, f64::from(tb)));
         ui.c.line(xa, y_of(g, la), xb, y_of(g, lb), 2.0, t.tx(0xffffff));
+    }
+    if let Some((tick, ink)) = marker {
+        let x = x_in(s, e, tick).floor();
+        ui.c.fill_rect(Rect::new(x, g.y, 2.0, g.h), ink);
     }
     ui.c.pop_clip();
     ui.c.stroke_rrect(g, 0.0, 1.0, line);

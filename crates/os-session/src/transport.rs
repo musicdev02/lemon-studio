@@ -637,6 +637,7 @@ enum Cmd {
     /// Live note (typing keyboard): channel (rack position), key, velocity; `NoteOff` releases.
     /// A live note: channel, key, velocity, MIDI channel (`Engine::note_on_midi`).
     NoteOn(usize, u16, u8, u8),
+    AuditionNote(usize, os_model::Note),
     NoteOff(usize, u16, u8),
     /// A controller message for a channel (rack position): message, pitch bend range in cents (`Engine::midi`).
     Midi(usize, [u8; 3], f64),
@@ -1133,6 +1134,11 @@ impl Transport {
     /// ui/channel-rack.md §18).
     pub fn note_on_midi(&self, channel: usize, key: u16, velocity: u8, midi: u8) {
         let _ = self.tx.send(Cmd::NoteOn(channel, key, velocity, midi));
+    }
+
+    /// Play the score note's pitch and levels through the live instrument. Release it via `note_off_midi`.
+    pub fn audition_note(&self, channel: usize, note: os_model::Note) {
+        let _ = self.tx.send(Cmd::AuditionNote(channel, note));
     }
 
     pub fn note_off(&self, channel: usize, key: u16) {
@@ -2395,7 +2401,8 @@ impl Audio {
         match cmd {
             // The output is closed by Auto close: previews and live notes find no stream and open none.
             // So is a device that failed, until it opens again.
-            Cmd::Preview(_) | Cmd::PreviewFor(..) | Cmd::PreviewSample(..) | Cmd::PreviewSong(_) | Cmd::NoteOn(..) | Cmd::Midi(..) | Cmd::TapClick(..) if self.closed || self.lost.is_some() => {}
+            Cmd::Preview(_) | Cmd::PreviewFor(..) | Cmd::PreviewSample(..) | Cmd::PreviewSong(_) | Cmd::NoteOn(..)
+            | Cmd::AuditionNote(..) | Cmd::Midi(..) | Cmd::TapClick(..) if self.closed || self.lost.is_some() => {}
             Cmd::LiveEdits(rev, edits) => {
                 if rev < self.applied_rev {
                     return;
@@ -2462,11 +2469,12 @@ impl Audio {
                     s.with(|e| e.set_awake(on));
                 }
             }
-            cmd @ (Cmd::NoteOn(..) | Cmd::Midi(..) | Cmd::TapClick(..)) => {
+            cmd @ (Cmd::NoteOn(..) | Cmd::AuditionNote(..) | Cmd::Midi(..) | Cmd::TapClick(..)) => {
                 if self.live_target(matches!(cmd, Cmd::TapClick(..))) {
                     if let Some(s) = &self.main {
                         s.with(|e| match cmd {
                             Cmd::NoteOn(ch, key, vel, midi) => e.note_on_midi(ch, key, vel, midi),
+                            Cmd::AuditionNote(ch, note) => e.audition_note(ch, note),
                             Cmd::Midi(ch, bytes, bend) => e.midi(ch, bytes, bend),
                             Cmd::TapClick(accent, db) => e.tap_click(accent, db),
                             _ => {}

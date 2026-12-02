@@ -1,10 +1,11 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
 //! PATTERNS > Set time signature...: the current pattern's own time signature, a time-signature marker at its start,
 //! chosen in the "Time signature change" dialog (a `dialog` body), after the conflict question when it has one. The
-//! playlist's time signature markers are chosen in the same dialog.
+//! same dialog sets meter at the Piano Roll ruler or over a range, and sets Playlist time signature markers.
 // spec: ui/pattern-time-signature.md; ui/playlist.md §7a
 
 use os_model::TimeMarker;
@@ -21,10 +22,16 @@ pub const DENOMINATORS: [u8; 4] = [2, 4, 8, 16];
 /// it is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SigForm {
-    pub pattern: u16,
+    pub target: SigTarget,
     pub num: u8,
     pub den: u8,
-    pub song: Option<SongSig>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SigTarget {
+    PatternStart(u16),
+    Piano(u16, u32, Option<u32>),
+    Song(SongSig),
 }
 
 /// A song time signature marker the dialog is for (spec: ui/playlist.md §7a): a new one at a tick, or marker `i`
@@ -65,6 +72,56 @@ pub fn start_marker(s: &State, n: u16) -> Option<usize> {
 /// natural length. One undo step.
 pub fn set_start(s: &mut State, n: u16, num: u8, den: u8) {
     signature(s, n, num, den);
+}
+
+fn project_signature(s: &State) -> Option<(u8, u8)> {
+    let (num, den) = s.session.project.signature()?;
+    Some((num.try_into().ok()?, den.try_into().ok()?))
+}
+
+/// Change the meter at the ruler position, or replace the meters in the selected span and return to the project meter.
+pub fn set_piano(s: &mut State, n: u16, at: u32, end: Option<u32>, num: u8, den: u8) {
+    use crate::control::command::{Command, MarkerIn};
+    let project = if let Some(end) = end {
+        let Some((num, den)) = project_signature(s) else {
+            s.message = Some("The project’s time division cannot be represented by a time signature marker".into());
+            return;
+        };
+        Some((end, num, den))
+    } else {
+        None
+    };
+    crate::piano_dlg::cancel_tool(s);
+    crate::control_ui::settle_ids(s);
+    let pattern = s.session.project.pattern(n);
+    let mut markers = pattern.map_or_else(Vec::new, |p| p.markers.clone());
+    if let Some(end) = end {
+        markers.retain(|m| m.kind != TimeMarker::SIGNATURE || m.position <= at || m.position >= end);
+    }
+    let mut set = |at, num, den| {
+        let name = format!("{num}/{den}");
+        let marker = markers.iter_mut().rfind(|m| m.kind == TimeMarker::SIGNATURE && m.position == at);
+        if let Some(m) = marker {
+            (m.name, m.numerator, m.denominator) = (name, num, den);
+        } else {
+            markers.push(TimeMarker { kind: TimeMarker::SIGNATURE, numerator: num, denominator: den, ..TimeMarker::new(at, &name) });
+        }
+    };
+    set(at, num, den);
+    if let Some((at, num, den)) = project {
+        set(at, num, den);
+    }
+    let markers: Vec<_> = markers.iter().map(MarkerIn::of).collect();
+    let r = if let Some(p) = pattern {
+        crate::control_ui::command(s, STEP, None, vec![Command::SetPatternMarkers { pattern: p.id.0, markers }])
+    } else {
+        crate::control_ui::command_then(s, STEP, vec![Command::AddPattern { name: None, color: None, number: Some(n) }], |_, r| {
+            r.first().and_then(|v| v["pattern"].as_u64()).map(|p| Command::SetPatternMarkers { pattern: p as u32, markers }).into_iter().collect()
+        })
+    };
+    if let Err(e) = r {
+        s.message = Some(e);
+    }
 }
 
 /// Pattern `n`'s signature at its start set (`num` 0: taken away) by its command, one undo step; a pattern number the
@@ -139,15 +196,25 @@ impl App {
 
     /// The dialog for pattern `n`, at 4 / 4 whatever the pattern had (§1).
     fn open_time_signature(&mut self, n: u16) {
-        self.state.playlist.popup = None;
-        self.show_form(Body::TimeSig(SigForm { pattern: n, num: 4, den: 4, song: None }));
+        self.open_sig(SigTarget::PatternStart(n));
+    }
+
+    /// A Piano Roll signature at the ruler’s current position or on its selected time range.
+    pub fn open_piano_signature(&mut self) {
+        let s = &self.state;
+        let cursor = if s.session.transport.playing() && !s.session.transport.song() { s.session.transport.tick() as u32 } else { s.session.pat_pos };
+        let (at, end) = s.piano.range.filter(|(a, b)| a < b).map_or((cursor, None), |(a, b)| (a, Some(b)));
+        self.open_sig(SigTarget::Piano(s.pattern(), at, end));
     }
 
     /// The dialog for a song time signature marker, at 4 / 4 (spec: ui/playlist.md §7a).
     pub fn open_song_signature(&mut self, at: SongSig) {
+        self.open_sig(SigTarget::Song(at));
+    }
+
+    fn open_sig(&mut self, target: SigTarget) {
         self.state.playlist.popup = None;
-        let n = self.state.pattern().max(1);
-        self.show_form(Body::TimeSig(SigForm { pattern: n, num: 4, den: 4, song: Some(at) }));
+        self.show_form(Body::TimeSig(SigForm { target, num: 4, den: 4 }));
     }
 
     /// A click on a value box: its list, the app's popup, under the box, the current value marked (§1).

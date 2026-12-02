@@ -451,6 +451,11 @@ fn velocity_attenuation(m: &Modulator) -> bool {
     m.src == 0x0502 && m.dest == g::ATTENUATION as u16 && m.amt_src == 0 && m.transform == 0
 }
 
+fn modulator_value(m: &Modulator, key: u8, velocity: f64, c: &Controls) -> f64 {
+    let v = source(m.src, key, velocity, c) * f64::from(m.amount) * source(m.amt_src, key, velocity, c);
+    if m.transform == 2 { v.abs() } else { v }
+}
+
 /// The generator offsets of a voice's modulators.
 fn modulate(spec: &VoiceSpec, key: u8, vel: f64, c: &Controls, mode: Mode) -> [f64; g::COUNT] {
     let mut out = [0.0; g::COUNT];
@@ -458,9 +463,7 @@ fn modulate(spec: &VoiceSpec, key: u8, vel: f64, c: &Controls, mode: Mode) -> [f
         if handled(m, mode) || (m.dest as usize) >= g::COUNT {
             continue;
         }
-        let v = source(m.src, key, vel, c) * f64::from(m.amount) * source(m.amt_src, key, vel, c);
-        let v = if m.transform == 2 { v.abs() } else { v };
-        out[classic_dest(m, mode)] += v;
+        out[classic_dest(m, mode)] += modulator_value(m, key, vel, c);
     }
     out
 }
@@ -474,9 +477,32 @@ fn classic_dest(m: &Modulator, mode: Mode) -> usize {
     if mode == Mode::Classic && m.src & 0xFF == 0x81 && d == g::VIBLFO_TO_PITCH { g::MODLFO_TO_PITCH } else { d }
 }
 
+/// Modulation LFO pitch depth, vibrato LFO pitch depth, attenuation, and pan. Retain the merged
+/// SoundFont modulators for these destinations so controller changes reach held voices.
+struct LiveModulation {
+    key: u8,
+    velocity: f64,
+    base: [f64; 4],
+    values: [f64; 4],
+    modulators: Vec<(usize, Modulator)>,
+}
+
+impl LiveModulation {
+    fn update(&mut self, c: &Controls) {
+        let mut offsets = [0.0; 4];
+        for (destination, m) in &self.modulators {
+            offsets[*destination] += modulator_value(m, self.key, self.velocity, c);
+        }
+        self.values = std::array::from_fn(|i| self.base[i] + offsets[i]);
+    }
+}
+
 pub struct Voice {
     pub key: u8,
     pub id: Option<i32>,
+    channel: u8,
+    key_down: bool,
+    sostenuto: bool,
     age: u64,
     data: Arc<Vec<i16>>,
     start: i64,
@@ -484,13 +510,17 @@ pub struct Voice {
     loop_start: i64,
     loop_end: i64,
     loop_mode: i32,
+    /// Source frames skipped by cursor wraps, for taps that look into earlier passes.
+    loop_history: i64,
     exclusive: i32,
     pos: f64,
     /// Source frames per output frame, unmodulated.
     inc: f64,
     released: bool,
     mode: Mode,
+    base_gain: f64,
     gain: f64,
+    note_pan: f32,
     pan: (f64, f64),
     tuning: f64,
     vol: VolEnv,
@@ -501,8 +531,7 @@ pub struct Voice {
     fc: f64,
     q: f64,
     cut: Option<CutoffSetting>,
-    mod_lfo_pitch: f64,
-    vib_lfo_pitch: f64,
+    modulation: LiveModulation,
     menv_pitch: f64,
     mod_lfo_fc: f64,
     menv_fc: f64,
@@ -517,10 +546,38 @@ const BLOCK: u32 = 16;
 
 impl Voice {
     #[allow(clippy::too_many_arguments)]
-    fn new(font: &Font, spec: &VoiceSpec, key: u8, vel: f32, id: Option<i32>, rate: f64, mode: Mode, ov: &Overrides, c: &Controls, age: u64) -> Voice {
-        let velb = vel * 128.0;
-        let m = modulate(spec, key, f64::from(velb), c, mode);
+    fn new(font: &Font, spec: &VoiceSpec, channel: u8, key: u8, vel: f32, id: Option<i32>, rate: f64, mode: Mode, ov: &Overrides, c: &Controls, age: u64) -> Voice {
+        // The original note selected the zone and identifies the voice. Instrument substitutions set the
+        // key and velocity used by that zone's synthesis and modulators (SoundFont 2.01 §8.1.3).
+        let keynum = match spec.gens[g::KEYNUM] {
+            fixed @ 0..=127 => fixed as u8,
+            _ => key,
+        };
+        let velb = match spec.gens[g::VELOCITY] {
+            fixed @ 0..=127 => fixed as f32,
+            _ => vel * 128.0,
+        };
+        let m = modulate(spec, keynum, f64::from(velb), c, mode);
+        let vibrato_override = ov.lfo_amount.map(|a| mode.lfo_depth(a));
         let gv = |op: usize| f64::from(spec.gens[op]) + m[op];
+        let modulation = LiveModulation {
+            key: keynum,
+            velocity: f64::from(velb),
+            base: [
+                f64::from(spec.gens[g::MODLFO_TO_PITCH]),
+                vibrato_override.unwrap_or(f64::from(spec.gens[g::VIBLFO_TO_PITCH])),
+                f64::from(spec.gens[g::ATTENUATION]),
+                f64::from(spec.gens[g::PAN]),
+            ],
+            values: [gv(g::MODLFO_TO_PITCH), vibrato_override.unwrap_or(gv(g::VIBLFO_TO_PITCH)), gv(g::ATTENUATION), gv(g::PAN)],
+            modulators: spec.mods.iter().filter(|m| m.amount != 0 && !handled(m, mode)).filter_map(|m| match classic_dest(m, mode) {
+                g::MODLFO_TO_PITCH => Some((0, *m)),
+                g::VIBLFO_TO_PITCH if vibrato_override.is_none() => Some((1, *m)),
+                g::ATTENUATION => Some((2, *m)),
+                g::PAN => Some((3, *m)),
+                _ => None,
+            }).collect(),
+        };
         let sh = &font.samples[spec.sample];
         let coarse = |a: usize, b: usize| i64::from(spec.gens[a]) + 32768 * i64::from(spec.gens[b]);
         let start = i64::from(sh.start) + coarse(g::START_OFS, g::START_COARSE);
@@ -533,7 +590,7 @@ impl Voice {
         if loop_mode == 2 || loop_end - loop_start < 1 || loop_start < start || loop_end > end {
             loop_mode = 0;
         }
-        let keynum = if spec.gens[g::KEYNUM] >= 0 { spec.gens[g::KEYNUM] } else { i32::from(key) };
+        let keynum = i32::from(keynum);
         let root = if spec.gens[g::ROOT_KEY] >= 0 { spec.gens[g::ROOT_KEY] } else if sh.root <= 127 { i32::from(sh.root) } else { 60 };
         let tuning = gv(g::SCALE_TUNING) * f64::from(keynum - root) + 100.0 * gv(g::COARSE_TUNE) + gv(g::FINE_TUNE) + f64::from(sh.correction);
         let inc = f64::from(sh.rate.max(1)) / rate;
@@ -592,11 +649,16 @@ impl Voice {
         } else {
             mode.velocity_gain(velb)
         };
-        let gain = f64::from(mode.gain()) * f64::from(velocity_gain) * att;
-        let (pl, pr) = mode.pan_gains(gv(g::PAN) as f32);
+        let base_gain = f64::from(mode.gain()) * f64::from(velocity_gain);
+        let gain = base_gain * att;
+        let zone_pan = (gv(g::PAN) as f32).clamp(-500.0, 500.0);
+        let (pl, pr) = mode.pan_gains(zone_pan);
         let mut v = Voice {
             key,
             id,
+            channel,
+            key_down: true,
+            sostenuto: false,
             age,
             data: font.data.clone(),
             start,
@@ -604,6 +666,7 @@ impl Voice {
             loop_start,
             loop_end,
             loop_mode,
+            loop_history: 0,
             exclusive: spec.gens[g::EXCLUSIVE_CLASS],
             // Classic reads from the first frame; modern half a frame earlier.
             pos: match mode {
@@ -613,7 +676,9 @@ impl Voice {
             inc,
             released: false,
             mode,
+            base_gain,
             gain,
+            note_pan: 0.0,
             pan: (f64::from(pl), f64::from(pr)),
             tuning,
             vol,
@@ -624,8 +689,7 @@ impl Voice {
             fc,
             q,
             cut: None,
-            mod_lfo_pitch: gv(g::MODLFO_TO_PITCH),
-            vib_lfo_pitch: ov.lfo_amount.map_or(gv(g::VIBLFO_TO_PITCH), |a| mode.lfo_depth(a)),
+            modulation,
             menv_pitch: gv(g::MODENV_TO_PITCH),
             mod_lfo_fc: gv(g::MODLFO_TO_FC),
             menv_fc: gv(g::MODENV_TO_FC),
@@ -643,17 +707,30 @@ impl Voice {
         v
     }
 
-    /// The frames `lo..=hi` are all inside the sample and before any loop wrap: they can be read directly.
+    fn repeats(&self) -> bool {
+        self.loop_mode != 0 && (self.loop_mode == 1 || !self.released)
+    }
+
+    /// The frames `lo..=hi` don't reach across a loop splice and can be read directly.
     fn plain(&self, lo: i64, hi: i64) -> bool {
-        let wraps = self.loop_mode != 0 && (self.loop_mode == 1 || !self.released);
-        lo >= self.start && hi < if wraps { self.loop_end.min(self.end) } else { self.end }
+        let start = if self.loop_history != 0 { self.loop_start } else { self.start };
+        let end = if self.repeats() { self.loop_end } else { self.end };
+        lo >= start && hi < end
     }
 
     fn sample(&self, k: i64) -> f32 {
         let mut k = k;
-        if self.loop_mode != 0 && (self.loop_mode == 1 || !self.released) && k >= self.loop_end {
-            let len = self.loop_end - self.loop_start;
-            k = self.loop_start + (k - self.loop_start) % len;
+        // A sustain note-off stops wrapping future frames. Its past still comes from the previous pass.
+        let lookbehind = self.loop_history != 0 && k < self.loop_start;
+        if lookbehind || (k >= self.loop_end && self.repeats()) {
+            let original = k.saturating_add(self.loop_history);
+            k = if lookbehind && original < self.loop_start {
+                // A kernel wider than the loop can reach the attack until enough passes have played.
+                original
+            } else {
+                let len = self.loop_end - self.loop_start;
+                self.loop_start + (k - self.loop_start).rem_euclid(len)
+            };
         }
         if k < self.start || k >= self.end { 0.0 } else { f32::from(self.data[k as usize]) / 32768.0 }
     }
@@ -720,13 +797,26 @@ impl Voice {
         acc
     }
 
+    fn update_controls(&mut self, c: &Controls) {
+        self.modulation.update(c);
+        self.gain = self.base_gain * f64::from(self.mode.attenuation_gain(self.modulation.values[2] as f32));
+        self.update_pan();
+    }
+
+    fn update_pan(&mut self) {
+        let channel_pan = (self.modulation.values[3] as f32).clamp(-500.0, 500.0);
+        let (l, r) = self.mode.pan_gains(channel_pan + self.note_pan);
+        self.pan = (f64::from(l), f64::from(r));
+    }
+
     /// Works out the modulated pitch, filter and level for the next block.
     fn update(&mut self, rate: f64, c: &Controls, tuning: f64) {
         let n = f64::from(BLOCK);
         let menv = self.menv.advance(n);
         let ml = self.mod_lfo.advance(n);
         let vl = self.vib_lfo.advance(n);
-        let cents = self.tuning + tuning + f64::from(c.bend * c.bend_range) * 100.0 + menv * self.menv_pitch + ml * self.mod_lfo_pitch + vl * self.vib_lfo_pitch;
+        let [mod_pitch, vib_pitch, ..] = self.modulation.values;
+        let cents = self.tuning + tuning + f64::from(c.bend * c.bend_range) * 100.0 + menv * self.menv_pitch + ml * mod_pitch + vl * vib_pitch;
         self.factor = 2f64.powf(cents / 1200.0);
         self.amp = if self.mod_lfo_vol != 0.0 { 10f64.powf(-(ml * self.mod_lfo_vol) / 200.0) } else { 1.0 };
         if self.filter.on {
@@ -783,10 +873,11 @@ impl Voice {
             r[i] += (y * self.pan.1) as f32;
             self.pos += step;
             // Looping: wrap once the loop's end is passed (until release in mode 3).
-            if self.loop_mode != 0 && (self.loop_mode == 1 || !self.released) {
-                let len = (self.loop_end - self.loop_start) as f64;
+            if self.repeats() {
+                let len = self.loop_end - self.loop_start;
                 while self.pos >= self.loop_end as f64 {
-                    self.pos -= len;
+                    self.pos -= len as f64;
+                    self.loop_history = self.loop_history.saturating_add(len);
                 }
             } else if self.pos >= self.end as f64 + interpolation_tail(self.mode, quality, step, self.transposed(step)) {
                 return false;
@@ -812,6 +903,36 @@ impl Voice {
     }
 }
 
+const MIDI_CHANNELS: usize = 16;
+pub(super) const PREVIEW_CHANNEL: u8 = MIDI_CHANNELS as u8;
+
+#[derive(Clone, Copy, Default)]
+struct Pedals {
+    sustain: bool,
+    sostenuto: bool,
+}
+
+#[derive(Clone, Copy)]
+struct MidiLevels {
+    volume: f32,
+    pan: f32,
+    expression: f32,
+}
+
+impl Default for MidiLevels {
+    fn default() -> Self {
+        Self { volume: 1.0, pan: 0.5, expression: 1.0 }
+    }
+}
+
+impl MidiLevels {
+    fn apply(self, controls: &mut Controls) {
+        controls.cc[7] = self.volume;
+        controls.cc[10] = self.pan;
+        controls.cc[11] = self.expression;
+    }
+}
+
 pub struct Engine {
     rate: f64,
     pub mode: Mode,
@@ -820,7 +941,9 @@ pub struct Engine {
     pub overrides: Overrides,
     pub controls: Controls,
     voices: Vec<Voice>,
-    ended: Vec<(u8, Option<i32>)>,
+    pedals: [Pedals; MIDI_CHANNELS],
+    midi_levels: [MidiLevels; MIDI_CHANNELS],
+    ended: Vec<(u8, u8, Option<i32>)>,
     age: u64,
     /// Tuning from the host (semitones), by voice id and key. An entry without an id is for every voice of its key
     /// (Lemon Studio sends a note's tuning so: CLAP's note id -1); a voice's own entry comes first.
@@ -842,6 +965,8 @@ impl Engine {
             overrides: Overrides::default(),
             controls: Controls::default(),
             voices: Vec::with_capacity(MAX_VOICES),
+            pedals: [Pedals::default(); MIDI_CHANNELS],
+            midi_levels: [MidiLevels::default(); MIDI_CHANNELS],
             ended: Vec::new(),
             age: 0,
             tunings: Vec::new(),
@@ -874,14 +999,44 @@ impl Engine {
         }
         let ov = p.as_ref().map(|p| p.overrides).unwrap_or_default();
         self.overrides = ov;
-        self.controls.cc[1] = ov.mod_wheel.clamp(0, 127) as f32 / 128.0;
+        self.edit_controls(|c| c.cc[1] = ov.mod_wheel.clamp(0, 127) as f32 / 128.0);
         self.patch = p;
+    }
+
+    /// Updates controller sources in voices already sounding.
+    pub fn edit_controls(&mut self, edit: impl FnOnce(&mut Controls)) {
+        edit(&mut self.controls);
+        let mut c = self.controls;
+        for voice in &mut self.voices {
+            self.midi_levels.get(usize::from(voice.channel)).copied().unwrap_or_default().apply(&mut c);
+            voice.update_controls(&c);
+        }
+    }
+
+    /// MIDI volume, pan and expression feed the channel's SoundFont modulators.
+    pub fn set_channel_level(&mut self, channel: u8, cc: u8, value: f32) {
+        if let Some(levels) = self.midi_levels.get_mut(usize::from(channel)).filter(|_| value.is_finite()) {
+            let value = value.clamp(0.0, 1.0);
+            match cc {
+                7 => levels.volume = value,
+                // Use the MIDI byte's 1/128 fraction so byte 64 is exactly neutral.
+                10 => levels.pan = (value * 127.0).round() / 128.0,
+                11 => levels.expression = value,
+                _ => return,
+            }
+            let mut c = self.controls;
+            levels.apply(&mut c);
+            for voice in self.voices.iter_mut().filter(|v| v.channel == channel) {
+                voice.update_controls(&c);
+            }
+        }
     }
 
     pub fn reset(&mut self) {
         self.next_round_robin.fill(0);
+        self.pedals.fill(Pedals::default());
         for v in self.voices.drain(..) {
-            self.ended.push((v.key, v.id));
+            self.ended.push((v.channel, v.key, v.id));
         }
     }
 
@@ -890,22 +1045,26 @@ impl Engine {
         !self.voices.is_empty() || self.tail > 0
     }
 
-    pub fn take_ended(&mut self) -> Vec<(u8, Option<i32>)> {
+    pub fn take_ended(&mut self) -> Vec<(u8, u8, Option<i32>)> {
         std::mem::take(&mut self.ended)
     }
 
     pub fn note_on(&mut self, key: u8, vel: f32, id: Option<i32>) {
+        self.note_on_channel(0, key, vel, id);
+    }
+
+    pub fn note_on_channel(&mut self, channel: u8, key: u8, vel: f32, id: Option<i32>) {
         let Some(patch) = self.patch.clone() else {
-            self.ended.push((key, id));
+            self.ended.push((channel, key, id));
             return;
         };
         let Some(mut p) = patch.preset else {
-            self.ended.push((key, id));
+            self.ended.push((channel, key, id));
             return;
         };
         let midi_vel = (vel * 128.0).round().clamp(0.0, 127.0) as u8;
         if midi_vel == 0 {
-            self.ended.push((key, id));
+            self.ended.push((channel, key, id));
             return;
         }
         if p == 0
@@ -918,11 +1077,13 @@ impl Engine {
         }
         let specs = patch.font.voices(p, key, midi_vel);
         if specs.is_empty() {
-            self.ended.push((key, id));
+            self.ended.push((channel, key, id));
             return;
         }
         self.pin_key_tuning(key);
         // Exclusive classes cut each other's voices.
+        let mut controls = self.controls;
+        self.midi_levels.get(usize::from(channel)).copied().unwrap_or_default().apply(&mut controls);
         for s in &specs {
             let ex = s.gens[g::EXCLUSIVE_CLASS];
             if ex != 0 {
@@ -936,12 +1097,12 @@ impl Engine {
                 // Steal the oldest, released ones first.
                 let i = (0..self.voices.len()).min_by_key(|&i| (!self.voices[i].released, self.voices[i].age)).unwrap_or(0);
                 let v = self.voices.remove(i);
-                if !self.voices.iter().any(|o| o.id == v.id && o.key == v.key) {
-                    self.ended.push((v.key, v.id));
+                if !self.voices.iter().any(|o| o.channel == v.channel && o.id == v.id && o.key == v.key) {
+                    self.ended.push((v.channel, v.key, v.id));
                 }
             }
             self.age += 1;
-            let v = Voice::new(&patch.font, s, key, vel, id, self.rate, self.mode, &self.overrides, &self.controls, self.age);
+            let v = Voice::new(&patch.font, s, channel, key, vel, id, self.rate, self.mode, &self.overrides, &controls, self.age);
             self.voices.push(v);
         }
     }
@@ -966,8 +1127,69 @@ impl Engine {
     }
 
     pub fn note_off(&mut self, key: u8, id: Option<i32>) {
-        for v in self.voices.iter_mut().filter(|v| if id.is_some() { v.id == id } else { v.key == key && !v.released }) {
-            v.release();
+        self.note_off_channel(0, key, id);
+    }
+
+    pub fn note_off_channel(&mut self, channel: u8, key: u8, id: Option<i32>) {
+        let matches = |v: &Voice| {
+            v.key_down
+                && (v.channel == channel || (channel == u8::MAX && v.channel < PREVIEW_CHANNEL))
+                && id.map_or(key == v.key || key == u8::MAX, |id| v.id == Some(id))
+        };
+        for v in self.voices.iter_mut().filter(|v| matches(v)) {
+            v.key_down = false;
+            let sustained = self.pedals.get(usize::from(v.channel)).is_some_and(|p| p.sustain);
+            if !sustained && !v.sostenuto {
+                v.release();
+            }
+        }
+    }
+
+    /// Sets the note expression's pan offset from the voice's SoundFont zone pan.
+    pub fn set_note_pan(&mut self, channel: u8, key: u8, id: Option<i32>, pan: f32) {
+        if !pan.is_finite() {
+            return;
+        }
+        let offset = pan.clamp(-1.0, 1.0) * 500.0;
+        let matches = |v: &Voice| {
+            v.channel < PREVIEW_CHANNEL
+                && (channel == v.channel || channel == u8::MAX)
+                && (key == v.key || key == u8::MAX)
+                && (id.is_none() || v.id == id)
+        };
+        for v in self.voices.iter_mut().filter(|v| matches(v)) {
+            v.note_pan = offset;
+            v.update_pan();
+        }
+    }
+
+    pub fn set_sustain(&mut self, channel: u8, down: bool) {
+        if let Some(pedal) = self.pedals.get_mut(usize::from(channel)).filter(|p| p.sustain != down) {
+            pedal.sustain = down;
+            if !down {
+                self.release_pedal_notes(channel);
+            }
+        }
+    }
+
+    pub fn set_sostenuto(&mut self, channel: u8, down: bool) {
+        if let Some(pedal) = self.pedals.get_mut(usize::from(channel)).filter(|p| p.sostenuto != down) {
+            pedal.sostenuto = down;
+            for v in self.voices.iter_mut().filter(|v| v.channel == channel) {
+                v.sostenuto = down && v.key_down;
+            }
+            if !down {
+                self.release_pedal_notes(channel);
+            }
+        }
+    }
+
+    /// Key-offs deferred by either pedal run when neither still holds their voices.
+    fn release_pedal_notes(&mut self, channel: u8) {
+        if !self.pedals[usize::from(channel)].sustain {
+            for v in self.voices.iter_mut().filter(|v| v.channel == channel && !v.key_down && !v.sostenuto) {
+                v.release();
+            }
         }
     }
 
@@ -998,9 +1220,9 @@ impl Engine {
                 i += 1;
             } else {
                 let v = self.voices.remove(i);
-                if !self.voices.iter().any(|o| o.id == v.id && o.key == v.key) {
+                if !self.voices.iter().any(|o| o.channel == v.channel && o.id == v.id && o.key == v.key) {
                     self.tunings.retain(|t| !(t.0.is_some() && t.0 == v.id && t.1 == v.key));
-                    self.ended.push((v.key, v.id));
+                    self.ended.push((v.channel, v.key, v.id));
                 }
                 if !self.voices.iter().any(|o| o.key == v.key) {
                     self.tunings.retain(|t| !(t.0.is_none() && t.1 == v.key));
@@ -1077,6 +1299,86 @@ mod tests {
     }
 
     #[test]
+    fn fixed_note_values_change_the_voice_after_zone_selection() {
+        let data: Vec<_> = (0..12000).map(|frame| (16000.0 * (frame as f32 * 0.06).sin()) as i16).collect();
+        let gens = [
+            (g::KEY_RANGE as u16, i16::from_le_bytes([60, 65])),
+            (g::VEL_RANGE as u16, i16::from_le_bytes([40, 127])),
+            (g::KEYNUM as u16, 60),
+            (g::VELOCITY as u16, 86),
+        ];
+        for mode in [Mode::Classic, Mode::Modern] {
+            let mut e = engine(&data, 44100, &gens, mode);
+            let patch = Arc::get_mut(e.patch.as_mut().unwrap()).unwrap();
+            let font = Arc::get_mut(&mut patch.font).unwrap();
+            font.instruments[0].zones[0].mods.push(Modulator { src: 3, dest: g::FINE_TUNE as u16, amount: 128, amt_src: 0, transform: 0 });
+
+            for (key, vel) in [(60, 30u8), (66, 86)] {
+                e.note_on(key, f32::from(vel) / 128.0, None);
+                assert!(e.voices.is_empty(), "the original note must determine which zone matches");
+            }
+            e.note_on(60, 40.0 / 128.0, Some(81));
+            assert_eq!(e.voices[0].tuning, 60.0);
+            let soft = run(&mut e, 2048).0;
+            e.reset();
+            e.note_on(65, 120.0 / 128.0, Some(82));
+            assert_eq!(e.voices[0].key, 65, "release still uses the actual key");
+            let loud = run(&mut e, 2048).0;
+            let peak = soft.iter().fold(0.0f32, |p, v| p.max(v.abs()));
+            assert!(peak > 0.02);
+            assert_eq!(e.voices[0].tuning, 60.0, "a key-sourced modulator uses the substituted key");
+            assert!(soft == loud, "the substituted values give both voices the same pitch and amplitude");
+        }
+    }
+
+    #[test]
+    fn loop_interpolation_uses_the_previous_pass_after_wrapping() {
+        let source = |attack| -> Vec<i16> {
+            (0..1024).map(|frame| match frame {
+                0..124 => attack,
+                124..196 => (8192.0 * ((frame as f64 - 128.0) * 2.0 * PI / 64.0).sin()) as i16,
+                _ => -4096,
+            }).collect()
+        };
+        for mode in [Mode::Classic, Mode::Modern] {
+            let render = |attack| {
+                let font = Arc::new(Font::parse(&font_bytes(&source(attack), 44100, (128, 192), &[(g::SAMPLE_MODES as u16, 3)], 0)).unwrap());
+                let mut e = Engine::new(44100.0);
+                e.mode = mode;
+                e.quality = Quality::High;
+                e.set_patch(Some(Arc::new(Patch { font, preset: Some(0), overrides: Overrides::default() })));
+                e.note_on(65, 100.0 / 128.0, Some(1));
+                let first = run(&mut e, 512).0;
+                let held = run(&mut e, 1550).0;
+                e.note_off(65, Some(1));
+                let released = run(&mut e, 512).0;
+                (first, held, released)
+            };
+            let a = render(23000);
+            let b = render(-23000);
+            assert!(a.0.iter().zip(&b.0).any(|(x, y)| (x - y).abs() > 0.25), "the different attacks are audible on the first pass");
+            let seam = a.1.iter().zip(b.1).fold(0.0f32, |p, (x, y)| p.max((x - y).abs()));
+            assert!(seam < 1e-7, "{mode:?} loop should not read from either attack, peak difference {seam}");
+            assert!(a.2.iter().zip(b.2).all(|(x, y)| (x - y).abs() < 1e-7), "releasing should not bring back the attack");
+        }
+    }
+
+    #[test]
+    fn short_loop_interpolation_keeps_the_actual_first_pass_history() {
+        let data: Vec<i16> = (0..256).collect();
+        let font = Arc::new(Font::parse(&font_bytes(&data, 44100, (128, 160), &[(g::SAMPLE_MODES as u16, 1)], 0)).unwrap());
+        let mut e = Engine::new(44100.0);
+        e.mode = Mode::Classic;
+        e.set_patch(Some(Arc::new(Patch { font, preset: Some(0), overrides: Overrides::default() })));
+        e.note_on(60, 100.0 / 128.0, Some(1));
+        run(&mut e, 161);
+        assert_eq!(e.voices[0].sample(80), 112.0 / 32768.0, "past the first loop, a wide tap still reaches the original attack");
+        assert_eq!(e.voices[0].sample(120), 152.0 / 32768.0, "the nearer tap already reads the previous loop");
+        run(&mut e, 32);
+        assert_eq!(e.voices[0].sample(80), 144.0 / 32768.0, "two passes now supply the full interpolation window");
+    }
+
+    #[test]
     fn resampling_quality_only_changes_transposed_samples() {
         let mut data = vec![0i16; 8000];
         data[2048] = 16384;
@@ -1145,7 +1447,7 @@ mod tests {
         let data: Vec<i16> = (0..3000).map(|i| ((i as f64 * 0.37).sin() * 12000.0 + (i as f64 * 0.011).cos() * 9000.0) as i16).collect();
         let font = Arc::new(Font::parse(&font_bytes(&data, 44100, (500, 2500), &[(54, 1)], 0)).unwrap());
         let s = font.voices(0, 60, 100);
-        let mut v = Voice::new(&font, &s[0], 60, 100.0 / 128.0, None, 44100.0, Mode::Classic, &Overrides::default(), &Controls::default(), 1);
+        let mut v = Voice::new(&font, &s[0], 0, 60, 100.0 / 128.0, None, 44100.0, Mode::Classic, &Overrides::default(), &Controls::default(), 1);
         for &(pos, step) in &[(1000.3, 1.7), (2480.75, 2.3), (2499.0, 1.01), (10.5, 3.9), (1500.0, 1.25), (2520.2, 5.0)] {
             v.pos = pos;
             let got = v.interpolate(step, Quality::Standard);
@@ -1228,6 +1530,128 @@ mod tests {
         assert_eq!((m[g::MODLFO_TO_PITCH], m[g::VIBLFO_TO_PITCH]), (50.0, 0.0));
         let m = modulate(spec, 60, 100.0, &c, Mode::Modern);
         assert_eq!((m[g::MODLFO_TO_PITCH], m[g::VIBLFO_TO_PITCH]), (0.0, 50.0));
+    }
+
+    #[test]
+    fn held_voices_use_their_merged_lfo_modulators_and_mode() {
+        for (mode, raised, pressure_only) in [(Mode::Classic, [80.0, 12.5], [0.0, 12.5]), (Mode::Modern, [0.0, 92.5], [0.0, 12.5])] {
+            let mut e = engine(&[16384; 2000], 44100, &[], mode);
+            let patch = Arc::get_mut(e.patch.as_mut().unwrap()).unwrap();
+            let font = Arc::get_mut(&mut patch.font).unwrap();
+            let wheel = |amount| Modulator { src: 0x0081, dest: g::VIBLFO_TO_PITCH as u16, amount, amt_src: 0, transform: 0 };
+            font.instruments[0].zones[0].mods.push(wheel(60));
+            font.presets[0].zones[0].mods.push(wheel(20));
+            e.note_on(60, 100.0 / 128.0, Some(1));
+            assert_eq!(e.voices[0].modulation.values[..2], [0.0, 0.0]);
+            e.edit_controls(|c| { c.cc[1] = 1.0; c.pressure = 0.25; });
+            assert_eq!(e.voices[0].modulation.values[..2], raised);
+            e.edit_controls(|c| c.cc[1] = 0.0);
+            assert_eq!(e.voices[0].modulation.values[..2], pressure_only);
+        }
+    }
+
+    #[test]
+    fn soundfont_pedals_keep_distinct_same_key_notes_and_reset_cleanly() {
+        let mut e = engine(&[16384; 8000], 44100, &[], Mode::Classic);
+        let status = |e: &Engine| e.voices.iter().map(|v| (v.key_down, v.sostenuto, v.released)).collect::<Vec<_>>();
+        e.set_sustain(2, true);
+        e.note_on_channel(2, 60, 100.0 / 128.0, Some(1));
+        e.note_on_channel(2, 60, 100.0 / 128.0, Some(2));
+        run(&mut e, 512);
+        e.note_off_channel(2, 60, Some(1));
+        assert_eq!(status(&e), [(false, false, false), (true, false, false)]);
+        e.set_sostenuto(2, true);
+        assert_eq!(status(&e), [(false, false, false), (true, true, false)]);
+        e.set_sustain(2, false);
+        e.note_off_channel(2, 60, Some(2));
+        assert_eq!(status(&e), [(false, false, true), (false, true, false)]);
+        e.set_sostenuto(2, false);
+        assert_eq!(status(&e), [(false, false, true), (false, false, true)]);
+        e.set_sostenuto(2, true);
+        e.set_sustain(2, true);
+        e.reset();
+        e.note_on_channel(2, 60, 100.0 / 128.0, Some(3));
+        run(&mut e, 512);
+        e.note_off_channel(2, 60, Some(3));
+        assert_eq!(status(&e), [(false, false, true)]);
+    }
+
+    #[test]
+    fn channel_volume_and_expression_use_the_banks_modulators() {
+        for mode in [Mode::Classic, Mode::Modern] {
+            let mut e = engine(&[16384; 8000], 44100, &[(g::ATTENUATION as u16, 100)], mode);
+            let patch = Arc::get_mut(e.patch.as_mut().unwrap()).unwrap();
+            let font = Arc::get_mut(&mut patch.font).unwrap();
+            font.instruments[0].zones[0].mods.push(Modulator {
+                src: 0x058b, dest: g::ATTENUATION as u16, amount: 250, amt_src: 0, transform: 0,
+            });
+            font.instruments[0].zones[0].mods.push(Modulator {
+                src: 0x0587, dest: g::ATTENUATION as u16, amount: 300, amt_src: 0, transform: 0,
+            });
+            e.set_channel_level(2, 11, 0.5);
+            e.note_on_channel(2, 60, 100.0 / 128.0, Some(1));
+            e.note_on_channel(5, 60, 100.0 / 128.0, Some(2));
+            let gains = |e: &Engine| [e.voices[0].gain, e.voices[1].gain];
+            let expected = e.voices[0].base_gain * f64::from(mode.attenuation_gain((100.0 + 250.0 * concave(0.5)) as f32));
+            let full = e.voices[0].base_gain * f64::from(mode.attenuation_gain(100.0));
+            assert_eq!(gains(&e), [expected, full]);
+            e.set_channel_level(5, 11, 0.5);
+            assert_eq!(gains(&e), [expected, expected]);
+            e.set_channel_level(2, 11, 1.0);
+            assert_eq!(gains(&e), [full, expected]);
+            e.set_channel_level(5, 7, 0.5);
+            let combined = e.voices[0].base_gain * f64::from(mode.attenuation_gain((100.0 + 550.0 * concave(0.5)) as f32));
+            assert_eq!(gains(&e), [full, combined]);
+        }
+    }
+
+    #[test]
+    fn midi_pan_modulates_its_channel_and_keeps_the_note_offset() {
+        for mode in [Mode::Classic, Mode::Modern] {
+            let mut e = engine(&[16384; 8000], 44100, &[(g::PAN as u16, 100)], mode);
+            let patch = Arc::get_mut(e.patch.as_mut().unwrap()).unwrap();
+            let font = Arc::get_mut(&mut patch.font).unwrap();
+            font.instruments[0].zones[0].mods.push(Modulator {
+                src: 0x028a, dest: g::PAN as u16, amount: 400, amt_src: 0, transform: 0,
+            });
+            e.set_channel_level(2, 10, 0.0);
+            e.note_on_channel(2, 60, 100.0 / 128.0, Some(1));
+            e.note_on_channel(5, 60, 100.0 / 128.0, Some(2));
+            e.set_note_pan(2, 60, Some(1), 0.25);
+            let gains = |p| {
+                let (l, r) = mode.pan_gains(p);
+                (f64::from(l), f64::from(r))
+            };
+            assert_eq!(e.voices[0].pan, gains(-175.0));
+            e.set_channel_level(2, 10, 64.0 / 127.0);
+            assert_eq!(e.voices[0].pan, gains(225.0));
+            assert_eq!(e.voices[1].pan, gains(100.0));
+        }
+    }
+
+    #[test]
+    fn note_pan_offsets_the_zone_only_for_matching_addresses() {
+        for mode in [Mode::Classic, Mode::Modern] {
+            let mut e = engine(&[16384; 8000], 44100, &[(g::PAN as u16, 150)], mode);
+            for (channel, id) in [(2, 1), (2, 2), (5, 3), (PREVIEW_CHANNEL, 4)] {
+                e.note_on_channel(channel, 60, 100.0 / 128.0, Some(id));
+            }
+            let gains = |pan| {
+                let (l, r) = mode.pan_gains(pan);
+                (f64::from(l), f64::from(r))
+            };
+            let actual = |e: &Engine| e.voices.iter().map(|v| v.pan).collect::<Vec<_>>();
+            let zone = gains(150.0);
+            e.set_note_pan(2, 60, Some(1), -0.3);
+            assert_eq!(actual(&e), [gains(0.0), zone, zone, zone]);
+            e.set_note_pan(5, 60, Some(1), 1.0);
+            e.set_note_pan(2, 61, Some(1), 1.0);
+            assert_eq!(actual(&e), [gains(0.0), zone, zone, zone]);
+            e.set_note_pan(2, u8::MAX, None, 0.5);
+            assert_eq!(actual(&e), [gains(400.0), gains(400.0), zone, zone]);
+            e.set_note_pan(u8::MAX, u8::MAX, None, 0.0);
+            assert_eq!(actual(&e), [zone; 4]);
+        }
     }
 
     /// The release falls 96 dB per release time.

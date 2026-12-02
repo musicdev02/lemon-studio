@@ -1,5 +1,6 @@
 // Copyright (C) 2026 ItsAlphaNeon
 // Copyright (C) 2026 thacer13
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -260,6 +261,7 @@ mod tests {
         pending: Vec<(u32, u32, f64)>,
         /// Takes one value per tick (`tick_params`).
         ticks: bool,
+        range: Option<(f64, f64)>,
     }
 
     impl Probe {
@@ -285,6 +287,9 @@ mod tests {
         fn tick_params(&self) -> bool {
             self.ticks
         }
+        fn param_range(&self, index: usize) -> Option<(f64, f64)> {
+            if index == 0 { self.range } else { None }
+        }
     }
 
     impl HostedEffect for Probe {
@@ -299,7 +304,7 @@ mod tests {
         }
         fn param_range_fx(&self, index: usize) -> Option<(f64, f64)> {
             // Parameter 0 in a whole range, as FL's own plugins state theirs; the others 0..1.
-            Some(if index == 0 { (-64.0, 64.0) } else { (0.0, 1.0) })
+            Some(if index == 0 { self.range.unwrap_or((-64.0, 64.0)) } else { (0.0, 1.0) })
         }
     }
 
@@ -325,6 +330,46 @@ mod tests {
         run(&mut e, 48000, 1000);
         // 96 ticks at 120 BPM, PPQ 96: one beat, 24000 frames.
         assert_eq!(probe.lock().unwrap().seen, vec![(0, 0, 0.75), (24000, 0, 0.0), (24000, 5, 0.25)]);
+    }
+
+    #[test]
+    fn pattern_points_follow_a_host_whose_lock_was_held_at_attach() {
+        use os_model::{target, ControlPoint, Pattern};
+
+        let mut observed = Vec::new();
+        for slot in [false, true] {
+            let kind = if slot { target::slot_param(1, 3, 0) } else { target::channel_param(0, 0) };
+            let mut p = project(0);
+            p.automations.clear();
+            p.arrangements.clear();
+            let controls = [(0, 32), (96, 64)].into_iter()
+                .map(|(position, value)| ControlPoint { id: os_model::Id::NONE, position, kind, value })
+                .collect();
+            p.patterns = vec![Pattern { number: 1, controls, ..Pattern::default() }];
+            let attach = |e: &mut Engine, probe: Arc<Mutex<Probe>>| {
+                if slot {
+                    e.set_effect(1, 3, probe);
+                } else {
+                    e.set_instrument(0, probe);
+                }
+            };
+            for replacing in [false, true] {
+                let mut e = Engine::new(&p, &mut SampleLibrary::new(None), 48000, PlayMode::Pattern(1));
+                let previous = Arc::new(Mutex::new(Probe { range: Some((-64.0, 64.0)), ..Probe::default() }));
+                if replacing {
+                    attach(&mut e, previous.clone());
+                }
+                let next = Arc::new(Mutex::new(Probe { ticks: slot, range: Some((0.0, 128.0)), ..Probe::default() }));
+                let held = next.lock().unwrap();
+                attach(&mut e, next.clone());
+                drop(held);
+                run(&mut e, 48000, 1000);
+                assert!(previous.lock().unwrap().seen.is_empty());
+                observed.push((slot, replacing, next.lock().unwrap().seen.clone()));
+            }
+        }
+        let expected = [(0, 0, 0.25), (24000, 0, 0.5)];
+        assert!(observed.iter().all(|(_, _, events)| *events == expected), "{observed:?}");
     }
 
     fn channel(index: u16, kind: ChannelKind) -> Channel {

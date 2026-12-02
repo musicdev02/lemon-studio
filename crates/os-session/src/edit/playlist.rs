@@ -12,7 +12,7 @@
 
 use crate::icon::ICONS;
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use os_model::{
@@ -449,6 +449,21 @@ pub(crate) fn natural_audio_rate(s: &crate::session::Session, channel: &os_model
     channel.sound.stretch_time().is_none() && (audio_speed(s, ClipSource::Channel(channel.index)) - 1.0).abs() < 1e-9
 }
 
+/// Sample effects that preserve an audio interval under reversal. Whole-file gain, DC removal, peak
+/// normalization and per-sample polarity, clipping, and swap commute with reversal.
+pub fn reversible_sample_fx(mut fx: os_model::SampleFx) -> bool {
+    let defaults = os_model::SampleFx::default();
+    fx.flags &= !(os_model::SampleFx::REVERSE | os_model::SampleFx::CLIP | os_model::SampleFx::SWAP);
+    fx.boost = 0;
+    fx.polarity = false;
+    fx.normalize = false;
+    fx.remove_dc = false;
+    fx.loop_follows_reverse = false;
+    fx.ring_freq = defaults.ring_freq;
+    fx.reverb_type = defaults.reverb_type;
+    fx == defaults
+}
+
 /// Source units per clip tick. A measured placement uses the duration of its sample or explicit source window.
 pub fn clip_to_src(s: &crate::session::Session, c: &Clip, ticks: f64) -> f64 {
     if let (Some(length), ClipSource::Channel(ch)) = (c.timeline_length, c.source)
@@ -552,7 +567,6 @@ pub fn regroup_copies(s: &mut crate::session::Session, from: usize) {
     let mut map: HashMap<u16, u16> = HashMap::new();
     for c in arr.clips.iter_mut().skip(from) {
         c.id = os_model::Id::NONE;
-        c.recording = None;
         let g = c.group();
         if g != 0 {
             let n = *map.entry(g).or_insert_with(|| {
@@ -561,6 +575,40 @@ pub fn regroup_copies(s: &mut crate::session::Session, from: usize) {
                 n
             });
             c.set_group(n);
+        }
+    }
+    regroup_take_copies(s, from, false);
+}
+
+/// Copy take groups to fresh project-wide group IDs, keeping the original lane numbers and mute states. Isolated
+/// lanes copied by a Playlist gesture are ordinary audio clips. Merging in an arrangement keeps its entire take state.
+pub fn regroup_take_copies(s: &mut crate::session::Session, from: usize, keep_single_lane: bool) {
+    let Some(copies) = clips(s).get(from..) else { return };
+    let mut single_lanes = HashMap::new();
+    for take in copies.iter().filter_map(|clip| clip.recording) {
+        single_lanes.entry(take.group)
+            .and_modify(|lane| {
+                if *lane != Some(take.lane) {
+                    *lane = None;
+                }
+            })
+            .or_insert(Some(take.lane));
+    }
+    if single_lanes.is_empty() {
+        return;
+    }
+    let used: std::collections::HashSet<_> = s.project.arrangements.iter().flat_map(|a| &a.clips)
+        .filter_map(|clip| clip.recording.map(|take| take.group)).collect();
+    let mut fresh = (1..).filter(|group| !used.contains(group));
+    let mut groups = HashMap::new();
+    for clip in arr_mut(s).clips.iter_mut().skip(from) {
+        if let Some(mut take) = clip.recording {
+            clip.recording = if keep_single_lane || single_lanes[&take.group].is_none() {
+                take.group = *groups.entry(take.group).or_insert_with(|| fresh.next().expect("available take group"));
+                Some(take)
+            } else {
+                None
+            };
         }
     }
 }
@@ -588,36 +636,54 @@ pub fn clone_clips(s: &mut crate::session::Session, orig: &[(usize, Clip)]) -> V
     clips(s).iter().enumerate().skip(first).map(|(i, c)| (i, *c)).collect()
 }
 
+/// The pieces between consecutive boundaries, which include the clip's start and end. Each piece uses the
+/// original source window so additional cuts cannot move the boundaries of a clocked recording.
+pub fn slice_pieces<'a>(s: &'a crate::session::Session, c: Clip, boundaries: &'a [u32]) -> impl Iterator<Item = Clip> + 'a {
+    let audio = source_kind(s, c.source) == PickKind::Audio;
+    let measured = audio && c.timeline_length == Some(c.length);
+    let timing = match c.source {
+        ClipSource::Channel(channel) if measured => crate::track_rec::take_timing(s, channel),
+        _ => None,
+    };
+    let (w0, w1) = window(s, &c);
+    let offset = move |tick| w0 + clip_to_src(s, &c, f64::from(tick - c.position));
+    boundaries.windows(2).map(move |pair| {
+        let (start, end) = (pair[0], pair[1]);
+        let mut piece = if measured {
+            crate::track_rec::take_piece(s, c, start, end, timing.as_deref())
+        } else {
+            let a = offset(start);
+            let b = if end == c.end() { w1.max(a) } else { offset(end) };
+            let mut part = Clip { position: start, length: end - start, window: Some((a, b)), timeline_length: None, ..c };
+            if audio {
+                if start != c.position {
+                    part.set_fade_in(None);
+                }
+                if end != c.end() {
+                    part.set_fade_out(None);
+                }
+            }
+            part
+        };
+        if start != c.position {
+            piece.id = os_model::Id::NONE;
+            piece.set_id(0);
+        }
+        piece
+    })
+}
+
 /// Split clip `i` at `tick` (inside it); the right part keeps the content in place. Returns the new clip's index.
 pub fn split(s: &mut crate::session::Session, i: usize, tick: u32) -> Option<usize> {
     let c = *clips(s).get(i)?;
     if tick <= c.position || tick >= c.end() {
         return None;
     }
-    let audio = source_kind(s, c.source) == PickKind::Audio;
-    let (left, mut right) = if let ClipSource::Channel(channel) = c.source
-        && audio && c.timeline_length == Some(c.length)
-    {
-        let timing = crate::track_rec::take_timing(s, channel);
-        (
-            crate::track_rec::take_piece(s, c, c.position, tick, timing.as_ref()),
-            crate::track_rec::take_piece(s, c, tick, c.end(), timing.as_ref()),
-        )
-    } else {
-        let (w0, w1) = window(s, &c);
-        let left_len = tick - c.position;
-        let cut = w0 + clip_to_src(s, &c, f64::from(left_len));
-        let mut left = Clip { length: left_len, window: Some((w0, cut)), timeline_length: None, ..c };
-        let mut right = Clip { position: tick, length: c.end() - tick, window: Some((cut, w1.max(cut))), timeline_length: None, ..c };
-        // The fades belong to the original outside edges, as with the grid Chop edit.
-        if audio {
-            left.set_fade_out(None);
-            right.set_fade_in(None);
-        }
-        (left, right)
+    let (left, right) = {
+        let boundaries = [c.position, tick, c.end()];
+        let mut parts = slice_pieces(s, c, &boundaries);
+        (parts.next()?, parts.next()?)
     };
-    right.id = os_model::Id::NONE;
-    right.set_id(0);
     let a = arr_mut(s);
     a.clips[i] = left;
     a.clips.push(right);
@@ -634,6 +700,15 @@ pub fn slice(s: &mut crate::session::Session, tick: u32, t0: u16, t1: u16) -> us
 
 /// Move the content of a clip by `dt` ticks inside it (Slip tool).
 pub fn slip(s: &mut crate::session::Session, i: usize, orig: &Clip, dt: i64) {
+    if dt != 0 && orig.timeline_length == Some(orig.length)
+        && let Some(window) = crate::track_rec::slip_take_window(s, orig, -(dt as f64))
+        && let Some(clip) = arr_mut(s).clips.get_mut(i)
+    {
+        clip.window = Some(window);
+        clip.timeline_length = orig.timeline_length;
+        s.dirty = true;
+        return;
+    }
     let (w0, w1) = window(s, orig);
     let d = clip_to_src(s, orig, -dt as f64);
     let (mut a, mut b) = (w0 + d, w1 + d);
@@ -648,8 +723,43 @@ pub fn slip(s: &mut crate::session::Session, i: usize, orig: &Clip, dt: i64) {
     s.dirty = true;
 }
 
+/// An inward trim of a capture with a stored clock keeps its measured span and exact source boundaries.
+fn trim_measured(s: &mut crate::session::Session, i: usize, orig: &Clip, pos: u32, len: u32) -> bool {
+    let ClipSource::Channel(channel) = orig.source else { return false };
+    if orig.timeline_length != Some(orig.length) || source_kind(s, orig.source) != PickKind::Audio {
+        return false;
+    }
+    let Some(timing) = crate::track_rec::take_timing(s, channel) else { return false };
+    let span = crate::track_rec::take_window(s, orig, pos, pos + len, Some(&timing));
+    let Some(clip) = arr_mut(s).clips.get_mut(i) else { return false };
+    (clip.position, clip.length, clip.timeline_length, clip.window) = (pos, len, Some(len), Some(span));
+    s.dirty = true;
+    true
+}
+
+/// Restore a trimmed edge using its original clock. The opposite source edge stays anchored.
+fn extend_measured(s: &mut crate::session::Session, i: usize, orig: &Clip, delta: i64) -> bool {
+    if orig.timeline_length != Some(orig.length) || source_kind(s, orig.source) != PickKind::Audio {
+        return false;
+    }
+    let Some((applied, span)) = crate::track_rec::extend_take_window(s, orig, delta) else { return false };
+    let Some(clip) = arr_mut(s).clips.get_mut(i) else { return false };
+    clip.position = (i64::from(orig.position) + applied.min(0)) as u32;
+    clip.length = orig.length + applied.unsigned_abs() as u32;
+    clip.timeline_length = Some(clip.length);
+    clip.window = if applied == 0 { orig.window } else { Some(span) };
+    s.dirty = true;
+    true
+}
+
 /// Resize from the right: the window end follows the length.
 pub fn resize_right(s: &mut crate::session::Session, i: usize, orig: &Clip, len: u32) {
+    if len.max(1) < orig.length && trim_measured(s, i, orig, orig.position, len.max(1)) {
+        return;
+    }
+    if len > orig.length && extend_measured(s, i, orig, i64::from(len - orig.length)) {
+        return;
+    }
     let (w0, _) = window(s, orig);
     let end = w0 + clip_to_src(s, orig, f64::from(len));
     // An audio clip without trims plays its whole sample (`fit_audio`), and an uncut pattern clip its whole pattern
@@ -673,10 +783,16 @@ pub fn resize_right(s: &mut crate::session::Session, i: usize, orig: &Clip, len:
 
 /// Resize from the left (trim start): the content stays in place (§2a).
 pub fn resize_left(s: &mut crate::session::Session, i: usize, orig: &Clip, dt: i64) {
+    if dt < 0 && extend_measured(s, i, orig, dt.max(-i64::from(orig.position))) {
+        return;
+    }
     let (w0, w1) = window(s, orig);
     // The window start may not go below the source start.
     let min_dt = -(w0 / clip_to_src(s, orig, 1.0)).floor() as i64;
     let dt = dt.max(min_dt).max(-i64::from(orig.position)).min(i64::from(orig.length) - 1);
+    if dt > 0 && trim_measured(s, i, orig, orig.position + dt as u32, orig.length - dt as u32) {
+        return;
+    }
     let d = clip_to_src(s, orig, dt as f64);
     if let Some(c) = arr_mut(s).clips.get_mut(i) {
         c.position = (i64::from(orig.position) + dt) as u32;
@@ -767,6 +883,20 @@ pub fn add_point(s: &mut crate::session::Session, ch: u16, beat: f64, value: f64
     a.points.insert(i, AutoPoint { id: os_model::Id::NONE, beat: beat.max(0.0), value: value.clamp(0.0, 1.0), tension, mode, flag });
     s.dirty = true;
     Some(i)
+}
+
+/// Insert at the sampled envelope level. A Single curve remains the same exponential on both sides:
+/// its exponent is proportional to the tension, so each part takes its fraction of the original tension.
+pub fn split_point(s: &mut crate::session::Session, ch: u16, beat: f64, value: f64) {
+    let Some(i) = add_point(s, ch, beat, value) else { return };
+    let Some(a) = s.project.get_mut().automation_mut(ch) else { return };
+    if i > 0 && let Some(end) = a.points.get(i + 1).copied() && end.mode == AutoMode::Single {
+        let start = a.points[i - 1].beat;
+        let fraction = (beat - start) / (end.beat - start);
+        let tension = f64::from(end.tension);
+        a.points[i].tension = (tension * fraction) as f32;
+        a.points[i + 1].tension = (tension * (1.0 - fraction)) as f32;
+    }
 }
 
 /// Move point `i` to (beat, value), kept between its neighbours; the first point stays at beat 0.
@@ -969,7 +1099,7 @@ impl Samples {
                     (lo, hi)
                 })
                 .collect();
-            Rc::new(Wave { rate: s.rate, frames: s.frames(), per, peaks })
+            Rc::new(Wave::new(s.rate, s.frames(), per, peaks))
         });
         self.waves.borrow_mut().insert(path.to_string(), w.clone());
         w
@@ -1012,9 +1142,22 @@ pub struct Wave {
     pub frames: usize,
     pub per: usize,
     pub peaks: Vec<(f32, f32)>,
+    timing: OnceCell<Option<Rc<crate::capture::TakeTiming>>>,
 }
 
 impl Wave {
+    pub fn new(rate: u32, frames: usize, per: usize, peaks: Vec<(f32, f32)>) -> Self {
+        Self { rate, frames, per, peaks, timing: OnceCell::new() }
+    }
+
+    pub(crate) fn take_timing(&self, settings: &crate::settings_file::SettingsStore, path: &str) -> Option<Rc<crate::capture::TakeTiming>> {
+        // A waveform reload after a media replacement also discards this file's timing map.
+        self.timing.get_or_init(|| {
+            let file = crate::plugins::resolve_sample(settings, path);
+            crate::capture::TakeTiming::read(std::path::Path::new(&file), self.rate, self.frames).map(Rc::new)
+        }).clone()
+    }
+
     pub fn secs(&self) -> f64 {
         self.frames as f64 / f64::from(self.rate.max(1))
     }

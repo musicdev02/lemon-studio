@@ -23,8 +23,8 @@ use vst3_sys::base::{
 };
 use vst3_sys::utils::SharedVstPtr;
 use vst3_sys::vst::{
-    BusDirection, BusInfo, IAttributeList, IAudioProcessor, IComponent, IComponentHandler, IConnectionPoint, IContextMenu, IContextMenuTarget, IEditController,
-    IHostApplication, IMessage, IParamValueQueue, IParameterChanges, IoMode, MediaType, ParameterInfo, ProcessData, ProcessSetup, RoutingInfo,
+    BusDirection, BusInfo, Event, IAttributeList, IAudioProcessor, IComponent, IComponentHandler, IConnectionPoint, IContextMenu, IContextMenuTarget, IEditController, IEventList, IMidiMapping,
+    IHostApplication, IMessage, IParamValueQueue, IParameterChanges, IoMode, MediaType, ParameterInfo, ProcessData, ProcessModes, ProcessSetup, RoutingInfo,
     SpeakerArrangement, TChar,
 };
 use vst3_sys::{c_void, ComInterface, VstPtr, IID, VST3};
@@ -53,6 +53,16 @@ pub struct Probe {
     pub extra: AtomicBool,
     pub aux_output: AtomicBool,
     pub aux_inputs: AtomicBool,
+    /// Exposes a note output that sends events only after the host activates it.
+    pub event_output: AtomicBool,
+    pub transport_gate: AtomicBool,
+    pub reject_process: AtomicBool,
+    /// Assigns CC 74 to Gain on this one-based MIDI channel. Zero disables the map.
+    pub midi_channel: AtomicU32,
+    pub refuse_offline: AtomicBool,
+    pub edit_during_restore: AtomicBool,
+    /// The processor received these process modes and frame counts (zero for a parameter flush).
+    pub process_modes: Mutex<Vec<(i32, i32)>>,
     /// Gain points the processor received (offset, value), in order.
     pub gain_points: Mutex<Vec<(i32, f64)>>,
     /// The controller object, for simulating edits in its editor.
@@ -221,12 +231,13 @@ pub struct Component {
     peer: RefCell<Option<VstPtr<dyn IConnectionPoint>>>,
     /// Normalized gain: 0.5 = 0 dB, output = input * 2 * gain.
     gain: Cell<f64>,
+    event_output_active: Cell<bool>,
     _live: Live,
 }
 
 impl Component {
     fn new(probe: &Arc<Probe>) -> Box<Component> {
-        Component::allocate(probe.clone(), RefCell::new(None), RefCell::new(None), Cell::new(0.5), Live::new(probe))
+        Component::allocate(probe.clone(), RefCell::new(None), RefCell::new(None), Cell::new(0.5), Cell::new(false), Live::new(probe))
     }
 
     /// Tells the controller something through a message the host creates.
@@ -277,6 +288,7 @@ impl IComponent for Component {
             (0, 0) if self.probe.aux_inputs.load(Ordering::Acquire) => 4,
             (0, 1) => 1 + i32::from(self.probe.aux_output.load(Ordering::Acquire)),
             (0, _) => 1,
+            (1, 0 | 1) => i32::from(self.probe.event_output.load(Ordering::Acquire)),
             _ => 0,
         }
     }
@@ -286,8 +298,15 @@ impl IComponent for Component {
             return kInvalidArgument;
         }
         let info = unsafe { &mut *info };
-        info.media_type = 0;
+        info.media_type = type_;
         info.direction = dir;
+        if type_ == 1 {
+            info.channel_count = 16;
+            copy_w(&mut info.name, if dir == 0 { "Note Input" } else { "Note Output" });
+            info.bus_type = 0;
+            info.flags = 0;
+            return kResultOk;
+        }
         info.channel_count = if dir == 0 && index == 3 { 1 } else { 2 };
         let name = match (dir, index) {
             (0, 0) => "In",
@@ -309,6 +328,9 @@ impl IComponent for Component {
 
     unsafe fn activate_bus(&self, type_: MediaType, dir: BusDirection, index: i32, state: TBool) -> tresult {
         self.probe.log(format!("comp.activate_bus {type_} {dir} {index} {state}"));
+        if (type_, dir, index) == (1, 1, 0) {
+            self.event_output_active.set(state != 0);
+        }
         if type_ == 0 && dir == 0 && index == 2 { kResultFalse } else { kResultOk }
     }
 
@@ -362,6 +384,10 @@ impl IAudioProcessor for Component {
     unsafe fn setup_processing(&self, setup: *const ProcessSetup) -> tresult {
         let s = unsafe { &*setup };
         self.probe.log(format!("comp.setup_processing {} {} {}", s.sample_rate, s.max_samples_per_block, s.symbolic_sample_size));
+        self.probe.log(format!("comp.process_mode {}", s.process_mode));
+        if s.process_mode == ProcessModes::kOffline as i32 && self.probe.refuse_offline.load(Ordering::Acquire) {
+            return kResultFalse;
+        }
         kResultOk
     }
 
@@ -372,6 +398,19 @@ impl IAudioProcessor for Component {
 
     unsafe fn process(&self, data: *mut ProcessData) -> tresult {
         let d = unsafe { &mut *data };
+        if self.event_output_active.get() {
+            unsafe {
+                if let (Some(input), Some(output)) = (d.input_events.upgrade(), d.output_events.upgrade()) {
+                    for index in 0..input.get_event_count() {
+                        let mut event: Event = std::mem::zeroed();
+                        if input.get_event(index, &mut event) == kResultOk {
+                            output.add_event(&mut event);
+                        }
+                    }
+                }
+            }
+        }
+        self.probe.process_modes.lock().unwrap().push((d.process_mode, d.num_samples));
         if !d.context.is_null() {
             let c = unsafe { &*d.context };
             let e = (c.state, c.tempo, c.project_time_music, c.project_time_samples, c.bar_position_music, c.cycle_end_music);
@@ -394,9 +433,13 @@ impl IAudioProcessor for Component {
         }
         self.probe.gain_points.lock().unwrap().extend_from_slice(&points);
         let n = d.num_samples.max(0) as usize;
+        let rejected = (n == 0 || n == 17) && self.probe.reject_process.load(Ordering::Acquire);
         let mut peak = 0f32;
         let mut g = self.gain.get();
         if n > 0 && d.num_inputs > 0 && d.num_outputs > 0 {
+            let mode_gain = if d.process_mode == ProcessModes::kOffline as i32 { 0.5 } else { 1.0 };
+            let before_beat = !d.context.is_null() && unsafe { (*d.context).project_time_music } < 1.0;
+            let transport_gain = if before_beat && self.probe.transport_gate.load(Ordering::Acquire) { 0.0 } else { 1.0 };
             unsafe {
                 let (ib, ob) = (&*d.inputs, &*d.outputs);
                 for c in 0..2 {
@@ -408,7 +451,7 @@ impl IAudioProcessor for Component {
                             gc = points[p].1;
                             p += 1;
                         }
-                        o[s] = i[s] * 2.0 * gc as f32;
+                        o[s] = i[s] * 2.0 * gc as f32 * mode_gain * transport_gain;
                         peak = peak.max(o[s].abs());
                     }
                     if d.num_inputs == 4 {
@@ -431,21 +474,30 @@ impl IAudioProcessor for Component {
                 std::slice::from_raw_parts_mut(*aux.add(1), n).fill(-0.5);
             }
         }
-        if let Some(&(_, v)) = points.last() {
-            g = v;
+        if rejected && n > 0 && d.num_outputs > 0 {
+            unsafe {
+                let main = (*d.outputs).buffers as *mut *mut f32;
+                std::slice::from_raw_parts_mut(*main, n).fill(0.9375);
+                std::slice::from_raw_parts_mut(*main.add(1), n).fill(-0.9375);
+            }
         }
-        self.gain.set(g);
-        if n > 0 {
+        if !rejected {
+            if let Some(&(_, v)) = points.last() {
+                g = v;
+            }
+            self.gain.set(g);
+        }
+        if n > 0 || rejected {
             unsafe {
                 if let Some(out) = d.output_param_changes.upgrade() {
                     let mut index = 0;
                     if let Some(q) = out.add_parameter_data(&PEAK, &mut index).upgrade() {
-                        q.add_point(0, f64::from(peak.min(1.0)), &mut index);
+                        q.add_point(0, if rejected { 0.99 } else { f64::from(peak.min(1.0)) }, &mut index);
                     }
                 }
             }
         }
-        kResultOk
+        if rejected { kResultFalse } else { kResultOk }
     }
 
     unsafe fn get_tail_samples(&self) -> u32 {
@@ -473,7 +525,7 @@ impl IConnectionPoint for Component {
 
 // ---- edit controller ----
 
-#[VST3(implements(IEditController, IConnectionPoint))]
+#[VST3(implements(IEditController, IConnectionPoint, IMidiMapping))]
 pub struct Controller {
     probe: Arc<Probe>,
     handler: RefCell<Option<VstPtr<dyn IComponentHandler>>>,
@@ -567,12 +619,27 @@ impl IPluginBase for Controller {
     }
 }
 
+impl IMidiMapping for Controller {
+    unsafe fn get_midi_controller_assignment(&self, bus: i32, channel: i16, cc: i16, id: *mut u32) -> tresult {
+        if bus != 0 || cc != 74 || u32::try_from(i32::from(channel) + 1).ok() != Some(self.probe.midi_channel.load(Ordering::Acquire))
+            || id.is_null()
+        {
+            return kResultFalse;
+        }
+        unsafe { *id = GAIN };
+        kResultOk
+    }
+}
+
 impl IEditController for Controller {
     unsafe fn set_component_state(&self, state: SharedVstPtr<dyn IBStream>) -> tresult {
         match unsafe { read_f64(&state) } {
             Some(g) => {
                 self.values.borrow_mut()[0] = g;
                 self.probe.log(format!("ctrl.set_component_state {g}"));
+                if self.probe.edit_during_restore.load(Ordering::Acquire) {
+                    self.user_edit(GAIN, 0.625);
+                }
                 kResultOk
             }
             None => kResultFalse,

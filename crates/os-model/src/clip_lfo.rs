@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -54,6 +55,10 @@ impl ClipLfo {
 
     pub fn adds(&self) -> bool {
         self.mode == 1
+    }
+
+    fn amount_in(&self, range: f32) -> f32 {
+        self.amount as f32 * (1.0f32 / 128.0) * range
     }
 
     /// Cycles per beat at stored `speed`: `(10001^(speed / 65536) - 1) / 625`.
@@ -180,11 +185,19 @@ impl ClipOut {
             let wave = Wave::new(lfo);
             // The middle of the rising part, where the wave passes 0 going up, plus the phase offset.
             let start = wave.rise + (wave.end - wave.rise).div_euclid(2) + 1 + i64::from(lfo.phase);
-            let amount = lfo.amount as f32 * (1.0f32 / 128.0) * range;
+            let amount = lfo.amount_in(range);
             let envelope = if lfo.envelope.is_empty() { ClipLfo::default().envelope } else { lfo.envelope.clone() };
             Running { wave, step: phase_step(lfo.speed, ppq), start: start as u32, adds: lfo.adds(), amount, envelope }
         });
         ClipOut { min, range, lfo }
+    }
+
+    /// Edit the range while the clip is playing, keeping its LFO waveform, phase and envelope.
+    pub fn set_range(&mut self, settings: &ClipLfo, pan: f64, volume: f64) {
+        (self.min, self.range) = range(pan, volume);
+        if let Some(lfo) = &mut self.lfo {
+            lfo.amount = settings.amount_in(self.range);
+        }
     }
 
     pub fn has_lfo(&self) -> bool {
@@ -272,6 +285,14 @@ pub fn envelope_point(beat: f64, value: f64) -> AutoPoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editing_a_flat_range_rescales_the_running_lfo() {
+        let lfo = ClipLfo { switch: -1, amount: -89, ..ClipLfo::default() };
+        let mut live = ClipOut::new(&lfo, 0.0, 0.5, 96);
+        live.set_range(&lfo, 0.5, 0.25);
+        assert_eq!(live, ClipOut::new(&lfo, 0.5, 0.25, 96));
+    }
 
     fn on() -> ClipLfo {
         ClipLfo { switch: -1, ..ClipLfo::default() }

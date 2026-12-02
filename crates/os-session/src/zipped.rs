@@ -301,6 +301,8 @@ impl Pack {
     /// The archived model uses paths relative to itself; the normal project keeps its original paths. Reserve the
     /// names of missing sources so opening the archive cannot replace a missing source with a packaged namesake.
     pub fn gather(&mut self, st: &crate::settings_file::SettingsStore, p: &mut os_model::Project) -> Result<(), &'static str> {
+        use os_model::DataFolder;
+
         let mut available = Vec::new();
         let mut latin1 = HashSet::new();
         for ch in &mut p.channels {
@@ -348,6 +350,13 @@ impl Pack {
         }
         for ch in &mut p.channels {
             crate::project_files::visit_media(ch, |stored, _| paths.get(stored).cloned())?;
+        }
+        // The extracted copy belongs to its own data folder. Drop the source machine's stored directory.
+        if let Some(folder) = &mut p.data_folder
+            && matches!(folder.choice, DataFolder::RELATIVE | DataFolder::SPECIFIED)
+        {
+            folder.choice = DataFolder::RELATIVE;
+            folder.folder.clear();
         }
         Ok(())
     }
@@ -439,6 +448,74 @@ mod tests {
     fn names(zip: &Path) -> Vec<String> {
         let mut a = zip::ZipArchive::new(File::open(zip).unwrap()).unwrap();
         (0..a.len()).map(|i| a.by_index(i).unwrap().name().unwrap().to_string()).collect()
+    }
+
+    #[test]
+    fn archived_project_keeps_its_audio_and_backups_in_the_extraction_folder() {
+        use crate::project_io::{self, Kept, WriteKind};
+        use os_model::DataFolder;
+
+        let d = temp("portable-data");
+        let data = d.join("Source data");
+        std::fs::create_dir(&data).unwrap();
+        let source = data.join("Take.wav");
+        os_engine::wav::write_f32_stereo(&mut File::create(&source).unwrap(), 44100, &[0.25; 512]).unwrap();
+        let source_audio = std::fs::read(&source).unwrap();
+        let original = d.join("Source.lemon");
+        let fresh = || crate::session::Session::new(crate::projects::test_project(),
+            crate::transport::Transport::new(None), crate::settings_file::SettingsStore::memory());
+        let mut session = fresh();
+        session.project.get_mut().data_folder = Some(DataFolder {
+            choice: DataFolder::SPECIFIED, folder: data.to_str().unwrap().into(),
+        });
+        session.project.get_mut().channels[0].sample_path = Some(source.to_str().unwrap().into());
+        assert!(project_io::save(&mut session, &original).0.is_ok());
+        let original_first = std::fs::read(&original).unwrap();
+        session.project.get_mut().info.title = Some("Source edit".into());
+        assert!(project_io::save(&mut session, &original).0.is_ok());
+        let original_bytes = std::fs::read(&original).unwrap();
+        let source_backups = data.join(crate::data_folder::BACKUP_DIR);
+        let source_history = crate::backup::project_folder(&source_backups, &original);
+        let overwritten = std::fs::read_dir(&source_history).unwrap().next().unwrap().unwrap().path();
+        assert_eq!(std::fs::read(&overwritten).unwrap(), original_first);
+
+        let kept = Kept::of(&session);
+        let before = session.project.clone();
+        let settings = session.settings.clone();
+        let archive = d.join("archived.lemon");
+        let mut pack = Pack { project: "Song.lemon".into(), ..Default::default() };
+        let mut gathered = Ok(());
+        assert!(project_io::write_in(&mut session, &archive, before, Vec::new(), WriteKind::Archive,
+            &mut |p| gathered = pack.gather(&settings, p)).0.is_ok());
+        gathered.unwrap();
+        kept.put(&mut session);
+        let zip = d.join("Portable.zip");
+        let (done, total) = (AtomicU64::new(0), AtomicU64::new(0));
+        write_zip(&zip, &std::fs::read(&archive).unwrap(), &pack, &done, &total).unwrap();
+        let opened = unzip(&zip, None, &done, &total).unwrap();
+        let mut reopened = fresh();
+        project_io::open_headless(&mut reopened, &opened).unwrap();
+        let path = reopened.project.channels[0].sample_path.as_deref().unwrap();
+        let resolved = PathBuf::from(crate::plugins::resolve_sample(&settings, path));
+        assert_eq!(resolved, opened.with_file_name("Take.wav"));
+        assert_eq!(os_engine::sample::load_shared(&resolved).unwrap().left[0], 0.25);
+
+        let portable_previous = std::fs::read(&opened).unwrap();
+        reopened.project.get_mut().info.title = Some("Portable edit".into());
+        assert!(project_io::save(&mut reopened, &opened).0.is_ok());
+        let portable_history = crate::backup::project_folder(&opened.with_file_name(crate::data_folder::BACKUP_DIR), &opened);
+        let misplaced = crate::backup::project_folder(&source_backups, &opened);
+        assert!(!misplaced.exists(), "the portable project wrote backups into {}", source_backups.display());
+        let portable_backup = std::fs::read_dir(portable_history).unwrap().next().unwrap().unwrap().path();
+        assert_eq!(std::fs::read(portable_backup).unwrap(), portable_previous);
+        project_io::open_headless(&mut reopened, &opened).unwrap();
+        assert_eq!(reopened.project.info.title.as_deref(), Some("Portable edit"));
+        assert_eq!(reopened.project.channels[0].sample_path.as_deref(), Some("./Take.wav"));
+        assert_eq!(std::fs::read(overwritten).unwrap(), original_first);
+        assert_eq!(std::fs::read(original).unwrap(), original_bytes);
+        assert_eq!(std::fs::read(source).unwrap(), source_audio);
+        os_engine::sample::set_thread_search_folders(Vec::new());
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     /// A zip unzips beside itself and the project nearest its top is the one opened; names leaving the folder are

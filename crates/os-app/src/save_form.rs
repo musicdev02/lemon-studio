@@ -414,7 +414,7 @@ impl App {
         use crate::data_folder_ui::{self, SampleCopies};
         use crate::views::settings::InfoField;
 
-        let copies = if f.copy { SampleCopies::prepare(&self.state, dir) } else { SampleCopies::default() };
+        let copies = if f.copy { SampleCopies::prepare(&mut self.state, dir) } else { SampleCopies::default() };
         let values = f.info.each_ref().map(|field| field.text.trim());
         let folder = df::folder_text(dir);
         let bar = (f.num, 16 / f.den.max(1));
@@ -555,6 +555,100 @@ mod tests {
         app.act(Action::MenuItem(0, crate::views::menus::FILE_SAVE_AS));
         assert!(app.state.dialogs.is_empty());
         assert_eq!(crate::dialog::fake::shown().1, saves + 1);
+        done(&dir);
+    }
+
+    #[test]
+    fn save_as_copies_the_relinked_take_before_the_next_host_tick() {
+        use crate::control::command::Command;
+
+        let dir = scratch("relinked-take");
+        let previous = dir.join("Library").join("Take.wav");
+        let recorded = dir.join("Recorded").join("Take.wav");
+        for (path, signal) in [(&previous, -0.25), (&recorded, 0.25)] {
+            std::fs::create_dir(path.parent().unwrap()).unwrap();
+            os_engine::wav::write_f32_stereo(&mut std::fs::File::create(path).unwrap(), 44100, &[signal; 8192]).unwrap();
+        }
+        let previous_bytes = std::fs::read(&previous).unwrap();
+        let take_bytes = std::fs::read(&recorded).unwrap();
+        let mut app = App::new(None);
+        app.state.session.project = crate::locked::Locked::new(crate::projects::empty_project(&app.state.session.settings));
+        app.state.session.plugins.available = crate::plugins::builtin();
+        let row = app.state.session.project.channels.len();
+        Command::AddAudioClip { path: previous.to_str().unwrap().into(), track: 1, position: 0, mixer: None }
+            .apply(&mut app.state.session).unwrap();
+        assert!(crate::loading::sync_samplers(&mut app.state.session, None));
+        assert_eq!(app.state.session.plugins.sampler_path(row).as_deref(), previous.to_str());
+        let channel = app.state.session.project.channels[row].id.0;
+        Command::RelinkSample { channel, path: recorded.to_str().unwrap().into() }.apply(&mut app.state.session).unwrap();
+        assert_eq!(app.state.session.project.channels[row].sample_path.as_deref(), recorded.to_str());
+        assert_eq!(app.state.session.plugins.sampler_path(row).as_deref(), previous.to_str());
+
+        app.act(Action::MenuItem(0, crate::views::menus::FILE_SAVE_AS));
+        type_text(&mut app, "Song");
+        click(&mut app, FHit::Check(1));
+        click(&mut app, FHit::Main);
+        assert!(app.state.dialogs.is_empty());
+        let folder = dir.join("Projects").join("Song");
+        let path = folder.join("Song.lemon");
+        let copy = folder.join(df::SAMPLES_DIR).join("Take.wav");
+        let opened = App::new(Some(path));
+        assert_eq!(opened.state.session.project.channels[row].sample_path.as_deref(), copy.to_str());
+        let decoded = os_engine::sample::load_shared(&copy).unwrap();
+        assert_eq!(decoded.left[0], 0.25, "the copied take is the newly selected recording");
+        assert_eq!(std::fs::read(copy).unwrap(), take_bytes);
+        assert_eq!(std::fs::read(recorded).unwrap(), take_bytes);
+        assert_eq!(std::fs::read(previous).unwrap(), previous_bytes);
+        let mut library = os_engine::SampleLibrary::default();
+        let mut engine = os_engine::Engine::new(&opened.state.session.project, &mut library, 44100, os_engine::PlayMode::Song);
+        let mut audio = Vec::new();
+        engine.render_ticks(24, &mut audio);
+        assert!(audio.iter().any(|sample| *sample > 0.01), "the reopened clip plays the positive take");
+        os_engine::sample::set_thread_search_folders(Vec::new());
+        done(&dir);
+    }
+
+    #[test]
+    fn save_as_keeps_independent_recordings_even_when_their_wavs_are_identical() {
+        let dir = scratch("independent-takes");
+        let sources = [dir.join("Take A/Take.wav"), dir.join("Take B/Take.wav")];
+        for path in &sources {
+            std::fs::create_dir(path.parent().unwrap()).unwrap();
+            os_engine::wav::write_f32_stereo(&mut std::fs::File::create(path).unwrap(), 44100, &[0.25; 8192]).unwrap();
+        }
+        let original = std::fs::read(&sources[0]).unwrap();
+        assert_eq!(std::fs::read(&sources[1]).unwrap(), original);
+        let mut app = App::new(None);
+        app.state.session.project = crate::locked::Locked::new(crate::projects::empty_project(&app.state.session.settings));
+        let start = app.state.session.project.channels.len();
+        for (index, path) in [&sources[0], &sources[1], &sources[0]].into_iter().enumerate() {
+            crate::control::command::Command::AddAudioClip {
+                path: path.to_str().unwrap().into(), track: 1, position: index as u32 * 96, mixer: None,
+            }.apply(&mut app.state.session).unwrap();
+        }
+        app.act(Action::MenuItem(0, crate::views::menus::FILE_SAVE_AS));
+        type_text(&mut app, "Song");
+        click(&mut app, FHit::Check(1));
+        click(&mut app, FHit::Main);
+        let file = dir.join("Projects/Song/Song.lemon");
+        let opened = App::new(Some(file));
+        let copy = |row: usize| PathBuf::from(opened.state.session.project.channels[start + row].sample_path.as_deref().unwrap());
+        assert_ne!(copy(0), copy(1), "independent takes keep independent paths");
+        assert_eq!(copy(0), copy(2), "two clips referencing the same source share its copy");
+        for row in 0..2 {
+            assert_eq!(std::fs::read(copy(row)).unwrap(), original);
+        }
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(copy(1)).unwrap(), 44100, &[-0.25; 8200]).unwrap();
+        let mut library = os_engine::SampleLibrary::default();
+        let mut engine = os_engine::Engine::new(&opened.state.session.project, &mut library, 44100, os_engine::PlayMode::Song);
+        let mut audio = Vec::new();
+        engine.render_ticks(120, &mut audio);
+        assert!(audio.iter().any(|sample| *sample > 0.01));
+        assert!(audio.iter().any(|sample| *sample < -0.01));
+        for source in sources {
+            assert_eq!(std::fs::read(source).unwrap(), original);
+        }
+        os_engine::sample::set_thread_search_folders(Vec::new());
         done(&dir);
     }
 

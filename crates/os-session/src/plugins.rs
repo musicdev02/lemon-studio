@@ -919,6 +919,11 @@ impl Plugins {
     /// The names of the instance's outputs past its main one (spec: audio/multi-output.md); empty when it has none or
     /// nothing is hosted under `key`.
     pub fn extra_output_names(&self, key: usize) -> Vec<String> {
+        if fx_of(key).is_some() {
+            if let Some(container) = self.containers.get(&key) {
+                return container.output_names();
+            }
+        }
         self.hosted.get(&key).and_then(|h| h.plugin.lock().ok()).map(|p| p.extra_output_names()).unwrap_or_default()
     }
 

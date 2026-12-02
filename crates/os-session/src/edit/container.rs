@@ -44,9 +44,8 @@ pub fn set_members(s: &mut crate::session::Session, t: u16, k: u8, list: &[Membe
             (Vec::new(), Wiring::default())
         };
         if let Some(routes) = wiring.audio.as_mut() {
-            let present = |end| match end {
-                AudioEndpoint::Member(id) => list.iter().any(|m| m.id == id),
-                _ => true,
+            let present = |end: AudioEndpoint| {
+                end.member().is_none_or(|id| list.iter().any(|m| m.id == id))
             };
             routes.retain(|r| present(r.from) && present(r.to));
         }
@@ -64,10 +63,7 @@ pub fn set_members(s: &mut crate::session::Session, t: u16, k: u8, list: &[Membe
         wiring.note_routes.retain(|route| same_member(route.from) && same_member(route.to));
         if wiring.audio.is_none() && !wiring.note_routes.is_empty() && validate_wiring(list, &wiring).is_err() {
             let mut routes = chain::serial_audio_routes(before.iter().map(|m| m.id));
-            routes.retain(|r| [r.from, r.to].into_iter().all(|end| match end {
-                AudioEndpoint::Member(id) => list.iter().any(|m| m.id == id),
-                _ => true,
-            }));
+            routes.retain(|r| [r.from, r.to].into_iter().all(|end| end.member().is_none_or(|id| list.iter().any(|m| m.id == id))));
             wiring.audio = Some(routes);
         }
         *b = encode_with_wiring(list, &wiring);

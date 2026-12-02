@@ -6,6 +6,7 @@
 //! The interface's side of `crate::data_folder` (step 9: the session's side stays there).
 
 #![allow(unused_imports)]
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use os_model::{DataFolder, Project};
 use crate::app::{App, State};
@@ -93,18 +94,37 @@ pub(crate) struct SampleCopies {
 }
 
 impl SampleCopies {
-    pub(crate) fn prepare(s: &State, dir: &Path) -> Self {
-        let mut copies = Self::default();
-        for (row, channel) in s.session.project.channels.iter().enumerate() {
+    pub(crate) fn prepare(s: &mut State, dir: &Path) -> Self {
+        // Copying can start before the host tick that would apply a relink, Undo, or Redo.
+        crate::control::host::sample_loads(&mut s.session);
+        let identity = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let sources: Vec<_> = s.session.project.channels.iter().enumerate().filter_map(|(row, channel)| {
             let hosted = s.session.plugins.sampler_path(row);
             let listed = channel.sample_path.as_deref().filter(|p| !p.is_empty())
                 .map(|p| crate::plugins::resolve_sample(&s.session.settings, p));
-            let Some(src) = hosted.as_ref().filter(|p| !p.is_empty()).or(listed.as_ref()) else { continue };
-            match copy_sample(Path::new(src), dir) {
+            let src = PathBuf::from(hosted.as_ref().filter(|p| !p.is_empty()).or(listed.as_ref())?);
+            Some((row, identity(&src), src, hosted))
+        }).collect();
+        let in_use: HashSet<_> = sources.iter().map(|(_, key, _, _)| key).collect();
+        let mut reserved = HashSet::new();
+        let mut by_source = HashMap::<&PathBuf, PathBuf>::new();
+        let mut copies = Self::default();
+        for (row, key, src, hosted) in &sources {
+            let target = if let Some(path) = by_source.get(key) {
+                Ok(path.clone())
+            } else {
+                copy_sample_reusing(src, dir, |candidate| {
+                    let candidate = identity(candidate);
+                    candidate == *key || !(in_use.contains(&candidate) || reserved.contains(&candidate))
+                })
+            };
+            match target {
                 Ok(path) => {
+                    reserved.insert(identity(&path));
+                    by_source.insert(key, path.clone());
                     let path = path.to_string_lossy().into_owned();
-                    let reload = hosted.is_some_and(|p| p != path);
-                    copies.entries.push((row, path, reload));
+                    let reload = hosted.as_deref().is_some_and(|p| p != path);
+                    copies.entries.push((*row, path, reload));
                 }
                 Err(_) => copies.failed += 1,
             }
@@ -199,7 +219,7 @@ impl App {
     /// Copies every sample the project uses into `<dir>/Samples`, as `copy_used_samples` does for the data folder (the
     /// Save as and New project forms copy into the folder they make). Returns the message.
     pub fn copy_used_samples_to(&mut self, dir: &Path) -> String {
-        let copies = SampleCopies::prepare(&self.state, dir);
+        let copies = SampleCopies::prepare(&mut self.state, dir);
         copies.adopt(&mut self.state);
         reread(&self.state);
         self.invalidate();

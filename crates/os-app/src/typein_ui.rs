@@ -1,5 +1,6 @@
 // Copyright (C) 2026 ItsAlphaNeon
 // Copyright (C) 2026 thacer13
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -178,6 +179,19 @@ pub fn set_value(s: &mut State, t: Target, v: f64) {
     set(s, t, v);
 }
 
+/// Min and Max share the rack's knob actions and edit the automation source's output range.
+fn clip_range_knob(s: &State, t: Target) -> bool {
+    matches!(t, Target::Knob(KnobId::ChanPan(row) | KnobId::ChanVol(row)) if s.is_clip_row(row))
+}
+
+fn entry_unit(s: &State, t: Target) -> Unit {
+    if clip_range_knob(s, t) { Unit::Percent } else { unit(t) }
+}
+
+pub fn mode_button(s: &State, t: Target) -> Option<(&'static str, &'static str)> {
+    if clip_range_knob(s, t) { Some(("%", "percentage")) } else { crate::typein::mode_button(t) }
+}
+
 /// The field's text for the box's current value in a mode (spec §3, §6).
 pub fn text(s: &State, t: Target, norm: bool) -> String {
     let n = get(s, t).unwrap_or(0.0);
@@ -188,7 +202,7 @@ pub fn text(s: &State, t: Target, norm: bool) -> String {
         return short(n, 4);
     }
     let bipolar = (n - 0.5) * 2.0;
-    match unit(t) {
+    match entry_unit(s, t) {
         Unit::Pan => crate::knobs::pan_text(bipolar as f32),
         Unit::Sep => crate::mixer::sep_text(bipolar).trim_start_matches("Stereo separation: ").to_string(),
         Unit::Db(k) => {
@@ -207,11 +221,14 @@ pub fn text(s: &State, t: Target, norm: bool) -> String {
 /// The knob position (0..1) typed `text` asks for; `None` leaves the value as it is: empty or unreadable text
 /// (spec §4, §5, §8; unreadable = unchanged is the OS choice).
 pub fn parse(t: Target, norm: bool, text: &str) -> Option<f64> {
+    parse_as(t, unit(t), norm, text)
+}
+
+fn parse_as(t: Target, u: Unit, norm: bool, text: &str) -> Option<f64> {
     let text = text.trim();
     if text.is_empty() {
         return None;
     }
-    let u = unit(t);
     // A latency in its unit, with or without the unit's name after it.
     if let Target::Latency(_, _, lu) = t {
         return number(strip_suffix_ci(text, lu.name())).filter(|(_, pct)| !pct).map(|(v, _)| v);
@@ -295,14 +312,14 @@ pub fn open(s: &mut State, t: Target, mouse: (f32, f32)) {
 
 /// Enter / ✓: set the value from the text and remember the mode (spec §3).
 pub fn accept(s: &mut State, t: Target, norm: bool, typed: &str) {
-    if mode_button(t).is_some() {
+    if mode_button(s, t).is_some() {
         s.playlist.typein_norm = norm;
     }
     // The field as it opened keeps the exact value (no rounding to the shown decimals, OS).
     if typed.trim() == text(s, t, norm).trim() {
         return;
     }
-    if let Some(v) = parse(t, norm, typed) {
+    if let Some(v) = parse_as(t, entry_unit(s, t), norm, typed) {
         set(s, t, v);
     }
 }
@@ -313,7 +330,7 @@ pub fn click(s: &mut State, a: TiAct) {
         TiAct::Field => {}
         TiAct::Mode(norm) => {
             let Some(EditTarget::TypeIn(t, cur)) = s.playlist.edit.as_ref().map(|e| e.target) else { return };
-            if cur != norm && mode_button(t).is_some() {
+            if cur != norm && mode_button(s, t).is_some() {
                 let text = text(s, t, norm);
                 if let Some(e) = s.playlist.edit.as_mut() {
                     e.target = EditTarget::TypeIn(t, norm);

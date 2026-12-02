@@ -160,15 +160,14 @@ impl App {
         let path = path.to_path_buf();
         // A template is not a recent project either (spec: ui/recent-projects.md §2).
         let (kept, recent) = (last_kept(), crate::recent::list());
-        self.state.session.path = None;
-        self.open(path.clone());
-        restore_last(kept);
-        crate::recent::restore(&recent);
-        if self.state.session.path.as_deref() != Some(path.as_path()) {
+        if !self.open_project_file(&path, crate::app::ProjectOrigin::Open) {
             return false;
         }
+        restore_last(kept);
+        crate::recent::restore(&recent);
         let s = &mut self.state;
         s.session.path = None;
+        s.session.template_source = Some(path);
         crate::project_info_ui::created(s);
         s.message = Some(format!("New project from the template {name}"));
         self.mark_saved();
@@ -312,6 +311,60 @@ mod tests {
         assert_eq!((app.state.tempo(), app.state.session.project.channels.len(), app.state.session.file.is_none()), (130.0, 1, true));
         assert_eq!(app.state.message.as_deref(), Some("New project"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn first_save_keeps_the_relative_audio_of_a_default_template() {
+        let dir = std::env::temp_dir().join(format!("lemon-template-audio-{}", std::process::id()));
+        let template = file_in(&dir, "User", "Recording");
+        let destination = dir.join("New projects");
+        std::fs::create_dir_all(template.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&destination).unwrap();
+        let original = template.with_file_name("Take.wav");
+        let namesake = destination.join("Take.wav");
+        for (path, signal) in [(&original, 0.25), (&namesake, -0.25)] {
+            os_engine::wav::write_f32_stereo(&mut std::fs::File::create(path).unwrap(), 44100, &[signal; 8192]).unwrap();
+        }
+        let mut fixture = App::new(None);
+        let project = crate::projects::empty_project(&fixture.state.session.settings);
+        fixture.state.session.project = crate::locked::Locked::new(project);
+        crate::control::command::Command::AddAudioClip {
+            path: original.to_str().unwrap().into(), track: 1, position: 0, mixer: None,
+        }.apply(&mut fixture.state.session).unwrap();
+        let row = fixture.state.session.project.channels.len() - 1;
+        fixture.state.session.project.get_mut().channels[row].sample_path = Some("./Take.wav".into());
+        assert!(fixture.save_to_result(template.clone()));
+        let template_bytes = std::fs::read(&template).unwrap();
+        let source_bytes = std::fs::read(&original).unwrap();
+        TEST_DIR.with(|p| *p.borrow_mut() = Some(dir.clone()));
+        restore_last(None);
+
+        let mut app = App::new(None);
+        app.set_template("User/Recording");
+        prefs::set_choice(&prefs::ASK_DATA_FOLDER, crate::save_form::DONT_ASK);
+        app.menu_item(0, crate::views::menus::FILE_NEW);
+        assert_eq!(app.title(), "[untitled]");
+        assert!(last_project().is_none());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.loading() {
+            assert!(std::time::Instant::now() < deadline);
+            app.plugin_tick();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let saved = destination.join("Song.lemon");
+        crate::dialog::fake::answer(Some(saved.clone()));
+        app.menu_item(0, crate::views::menus::FILE_SAVE);
+        assert_eq!(last_project().as_deref(), Some(saved.as_path()));
+        let opened = App::new(Some(saved));
+        let stored = opened.state.session.project.channels[row].sample_path.as_deref().unwrap();
+        let resolved = crate::plugins::resolve_sample(&opened.state.session.settings, stored);
+        assert_eq!(os_engine::sample::load_shared(Path::new(&resolved)).unwrap().left[0], 0.25);
+        assert_eq!(std::fs::read(&template).unwrap(), template_bytes);
+        assert_eq!(std::fs::read(original).unwrap(), source_bytes);
+        assert_eq!(os_engine::sample::load_shared(&namesake).unwrap().left[0], -0.25);
+        TEST_DIR.with(|p| *p.borrow_mut() = None);
+        os_engine::sample::set_thread_search_folders(Vec::new());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The Startup project: exactly FL's three choices, Default template by default; the last used project is the file

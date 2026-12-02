@@ -221,4 +221,399 @@ mod tests {
         assert_eq!(lemon_soundfont::params::fl_from_plugin_state(&blob), Some(fl));
         assert!(String::from_utf8_lossy(&blob).contains("piano.sf2"));
     }
+
+    #[cfg(feature = "stock-soundfont")]
+    #[test]
+    fn a_reopened_soundfont_program_uses_its_fixed_velocity() {
+        use crate::capture_font::{self, Zone};
+        use crate::instrument_capture::ZoneTone;
+        use crate::{project_io, session::Session};
+        use lemon_soundfont::{sf2::{g, Font}, state::State};
+
+        let dir = std::env::temp_dir().join(format!("lemon-fixed-sf2-velocity-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Program velocity.sf2");
+        let zone = |freq: f32| {
+            let signal: Vec<_> = (0..12000).map(|i| (i as f32 * std::f32::consts::TAU * freq / 48000.0).sin() * 0.5).collect();
+            Zone { low: 60, high: 60, root: 60, rate: 48000, loop_frames: None, velocity: [0, 127],
+                cycle_group: 1, tone: ZoneTone { fine_cents: 86, ..Default::default() }, left: signal.clone(), right: signal }
+        };
+        let mut bank = capture_font::encode("Fixed velocity", &[zone(300.0), zone(420.0)]).unwrap();
+        let table = |tag: &[u8]| bank.windows(4).rposition(|v| v == tag).unwrap() + 8;
+        let igen = table(b"igen");
+        let phdr = table(b"phdr");
+        let size = u32::from_le_bytes(bank[igen - 4..igen].try_into().unwrap()) as usize;
+        // Replace the exported tuning generator with the same-width SF2 velocity generator in this fixture.
+        for generator in bank[igen..igen + size].chunks_exact_mut(4) {
+            if u16::from_le_bytes(generator[..2].try_into().unwrap()) == g::FINE_TUNE as u16 {
+                generator[..2].copy_from_slice(&(g::VELOCITY as u16).to_le_bytes());
+            }
+        }
+        bank[phdr + 38 + 22..phdr + 38 + 24].copy_from_slice(&3u16.to_le_bytes());
+        std::fs::write(&path, &bank).unwrap();
+        let font = Font::parse(&bank).unwrap();
+        let program = font.find(3, 1).unwrap();
+        let voices = font.voices(program, 60, 40);
+        assert_eq!(voices.len(), 2);
+        assert!(voices.iter().all(|v| v.gens[g::VELOCITY] == 86));
+
+        let session = |project| {
+            let mut s = Session::new(project, crate::transport::Transport::new(None), crate::settings_file::SettingsStore::memory());
+            s.plugins = Plugins::builtins();
+            s.plugins.set_rate(48000);
+            s
+        };
+        let mut state = State::default();
+        state.set_path(path.to_str().unwrap());
+        state.set_preset(&font, program);
+        let bytes = state.to_bytes();
+        let mut s = session(crate::projects::test_project());
+        let row = crate::projects::add_plugin_channel_in(&mut s, FILE_NAME, "Fixed velocity".into(), bytes.clone());
+        let native = dir.join("Program velocity.lemon");
+        let snapshot = s.project.clone();
+        project_io::write_in(&mut s, &native, snapshot, Vec::new(), project_io::WriteKind::Project, &mut |_| {}).0.unwrap();
+        let (_, reopened, _) = project_io::read(&native).unwrap();
+        let mut loaded = session(reopened);
+        sync_soundfont(&mut loaded);
+        assert_eq!(loaded.plugins.soundfont_file_state(row), Some(bytes));
+        let render = |vel: f32, id| {
+            let mut p = loaded.plugins.hosted[&row].plugin.lock().unwrap();
+            let (mut l, mut r) = (vec![0.0f32; 8192], vec![0.0f32; 8192]);
+            p.scheduled_note_start(0, 60, vel / 128.0, 0.0, Default::default(), id);
+            p.process(48000, &mut l, &mut r);
+            p.reset();
+            let steady = &l[1024..];
+            let rms = (steady.iter().map(|v| v * v).sum::<f32>() / steady.len() as f32).sqrt();
+            let crossings = steady.windows(2).filter(|v| v[0] <= 0.0 && v[1] > 0.0).count();
+            (rms, crossings)
+        };
+        let soft = render(40.0, 1);
+        let loud = render(120.0, 2);
+        drop(loaded);
+        drop(s);
+        crate::plugins::sweep_retired();
+        std::fs::remove_dir_all(dir).unwrap();
+        eprintln!("bank 3 program 1 level and crossings, soft {soft:?}, loud {loud:?}");
+        assert_eq!(soft.1, 63, "selected program plays the 420 Hz source");
+        assert_eq!(soft.1, loud.1);
+        assert!(soft.0 > 0.01 && (loud.0 - soft.0).abs() < 1e-6, "fixed velocity should hold the level: {soft:?}, {loud:?}");
+    }
+
+    #[cfg(feature = "stock-soundfont")]
+    #[test]
+    fn a_reopened_soundfont_loop_does_not_repeat_the_attack() {
+        use crate::capture_font::{self, Zone};
+        use crate::{project_io, session::Session};
+        use lemon_soundfont::state::State;
+
+        let dir = std::env::temp_dir().join(format!("lemon-sf2-loop-history-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Sustain with guards.sf2");
+        let zone = |key, attack: f32| {
+            // Give the SF2 loop equivalent four-frame guards. The next 28 taps of an HQ kernel are
+            // outside those guards, and should see the previous pass once the voice has looped.
+            let signal: Vec<_> = (0..1600).map(|i| match i {
+                0..124 => attack,
+                124..196 => 0.25 * ((i as f32 - 128.0) * std::f32::consts::TAU / 64.0).sin(),
+                _ => -0.3,
+            }).collect();
+            Zone { low: key, high: key, root: key - 5, rate: 48000, loop_frames: Some([128, 192]), velocity: [0, 127],
+                cycle_group: 0, tone: Default::default(), left: signal.clone(), right: signal }
+        };
+        let bank = capture_font::encode("Sustain with guards", &[zone(65, 0.75), zone(67, -0.75)]).unwrap();
+        std::fs::write(&path, bank).unwrap();
+        let session = |project| {
+            let mut s = Session::new(project, crate::transport::Transport::new(None), crate::settings_file::SettingsStore::memory());
+            s.plugins = Plugins::builtins();
+            s.plugins.set_rate(48000);
+            s
+        };
+        let mut state = State::default();
+        state.set_path(path.to_str().unwrap());
+        let mut s = session(crate::projects::test_project());
+        let row = crate::projects::add_plugin_channel_in(&mut s, FILE_NAME, "Sustain with guards".into(), state.to_bytes());
+        let native = dir.join("Sustain with guards.lemon");
+        let snapshot = s.project.clone();
+        project_io::write_in(&mut s, &native, snapshot, Vec::new(), project_io::WriteKind::Project, &mut |_| {}).0.unwrap();
+        let (_, reopened, _) = project_io::read(&native).unwrap();
+        let mut loaded = session(reopened);
+        sync_soundfont(&mut loaded);
+        let render = |key| {
+            let mut p = loaded.plugins.hosted[&row].plugin.lock().unwrap();
+            let (mut held, mut release, mut right) = (vec![0.0f32; 4130], vec![0.0f32; 4096], vec![0.0f32; 4130]);
+            // Both zones play five semitones above their root: Classic uses its 32-tap-per-side sinc here.
+            p.scheduled_note_start(0, key, 100.0 / 128.0, 0.0, Default::default(), 1);
+            p.process(48000, &mut held, &mut right);
+            // Release just after a wrap so the interpolation still needs the preceding loop pass.
+            p.scheduled_note_off(0, key, None, 1);
+            p.process(48000, &mut release, &mut right[..4096]);
+            p.reset();
+            (held, release)
+        };
+        let (a, a_released) = render(65);
+        let (b, b_released) = render(67);
+        let difference = |a: &[f32], b: &[f32]| a.iter().zip(b).fold(0.0f32, |p, (x, y)| p.max((x - y).abs()));
+        let attack = difference(&a[..256], &b[..256]);
+        let hold = difference(&a[1024..], &b[1024..]);
+        let release = difference(&a_released, &b_released);
+        drop(loaded);
+        drop(s);
+        crate::plugins::sweep_retired();
+        std::fs::remove_dir_all(dir).unwrap();
+        eprintln!("Loop waveform difference between two attacks: onset {attack}, sustain {hold}, release {release}");
+        assert!(attack > 0.1 && a[1024..].iter().any(|v| v.abs() > 0.03));
+        assert!(hold < 1e-7, "sustain should not borrow from either attack: {hold}");
+        assert!(release < 1e-7 && a_released[..768].iter().any(|v| *v < -0.03), "the same sample tail should play after release");
+        assert!(a_released[2048..].iter().all(|v| v.abs() < 1e-7), "release should end");
+    }
+
+    #[cfg(feature = "stock-soundfont")]
+    #[test]
+    fn a_reopened_soundfont_follows_the_mod_wheel_on_a_held_note() {
+        use crate::capture_font::{self, Zone};
+        use crate::{project_io, session::Session};
+        use lemon_soundfont::state::State;
+
+        let dir = std::env::temp_dir().join(format!("lemon-sf2-held-mod-wheel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Modulated sine.sf2");
+        let wave = (0..64000).map(|i| {
+            (i as f32 * std::f32::consts::TAU * 880.0 / 48000.0).sin() * 0.25
+        }).collect::<Vec<_>>();
+        let zone = Zone { low: 60, high: 60, root: 60, rate: 48000, loop_frames: None, velocity: [0, 127],
+            cycle_group: 0, tone: Default::default(), left: wave.clone(), right: wave };
+        std::fs::write(&path, capture_font::encode("Modulated sine", &[zone]).unwrap()).unwrap();
+        let session = |project| {
+            let mut s = Session::new(project, crate::transport::Transport::new(None), crate::settings_file::SettingsStore::memory());
+            s.plugins = Plugins::builtins();
+            s.plugins.set_rate(48000);
+            s
+        };
+        let mut state = State::default();
+        state.set_path(path.to_str().unwrap());
+        let bytes = state.to_bytes();
+        let mut s = session(crate::projects::test_project());
+        let row = crate::projects::add_plugin_channel_in(&mut s, FILE_NAME, "Modulated sine".into(), bytes.clone());
+        let native = dir.join("Modulated sine.lemon");
+        let snapshot = s.project.clone();
+        project_io::write_in(&mut s, &native, snapshot, Vec::new(), project_io::WriteKind::Project, &mut |_| {}).0.unwrap();
+        let (_, reopened, _) = project_io::read(&native).unwrap();
+        let mut played = session(reopened);
+        sync_soundfont(&mut played);
+
+        let (flat, vibrato, back) = {
+            let note = &played.plugins.hosted[&row].plugin;
+            note.lock().unwrap().scheduled_note_start(0, 60, 100.0 / 128.0, 0.0, Default::default(), 1);
+            let render = |frames| {
+                let (mut l, mut r) = (vec![0.0f32; frames], vec![0.0f32; frames]);
+                note.lock().unwrap().process(48000, &mut l, &mut r);
+                let crossings: Vec<_> = l[1024..].windows(2).enumerate().filter_map(|(i, v)| {
+                    (v[0] <= 0.0 && v[1] > 0.0).then(|| i as f32 - v[0] / (v[1] - v[0]))
+                }).collect();
+                assert!(crossings.len() > 100);
+                crossings.windows(2).map(|w| 48000.0 / (w[1] - w[0]))
+                    .fold((f32::INFINITY, 0.0f32), |(a, b), hz| (a.min(hz), b.max(hz)))
+            };
+            let flat = render(8192);
+            note.lock().unwrap().midi(0, [0xb0, 1, 127]);
+            let vibrato = render(24000);
+            note.lock().unwrap().midi(0, [0xb0, 1, 0]);
+            let back = render(8192);
+            (flat, vibrato, back)
+        };
+        assert_eq!(played.plugins.soundfont_file_state(row), Some(bytes));
+        drop(played);
+        drop(s);
+        crate::plugins::sweep_retired();
+        std::fs::remove_dir_all(dir).unwrap();
+        eprintln!("Held SoundFont note Hz: wheel down {flat:?}, up {vibrato:?}, down again {back:?}");
+        for (lo, hi) in [flat, back] {
+            assert!((878.0..882.0).contains(&lo) && hi - lo < 1.0);
+        }
+        assert!(vibrato.0 < 862.0 && vibrato.1 > 898.0, "wheel up should add vibrato to the held note: {vibrato:?}");
+    }
+
+    #[cfg(feature = "stock-soundfont")]
+    #[test]
+    fn reopened_soundfont_pedals_hold_only_their_notes() {
+        use crate::capture_font::{self, Zone};
+        use crate::{project_io, session::Session};
+        use lemon_soundfont::state::{Control, State};
+        use os_engine::NoteLevels;
+
+        let dir = std::env::temp_dir().join(format!("lemon-sf2-pedals-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Pedal stereo.sf2");
+        let wave: Vec<_> = (0..4096).map(|i| (i as f32 * std::f32::consts::TAU / 64.0).sin() * 0.25).collect();
+        let zone = |key, left| Zone { low: key, high: key, root: key, rate: 48000, loop_frames: Some([512, 1024]),
+            velocity: [0, 127], cycle_group: 0, tone: Default::default(),
+            left: if left { wave.clone() } else { vec![0.0; wave.len()] },
+            right: if left { vec![0.0; wave.len()] } else { wave.clone() } };
+        std::fs::write(&path, capture_font::encode("Pedal stereo", &[zone(60, true), zone(62, false)]).unwrap()).unwrap();
+        let session = |project| {
+            let mut s = Session::new(project, crate::transport::Transport::new(None), crate::settings_file::SettingsStore::memory());
+            s.plugins = Plugins::builtins();
+            s.plugins.set_rate(48000);
+            s
+        };
+        let mut state = State::default();
+        state.set_control(Control::Release, Some(20));
+        state.set_path(path.to_str().unwrap());
+        let bytes = state.to_bytes();
+        let mut s = session(crate::projects::test_project());
+        let row = crate::projects::add_plugin_channel_in(&mut s, FILE_NAME, "Pedal stereo".into(), bytes.clone());
+        let native = dir.join("Pedal stereo.lemon");
+        let snapshot = s.project.clone();
+        project_io::write_in(&mut s, &native, snapshot, Vec::new(), project_io::WriteKind::Project, &mut |_| {}).0.unwrap();
+        let (_, reopened, _) = project_io::read(&native).unwrap();
+        let mut r = session(reopened);
+        sync_soundfont(&mut r);
+
+        let (initial, expression, volume, damper_hold, damper_tail, latched, both, after) = {
+            let mut p = r.plugins.hosted[&row].plugin.lock().unwrap();
+            let attack = |p: &mut dyn os_host::Plugin, key, channel, id| {
+                p.scheduled_note_start(0, key, 100.0 / 128.0, 0.0, NoteLevels { channel, ..Default::default() }, id);
+            };
+            let render = |p: &mut dyn os_host::Plugin, frames: usize, at: usize| {
+                let (mut l, mut r) = (vec![0.0f32; frames], vec![0.0f32; frames]);
+                p.process(48000, &mut l, &mut r);
+                [&l[at..], &r[at..]].map(|side| side.iter().map(|v| v.abs()).fold(0.0, f32::max))
+            };
+            attack(&mut *p, 60, 2, 1);
+            attack(&mut *p, 62, 5, 2);
+            let initial = render(&mut *p, 4096, 1024);
+            let expression = [64, 0, 127].map(|value| {
+                p.midi(0, [0xb2, 11, value]);
+                render(&mut *p, 4096, 1024)
+            });
+            let volume = [64, 0, 127].map(|value| {
+                p.midi(0, [0xb2, 7, value]);
+                render(&mut *p, 4096, 1024)
+            });
+            p.midi(0, [0xb2, 64, 64]); // Lowest on value, channel 3 in the rack.
+            p.scheduled_note_off(0, 60, None, 1);
+            p.scheduled_note_off(0, 62, None, 2);
+            let damper_hold = render(&mut *p, 8192, 4096);
+            p.midi(0, [0xb2, 64, 63]); // Highest off value.
+            let damper_tail = [render(&mut *p, 512, 0)[0], render(&mut *p, 8192, 4096)[0]];
+            p.reset();
+
+            attack(&mut *p, 60, 2, 3);
+            render(&mut *p, 4096, 1024);
+            p.midi(0, [0xb2, 66, 127]);
+            attack(&mut *p, 62, 2, 4);
+            render(&mut *p, 4096, 1024);
+            p.scheduled_note_off(0, 60, None, 3);
+            p.scheduled_note_off(0, 62, None, 4);
+            let latched = render(&mut *p, 8192, 4096);
+            p.midi(0, [0xb2, 64, 127]);
+            p.midi(0, [0xb2, 66, 0]);
+            let both = render(&mut *p, 8192, 4096);
+            p.midi(0, [0xb2, 64, 0]);
+            let after = render(&mut *p, 8192, 4096);
+            (initial, expression, volume, damper_hold, damper_tail, latched, both, after)
+        };
+        assert_eq!(r.plugins.soundfont_file_state(row), Some(bytes));
+        drop(r);
+        drop(s);
+        crate::plugins::sweep_retired();
+        std::fs::remove_dir_all(dir).unwrap();
+        eprintln!("SoundFont pedal peaks: initial {initial:?}, damper {damper_hold:?}, tail {damper_tail:?}, sostenuto {latched:?}, transfer {both:?}, up {after:?}");
+        eprintln!("Held SoundFont CC11 stereo peaks for 64, 0, and 127: {expression:?}");
+        eprintln!("Held SoundFont CC7 stereo peaks for 64, 0, and 127: {volume:?}");
+        assert!(initial.iter().all(|v| *v > 0.1));
+        let [half, low, restored] = expression;
+        assert!((0.4..0.8).contains(&(half[0] / initial[0])) && low[0] < initial[0] * 0.03,
+            "CC11 should attenuate the already-held left note: {initial:?}, {expression:?}");
+        assert!((restored[0] - initial[0]).abs() < 0.001);
+        assert!(expression.iter().all(|p| (p[1] - initial[1]).abs() < 0.001), "CC11 must stay on its MIDI channel");
+        assert_eq!(volume, expression, "CC7 has the same standard attenuation curve and channel scope as CC11");
+        for [left, right] in [damper_hold, latched, both] {
+            assert!(left > 0.1 && right < 1e-6, "only the covered note should sound: {left}, {right}");
+        }
+        assert!(damper_tail[0] > 0.05 && damper_tail[1] < 1e-6 && after == [0.0; 2], "pedal lift should let the release finish");
+    }
+
+    #[cfg(feature = "stock-soundfont")]
+    #[test]
+    fn reopened_soundfont_patterns_keep_the_pan_of_each_overlapping_note() {
+        use crate::capture_font::{self, Zone};
+        use crate::{project_io, session::Session};
+        use lemon_soundfont::{sf2::g, state::State};
+        use os_engine::{Engine, PlayMode, SampleLibrary};
+        use os_model::Note;
+
+        let dir = std::env::temp_dir().join(format!("lemon-sf2-pattern-pan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Centered sine.sf2");
+        let wave: Vec<_> = (0..36000).map(|i| (i as f32 * std::f32::consts::TAU * 440.0 / 48000.0).sin() * 0.15).collect();
+        let zone = Zone { low: 60, high: 60, root: 60, rate: 48000, loop_frames: None, velocity: [0, 127],
+            cycle_group: 0, tone: Default::default(), left: wave.clone(), right: wave };
+        let mut bank = capture_font::encode("Centered sine", &[zone]).unwrap();
+        let table = bank.windows(4).rposition(|w| w == b"igen").unwrap() + 8;
+        let size = u32::from_le_bytes(bank[table - 4..table].try_into().unwrap()) as usize;
+        for generator in bank[table..table + size].chunks_exact_mut(4) {
+            if u16::from_le_bytes(generator[..2].try_into().unwrap()) == g::PAN as u16 {
+                generator[2..].fill(0);
+            }
+        }
+        std::fs::write(&path, bank).unwrap();
+        let session = |project| {
+            let mut s = Session::new(project, crate::transport::Transport::new(None), crate::settings_file::SettingsStore::memory());
+            s.plugins = Plugins::builtins();
+            s.plugins.set_rate(48000);
+            s
+        };
+        let mut state = State::default();
+        state.set_path(path.to_str().unwrap());
+        let bytes = state.to_bytes();
+        let mut s = session(crate::projects::test_project());
+        let row = crate::projects::add_plugin_channel_in(&mut s, FILE_NAME, "Centered sine".into(), bytes.clone());
+        s.project.get_mut().tempo = Some(120.0);
+        s.project.get_mut().patterns[0].notes = vec![
+            Note { key: 60, length: 96, pan: 0, ..Note::step(row as u16, 0) },
+            Note { key: 60, length: 96, pan: 128, ..Note::step(row as u16, 48) },
+        ];
+        let native = dir.join("Opposite pans.lemon");
+        let snapshot = s.project.clone();
+        project_io::write_in(&mut s, &native, snapshot, Vec::new(), project_io::WriteKind::Project, &mut |_| {}).0.unwrap();
+        let (_, reopened, _) = project_io::read(&native).unwrap();
+        let mut r = session(reopened);
+        assert_eq!(r.project.patterns[0].notes.iter().map(|n| n.pan).collect::<Vec<_>>(), [0, 128]);
+        sync_soundfont(&mut r);
+        let got = Engine::with_instruments(&r.project, &mut SampleLibrary::default(), 48000, PlayMode::Pattern(1),
+            &r.plugins.instruments()).render_all(512);
+        let peaks = |start: usize| got[2 * start..2 * (start + 2048)].chunks_exact(2)
+            .fold([0.0f32; 2], |p, s| [p[0].max(s[0].abs()), p[1].max(s[1].abs())]);
+        let (first, both, second) = (peaks(4096), peaks(16384), peaks(28672));
+        let (pressed, midi_pan) = {
+            let mut p = r.plugins.hosted[&row].plugin.lock().unwrap();
+            p.reset();
+            p.scheduled_note_start(0, 60, 100.0 / 128.0, 0.0, os_engine::NoteLevels { pan: 0.5, channel: 2, ..Default::default() }, 1);
+            let render = |p: &mut dyn os_host::Plugin| {
+                let mut l = [0.0f32; 4096];
+                let mut r = [0.0f32; 4096];
+                p.process(48000, &mut l, &mut r);
+                [&l[1024..], &r[1024..]].map(|side| side.iter().map(|v| v.abs()).fold(0.0, f32::max))
+            };
+            let pressed = render(&mut *p);
+            let midi_pan = [0, 64, 127].map(|value| {
+                p.midi(0, [0xb2, 10, value]);
+                render(&mut *p)
+            });
+            (pressed, midi_pan)
+        };
+        assert_eq!(r.plugins.soundfont_file_state(row), Some(bytes));
+        drop(r);
+        drop(s);
+        crate::plugins::sweep_retired();
+        std::fs::remove_dir_all(dir).unwrap();
+        eprintln!("SoundFont note pan stereo peaks: first {first:?}, overlap {both:?}, second {second:?}");
+        eprintln!("Held SoundFont stereo peaks at assigned pan {pressed:?}, then CC10 0, 64 and 127: {midi_pan:?}");
+        assert!(first[0] > 0.1 && first[1] < 1e-6 && second[0] < 1e-6 && second[1] > 0.1);
+        assert!((both[0] - first[0]).abs() < 0.01 && (both[1] - second[1]).abs() < 0.01);
+        let [left, centre, right] = midi_pan;
+        assert!(left[0] > left[1] * 2.0 && right[0] < 1e-7 && right[1] > 0.1);
+        assert!(centre.iter().zip(pressed).all(|(a, b)| (a - b).abs() < 0.001), "centred MIDI pan restores the note's own pan offset");
+    }
 }

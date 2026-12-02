@@ -64,6 +64,8 @@ pub struct Citrus {
     fx: Bus,
     /// The channel's volume and pan, part of every voice's final levels.
     channel: (f32, f32),
+    /// The hosted Mod A / B parameters, added to the patch knobs and per-note offsets.
+    host_mod: [f32; 2],
 }
 
 /// A voice's final volume and pan: the note's volume times the channel's, the note's pan plus the channel's (spec:
@@ -95,6 +97,7 @@ impl Citrus {
             dry: [Vec::new(), Vec::new()],
             fx: [Vec::new(), Vec::new()],
             channel: (1.0, 0.0),
+            host_mod: [0.0; 2],
         }
     }
 
@@ -120,6 +123,7 @@ impl Citrus {
 
     pub fn set_state(&mut self, st: State) {
         self.notes.clear();
+        self.previous = None;
         self.patch = Some(Patch::new(st));
         self.setup();
     }
@@ -206,6 +210,7 @@ impl Citrus {
             svf: &self.svf,
             counter: self.counter,
             knobs: [p.st.s[25], p.st.s[26]],
+            host_mod: self.host_mod,
         })
     }
 
@@ -226,14 +231,20 @@ impl Citrus {
         for (j, u) in unis.into_iter().enumerate() {
             let leader = shared && j == 0;
             let follower = shared && j > 0;
-            let mut v = Voice::new(&ctx, &note, u, id, leader, follower, &mut random, &self.global_lfo);
-            // Global envelopes follow the first held voice's walks.
-            if let Some(other) = self.notes.iter().flat_map(|p| p.voices.iter()).find(|v| !v.released) {
-                v.adopt_globals(ctx.patch, other);
-            }
-            voices.push(v);
+            voices.push(Voice::new(&ctx, &note, u, id, leader, follower, &mut random, &self.global_lfo));
         }
         let sends = ctx.patch.sends;
+        // A new note retriggers shared envelopes on held voices. Released voices finish their own tails.
+        if let Some(source) = voices.first() {
+            let st = &self.patch.as_ref().unwrap().st;
+            for (m, module) in st.modules.iter().enumerate() {
+                for (a, _) in module.arts.iter().enumerate().filter(|(_, art)| art.env.enabled && art.env.flags & GLOBAL != 0) {
+                    for v in self.notes.iter_mut().flat_map(|p| &mut p.voices).filter(|v| !v.released) {
+                        v.restart_envelope(m, a, source);
+                    }
+                }
+            }
+        }
         self.random = random;
         self.previous = Some(n.levels.pitch);
         if sends {
@@ -285,11 +296,11 @@ impl Citrus {
         self.notes.clear();
     }
 
-    /// The host's reset (a Stop, a new start): no note, and the effects section built anew, so its delay lines and
-    /// reverb hold nothing of what played before. Without that, Citrus not being processed while stopped kept the tail
-    /// as it was and played it out with the next start.
+    /// The host's reset (a Stop, a new start) clears voices and portamento history. Rebuild the effects section so
+    /// delays and reverb start from silence as well.
     pub fn reset(&mut self) {
         self.panic();
+        self.previous = None;
         if let Some(p) = &self.patch {
             self.section = Some(Section::new(&p.st, self.host_rate, self.v, self.tempo as f32));
         }
@@ -323,7 +334,11 @@ impl Citrus {
         }
     }
 
-    /// A playing note's final mod X (`k` 0) or mod Y (`k` 1), read at the voices' next control block.
+    pub fn set_host_mod(&mut self, offsets: [f32; 2]) {
+        self.host_mod = offsets;
+    }
+
+    /// A playing note's own mod X (`k` 0) or mod Y (`k` 1) offset, read at the voices' next control block.
     pub fn note_mod(&mut self, id: u64, k: usize, value: f32) {
         for n in self.notes.iter_mut().filter(|n| n.id == id) {
             for v in n.voices.iter_mut() {

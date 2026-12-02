@@ -479,7 +479,7 @@ pub fn comp_take(s: &Session, index: usize, selection: (u32, u32)) -> Result<Opt
         }
         let timing = match (cut, clip.source, clip.timeline_length) {
             (true, ClipSource::Channel(ch), Some(length)) if length == clip.length =>
-                clocks.entry(ch).or_insert_with(|| take_timing(s, ch)).as_ref(),
+                clocks.entry(ch).or_insert_with(|| take_timing(s, ch)).as_deref(),
             _ => None,
         };
         let bounds = [(clip.position, position, clip.muted), (position, limit, mute), (limit, clip.end(), clip.muted)];
@@ -498,41 +498,81 @@ pub fn comp_take(s: &Session, index: usize, selection: (u32, u32)) -> Result<Opt
     Ok((out != clips).then_some(out))
 }
 
-pub(crate) fn take_timing(s: &Session, index: u16) -> Option<TakeTiming> {
+/// Whether the sample keeps its capture clock after the channel's source processing.
+pub fn has_capture_clock(s: &Session, index: u16) -> bool {
+    take_timing(s, index).is_some()
+}
+
+pub(crate) fn take_timing(s: &Session, index: u16) -> Option<std::rc::Rc<TakeTiming>> {
     let channel = s.project.channel(index)?;
     let sound = &channel.sound;
     let fx = &sound.fx;
     if !playlist::natural_audio_rate(s, channel) || sound.start_offset() != 0.0 || sound.loop_points.is_some()
-        || fx.flags & os_model::SampleFx::REVERSE != 0 || fx.trim != 0
+        || (fx.flags & os_model::SampleFx::REVERSE != 0 && !playlist::reversible_sample_fx(*fx))
+        || fx.trim != 0
         || fx.start() != 0.0 || fx.length() != 1.0 || fx.pogo != 256
     {
         return None;
     }
     let path = channel.sample_path.as_deref()?;
     let wave = s.samples.wave(&s.settings, path)?;
-    let real = crate::plugins::resolve_sample(&s.settings, path);
-    TakeTiming::read(std::path::Path::new(&real), wave.rate, wave.frames)
+    wave.take_timing(&s.settings, path)
 }
 
-pub(crate) fn take_piece(s: &Session, original: Clip, start: u32, end: u32, timing: Option<&TakeTiming>) -> Clip {
-    if start == original.position && end == original.end() {
-        return original;
+fn take_reversed(s: &Session, source: ClipSource) -> bool {
+    match source {
+        ClipSource::Channel(ch) => s.project.channel(ch).is_some_and(|channel| channel.sound.fx.flags & os_model::SampleFx::REVERSE != 0),
+        ClipSource::Pattern(_) => false,
     }
-    let (source_start, source_end) = playlist::window(s, &original);
+}
+
+pub(crate) fn slip_take_window(s: &Session, clip: &Clip, shift: f64) -> Option<(f64, f64)> {
+    let ClipSource::Channel(ch) = clip.source else { return None };
+    let timing = take_timing(s, ch)?;
+    let (start, _) = playlist::window(s, clip);
+    timing.slipped_window(start, shift, clip.length, s.project.ppq, take_reversed(s, clip.source))
+}
+
+pub(crate) fn extend_take_window(s: &Session, clip: &Clip, delta: i64) -> Option<(i64, (f64, f64))> {
+    let ClipSource::Channel(ch) = clip.source else { return None };
+    let timing = take_timing(s, ch)?;
+    let (start, end) = playlist::window(s, clip);
+    let edge = if delta < 0 { start } else { end };
+    let (applied, source) = timing.extend_edge(edge, delta, s.project.ppq, take_reversed(s, clip.source))?;
+    let span = if delta < 0 { (source, end) } else { (start, source) };
+    Some((applied, span))
+}
+
+pub(crate) fn take_window(s: &Session, original: &Clip, start: u32, end: u32, timing: Option<&TakeTiming>) -> (f64, f64) {
+    let reversed = timing.is_some() && take_reversed(s, original.source);
+    let (source_start, source_end) = playlist::window(s, original);
     let source_at = |tick| {
         if tick == original.position {
             source_start
         } else if tick == original.end() {
             source_end
         } else if let Some(timing) = timing.filter(|_| source_start.is_finite() && source_start <= source_end) {
-            timing.source_ms(source_start, tick - original.position, s.project.ppq).clamp(source_start, source_end)
+            let offset = tick - original.position;
+            let source = if reversed {
+                timing.reversed_source_ms(source_start, offset, s.project.ppq)
+            } else {
+                timing.source_ms(source_start, offset, s.project.ppq)
+            };
+            source.clamp(source_start, source_end)
         } else {
-            source_start + playlist::clip_to_src(s, &original, f64::from(tick - original.position))
+            source_start + playlist::clip_to_src(s, original, f64::from(tick - original.position))
         }
     };
+    (source_at(start), source_at(end))
+}
+
+pub(crate) fn take_piece(s: &Session, original: Clip, start: u32, end: u32, timing: Option<&TakeTiming>) -> Clip {
+    if start == original.position && end == original.end() {
+        return original;
+    }
     let mut piece = original;
     (piece.position, piece.length) = (start, end - start);
-    piece.window = Some((source_at(start), source_at(end)));
+    piece.window = Some(take_window(s, &original, start, end, timing));
     piece.timeline_length = (original.timeline_length == Some(original.length)).then_some(piece.length);
     // Like Slice, retain each fade at its original edge. The new joins have separate fade handles.
     if start != original.position {

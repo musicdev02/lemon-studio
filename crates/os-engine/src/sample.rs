@@ -607,13 +607,27 @@ fn by_name(path: &Path) -> Option<PathBuf> {
     if name.is_empty() {
         return None;
     }
-    search_folders().iter().filter(|d| reachable(d)).find_map(|d| {
-        let p = d.join(name);
+    in_search_folders(&search_folders(), Path::new(name))
+}
+
+fn in_search_folders(folders: &[PathBuf], path: &Path) -> Option<PathBuf> {
+    folders.iter().filter(|d| reachable(d)).find_map(|d| {
+        let p = d.join(path);
         if p.is_file() {
             return Some(p);
         }
         match_case(&p).filter(|p| p.is_file())
     })
+}
+
+/// A media reference explicitly relative to the project, with either slash as a separator.
+pub fn project_relative_path(stored: &str) -> Option<PathBuf> {
+    let rest = stored.strip_prefix("./").or_else(|| stored.strip_prefix(".\\"))?;
+    let parts = rest.split(['/', '\\']);
+    if parts.clone().any(|p| matches!(p, "" | "." | "..") || p.contains(':')) {
+        return None;
+    }
+    Some(parts.collect())
 }
 
 /// How long the first look at a drive or network share may take before its samples count as missing.
@@ -772,14 +786,13 @@ impl SampleLibrary {
     /// (spec: flp/layouts.md "Older files", flp/sample-paths.md): where the path as written does not exist, each part
     /// is looked for ignoring case.
     pub fn resolve(&self, project_path: &str) -> Option<PathBuf> {
-        // Zipped projects store sample references as "./name" beside the project. Resolve those before the process's
-        // working directory or environment so the packaged sample is used on reopen.
-        if let Some(name) = project_path.strip_prefix("./").or_else(|| project_path.strip_prefix(".\\"))
-            && !name.is_empty() && !name.contains(['/', '\\']) && name != "." && name != ".."
-        {
-            let name = Path::new(name);
-            return by_name(name).or_else(|| search_folders().first().map(|folder| folder.join(name)))
-                .or_else(|| Some(PathBuf::from(project_path)));
+        // A project-relative reference names its entire subpath. A flat namesake is a different sample.
+        if let Some(relative) = project_relative_path(project_path) {
+            let folders = search_folders();
+            return Some(in_search_folders(&folders, &relative).unwrap_or_else(|| match folders.first() {
+                Some(folder) => folder.join(relative),
+                None => relative,
+            }));
         }
         let rel = |rest: &str| rest.trim_start_matches(['\\', '/']).replace(['\\', '/'], std::path::MAIN_SEPARATOR_STR);
         let path = if let Some(rest) = strip_prefix_ignoring_case(project_path, FACTORY) {

@@ -242,13 +242,16 @@ limits. Disabled controls show their availability in the hint panel. [Project ro
   passes a silent effect by), one undo step each, shown in the container's window and the effect's window title and
   saved with the container. **Audio routing** opens a stereo graph where cables connect member outputs to inputs.
   Parallel paths mix at each destination with aligned latency. Right-click a destination to adjust cable gain or
-  disconnect a cable. The graph is saved in `.lemon` and each change has an Undo step.
+  disconnect a cable. **Aux in** and **Aux out** let you pick a named auxiliary port on a member that exposes one.
+  Separate cables can use the main and auxiliary pairs of the same member. The graph is saved in `.lemon` and each
+  change has an Undo step. In a mixer Container, the **Aux out** button beside the graph's Output exposes an
+  independent stereo pair. Choose its destination from the mixer's slot menu.
 - In a Container's **Macros** panel, one named knob can control several member parameters. Choose **Connect to**
   and pick each destination. Edit the percentages at the two ends of the knob's travel to narrow or reverse the
   range. Macros can drive member wet and dry levels, record pattern events, or follow automation clips. Native
   projects keep the controls and their connections. Removing a connection restores its previous value.
-- Imported Patcher slots open as containers when their linked effects form a serial chain or a supported
-  single-bus stereo graph. Patches with sidechains, event links or multiple audio buses retain their original state.
+- Imported Patcher effect slots open as Containers from serial and parallel stereo graphs, including cables to an
+  effect's single sidechain input. The import hint identifies external sidechains, event links and ambiguous buses.
 - Instrument containers: the channel rack menu's Wrap in container (the original's Patcherize) moves a plugin
   channel's instrument, with its state, into a container on the channel, one undo step. The channel stays a channel
   (its name, steps, piano roll, mixer track, volume and pan); the container plays its notes through its plugins in

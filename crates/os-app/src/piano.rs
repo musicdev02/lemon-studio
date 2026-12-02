@@ -693,19 +693,26 @@ pub fn add_drum_hit(s: &mut State, channel: u16, tick: u32, key: i32, length: u3
     Some(notes(&s.session)[i])
 }
 
-/// Place a chord rooted at `key`, skipping pitches already present at the snapped start.
-pub fn stamp_chord(s: &mut State, channel: u16, tick: u32, key: i32) -> Vec<Note> {
-    let Some(entry) = crate::chords::entry(s.piano.stamp) else { return Vec::new() };
-    let mut key = key.clamp(0, TOP_KEY);
+/// Place a chord or scale at the closest octave that fits, skipping pitches already present at the snapped start.
+pub fn stamp_notes(s: &mut State, channel: u16, tick: u32, key: i32) -> Vec<Note> {
+    let stamp = s.piano.stamp;
+    let Some(entry) = crate::chords::entry(stamp) else { return Vec::new() };
+    let span: i32 = entry.intervals.iter().copied().map(i32::from).sum();
+    let key = key.clamp(0, TOP_KEY);
+    let octaves = ((key + span - TOP_KEY).max(0) + 11) / 12;
+    let mut key = key - octaves * 12;
+    if key < 0 {
+        return Vec::new();
+    }
     let keys: Vec<i32> = std::iter::once(0).chain(entry.intervals.iter().copied())
         .map(|interval| { key += i32::from(interval); key })
-        .take_while(|&k| k <= TOP_KEY)
         .filter(|&k| !notes(&s.session).iter().any(|n| n.channel == channel && n.position == tick && i32::from(n.key) == k))
         .collect();
     if keys.is_empty() {
         return Vec::new();
     }
-    snapshot_as(&mut s.session, "Piano roll stamp chord");
+    let step = if stamp >= crate::chords::FIRST_SCALE { "Piano roll stamp scale" } else { "Piano roll stamp chord" };
+    snapshot_as(&mut s.session, step);
     let selected: Vec<_> = keys.into_iter().map(|key| add_note(s, channel, tick, key)).collect();
     let added: Vec<_> = selected.iter().map(|&i| notes(&s.session)[i]).collect();
     s.piano.select(s.pattern(), channel, selected);

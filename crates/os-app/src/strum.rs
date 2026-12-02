@@ -241,6 +241,13 @@ struct Session {
     last: Vec<Note>,
 }
 
+impl StrumUi {
+    pub(crate) fn notes_before_preview(&self, pattern: u16, notes: &[Note]) -> Option<&[Note]> {
+        let se = self.session.as_ref()?;
+        (se.pattern == pattern && se.last == notes).then_some(&se.base)
+    }
+}
+
 /// Start a session on the piano roll's channel and preview the settings last accepted.
 pub fn open(s: &mut State) {
     s.strum.set = s.strum.kept;

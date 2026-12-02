@@ -73,9 +73,9 @@ fn apply(s: &mut State, target: Target, bytes: &[u8]) -> Result<usize, String> {
     Ok(count)
 }
 
-pub(crate) fn replace(s: &mut State, target: Target, notes: Vec<crate::control::command::NoteIn>) -> Result<Vec<u32>, String> {
+pub(crate) fn replace(s: &mut State, target: Target, notes: Vec<crate::control::command::NoteIn>, step: &'static str) -> Result<Vec<u32>, String> {
     let command = Command::SetNotes { pattern: target.pattern.unwrap_or_default(), channel: Some(target.channel), notes };
-    let results = commit(s, target, "Run piano roll script", vec![command])?;
+    let results = commit(s, target, step, vec![command])?;
     let ids = results.last().and_then(|result| result.get("notes")).expect("SetNotes returns note IDs");
     Ok(serde_json::from_value(ids.clone()).expect("SetNotes returns a list of note IDs"))
 }

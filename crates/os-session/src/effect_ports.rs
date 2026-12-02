@@ -256,7 +256,10 @@ mod tests {
 
     fn amplitudes(mut engine: Engine) -> [f64; 3] {
         let out = engine.render_all(512);
-        let range = out[17640..35280].iter().step_by(2);
+        tone_amplitudes(out[17640..35280].iter().step_by(2))
+    }
+
+    fn tone_amplitudes<'a>(range: impl ExactSizeIterator<Item = &'a f32> + Clone) -> [f64; 3] {
         TONES.map(|hz| {
             let (real, imag) = range.clone().enumerate().fold((0.0, 0.0), |(real, imag), (i, &value)| {
                 let (sin, cos) = (std::f64::consts::TAU * hz * i as f64 / f64::from(RATE)).sin_cos();
@@ -353,6 +356,67 @@ mod tests {
         let while_kick_is_playing = rms(&automated, 14000, 18000);
         assert!(while_kick_is_playing > 2.0 * ducked && while_kick_is_playing > open * 0.95,
             "ratio automation should stop the ducking while the sidechain is still loud: {while_kick_is_playing}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires the installed aux-only CLAP fixture"]
+    fn an_installed_aux_only_effect_routes_both_inputs_after_reopen() {
+        use crate::control::{Command, run_in, settle_in};
+        use crate::plugins::{Available, fx_key};
+        use crate::{project_io, project_plugins, session::Session, settings_file::SettingsStore, transport::{Export, Transport}};
+        use std::time::{Duration, Instant};
+
+        let path = std::env::var_os("OS_CLAP_AUX_ONLY_FIXTURE").expect("set OS_CLAP_AUX_ONLY_FIXTURE to Aux Only Fixture.clap");
+        let library = crate::plugins::load_file(std::path::Path::new(&path), os_host::Format::Clap).unwrap();
+        let desc = library.plugins().iter().find(|d| d.id == "org.lemonstudio.test.aux-only").unwrap().clone();
+        let session = |project| {
+            let mut ses = Session::new(project, Transport::new(None), SettingsStore::memory());
+            ses.plugins.effects.push(Available { lib: library.clone(), desc: desc.clone() });
+            ses.plugins.set_rate(RATE);
+            ses
+        };
+        let (dir, mut project) = input_wavs("installed-aux-only");
+        let state = wrapper::encode(None, &project_plugins::plugin_ref(&desc, Vec::new()));
+        project.mixer[1].slots[0] = Some(SlotPlugin { id: Id::NONE, name: WRAPPER.into(), state });
+        let mut ses = session(project);
+        settle_in(&mut ses);
+        project_plugins::sync_wrapped(&mut ses);
+        let track = ses.project.mixer[1].id.0;
+        assert!(!project_plugins::slot_has_main_input(&ses.project, &ses.plugins, 1, 0));
+        assert!(run_in(&mut ses, vec![Command::SetSlotMainInput { track, slot: 0, port: 1 }]).is_err());
+        run_in(&mut ses, vec![
+            Command::SetSlot { track, slot: 0, enabled: None, mix: None, name: None, color: None, sidechain: Some(1), auto_bypass: None, threaded: None },
+            Command::SetSlotAuxInput { track, slot: 0, bus: 2, port: 2 },
+        ]).unwrap();
+
+        let file = dir.join("Inputs.lemon");
+        let (result, message) = project_io::save(&mut ses, &file);
+        assert!(result.is_ok(), "{message}");
+        let mut opened = session(Project::default());
+        project_io::open_headless(&mut opened, &file).unwrap();
+        project_plugins::sync_wrapped(&mut opened);
+        assert_eq!(opened.plugins.descriptor(fx_key(1, 0)).unwrap().id, desc.id);
+        assert_eq!(slot_input_ports(&opened.project, 1, 0), (0, 1, vec![2]));
+
+        let output = dir.join("Rendered.wav");
+        opened.plugins.set_offline(true);
+        let project = crate::edit::rack::play_project_in(&opened);
+        opened.transport.export(&project, PlayMode::Pattern(1), RATE, crate::export::Job::wav(&output));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Export::Done(result) = opened.transport.export_status() {
+                result.unwrap();
+                break;
+            }
+            assert!(Instant::now() < deadline, "aux-only export did not finish");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        opened.plugins.set_offline(false);
+        let audio = os_engine::sample::load(&output).unwrap();
+        let [own, source, room] = tone_amplitudes(audio.left[8820..17640].iter());
+        assert!(own < 0.001 && source > 0.05 && (source / room - 2.0).abs() < 0.02,
+            "the two aux signals mix 2:1, with the main signal absent: {own} / {source} / {room}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

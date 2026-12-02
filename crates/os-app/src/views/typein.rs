@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -31,7 +32,7 @@ pub fn paint(ui: &mut Ui, s: &State, e: &TextEdit, t: Target, norm: bool) {
     }
 
     // Mode buttons: the knob's unit, then "A" (normalized).
-    if let Some((label, name)) = typein::mode_button(t) {
+    if let Some((label, name)) = crate::typein_ui::mode_button(s, t) {
         let buttons = [(label, format!("Enter value as: {name}"), false), ("A", "Type in normalized value (0-1) or %".to_string(), true)];
         for (i, (label, hint, is_norm)) in buttons.into_iter().enumerate() {
             let b = Rect::new(r.x + 202.0 + 19.0 * i as f32, r.y + 3.0, 18.0, 17.0);

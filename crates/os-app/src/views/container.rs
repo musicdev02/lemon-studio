@@ -197,8 +197,13 @@ fn macros(ui: &mut Ui, s: &State, win: Rect) {
     routing_button(ui, Rect::new(win.right() - 112.0, y, 102.0, 24.0), CAct::AddMacro, "Add macro", controls.len() < crate::container::MACRO_COUNT);
 }
 
+fn auxiliary_port_button(row: Rect, output: bool) -> Rect {
+    let x = if output { row.right() + 21.0 } else { row.x - 89.0 };
+    Rect::new(x, row.y, 68.0, row.h)
+}
+
 fn routing(ui: &mut Ui, s: &State, win: Rect, list: &[Member]) {
-    use AudioEndpoint::{Input, Member as Port, Output};
+    use AudioEndpoint::{Input, Member as Port, MemberAux as Aux, Output, OutputAux};
 
     let (t, k) = s.container.at;
     let routes = crate::container_ui::shown_audio_routes(s, t, k, list);
@@ -211,26 +216,32 @@ fn routing(ui: &mut Ui, s: &State, win: Rect, list: &[Member]) {
         })
         .collect();
 
-    let note = "Drag an output to an input. Right-click an input to edit cables.";
+    let note = "Connect an output to an input. Right-click an input to edit cables.";
     ui.c.text_clip(Font::new(13), win.x + 9.0, win.y + TITLE_H, win.w - 18.0, ui.t.text_dim, note);
+    let point = |endpoint: AudioEndpoint, output: bool| {
+        let row = match endpoint {
+            OutputAux(_) => Output,
+            _ => endpoint.member().map_or(endpoint, Port),
+        };
+        let rect = nodes.iter().find(|(id, _, _)| *id == row)?.2;
+        let x = if matches!(endpoint, Aux(..) | OutputAux(_)) {
+            let button = auxiliary_port_button(rect, output);
+            if output { button.right() + 2.0 } else { button.x - 2.0 }
+        } else if output { rect.right() + 10.0 } else { rect.x - 10.0 };
+        Some((x, rect.cy()))
+    };
     for (i, route) in routes.iter().enumerate() {
-        let from = nodes.iter().find(|(endpoint, _, _)| *endpoint == route.from).map(|(_, _, rect)| *rect);
-        let to = nodes.iter().find(|(endpoint, _, _)| *endpoint == route.to).map(|(_, _, rect)| *rect);
-        let (Some(from), Some(to)) = (from, to) else { continue };
+        let (Some(from), Some(to)) = (point(route.from, true), point(route.to, false)) else { continue };
         let lane = (i % 12) as f32 * 6.0;
         let (right, left) = (win.right() - 18.0 - lane, win.x + 18.0 + lane);
-        let crossover = if from.y < to.y { to.y - 3.0 } else { to.bottom() + 3.0 };
+        let crossover = if from.1 < to.1 { to.1 - NODE_H / 2.0 } else { to.1 + NODE_H / 2.0 };
         let ink = ui.t.text_faint.mix(ui.t.accent, 0.15 + route.gain * 0.85);
-        ui.c.polyline(&[
-            (from.right() + 10.0, from.cy()), (right, from.cy()), (right, crossover),
-            (left, crossover), (left, to.cy()), (to.x - 10.0, to.cy()),
-        ], 1.5, ink);
+        ui.c.polyline(&[from, (right, from.1), (right, crossover), (left, crossover), (left, to.1), to], 1.5, ink);
     }
     if let Some(source) = s.container.route_from
-        && let Some((_, _, rect)) = nodes.iter().find(|(endpoint, _, _)| *endpoint == source)
+        && let Some(from) = point(source, true)
         && win.contains(ui.mouse.0, ui.mouse.1)
     {
-        let from = (rect.right() + 10.0, rect.cy());
         let to = ui.mouse;
         ui.c.polyline(&[from, (from.0 + 13.0, from.1), (to.0 - 10.0, to.1), to], 1.5, ui.t.accent);
     }
@@ -249,6 +260,21 @@ fn routing(ui: &mut Ui, s: &State, win: Rect, list: &[Member]) {
             let hovered = ui.hit(area, Action::Container(CAct::AudioSource(endpoint)), format!("Audio output: {name}"));
             let selected = s.container.route_from == Some(endpoint);
             ui.c.fill_circle(x, y, 4.0, if hovered || selected { ui.t.accent } else { ui.t.text_dim });
+        }
+        if endpoint == Output && k != crate::container::CHANNEL {
+            routing_button(ui, auxiliary_port_button(rect, false), CAct::ContainerAudioOutputs, "Aux out", true);
+        }
+        if let Port(id) = endpoint {
+            for output in [false, true] {
+                let advertised = crate::container::auxiliary_audio_ports(&s.session, t, k, id, output).iter().any(Option::is_some);
+                let connected = routes.iter().any(|route|
+                    matches!(if output { route.from } else { route.to }, Aux(owner, _) if owner == id)
+                );
+                if advertised || connected {
+                    routing_button(ui, auxiliary_port_button(rect, output), CAct::AuxiliaryAudioPorts(id, output),
+                        if output { "Aux out" } else { "Aux in" }, true);
+                }
+            }
         }
     }
     let y = win.bottom() - 30.0;

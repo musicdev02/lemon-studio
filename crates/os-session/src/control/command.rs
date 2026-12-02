@@ -21,14 +21,24 @@ pub struct ContainerAudioRouteIn {
     pub from: u32,
     pub to: u32,
     pub gain: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_bus: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_bus: Option<u8>,
 }
 
 impl From<ContainerAudioRouteIn> for crate::container::AudioRoute {
     fn from(route: ContainerAudioRouteIn) -> Self {
         use crate::container::AudioEndpoint;
+        let port = |id, bus, boundary| match (id, bus) {
+            (0, Some(bus)) if boundary == AudioEndpoint::Output => AudioEndpoint::OutputAux(bus),
+            (id, Some(bus)) => AudioEndpoint::MemberAux(id, bus),
+            (0, None) => boundary,
+            (id, None) => AudioEndpoint::Member(id),
+        };
         Self {
-            from: if route.from == 0 { AudioEndpoint::Input } else { AudioEndpoint::Member(route.from) },
-            to: if route.to == 0 { AudioEndpoint::Output } else { AudioEndpoint::Member(route.to) },
+            from: port(route.from, route.from_bus, AudioEndpoint::Input),
+            to: port(route.to, route.to_bus, AudioEndpoint::Output),
             gain: route.gain,
         }
     }
@@ -36,11 +46,14 @@ impl From<ContainerAudioRouteIn> for crate::container::AudioRoute {
 
 impl From<crate::container::AudioRoute> for ContainerAudioRouteIn {
     fn from(route: crate::container::AudioRoute) -> Self {
-        let member = |endpoint| match endpoint {
-            crate::container::AudioEndpoint::Member(id) => id,
-            _ => 0,
+        let bus = |endpoint| match endpoint {
+            crate::container::AudioEndpoint::MemberAux(_, bus) | crate::container::AudioEndpoint::OutputAux(bus) => Some(bus),
+            _ => None,
         };
-        Self { from: member(route.from), to: member(route.to), gain: route.gain }
+        Self {
+            from: route.from.member().unwrap_or(0), to: route.to.member().unwrap_or(0), gain: route.gain,
+            from_bus: bus(route.from), to_bus: bus(route.to),
+        }
     }
 }
 
@@ -3637,7 +3650,7 @@ impl Command {
             Command::ResetPlaylistTrack { track } => {
                 let t = playlist_track(track)?;
                 let tr = &mut crate::edit::playlist::arr_mut(s).tracks[usize::from(t)];
-                *tr = os_model::PlaylistTrack::new(tr.number);
+                *tr = os_model::PlaylistTrack { id: tr.id, ..os_model::PlaylistTrack::new(tr.number) };
                 none
             }
 

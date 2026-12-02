@@ -23,6 +23,7 @@ pub(crate) struct TakeTick {
 pub(crate) const TICK_RING: usize = 4096;
 
 /// Boundary frames from the start of one recorded file, in its capture timebase.
+#[derive(Debug)]
 pub(crate) struct TakeTiming {
     rate: u32,
     ppq: u16,
@@ -120,12 +121,67 @@ impl TakeTiming {
     /// Offset measured from a piece's source start, in the current project timebase. Existing trims can start
     /// between recorded ticks. Snap a persisted offset back to its captured frame within rounding precision.
     pub fn source_ms(&self, start_ms: f64, ticks: u32, project_ppq: u16) -> f64 {
+        self.move_source_ms(start_ms, f64::from(ticks), project_ppq)
+    }
+
+    /// The same boundaries in the reversed sampler buffer. Its first boundary is the original file's end.
+    pub fn reversed_source_ms(&self, start_ms: f64, ticks: u32, project_ppq: u16) -> f64 {
+        let duration = f64::from(*self.frames.last().expect("validated timing boundaries")) * 1000.0 / f64::from(self.rate);
+        duration - self.move_source_ms(duration - start_ms, -f64::from(ticks), project_ppq)
+    }
+
+    fn move_source_ms(&self, start_ms: f64, ticks: f64, project_ppq: u16) -> f64 {
+        let stride = f64::from(self.ppq) / f64::from(project_ppq.max(1));
+        self.ms_at_tick(self.tick_at_ms(start_ms) + ticks * stride)
+    }
+
+    /// Move a window by the requested captured ticks, keeping the whole selection inside the recorded file.
+    pub fn slipped_window(&self, start_ms: f64, shift: f64, length: u32, project_ppq: u16, reversed: bool) -> Option<(f64, f64)> {
+        let last = (self.frames.len() - 1) as f64;
+        let stride = f64::from(self.ppq) / f64::from(project_ppq.max(1));
+        let span = f64::from(length) * stride;
+        if span > last || !start_ms.is_finite() {
+            return None;
+        }
+        let duration = self.ms_at_tick(last);
+        let original = if reversed { last - self.tick_at_ms(duration - start_ms) } else { self.tick_at_ms(start_ms) };
+        let start = (original + shift * stride).clamp(0.0, last - span);
+        let at = |tick| if reversed { duration - self.ms_at_tick(last - tick) } else { self.ms_at_tick(tick) };
+        Some((at(start), at(start + span)))
+    }
+
+    /// Extend a source edge by at most the requested signed project ticks, within the captured file.
+    pub fn extend_edge(&self, edge_ms: f64, delta: i64, project_ppq: u16, reversed: bool) -> Option<(i64, f64)> {
+        let last = (self.frames.len() - 1) as f64;
+        let frame = (edge_ms * f64::from(self.rate) / 1000.0).round();
+        let final_frame = f64::from(*self.frames.last()?);
+        if !(0.0..=final_frame).contains(&frame) {
+            return None;
+        }
+        let duration = self.ms_at_tick(last);
+        let tick = if reversed { last - self.tick_at_ms(duration - edge_ms) } else { self.tick_at_ms(edge_ms) };
+        let stride = f64::from(self.ppq) / f64::from(project_ppq.max(1));
+        let remaining = if delta < 0 { tick } else { last - tick };
+        // A mathematically exact boundary can land just below an integer after converting timebases.
+        let available = (remaining / stride + 1e-8).floor() as u64;
+        let applied = delta.unsigned_abs().min(available) as i64 * delta.signum();
+        if applied == 0 {
+            return Some((0, edge_ms));
+        }
+        let next = tick + applied as f64 * stride;
+        let source = if reversed { duration - self.ms_at_tick(last - next) } else { self.ms_at_tick(next) };
+        Some((applied, source))
+    }
+
+    fn tick_at_ms(&self, start_ms: f64) -> f64 {
         let frame = (start_ms * f64::from(self.rate) / 1000.0).round().max(0.0) as u32;
         let hi = self.frames.partition_point(|&p| p < frame).clamp(1, self.frames.len() - 1);
         let (a, b) = (self.frames[hi - 1], self.frames[hi]);
-        let origin = (hi - 1) as f64 + f64::from(frame.saturating_sub(a)) / f64::from(b - a);
-        let tick = (origin + f64::from(ticks) * f64::from(self.ppq) / f64::from(project_ppq.max(1)))
-            .min((self.frames.len() - 1) as f64);
+        (hi - 1) as f64 + f64::from(frame.clamp(a, b) - a) / f64::from(b - a)
+    }
+
+    fn ms_at_tick(&self, tick: f64) -> f64 {
+        let tick = tick.clamp(0.0, (self.frames.len() - 1) as f64);
         let left = tick.floor() as usize;
         let a = f64::from(self.frames[left]);
         let b = f64::from(self.frames[(left + 1).min(self.frames.len() - 1)]);

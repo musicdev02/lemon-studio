@@ -219,9 +219,9 @@ impl Plugin for LemonTrio {
     fn initialize(&mut self, _layout: &AudioIOLayout, config: &BufferConfig, _ctx: &mut impl InitContext<Self>) -> bool {
         self.engine.set_rate(config.sample_rate);
         // A restored state names the custom shape's sample: load it now (initialize may block). One that cannot be read
-        // stays named, so the state keeps it, and plays silence.
+        // stays named and plays silence. Retry it on reinitialization if the source returns.
         let path = self.params.sample_path.read().map(|p| p.clone()).unwrap_or_default();
-        if path != self.shared.loaded_path() {
+        if path != self.shared.loaded_path() || (!path.is_empty() && self.shared.wave().is_none()) {
             if path.is_empty() {
                 self.shared.set_custom(None, "", &self.params);
             } else if let Err(e) = self.shared.load(&path, &self.params) {

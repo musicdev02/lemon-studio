@@ -182,10 +182,10 @@ fn articulate(ui: &mut Ui, s: &State, x: f32, y: f32) {
     let set = s.piano_dlg.articulation;
     label(ui, f, x + 18.0, y + 48.0, -1, t.text, "Gate length");
     phrase_menu(ui, Rect::new(x + 120.0, y + 37.0, 110.0, 22.0), Act::GateMenu, &format!("{}%", set.gate), "Set the note length as a percentage");
-    let r = Rect::new(x + 13.0, y + 67.0, 218.0, 22.0);
-    let hover = ui.hit(r, Action::PianoDlg(Act::GateToOnset), "Use the time to the next note as the length before gating");
-    led(ui, x + 20.0, r.cy(), set.to_onset, hover, false);
-    label(ui, f, x + 31.0, r.cy(), -1, t.text, "Fit to next onset");
+    switch(ui, s, x, y, 20.0, 73.0, Act::GateToOnset, "Fit to next onset", "Use the time to the next note as the length before gating", f, false);
+    if dlg::gate_selection_available(s) {
+        switch(ui, s, x, y, 20.0, 95.0, Act::GateOnlySelection, "Only with selection", "Use selected notes to find the next onset", f, false);
+    }
 }
 
 fn phrase_menu(ui: &mut Ui, r: Rect, act: Act, name: &str, hint: &'static str) {
@@ -241,14 +241,20 @@ fn properties(ui: &mut Ui, s: &State, x: f32, y: f32) {
     let note = &draft.note;
     let t = ui.t;
     let f = Font::new(14);
+    if draft.count() > 1 {
+        label(ui, f, x + 16.0, y + 45.0, -1, t.text, &format!("{} selected notes", draft.count()));
+    }
     for (i, field) in Field::ALL.into_iter().enumerate() {
+        if !draft.allows(field) { continue; }
         let x = x + 16.0 + (i / 6) as f32 * 180.0;
         let y = y + 35.0 + (i % 6) as f32 * 25.0;
         label(ui, f, x, y + 10.0, -1, t.text, field.name());
         let r = Rect::new(x + 88.0, y, 75.0, 20.0);
         let hover = ui.hit(r, Action::PianoDlg(Act::PropertyField(field)), field.name());
         super::button_face(ui, r, if hover { Look::Hover } else { Look::Off });
-        let value = if field == Field::Key {
+        let value = if draft.mixed(field) {
+            "Mixed".into()
+        } else if field == Field::Key {
             format!("{} ({})", field.value(note), key_name(i32::from(note.key)))
         } else {
             field.value(note).to_string()
@@ -259,8 +265,10 @@ fn properties(ui: &mut Ui, s: &State, x: f32, y: f32) {
         let cx = x + 20.0 + i as f32 * 120.0;
         let cy = y + 186.0;
         let r = Rect::new(cx - 8.0, cy - 9.0, 112.0, 19.0);
-        let hover = ui.hit(r, Action::PianoDlg(Act::PropertyFlag(flag)), flag.name());
-        led(ui, cx, cy, flag.is_on(note), hover, false);
+        let mixed = draft.mixed_flag(flag);
+        let hint = if mixed { format!("{} differs across the selected notes", flag.name()) } else { flag.name().into() };
+        let hover = ui.hit(r, Action::PianoDlg(Act::PropertyFlag(flag)), hint);
+        led(ui, cx, cy, !mixed && flag.is_on(note), hover, false);
         label(ui, f, cx + 11.0, cy, -1, t.text, flag.name());
     }
 }
