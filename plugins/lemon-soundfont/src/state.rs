@@ -132,6 +132,17 @@ impl State {
         HEAD + 1 + usize::from(self.raw[HEAD])
     }
 
+    /// The two known file layouts have the same length-prefixed path. A portable copy leaves unknown versions and
+    /// incomplete states untouched. Version 6 must contain the preset index, in addition to the effect routing.
+    pub fn has_known_path_layout(&self) -> bool {
+        let tail = match self.version() {
+            2 => TAIL_V2.len(),
+            6 => V6_INDEX + std::mem::size_of::<u32>(),
+            _ => return false,
+        };
+        self.raw.len() >= self.path_end() + tail
+    }
+
     /// The font's path as stored (FL may write `%USERPROFILE%`-style placeholders).
     pub fn path(&self) -> String {
         self.raw[HEAD + 1..self.path_end()].iter().map(|&c| c as char).collect()

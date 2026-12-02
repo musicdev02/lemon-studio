@@ -66,6 +66,45 @@ pub fn store(proj: &mut Project, plugins: &Plugins) {
     }
 }
 
+/// Relocate the known v2/v6 font path in an archive's copy of a channel, keeping its prefix and opaque tail.
+/// The archive name must fit the original's one-byte length and Latin-1 encoding.
+pub(crate) fn map_media(ch: &mut Channel, map: impl FnOnce(&str) -> Option<String>) -> Result<(), &'static str> {
+    #[cfg(feature = "stock-soundfont")]
+    {
+        if !is_soundfont(ch) {
+            return Ok(());
+        }
+        let Some(mut state) = ch.plugin_state.as_deref().and_then(lemon_soundfont::state::State::parse)
+            .filter(lemon_soundfont::state::State::has_known_path_layout) else { return Ok(()) };
+        let stored = state.path();
+        if stored.is_empty() || stored.contains('\0') {
+            return Ok(());
+        }
+        let resolved = resolve_font_path(&stored);
+        if let Some(path) = map(&resolved) {
+            if path.is_empty() || path.chars().count() > usize::from(u8::MAX)
+                || path.chars().any(|c| c == '\0' || u8::try_from(c).is_err())
+            {
+                return Err("SoundFont archive path must fit in 255 Latin-1 bytes");
+            }
+            state.set_path(&path);
+            ch.plugin_state = Some(state.to_bytes());
+        }
+    }
+    #[cfg(not(feature = "stock-soundfont"))]
+    let _ = (ch, map);
+    Ok(())
+}
+
+#[cfg(feature = "stock-soundfont")]
+fn resolve_font_path(stored: &str) -> String {
+    if stored.starts_with("./") || stored.starts_with(".\\") {
+        stored.to_owned()
+    } else {
+        lemon_soundfont::resolve(stored)
+    }
+}
+
 /// The plugin state for a channel's state: the stored font path resolved for the plugin to open (placeholders made
 /// real), the stored path kept in the state.
 pub fn plugin_state(st: &crate::settings_file::SettingsStore, fl: &[u8]) -> Vec<u8> {
@@ -76,7 +115,7 @@ fn plugin_state_with_quality(st: &crate::settings_file::SettingsStore, fl: &[u8]
     #[cfg(feature = "stock-soundfont")]
     {
         let stored = lemon_soundfont::params::stored_path(fl);
-        let path = if stored.is_empty() { String::new() } else { crate::plugins::resolve_sample(st, &lemon_soundfont::resolve(&stored)) };
+        let path = if stored.is_empty() { String::new() } else { crate::plugins::resolve_sample(st, &resolve_font_path(&stored)) };
         lemon_soundfont::params::plugin_state_with_quality(fl, &path, quality)
     }
     #[cfg(not(feature = "stock-soundfont"))]
@@ -138,6 +177,48 @@ mod tests {
         assert!(is_file_name("SoundFont Player"));
         assert!(is_file_name("fruity SoundFont Player"));
         assert!(!is_file_name("Fruity Slicer"));
+    }
+
+    #[cfg(feature = "stock-soundfont")]
+    #[test]
+    fn archive_relocation_preserves_both_versions_headers_and_opaque_suffixes() {
+        const HEAD: usize = 56;
+        let source = b"X:\\Banks\\Acoustic.sf2";
+        for (id, version, suffix_len) in [(FILE_NAME, 2u32, 15), (FILE_NAME_64, 6, 35)] {
+            let mut raw = lemon_soundfont::state::State::default().to_bytes()[..HEAD].to_vec();
+            raw[..4].copy_from_slice(&version.to_le_bytes());
+            raw[8..12].copy_from_slice(&17u32.to_le_bytes());
+            raw.push(source.len() as u8);
+            raw.extend(source);
+            let suffix: Vec<_> = (1..=suffix_len).collect();
+            raw.extend(&suffix);
+            let mut ch = Channel { kind: ChannelKind::Plugin, plugin: Some(id.into()), plugin_state: Some(raw.clone()), ..Default::default() };
+            map_media(&mut ch, |path| {
+                assert_eq!(path.as_bytes(), source);
+                None
+            }).unwrap();
+            assert_eq!(ch.plugin_state.as_ref(), Some(&raw));
+            for illegal in ["./bad♪.sf2".to_owned(), format!("./{}.sf2", "a".repeat(255))] {
+                assert!(map_media(&mut ch, |_| Some(illegal)).is_err());
+                assert_eq!(ch.plugin_state.as_ref(), Some(&raw));
+            }
+            map_media(&mut ch, |_| Some("./Piano_2.sf2".into())).unwrap();
+            let moved = ch.plugin_state.as_ref().unwrap();
+            assert_eq!(&moved[..HEAD], &raw[..HEAD]);
+            assert_eq!(&moved[HEAD + 1 + usize::from(moved[HEAD])..], suffix.as_slice());
+            assert_eq!(lemon_soundfont::params::stored_path(moved), "./Piano_2.sf2");
+            assert_eq!(ch.plugin.as_deref(), Some(id));
+
+            // Unknown revisions and states truncated before their required footer cannot supply an archive path.
+            raw[..4].copy_from_slice(&7u32.to_le_bytes());
+            ch.plugin_state = Some(raw.clone());
+            map_media(&mut ch, |_| panic!("unknown state layout")).unwrap();
+            raw[..4].copy_from_slice(&version.to_le_bytes());
+            raw.truncate(HEAD + 1 + source.len());
+            ch.plugin_state = Some(raw.clone());
+            map_media(&mut ch, |_| panic!("truncated state")).unwrap();
+            assert_eq!(ch.plugin_state.as_ref(), Some(&raw));
+        }
     }
 
     /// A channel's state reaches the plugin whole, and its font path is resolved for opening.
