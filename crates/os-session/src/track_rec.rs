@@ -90,7 +90,8 @@ impl TrackRing {
         let last = self.last_tick.load(Ordering::Relaxed);
         let region = punches.at(tick);
         let frame = (self.ring.written() / 2) as u64;
-        if last == u64::MAX || punches.at(last) != region || (looping && region.is_some() && tick <= last) {
+        let jumped = region.is_some() && (tick > last.saturating_add(1) || (looping && tick <= last));
+        if last == u64::MAX || punches.at(last) != region || jumped {
             let start = TakeStart {
                 frame,
                 tick: Some(tick),
@@ -366,7 +367,10 @@ pub(crate) fn place_recording<'a>(
             let clips = regions.entry(take.region).or_default();
             let length = take.timeline_ticks.unwrap_or_else(|| (take.frames as f64 * ticks_per_frame).ceil().max(1.0) as u32);
             let end = take.position.saturating_add(length);
-            let next_row = clips.last().map(|&(i, _)| (playlist::clips(s)[i].track + 1) % TRACKS);
+            let next_row = clips.iter().rev().find_map(|&(i, _)| {
+                let clip = &playlist::clips(s)[i];
+                (clip.position < end && clip.end() > take.position).then_some((clip.track + 1) % TRACKS)
+            });
             let preferred = next_row.unwrap_or_else(|| match mixer {
                 Some(m) => crate::track_links::record_track(s, m, take.position, end),
                 None => playlist::free_track(s, 0, take.position, end),
@@ -389,18 +393,39 @@ pub(crate) fn place_recording<'a>(
                 files.push(take.path.clone());
             }
         }
-        for clips in regions.values() {
+        for clips in regions.values_mut() {
             placed += clips.len();
             if clips.len() < 2 {
                 continue;
             }
-            // Choose a complete pass over a short pass at the beginning or at Stop. The last wins ties.
-            let active = clips.iter().max_by_key(|(_, frames)| *frames).unwrap().0;
-            let group = (1..).find(|g| used_groups.insert(*g)).unwrap();
             let arrangement = playlist::arr_mut(s);
-            for (lane, &(i, _)) in clips.iter().enumerate() {
-                arrangement.clips[i].recording = Some(os_model::RecordingTake { group, lane: lane as u32 + 1 });
-                arrangement.clips[i].muted = i != active;
+            clips.sort_by_key(|&(i, _)| arrangement.clips[i].position);
+            let mut rest = clips.as_mut_slice();
+            // Disjoint regions can come from one continuous recording through a song skip. Keep them audible
+            // independently, and give passes that cover the same material one take group.
+            while let Some((&(first, _), others)) = rest.split_first() {
+                let mut end = arrangement.clips[first].end();
+                let count = 1 + others.iter().take_while(|&&(i, _)| {
+                    let clip = &arrangement.clips[i];
+                    if clip.position >= end {
+                        return false;
+                    }
+                    end = end.max(clip.end());
+                    true
+                }).count();
+                let (passes, later) = rest.split_at_mut(count);
+                rest = later;
+                if passes.len() < 2 {
+                    continue;
+                }
+                // Preserve capture order and prefer a complete pass over a short one. The last wins ties.
+                passes.sort_by_key(|&(i, _)| i);
+                let active = passes.iter().max_by_key(|(_, frames)| *frames).unwrap().0;
+                let group = (1..).find(|g| used_groups.insert(*g)).unwrap();
+                for (lane, &(i, _)) in passes.iter().enumerate() {
+                    arrangement.clips[i].recording = Some(os_model::RecordingTake { group, lane: lane as u32 + 1 });
+                    arrangement.clips[i].muted = i != active;
+                }
             }
         }
     }
@@ -588,6 +613,126 @@ pub(crate) fn take_piece(s: &Session, original: Clip, start: u32, end: u32, timi
 mod tests {
     use super::*;
     use os_engine::RecordTap;
+
+    #[test]
+    fn a_forward_song_skip_places_mixer_audio_at_its_destination() {
+        use os_engine::{Engine, PlayMode, SampleLibrary};
+        use os_model::TimeMarker;
+        use std::path::Path;
+        use std::time::{Duration, Instant};
+
+        const RATE: u32 = 48_000;
+        let dir = std::env::temp_dir().join(format!("lemon-mixer-take-skip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = crate::settings_file::SettingsStore::memory();
+        let mut project = crate::projects::default_project(&settings);
+        project.ppq = 96;
+        project.tempo = Some(120.0);
+        project.data_folder = Some(os_model::DataFolder { choice: os_model::DataFolder::RELATIVE, folder: String::new() });
+        project.mixer[1].armed = true;
+        let mixer = project.mixer[1].index;
+        let mut s = Session::new(project, crate::transport::Transport::new(None), settings);
+        s.path = Some(dir.join("Playback skip.lemon"));
+        s.set_song_mode(true);
+        for (name, position, level) in [("Before", 0, 0.2), ("After", 192, 0.6)] {
+            let path = dir.join(format!("{name}.wav"));
+            os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&path).unwrap(), RATE, &vec![level; RATE as usize]).unwrap();
+            let clip = playlist::add_audio_clip_on(&mut s, path.to_str().unwrap(), 0, position, Some(mixer), None).unwrap();
+            assert_eq!(playlist::clips(&s)[clip].length, 96);
+        }
+        playlist::arr_mut(&mut s).markers = vec![
+            TimeMarker { kind: TimeMarker::SKIP, ..TimeMarker::new(96, "Skip") },
+            TimeMarker::new(192, "Resume"),
+        ];
+        let steps = s.history.done();
+        let originals = playlist::clips(&s).iter().map(|clip| clip.source).collect::<Vec<_>>();
+        begin(&mut s, 0);
+        let tap = s.track_rec.as_ref().unwrap().takes.clone();
+        let mut playback = Engine::new(&s.project, &mut SampleLibrary::default(), RATE, PlayMode::Song);
+        playback.set_looping(true);
+        playback.set_record_tap(Some(tap));
+        let positions = (0..192).map(|_| playback.next_tick().unwrap().1 as u32).collect::<Vec<_>>();
+        assert_eq!(&positions[94..98], &[94, 95, 192, 193]);
+        assert_eq!(positions[191], 287);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while busy(&s) && Instant::now() < deadline {
+            tick_in(&mut s, 0, None);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!busy(&s));
+        let recorded = &playlist::clips(&s)[2..];
+        let spans = recorded.iter().map(|clip| (clip.position, clip.end(), clip.timeline_length)).collect::<Vec<_>>();
+        assert_eq!(spans, [(0, 96, Some(96)), (192, 288, Some(96))], "the skipped section stays empty");
+        assert!(recorded.iter().all(|clip| !clip.muted && clip.recording.is_none()));
+        for (clip, level) in recorded.iter().zip([0.2, 0.6]) {
+            let ClipSource::Channel(ch) = clip.source else { panic!("audio clip") };
+            let path = s.project.channel(ch).unwrap().sample_path.as_deref().unwrap();
+            let path = crate::plugins::resolve_sample(&s.settings, path);
+            let audio = os_engine::sample::load(Path::new(&path)).unwrap();
+            assert_eq!(audio.frames(), RATE as usize / 2);
+            assert_eq!(playlist::window(&s, clip), (0.0, 500.0));
+            assert!((audio.left[0] - level).abs() < 1e-5);
+            assert!((audio.left[audio.frames() - 1] - level).abs() < 1e-5);
+        }
+
+        let render = |s: &Session| {
+            let mut recorded_project = (*s.project).clone();
+            let arr = recorded_project.arrangement_mut().unwrap();
+            arr.clips.retain(|clip| !originals.contains(&clip.source));
+            arr.markers.clear();
+            let mut play = Engine::new(&recorded_project, &mut SampleLibrary::default(), RATE, PlayMode::Song);
+            play.set_span(0, 288);
+            play.render_all(512)
+        };
+        let audio = render(&s);
+        let at = |tick: usize| audio[2 * tick * 250];
+        assert!((at(48) - 0.2).abs() < 1e-5);
+        assert_eq!(at(144), 0.0);
+        assert!((at(192) - 0.6).abs() < 1e-5);
+        assert_eq!(s.history.done(), steps + 1);
+        assert_eq!(crate::history::undo_in(&mut s).as_deref(), Some(crate::one_click::RECORDED));
+        assert_eq!(playlist::clips(&s).len(), 2);
+        assert_eq!(crate::history::redo_in(&mut s).as_deref(), Some(crate::one_click::RECORDED));
+        assert_eq!(render(&s), audio);
+        let path = s.path.clone().unwrap();
+        crate::project_io::save(&mut s, &path).0.unwrap();
+        let settings = crate::settings_file::SettingsStore::memory();
+        let project = crate::projects::default_project(&settings);
+        let mut reopened = Session::new(project, crate::transport::Transport::new(None), settings);
+        crate::project_io::open_headless(&mut reopened, &path).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while reopened.loading.is_some() && Instant::now() < deadline {
+            crate::project_io::host_tick(&mut reopened);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(reopened.loading.is_none());
+        assert_eq!(render(&reopened), audio);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn disjoint_sections_keep_separate_loop_take_groups() {
+        let dir = std::env::temp_dir().join(format!("lemon-mixer-take-groups-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Take.wav");
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&file).unwrap(), 48000, &vec![0.25; 48_000]).unwrap();
+        let settings = crate::settings_file::SettingsStore::memory();
+        let project = crate::projects::default_project(&settings);
+        let mut s = Session::new(project, crate::transport::Transport::new(None), settings);
+        // Recording starts after a skip. The next two passes also record the earlier section.
+        let takes = [(220, 68, 17_000), (0, 96, 24_000), (192, 96, 24_000), (0, 96, 24_000)].map(|(position, length, frames)| Placement {
+            path: file.clone(), frames, position, region: 0, timeline_ticks: Some(length),
+        });
+        assert_eq!(place_recording(&mut s, [(Some(1), takes.as_slice())], 48000, None), 4);
+        let clips = playlist::clips(&s);
+        let lanes = clips.iter().map(|clip| (clip.recording.unwrap(), clip.muted)).collect::<Vec<_>>();
+        assert_eq!((lanes[0].0.group, lanes[1].0.group), (lanes[2].0.group, lanes[3].0.group));
+        assert_ne!(lanes[0].0.group, lanes[1].0.group);
+        assert_eq!(lanes.iter().map(|(take, muted)| (take.lane, *muted)).collect::<Vec<_>>(),
+            [(1, true), (1, true), (2, false), (2, false)]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn mixer_take_follows_a_timebase_change_before_its_writer_finishes() {
