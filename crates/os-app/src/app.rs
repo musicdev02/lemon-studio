@@ -2022,6 +2022,8 @@ impl App {
 
     /// The interface's part of a save (`project_io::write_in`) or, with `copy`, of a copy (`project_io::copy_in`): what
     /// it stores into the project and the file (the playlist's view, its own state, the time spent, the data folder).
+    // The temporary committed-note projection is not a project edit and must not mark the audition as written.
+    #[allow(deprecated)]
     fn write_with(&mut self, target: &std::path::Path, edit: &mut dyn FnMut(&mut os_model::Project), copy: bool) -> (Result<u64, String>, String) {
         let s = &mut self.state;
         let mut preview = s.piano_dlg.committed_pattern(&s.session.project);
