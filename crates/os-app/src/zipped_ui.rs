@@ -39,9 +39,19 @@ pub fn import(app: &mut App, zip: PathBuf) {
     if app.state.session.zipping.is_some() {
         return;
     }
+    let s = &app.state;
+    let approved = app.unsaved().then(|| Box::new(OpenBaseline {
+        project: s.piano_dlg.committed_project(&s.session.project).into_owned(),
+        tempo: s.tempo(),
+        form: crate::lemon_state_ui::saved_form(s, &s.session.plugins),
+        plugin_edited: s.session.plugin_edited,
+        history: s.session.history.changes(),
+    }));
     let fallback = crate::user_dir::theme_dir().map(|d| d.join(UNZIP_DIR));
     let z = zip.clone();
-    run(app, Job::Import, &zip, move |done, total| unzip(&z, fallback.as_deref(), done, total).map(Done::Unzipped));
+    run(app, Job::Import, &zip, move |done, total| {
+        unzip(&z, fallback.as_deref(), done, total).map(|project| Done::Unzipped { project, approved })
+    });
 }
 
 /// FILE > Export zipped project...: a Save dialog for the .zip, in the project's folder, named after it.
@@ -120,7 +130,20 @@ pub fn tick(app: &mut App) {
     };
     let z = app.state.session.zipping.take().expect("checked");
     match result {
-        Ok(Done::Unzipped(project)) => app.open(project),
+        Ok(Done::Unzipped { project, approved }) => {
+            let s = &app.state;
+            let needs_confirmation = approved.as_ref().is_none_or(|before| {
+                let committed = s.piano_dlg.committed_project(&s.session.project);
+                !crate::projects::same_as_saved(&before.project, &committed) || before.tempo != s.tempo()
+                    || before.form != crate::lemon_state_ui::saved_form(s, &s.session.plugins)
+                    || (s.session.plugin_edited && (!before.plugin_edited || before.history != s.session.history.changes()))
+            });
+            if needs_confirmation {
+                app.ask_discard("opening the zipped project", crate::dialog::Next::Open(project));
+            } else {
+                app.open(project);
+            }
+        }
         Ok(Done::Zipped { zip, samples, missing }) => {
             app.state.message = Some(format!("Exported {} with {samples} samples", zip.display()));
             if !missing.is_empty() {
@@ -169,6 +192,22 @@ mod tests {
             tick(app);
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+    }
+
+    fn seed_project(dir: &Path, name: &str, level: f32, tempo: f64) -> (App, PathBuf) {
+        let wave = dir.join(format!("{name}.wav"));
+        os_engine::wav::write_f32_stereo(&mut File::create(&wave).unwrap(), 44_100, &[level; 512]).unwrap();
+        let mut app = App::new(None);
+        let settings = app.state.session.settings.clone();
+        app.state.session.project = crate::locked::Locked::new(crate::projects::empty_project(&settings));
+        app.state.session.file = None;
+        crate::control::command::Command::AddAudioClip {
+            path: wave.to_str().unwrap().into(), track: 1, position: 0, mixer: None,
+        }.apply(&mut app.state.session).unwrap();
+        app.state.set_tempo(tempo);
+        let project = dir.join(format!("{name}.lemon"));
+        assert!(app.save_to_result(project.clone()));
+        (app, project)
     }
 
     /// Two equal-length samples of the same name keep their identities through native save and archive reopen,
@@ -248,24 +287,9 @@ mod tests {
     #[test]
     fn a_pending_zip_import_cannot_replace_a_project_opened_after_it() {
         let d = temp("open-handoff");
-        let seed = |base: &str, level: f32, tempo: f64| {
-            let wave = d.join(format!("{base}.wav"));
-            os_engine::wav::write_f32_stereo(&mut File::create(&wave).unwrap(), 44_100, &[level; 512]).unwrap();
-            let mut app = App::new(None);
-            let settings = app.state.session.settings.clone();
-            app.state.session.project = crate::locked::Locked::new(crate::projects::empty_project(&settings));
-            app.state.session.file = None;
-            crate::control::command::Command::AddAudioClip {
-                path: wave.to_str().unwrap().into(), track: 1, position: 0, mixer: None,
-            }.apply(&mut app.state.session).unwrap();
-            app.state.set_tempo(tempo);
-            let project = d.join(format!("{base}.lemon"));
-            assert!(app.save_to_result(project.clone()));
-            (app, project)
-        };
-        let (_, later) = seed("Later", -0.25, 142.0);
+        let (_, later) = seed_project(&d, "Later", -0.25, 142.0);
         let later_bytes = std::fs::read(&later).unwrap();
-        let (mut app, _) = seed("Archived", 0.25, 111.0);
+        let (mut app, _) = seed_project(&d, "Archived", 0.25, 111.0);
         let zip = d.join("Package.zip");
         export(&mut app, zip.clone());
         app.drop_file(later.clone());
@@ -298,6 +322,73 @@ mod tests {
         let path = crate::plugins::resolve_sample(&app.state.session.settings, stored);
         assert_eq!(os_engine::sample::load_shared(Path::new(&path)).unwrap().left[0], -0.25);
         assert_eq!(os_engine::sample::load_shared(&extracted.with_extension("wav")).unwrap().left[0], 0.25);
+        os_engine::sample::set_thread_search_folders(Vec::new());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn zip_open_asks_to_save_audio_added_while_extraction_runs() {
+        let d = temp("open-late-edit");
+        let (mut archived, _) = seed_project(&d, "Archived", 0.25, 111.0);
+        let zip = d.join("Package.zip");
+        export(&mut archived, zip.clone());
+        wait_for_worker(&mut archived);
+        let (mut app, active) = seed_project(&d, "Active", -0.25, 142.0);
+        let original = std::fs::read(&active).unwrap();
+        let wave = d.join("New clip.wav");
+        os_engine::wav::write_f32_stereo(&mut File::create(&wave).unwrap(), 44_100, &[0.5; 512]).unwrap();
+        let before = app.state.session.history.at();
+
+        crate::dialog::fake::live(true);
+        app.drop_file(zip.clone());
+        assert!(app.state.session.zipping.is_some());
+        crate::control_ui::apply(&mut app.state, &crate::control::By::Client("Test".into()), Some("Add audio"), vec![
+            crate::control::Command::AddAudioClip { path: wave.to_str().unwrap().into(), track: 1, position: 192, mixer: None },
+        ]).unwrap();
+        assert_eq!(app.state.session.history.at(), before + 1);
+        wait_for_worker(&mut app);
+        assert!(app.modal_open(), "opening a ZIP must confirm the new edit");
+        assert_eq!(app.state.session.path.as_deref(), Some(active.as_path()));
+        app.dialog_click(crate::dialog::DHit::Button(2));
+        assert!(!app.modal_open() && app.unsaved());
+        assert_eq!(std::fs::read(&active).unwrap(), original);
+        crate::history_ui::undo(&mut app.state).unwrap();
+        assert_eq!(app.state.session.project.channels.len(), 1);
+        assert!(!app.unsaved());
+
+        app.drop_file(zip.clone());
+        crate::history_ui::redo(&mut app.state).unwrap();
+        wait_for_worker(&mut app);
+        assert!(app.modal_open());
+        app.dialog_click(crate::dialog::DHit::Button(0));
+        let extracted = d.join("Package/Archived.lemon");
+        assert_eq!(app.state.session.path.as_deref(), Some(extracted.as_path()));
+        assert_eq!(os_engine::sample::load_shared(&extracted.with_extension("wav")).unwrap().left[0], 0.25);
+
+        let mut reopened = App::new(Some(active.clone()));
+        let path = reopened.state.session.project.channels[1].sample_path.as_deref().unwrap();
+        assert_eq!(os_engine::sample::load_shared(Path::new(path)).unwrap().left[0], 0.5);
+        let saved = std::fs::read(&active).unwrap();
+        assert_ne!(saved, original);
+
+        reopened.state.set_tempo(150.0);
+        reopened.drop_file(zip.clone());
+        assert!(reopened.modal_open() && reopened.state.session.zipping.is_none());
+        reopened.dialog_click(crate::dialog::DHit::Button(1));
+        reopened.state.set_tempo(151.0);
+        wait_for_worker(&mut reopened);
+        assert!(reopened.modal_open(), "the prior answer covered only the edits already present");
+        reopened.dialog_click(crate::dialog::DHit::Button(2));
+        assert_eq!(reopened.state.tempo(), 151.0);
+
+        reopened.drop_file(zip);
+        assert!(reopened.modal_open() && reopened.state.session.zipping.is_none());
+        reopened.dialog_click(crate::dialog::DHit::Button(1));
+        wait_for_worker(&mut reopened);
+        assert!(!reopened.modal_open(), "a previously authorized discard should need only one prompt");
+        assert_eq!(reopened.state.session.path.as_deref(), Some(extracted.as_path()));
+        assert_eq!(std::fs::read(active).unwrap(), saved);
+        crate::dialog::fake::live(false);
         os_engine::sample::set_thread_search_folders(Vec::new());
         std::fs::remove_dir_all(d).unwrap();
     }

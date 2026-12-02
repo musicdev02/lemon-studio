@@ -53,10 +53,19 @@ impl Job {
 }
 
 pub enum Done {
-    /// The project file unzipped.
-    Unzipped(PathBuf),
+    /// The project file unzipped, with any changes that were already in the active project when it started.
+    Unzipped { project: PathBuf, approved: Option<Box<OpenBaseline>> },
     /// The zip written, how many samples it holds, and the samples not found (not in it).
     Zipped { zip: PathBuf, samples: usize, missing: Vec<String> },
+}
+
+/// The active project's unsaved state already considered by the open request, before the extraction worker started.
+pub struct OpenBaseline {
+    pub project: os_model::Project,
+    pub tempo: f64,
+    pub form: Vec<u8>,
+    pub plugin_edited: bool,
+    pub history: u64,
 }
 
 /// The file name of a stored sample path (either slash).
