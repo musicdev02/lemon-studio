@@ -852,6 +852,12 @@ mod tests {
     /// node's own name, its state), node k with id 1002 + 3k, its audio input 1003 + 3k and output 1004 + 3k; Audio
     /// input 1000 and Audio output 1001; then `links` as (to, from, level).
     fn patcher_state(nodes: &[(&str, &str, &[u8])], links: &[(u32, u32, f32)]) -> Vec<u8> {
+        patcher_state_with_key(nodes, links, None)
+    }
+
+    fn patcher_state_with_key(
+        nodes: &[(&str, &str, &[u8])], links: &[(u32, u32, f32)], key: Option<(usize, u32)>,
+    ) -> Vec<u8> {
         let chunk = |id: u32, body: &[u8]| -> Vec<u8> { [&id.to_le_bytes()[..], &(body.len() as u64).to_le_bytes(), body].concat() };
         let utf16 = |s: &str| -> Vec<u8> { s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect() };
         let words = |w: &[u32]| -> Vec<u8> { w.iter().flat_map(|x| x.to_le_bytes()).collect() };
@@ -866,6 +872,9 @@ mod tests {
             g.extend(chunk(5005, state));
             g.extend(chunk(5009, &words(&[0, 0, id + 1, 0, os_flp::patcher::AUDIO_IN, 0, 0])));
             g.extend(chunk(5009, &words(&[0, 0, id + 2, 0, os_flp::patcher::AUDIO_OUT, 0, 0])));
+            if let Some((_, port)) = key.filter(|&(i, _)| i == k) {
+                g.extend(chunk(5009, &words(&[0, 2, port, 0, os_flp::patcher::SIDECHAIN_IN, 0, 0])));
+            }
             g.extend(chunk(5001, &[]));
             b.extend(chunk(0, &g));
         }
@@ -2226,6 +2235,74 @@ mod tests {
         a.state.session.plugins.containers[&fx_key(2, 0)].fx.lock().unwrap().process_fx(48_000, &mut left, &mut right);
         assert_eq!(left, [0.3125, -0.625]);
         assert_eq!(right, [0.15625, 0.0]);
+    }
+
+    #[cfg(feature = "stock-limiter")]
+    #[test]
+    fn imported_patcher_sidechain_ducks_and_survives_project_reopen() {
+        use AudioEndpoint::{Input, MemberAux};
+        use os_engine::{HostedEffect, effects::dynamics::{COMP_REL, COMP_RATIO, COMP_THRES, LIM_ATT}};
+
+        let mut state = lemon_limiter::params::default_state();
+        for (param, value) in [(COMP_THRES, 170), (COMP_RATIO, 1000), (COMP_REL, 2500), (LIM_ATT, 0)] {
+            lemon_limiter::params::set_field(&mut state, param + 1, value);
+        }
+        let patch = patcher_state_with_key(
+            &[("Fruity Limiter", "Keyed limiter", &state)],
+            &[(1003, 1000, 0.125), (1012, 1000, 1.0), (1001, 1004, 1.0)],
+            Some((0, 1012)),
+        );
+        let dir = std::env::temp_dir().join(format!("lemon-patcher-key-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let flp = dir.join("Extra input.flp");
+        let mut seed = App::new(None);
+        seed.state.session.project = crate::locked::Locked::new(crate::projects::test_project());
+        let slot = &mut seed.state.session.project.get_mut().mixer[2].slots[0];
+        *slot = Some(SlotPlugin { id: Id::NONE, name: os_flp::patcher::PATCHER.into(), state: patch });
+        seed.save_to(flp.clone());
+        let open = |path| {
+            let mut app = App::new(None);
+            app.state.session.plugins.effects = crate::plugins::builtin_effects();
+            app.state.session.plugins.set_rate(48_000);
+            app.open(path);
+            tick(&mut app);
+            app
+        };
+        let mut a = open(flp.clone());
+        assert_eq!(a.state.session.path.as_deref(), Some(flp.as_path()));
+        let port = MemberAux(1, 0);
+        let cable = AudioRoute { from: Input, to: port, gain: 1.0 };
+        let routes = audio_routes(&a.state.session, 2, 0).expect("imported Patcher audio graph");
+        assert!(routes.contains(&cable));
+        let rms = |app: &App| {
+            let mut chain = app.state.session.plugins.containers[&fx_key(2, 0)].fx.lock().unwrap();
+            chain.reset_fx();
+            let (mut left, mut right) = ([0.0_f32; 512], [0.0_f32; 512]);
+            for block in 0..32 {
+                for (i, (l, r)) in left.iter_mut().zip(&mut right).enumerate() {
+                    *l = 0.9 * (std::f32::consts::TAU * (block * 512 + i) as f32 / 96.0).sin();
+                    *r = *l;
+                }
+                chain.process_fx(48_000, &mut left, &mut right);
+            }
+            (left.iter().map(|v| v * v).sum::<f32>() / left.len() as f32).sqrt()
+        };
+        let ducked = rms(&a);
+        let owner = container_id(&mut a.state, 2, 0).unwrap();
+        assert!(edit_audio_route(&mut a.state, owner, Input, port, None).is_none());
+        tick(&mut a);
+        let unkeyed = rms(&a);
+        assert!(ducked > 1e-4 && unkeyed > 2.0 * ducked, "ducked {ducked}, unkeyed {unkeyed}");
+        assert_eq!(crate::history_ui::undo(&mut a.state).as_deref(), Some("Container audio routing"));
+        tick(&mut a);
+        assert!((rms(&a) - ducked).abs() < 1e-6);
+        let path = dir.join("Keyed limiter.lemon");
+        a.save_to(path.clone());
+        let back = open(path.clone());
+        assert_eq!(back.state.session.path.as_deref(), Some(path.as_path()));
+        assert_eq!(audio_routes(&back.state.session, 2, 0), Some(routes));
+        assert!((rms(&back) - ducked).abs() < 1e-6);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     // spec: plugins/patcher/README.md "3.3 Patcherize (slot menu, channel menu)" (Shift+drop), "2.8 Presets and Patcherize"

@@ -250,8 +250,8 @@ limits. Disabled controls show their availability in the hint panel. [Project ro
   and pick each destination. Edit the percentages at the two ends of the knob's travel to narrow or reverse the
   range. Macros can drive member wet and dry levels, record pattern events, or follow automation clips. Native
   projects keep the controls and their connections. Removing a connection restores its previous value.
-- Imported Patcher slots open as containers when their linked effects form a serial chain or a supported
-  single-bus stereo graph. Patches with sidechains, event links or multiple audio buses retain their original state.
+- Imported Patcher effect slots open as Containers from serial and parallel stereo graphs, including cables to an
+  effect's single sidechain input. The import hint identifies external sidechains, event links and ambiguous buses.
 - Instrument containers: the channel rack menu's Wrap in container (the original's Patcherize) moves a plugin
   channel's instrument, with its state, into a container on the channel, one undo step. The channel stays a channel
   (its name, steps, piano roll, mixer track, volume and pan); the container plays its notes through its plugins in

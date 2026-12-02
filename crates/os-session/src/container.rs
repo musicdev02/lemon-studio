@@ -928,6 +928,7 @@ pub fn open_patchers(s: &mut crate::session::Session, effects: &[crate::plugins:
                 StereoPort::Input => AudioEndpoint::Input,
                 StereoPort::Output => AudioEndpoint::Output,
                 StereoPort::Node(index) => AudioEndpoint::Member(1 + order.binary_search(&index).expect("the graph lists every linked effect") as u32),
+                StereoPort::NodeKey(index) => AudioEndpoint::MemberAux(1 + order.binary_search(&index).expect("the graph lists every linked effect") as u32, 0),
             };
             let routes = edges.iter().map(|e| AudioRoute { from: port(e.from), to: port(e.to), gain: e.level }).collect::<Vec<_>>();
             if chain::validate_audio_routes(&list.iter().map(|m| m.id).collect::<Vec<_>>(), &routes).is_err() {
