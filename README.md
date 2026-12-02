@@ -135,7 +135,7 @@ These `codex-dex` preview builds are available for manual installation. Automati
 | Platform | Download |
 |---|---|
 | Windows x64 | [LemonStudio.exe](https://github.com/tomasedisonn80/LM-STUDIO/releases/download/codex-dex-preview-c6deb089/LemonStudio.exe) |
-| macOS Apple silicon | [Build status](https://github.com/tomasedisonn80/LM-STUDIO/actions/runs/46929478163) |
+| macOS Apple silicon | [App ZIP](https://github.com/tomasedisonn80/LM-STUDIO/releases/download/codex-dex-preview-c6deb089/LemonStudio-2026.12.2.1-macos-aarch64.zip) |
 | Linux x64 | [LemonStudio.AppImage](https://github.com/tomasedisonn80/LM-STUDIO/releases/download/codex-dex-preview-c6deb089/LemonStudio.AppImage) |
 
 ### Build from source
