@@ -189,7 +189,7 @@ impl Default for PianoState {
 pub(crate) struct SelectionSnapshot {
     pub notes: Vec<usize>,
     pub filtered: bool,
-    range: Option<(u32, u32)>,
+    pub range: Option<(u32, u32)>,
 }
 
 impl PianoState {

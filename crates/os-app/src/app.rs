@@ -15,7 +15,7 @@ use crate::knobs::KnobUi;
 use crate::history::ChannelControl;
 use crate::project_io::WriteKind;
 use std::borrow::Cow;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use os_engine::PlayMode;
 use os_model::{ChannelKind, Note, Project};
@@ -2321,6 +2321,20 @@ impl App {
                     self.quant_command(crate::quantize::QCmd::Template(Some(p)));
                 }
             }
+            Then::SaveQuantGroove(groove) => {
+                if let Some(path) = file {
+                    let ext = crate::quantize::GROOVE_EXTENSION;
+                    let message = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)) {
+                        match groove.save(&path) {
+                            Ok(()) => format!("Saved groove {}", path.display()),
+                            Err(e) => format!("Could not save groove: {e}"),
+                        }
+                    } else {
+                        format!("Use the .{ext} file extension to save a groove")
+                    };
+                    self.say(message);
+                }
+            }
             Then::ChopPattern => {
                 if let Some(p) = file {
                     self.chop_command(Some(p));
@@ -3816,6 +3830,15 @@ impl App {
 
     /// A template or duration mode picked for the Quantize dialog (its menus, its file dialog).
     pub fn quant_command(&mut self, c: crate::quantize::QCmd) {
+        if c == crate::quantize::QCmd::SaveGroove {
+            match crate::piano_dlg::capture_groove(&self.state) {
+                Ok(groove) => self.file_dialog(crate::filedlg::FileDlg::new(
+                    crate::filedlg::Mode::Save, "Save quantize groove", "quantizer", crate::dialog::Then::SaveQuantGroove(groove),
+                ).filter("Lemon groove", &[crate::quantize::GROOVE_EXTENSION]).name("Groove")),
+                Err(e) => self.say(e),
+            }
+            return;
+        }
         if let Some(m) = crate::piano_dlg::quant_cmd(&mut self.state, c) {
             self.state.message = Some(m);
         }
@@ -3935,14 +3958,17 @@ impl App {
             }
             Act::TemplateFolder => {
                 let chop = s.piano_dlg.tool == dlg::Tool::Chop;
-                let (path, home) = if chop {
-                    (s.piano_dlg.chop_pat.0.path.as_deref(), crate::chop::folder())
+                use crate::dialog::Then;
+                use crate::filedlg::{FileDlg, Mode};
+                let dlg = if chop {
+                    let home = crate::chop::folder();
+                    let dir = s.piano_dlg.chop_pat.0.path.as_deref().and_then(Path::parent).unwrap_or(&home);
+                    FileDlg::new(Mode::Open, "Load chopping pattern", "chopper", Then::ChopPattern).filter("Score", &["fsc"]).start(Some(dir))
                 } else {
-                    (s.piano_dlg.quant_tpl.path(), crate::quantize::folder())
+                    FileDlg::new(Mode::Open, "Load quantize template", "quantizer", Then::QuantTemplate)
+                        .filter("Groove or score", &[crate::quantize::GROOVE_EXTENSION, "fsc"])
+                        .start(s.piano_dlg.quant_tpl.path().and_then(Path::parent))
                 };
-                let dir = path.and_then(std::path::Path::parent).map(std::path::Path::to_path_buf).unwrap_or(home);
-                let (title, key, then) = if chop { ("Load chopping pattern", "chopper", crate::dialog::Then::ChopPattern) } else { ("Load quantize template", "quantizer", crate::dialog::Then::QuantTemplate) };
-                let dlg = crate::filedlg::FileDlg::new(crate::filedlg::Mode::Open, title, key, then).filter("Score", &["fsc"]).start(Some(&dir));
                 self.file_dialog(dlg);
             }
             Act::Keys => {
@@ -17818,6 +17844,127 @@ mod tests {
         assert_eq!(rows(&app), groove, "the imported 96-tick score cycles across the pattern's meter changes");
         app.act(Action::CloseWin(Win::PianoDlg));
         assert_eq!(rows(&app), original);
+    }
+
+    #[test]
+    fn piano_quantize_saves_and_reloads_a_selected_groove_in_another_meter() {
+        use crate::dialog::{DHit, fake};
+        use crate::keys::NamedKey;
+        use crate::knobs::KnobId;
+        use crate::piano_dlg::{Act, Knob, Tool};
+        use crate::piano_tools::NCmd;
+        use crate::playlist::{Cmd, Snap};
+        use crate::quantize::{Mode, QCmd};
+        use os_model::TimeMarker;
+
+        let (mut app, mut canvas) = piano_with_note(100);
+        let (source, ch) = (app.state.pattern(), piano::channel(&app.state).unwrap());
+        let other = app.state.session.project.channels.iter().find(|c| c.index != ch).unwrap().index;
+        let note = |channel, position, key, length, velocity| {
+            let mut n = Note { key, length, velocity, pan: 90, release: 33, ..Note::step(channel, position) };
+            n.set_colour(4);
+            n
+        };
+        piano::pattern_mut(&mut app.state.session).notes = vec![
+            note(ch, 84, 54, 36, 70), note(ch, 110, 60, 20, 85), note(other, 131, 60, 5, 50),
+            note(ch, 171, 62, 33, 120), note(ch, 240, 64, 12, 60),
+        ];
+        app.mark_saved();
+
+        let button = |app: &mut App, canvas: &mut Canvas, action| {
+            frame(app, canvas, None);
+            let r = hit_rect(app, &action);
+            click(app, canvas, r);
+        };
+        let menu = |app: &mut App, canvas: &mut Canvas, action, cmd| {
+            button(app, canvas, action);
+            let popup = app.state.playlist.popup.as_ref().unwrap();
+            let index = popup.items.iter().position(|i| i.cmd == cmd).unwrap();
+            button(app, canvas, Action::PlPopup(index));
+        };
+        let open = |app: &mut App, canvas: &mut Canvas| menu(app, canvas, Action::PianoToolsMenu, Cmd::Piano(NCmd::Dialog(Tool::Quantize)));
+        let rows = |app: &App| piano::notes(&app.state.session).to_vec();
+        let original = rows(&app);
+        let history = app.state.session.history.done;
+        app.state.piano.snap = crate::snap::EditorSnap::Grid(Snap::None);
+        frame(&mut app, &mut canvas, None);
+        let geom = app.piano_geom().unwrap();
+        let ruler = hit_rect(&app, &Action::PianoRuler);
+        app.mouse_move(geom.x_of(96.0), ruler.cy());
+        app.mouse_down_right();
+        app.mouse_move(geom.x_of(240.0), ruler.cy());
+        app.mouse_up();
+        assert_eq!(app.state.piano.range, Some((96, 240)));
+        open(&mut app, &mut canvas);
+        assert_ne!(rows(&app), original, "the built-in groove is audible while authoring");
+
+        let dir = std::env::temp_dir().join(format!("lemon-groove-app-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let groove = dir.join("Lopsided.lemon-groove");
+        fake::live(true);
+        menu(&mut app, &mut canvas, Action::PianoDlg(Act::TemplateMenu), Cmd::Quant(QCmd::SaveGroove));
+        assert!(app.modal_open());
+        typed(&mut app, dir.join("Lopsided").to_str().unwrap());
+        named(&mut app, NamedKey::Enter);
+        assert!(!app.modal_open());
+        let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&groove).unwrap()).unwrap();
+        assert_eq!(json, serde_json::json!({"version": 1, "ppq": 96, "cycle_ticks": 144, "notes": [
+            {"tick": 14, "length": 20, "velocity": 85}, {"tick": 75, "length": 33, "velocity": 120}
+        ]}));
+        assert_eq!(app.state.session.history.done, history);
+        assert!(!app.unsaved());
+        app.act(Action::CloseWin(Win::PianoDlg));
+        assert_eq!(rows(&app), original);
+
+        app.state.set_pattern(source + 1);
+        let sig = |position, numerator| TimeMarker {
+            kind: TimeMarker::SIGNATURE, numerator, denominator: 8, ..TimeMarker::new(position, "Meter")
+        };
+        let dest = piano::pattern_mut(&mut app.state.session);
+        dest.markers = vec![sig(0, 7), sig(355, 5)];
+        dest.notes = vec![
+            note(ch, 354, 53, 10, 100), note(ch, 366, 60, 13, 100), note(other, 368, 60, 28, 104),
+            note(ch, 427, 62, 27, 100), note(ch, 510, 64, 13, 100), note(ch, 540, 65, 29, 101),
+        ];
+        app.mark_saved();
+        app.state.piano.select(source + 1, ch, vec![1, 3, 4]);
+        let before = rows(&app);
+        let history = app.state.session.history.done;
+        open(&mut app, &mut canvas);
+        button(&mut app, &mut canvas, Action::PianoDlg(Act::TemplateFolder));
+        assert_eq!(top_file(&app).dir, dir);
+        assert_eq!(top_file(&app).entries[0].name, "Lopsided.lemon-groove");
+        button(&mut app, &mut canvas, Action::Dlg(DHit::Row(0)));
+        named(&mut app, NamedKey::Enter);
+        assert!(!app.modal_open());
+        fake::live(false);
+        assert_eq!(app.state.piano_dlg.quant_tpl.name(), "Lopsided");
+        menu(&mut app, &mut canvas, Action::PianoDlg(Act::DurMenu), Cmd::Quant(QCmd::Mode(Mode::QuantizeDuration)));
+        for knob in [Knob::QStart, Knob::QDur] {
+            frame(&mut app, &mut canvas, None);
+            let r = hit_rect(&app, &Action::Knob(KnobId::PianoDlg(knob)));
+            app.mouse_move(r.cx(), r.cy());
+            for _ in 0..16 {
+                app.wheel(0.0, 1.0, false, false);
+            }
+        }
+        let mut expected = before.clone();
+        for (index, pos, len, vel) in [(1, 369, 20, 85), (3, 430, 33, 120), (4, 513, 20, 85)] {
+            let n = &mut expected[index];
+            (n.position, n.length, n.velocity) = (pos, len, vel);
+        }
+        expected.sort_by_key(|n| n.position);
+        assert_eq!(rows(&app), expected);
+        assert_eq!(app.state.session.history.done, history);
+        assert!(!app.unsaved());
+        button(&mut app, &mut canvas, Action::PianoDlg(Act::Accept));
+        assert_eq!(rows(&app), expected);
+        assert_eq!(app.state.session.history.done, history + 1);
+        app.undo_key(false);
+        assert_eq!(rows(&app), before);
+        assert_eq!(app.state.session.project.pattern(source).unwrap().notes, original);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
