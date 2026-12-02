@@ -456,6 +456,9 @@ and Touch controller. Kept with the program's settings, not the project. Which w
   conversion preserves opaque source data and writes a separate `.lemon` project.
 - The load report lists missing media and unavailable native or wrapped plugins. Malformed project data and unsupported
   FLP containers report a load error and leave the active project open.
+- Portable ZIP projects include each available source file under its own archive name. Distinct samples with the same
+  name stay distinct, and missing sources stay listed for recovery. A failed save keeps the open project and its
+  existing files available for retry.
 - An opened project's samples load behind a progress panel, one file at a time or on up to 4 threads
   (General settings ▸ Advanced ▸ Threaded project sample loading)
 - A save that writes a file over General settings ▸ Hints and warnings ▸ Project data size warning (100 MB
@@ -520,9 +523,11 @@ and Touch controller. Kept with the program's settings, not the project. Which w
 - Vocoder: Lemon Vocoder (VST3 and CLAP, Pith editor) is a band vocoder with a sidechain input: the voice on the
   track and the synth from another track, or the other way round. A project's Vocodex slots open as it and save back
   unchanged. It plays the wet level, the pass-throughs, added noise, hold, attack and release (peak or RMS), band
-  count, width and order with the built-in carrier, unison, pitch shift and mapped band curves. Mixer input selectors
-  respond during playback. Native Contour controls shape the dry modulator and carrier noise paths. Imported contour
-  bytes are preserved and the native choices are stored separately.
+  count, width and order with the built-in carrier, unison, pitch shift and mapped band curves. Imported Vocodex slots
+  use their saved modulator and carrier selectors. On a new Lemon Vocoder, the slot's Main input and Sidechain input
+  menus can use two tracks routed into the effect track. By default they supply the modulator and carrier respectively.
+  The project saves both choices. Slot mix blends the processed result with the effect track's own dry signal.
+  Native Contour controls shape the dry modulator and carrier noise paths. Imported contour bytes are preserved.
 - Peak Controller: a project's Fruity Peak Controller slots open as Lemon Peak Controller (VST3 and CLAP, Pith editor)
   and save back unchanged; their controller links (kept byte for byte, formulas included) drive mixer volumes, pans,
   sends and plugin parameters one tick late, as in the original, within the fader's resolution of FL Studio 2026's
@@ -560,8 +565,9 @@ and Touch controller. Kept with the program's settings, not the project. Which w
   Advanced ▸ Auto keep long audio on disk)
 - Lemon Trio's custom shape plays a sample as one period of the oscillator: choosing it opens a file dialog, and
   its sample page shows the wave and loads another. The sample is the channel's (saved with the project, and the
-  channel is named after it while Auto name channels is on). The page accepts file drops when the host provides them.
-  Trio's pan LFO modulates the stereo position.
+  channel is named after it while Auto name channels is on). On Linux, drag a sample from Lemon Studio's Browser
+  onto the hosted Trio editor. Windows and macOS also have a system file-drop handler. Trio's pan LFO modulates
+  the stereo position.
 - Keep on disk streams the sample from its file while it plays: only the first moments after each start point and a
   small buffer per voice stay in memory. It applies to uncompressed WAV and AIFF files played as they are; compressed
   files, the sample tools and effects, reverse and the Stretch / Stretch Pro methods keep the sample in memory, and
