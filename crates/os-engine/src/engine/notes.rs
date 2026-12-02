@@ -198,6 +198,8 @@ enum State {
 struct Voice {
     /// Key sent to the instrument (a mono voice keeps it while it glides to other keys).
     sent: u8,
+    /// Fine pitch in semitones, already sent with the note-on.
+    fine: f32,
     /// Tick it started on.
     born: u64,
     /// Cut group it belongs to; 0 = none.
@@ -445,7 +447,7 @@ fn slide(v: &mut Voices, r: &Rules, e: &Event) {
     let held = |p: &Voice| mine(p) && (p.state == State::Held || (r.one_shot && p.state == State::Released));
     let mut top: Option<f32> = None;
     for p in v.pool.iter().filter(|p| held(p)) {
-        let pitch = f32::from(p.sent) + v.tuning(p.tuning_target(r));
+        let pitch = f32::from(p.sent) + p.fine + v.tuning(p.tuning_target(r));
         top = Some(top.map_or(pitch, |t| t.max(pitch)));
     }
     // The mono notes that only wait, when the sounding voice is of the slide's colour.
@@ -456,7 +458,8 @@ fn slide(v: &mut Voices, r: &Rules, e: &Event) {
         }
     }
     let Some(top) = top else { return };
-    let by = f32::from(e.key) - top;
+    let pitch = f32::from(e.key) + e.fine;
+    let by = pitch - top;
     let mut targets: Vec<_> = v.pool.iter().filter(|p| p.state != State::Closing && mine(p)).map(|p| p.tuning_target(r)).collect();
     targets.sort_unstable();
     targets.dedup();
@@ -464,7 +467,7 @@ fn slide(v: &mut Voices, r: &Rules, e: &Event) {
         let to = v.tuning(target) + by;
         v.glide(target, to, e.glide, e.off);
     }
-    v.last[usize::from(e.colour & 0x0F)] = Some(f32::from(e.key));
+    v.last[usize::from(e.colour & 0x0F)] = Some(pitch);
 }
 
 /// An audio clip's end: its voice closes (the one the event names; another clip's voice on the key plays on).
@@ -600,21 +603,22 @@ fn note_start(v: &mut Voices, r: &Rules, e: &Event, out: &mut Vec<(usize, u32, N
     v.glides.retain(|g| g.target != target);
     out.push((e.ch, e.off, Note::On { key, vel: e.vel, start: e.start, end: e.end, fine: e.fine, levels: e.levels, voice: e.voice, scheduled: e.scheduled }));
     let step_release = if e.long { None } else { e.release_velocity };
-    v.pool.push(Voice { sent: key, born: v.tick, group, state: State::Held, left, layer: e.layer, voice: e.voice, colour: e.colour, step_release, scheduled: e.scheduled });
+    v.pool.push(Voice { sent: key, fine: e.fine, born: v.tick, group, state: State::Held, left, layer: e.layer, voice: e.voice, colour: e.colour, step_release, scheduled: e.scheduled });
     if r.mono {
         v.sounding = Some((key, key));
     }
     // Portamento: the voice starts at the last levels of its colour and glides to its own.
     let colour = usize::from(e.colour & 0x0F);
+    let pitch = f32::from(key) + e.fine;
     match v.last[colour] {
         // The channel's setting and the note's own switch differ (spec: audio/note-rules.md "Portamento").
-        Some(last) if r.porta != e.porta && r.glide >= 1 && last != f32::from(key) => {
-            let from = last - f32::from(key);
+        Some(last) if r.porta != e.porta && r.glide >= 1 && last != pitch => {
+            let from = last - pitch;
             v.glides.push(Glide { target, now: from, step: -from / (r.glide + 1) as f32, left: r.glide + 1, at: e.off });
         }
         _ => {}
     }
-    v.last[colour] = Some(f32::from(key));
+    v.last[colour] = Some(pitch);
 }
 
 #[cfg(test)]

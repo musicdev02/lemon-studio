@@ -17425,6 +17425,124 @@ mod tests {
     }
 
     #[test]
+    fn piano_slide_fine_pitch_targets_only_its_chord_color_and_reopens() {
+        use crate::keys::{Key, NamedKey};
+        use crate::note_properties::Field;
+        use crate::piano_dlg::Act;
+        use os_engine::{Clock, Engine, PlayMode, SampleLibrary};
+        use os_model::ChannelKind;
+
+        const RATE: u32 = 24000;
+        const SAMPLE_HZ: f64 = 240.0;
+        let dir = std::env::temp_dir().join(format!("lemon-piano-slide-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("tone.wav");
+        let samples: Vec<_> = (0..RATE * 6).flat_map(|frame| {
+            let radians = std::f64::consts::TAU * SAMPLE_HZ * f64::from(frame) / f64::from(RATE);
+            [0.2 * radians.sin() as f32; 2]
+        }).collect();
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&wav).unwrap(), RATE, &samples).unwrap();
+
+        let (mut app, mut canvas) = piano_with_note(100);
+        let pattern = app.state.pattern();
+        let channel = &mut app.state.session.project.get_mut().channels[app.state.selected_channel];
+        channel.kind = ChannelKind::Sampler;
+        channel.plugin = None;
+        channel.plugin_state = None;
+        channel.sample_path = Some(wav.to_string_lossy().into_owned());
+        channel.enabled = true;
+        channel.mixer_track = 0;
+        channel.misc.root = 60;
+        let ch = channel.index;
+        let voice = |key, fine, pan, color| {
+            let mut note = Note { key, fine_pitch: fine, pan, length: 384, ..Note::step(ch, 0) };
+            note.set_colour(color);
+            note
+        };
+        let mut slide = Note { key: 72, pan: 0, length: 24, ..Note::step(ch, 48) };
+        slide.set_slide(true);
+        slide.set_colour(3);
+        piano::pattern_mut(&mut app.state.session).notes = vec![
+            voice(60, 121, 0, 3), voice(67, 125, 0, 3), voice(64, 120, 128, 6), slide,
+        ];
+        app.mark_saved();
+        let rows = |app: &App| piano::notes(&app.state.session).iter().map(|note| (*note, note.id.0)).collect::<Vec<_>>();
+        let before = rows(&app);
+        let undo = app.state.session.history.done;
+        let render = |app: &App| {
+            let mut library = SampleLibrary::new(None);
+            let mut engine = Engine::new(&app.state.session.project, &mut library, RATE, PlayMode::Pattern(pattern));
+            let mut audio = Vec::new();
+            engine.render_ticks(360, &mut audio);
+            let frame = |tick| Clock::frame_of_tick(RATE, app.state.session.project.ppq, engine.tempo(), tick) as usize;
+            audio[2 * frame(112)..2 * frame(320)].to_vec()
+        };
+        // At the settled pitches each spectral peak should dominate the same tone a quarter semitone to either side.
+        let component = |audio: &[f32], channel, semitones: f64| {
+            let hz = SAMPLE_HZ * 2.0f64.powf(semitones / 12.0);
+            let frames = audio.len() / 2;
+            let (real, imaginary) = audio.chunks_exact(2).enumerate().fold((0.0, 0.0), |(a, b), (i, frame)| {
+                let turns = i as f64 / f64::from(RATE);
+                let window = 0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / frames as f64).cos();
+                let (sin, cos) = (std::f64::consts::TAU * hz * turns).sin_cos();
+                let sample = f64::from(frame[channel]) * window;
+                (a + sample * cos, b + sample * sin)
+            });
+            real.hypot(imaginary) / frames as f64
+        };
+        let expect = |audio: &[f32], channel, pitch| {
+            let measured = component(audio, channel, pitch);
+            let adjacent = [pitch - 0.25, pitch + 0.25].map(|p| component(audio, channel, p));
+            assert!(measured > 0.0005 && adjacent.iter().all(|a| measured > 5.0 * a),
+                "channel {channel}, pitch offset {pitch}: {measured}, adjacent {adjacent:?}");
+        };
+
+        let neutral = render(&app);
+        // The higher voice starts 50 cents sharp. The lower voice stays 740 cents below it through the slide.
+        expect(&neutral, 0, 12.0);
+        expect(&neutral, 0, 4.6);
+        expect(&neutral, 1, 4.0);
+        assert!(component(&neutral, 1, 12.0) < 0.05 * component(&neutral, 0, 12.0));
+
+        app.state.piano.select(pattern, ch, vec![3]);
+        frame(&mut app, &mut canvas, None);
+        let properties = hit_rect(&app, &Action::PianoProperties);
+        click(&mut app, &mut canvas, properties);
+        let fine = hit_rect(&app, &Action::PianoDlg(Act::PropertyField(Field::Level(piano::Lane::FinePitch))));
+        click(&mut app, &mut canvas, fine);
+        app.key(&Key::Character("126".into()), false, false);
+        app.key(&Key::Named(NamedKey::Enter), false, false);
+        app.key(&Key::Named(NamedKey::Enter), false, false);
+
+        let edited = rows(&app);
+        assert_eq!(&edited[..3], &before[..3]);
+        assert_eq!(edited[3], (Note { fine_pitch: 126, ..before[3].0 }, before[3].1));
+        let changed = render(&app);
+        expect(&changed, 0, 12.6);
+        expect(&changed, 0, 5.2);
+        expect(&changed, 1, 4.0);
+        assert!(changed.chunks_exact(2).zip(neutral.chunks_exact(2)).all(|(a, b)| (a[1] - b[1]).abs() < 1e-5),
+            "the other color’s waveform stays unchanged");
+        assert_eq!(app.state.session.history.done, undo + 1);
+        app.undo_key(false);
+        assert_eq!(rows(&app), before);
+        assert!(render(&app) == neutral, "Undo restores the audible pitch");
+        crate::history_ui::ctrl_shift_z(&mut app.state);
+
+        let project = dir.join("slide.lemon");
+        app.save_to(project.clone());
+        let mut reopened = App::new(None);
+        crate::project_io::open_headless(&mut reopened.state.session, &project).unwrap();
+        reopened.state.set_pattern(pattern);
+        assert_eq!(piano::notes(&reopened.state.session), edited.iter().map(|r| r.0).collect::<Vec<_>>());
+        let reloaded = render(&reopened);
+        expect(&reloaded, 0, 12.6);
+        expect(&reloaded, 0, 5.2);
+        expect(&reloaded, 1, 4.0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn piano_options_note_groups_use_the_saved_group_id() {
         use crate::piano_tools::NCmd;
         use crate::playlist::Cmd;

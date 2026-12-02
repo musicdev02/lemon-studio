@@ -815,6 +815,8 @@ struct Voice {
 /// step to; the key rate the voice started with.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct VoiceSlide {
+    /// Fine pitch already included in this voice’s initial playback rate.
+    fine: f32,
     cents: f32,
     velocity: f32,
     pan: f32,
@@ -825,8 +827,8 @@ struct VoiceSlide {
 }
 
 impl VoiceSlide {
-    fn new(rate: f64, velocity: u8, pan: f64) -> Self {
-        VoiceSlide { cents: 0.0, velocity: f32::from(velocity), pan: pan as f32, rate, step: (0.0, 0.0, 0.0), left: 0 }
+    fn new(rate: f64, velocity: u8, pan: f64, fine: f32) -> Self {
+        VoiceSlide { fine, cents: 0.0, velocity: f32::from(velocity), pan: pan as f32, rate, step: (0.0, 0.0, 0.0), left: 0 }
     }
 }
 
@@ -2538,7 +2540,7 @@ impl Engine {
             shape: None,
             buf,
             key,
-            slide: VoiceSlide::new(step, velocity, pan),
+            slide: VoiceSlide::new(step, velocity, pan, if buf == 0 { laws::fine_pitch_cents(fine_pitch) as f32 } else { 0.0 }),
             colour: note.colour(),
             via,
             origin: None,
@@ -4136,20 +4138,21 @@ impl Engine {
                 let hosted = self.channels.get(c).is_some_and(|ch| ch.plugin && ch.instrument.0.is_some());
                 if hosted && !layer.children[..i].contains(&c) {
                     let slide = notes::Event::slide(c, 0, key, n);
-                    self.inst_events.push(notes::Event { layer: Some(t.channel), colour: t.colour, ..slide });
+                    let fine = t.fine + (self.channels[t.channel].layer_adds().cents / 100.0) as f32;
+                    self.inst_events.push(notes::Event { fine, layer: Some(t.channel), colour: t.colour, ..slide });
                 }
             }
         } else if self.channels[t.channel].plugin {
             if self.channels[t.channel].instrument.0.is_some() {
-                self.inst_events.push(notes::Event { colour: t.colour, ..notes::Event::slide(t.channel, 0, key, n) });
+                self.inst_events.push(notes::Event { fine: t.fine, colour: t.colour, ..notes::Event::slide(t.channel, 0, key, n) });
             }
             return;
         }
         let own = |v: &Voice| if is_layer { v.via.is_some_and(|w| w.layer == t.channel) } else { v.channel == t.channel && v.via.is_none() };
         let moves = |v: &Voice| own(v) && v.colour == t.colour && v.cut.is_none() && v.release.is_none();
-        let top = self.voices.iter().filter(|v| moves(v) && v.off.is_none()).map(|v| f32::from(v.key) * 100.0 + v.slide.cents).reduce(f32::max);
+        let top = self.voices.iter().filter(|v| moves(v) && v.off.is_none()).map(|v| f32::from(v.key) * 100.0 + v.slide.fine + v.slide.cents).reduce(f32::max);
         let Some(top) = top else { return };
-        let by = f32::from(t.key) * 100.0 - top;
+        let by = (f32::from(t.key) + t.fine) * 100.0 - top;
         let steps = (n + 1) as f32;
         let (velocity, pan) = (f32::from(t.velocity), t.pan as f32);
         for v in self.voices.iter_mut().filter(|v| moves(v)) {
@@ -4286,7 +4289,7 @@ impl Engine {
             shape: t.shape,
             buf: t.buf,
             key: t.key,
-            slide: VoiceSlide::new(t.rate, t.velocity, t.pan),
+            slide: VoiceSlide::new(t.rate, t.velocity, t.pan, if t.buf == 0 { t.fine * 100.0 } else { 0.0 }),
             colour: t.colour,
             via: t.via,
             origin: Some(t.origin()),
@@ -4323,7 +4326,8 @@ impl Engine {
             }
             // A hosted instrument hears the layer's pitch as part of the note's tuning (the engine's voices follow
             // the layer's pitch while they sound).
-            let mut c = Trigger { channel: child, via: Some(Via { layer: t.channel, gain }), cuts: Some(cuts), fine: t.fine + (adds.cents / 100.0) as f32, ..t };
+            let fine = if ch.plugin { t.fine + (adds.cents / 100.0) as f32 } else { t.fine };
+            let mut c = Trigger { channel: child, via: Some(Via { layer: t.channel, gain }), cuts: Some(cuts), fine, ..t };
             if ch.realtime.is_some() {
                 if let Some(i) = ch.keyed.iter().position(|k| k.0 == t.key) {
                     (c.buf, c.rate) = ((i + 1) as u16, 1.0);
@@ -7326,10 +7330,10 @@ mod tests {
         a.set_colour(3);
         let mut b = Note { fine_pitch: 124, ..long_note(12, 96, 0) };
         b.set_colour(7);
-        let mut slide = Note { key: 63, ..long_note(24, 2, 0) };
+        let mut slide = Note { key: 63, fine_pitch: 126, ..long_note(24, 2, 0) };
         slide.set_slide(true);
         slide.set_colour(3);
-        let mut porta = Note { key: 67, ..long_note(48, 64, 0) };
+        let mut porta = Note { key: 67, fine_pitch: 123, ..long_note(48, 64, 0) };
         porta.set_porta(true);
         porta.set_colour(3);
         let mut p = song(vec![a, b, slide, porta], vec![Clip::new(96, 384, 0, ClipSource::Pattern(1))]);
@@ -7344,9 +7348,13 @@ mod tests {
         let &[(a_id, 60), (b_id, 60), (porta_id, 67)] = log.starts.as_slice() else { panic!("unexpected starts: {:?}", log.starts) };
         assert_ne!(a_id, b_id);
         let tuning = |id| log.tunes.iter().filter_map(|&(voice, pitch)| (voice == id).then_some(pitch)).collect::<Vec<_>>();
-        assert_eq!(tuning(a_id), [0.2, 1.2, 2.2, 3.2]);
-        assert_eq!(tuning(b_id), [0.4]);
-        assert_eq!(tuning(porta_id), [-3.0, -2.0, -1.0, 0.0]);
+        let exact = |got: Vec<f32>, expected: &[f32]| {
+            assert_eq!(got.len(), expected.len());
+            assert!(got.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-5), "{got:?} != {expected:?}");
+        };
+        exact(tuning(a_id), &[0.2, 1.3333334, 2.4666667, 3.6]);
+        exact(tuning(b_id), &[0.4]);
+        exact(tuning(porta_id), &[0.3, -2.475, -1.55, -0.625, 0.3]);
     }
 
     #[test]
