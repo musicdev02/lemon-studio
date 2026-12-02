@@ -462,11 +462,15 @@ pub fn copy(s: &mut State) -> bool {
     true
 }
 
-fn copy_selection(s: &State) -> Option<(Vec<(u32, f64)>, u32)> {
-    let range = s.events.range;
+fn selected_points(s: &State) -> Option<(Vec<(u32, i32)>, u32)> {
     let (a, b) = s.events.sel.unwrap_or_else(|| whole(s));
-    let events: Vec<(u32, f64)> = points(s).into_iter().filter(|p| (a..b).contains(&p.0)).map(|(t, v)| (t - a, level(range, v))).collect();
+    let events: Vec<_> = points(s).into_iter().filter(|p| (a..b).contains(&p.0)).map(|(t, v)| (t - a, v)).collect();
     (!events.is_empty()).then_some((events, b - a))
+}
+
+fn copy_selection(s: &State) -> Option<(Vec<(u32, f64)>, u32)> {
+    let (events, length) = selected_points(s)?;
+    Some((events.into_iter().map(|(t, v)| (t, level(s.events.range, v))).collect(), length))
 }
 
 /// Edit ▸ Paste: the clipboard at the selection's start (the pattern's without one), the control's events in the
@@ -474,42 +478,60 @@ fn copy_selection(s: &State) -> Option<(Vec<(u32, f64)>, u32)> {
 /// move later by its length first, so none is replaced.
 pub fn paste(s: &mut State) -> bool {
     let Some((events, len)) = s.events.clipboard.clone() else { return false };
-    paste_events(s, &events, len);
+    let range = s.events.range;
+    paste_events(s, events.into_iter().map(|(tick, level)| (tick, value(range, level))), len);
     true
 }
 
-fn paste_events(s: &mut State, events: &[(u32, f64)], len: u32) {
+fn paste_events(s: &mut State, events: impl IntoIterator<Item = (u32, i32)>, len: u32) {
     let at = s.events.sel.map_or(0, |(a, _)| a);
     if s.events.relocate {
         s.events.sel = Some((at, at + len.max(1)));
         space(s, true);
     }
     erase(s, at, at + len.max(1) - 1);
-    for &(t, l) in events {
-        set(s, at + t, l);
+    for (t, v) in events {
+        set_value(s, at + t, v);
     }
     s.events.sel = Some((at, at + len.max(1)));
 }
 
-/// Lemon event data carries normalized levels so it can be loaded into a different control, plus
-/// the source tick resolution so it takes the same amount of musical time in another project.
+/// Exact stored values for a known built-in control. The normalized points still let the file transfer to other controls.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct RawEvents {
+    target: u32,
+    range: (f64, f64),
+    values: Vec<i32>,
+}
+
+/// Lemon event data carries normalized levels and source tick resolution. An optional raw array preserves native
+/// values for the same built-in control, including imported values that sit beyond the editor's display range.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EventFile {
     version: u8,
     ppq: u16,
     length: u32,
     points: Vec<(u32, f64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    raw: Option<RawEvents>,
 }
 
 impl EventFile {
     fn from_selection(s: &State) -> Option<Self> {
-        let (points, length) = copy_selection(s)?;
-        Some(Self { version: 1, ppq: s.session.project.ppq.max(4), length, points })
+        use os_model::target;
+        let (events, length) = selected_points(s)?;
+        let (word, range) = (s.events.target, s.events.range);
+        let raw = (target::point_range(target::decode(word)) == Some(range)).then(|| RawEvents {
+            target: word, range, values: events.iter().map(|&(_, value)| value).collect(),
+        });
+        let points = events.into_iter().map(|(tick, value)| (tick, level(range, value))).collect();
+        Some(Self { version: 1, ppq: s.session.project.ppq.max(4), length, points, raw })
     }
 
     fn scaled(mut self, ppq: u16, at: u32) -> Result<Self, String> {
         let invalid = self.version != 1 || self.ppq == 0 || self.length == 0 || self.points.is_empty()
-            || self.points.iter().any(|&(tick, v)| tick >= self.length || !(0.0..=1.0).contains(&v));
+            || self.points.iter().any(|&(tick, v)| tick >= self.length || !(0.0..=1.0).contains(&v))
+            || self.raw.as_ref().is_some_and(|raw| raw.values.len() != self.points.len());
         if invalid {
             return Err("Invalid Lemon event data".into());
         }
@@ -525,6 +547,15 @@ impl EventFile {
             *t = tick(*t).min(length - 1) as u32;
         }
         Ok(self)
+    }
+
+    fn for_target(&self, word: u32, range: (f64, f64)) -> impl Iterator<Item = (u32, i32)> + '_ {
+        use os_model::target;
+        let raw = self.raw.as_ref().filter(|raw| raw.range == range && target::same(raw.target, word)
+            && target::point_range(target::decode(word)) == Some(range));
+        self.points.iter().enumerate().map(move |(i, &(tick, level))| {
+            (tick, raw.map_or_else(|| value(range, level), |r| r.values[i]))
+        })
     }
 }
 
@@ -878,8 +909,9 @@ impl App {
                 if s.events.relocate && points(s).last().is_some_and(|p| u64::from(p.0) + u64::from(len) > 1 << 30) {
                     return self.say("Relocating the event data would exceed the last project tick".into());
                 }
+                let imported = data.for_target(s.events.target, s.events.range);
                 piano::snapshot_as(&mut s.session, EDIT);
-                paste_events(s, &data.points, len);
+                paste_events(s, imported, len);
                 self.say(format!("Opened event data from {}", path.display()));
             }
             Err(e) => self.say(format!("Could not open event data: {e}")),
@@ -1554,6 +1586,71 @@ mod tests {
         assert!(app.state.shown(Win::Events));
         assert_eq!(app.state.events.target, mixer(2, MIXER_VOLUME));
         assert!(app.state.events_back.is_none());
+    }
+
+    #[test]
+    fn event_file_round_trip_preserves_exact_native_tempo_and_selection() {
+        use os_model::target::TEMPO;
+
+        let dir = std::env::temp_dir().join(format!("lemon-event-raw-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Tempo.lemonevents");
+        let legacy = dir.join("Normalized.lemonevents");
+        let project = dir.join("Restored.lemon");
+        let mut app = App::new(None);
+        app.state.session.project = crate::locked::Locked::new(test_project());
+        app.edit_events(TEMPO, "Tempo", 0.5, None);
+        let original = [(8, 110_000), (24, 600_000), (49, 300_000), (98, 180_000)];
+        for (tick, value) in original {
+            set_value(&mut app.state, tick, value);
+        }
+        let sample_clock = |project: &os_model::Project| {
+            let mut engine = os_engine::Engine::new(project, &mut os_engine::SampleLibrary::new(None), 48_000, os_engine::PlayMode::Pattern(1));
+            (0..110).map(|_| {
+                let (_, _, frame, _, length) = engine.next_tick().unwrap();
+                (frame, length, engine.tempo())
+            }).collect::<Vec<_>>()
+        };
+        let before = sample_clock(&app.state.session.project);
+        assert_eq!(before[24].2, 600.0);
+        assert_eq!(before[25].1, 50);
+
+        app.state.events.sel = Some((20, 84));
+        crate::dialog::fake::answer(Some(path.clone()));
+        choose(&mut app, Some("File"), "Save event data as...");
+        let mut old: EventFile = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!((old.version, old.length, old.points[0]), (1, 64, (4, 1.0)));
+        assert_eq!(old.points[1].0, 29);
+        assert_eq!(old.raw.take().unwrap().values, [600_000, 300_000]);
+        // An older transfer contains only the normalized projection of the same selection.
+        std::fs::write(&legacy, serde_json::to_vec(&old).unwrap()).unwrap();
+        assert_eq!(erase(&mut app.state, 20, 83), 2);
+        let outside = [(8, 110_000), (98, 180_000)];
+        let load = |app: &mut App, path: &Path| {
+            crate::dialog::fake::answer(Some(path.to_path_buf()));
+            choose(app, Some("File"), "Open event data...");
+        };
+        load(&mut app, &legacy);
+        assert_eq!(point(&app.state, 24), Some(522_000));
+        let clipped = sample_clock(&app.state.session.project);
+        assert_eq!(clipped[24].2, 522.0);
+        assert!((57..=58).contains(&clipped[25].1));
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(EDIT));
+        assert_eq!(points(&app.state), outside);
+
+        load(&mut app, &path);
+        assert_eq!(app.state.events.sel, Some((20, 84)));
+        assert_eq!(points(&app.state), original);
+        assert_eq!(sample_clock(&app.state.session.project), before);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(EDIT));
+        assert_eq!(points(&app.state), outside);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(EDIT));
+
+        assert!(app.save_to_result(project.clone()));
+        app.open(project);
+        assert_eq!(points_of(&app.state, TEMPO), original);
+        assert_eq!(sample_clock(&app.state.session.project), before);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
