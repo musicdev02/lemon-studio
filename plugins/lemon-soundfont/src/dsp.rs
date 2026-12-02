@@ -518,8 +518,17 @@ const BLOCK: u32 = 16;
 impl Voice {
     #[allow(clippy::too_many_arguments)]
     fn new(font: &Font, spec: &VoiceSpec, key: u8, vel: f32, id: Option<i32>, rate: f64, mode: Mode, ov: &Overrides, c: &Controls, age: u64) -> Voice {
-        let velb = vel * 128.0;
-        let m = modulate(spec, key, f64::from(velb), c, mode);
+        // The original note selected the zone and identifies the voice. Instrument substitutions set the
+        // key and velocity used by that zone's synthesis and modulators (SoundFont 2.01 §8.1.3).
+        let keynum = match spec.gens[g::KEYNUM] {
+            fixed @ 0..=127 => fixed as u8,
+            _ => key,
+        };
+        let velb = match spec.gens[g::VELOCITY] {
+            fixed @ 0..=127 => fixed as f32,
+            _ => vel * 128.0,
+        };
+        let m = modulate(spec, keynum, f64::from(velb), c, mode);
         let gv = |op: usize| f64::from(spec.gens[op]) + m[op];
         let sh = &font.samples[spec.sample];
         let coarse = |a: usize, b: usize| i64::from(spec.gens[a]) + 32768 * i64::from(spec.gens[b]);
@@ -533,7 +542,7 @@ impl Voice {
         if loop_mode == 2 || loop_end - loop_start < 1 || loop_start < start || loop_end > end {
             loop_mode = 0;
         }
-        let keynum = if spec.gens[g::KEYNUM] >= 0 { spec.gens[g::KEYNUM] } else { i32::from(key) };
+        let keynum = i32::from(keynum);
         let root = if spec.gens[g::ROOT_KEY] >= 0 { spec.gens[g::ROOT_KEY] } else if sh.root <= 127 { i32::from(sh.root) } else { 60 };
         let tuning = gv(g::SCALE_TUNING) * f64::from(keynum - root) + 100.0 * gv(g::COARSE_TUNE) + gv(g::FINE_TUNE) + f64::from(sh.correction);
         let inc = f64::from(sh.rate.max(1)) / rate;
@@ -1074,6 +1083,39 @@ mod tests {
         let (mut l, mut r) = (vec![0.0; n], vec![0.0; n]);
         e.render(&mut l, &mut r);
         (l, r)
+    }
+
+    #[test]
+    fn fixed_note_values_change_the_voice_after_zone_selection() {
+        let data: Vec<_> = (0..12000).map(|frame| (16000.0 * (frame as f32 * 0.06).sin()) as i16).collect();
+        let gens = [
+            (g::KEY_RANGE as u16, i16::from_le_bytes([60, 65])),
+            (g::VEL_RANGE as u16, i16::from_le_bytes([40, 127])),
+            (g::KEYNUM as u16, 60),
+            (g::VELOCITY as u16, 86),
+        ];
+        for mode in [Mode::Classic, Mode::Modern] {
+            let mut e = engine(&data, 44100, &gens, mode);
+            let patch = Arc::get_mut(e.patch.as_mut().unwrap()).unwrap();
+            let font = Arc::get_mut(&mut patch.font).unwrap();
+            font.instruments[0].zones[0].mods.push(Modulator { src: 3, dest: g::FINE_TUNE as u16, amount: 128, amt_src: 0, transform: 0 });
+
+            for (key, vel) in [(60, 30u8), (66, 86)] {
+                e.note_on(key, f32::from(vel) / 128.0, None);
+                assert!(e.voices.is_empty(), "the original note must determine which zone matches");
+            }
+            e.note_on(60, 40.0 / 128.0, Some(81));
+            assert_eq!(e.voices[0].tuning, 60.0);
+            let soft = run(&mut e, 2048).0;
+            e.reset();
+            e.note_on(65, 120.0 / 128.0, Some(82));
+            assert_eq!(e.voices[0].key, 65, "release still uses the actual key");
+            let loud = run(&mut e, 2048).0;
+            let peak = soft.iter().fold(0.0f32, |p, v| p.max(v.abs()));
+            assert!(peak > 0.02);
+            assert_eq!(e.voices[0].tuning, 60.0, "a key-sourced modulator uses the substituted key");
+            assert!(soft == loud, "the substituted values give both voices the same pitch and amplitude");
+        }
     }
 
     #[test]

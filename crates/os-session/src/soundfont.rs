@@ -221,4 +221,81 @@ mod tests {
         assert_eq!(lemon_soundfont::params::fl_from_plugin_state(&blob), Some(fl));
         assert!(String::from_utf8_lossy(&blob).contains("piano.sf2"));
     }
+
+    #[cfg(feature = "stock-soundfont")]
+    #[test]
+    fn a_reopened_soundfont_program_uses_its_fixed_velocity() {
+        use crate::capture_font::{self, Zone};
+        use crate::instrument_capture::ZoneTone;
+        use crate::{project_io, session::Session};
+        use lemon_soundfont::{sf2::{g, Font}, state::State};
+
+        let dir = std::env::temp_dir().join(format!("lemon-fixed-sf2-velocity-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Program velocity.sf2");
+        let zone = |freq: f32| {
+            let signal: Vec<_> = (0..12000).map(|i| (i as f32 * std::f32::consts::TAU * freq / 48000.0).sin() * 0.5).collect();
+            Zone { low: 60, high: 60, root: 60, rate: 48000, loop_frames: None, velocity: [0, 127],
+                cycle_group: 1, tone: ZoneTone { fine_cents: 86, ..Default::default() }, left: signal.clone(), right: signal }
+        };
+        let mut bank = capture_font::encode("Fixed velocity", &[zone(300.0), zone(420.0)]).unwrap();
+        let table = |tag: &[u8]| bank.windows(4).rposition(|v| v == tag).unwrap() + 8;
+        let igen = table(b"igen");
+        let phdr = table(b"phdr");
+        let size = u32::from_le_bytes(bank[igen - 4..igen].try_into().unwrap()) as usize;
+        // Replace the exported tuning generator with the same-width SF2 velocity generator in this fixture.
+        for generator in bank[igen..igen + size].chunks_exact_mut(4) {
+            if u16::from_le_bytes(generator[..2].try_into().unwrap()) == g::FINE_TUNE as u16 {
+                generator[..2].copy_from_slice(&(g::VELOCITY as u16).to_le_bytes());
+            }
+        }
+        bank[phdr + 38 + 22..phdr + 38 + 24].copy_from_slice(&3u16.to_le_bytes());
+        std::fs::write(&path, &bank).unwrap();
+        let font = Font::parse(&bank).unwrap();
+        let program = font.find(3, 1).unwrap();
+        let voices = font.voices(program, 60, 40);
+        assert_eq!(voices.len(), 2);
+        assert!(voices.iter().all(|v| v.gens[g::VELOCITY] == 86));
+
+        let session = |project| {
+            let mut s = Session::new(project, crate::transport::Transport::new(None), crate::settings_file::SettingsStore::memory());
+            s.plugins = Plugins::builtins();
+            s.plugins.set_rate(48000);
+            s
+        };
+        let mut state = State::default();
+        state.set_path(path.to_str().unwrap());
+        state.set_preset(&font, program);
+        let bytes = state.to_bytes();
+        let mut s = session(crate::projects::test_project());
+        let row = crate::projects::add_plugin_channel_in(&mut s, FILE_NAME, "Fixed velocity".into(), bytes.clone());
+        let native = dir.join("Program velocity.lemon");
+        let snapshot = s.project.clone();
+        project_io::write_in(&mut s, &native, snapshot, Vec::new(), project_io::WriteKind::Project, &mut |_| {}).0.unwrap();
+        let (_, reopened, _) = project_io::read(&native).unwrap();
+        let mut loaded = session(reopened);
+        sync_soundfont(&mut loaded);
+        assert_eq!(loaded.plugins.soundfont_file_state(row), Some(bytes));
+        let render = |vel: f32, id| {
+            let mut p = loaded.plugins.hosted[&row].plugin.lock().unwrap();
+            let (mut l, mut r) = (vec![0.0f32; 8192], vec![0.0f32; 8192]);
+            p.scheduled_note_start(0, 60, vel / 128.0, 0.0, Default::default(), id);
+            p.process(48000, &mut l, &mut r);
+            p.reset();
+            let steady = &l[1024..];
+            let rms = (steady.iter().map(|v| v * v).sum::<f32>() / steady.len() as f32).sqrt();
+            let crossings = steady.windows(2).filter(|v| v[0] <= 0.0 && v[1] > 0.0).count();
+            (rms, crossings)
+        };
+        let soft = render(40.0, 1);
+        let loud = render(120.0, 2);
+        drop(loaded);
+        drop(s);
+        crate::plugins::sweep_retired();
+        std::fs::remove_dir_all(dir).unwrap();
+        eprintln!("bank 3 program 1 level and crossings, soft {soft:?}, loud {loud:?}");
+        assert_eq!(soft.1, 63, "selected program plays the 420 Hz source");
+        assert_eq!(soft.1, loud.1);
+        assert!(soft.0 > 0.01 && (loud.0 - soft.0).abs() < 1e-6, "fixed velocity should hold the level: {soft:?}, {loud:?}");
+    }
 }
