@@ -37,6 +37,7 @@ pub enum NCmd {
     /// ui/piano-randomize.md).
     Dialog(crate::piano_dlg::Tool),
     Ghosts,
+    EditableGhosts,
     AddMarker,
     /// The magnet button's menus (spec: ui/piano-snap.md): the snap setting, a stock length for new notes.
     Snap(crate::snap::EditorSnap),
@@ -152,6 +153,7 @@ pub fn options_menu(s: &State, x: f32, y: f32) -> Popup {
         item("Select notes in the selected groups", SelectGroup),
         PItem::head("View"),
         item("Ghost channels", Ghosts).key("Alt+V").mark(Mark::Check(s.piano.ghosts)),
+        item("Editable ghost notes", EditableGhosts).key("Ctrl+Alt+V").mark(Mark::Check(s.piano.editable_ghosts)),
         item("Event panel", EventPanel).mark(Mark::Check(!s.piano.split.panel_collapsed())),
         item("Fit notes", FitNotes),
         item("Add time marker", AddMarker).key("Alt+T"),
@@ -240,6 +242,7 @@ pub fn key(app: &mut App, key: &crate::keys::Key, ctrl: bool, alt: bool) -> bool
         Key::Character(c) if alt && !ctrl && is(c, "x") => NCmd::Dialog(crate::piano_dlg::Tool::Levels),
         Key::Character(c) if alt && !ctrl && is(c, "o") => NCmd::Dialog(crate::piano_dlg::Tool::Lfo),
         Key::Character(c) if alt && !ctrl && is(c, "r") => NCmd::Dialog(crate::piano_dlg::Tool::Randomize),
+        Key::Character(c) if alt && ctrl && !shift && is(c, "v") => NCmd::EditableGhosts,
         Key::Character(c) if alt && !ctrl && is(c, "v") => NCmd::Ghosts,
         Key::Character(c) if alt && !ctrl && !shift && is(c, "t") => NCmd::AddMarker,
         Key::Character(c) if ctrl && !alt && is(c, "d") => {
@@ -370,7 +373,7 @@ fn has_notes(s: &State, row: usize) -> bool {
     piano::notes(&s.session).iter().any(|nt| nt.channel == ch)
 }
 
-fn channel_name(s: &State, row: usize) -> String {
+pub(crate) fn channel_name(s: &State, row: usize) -> String {
     s.session.project.channels[row].name.clone().unwrap_or_else(|| format!("Channel {}", row + 1))
 }
 
@@ -464,6 +467,15 @@ pub fn run(app: &mut App, cmd: NCmd) -> Option<String> {
         NCmd::Ghosts => {
             s.piano.ghosts = !s.piano.ghosts;
             format!("Ghost channels {}", if s.piano.ghosts { "on" } else { "off" })
+        }
+        NCmd::EditableGhosts => {
+            s.piano.editable_ghosts = !s.piano.editable_ghosts;
+            if s.piano.editable_ghosts {
+                s.piano.ghosts = true;
+                "Drag visible ghost notes with Draw to move or resize them".into()
+            } else {
+                "Editable ghost notes off".into()
+            }
         }
         NCmd::AddMarker => {
             let tick = if app.state.session.transport.playing() && !app.state.session.transport.song() { app.state.session.transport.tick() as u32 } else { app.state.session.pat_pos };

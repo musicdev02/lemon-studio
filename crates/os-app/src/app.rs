@@ -1000,6 +1000,7 @@ pub enum Drag {
     /// Piano roll: move notes (originals by index), resize their ends, erase, draw velocities.
     NoteMove { x0: f32, y0: f32, orig: Vec<(usize, Note)> },
     NoteResize { x0: f32, orig: Vec<(usize, Note)> },
+    GhostNote { pattern: u16, history: usize, x0: f32, y0: f32, index: usize, original: Note, resize: bool },
     NoteErase,
     /// Mute tool swipe: every note touched gets `on` (the first note's new state, §9).
     NoteMute { on: bool },
@@ -6176,6 +6177,21 @@ impl App {
                     self.drag_notes(x0, 0.0, &orig, true);
                     self.state.session.dirty = true;
                 }
+                Drag::GhostNote { pattern, history, x0, y0, index, original, resize } => {
+                    if self.state.pattern() == pattern && self.state.session.history.done == history
+                        && piano::notes(&self.state.session).get(index).is_some_and(|n| n.id == original.id)
+                    {
+                        self.drag_notes(x0, y0, &[(index, original)], resize);
+                        self.state.session.dirty = true;
+                    } else {
+                        self.drag = None;
+                        if self.state.session.history.done == history {
+                            piano::finish_edit_in(&mut self.state, pattern);
+                        }
+                        self.hold_key(None, false);
+                        self.damage_piano();
+                    }
+                }
                 Drag::NoteErase => self.erase_at(x, y),
                 Drag::NoteMute { on } => self.mute_at(x, y, on),
                 Drag::NotePaint { key, start, len } => self.paint_notes(key, start, len),
@@ -6498,7 +6514,7 @@ impl App {
             }
             return true;
         }
-        let (hover, mut hint, rect) = match self.top_hit(x, y) {
+        let (hover, mut hint, mut rect) = match self.top_hit(x, y) {
             Some(h) => (Some(h.action.clone()), h.hint.clone(), Some(h.rect)),
             None => (None, Cow::Borrowed(""), None),
         };
@@ -6520,8 +6536,14 @@ impl App {
         let resize = matches!(hover, Some(Action::PianoNote(_)))
             && matches!(self.state.piano.tool, Tool::Draw | Tool::Paint | Tool::Select)
             && rect.is_some_and(|r| x >= r.right() - resize_zone(r.w));
+        let ghost = (hover == Some(Action::PianoGrid)).then(|| self.editable_ghost(x, y)).flatten();
+        if let Some((_, nr, row)) = ghost {
+            let name = crate::piano_tools::channel_name(&self.state, row);
+            hint = Cow::Owned(format!("{name} ghost note. Drag to move it or drag its end to resize"));
+            rect = Some(nr);
+        }
         // Playlist: the clip under the mouse (automation clips show their points) and the resize cursor on clip edges.
-        let mut resize = resize;
+        let mut resize = resize || ghost.is_some_and(|(_, nr, _)| x >= nr.right() - resize_zone(nr.w));
         // The ends of the Playlist's and Piano roll's horizontal thumbs zoom (spec: ui/scroll-bars.md §4).
         if let Some(b) = hover.as_ref().and_then(|a| if let Action::Scrollbar(t) = a { self.bar(*t) } else { None }) {
             let along = if b.vertical { y - b.track.y } else { x - b.track.x };
@@ -7349,9 +7371,7 @@ impl App {
     /// ui/piano-roll.md §8). Returns whether this press was the second click.
     fn ghost_double(&mut self, x: f32, y: f32) -> bool {
         let s = &self.state;
-        let Some(g) = self.piano_geom().filter(|_| s.piano.ghosts) else { return false };
-        let ch = piano::channel(s);
-        let ghost = piano::notes(&s.session).iter().rev().filter(|n| Some(n.channel) != ch).find(|n| g.note_rect(n).is_some_and(|r| r.contains(x, y)));
+        let ghost = self.piano_geom().and_then(|g| piano::ghost_at(s, &g, x, y)).map(|i| &piano::notes(&s.session)[i]);
         let Some(row) = ghost.and_then(|n| s.session.project.channels.iter().position(|c| c.index == n.channel)) else {
             self.ghost_right = None;
             return false;
@@ -7476,6 +7496,12 @@ impl App {
         if had_overlay {
             self.damage_piano();
         }
+        if let Some(Drag::GhostNote { pattern, history, .. }) = self.drag.take_if(|d| matches!(d, Drag::GhostNote { .. })) {
+            if self.state.session.history.done == history {
+                piano::finish_edit_in(&mut self.state, pattern);
+            }
+            return self.damage_piano();
+        }
         if matches!(self.drag, Some(Drag::NoteMove { .. } | Drag::NoteResize { .. } | Drag::NoteErase | Drag::NoteMute { .. } | Drag::NotePaint { .. } | Drag::NotePaintDrums { .. })) {
             piano::finish_edit(&mut self.state);
             self.state.session.dirty = true;
@@ -7504,6 +7530,8 @@ impl App {
         let mut dt = crate::piano_snap::delta(&self.state, &g, from, (x - x0) / g.ppt, self.alt, &skip);
         let mut held = None;
         let was_held = self.state.piano.held;
+        let channel = orig.first().map(|(_, note)| note.channel);
+        let active = channel == piano::channel(&self.state);
         let rects = |s: &State| -> Vec<Rect> {
             let notes = piano::notes(&s.session);
             orig.iter().filter_map(|&(i, _)| notes.get(i).and_then(|n| g.note_rect(n))).collect()
@@ -7521,7 +7549,7 @@ impl App {
                 }
             }
             let first = orig.first().and_then(|&(i, _)| p.notes.get(i)).map(|n| n.length);
-            if let Some(len) = first {
+            if let Some(len) = first.filter(|_| active) {
                 s.piano.last_len = len;
             }
         } else {
@@ -7563,7 +7591,7 @@ impl App {
                 self.key_velocity = o.velocity;
             }
             let play = self.audition();
-            self.hold_key(held, play);
+            self.hold_key_on(held, play, channel);
         }
     }
 
@@ -7582,6 +7610,10 @@ impl App {
     }
 
     fn hold_key(&mut self, key: Option<i32>, play: bool) {
+        self.hold_key_on(key, play, piano::channel(&self.state));
+    }
+
+    fn hold_key_on(&mut self, key: Option<i32>, play: bool, channel: Option<u16>) {
         if self.state.piano.held == key {
             return;
         }
@@ -7589,7 +7621,7 @@ impl App {
         if let Some((row, k, _)) = self.mouse_note.take() {
             self.state.session.live(crate::session::Live::NoteOff { row, key: k });
         }
-        let row = piano::channel(&self.state).and_then(|ch| self.state.session.project.channels.iter().position(|c| c.index == ch));
+        let row = channel.and_then(|ch| self.state.session.project.channels.iter().position(|c| c.index == ch));
         if let (Some(k), true, Some(row)) = (key, play, row) {
             let k = k.clamp(0, crate::piano::TOP_KEY) as u16;
             self.sync_live();
@@ -8870,9 +8902,46 @@ impl App {
         if alt { key } else { s.piano.snap_key(key, 0, piano::TOP_KEY) }
     }
 
+    fn editable_ghost(&self, x: f32, y: f32) -> Option<(usize, Rect, usize)> {
+        let s = &self.state;
+        if !s.piano.editable_ghosts || s.piano.tool != Tool::Draw || self.ctrl {
+            return None;
+        }
+        let g = self.piano_geom()?;
+        let index = piano::ghost_at(s, &g, x, y)?;
+        let note = &piano::notes(&s.session)[index];
+        let row = s.session.project.channels.iter().position(|c| c.index == note.channel)?;
+        g.note_rect(note).map(|r| (index, r, row))
+    }
+
+    fn start_ghost_drag(&mut self, x: f32, y: f32) {
+        crate::piano_dlg::cancel_note_tool(&mut self.state);
+        let Some((index, rect, _)) = self.editable_ghost(x, y) else { return };
+        let Some(g) = self.piano_geom() else { return };
+        if piano::note_at(&self.state, &g, x, y).is_some() {
+            return;
+        }
+        crate::control_ui::settle_ids(&mut self.state);
+        let original = piano::notes(&self.state.session)[index];
+        let resize = x >= rect.right() - resize_zone(rect.w);
+        piano::snapshot_as(&mut self.state.session, "Edit Piano roll ghost note");
+        self.drag = Some(Drag::GhostNote {
+            pattern: self.state.pattern(), history: self.state.session.history.done, x0: x, y0: y, index, original, resize,
+        });
+        if resize {
+            self.resize_cursor = true;
+        } else {
+            self.key_velocity = original.velocity;
+            self.hold_key_on(Some(i32::from(original.key)), self.audition(), Some(original.channel));
+        }
+    }
+
     /// Left click in the piano roll (spec: ui/piano-roll.md §8 Draw tool, §9 other tools).
     fn piano_click(&mut self, a: &Action) {
         let (x, y) = self.mouse;
+        if *a == Action::PianoGrid && self.editable_ghost(x, y).is_some() {
+            return self.start_ghost_drag(x, y);
+        }
         let Some(g) = self.piano_geom() else { return };
         let Some(ch) = piano::channel(&self.state) else {
             self.state.message = Some("Piano roll: no channel selected".into());
@@ -20010,6 +20079,104 @@ mod tests {
         app.mouse_up();
         let v = piano::controls(&app.state.session).iter().find(|p| p.param() == os_model::ControlPoint::PITCH).map(|p| p.value);
         assert!(v.is_some_and(|v| (v - 1365).abs() <= 2), "{v:?}");
+    }
+
+    #[test]
+    fn editable_ghost_notes_move_and_resize_only_the_hit_channel() {
+        use crate::piano_tools::NCmd;
+        use crate::playlist::{Cmd, Mark, Snap};
+
+        let (mut app, mut canvas) = piano_with_note(100);
+        let original_pattern = app.state.pattern();
+        let other_pattern = piano::notes(&app.state.session).to_vec();
+        let pattern = original_pattern + 1;
+        let row = app.state.selected_channel;
+        let ch = piano::channel(&app.state).unwrap();
+        let ghost_rows: Vec<_> = app.state.session.project.channels.iter().enumerate().filter(|(r, _)| *r != row)
+            .take(2).map(|(r, c)| (r, c.index)).collect();
+        let (target_row, target_channel) = ghost_rows[1];
+        let note = |channel, position, length, velocity| Note { key: 60, length, velocity, ..Note::step(channel, position) };
+        app.state.set_pattern(pattern);
+        piano::pattern_mut(&mut app.state.session).notes = vec![
+            note(ghost_rows[0].1, 96, 140, 64), note(target_channel, 120, 96, 78), note(ch, 144, 38, 100),
+        ];
+        app.state.piano.snap = crate::snap::EditorSnap::Grid(Snap::None);
+        app.mark_saved();
+        app.state.piano.select(pattern, ch, vec![2]);
+        let baseline = piano::notes(&app.state.session).to_vec();
+        let history = app.state.session.history.done;
+        frame(&mut app, &mut canvas, None);
+        let g = app.piano_geom().unwrap();
+        let y = g.y_of(60) + 4.0;
+
+        let options = hit_rect(&app, &Action::PianoOptionsMenu);
+        click(&mut app, &mut canvas, options);
+        let popup = app.state.playlist.popup.as_ref().unwrap();
+        let index = popup.items.iter().position(|i| i.cmd == Cmd::Piano(NCmd::EditableGhosts)).unwrap();
+        assert_eq!(popup.items[index].mark, Mark::Check(false));
+        let item = hit_rect(&app, &Action::PlPopup(index));
+        click(&mut app, &mut canvas, item);
+        assert!(app.state.piano.editable_ghosts);
+        let hover = |app: &mut App, tick| app.mouse_move(g.x_of(tick), y);
+        let selected = |app: &App| app.state.piano.selection(pattern, Some(ch)).into_iter()
+            .map(|i| piano::notes(&app.state.session)[i].id).collect::<Vec<_>>();
+        hover(&mut app, 151.0);
+        assert_eq!(app.top_hit(g.x_of(151.0), y).unwrap().action, Action::PianoNote(2), "the active note covers both ghosts");
+
+        hover(&mut app, 128.0);
+        let name = crate::piano_tools::channel_name(&app.state, target_row);
+        assert!(app.hint.starts_with(name.as_str()));
+        app.mouse_down();
+        assert_eq!(app.mouse_note, Some((target_row, 60, 78)), "the uppermost ghost auditions on its own channel");
+        hover(&mut app, 176.0);
+        app.mouse_up();
+        frame(&mut app, &mut canvas, None);
+        let mut moved = baseline.clone();
+        moved[1].position += 48;
+        moved.sort_by_key(|n| n.position);
+        assert_eq!(piano::notes(&app.state.session), moved);
+        assert_eq!(selected(&app), [baseline[2].id]);
+        assert_eq!((app.state.pattern(), app.state.selected_channel), (pattern, row));
+        assert_eq!(app.state.session.history.done, history + 1);
+
+        hover(&mut app, 263.0);
+        assert!(app.resize_cursor);
+        app.mouse_down();
+        hover(&mut app, 287.0);
+        app.mouse_up();
+        let mut resized = moved.clone();
+        resized[2].length += 24;
+        assert_eq!(piano::notes(&app.state.session), resized);
+        assert_eq!(app.state.session.history.done, history + 2);
+        assert_eq!(app.state.session.project.pattern(original_pattern).unwrap().notes, other_pattern);
+        app.undo_key(false);
+        assert_eq!(piano::notes(&app.state.session), moved);
+        app.undo_key(false);
+        assert_eq!(piano::notes(&app.state.session), baseline);
+
+        frame(&mut app, &mut canvas, None);
+        hover(&mut app, 128.0);
+        app.mouse_down();
+        hover(&mut app, 176.0);
+        app.state.set_pattern(original_pattern);
+        hover(&mut app, 190.0);
+        app.mouse_up();
+        assert_eq!(piano::notes(&app.state.session), other_pattern);
+        assert_eq!(app.state.session.project.pattern(pattern).unwrap().notes, moved);
+
+        app.state.set_pattern(pattern);
+        frame(&mut app, &mut canvas, None);
+        hover(&mut app, 196.0);
+        app.mouse_down();
+        hover(&mut app, 214.0);
+        app.undo_key(false);
+        hover(&mut app, 230.0);
+        app.mouse_up();
+        assert_eq!(piano::notes(&app.state.session), moved, "moving again while held cannot overwrite the Undo");
+        assert_eq!(app.state.session.history.done, history + 1);
+        frame(&mut app, &mut canvas, None);
+        press(&mut app, crate::keys::Key::Character("v".into()), true, true);
+        assert!(!app.state.piano.editable_ghosts, "Ctrl+Alt+V toggles the option");
     }
 
     /// A double right click on a ghost note makes its channel the piano roll's; one right click doesn't. A pattern clip

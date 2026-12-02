@@ -129,6 +129,8 @@ pub struct PianoState {
     pub row_h: f32,
     /// Ghost channels: other channels' notes of the pattern drawn dimmed (§5, Alt+V).
     pub ghosts: bool,
+    /// Draw can move and resize visible ghost notes while the active channel stays selected.
+    pub editable_ghosts: bool,
     /// Random state of the Randomize and humanize tools (§11).
     pub rng: u64,
     /// The grid / event panel split (a program setting, spec: ui/event-panel-splitter.md).
@@ -173,6 +175,7 @@ impl Default for PianoState {
             range: None,
             row_h: ROW,
             ghosts: true,
+            editable_ghosts: false,
             rng: crate::clip_colors::clock() | 1,
             split: crate::piano_split::load(),
             split_click: None,
@@ -276,8 +279,19 @@ impl PianoState {
 
     /// Forget everything tied to the previous project.
     pub fn reset(&mut self) {
-        *self = PianoState { px_per_beat: self.px_per_beat, row_h: self.row_h, ghosts: self.ghosts, tool: self.tool, rng: self.rng, split: self.split, snap: self.snap, ..PianoState::default() };
+        *self = PianoState { px_per_beat: self.px_per_beat, row_h: self.row_h, ghosts: self.ghosts, editable_ghosts: self.editable_ghosts, tool: self.tool, rng: self.rng, split: self.split, snap: self.snap, ..PianoState::default() };
     }
+}
+
+/// The topmost visible ghost, in the same order the Piano roll paints it.
+pub(crate) fn ghost_at(s: &State, g: &Geom, x: f32, y: f32) -> Option<usize> {
+    if !s.piano.ghosts || !g.grid.contains(x, y) {
+        return None;
+    }
+    let ch = channel(s);
+    notes(&s.session).iter().enumerate().rev().find(|(_, n)| {
+        Some(n.channel) != ch && g.note_rect(n).is_some_and(|r| r.contains(x, y))
+    }).map(|(i, _)| i)
 }
 
 /// Mapping between grid pixels and ticks / keys for one frame.
@@ -689,8 +703,16 @@ pub fn delete(s: &mut State, mut idx: Vec<usize>) {
 
 /// Restore storage order (sorted by position, patterns.md) after an edit, keeping the selection.
 pub fn finish_edit(s: &mut State) {
-    let (pattern, sel_key) = (s.pattern(), s.piano.sel_key);
-    let p = pattern_mut(&mut s.session);
+    order_notes(pattern_mut(&mut s.session), &mut s.piano);
+}
+
+pub(crate) fn finish_edit_in(s: &mut State, pattern: u16) {
+    if let Some(p) = s.session.project.get_mut().patterns.iter_mut().find(|p| p.number == pattern) {
+        order_notes(p, &mut s.piano);
+    }
+}
+
+fn order_notes(p: &mut os_model::Pattern, piano: &mut PianoState) {
     let mut order: Vec<usize> = (0..p.notes.len()).collect();
     order.sort_by_key(|&i| (p.notes[i].position, p.notes[i].channel));
     if order.iter().enumerate().all(|(a, &b)| a == b) {
@@ -698,12 +720,12 @@ pub fn finish_edit(s: &mut State) {
     }
     let sorted: Vec<Note> = order.iter().map(|&i| p.notes[i]).collect();
     p.notes = sorted;
-    if sel_key.0 == pattern {
+    if piano.sel_key.0 == p.number {
         let mut new_index = vec![0; order.len()];
         for (new, &old) in order.iter().enumerate() {
             new_index[old] = new;
         }
-        s.piano.sel = s.piano.sel.iter().filter(|&&i| i < new_index.len()).map(|&i| new_index[i]).collect();
+        piano.sel = piano.sel.iter().filter(|&&i| i < new_index.len()).map(|&i| new_index[i]).collect();
     }
 }
 
