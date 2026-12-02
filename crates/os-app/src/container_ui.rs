@@ -900,6 +900,12 @@ mod tests {
     fn patcher_state_with_key(
         nodes: &[(&str, &str, &[u8])], links: &[(u32, u32, f32)], key: Option<(usize, u32)>,
     ) -> Vec<u8> {
+        patcher_fixture(nodes, links, key, false)
+    }
+
+    fn patcher_fixture(
+        nodes: &[(&str, &str, &[u8])], links: &[(u32, u32, f32)], key: Option<(usize, u32)>, instrument: bool,
+    ) -> Vec<u8> {
         let chunk = |id: u32, body: &[u8]| -> Vec<u8> { [&id.to_le_bytes()[..], &(body.len() as u64).to_le_bytes(), body].concat() };
         let utf16 = |s: &str| -> Vec<u8> { s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect() };
         let words = |w: &[u32]| -> Vec<u8> { w.iter().flat_map(|x| x.to_le_bytes()).collect() };
@@ -907,12 +913,14 @@ mod tests {
         b.extend(chunk(1000, &[0; 64]));
         for (k, &(plugin, name, state)) in nodes.iter().enumerate() {
             let id = 1002 + 3 * k as u32;
-            let mut g = chunk(5000, &words(&[2, id, 0, 0, 1, 5, 0, 0, 0, 0]));
+            let kind = if instrument { os_flp::patcher::INSTRUMENT_NODE } else { 2 };
+            let input = if instrument { 11 } else { os_flp::patcher::AUDIO_IN };
+            let mut g = chunk(5000, &words(&[kind, id, 0, 0, 1, 5, 0, 0, 0, 0]));
             g.extend(chunk(5004, &utf16(plugin)));
             g.extend(chunk(5008, &utf16(plugin)));
             g.extend(chunk(5010, &utf16(name)));
             g.extend(chunk(5005, state));
-            g.extend(chunk(5009, &words(&[0, 0, id + 1, 0, os_flp::patcher::AUDIO_IN, 0, 0])));
+            g.extend(chunk(5009, &words(&[0, 0, id + 1, 0, input, 0, 0])));
             g.extend(chunk(5009, &words(&[0, 0, id + 2, 0, os_flp::patcher::AUDIO_OUT, 0, 0])));
             if let Some((_, port)) = key.filter(|&(i, _)| i == k) {
                 g.extend(chunk(5009, &words(&[0, 2, port, 0, os_flp::patcher::SIDECHAIN_IN, 0, 0])));
@@ -920,7 +928,8 @@ mod tests {
             g.extend(chunk(5001, &[]));
             b.extend(chunk(0, &g));
         }
-        for (id, name) in [(1000, "Audio input"), (1001, "Audio output")] {
+        let source = if instrument { os_flp::patcher::FL_NOTES } else { os_flp::patcher::FL_AUDIO_IN };
+        for (id, name) in [(1000, source), (1001, os_flp::patcher::FL_AUDIO_OUT)] {
             b.extend(chunk(0, &[chunk(1400, &words(&[id, 0, 0, 7, 2, 0, 0])), chunk(1402, &utf16(name)), chunk(1401, &[])].concat()));
         }
         for &(to, from, level) in links {
@@ -2393,8 +2402,8 @@ mod tests {
 
     /// An opened project's Patcher slot whose patch is a plain serial chain becomes a container in chain order: an FL
     /// effect Lemon Studio recreates is that effect with its reader's state, a wrapped plugin the plugin found with its
-    /// own state, anything else kept with its stream and passed by. A patch with link levels, and a Patcher channel,
-    /// stay as they were; the hint names each.
+    /// own state, anything else kept with its stream and passed by. The hint identifies an unsupported link level
+    /// and an instrument channel with no patch data.
     #[test]
     fn the_originals_serial_patches_open_as_containers() {
         crate::project_plugins::NATIVE_FIRST.with(|n| n.set(Some(false)));
@@ -2554,6 +2563,70 @@ mod tests {
         assert_eq!(back.state.session.path.as_deref(), Some(path.as_path()));
         assert_eq!(audio_routes(&back.state.session, 2, 0), Some(routes));
         assert!((rms(&back) - ducked).abs() < 1e-6);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "stock-trio")]
+    #[test]
+    fn an_imported_patcher_instrument_plays_its_note_cables_after_reopen() {
+        use os_engine::{Engine, PlayMode, SampleLibrary};
+        use os_model::{ChannelKind, Note};
+
+        let raw = lemon_3x_osc::params::default_state();
+        let nodes = [("3x Osc", "Played oscillator", raw.as_slice()), ("3x Osc", "Idle oscillator", raw.as_slice())];
+        let patch = patcher_fixture(&nodes, &[(1003, 1000, 1.0), (1001, 1004, 0.5), (1001, 1007, 0.5)], None, true);
+        let dir = std::env::temp_dir().join(format!("lemon-patcher-instrument-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let flp = dir.join("Instrument patch.flp");
+        let mut seed = App::new(None);
+        let mut project = crate::projects::test_project();
+        project.channels[0].kind = ChannelKind::Plugin;
+        project.channels[0].plugin = Some(os_flp::patcher::PATCHER.into());
+        project.channels[0].name = Some("Parallel oscillators".into());
+        project.channels[0].plugin_state = Some(patch);
+        project.patterns[0].notes.push(Note { length: 96, key: 69, ..Note::step(0, 0) });
+        seed.state.session.project = crate::locked::Locked::new(project);
+        seed.save_to(flp.clone());
+        let open = |path| {
+            let mut app = App::new(None);
+            app.state.session.plugins.available = crate::plugins::builtin();
+            app.state.session.plugins.set_rate(48_000);
+            app.open(path);
+            ticks(&mut app);
+            app
+        };
+        let mut a = open(flp.clone());
+        assert_eq!(a.state.session.path.as_deref(), Some(flp.as_path()));
+        assert_eq!(a.state.session.project.channels[0].name.as_deref(), Some("Parallel oscillators"));
+        let list = members(&a.state.session, 0, CHANNEL).unwrap();
+        assert_eq!(list.len(), 2);
+        assert!(list.iter().all(|m| m.instrument && m.name == crate::osc3::LEMON_TRIO));
+        assert_eq!(note_inputs(&a.state.session, 0), Some(vec![1]));
+        let render = |app: &App| {
+            let s = &app.state.session;
+            let instruments = s.plugins.instruments();
+            for (_, plugin) in &instruments {
+                plugin.lock().unwrap().reset();
+            }
+            let mut library = SampleLibrary::new(None);
+            let mut engine = Engine::with_instruments(&s.project, &mut library, 48_000, PlayMode::Pattern(1), &instruments);
+            engine.render_all(512)
+        };
+        let before = render(&a);
+        assert!(before.iter().any(|v| v.abs() > 0.05));
+        show(&mut a.state, 0, CHANNEL);
+        a.container_act(CAct::ToggleNoteInput(1));
+        ticks(&mut a);
+        assert!(render(&a).iter().all(|&v| v == 0.0));
+        assert_eq!(crate::history_ui::undo(&mut a.state).as_deref(), Some("Container note inputs"));
+        ticks(&mut a);
+        assert_eq!(render(&a), before);
+        let lemon = dir.join("Instrument patch.lemon");
+        a.save_to(lemon.clone());
+        let back = open(lemon.clone());
+        assert_eq!(back.state.session.path.as_deref(), Some(lemon.as_path()));
+        assert_eq!(note_inputs(&back.state.session, 0), Some(vec![1]));
+        assert_eq!(render(&back), before);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

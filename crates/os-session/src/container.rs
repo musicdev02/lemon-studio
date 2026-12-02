@@ -977,17 +977,71 @@ fn member_of(n: &os_flp::patcher::Node, effects: &[crate::plugins::Available]) -
         (format!("native:{file}"), if n.display.is_empty() { file.to_string() } else { n.display.clone() }, fl.to_vec())
     };
     // The node's own name in the map, when the user gave it one (spec: plugins/patcher/state.md §3).
-    let own = n.name.trim();
-    let label = (!own.is_empty() && own != name && own != n.plugin && !own.eq_ignore_ascii_case(&n.display)).then(|| own.to_string());
+    let label = imported_member_label(n, &name);
     Member { uid, name, wet: 1.0, dry: 0.0, state, label, ..Member::default() }
 }
 
-/// Open Patcher mixer slots as serial stacks or routed stereo containers when the port types can
-/// be represented. The original slot's controls remain attached to the converted container.
-/// Unsupported patches keep their bytes and are named in the import hint.
+fn imported_member_label(n: &os_flp::patcher::Node, name: &str) -> Option<String> {
+    let own = n.name.trim();
+    (!own.is_empty() && own != name && own != n.plugin && !own.eq_ignore_ascii_case(&n.display)).then(|| own.to_owned())
+}
+
+fn imported_instrument(n: &os_flp::patcher::Node, available: &[crate::plugins::Available]) -> Option<Member> {
+    use crate::project_plugins::{find, find_native, native_first, switched_format};
+    use os_flp::wrapper;
+    let (name, raw) = (n.plugin.as_str(), n.state.as_slice());
+    let native = || find_native(available, name).filter(|&i| available[i].desc.is_instrument());
+    let stock = || -> Option<(&'static str, Vec<u8>)> {
+        match name {
+            #[cfg(feature = "stock-trio")]
+            crate::osc3::FILE_NAME => Some((crate::osc3::LEMON_TRIO, lemon_3x_osc::params::plugin_state_from_fl(raw))),
+            #[cfg(feature = "stock-citrus")]
+            crate::citrus::FILE_NAME => Some((crate::citrus::CITRUS, citrus::plugin_state_from_fl(raw))),
+            #[cfg(feature = "stock-smith")]
+            crate::smith::FILE_NAME => Some((crate::smith::SMITH, smith::plugin_state_from_fl(raw))),
+            _ => None,
+        }
+    };
+    let (index, state) = if let Some(i) = native().filter(|_| native_first()) {
+        (i, raw.to_vec())
+    } else if let Some((i, state)) = stock().and_then(|(plugin, state)| {
+        available.iter().position(|a| a.desc.is_instrument() && a.desc.name == plugin).map(|i| (i, state))
+    }) {
+        (i, state)
+    } else if name == wrapper::WRAPPER {
+        let saved = wrapper::decode(raw)?;
+        let i = find(available, &saved).filter(|&i| available[i].desc.is_instrument())?;
+        (i, if switched_format(&available[i].desc, &saved).is_none() { saved.state } else { Vec::new() })
+    } else {
+        (native()?, raw.to_vec())
+    };
+    let d = &available[index].desc;
+    Some(Member {
+        uid: d.uid(), name: d.name.clone(), label: imported_member_label(n, &d.name),
+        instrument: true, wet: 1.0, dry: 0.0, state, ..Member::default()
+    })
+}
+
+fn patch_member_id(order: &[usize], node: usize) -> u32 {
+    1 + order.binary_search(&node).expect("the graph lists every linked node") as u32
+}
+
+fn patch_routes(graph: &os_flp::patcher::StereoGraph) -> Vec<AudioRoute> {
+    use os_flp::patcher::StereoPort;
+    let port = |endpoint| match endpoint {
+        StereoPort::Input => AudioEndpoint::Input,
+        StereoPort::Output => AudioEndpoint::Output,
+        StereoPort::Node(index) => AudioEndpoint::Member(patch_member_id(&graph.members, index)),
+        StereoPort::NodeKey(index) => AudioEndpoint::MemberAux(patch_member_id(&graph.members, index), 0),
+    };
+    graph.routes.iter().map(|e| AudioRoute { from: port(e.from), to: port(e.to), gain: e.level }).collect()
+}
+
+/// Open Patcher slots and channels whose links can be represented as Containers. Import diagnostics
+/// identify unsupported patches, and slot controls remain attached to the converted effect Container.
 // spec: plugins/patcher/state.md §1 to §7; plugins/patcher/README.md §3.1, §4 slice 5
 pub fn open_patchers(s: &mut crate::session::Session, effects: &[crate::plugins::Available]) -> Option<String> {
-    use os_flp::patcher::{self, NotChain, StereoPort, PATCHER};
+    use os_flp::patcher::{self, PATCHER};
     let mut opened = Vec::new();
     let mut left = Vec::new();
     let places: Vec<(u16, u8)> = s
@@ -1003,10 +1057,13 @@ pub fn open_patchers(s: &mut crate::session::Session, effects: &[crate::plugins:
             left.push(format!("{place} (a state Lemon Studio does not read)"));
             continue;
         };
-        let (order, edges) = match patch.serial_chain() {
+        let (order, routes) = match patch.serial_chain() {
             Ok(order) => (order, None),
             Err(_) => match patch.stereo_graph() {
-                Ok(graph) => (graph.members, Some(graph.routes)),
+                Ok(graph) => {
+                    let routes = patch_routes(&graph);
+                    (graph.members, Some(routes))
+                }
                 Err(why) => {
                     left.push(format!("{place} ({})", why.text()));
                     continue;
@@ -1018,31 +1075,72 @@ pub fn open_patchers(s: &mut crate::session::Session, effects: &[crate::plugins:
             continue;
         }
         let list: Vec<Member> = order.iter().zip(1..).map(|(&i, id)| Member { id, ..member_of(&patch.nodes[i], effects) }).collect();
-        let routes = if let Some(edges) = edges {
-            let port = |endpoint| match endpoint {
-                StereoPort::Input => AudioEndpoint::Input,
-                StereoPort::Output => AudioEndpoint::Output,
-                StereoPort::Node(index) => AudioEndpoint::Member(1 + order.binary_search(&index).expect("the graph lists every linked effect") as u32),
-                StereoPort::NodeKey(index) => AudioEndpoint::MemberAux(1 + order.binary_search(&index).expect("the graph lists every linked effect") as u32, 0),
-            };
-            let routes = edges.iter().map(|e| AudioRoute { from: port(e.from), to: port(e.to), gain: e.level }).collect::<Vec<_>>();
-            if chain::validate_audio_routes(&list.iter().map(|m| m.id).collect::<Vec<_>>(), &routes).is_err() {
-                left.push(format!("{place} (invalid stereo audio routes)"));
-                continue;
-            }
-            Some(routes)
-        } else {
-            None
-        };
+        if let Some(routes) = &routes
+            && chain::validate_audio_routes(&list.iter().map(|m| m.id).collect::<Vec<_>>(), routes).is_err()
+        {
+            left.push(format!("{place} (invalid stereo audio routes)"));
+            continue;
+        }
         slot.name = CONTAINER.into();
         slot.state = encode_routed(&list, routes.as_deref());
         opened.push(place);
     }
-    for (r, ch) in s.project.channels.iter().enumerate() {
-        if ch.plugin.as_deref() == Some(PATCHER) {
-            let name = ch.name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| format!("channel {}", r + 1));
-            left.push(format!("{name} ({})", NotChain::Instrument.text()));
+    for row in 0..s.project.channels.len() {
+        let ch = &s.project.channels[row];
+        if ch.plugin.as_deref() != Some(PATCHER) {
+            continue;
         }
+        let name = ch.name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| format!("channel {}", row + 1));
+        let Some(raw) = ch.plugin_state.as_deref() else {
+            left.push(format!("{name} ({})", patcher::NotChain::Instrument.text()));
+            continue;
+        };
+        let Some(patch) = patcher::parse(raw) else {
+            left.push(format!("{name} (a state Lemon Studio does not read)"));
+            continue;
+        };
+        let graph = match patch.instrument_graph() {
+            Ok(graph) => graph,
+            Err(why) => {
+                left.push(format!("{name} ({})", why.text()));
+                continue;
+            }
+        };
+        let order = &graph.audio.members;
+        if order.len() > MAX_MEMBERS {
+            left.push(format!("{name} (more than {MAX_MEMBERS} plugins)"));
+            continue;
+        }
+        let list = order.iter().map(|&i| {
+            let n = &patch.nodes[i];
+            let mut member = if n.kind == patcher::INSTRUMENT_NODE {
+                imported_instrument(n, &s.plugins.available).ok_or(n.plugin.as_str())?
+            } else {
+                member_of(n, effects)
+            };
+            member.id = patch_member_id(order, i);
+            Ok(member)
+        }).collect::<Result<Vec<_>, &str>>();
+        let list = match list {
+            Ok(list) => list,
+            Err(plugin) => {
+                left.push(format!("{name} (instrument {plugin} unavailable)"));
+                continue;
+            }
+        };
+        let wiring = Wiring {
+            audio: Some(patch_routes(&graph.audio)),
+            notes: Some(graph.note_inputs.into_iter().map(|i| patch_member_id(order, i)).collect()),
+            ..Wiring::default()
+        };
+        if validate_wiring(&list, &wiring).is_err() {
+            left.push(format!("{name} (invalid Container connections)"));
+            continue;
+        }
+        let ch = &mut s.project.get_mut().channels[row];
+        ch.plugin = Some(CONTAINER.into());
+        ch.plugin_state = Some(encode_with_wiring(&list, &wiring));
+        opened.push(name);
     }
     let mut parts = Vec::new();
     if !opened.is_empty() {

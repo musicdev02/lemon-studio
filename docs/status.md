@@ -255,6 +255,8 @@ limits. Disabled controls show their availability in the hint panel. [Project ro
   projects keep the controls and their connections. Removing a connection restores its previous value.
 - Imported Patcher effect slots open as Containers from serial and parallel stereo graphs, including cables to an
   effect's single sidechain input. The import hint identifies external sidechains, event links and ambiguous buses.
+- Patcher instrument channels with direct Notes connections to supported generators open as instrument Containers
+  with the same note destinations and stereo cable gains.
 - Instrument containers: the channel rack menu's Wrap in container (the original's Patcherize) moves a plugin
   channel's instrument, with its state, into a container on the channel, one undo step. The channel stays a channel
   (its name, steps, piano roll, mixer track, volume and pan); the container plays its notes through its plugins in
