@@ -66,7 +66,7 @@ pub enum Then {
     /// The Export form's folder button (`App::export_folder_chosen`).
     ExportFolder,
     OpenProject,
-    OpenEventData(u16, u32),
+    OpenEventData(crate::events::EventImport),
     SaveEventData(crate::events::EventFile),
     LoadTheme,
     /// VIEW ▸ Background ▸ Set image wallpaper... (`App::set_wallpaper`).

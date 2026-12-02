@@ -2183,9 +2183,9 @@ impl App {
                     self.open(p);
                 }
             }
-            Then::OpenEventData(pattern, target) => {
+            Then::OpenEventData(request) => {
                 if let Some(p) = file {
-                    self.open_event_data(&p, pattern, target);
+                    self.open_event_data(&p, request);
                 }
             }
             Then::SaveEventData(events) => {
@@ -8112,9 +8112,15 @@ impl App {
             }
             return self.undo_key(alt);
         }
-        // The event editor's keys while it is in front (spec: ui/event-editor.md §4).
+        // The detached editor gets keys from its own native window, independently of the main
+        // window's floating order. The docked editor gets keys while it is in front there.
         let s = &self.state;
-        if s.z.last() == Some(&Win::Events) && s.menu_open.is_none() && !s.settings.open && s.playlist.edit.is_none() && s.playlist.popup.is_none() && self.events_key(key, ctrl, alt) {
+        let event_focus = if s.is_detached(Win::Events) {
+            s.surface == Some(Win::Events) && s.shown(Win::Events)
+        } else {
+            s.surface.is_none() && s.z.iter().rev().find(|&&w| !s.is_detached(w)) == Some(&Win::Events)
+        };
+        if event_focus && s.menu_open.is_none() && !s.settings.open && s.playlist.edit.is_none() && s.playlist.popup.is_none() && self.events_key(key, ctrl, alt) {
             return self.invalidate();
         }
         // The channel rack's keys while it is in front (spec: ui/channel-rack.md §20).

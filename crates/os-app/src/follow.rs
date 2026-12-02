@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -81,9 +82,7 @@ fn view(s: &mut State, v: crate::session::View) {
             // The mixer's selection follows its tracks; a selected track that went leaves track 1 selected.
             s.selected_mixer = track(s.selected_mixer).unwrap_or(1);
             s.mixer.sel = s.mixer.sel.iter().filter_map(|&t| track(t)).collect();
-            if let Some(t) = os_model::target::moved(s.events.target, &track, &slot) {
-                s.events.target = t;
-            }
+            crate::events::follow_targets(s, |target| os_model::target::moved(target, &track, &slot));
             // "Most recent" parameters, and Multilink's controls waiting for their controller, follow what they drive.
             crate::params_ui::remap(&mut s.tweaks, |key| match os_session::plugins::fx_of(key) {
                 Some((t, k)) => slot(t, k).map(|(t, k)| os_session::plugins::fx_key(t, k)),
@@ -119,9 +118,7 @@ fn view(s: &mut State, v: crate::session::View) {
         View::RackAutosize => crate::rack::autosize(s),
         View::ClipsCleared => s.playlist.sel.clear(),
         View::TargetsMoved(moved) => {
-            if let Some(Some(n)) = moved.target(s.events.target) {
-                s.events.target = n;
-            }
+            crate::events::follow_targets(s, |target| moved.target(target).unwrap_or(Some(target)));
         }
         View::Retimed(from, to) => crate::app::retime_views(s, from, to),
         View::Message(m) => s.message = Some(m),

@@ -1053,11 +1053,7 @@ pub fn remap_view(s: &mut State, map: &[Option<usize>]) {
     if s.rack.sel.is_empty() && !s.session.project.channels.is_empty() {
         s.rack.select_only(s.selected_channel);
     }
-    // The event editor follows its channel; a channel that goes closes it.
-    match os_model::target::moved_channel(s.events.target, |c| m(usize::from(c)).map(|r| r as u16)) {
-        Some(t) => s.events.target = t,
-        None => s.hide(Win::Events),
-    }
+    crate::events::follow_targets(s, |target| os_model::target::moved_channel(target, |c| m(usize::from(c)).map(|r| r as u16)));
     // The container window of a channel's container follows its channel, and the palette's row its row; a row that
     // goes closes them.
     let (r, k) = s.container.at;

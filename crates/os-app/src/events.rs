@@ -102,6 +102,8 @@ pub enum EvCmd {
 /// The editor's state: which control, the view, the tool and the selection.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EventsUi {
+    /// Changes whenever the editor is opened on a control, even at the same target.
+    revision: u64,
     pub pos: (f32, f32),
     pub placed: bool,
     /// The control's target word (as automation links and control points name it), its name, and its value
@@ -135,6 +137,7 @@ pub struct EventsUi {
 impl Default for EventsUi {
     fn default() -> Self {
         EventsUi {
+            revision: 0,
             pos: (0.0, 0.0),
             placed: false,
             target: 0,
@@ -176,6 +179,9 @@ fn open_in(e: &mut EventsUi, target: u32, name: &str, value: f64, range: Option<
     if e.target != target {
         e.scroll = 0.0;
     }
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
+    e.revision = NEXT_REVISION.fetch_add(1, Ordering::Relaxed);
     e.target = target;
     e.name = name.to_string();
     e.value = value.clamp(0.0, 1.0);
@@ -216,6 +222,19 @@ pub fn close(s: &mut State) {
             s.events = back;
         }
         None => s.hide(Win::Events),
+    }
+}
+
+/// Both editors follow the controls they display. A missing control closes only its own editor.
+pub fn follow_targets(s: &mut State, target: impl Fn(u32) -> Option<u32>) {
+    s.events_back = s.events_back.take().and_then(|mut editor| {
+        editor.target = target(editor.target)?;
+        Some(editor)
+    });
+    if let Some(target) = target(s.events.target) {
+        s.events.target = target;
+    } else {
+        close(s);
     }
 }
 
@@ -751,9 +770,37 @@ fn add_marker(s: &mut State, position: u32) -> Option<String> {
     Some(crate::control_ui::command(s, cmd.name(), None, vec![cmd]).map_or_else(|err| err, |_| format!("Added {name}")))
 }
 
+/// The editor and insertion point captured before choosing the file to import.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EventImport {
+    revision: u64,
+    pattern: u16,
+    pattern_id: Option<u32>,
+    target: u32,
+    selection: Option<(u32, u32)>,
+    relocate: bool,
+}
+
+impl EventImport {
+    fn for_editor(s: &State) -> Self {
+        let pattern = s.pattern();
+        Self {
+            revision: s.events.revision,
+            pattern,
+            pattern_id: s.session.project.pattern(pattern).map(|p| p.id.0),
+            target: s.events.target,
+            selection: s.events.sel,
+            relocate: s.events.relocate,
+        }
+    }
+}
+
 impl App {
     fn events_file_dialog(&mut self, saving: bool) {
         use crate::{dialog::Then, filedlg::{FileDlg, Mode}};
+        if !saving {
+            crate::control_ui::settle_ids(&mut self.state);
+        }
         let s = &self.state;
         let start = s.session.path.as_deref().and_then(Path::parent);
         let dlg = if saving {
@@ -761,7 +808,7 @@ impl App {
             let name = s.events.name.replace(['/', '\\', '\n', '\r'], "_");
             FileDlg::new(Mode::Save, "Save event data", "event data", Then::SaveEventData(data)).name(&name)
         } else {
-            FileDlg::new(Mode::Open, "Open event data", "event data", Then::OpenEventData(s.pattern(), s.events.target))
+            FileDlg::new(Mode::Open, "Open event data", "event data", Then::OpenEventData(EventImport::for_editor(s)))
         };
         self.file_dialog(dlg.start(start).filter("Lemon event data", &["lemonevents"]));
     }
@@ -772,10 +819,10 @@ impl App {
         self.say(result.map_or_else(|e| format!("Could not save event data: {e}"), |_| format!("Saved event data to {}", path.display())));
     }
 
-    pub fn open_event_data(&mut self, path: &Path, pattern: u16, target: u32) {
+    pub fn open_event_data(&mut self, path: &Path, request: EventImport) {
         let s = &mut self.state;
-        if s.pattern() != pattern || s.events.target != target {
-            return self.say("The event editor's pattern or target changed".into());
+        if !s.shown(Win::Events) || EventImport::for_editor(s) != request {
+            return self.say("The event editor or its insertion point changed".into());
         }
         let at = s.events.sel.map_or(0, |(a, _)| a);
         let result = std::fs::read(path).map_err(|e| e.to_string())
@@ -1284,6 +1331,138 @@ mod tests {
         });
         assert!(app.detached_windows().is_empty());
         assert_eq!(app.state.events.target, target::MAIN_VOLUME);
+    }
+
+    #[test]
+    fn event_editor_keys_stay_on_the_focused_surface() {
+        use crate::keys::Key;
+        use os_model::target::{MAIN_PITCH, MAIN_VOLUME};
+
+        let mut app = App::new(None);
+        app.state.session.project = crate::locked::Locked::new(test_project());
+        app.state.z.clear();
+        app.edit_events(MAIN_VOLUME, "Main volume", 0.8, None);
+        set(&mut app.state, 0, 0.25);
+        app.state.events.sel = Some((0, 48));
+        let cut = Key::Character("x".into());
+        let copy = Key::Character("c".into());
+        let paste = Key::Character("v".into());
+        app.key_on(None, &copy, true, false);
+        let clipboard = app.state.events.clipboard.clone();
+        assert!(clipboard.is_some());
+
+        app.edit_events_window(MAIN_PITCH, "Main pitch", 0.5, None);
+        set(&mut app.state, 24, 0.75);
+        app.state.events.sel = Some((0, 48));
+        app.set_detached(Win::Events, true);
+        let mut surface = Canvas::new(720, 320, 1.0).unwrap();
+        app.paint_detached(Win::Events, &mut surface);
+        app.key_on(None, &cut, true, false);
+        assert_eq!(points(&app.state), [(24, 600)]);
+        assert_eq!(app.state.events.clipboard, clipboard);
+
+        // The OS can focus the detached editor without changing the main window's floating order.
+        app.state.raise(Win::Mixer);
+        app.key_on(Some(Win::Events), &cut, true, false);
+        assert!(points(&app.state).is_empty());
+        assert_eq!(points_of(&app.state, MAIN_VOLUME), [(0, 4000)]);
+        assert_eq!(app.state.events.clipboard, Some((vec![(24, 0.75)], 48)));
+
+        app.on_surface(Win::Events, |app| choose(app, Some("View"), "Show other event editor"));
+        assert_eq!(app.state.events.target, MAIN_VOLUME);
+        app.state.events.sel = Some((96, 144));
+        app.on_surface(Win::Events, |app| choose(app, Some("View"), "Detached"));
+        app.set_detached(Win::Mixer, true);
+        app.key_on(Some(Win::Mixer), &cut, true, false);
+        assert_eq!(points(&app.state), [(0, 4000)]);
+        app.key_on(None, &paste, true, false);
+        assert_eq!(points(&app.state), [(0, 4000), (120, 12000)]);
+        assert!(points_of(&app.state, MAIN_PITCH).is_empty());
+    }
+
+    #[test]
+    fn event_editor_file_dialogs_keep_their_editor_and_export_snapshot() {
+        use crate::dialog::{self, Body, Reply};
+        use os_model::target::{MAIN_PITCH, MAIN_VOLUME};
+
+        let mut app = App::new(None);
+        app.state.session.project = crate::locked::Locked::new(test_project());
+        app.edit_events(MAIN_VOLUME, "Main volume", 0.8, None);
+        set(&mut app.state, 0, 0.25);
+        set(&mut app.state, 24, 0.75);
+        app.state.events.sel = Some((0, 48));
+        app.events_cmd(EvCmd::Copy);
+        let clipboard = app.state.events.clipboard.clone();
+        let path = std::env::temp_dir().join(format!("os_event_dialog_{}.lemonevents", std::process::id()));
+        let begin = |app: &mut App, label: &str| {
+            dialog::fake::live(true);
+            choose(app, Some("File"), label);
+            dialog::fake::live(false);
+            let Body::File(dlg) = app.state.dialogs.pop().expect("file dialog").body else { panic!("file dialog") };
+            app.modal_changed();
+            dlg.then
+        };
+        let save = begin(&mut app, "Save event data as...");
+        app.edit_events_window(MAIN_PITCH, "Main pitch", 0.5, None);
+        set(&mut app.state, 0, 0.5);
+        app.state.events.sel = Some((0, 48));
+        app.dialog_done(save, Reply::File(Some(path.clone())));
+        let data: EventFile = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(data.points, [(0, 0.25), (24, 0.75)]);
+        assert_eq!(points(&app.state), [(0, 0)]);
+        assert_eq!(app.state.events.clipboard, clipboard);
+
+        app.set_detached(Win::Events, true);
+        let open = app.on_surface(Win::Events, |app| begin(app, "Open event data..."));
+        // A different editor can be opened on the exact same pattern, target and selection.
+        app.edit_events_window(MAIN_PITCH, "Main pitch", 0.5, None);
+        app.state.events.sel = Some((0, 48));
+        app.dialog_done(open, Reply::File(Some(path.clone())));
+        assert_eq!(points(&app.state), [(0, 0)]);
+        assert_eq!(app.state.events.clipboard, clipboard);
+
+        let open = app.on_surface(Win::Events, |app| begin(app, "Open event data..."));
+        app.state.set_pattern(2);
+        app.dialog_done(open, Reply::File(Some(path.clone())));
+        assert!(points(&app.state).is_empty());
+        app.state.set_pattern(1);
+        assert_eq!(points(&app.state), [(0, 0)]);
+
+        let open = app.on_surface(Win::Events, |app| begin(app, "Open event data..."));
+        app.dialog_done(open, Reply::File(Some(path.clone())));
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(points(&app.state), [(0, -600), (24, 600)]);
+        assert_eq!(points_of(&app.state, MAIN_VOLUME), [(0, 4000), (24, 12000)]);
+        assert_eq!(app.state.events.clipboard, clipboard);
+    }
+
+    #[test]
+    fn event_editors_follow_both_rack_and_mixer_targets() {
+        use crate::control::Command;
+        use os_model::target::{channel, mixer, CHANNEL_VOLUME, MIXER_VOLUME};
+
+        let mut app = App::new(None);
+        app.state.session.project = crate::locked::Locked::new(test_project());
+        crate::control_ui::settle_ids(&mut app.state);
+        let rack_id = app.state.session.project.channels[2].id.0;
+        let mixer_id = app.state.session.project.mixer[1].id.0;
+        app.edit_events(channel(2, CHANNEL_VOLUME), "Channel volume", 0.8, None);
+        app.edit_events_window(mixer(1, MIXER_VOLUME), "Mixer volume", 0.8, None);
+        app.set_detached(Win::Events, true);
+        let command = Command::MoveChannel { channel: rack_id, row: 1 };
+        crate::control_ui::command(&mut app.state, command.name(), None, vec![command]).unwrap();
+        assert_eq!(app.state.events_back.as_ref().map(|e| e.target), Some(channel(1, CHANNEL_VOLUME)));
+
+        app.on_surface(Win::Events, |app| choose(app, Some("View"), "Show other event editor"));
+        crate::mixer::run(&mut app, crate::mixer::MCmd::MoveRight(1));
+        assert_eq!(app.state.session.project.mixer[2].id.0, mixer_id);
+        assert_eq!(app.state.events_back.as_ref().map(|e| e.target), Some(mixer(2, MIXER_VOLUME)));
+
+        let command = Command::DeleteChannel { channel: rack_id };
+        crate::control_ui::command(&mut app.state, command.name(), None, vec![command]).unwrap();
+        assert!(app.state.shown(Win::Events));
+        assert_eq!(app.state.events.target, mixer(2, MIXER_VOLUME));
+        assert!(app.state.events_back.is_none());
     }
 
     #[test]
