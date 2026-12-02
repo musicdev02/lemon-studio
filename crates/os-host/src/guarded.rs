@@ -201,6 +201,9 @@ impl<P: Plugin> Instrument for Guarded<P> {
     fn param(&mut self, offset: u32, index: u32, value: f64) {
         self.run((), |p| p.param(offset, index, value))
     }
+    fn param_range(&self, index: usize) -> Option<(f64, f64)> {
+        self.look(None, |p| p.param_range(index))
+    }
     fn tick_params(&self) -> bool {
         self.look(false, |p| p.tick_params())
     }
