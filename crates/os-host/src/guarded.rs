@@ -81,11 +81,17 @@ impl<P: Plugin> Instrument for Guarded<P> {
     fn note_release(&mut self, offset: u32, key: u8, velocity: u8) {
         self.run((), |p| p.note_release(offset, key, velocity))
     }
+    fn scheduled_note_off(&mut self, offset: u32, key: u8, velocity: Option<u8>, id: u32) {
+        self.run((), |p| p.scheduled_note_off(offset, key, velocity, id))
+    }
     fn note_on_from(&mut self, offset: u32, key: u8, velocity: f32, start: f32) {
         self.run((), |p| p.note_on_from(offset, key, velocity, start))
     }
     fn note_start(&mut self, offset: u32, key: u8, velocity: f32, start: f32, levels: os_engine::NoteLevels) {
         self.run((), |p| p.note_start(offset, key, velocity, start, levels))
+    }
+    fn scheduled_note_start(&mut self, offset: u32, key: u8, velocity: f32, start: f32, levels: os_engine::NoteLevels, id: u32) {
+        self.run((), |p| p.scheduled_note_start(offset, key, velocity, start, levels, id))
     }
     fn choke(&mut self, offset: u32, key: u8) {
         self.run((), |p| p.choke(offset, key))

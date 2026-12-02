@@ -101,11 +101,13 @@ pub(super) enum Note {
     /// mod X / Y.
     /// `voice`: an audio clip's voice, named for its gains and its end (`Instrument::voice_start`).
     /// `end`: an audio clip's trimmed end (0..1 of the sample, 0 = none).
-    On { key: u8, vel: f32, start: f32, end: f32, fine: f32, levels: crate::NoteLevels, voice: Option<u32> },
+    On { key: u8, vel: f32, start: f32, end: f32, fine: f32, levels: crate::NoteLevels, voice: Option<u32>, scheduled: Option<u32> },
     /// The note's end: a plugin's own release, a sampler voice's envelope release.
     Off(u8),
     /// A scheduled note's end with its recorded release velocity byte (0..=128).
     Release(u8, u8),
+    /// The scheduled voice ends on this key. Forced cuts don't carry the note's recorded release velocity.
+    ScheduledOff { key: u8, id: u32, velocity: Option<u8> },
     /// A sampler voice's closing fade: the voice named when it is an audio clip's, else the key's voices.
     Choke(u8, Option<u32>),
     /// Tuning of the voices of a key, semitones from the key's own pitch.
@@ -129,6 +131,8 @@ pub(super) struct Event {
     pub vel: f32,
     /// Release velocity on an explicit note end. Forced note-offs leave this unset.
     pub release_velocity: Option<u8>,
+    /// The identity of one scheduled note, separate from an audio clip's voice.
+    pub scheduled: Option<u32>,
     /// Sample start (0..1 of the sample).
     pub start: f32,
     /// An audio clip's trimmed end (0..1 of the sample, 0 = none).
@@ -157,7 +161,7 @@ pub(super) struct Event {
 
 impl Event {
     pub fn on(ch: usize, off: u32, key: u8, vel: f32) -> Event {
-        Event { ch, off, key, vel, release_velocity: None, start: 0.0, end: 0.0, fine: 0.0, long: true, glide: 0, levels: crate::NoteLevels::default(), cuts: None, layer: None, porta: false, voice: None, colour: 0 }
+        Event { ch, off, key, vel, release_velocity: None, scheduled: None, start: 0.0, end: 0.0, fine: 0.0, long: true, glide: 0, levels: crate::NoteLevels::default(), cuts: None, layer: None, porta: false, voice: None, colour: 0 }
     }
     /// A layer note's own cut group (spec: audio/note-rules.md "Layer channels": it acts before the note is handed on).
     pub fn cut(ch: usize, off: u32, group: u32) -> Event {
@@ -205,6 +209,24 @@ struct Voice {
     colour: u8,
     /// A step's release velocity, for the natural song end.
     step_release: Option<u8>,
+    scheduled: Option<u32>,
+}
+
+impl Voice {
+    fn off(self, velocity: Option<u8>) -> Note {
+        match (self.scheduled, velocity) {
+            (Some(id), _) => Note::ScheduledOff { key: self.sent, id, velocity },
+            (None, Some(velocity)) => Note::Release(self.sent, velocity),
+            (None, None) => Note::Off(self.sent),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct HeldNote {
+    pub key: u8,
+    pub release_velocity: Option<u8>,
+    pub scheduled: Option<u32>,
 }
 
 /// A glide of the tuning of instrument key `key` (spec "Glides": `n + 1` equal steps, the first on the tick it
@@ -226,7 +248,7 @@ pub(super) struct Voices {
     pool: Vec<Voice>,
     /// Mono: the keys of the notes that started and have not ended, oldest first, and the sounding voice (its
     /// instrument key and its own note's key).
-    list: Vec<(u8, Option<u8>)>,
+    list: Vec<HeldNote>,
     sounding: Option<(u8, u8)>,
     /// Portamento's last levels per colour group: the key of the last note of that colour that started, or the target
     /// of its last glide (spec: audio/note-rules.md "State and timing").
@@ -245,10 +267,12 @@ impl Voices {
     /// The keys whose note offs end every note that has not ended: the held voices' keys and a mono channel's
     /// listed notes (an off for a key with nothing left to end does nothing). Audio clips' voices are left out: they
     /// end with a choke of their own.
-    pub fn ending_notes(&self) -> Vec<(u8, Option<u8>)> {
-        let held = self.pool.iter().filter(|v| v.state == State::Held && v.voice.is_none()).map(|v| (v.sent, v.step_release));
+    pub fn ending_notes(&self) -> Vec<HeldNote> {
+        let held = self.pool.iter().filter(|v| v.state == State::Held && v.voice.is_none()).map(|v| {
+            HeldNote { key: v.sent, release_velocity: v.step_release, scheduled: v.scheduled }
+        });
         let mut notes: Vec<_> = self.list.iter().copied().chain(held).collect();
-        notes.sort_by_key(|&(key, _)| key);
+        notes.sort_by_key(|n| n.key);
         notes
     }
 
@@ -281,7 +305,7 @@ impl Voices {
         if let Some((s, own)) = self.sounding {
             if s == v.sent {
                 self.sounding = None;
-                if let Some(i) = self.list.iter().position(|&(k, _)| k == own) {
+                if let Some(i) = self.list.iter().position(|n| n.key == own) {
                     self.list.remove(i);
                 }
             }
@@ -293,14 +317,14 @@ impl Voices {
         let v = self.pool[i];
         if r.plugin {
             if v.state == State::Held {
-                out.push((ch, off, Note::Off(v.sent)));
+                out.push((ch, off, v.off(None)));
             }
             self.pool.remove(i);
             self.voice_gone(v);
         } else if r.one_shot {
             self.close(i, r, ch, off, out);
         } else if v.state == State::Held {
-            out.push((ch, off, Note::Off(v.sent)));
+            out.push((ch, off, v.off(None)));
             let p = &mut self.pool[i];
             (p.state, p.left) = (State::Released, p.left.min(r.tail));
             self.voice_gone(v);
@@ -416,7 +440,7 @@ fn slide(v: &mut Voices, r: &Rules, e: &Event) {
     // The mono notes that only wait, when the sounding voice is of the slide's colour.
     let sounding = v.sounding.is_some_and(|(sent, _)| v.pool.iter().any(|p| p.sent == sent && mine(p)));
     if r.mono && sounding {
-        for &(k, _) in &v.list {
+        for &HeldNote { key: k, .. } in &v.list {
             top = Some(top.map_or(f32::from(k), |t| t.max(f32::from(k))));
         }
     }
@@ -444,7 +468,7 @@ fn choke(v: &mut Voices, r: &Rules, e: &Event, out: &mut Vec<(usize, u32, Note)>
 /// A note's end.
 fn note_end(v: &mut Voices, r: &Rules, e: &Event, out: &mut Vec<(usize, u32, Note)>) {
     if r.mono {
-        let Some(at) = v.list.iter().position(|&(k, _)| k == e.key) else { return };
+        let Some(at) = v.list.iter().position(|n| n.key == e.key && e.scheduled.is_none_or(|id| n.scheduled == Some(id))) else { return };
         let own = v.sounding.is_some_and(|(_, own)| own == e.key);
         // A one-shot voice has no note end: its own note stays listed while it sounds.
         if own && r.one_shot {
@@ -459,7 +483,7 @@ fn note_end(v: &mut Voices, r: &Rules, e: &Event, out: &mut Vec<(usize, u32, Not
                     end_voice(v, r, i, e, out);
                 }
             }
-            Some((newest, _)) => {
+            Some(HeldNote { key: newest, .. }) => {
                 if own {
                     v.sounding = Some((sent, newest));
                 }
@@ -472,15 +496,14 @@ fn note_end(v: &mut Voices, r: &Rules, e: &Event, out: &mut Vec<(usize, u32, Not
         return;
     }
     // The oldest held voice of the key; a note whose voice a cut or the limit ended has nothing left to end.
-    if let Some(i) = v.pool.iter().position(|p| p.sent == e.key && p.state == State::Held) {
+    if let Some(i) = v.pool.iter().position(|p| p.sent == e.key && p.state == State::Held && e.scheduled.is_none_or(|id| p.scheduled == Some(id))) {
         end_voice(v, r, i, e, out);
     }
 }
 
 /// Voice `i`'s note ends.
 fn end_voice(v: &mut Voices, r: &Rules, i: usize, e: &Event, out: &mut Vec<(usize, u32, Note)>) {
-    let key = v.pool[i].sent;
-    out.push((e.ch, e.off, e.release_velocity.map_or(Note::Off(key), |velocity| Note::Release(key, velocity))));
+    out.push((e.ch, e.off, v.pool[i].off(e.release_velocity)));
     if r.plugin {
         v.pool.remove(i);
     } else {
@@ -502,7 +525,7 @@ fn note_start(v: &mut Voices, r: &Rules, e: &Event, out: &mut Vec<(usize, u32, N
     let key = e.key;
     if r.mono {
         let first = v.list.is_empty();
-        v.list.push((key, e.release_velocity));
+        v.list.push(HeldNote { key, release_velocity: e.release_velocity, scheduled: e.scheduled });
         if !first {
             // The note only waits for its end; the sounding voice glides to it.
             if let Some((sent, _)) = v.sounding {
@@ -555,9 +578,9 @@ fn note_start(v: &mut Voices, r: &Rules, e: &Event, out: &mut Vec<(usize, u32, N
     };
     // A retriggered key: its old tuning ends with it.
     v.glides.retain(|g| g.key != key);
-    out.push((e.ch, e.off, Note::On { key, vel: e.vel, start: e.start, end: e.end, fine: e.fine, levels: e.levels, voice: e.voice }));
+    out.push((e.ch, e.off, Note::On { key, vel: e.vel, start: e.start, end: e.end, fine: e.fine, levels: e.levels, voice: e.voice, scheduled: e.scheduled }));
     let step_release = if e.long { None } else { e.release_velocity };
-    v.pool.push(Voice { sent: key, born: v.tick, group, state: State::Held, left, layer: e.layer, voice: e.voice, colour: e.colour, step_release });
+    v.pool.push(Voice { sent: key, born: v.tick, group, state: State::Held, left, layer: e.layer, voice: e.voice, colour: e.colour, step_release, scheduled: e.scheduled });
     if r.mono {
         v.sounding = Some((key, key));
     }
@@ -586,7 +609,7 @@ mod tests {
     }
 
     fn on(key: u8) -> Note {
-        Note::On { key, vel: 0.8, start: 0.0, end: 0.0, fine: 0.0, levels: crate::NoteLevels::default(), voice: None }
+        Note::On { key, vel: 0.8, start: 0.0, end: 0.0, fine: 0.0, levels: crate::NoteLevels::default(), voice: None, scheduled: None }
     }
 
     fn sampler() -> Rules {
@@ -619,6 +642,19 @@ mod tests {
         assert_eq!(ends, vec![(64, 60), (65, 62)]);
         // The ended notes' own note offs reach nothing.
         assert!(tick(&r, &mut v, &[Event::off(0, 0, 60), Event::off(0, 0, 62)], 100).is_empty());
+    }
+
+    #[test]
+    fn scheduled_release_velocity_selects_the_right_same_key_note() {
+        let rules = [Rules::default()];
+        let mut voices = vec![Voices::default()];
+        let on = |id| Event { scheduled: Some(id), ..Event::on(0, 0, 60, 0.8) };
+        tick(&rules, &mut voices, &[on(3)], 100);
+        tick(&rules, &mut voices, &[on(4)], 100);
+        let off = |id, velocity| Event { scheduled: Some(id), release_velocity: velocity, ..Event::off(0, 0, 60) };
+        assert_eq!(tick(&rules, &mut voices, &[off(4, Some(102))], 100), [(0, 0, Note::ScheduledOff { key: 60, id: 4, velocity: Some(102) })]);
+        assert_eq!(tick(&rules, &mut voices, &[off(3, None)], 100), [(0, 0, Note::ScheduledOff { key: 60, id: 3, velocity: None })]);
+        assert!(voices[0].pool.is_empty());
     }
 
     #[test]

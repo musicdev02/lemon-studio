@@ -918,15 +918,16 @@ impl Engine {
     }
 
     pub fn note_off(&mut self, key: u8, b: &Block) {
-        self.note_release(key, 0.5, b);
+        self.note_release(key, None, 0.5, b);
     }
 
-    pub fn note_release(&mut self, key: u8, velocity: f32, b: &Block) {
+    pub fn note_release(&mut self, key: u8, id: Option<i32>, velocity: f32, b: &Block) {
         self.retime(&b.records);
         let close = Close::new(&declick(b.declick), f64::from(self.rate));
         let vol_env = b.records[VOL].on;
         let looped = self.shape().is_some_and(|(n, _)| self.loop_frames(b, n).1.is_some());
-        for v in self.voices.iter_mut().filter(|v| v.key == key && !v.released) {
+        let matches = |v: &Voice| id.map_or(v.key == key, |id| v.id == Some(id));
+        for v in self.voices.iter_mut().filter(|v| matches(v) && !v.released) {
             v.released = true;
             // With the volume envelope on, the envelopes go into their release and the voice closes when it has run
             // out; without it a looping voice closes at the note's end, and a one-shot voice ignores the end, its other
@@ -1812,6 +1813,31 @@ mod tests {
         let (mut l, mut r) = (vec![0.0; 64], vec![0.0; 64]);
         e.render(&mut l, &mut r, &b);
         assert_eq!(l[63], 63.0 / 100.0);
+    }
+
+    #[test]
+    fn scheduled_release_velocity_fades_only_the_named_sampler_voice() {
+        let mut engine = Engine::new(48000.0);
+        let frames = vec![0.1; 48000];
+        engine.sample = Some(Arc::new(Sample { rate: 48000, left: frames.clone(), right: frames }));
+        let mut block = Block::default();
+        block.records[VOL].on = true;
+        block.records[VOL].attack = 100;
+        block.records[VOL].sustain = 128;
+        block.records[VOL].release = 17000;
+        engine.note_on_id(60, 1.0, Some(7), &block);
+        engine.note_on_id(60, 1.0, Some(8), &block);
+        let (mut left, mut right) = (vec![0.0; 10000], vec![0.0; 10000]);
+        engine.render(&mut left[..1000], &mut right[..1000], &block);
+        let two = left[999];
+        engine.note_release(60, Some(8), 1.0, &block);
+        engine.render(&mut left, &mut right, &block);
+        let one = left[9999];
+        assert!(two > 0.05 && (two - 2.0 * one).abs() < 1e-5, "{two} then {one}");
+        assert!(engine.voices.iter().any(|v| v.id == Some(7) && !v.released));
+        engine.note_release(60, Some(7), 0.0, &block);
+        engine.render(&mut left, &mut right, &block);
+        assert!(left[9999] > 1e-4, "the slow release still sounds");
     }
 
     fn sine(hz: f64, n: usize) -> Sample {

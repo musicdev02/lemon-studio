@@ -765,7 +765,7 @@ impl LemonSampler {
     fn event(&mut self, ev: NoteEvent<Levels>, blk: &mut dsp::Block, tempo: f64) {
         match ev {
             NoteEvent::NoteOn { note, velocity, voice_id, .. } => self.engine.note_on_id(note, velocity, voice_id, blk),
-            NoteEvent::NoteOff { note, velocity, .. } => self.engine.note_release(note, velocity, blk),
+            NoteEvent::NoteOff { note, voice_id, velocity, .. } => self.engine.note_release(note, voice_id, velocity, blk),
             NoteEvent::Choke { note, voice_id, .. } => self.engine.choke(voice_id, note, blk),
             // An audio clip's fades and gain, on its own voice.
             NoteEvent::PolyVolume { voice_id, note, gain, .. } => self.engine.volume(voice_id, note, gain),

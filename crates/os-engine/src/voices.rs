@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -85,6 +86,14 @@ impl VoiceLedger {
     pub fn release(&mut self, key: u8) {
         let left = self.release_left();
         for v in self.voices.iter_mut().filter(|v| v.key == key && v.left.is_none()) {
+            v.left = Some(left);
+        }
+    }
+
+    /// A note-off that names only one of the key's voices.
+    pub fn release_voice(&mut self, id: i32) {
+        let left = self.release_left();
+        if let Some(v) = self.voices.iter_mut().find(|v| v.id == id && v.left.is_none()) {
             v.left = Some(left);
         }
     }

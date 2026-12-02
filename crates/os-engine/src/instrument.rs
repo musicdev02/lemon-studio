@@ -27,6 +27,14 @@ pub trait Instrument: Send {
     fn note_release(&mut self, offset: u32, key: u8, _velocity: u8) {
         self.note_off(offset, key);
     }
+    /// Releases only the scheduled note with `id` where the instrument can address individual voices. `None` is a
+    /// forced stop or cut with the instrument's usual note-off velocity.
+    fn scheduled_note_off(&mut self, offset: u32, key: u8, velocity: Option<u8>, _id: u32) {
+        match velocity {
+            Some(velocity) => self.note_release(offset, key, velocity),
+            None => self.note_off(offset, key),
+        }
+    }
     /// Starts a note `start` (0..1) of the way into the instrument's sample (a trimmed audio clip; spec:
     /// plugins/lemon-sampler.md §7). Instruments without a sample start position play it from the top.
     fn note_on_from(&mut self, offset: u32, key: u8, velocity: f32, start: f32) {
@@ -44,6 +52,10 @@ pub trait Instrument: Send {
         } else {
             self.note_on(offset, key, velocity);
         }
+    }
+    /// Starts a note whose later note-off names `id` even when several voices use the same key.
+    fn scheduled_note_start(&mut self, offset: u32, key: u8, velocity: f32, start: f32, levels: NoteLevels, _id: u32) {
+        self.note_start(offset, key, velocity, start, levels);
     }
     /// Cuts a note at once, whatever its envelope (the end of an audio clip). Default: a note off.
     fn choke(&mut self, offset: u32, key: u8) {

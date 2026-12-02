@@ -458,6 +458,7 @@ struct Note {
     velocity: f32,
     /// A note on's MIDI channel, 0..15 (`NoteLevels::channel`); a note off goes on its key's.
     ch: u8,
+    scheduled: Option<u32>,
 }
 
 // Event types and the tuning note expression (spec §5).
@@ -629,7 +630,7 @@ impl Plugin {
                 bus_in: Vec::new(),
                 bus_out: Vec::new(),
                 queue: Vec::with_capacity(256),
-                note_ids: NoteIds { ids: [-1; 128], next: 0, chs: [0; 128] },
+                note_ids: NoteIds::new(),
                 fx_in: (Vec::new(), Vec::new()),
                 from_processor: Vec::with_capacity(256),
                 pending_since: None,
@@ -1204,12 +1205,20 @@ impl Plugin {
             if (e.time as usize) < n {
                 if self.takes_notes {
                     if let Some(event) = self.note_ids.event(e) {
+                        // SAFETY: the note kind agrees with the event union member.
+                        match e.kind {
+                            NoteKind::On => self.ledger.start(e.key, unsafe { event.event.note_on.note_id }),
+                            NoteKind::Off => {
+                                let note = unsafe { event.event.note_off };
+                                if note.note_id >= 0 {
+                                    self.ledger.release_voice(note.note_id);
+                                } else {
+                                    self.ledger.release(e.key);
+                                }
+                            }
+                            NoteKind::Tune => {}
+                        }
                         ev.push(event);
-                    }
-                    match e.kind {
-                        NoteKind::On => self.ledger.start(e.key, -1),
-                        NoteKind::Off => self.ledger.release(e.key),
-                        NoteKind::Tune => {}
                     }
                 }
             } else {
@@ -1330,12 +1339,24 @@ struct NoteIds {
     ids: [i32; 128],
     next: i32,
     chs: [u8; 128],
+    scheduled: Vec<ScheduledVoice>,
+}
+
+#[derive(Clone, Copy)]
+struct ScheduledVoice {
+    name: u32,
+    id: i32,
+    key: u8,
+    ch: u8,
 }
 
 impl NoteIds {
-    /// The VST 3 event of a queued note (spec §5). A note on gets a note id (so its tuning can address it); a note off
-    /// names only its key (id -1), so it ends that key's note as before; a tuning goes to the key's latest note and is
-    /// dropped when the key has none.
+    fn new() -> Self {
+        Self { ids: [-1; 128], next: 0, chs: [0; 128], scheduled: Vec::with_capacity(64) }
+    }
+
+    /// Converts a note (spec §5). A scheduled note-off addresses its own note ID, key and channel. Live note-offs
+    /// keep their former key-only behavior; tuning goes to the note ID last started on its key.
     fn event(&mut self, n: Note) -> Option<Event> {
         let key = usize::from(n.key.min(127));
         let (type_, event) = match n.kind {
@@ -1344,11 +1365,24 @@ impl NoteIds {
                 self.next = (id + 1) & 0x7fff_ffff;
                 self.ids[key] = id;
                 self.chs[key] = n.ch & 15;
+                if let Some(name) = n.scheduled {
+                    if self.scheduled.len() == os_engine::voices::MAX_VOICES {
+                        self.scheduled.remove(0);
+                    }
+                    self.scheduled.push(ScheduledVoice { name, id, key: n.key, ch: n.ch & 15 });
+                }
                 let on = NoteOnEvent { channel: i16::from(n.ch & 15), pitch: i16::from(n.key), tuning: 0.0, velocity: n.velocity, length: 0, note_id: id };
                 (NOTE_ON_EVENT, EventData { note_on: on })
             }
             NoteKind::Off => {
-                (NOTE_OFF_EVENT, EventData { note_off: NoteOffEvent { channel: i16::from(self.chs[key]), pitch: i16::from(n.key), velocity: n.velocity, note_id: -1, tuning: 0.0 } })
+                let (key, channel, id) = if let Some(name) = n.scheduled {
+                    let at = self.scheduled.iter().position(|v| v.name == name)?;
+                    let voice = self.scheduled.remove(at);
+                    (voice.key, voice.ch, voice.id)
+                } else {
+                    (n.key, self.chs[key], -1)
+                };
+                (NOTE_OFF_EVENT, EventData { note_off: NoteOffEvent { channel: i16::from(channel), pitch: i16::from(key), velocity: n.velocity, note_id: id, tuning: 0.0 } })
             }
             NoteKind::Tune => {
                 let id = self.ids[key];
@@ -1533,11 +1567,11 @@ impl os_host::Plugin for Plugin {
 
 impl Plugin {
     /// A note on, on MIDI channel `ch` (0..15).
-    fn start(&mut self, offset: u32, key: u8, velocity: f32, ch: u8) {
+    fn start(&mut self, offset: u32, key: u8, velocity: f32, ch: u8, scheduled: Option<u32>) {
         if let Some(m) = self.bend.as_mut().and_then(|b| b.note_on(key)) {
             os_engine::Instrument::midi(self, offset, m);
         }
-        self.queue.push(Note { time: offset, kind: NoteKind::On, key, velocity: velocity.clamp(0.0, 1.0), ch });
+        self.queue.push(Note { time: offset, kind: NoteKind::On, key, velocity: velocity.clamp(0.0, 1.0), ch, scheduled });
     }
 }
 
@@ -1562,10 +1596,17 @@ impl os_engine::Instrument for Plugin {
             n.time = 0;
             sent[usize::from(n.key.min(127))] = true;
         }
+        for voice in &self.note_ids.scheduled {
+            if !self.queue.iter().any(|n| n.scheduled == Some(voice.name)) {
+                self.queue.push(Note {
+                    time: 0, kind: NoteKind::Off, key: voice.key, velocity: 0.0, ch: voice.ch, scheduled: Some(voice.name),
+                });
+            }
+        }
         let held: Vec<u8> = self.ledger.held().collect();
         for key in held {
             if !std::mem::replace(&mut sent[usize::from(key.min(127))], true) {
-                self.queue.push(Note { time: 0, kind: NoteKind::Off, key, velocity: 0.0, ch: 0 });
+                self.queue.push(Note { time: 0, kind: NoteKind::Off, key, velocity: 0.0, ch: 0, scheduled: None });
             }
         }
         self.ledger.clear();
@@ -1580,21 +1621,30 @@ impl os_engine::Instrument for Plugin {
     }
 
     fn note_on(&mut self, offset: u32, key: u8, velocity: f32) {
-        self.start(offset, key, velocity, 0);
+        self.start(offset, key, velocity, 0, None);
     }
 
     /// The note's levels are dropped (VST 3 takes no pan or mod X / Y here), but not its MIDI channel.
     fn note_start(&mut self, offset: u32, key: u8, velocity: f32, _start: f32, levels: os_engine::NoteLevels) {
-        self.start(offset, key, velocity, levels.channel);
+        self.start(offset, key, velocity, levels.channel, None);
+    }
+
+    fn scheduled_note_start(&mut self, offset: u32, key: u8, velocity: f32, _start: f32, levels: os_engine::NoteLevels, id: u32) {
+        self.start(offset, key, velocity, levels.channel, Some(id));
     }
 
     fn note_off(&mut self, offset: u32, key: u8) {
-        self.queue.push(Note { time: offset, kind: NoteKind::Off, key, velocity: 0.0, ch: 0 });
+        self.queue.push(Note { time: offset, kind: NoteKind::Off, key, velocity: 0.0, ch: 0, scheduled: None });
     }
 
     fn note_release(&mut self, offset: u32, key: u8, velocity: u8) {
         let velocity = f32::from(velocity.min(128)) / 128.0;
-        self.queue.push(Note { time: offset, kind: NoteKind::Off, key, velocity, ch: 0 });
+        self.queue.push(Note { time: offset, kind: NoteKind::Off, key, velocity, ch: 0, scheduled: None });
+    }
+
+    fn scheduled_note_off(&mut self, offset: u32, key: u8, velocity: Option<u8>, id: u32) {
+        let velocity = f32::from(velocity.unwrap_or_default().min(128)) / 128.0;
+        self.queue.push(Note { time: offset, kind: NoteKind::Off, key, velocity, ch: 0, scheduled: Some(id) });
     }
 
     /// A controller message (spec: ui/midi-settings.md §4): VST3 takes controllers, channel pressure and pitch bend as
@@ -1625,7 +1675,7 @@ impl os_engine::Instrument for Plugin {
                     os_engine::Instrument::midi(self, offset, m);
                 }
             }
-            None => self.queue.push(Note { time: offset, kind: NoteKind::Tune, key, velocity: semitones, ch: 0 }),
+            None => self.queue.push(Note { time: offset, kind: NoteKind::Tune, key, velocity: semitones, ch: 0, scheduled: None }),
         }
     }
 

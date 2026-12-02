@@ -722,8 +722,8 @@ pub struct Plugin {
     levels_due: Option<[u8; os_hostlink::levels::LEN]>,
     levels_msg: [u8; os_hostlink::levels::LEN],
     levels_ev: Option<clap_event_midi_sysex>,
-    /// The voices the engine named (`Instrument::voice_start`): its name, the note id they were sent with, the key.
-    named: Vec<(u32, i32, u8)>,
+    /// The voices the engine named: engine name, CLAP note ID, sent key and MIDI channel.
+    named: Vec<(u32, i32, u8, i16)>,
     next_note_id: i32,
     /// The MIDI channel each key's last note started on (`NoteLevels::channel`): its end, choke and tuning go on it.
     key_ch: [u8; 128],
@@ -1728,7 +1728,7 @@ impl Plugin {
             } else if e.time < n && e.kind == Kind::Gain {
                 // A named voice's gain (`use_voice_gains`): CLAP volume expression with its note id; a voice that has
                 // ended is not sent one.
-                let Some(&(_, id, key)) = self.named.iter().find(|v| Some(v.0) == e.voice) else { continue };
+                let Some(&(_, id, key, channel)) = self.named.iter().find(|v| Some(v.0) == e.voice) else { continue };
                 self.exprs.push(clap_event_note_expression {
                     header: clap_event_header {
                         size: std::mem::size_of::<clap_event_note_expression>() as u32,
@@ -1740,33 +1740,40 @@ impl Plugin {
                     expression_id: CLAP_NOTE_EXPRESSION_VOLUME,
                     note_id: id,
                     port_index: 0,
-                    channel: 0,
+                    channel,
                     key: i16::from(key),
                     value: f64::from(e.velocity).clamp(0.0, 4.0),
                 });
                 self.seq.push(Seq::Expr(self.exprs.len() - 1));
             } else if e.time < n {
+                let named = if matches!(e.kind, Kind::Off | Kind::Choke) && e.voice.is_some() {
+                    self.named.iter().position(|v| Some(v.0) == e.voice).map(|i| self.named.remove(i))
+                } else {
+                    None
+                };
+                if e.kind == Kind::Off && e.voice.is_some() && named.is_none() {
+                    continue;
+                }
+                let (key, ch) = named.map_or((e.key, ch), |(_, _, key, channel)| (key, channel));
                 // A note with a sample start or its own levels gets an id, so its modulation reaches only that voice;
-                // so does a voice the engine named, whose gains and choke go to it alone. Its choke takes that id.
+                // so does a voice the engine named, whose gains and release or choke go to it alone.
                 let fresh = e.kind == Kind::On && ((self.start_param.is_some() && e.start > 0.0) || self.note_levels.is_some() || e.voice.is_some());
                 let id = if fresh {
                     self.next_note_id = self.next_note_id.wrapping_add(1) & 0x7fff_ffff;
                     self.next_note_id
-                } else if e.kind == Kind::Choke {
-                    let at = self.named.iter().position(|v| Some(v.0) == e.voice);
-                    at.map_or(-1, |i| self.named.remove(i).1)
                 } else {
-                    -1
+                    named.map_or(-1, |v| v.1)
                 };
                 if let (Kind::On, Some(v)) = (e.kind, e.voice) {
                     if self.named.len() >= NAMED_VOICES {
                         self.named.remove(0);
                     }
-                    self.named.push((v, id, e.key));
+                    self.named.push((v, id, key, ch));
                 }
                 match e.kind {
                     Kind::On => self.ledger.start(e.key, id),
-                    Kind::Off => self.ledger.release(e.key),
+                    Kind::Off if id >= 0 => self.ledger.release_voice(id),
+                    Kind::Off => self.ledger.release(key),
                     Kind::Choke if id >= 0 => self.ledger.choke_voice(id),
                     Kind::Choke | Kind::Tune | Kind::Gain => self.ledger.choke(e.key),
                 }
@@ -1785,7 +1792,7 @@ impl Plugin {
                     note_id: id,
                     port_index: 0,
                     channel: ch,
-                    key: i16::from(e.key),
+                    key: i16::from(key),
                     velocity: f64::from(e.velocity),
                 });
                 self.seq.push(Seq::Note(self.notes.len() - 1));
@@ -1799,7 +1806,7 @@ impl Plugin {
                 }
                 // The note's own levels (spec: audio/voice-levels.md "The note's own levels"): its pan as the voice's
                 // pan expression, its mod X / Y plus the channel's as per-note modulation.
-                if let (Some(np), true) = (self.note_levels, id >= 0) {
+                if let (Some(np), true) = (self.note_levels, fresh) {
                     let pan = e.levels.pan;
                     if pan != 0.0 {
                         self.exprs.push(clap_event_note_expression {
@@ -1813,7 +1820,7 @@ impl Plugin {
                             expression_id: CLAP_NOTE_EXPRESSION_PAN,
                             note_id: id,
                             port_index: 0,
-                            channel: 0,
+                            channel: ch,
                             key: i16::from(e.key),
                             value: f64::from((pan + 1.0) * 0.5).clamp(0.0, 1.0),
                         });
@@ -2240,6 +2247,11 @@ impl os_engine::Instrument for Plugin {
         self.queue.push(Ev::new(offset, Kind::Off, key, f32::from(velocity.min(128)) / 128.0));
     }
 
+    fn scheduled_note_off(&mut self, offset: u32, key: u8, velocity: Option<u8>, id: u32) {
+        let velocity = f32::from(velocity.unwrap_or(64).min(128)) / 128.0;
+        self.queue.push(Ev { voice: Some(id), ..Ev::new(offset, Kind::Off, key, velocity) });
+    }
+
     fn midi(&mut self, offset: u32, bytes: [u8; 3]) {
         self.midi_queue.push((offset, bytes));
     }
@@ -2250,6 +2262,10 @@ impl os_engine::Instrument for Plugin {
 
     fn note_start(&mut self, offset: u32, key: u8, velocity: f32, start: f32, levels: os_engine::NoteLevels) {
         self.start_note(Ev { start: start.clamp(0.0, 1.0), levels, ..Ev::new(offset, Kind::On, key, velocity) });
+    }
+
+    fn scheduled_note_start(&mut self, offset: u32, key: u8, velocity: f32, start: f32, levels: os_engine::NoteLevels, id: u32) {
+        self.start_note(Ev { start: start.clamp(0.0, 1.0), levels, voice: Some(id), ..Ev::new(offset, Kind::On, key, velocity) });
     }
 
     fn choke(&mut self, offset: u32, key: u8) {
@@ -3624,6 +3640,26 @@ mod tests {
         let notes: Vec<(u16, i32, i16, u32)> = p.notes.iter().map(|n| (n.header.type_, n.note_id, n.key, n.header.time)).collect();
         assert_eq!(notes, vec![(CLAP_EVENT_NOTE_CHOKE, a, 60, 5)]);
         assert_eq!(p.exprs.iter().map(|x| (x.note_id, x.value)).collect::<Vec<_>>(), vec![(b, 0.5)]);
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    #[test]
+    fn scheduled_release_velocity_targets_the_clap_note_id_and_channel() {
+        use os_engine::Instrument as _;
+        let wav = dc_wav("release-velocity");
+        let mut p = sampler_of(&wav);
+        let (mut l, mut r) = ([0.0; 64], [0.0; 64]);
+        let levels = |channel| os_engine::NoteLevels { channel, ..Default::default() };
+        p.scheduled_note_start(0, 60, 0.8, 0.0, levels(4), 7);
+        p.scheduled_note_start(10, 60, 0.8, 0.0, levels(9), 8);
+        p.process(48000, &mut l, &mut r);
+        let (a, b) = (p.notes[0].note_id, p.notes[1].note_id);
+        assert_ne!(a, b);
+        p.scheduled_note_off(5, 60, Some(31), 7);
+        p.scheduled_note_off(8, 60, None, 8);
+        p.process(48000, &mut l, &mut r);
+        let events: Vec<_> = p.notes.iter().map(|n| (n.header.type_, n.note_id, n.channel, n.velocity)).collect();
+        assert_eq!(events, [(CLAP_EVENT_NOTE_OFF, a, 4, 31.0 / 128.0), (CLAP_EVENT_NOTE_OFF, b, 9, 0.5)]);
         let _ = std::fs::remove_file(&wav);
     }
 

@@ -1,5 +1,6 @@
 // Copyright (C) 2026 ItsAlphaNeon
 // Copyright (C) 2026 thacer13
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -9,6 +10,21 @@
 
 use super::*;
 use os_host::Library as _;
+
+#[test]
+fn scheduled_release_velocity_targets_the_vst3_note_id_and_channel() {
+    let mut ids = NoteIds::new();
+    let note = |name, ch| Note { time: 0, kind: NoteKind::On, key: 60, velocity: 0.8, ch, scheduled: Some(name) };
+    let a = ids.event(note(7, 4)).unwrap();
+    let b = ids.event(note(8, 9)).unwrap();
+    let end = ids.event(Note { kind: NoteKind::Off, velocity: 31.0 / 128.0, ..note(7, 0) }).unwrap();
+    assert_eq!(end.type_, NOTE_OFF_EVENT);
+    // SAFETY: these members agree with the supplied event kinds.
+    let (a, b, end) = unsafe { (a.event.note_on, b.event.note_on, end.event.note_off) };
+    assert_ne!(a.note_id, b.note_id);
+    assert_eq!((end.note_id, end.channel, end.pitch, end.velocity), (a.note_id, a.channel, 60, 31.0 / 128.0));
+    assert_eq!(ids.scheduled[0].id, b.note_id);
+}
 
 /// `<target>/bundled/<name>.vst3` of this test's own build folder, or of the usual ones.
 fn bundle(name: &str) -> Option<PathBuf> {

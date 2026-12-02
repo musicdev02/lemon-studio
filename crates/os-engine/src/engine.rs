@@ -141,13 +141,14 @@ struct InstrumentEnd {
     channel: usize,
     key: u8,
     voice: Option<u32>,
+    scheduled: Option<u32>,
     origin: Option<Origin>,
     release_velocity: Option<u8>,
 }
 
 impl InstrumentEnd {
     fn preview(tick: u64, channel: usize, key: u8) -> Self {
-        Self { tick, channel, key, voice: None, origin: None, release_velocity: None }
+        Self { tick, channel, key, voice: None, scheduled: None, origin: None, release_velocity: None }
     }
 }
 
@@ -3197,7 +3198,7 @@ impl Engine {
             if o.channel != c || o.voice.is_some() {
                 return true;
             }
-            events.push(notes::Event::off(o.channel, 0, o.key));
+            events.push(notes::Event { scheduled: o.scheduled, ..notes::Event::off(o.channel, 0, o.key) });
             false
         });
         self.sounding.retain(|s| s.0 != c || s.2 == u64::MAX);
@@ -3705,7 +3706,7 @@ impl Engine {
             if o.tick <= tick || (song_end && o.voice.is_none()) {
                 self.inst_events.push(match o.voice {
                     Some(v) => notes::Event { voice: Some(v), ..notes::Event::choke(o.channel, 0, o.key) },
-                    None => notes::Event { release_velocity: o.release_velocity, ..notes::Event::off(o.channel, 0, o.key) },
+                    None => notes::Event { scheduled: o.scheduled, release_velocity: o.release_velocity, ..notes::Event::off(o.channel, 0, o.key) },
                 });
                 self.inst_offs.swap_remove(i);
             } else {
@@ -3716,7 +3717,9 @@ impl Engine {
         // still holds is released with the song (spec: audio/song-structure.md "A note").
         if song_end {
             for (c, v) in self.note_voices.iter().enumerate() {
-                self.inst_events.extend(v.ending_notes().into_iter().map(|(key, release_velocity)| notes::Event { release_velocity, ..notes::Event::off(c, 0, key) }));
+                self.inst_events.extend(v.ending_notes().into_iter().map(|n| notes::Event {
+                    scheduled: n.scheduled, release_velocity: n.release_velocity, ..notes::Event::off(c, 0, n.key)
+                }));
             }
         }
         self.sounding.retain(|&(_, _, end)| end == u64::MAX || (end > tick && !song_end));
@@ -3842,17 +3845,17 @@ impl Engine {
                 let k = t.key.min(127) as u8;
                 // An audio clip's voice gets a name: its gains and its end reach it alone, while another clip of the
                 // channel plays on the same key (spec: audio/audio-clips.md "Automatic crossfades").
-                let voice = (t.cut.is_some() || t.shape.is_some()).then(|| {
-                    let v = self.next_voice;
-                    self.next_voice = v.wrapping_add(1);
-                    v
-                });
+                let id = self.next_voice;
+                self.next_voice = id.wrapping_add(1);
+                let voice = (t.cut.is_some() || t.shape.is_some()).then_some(id);
+                let scheduled = voice.is_none().then_some(id);
                 self.inst_events.push(notes::Event {
                     ch: t.channel,
                     off: 0,
                     key: k,
                     vel: f32::from(t.velocity) / 128.0,
                     release_velocity: (t.end.is_none() && t.cut.is_none()).then_some(t.release_velocity),
+                    scheduled,
                     start: t.start,
                     end: t.stop,
                     fine: t.fine,
@@ -3890,7 +3893,7 @@ impl Engine {
                 };
                 if let Some(tick) = end {
                     self.inst_offs.push(InstrumentEnd {
-                        tick, channel: t.channel, key: k, voice, origin: Some(t.origin()),
+                        tick, channel: t.channel, key: k, voice, scheduled, origin: Some(t.origin()),
                         release_velocity: t.cut.is_none().then_some(t.release_velocity),
                     });
                 }
@@ -5101,7 +5104,8 @@ fn send_note(inst: &mut dyn Instrument, off: u32, note: notes::Note, fines: &mut
         notes::Note::Choke(key, Some(voice)) => inst.voice_choke(off, fines.sent(key), voice),
         notes::Note::Off(key) => inst.note_off(off, fines.sent(key)),
         notes::Note::Release(key, velocity) => inst.note_release(off, fines.sent(key), velocity),
-        notes::Note::On { key, vel, start, end, fine, levels, voice } => {
+        notes::Note::ScheduledOff { key, id, velocity } => inst.scheduled_note_off(off, fines.sent(key), velocity, id),
+        notes::Note::On { key, vel, start, end, fine, levels, voice, scheduled } => {
             // An instrument that ignores a tuning plays the note's pitch to the nearest semitone on a moved key.
             let sent = match (fines.moves, fines.root_move) {
                 (true, _) => (i32::from(key) + (fines.shift + fine).round() as i32).clamp(0, 127) as u8,
@@ -5119,9 +5123,10 @@ fn send_note(inst: &mut dyn Instrument, off: u32, note: notes::Note, fines: &mut
                 inst.tune(off, sent, tuning);
             }
             // The note's own pan and mod X / Y go with it (spec: audio/voice-levels.md "The note's own levels").
-            match voice {
-                Some(v) => inst.voice_start(off, sent, vel, start, end, levels, v),
-                None => inst.note_start(off, sent, vel, start, levels),
+            match (voice, scheduled) {
+                (Some(v), _) => inst.voice_start(off, sent, vel, start, end, levels, v),
+                (None, Some(id)) => inst.scheduled_note_start(off, sent, vel, start, levels, id),
+                _ => inst.note_start(off, sent, vel, start, levels),
             }
             if fines.root_move.is_none() && tuning.abs() > 1e-3 {
                 inst.tune(off, sent, tuning);
