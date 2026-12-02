@@ -209,20 +209,10 @@ mod tests {
         assert_eq!(pl.sytrus_file_state(99), None);
     }
 
-    #[test]
-    fn citrus_portamento_starts_from_the_tuned_previous_note_after_native_reopen() {
-        use crate::{project_io, session::Session};
+    fn portamento_patch() -> Vec<u8> {
         use citrus::state::OP_PITCH;
         use os_dsp::curve::Point;
-        use os_engine::{Engine, PlayMode, SampleLibrary};
-        use os_model::Note;
 
-        let session = |project| {
-            let mut s = Session::new(project, crate::transport::Transport::new(None), crate::settings_file::SettingsStore::memory());
-            s.plugins = Plugins::builtins();
-            s.plugins.set_rate(48000);
-            s
-        };
         let mut patch = citrus::preset::default_patch();
         patch.switches[4] = 1; // Pitch-envelope portamento.
         patch.switches[5] = 0; // Fixed glide time.
@@ -236,9 +226,41 @@ mod tests {
             Point { dist: 0.45, level: 0.5, ..Point::default() },
         ];
         pitch.keep_sytrus();
+        patch.to_bytes(None)
+    }
 
-        let mut s = session(crate::projects::test_project());
-        let row = crate::projects::add_plugin_channel_in(&mut s, FILE_NAME, "Citrus glide".into(), patch.to_bytes(None));
+    fn session_at_48k(project: Project) -> crate::session::Session {
+        let mut s = crate::session::Session::new(project, crate::transport::Transport::new(None), crate::settings_file::SettingsStore::memory());
+        s.plugins = Plugins::builtins();
+        s.plugins.set_rate(48000);
+        s
+    }
+
+    fn render_pattern(s: &crate::session::Session) -> Vec<f32> {
+        use os_engine::{Engine, PlayMode, SampleLibrary};
+
+        let mut engine = Engine::with_instruments(&s.project, &mut SampleLibrary::default(), 48000,
+            PlayMode::Pattern(1), &s.plugins.instruments());
+        engine.render_all(512)
+    }
+
+    fn frequency(out: &[f32], frame: usize) -> f32 {
+        let samples: Vec<_> = out.chunks_exact(2).skip(frame + 128).take(2048).map(|x| x[0]).collect();
+        assert!(samples.iter().any(|v| v.abs() > 0.01));
+        let crossings: Vec<_> = samples.windows(2).enumerate().filter_map(|(i, v)| {
+            (v[0] <= 0.0 && v[1] > 0.0).then(|| i as f32 - v[0] / (v[1] - v[0]))
+        }).collect();
+        48000.0 * (crossings.len() - 1) as f32 / (crossings.last().unwrap() - crossings[0])
+    }
+
+    #[test]
+    fn citrus_portamento_starts_from_the_tuned_previous_note_after_native_reopen() {
+        use crate::project_io;
+        use crate::session::Session;
+        use os_model::Note;
+
+        let mut s = session_at_48k(crate::projects::test_project());
+        let row = crate::projects::add_plugin_channel_in(&mut s, FILE_NAME, "Citrus glide".into(), portamento_patch());
         s.project.get_mut().tempo = Some(120.0);
         s.project.get_mut().patterns[0].notes = vec![
             Note { key: 67, fine_pitch: 124, length: 24, ..Note::step(row as u16, 0) },
@@ -246,24 +268,14 @@ mod tests {
         ];
         let render = |s: &mut Session| {
             sync_citrus(s);
-            let mut engine = Engine::with_instruments(&s.project, &mut SampleLibrary::default(), 48000,
-                PlayMode::Pattern(1), &s.plugins.instruments());
-            let out = engine.render_all(512);
-            let frequency = |frame: usize| {
-                let samples: Vec<_> = out.chunks_exact(2).skip(frame + 128).take(2048).map(|x| x[0]).collect();
-                assert!(samples.iter().any(|v| v.abs() > 0.01));
-                let crossings: Vec<_> = samples.windows(2).enumerate().filter_map(|(i, v)| {
-                    (v[0] <= 0.0 && v[1] > 0.0).then(|| i as f32 - v[0] / (v[1] - v[0]))
-                }).collect();
-                48000.0 * (crossings.len() - 1) as f32 / (crossings.last().unwrap() - crossings[0])
-            };
-            [frequency(0), frequency(24000)]
+            let out = render_pattern(s);
+            [frequency(&out, 0), frequency(&out, 24000)]
         };
 
         // Compare the same phrase with 40 cents of per-note tuning on the first note.
         let mut reference = s.project.clone();
         reference.patterns[0].notes[0].fine_pitch = 120;
-        let mut reference = session(reference);
+        let mut reference = session_at_48k(reference);
         let want = render(&mut reference);
         assert!((0.97..1.25).contains(&(want[1] / want[0])), "the reference glides from the previous tone: {want:?}");
         let path = std::env::temp_dir().join(format!("lemon-citrus-ported-{}.lemon", std::process::id()));
@@ -271,7 +283,7 @@ mod tests {
         project_io::write_in(&mut s, &path, p, Vec::new(), project_io::WriteKind::Project, &mut |_| {}).0.unwrap();
         let (_, reopened, _) = project_io::read(&path).unwrap();
         assert_eq!(reopened.patterns[0].notes[0].fine_pitch, 124);
-        let mut loaded = session(reopened);
+        let mut loaded = session_at_48k(reopened);
         let got = render(&mut loaded);
         let pitch_difference = got[0] - want[0];
         assert!(pitch_difference > 7.0, "the first note should be fine tuned: {want:?}, {got:?}");
@@ -282,6 +294,50 @@ mod tests {
         drop(s);
         crate::plugins::sweep_retired();
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn citrus_portamento_history_ends_on_host_reset_and_preset_load() {
+        use crate::project_io;
+        use os_model::Note;
+
+        let mut s = session_at_48k(crate::projects::test_project());
+        let row = crate::projects::add_plugin_channel_in(&mut s, FILE_NAME, "Citrus restart".into(), portamento_patch());
+        s.project.get_mut().tempo = Some(120.0);
+        s.project.get_mut().patterns[0].notes = vec![
+            Note { key: 60, length: 24, ..Note::step(row as u16, 0) },
+            Note { key: 72, length: 96, ..Note::step(row as u16, 96) },
+        ];
+        let path = std::env::temp_dir().join(format!("lemon-citrus-restart-{}.lemon", std::process::id()));
+        let p = s.project.clone();
+        project_io::write_in(&mut s, &path, p, Vec::new(), project_io::WriteKind::Project, &mut |_| {}).0.unwrap();
+        let (_, reopened, _) = project_io::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let mut loaded = session_at_48k(reopened);
+        sync_citrus(&mut loaded);
+
+        let cold = render_pattern(&loaded);
+        let first = frequency(&cold, 0);
+        let glide = frequency(&cold, 24000);
+        let target = frequency(&cold, 38000);
+        // The transport calls this entry when starting playback with a fresh instrument.
+        let host = loaded.plugins.hosted[&row].plugin.clone() as SharedInstrument;
+        host.lock().unwrap().reset();
+        let reset = frequency(&render_pattern(&loaded), 0);
+        let state = loaded.plugins.state(row).unwrap();
+        assert!(loaded.plugins.set_state(row, &state));
+        let preset = frequency(&render_pattern(&loaded), 0);
+
+        drop(host);
+        drop(loaded);
+        drop(s);
+        crate::plugins::sweep_retired();
+        eprintln!("cold {first:.3} Hz, second-note glide {glide:.3} Hz to {target:.3} Hz, reset {reset:.3} Hz, preset {preset:.3} Hz");
+        assert!((260.0..264.0).contains(&first), "cold note {first:.3} Hz");
+        assert!((1.02..1.22).contains(&(glide / first)) && (1.98..2.02).contains(&(target / first)),
+            "phrase starts at {first:.3} Hz, glides through {glide:.3} Hz, and settles at {target:.3} Hz");
+        assert!((reset - first).abs() < 1.0 && (preset - first).abs() < 1.0,
+            "first note {first:.3} Hz cold, {reset:.3} Hz after host reset, {preset:.3} Hz after preset load");
     }
 
     /// A state Citrus cannot read is played as the default patch and still saved as it came.

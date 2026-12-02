@@ -120,6 +120,7 @@ impl Citrus {
 
     pub fn set_state(&mut self, st: State) {
         self.notes.clear();
+        self.previous = None;
         self.patch = Some(Patch::new(st));
         self.setup();
     }
@@ -285,11 +286,11 @@ impl Citrus {
         self.notes.clear();
     }
 
-    /// The host's reset (a Stop, a new start): no note, and the effects section built anew, so its delay lines and
-    /// reverb hold nothing of what played before. Without that, Citrus not being processed while stopped kept the tail
-    /// as it was and played it out with the next start.
+    /// The host's reset (a Stop, a new start) clears voices and portamento history. Rebuild the effects section so
+    /// delays and reverb start from silence as well.
     pub fn reset(&mut self) {
         self.panic();
+        self.previous = None;
         if let Some(p) = &self.patch {
             self.section = Some(Section::new(&p.st, self.host_rate, self.v, self.tempo as f32));
         }
