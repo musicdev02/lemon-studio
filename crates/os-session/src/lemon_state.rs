@@ -820,6 +820,44 @@ mod tests {
     }
 
     #[test]
+    fn graph_values_and_group_metadata_preserve_ids_at_equal_ticks() {
+        use crate::control::{command::{Command, NoteIn}, run_in};
+        use os_model::Note;
+
+        let d = dir("grouped_graph_ids");
+        let path = d.join("song.lemon");
+        let st = crate::settings_file::SettingsStore::memory();
+        let mut s = crate::session::Session::new(crate::projects::test_project(), crate::transport::Transport::new(None), st);
+        s.project.get_mut().patterns[0].notes = vec![Note::step(0, 24), Note::step(1, 29)];
+        s.control.settle(s.project.get_mut());
+        let notes = &mut s.project.get_mut().patterns[0].notes;
+        notes[0].id.0 = crate::control::ids::PARTS + 91;
+        notes[1].id.0 = crate::control::ids::PARTS + 37;
+        let pattern = s.project.patterns[0].id.0;
+        let channel = s.project.channels[0].id.0;
+        let mut edited = s.project.patterns[0].notes[0];
+        (edited.position, edited.mod_x, edited.repeat) = (29, 238, 4);
+        run_in(&mut s, vec![
+            Command::SetNotes { pattern, channel: Some(channel), notes: vec![NoteIn::of(&edited, channel)] },
+            Command::SetPatternGroup { pattern, group: Some("Percusión".into()) },
+        ]).unwrap();
+        let source = s.project.patterns[0].notes.clone();
+        assert_eq!(source[0].id.0, edited.id.0);
+        let (res, msg) = crate::project_io::save(&mut s, &path);
+        assert!(res.is_ok(), "{msg}");
+
+        let (file, project, _) = crate::project_io::read(&path).unwrap();
+        crate::project_io::open_in(&mut s, file.clone(), project, path);
+        super::apply_session(&mut s, &file);
+        let reopened = &s.project.patterns[0];
+        assert_eq!(reopened.id.0, pattern);
+        assert_eq!(reopened.group.as_deref(), Some("Percusión"));
+        assert_eq!(reopened.notes, source);
+        assert!(reopened.notes.iter().zip(&source).all(|(back, before)| back.id.0 == before.id.0));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
     fn recording_lanes_survive_file_order_sorting() {
         use os_model::{Clip, ClipSource, RecordingTake};
         let d = dir("take_lanes");

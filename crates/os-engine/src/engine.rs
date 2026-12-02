@@ -11031,6 +11031,48 @@ mod tests {
         assert!(frames.len() == 1 && last == Some([0.0, 0.0]), "{frames:?} {last:?}");
     }
 
+    #[test]
+    fn recording_follows_automated_routing_of_a_layer_child() {
+        use os_model::{AutoPoint, Automation, Clip, ClipSource, target};
+        let mut p = layered(0, vec![long_note(0, 48, 0), long_note(96, 48, 0)], &[ChannelKind::Sampler]);
+        p.channels[0].mixer_track = 3;
+        p.channels[1].mixer_track = 1;
+        p.channels.push(Channel { index: 2, kind: ChannelKind::Automation, pan: -1.0, volume: 1.0, ..channel() });
+        p.mixer = (0..5).map(os_model::MixerTrack::new).collect();
+        for insert in &mut p.mixer[1..=3] {
+            insert.armed = true;
+            insert.rec_source = os_model::REC_POST_EQ;
+        }
+        let value = target::mixer_track_level(2);
+        p.automations.push(Automation {
+            channel: 2,
+            targets: vec![target::channel(1, target::CHANNEL_MIXER_TRACK)],
+            points: vec![AutoPoint::new(0.0, value), AutoPoint::new(1.0, value)],
+            header: vec![0; 21], tail: vec![], lfo: Default::default(),
+        });
+        p.arrangements = vec![os_model::Arrangement {
+            clips: vec![Clip::new(0, 384, 0, ClipSource::Pattern(1)), Clip::new(96, 96, 1, ClipSource::Channel(2))],
+            tracks: (1..=2).map(os_model::PlaylistTrack::new).collect(),
+            ..Default::default()
+        }];
+
+        let mut e = Engine::new(&p, &mut SampleLibrary::new(None), 48000, PlayMode::Song);
+        let takes = Arc::new(Takes::default());
+        e.set_record_tap(Some(takes.clone()));
+        let mut out = vec![0.0; 2 * 48000];
+        e.process(&mut out);
+        let got = takes.0.lock().unwrap();
+        let recorded = |track| got.iter().filter(|(t, _)| *t == track).flat_map(|(_, f)| f.iter().copied()).collect::<Vec<_>>();
+        let cutoff = 2 * laws::tick_to_frame(96.0, 96, 130.0, 48000) as usize;
+        let first = recorded(1);
+        let second = recorded(2);
+        assert!(peak(&first[..cutoff], 0) > 0.05);
+        assert!(peak(&first[cutoff..], 0) < 1e-6);
+        assert!(peak(&second[..cutoff], 0) < 1e-6);
+        assert!(peak(&second[cutoff..], 0) > 0.05);
+        assert_eq!(peak(&recorded(3), 0), 0.0);
+    }
+
     // spec: audio/track-io.md §2.5: a count-in records nothing.
     #[test]
     fn a_count_in_is_not_recorded() {
