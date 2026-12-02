@@ -262,24 +262,38 @@ const LATE_START_SECONDS: f64 = 0.005;
 /// are tuned only by what is left; their note offs go to the moved keys. `root_move`: an instrument that plays its
 /// tuning as pitch bend (`Instrument::tunes_by_bend`) gets keys moved by the root note alone, as FL sends a VST
 /// plugin its notes, and the bend carries the rest.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct InstTuning {
     shift: f32,
     moves: bool,
     root_move: Option<i32>,
+    addressed: bool,
     fine: [f32; 128],
     glide: [f32; 128],
     sent: [u8; 128],
     keys: u128,
+    scheduled: Vec<VoiceTuning>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct VoiceTuning {
+    id: u32,
+    sent: u8,
+    fine: f32,
+    glide: f32,
 }
 
 impl Default for InstTuning {
     fn default() -> Self {
-        InstTuning { shift: 0.0, moves: false, root_move: None, fine: [0.0; 128], glide: [0.0; 128], sent: std::array::from_fn(|k| k as u8), keys: 0 }
+        InstTuning { shift: 0.0, moves: false, root_move: None, addressed: false, fine: [0.0; 128], glide: [0.0; 128], sent: std::array::from_fn(|k| k as u8), keys: 0, scheduled: Vec::new() }
     }
 }
 
 impl InstTuning {
+    fn voice_key(&self, id: u32, key: u8) -> u8 {
+        self.scheduled.iter().find(|v| v.id == id).map_or(self.sent(key), |v| v.sent)
+    }
+
     /// The key the instrument was given for `key`'s latest note.
     fn sent(&self, key: u8) -> u8 {
         self.sent[usize::from(key & 127)]
@@ -1999,12 +2013,18 @@ impl Engine {
             if ch.plugin && ch.instrument.0.is_none() {
                 self.report.plugin_channels_silent = self.report.plugin_channels_silent.saturating_sub(1);
             }
+            let replaced = ch.instrument.0.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &inst));
             ch.plugin = true;
+            ch.rules.addressed_tuning = ch.own_tuning.then_some(false);
             if let Ok(h) = inst.try_lock() {
+                ch.rules.addressed_tuning = Some(!ch.own_tuning && h.tunes_scheduled());
                 let mine = |g: Target| matches!(g, Target::ChannelParam(c, _) if usize::from(c) == channel);
                 param_points(&mut self.controls, mine, |k| h.param_range(k));
             }
             ch.instrument = Slot(Some(inst));
+            if replaced && let Some(tuning) = self.inst_tuning.get_mut(channel) {
+                *tuning = InstTuning::default();
+            }
             // Its delay is read after it processes; the pads are worked out again then.
             self.pdc.due = true;
             // A new instance owes nothing its predecessor missed.
@@ -2976,7 +2996,8 @@ impl Engine {
         self.inst_owed = owed;
         self.inst_missed = missed;
         // So does the tuning its notes were given: a changed channel pitch retunes them on the next tick.
-        self.inst_tuning = old.inst_tuning.iter().enumerate().map(|(c, &t)| if same(c) { t } else { InstTuning::default() }).collect();
+        self.inst_tuning = old.inst_tuning.iter().enumerate()
+            .map(|(c, t)| if same(c) { t.clone() } else { InstTuning::default() }).collect();
         self.missed = old.missed;
         self.exporting = old.exporting;
         self.multicore.keep_gate(&old.multicore);
@@ -4193,6 +4214,14 @@ impl Engine {
         }
         self.inst_events.sort_by_key(|e| e.off);
         self.note_rules.clear();
+        for channel in &mut self.channels {
+            if channel.rules.addressed_tuning.is_none()
+                && let Some(inst) = &channel.instrument.0
+                && let Ok(inst) = inst.try_lock()
+            {
+                channel.rules.addressed_tuning = Some(inst.tunes_scheduled());
+            }
+        }
         self.note_rules.extend(self.channels.iter().map(|c| c.rules));
         self.note_voices.resize(self.channels.len(), notes::Voices::default());
         notes::apply(&self.inst_events, &self.note_rules, &mut self.note_voices, n as u32, &mut self.inst_notes);
@@ -4537,7 +4566,8 @@ impl Engine {
             for (key, scheduled) in held {
                 if let Some(id) = scheduled {
                     if let Some(Ok(mut inst)) = self.channels.get(c).and_then(|ch| ch.instrument.0.as_ref()).map(|i| i.lock()) {
-                        inst.scheduled_note_off(0, sent(c, key), None, id);
+                        let key = self.inst_tuning.get(c).map_or(key, |t| t.voice_key(id, key));
+                        inst.scheduled_note_off(0, key, None, id);
                     }
                 } else {
                     voices.push((c, key));
@@ -4964,11 +4994,15 @@ fn instrument_job(cx: &InstCx, lane: InstLane, sc: &mut multicore::MixScratch) {
     let bends = !ch.own_tuning && !inst.takes_tuning() && inst.tunes_by_bend();
     fines.moves = !ch.own_tuning && !inst.takes_tuning() && !bends;
     fines.root_move = bends.then(|| 60 - i32::from(ch.root));
+    fines.addressed = !ch.own_tuning && inst.tunes_scheduled();
     // A changed channel pitch reaches the notes already sounding.
     if fines.shift != shift {
         fines.shift = shift;
         for key in (0..128u8).filter(|&k| fines.keys >> k & 1 == 1) {
             inst.tune(0, fines.sent(key), fines.tuning(key));
+        }
+        for v in &fines.scheduled {
+            inst.tune_scheduled(0, v.sent, shift + v.fine + v.glide, v.id);
         }
     }
     // Ticks it missed are made up first: their notes at once, then their frames, unheard (at most a second; an
@@ -5306,7 +5340,11 @@ fn send_note(inst: &mut dyn Instrument, off: u32, note: notes::Note, fines: &mut
         notes::Note::Choke(key, Some(voice)) => inst.voice_choke(off, fines.sent(key), voice),
         notes::Note::Off(key) => inst.note_off(off, fines.sent(key)),
         notes::Note::Release(key, velocity) => inst.note_release(off, fines.sent(key), velocity),
-        notes::Note::ScheduledOff { key, id, velocity } => inst.scheduled_note_off(off, fines.sent(key), velocity, id),
+        notes::Note::ScheduledOff { key, id, velocity } => {
+            let sent = fines.voice_key(id, key);
+            fines.scheduled.retain(|v| v.id != id);
+            inst.scheduled_note_off(off, sent, velocity, id);
+        }
         notes::Note::On { key, vel, start, end, fine, levels, voice, scheduled } => {
             // An instrument that ignores a tuning plays the note's pitch to the nearest semitone on a moved key.
             let sent = match (fines.moves, fines.root_move) {
@@ -5315,6 +5353,16 @@ fn send_note(inst: &mut dyn Instrument, off: u32, note: notes::Note, fines: &mut
                 (false, Some(m)) => (i32::from(key) + m).clamp(0, 127) as u8,
                 (false, None) => key,
             };
+            if let Some(id) = scheduled.filter(|_| voice.is_none() && fines.addressed) {
+                let fine = fine - (f32::from(sent) - f32::from(key));
+                fines.scheduled.push(VoiceTuning { id, sent, fine, glide: 0.0 });
+                inst.scheduled_note_start(off, sent, vel, start, levels, id);
+                let tuning = fines.shift + fine;
+                if tuning.abs() > 1e-3 {
+                    inst.tune_scheduled(off, sent, tuning, id);
+                }
+                return;
+            }
             let k = key & 127;
             (fines.fine[usize::from(k)], fines.glide[usize::from(k)], fines.sent[usize::from(k)]) = (fine, 0.0, sent);
             fines.keys |= 1 << k;
@@ -5337,6 +5385,12 @@ fn send_note(inst: &mut dyn Instrument, off: u32, note: notes::Note, fines: &mut
         notes::Note::Tune(key, semitones) => {
             fines.glide[usize::from(key & 127)] = semitones;
             inst.tune(off, fines.sent(key), fines.tuning(key));
+        }
+        notes::Note::ScheduledTune { id, semitones } => {
+            if let Some(v) = fines.scheduled.iter_mut().find(|v| v.id == id) {
+                v.glide = semitones;
+                inst.tune_scheduled(off, v.sent, fines.shift + v.fine + v.glide, id);
+            }
         }
     }
 }
@@ -6927,6 +6981,55 @@ mod tests {
         let p = project(vec![long_note(0, 384, 0), other], vec![]);
         let mut e = Engine::new(&p, &mut lib, 44100, PlayMode::Pattern(1));
         assert_eq!(after(&mut e, 95), after(&mut e, 120), "another colour's slide moves nothing");
+    }
+
+    #[test]
+    fn hosted_slide_and_portamento_address_only_their_scheduled_voices() {
+        use os_model::{Clip, ClipSource};
+        #[derive(Default)]
+        struct Tunings {
+            starts: Vec<(u32, u8)>,
+            tunes: Vec<(u32, f32)>,
+        }
+        impl Instrument for Tunings {
+            fn note_on(&mut self, _: u32, _: u8, _: f32) {}
+            fn note_off(&mut self, _: u32, _: u8) {}
+            fn process(&mut self, _: u32, _: &mut [f32], _: &mut [f32]) {}
+            fn scheduled_note_start(&mut self, _: u32, key: u8, _: f32, _: f32, _: crate::NoteLevels, id: u32) {
+                self.starts.push((id, key));
+            }
+            fn tunes_scheduled(&self) -> bool { true }
+            fn tune_scheduled(&mut self, _: u32, _: u8, semitones: f32, id: u32) {
+                self.tunes.push((id, semitones));
+            }
+            fn tune(&mut self, _: u32, _: u8, _: f32) { panic!("scheduled tuning must never target an entire key"); }
+        }
+
+        let mut a = Note { fine_pitch: 122, ..long_note(0, 96, 0) };
+        a.set_colour(3);
+        let mut b = Note { fine_pitch: 124, ..long_note(12, 96, 0) };
+        b.set_colour(7);
+        let mut slide = Note { key: 63, ..long_note(24, 2, 0) };
+        slide.set_slide(true);
+        slide.set_colour(3);
+        let mut porta = Note { key: 67, ..long_note(48, 64, 0) };
+        porta.set_porta(true);
+        porta.set_colour(3);
+        let mut p = song(vec![a, b, slide, porta], vec![Clip::new(96, 384, 0, ClipSource::Pattern(1))]);
+        p.channels[0].kind = ChannelKind::Plugin;
+        p.channels[0].misc.slide = 500.0 / 1024.0;
+        let log = Arc::new(Mutex::new(Tunings::default()));
+        let mut e = Engine::with_instruments(&p, &mut SampleLibrary::default(), 48000, PlayMode::Song, &[(0, log.clone())]);
+        let mut audio = Vec::new();
+        e.render_ticks(170, &mut audio);
+
+        let log = log.lock().unwrap();
+        let &[(a_id, 60), (b_id, 60), (porta_id, 67)] = log.starts.as_slice() else { panic!("unexpected starts: {:?}", log.starts) };
+        assert_ne!(a_id, b_id);
+        let tuning = |id| log.tunes.iter().filter_map(|&(voice, pitch)| (voice == id).then_some(pitch)).collect::<Vec<_>>();
+        assert_eq!(tuning(a_id), [0.2, 1.2, 2.2, 3.2]);
+        assert_eq!(tuning(b_id), [0.4]);
+        assert_eq!(tuning(porta_id), [-3.0, -2.0, -1.0, 0.0]);
     }
 
     #[test]

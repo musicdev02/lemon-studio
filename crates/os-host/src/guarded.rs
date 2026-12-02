@@ -123,6 +123,12 @@ impl<P: Plugin> Instrument for Guarded<P> {
     fn tune(&mut self, offset: u32, key: u8, semitones: f32) {
         self.run((), |p| p.tune(offset, key, semitones))
     }
+    fn tunes_scheduled(&self) -> bool {
+        self.look(false, |p| p.tunes_scheduled())
+    }
+    fn tune_scheduled(&mut self, offset: u32, key: u8, semitones: f32, id: u32) {
+        self.run((), |p| p.tune_scheduled(offset, key, semitones, id))
+    }
     fn takes_tuning(&self) -> bool {
         self.look(false, |p| p.takes_tuning())
     }

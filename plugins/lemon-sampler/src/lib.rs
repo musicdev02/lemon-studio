@@ -769,7 +769,7 @@ impl LemonSampler {
             NoteEvent::Choke { note, voice_id, .. } => self.engine.choke(voice_id, note, blk),
             // An audio clip's fades and gain, on its own voice.
             NoteEvent::PolyVolume { voice_id, note, gain, .. } => self.engine.volume(voice_id, note, gain),
-            NoteEvent::PolyTuning { note, tuning, .. } => self.engine.tune(note, f64::from(tuning)),
+            NoteEvent::PolyTuning { note, voice_id, tuning, .. } => self.engine.tune(voice_id, note, f64::from(tuning)),
             // The note's own pan, also while it sounds (spec: audio/voice-levels.md "Final levels").
             NoteEvent::PolyPan { voice_id, note, pan, .. } => self.engine.pan(voice_id, note, pan),
             NoteEvent::PolyModulation { voice_id, poly_modulation_id, normalized_offset, .. } => match poly_modulation_id {

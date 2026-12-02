@@ -1709,6 +1709,13 @@ impl Plugin {
             let ch = i16::from(self.key_ch[usize::from(e.key & 127)]);
             if e.time < n && e.kind == Kind::Tune {
                 // Portamento glides (spec: audio/channel-voices.md): CLAP tuning expression, semitones.
+                let (id, key, channel) = match e.voice {
+                    Some(name) => {
+                        let Some(&(_, id, key, channel)) = self.named.iter().find(|v| v.0 == name) else { continue };
+                        (id, key, channel)
+                    }
+                    None => (-1, e.key, ch),
+                };
                 self.exprs.push(clap_event_note_expression {
                     header: clap_event_header {
                         size: std::mem::size_of::<clap_event_note_expression>() as u32,
@@ -1718,10 +1725,10 @@ impl Plugin {
                         flags: 0,
                     },
                     expression_id: CLAP_NOTE_EXPRESSION_TUNING,
-                    note_id: -1,
+                    note_id: id,
                     port_index: 0,
-                    channel: ch,
-                    key: i16::from(e.key),
+                    channel,
+                    key: i16::from(key),
                     value: f64::from(e.velocity),
                 });
                 self.seq.push(Seq::Expr(self.exprs.len() - 1));
@@ -2312,6 +2319,18 @@ impl os_engine::Instrument for Plugin {
                 }
             }
             None => self.queue.push(Ev::new(offset, Kind::Tune, key, semitones)),
+        }
+    }
+
+    fn tunes_scheduled(&self) -> bool {
+        self.bend.is_none()
+    }
+
+    fn tune_scheduled(&mut self, offset: u32, key: u8, semitones: f32, id: u32) {
+        if self.tunes_scheduled() {
+            self.queue.push(Ev { voice: Some(id), ..Ev::new(offset, Kind::Tune, key, semitones) });
+        } else {
+            self.tune(offset, key, semitones);
         }
     }
 
@@ -3660,6 +3679,29 @@ mod tests {
         p.process(48000, &mut l, &mut r);
         let events: Vec<_> = p.notes.iter().map(|n| (n.header.type_, n.note_id, n.channel, n.velocity)).collect();
         assert_eq!(events, [(CLAP_EVENT_NOTE_OFF, a, 4, 31.0 / 128.0), (CLAP_EVENT_NOTE_OFF, b, 9, 0.5)]);
+        let _ = std::fs::remove_file(&wav);
+    }
+
+    #[test]
+    fn scheduled_tuning_targets_the_clap_note_id_and_channel() {
+        use os_engine::Instrument as _;
+        let wav = dc_wav("scheduled-tuning");
+        let mut p = sampler_of(&wav);
+        assert!(p.tunes_scheduled());
+        let (mut l, mut r) = ([0.0; 64], [0.0; 64]);
+        let levels = |channel| os_engine::NoteLevels { channel, ..Default::default() };
+        p.scheduled_note_start(0, 60, 0.8, 0.0, levels(4), 7);
+        p.scheduled_note_start(10, 60, 0.8, 0.0, levels(9), 8);
+        p.tune_scheduled(11, 60, 3.0, 7);
+        p.tune_scheduled(12, 60, -2.0, 8);
+        p.scheduled_note_off(13, 60, None, 7);
+        p.tune_scheduled(14, 60, 9.0, 7);
+        p.process(48000, &mut l, &mut r);
+        let (a, b) = (p.notes[0].note_id, p.notes[1].note_id);
+        assert_ne!(a, b);
+        let tunes: Vec<_> = p.exprs.iter().filter(|e| e.expression_id == CLAP_NOTE_EXPRESSION_TUNING)
+            .map(|e| (e.header.time, e.note_id, e.port_index, e.channel, e.key, e.value)).collect();
+        assert_eq!(tunes, [(11, a, 0, 4, 60, 3.0), (12, b, 0, 9, 60, -2.0)]);
         let _ = std::fs::remove_file(&wav);
     }
 

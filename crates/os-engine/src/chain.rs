@@ -380,6 +380,16 @@ impl Instrument for Chain {
         self.instruments(|i| i.tune(offset, key, semitones));
     }
 
+    fn tunes_scheduled(&self) -> bool {
+        let mut all = None;
+        self.instruments(|i| all = Some(all.unwrap_or(true) && i.tunes_scheduled()));
+        all.unwrap_or(false)
+    }
+
+    fn tune_scheduled(&mut self, offset: u32, key: u8, semitones: f32, id: u32) {
+        self.instruments(|i| i.tune_scheduled(offset, key, semitones, id));
+    }
+
     fn set_bend_range(&mut self, semitones: u32) {
         self.instruments(|i| i.set_bend_range(semitones));
     }

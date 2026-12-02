@@ -974,9 +974,9 @@ impl Engine {
         }
     }
 
-    /// Tunes the voices of `key` to `semitones` from the key's pitch (the host's tuning expression: glides).
-    pub fn tune(&mut self, key: u8, semitones: f64) {
-        for v in self.voices.iter_mut().filter(|v| v.key == key) {
+    /// Tunes a named voice, or every voice of the key when the host gives no note ID.
+    pub fn tune(&mut self, id: Option<i32>, key: u8, semitones: f64) {
+        for v in self.of_note(id, key) {
             v.tune = semitones;
         }
     }
@@ -1938,7 +1938,7 @@ mod tests {
         let b = Block { realtime: true, ts_ratio: 1.0, ..Block::default() };
         let mut out = play(&mut e, 60, &b, 0.1);
         assert!(e.streams.iter().all(|r| !r.started));
-        e.tune(60, 1.0);
+        e.tune(None, 60, 1.0);
         let (mut l, mut r) = (vec![0.0; 480], vec![0.0; 480]);
         for i in 0..110 {
             if i == 85 {
@@ -1957,6 +1957,20 @@ mod tests {
         let jump = out[4700..5400].windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
         assert!(jump < 0.05, "{jump}");
         assert!(rms(&out[4800..5400]) > 0.3, "{}", rms(&out[4800..5400]));
+    }
+
+    #[test]
+    fn scheduled_tuning_changes_only_the_named_sampler_voice() {
+        let mut e = Engine::new(48000.0);
+        e.sample = Some(Arc::new(sine(440.0, 48000)));
+        let b = Block::default();
+        e.note_on_id(60, 0.8, Some(7), &b);
+        e.note_on_id(60, 0.8, Some(8), &b);
+        e.tune(Some(7), 60, 3.0);
+        let tunings = |e: &Engine| e.voices.iter().map(|voice| (voice.id, voice.tune)).collect::<Vec<_>>();
+        assert_eq!(tunings(&e), [(Some(7), 3.0), (Some(8), 0.0)]);
+        e.tune(None, 60, -2.0);
+        assert_eq!(tunings(&e), [(Some(7), -2.0), (Some(8), -2.0)]);
     }
 
     // spec: audio/time-stretch.md "Lemon Studio" (OS): a stretched voice from the sample's start begins the way the

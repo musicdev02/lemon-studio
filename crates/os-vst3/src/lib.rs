@@ -533,6 +533,7 @@ pub struct Plugin {
     /// audio/channel-voices.md); `None`: glides are tuning expressions. `bend_range` survives a new reading.
     bend: Option<os_engine::TuningBend>,
     bend_range: u32,
+    note_tuning: bool,
     /// Automation values (frame offset, id, normalized) for the next process call.
     auto: Vec<(u32, u32, f64)>,
     /// Unit id -> group path (IUnitInfo).
@@ -639,6 +640,7 @@ impl Plugin {
                 midi_map: Vec::new(),
                 bend: None,
                 bend_range: os_engine::instrument::DEFAULT_BEND_RANGE,
+                note_tuning: false,
                 auto: Vec::with_capacity(MAX_AUTO),
                 units: Vec::new(),
                 latency: 0,
@@ -818,6 +820,7 @@ impl Plugin {
                 x.get_note_expression_info(0, 0, i, &mut info) == kResultOk && info.type_id == TUNING_TYPE_ID
             })
         });
+        self.note_tuning = tuning;
         self.bend = (!tuning && self.midi_map.get(129).is_some_and(|&id| id != u32::MAX)).then(|| {
             let mut b = os_engine::TuningBend::default();
             b.set_range(self.bend_range);
@@ -1356,7 +1359,7 @@ impl NoteIds {
     }
 
     /// Converts a note (spec §5). A scheduled note-off addresses its own note ID, key and channel. Live note-offs
-    /// keep their former key-only behavior; tuning goes to the note ID last started on its key.
+    /// keep their former key-only behavior. Tuning uses the named voice when supplied.
     fn event(&mut self, n: Note) -> Option<Event> {
         let key = usize::from(n.key.min(127));
         let (type_, event) = match n.kind {
@@ -1385,7 +1388,10 @@ impl NoteIds {
                 (NOTE_OFF_EVENT, EventData { note_off: NoteOffEvent { channel: i16::from(channel), pitch: i16::from(key), velocity: n.velocity, note_id: id, tuning: 0.0 } })
             }
             NoteKind::Tune => {
-                let id = self.ids[key];
+                let id = match n.scheduled {
+                    Some(name) => self.scheduled.iter().find(|v| v.name == name)?.id,
+                    None => self.ids[key],
+                };
                 if id < 0 {
                     return None;
                 }
@@ -1676,6 +1682,18 @@ impl os_engine::Instrument for Plugin {
                 }
             }
             None => self.queue.push(Note { time: offset, kind: NoteKind::Tune, key, velocity: semitones, ch: 0, scheduled: None }),
+        }
+    }
+
+    fn tunes_scheduled(&self) -> bool {
+        self.note_tuning
+    }
+
+    fn tune_scheduled(&mut self, offset: u32, key: u8, semitones: f32, id: u32) {
+        if self.note_tuning {
+            self.queue.push(Note { time: offset, kind: NoteKind::Tune, key, velocity: semitones, ch: 0, scheduled: Some(id) });
+        } else {
+            self.tune(offset, key, semitones);
         }
     }
 

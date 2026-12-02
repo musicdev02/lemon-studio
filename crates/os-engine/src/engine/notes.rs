@@ -35,6 +35,8 @@ pub(super) struct Rules {
     pub one_shot: bool,
     /// An instrument plugin channel: the plugin limits its voices itself (the oldest held note ends).
     pub plugin: bool,
+    /// Hosted tuning capability, read once the instance can be locked.
+    pub addressed_tuning: Option<bool>,
     /// Output frames of the whole sample played at the root key (sampler channels; infinite when not known), and
     /// that root key.
     pub ring: f64,
@@ -58,6 +60,7 @@ impl Default for Rules {
             cut_by: 0,
             one_shot: false,
             plugin: true,
+            addressed_tuning: None,
             ring: f64::INFINITY,
             root: 60,
             tail: f64::INFINITY,
@@ -112,6 +115,7 @@ pub(super) enum Note {
     Choke(u8, Option<u32>),
     /// Tuning of the voices of a key, semitones from the key's own pitch.
     Tune(u8, f32),
+    ScheduledTune { id: u32, semitones: f32 },
 }
 
 /// Event velocities below zero: a note off, a choke (an audio clip's end), a slide note, a layer note's own cut.
@@ -213,6 +217,10 @@ struct Voice {
 }
 
 impl Voice {
+    fn tuning_target(self, r: &Rules) -> (u8, Option<u32>) {
+        (self.sent, self.scheduled.filter(|_| r.addressed_tuning == Some(true)))
+    }
+
     fn off(self, velocity: Option<u8>) -> Note {
         match (self.scheduled, velocity) {
             (Some(id), _) => Note::ScheduledOff { key: self.sent, id, velocity },
@@ -229,11 +237,10 @@ pub(super) struct HeldNote {
     pub scheduled: Option<u32>,
 }
 
-/// A glide of the tuning of instrument key `key` (spec "Glides": `n + 1` equal steps, the first on the tick it
-/// starts). A finished glide stays as the key's tuning while its voice lives.
+/// A glide of an instrument key or a named voice, in `n + 1` steps, starting on the first tick.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Glide {
-    key: u8,
+    target: (u8, Option<u32>),
     now: f32,
     step: f32,
     left: u32,
@@ -277,16 +284,16 @@ impl Voices {
     }
 
     /// Current tuning of instrument key `key`.
-    fn tuning(&self, key: u8) -> f32 {
-        self.glides.iter().find(|g| g.key == key).map_or(0.0, |g| g.now)
+    fn tuning(&self, target: (u8, Option<u32>)) -> f32 {
+        self.glides.iter().find(|g| g.target == target).map_or(0.0, |g| g.now)
     }
 
     /// Starts a glide of key `key` from where it is to `to` semitones in `n + 1` steps; the first is sent at `at`.
-    fn glide(&mut self, key: u8, to: f32, n: u32, at: u32) {
-        let now = self.tuning(key);
-        self.glides.retain(|g| g.key != key);
+    fn glide(&mut self, target: (u8, Option<u32>), to: f32, n: u32, at: u32) {
+        let now = self.tuning(target);
+        self.glides.retain(|g| g.target != target);
         let step = if to == now { 0.0 } else { (to - now) / (n + 1) as f32 };
-        self.glides.push(Glide { key, now, step, left: n + 1, at });
+        self.glides.push(Glide { target, now, step, left: n + 1, at });
     }
 
     /// Takes voice `i` out of the pool as FL does: the last voice takes its place.
@@ -373,11 +380,16 @@ pub(super) fn apply(events: &[Event], rules: &[Rules], voices: &mut [Voices], n:
     }
     // Every voice: one glide step, then the time of the tick passes.
     for (c, v) in voices.iter_mut().enumerate().take(count) {
+        let r = &rules[c];
+        let pool = &v.pool;
+        v.glides.retain(|g| g.target.1.is_none() || pool.iter().any(|p| p.tuning_target(r) == g.target));
         for g in &mut v.glides {
             if g.left > 0 {
                 g.now += g.step;
                 g.left -= 1;
-                out.push((c, g.at, Note::Tune(g.key, g.now)));
+                let (key, id) = g.target;
+                let note = id.map_or(Note::Tune(key, g.now), |id| Note::ScheduledTune { id, semitones: g.now });
+                out.push((c, g.at, note));
             }
             g.at = 0;
         }
@@ -391,7 +403,7 @@ pub(super) fn apply(events: &[Event], rules: &[Rules], voices: &mut [Voices], n:
             }
         }
         let pool = &v.pool;
-        v.glides.retain(|g| g.left > 0 || pool.iter().any(|p| p.sent == g.key));
+        v.glides.retain(|g| g.left > 0 || pool.iter().any(|p| p.tuning_target(r) == g.target));
         v.tick += 1;
     }
     out.sort_by_key(|e| (e.0, e.1));
@@ -425,8 +437,7 @@ fn cut(group: u32, voices: &mut [Voices], rules: &[Rules], off: u32, out: &mut V
 /// highest held voice` in `len + 1` steps, replacing a glide under way from where it is. A one-shot voice counts as held
 /// while it sounds; on a mono channel the notes that only wait count too. Without a held voice nothing moves. The
 /// slide's key becomes the last levels of its colour for portamento. Only the voices of the slide note's colour move
-/// and count (spec "Slide notes": "only voices of the slide note's colour do"); the tuning is the instrument key's, so
-/// a voice of another colour on the same key moves with them. (The note's velocity, pan and mod X / Y are not used
+/// and count. For instruments without note addressing the tuning still belongs to the key. (Velocity, pan and mod X / Y are not used
 /// here: instruments take the pitch only.) A layer's slide note moves only the voices its notes started; a slide note
 /// of the channel's own only the others (spec "Layer channels").
 fn slide(v: &mut Voices, r: &Rules, e: &Event) {
@@ -434,7 +445,7 @@ fn slide(v: &mut Voices, r: &Rules, e: &Event) {
     let held = |p: &Voice| mine(p) && (p.state == State::Held || (r.one_shot && p.state == State::Released));
     let mut top: Option<f32> = None;
     for p in v.pool.iter().filter(|p| held(p)) {
-        let pitch = f32::from(p.sent) + v.tuning(p.sent);
+        let pitch = f32::from(p.sent) + v.tuning(p.tuning_target(r));
         top = Some(top.map_or(pitch, |t| t.max(pitch)));
     }
     // The mono notes that only wait, when the sounding voice is of the slide's colour.
@@ -446,12 +457,12 @@ fn slide(v: &mut Voices, r: &Rules, e: &Event) {
     }
     let Some(top) = top else { return };
     let by = f32::from(e.key) - top;
-    let mut keys: Vec<u8> = v.pool.iter().filter(|p| p.state != State::Closing && mine(p)).map(|p| p.sent).collect();
-    keys.sort_unstable();
-    keys.dedup();
-    for k in keys {
-        let to = v.tuning(k) + by;
-        v.glide(k, to, e.glide, e.off);
+    let mut targets: Vec<_> = v.pool.iter().filter(|p| p.state != State::Closing && mine(p)).map(|p| p.tuning_target(r)).collect();
+    targets.sort_unstable();
+    targets.dedup();
+    for target in targets {
+        let to = v.tuning(target) + by;
+        v.glide(target, to, e.glide, e.off);
     }
     v.last[usize::from(e.colour & 0x0F)] = Some(f32::from(e.key));
 }
@@ -488,8 +499,10 @@ fn note_end(v: &mut Voices, r: &Rules, e: &Event, out: &mut Vec<(usize, u32, Not
                     v.sounding = Some((sent, newest));
                 }
                 let to = f32::from(newest) - f32::from(sent);
-                v.glide(sent, to, r.glide, e.off);
-                let colour = v.pool.iter().find(|p| p.sent == sent).map_or(0, |p| p.colour);
+                let voice = v.pool.iter().find(|p| p.sent == sent && p.state == State::Held).copied();
+                let target = voice.map_or((sent, None), |p| p.tuning_target(r));
+                v.glide(target, to, r.glide, e.off);
+                let colour = voice.map_or(0, |p| p.colour);
                 v.last[usize::from(colour & 0x0F)] = Some(f32::from(newest));
             }
         }
@@ -530,7 +543,9 @@ fn note_start(v: &mut Voices, r: &Rules, e: &Event, out: &mut Vec<(usize, u32, N
         if !first {
             // The note only waits for its end; the sounding voice glides to it.
             if let Some((sent, _)) = v.sounding {
-                v.glide(sent, f32::from(key) - f32::from(sent), r.glide, e.off);
+                let target = v.pool.iter().find(|p| p.sent == sent && p.state == State::Held)
+                    .map_or((sent, None), |p| p.tuning_target(r));
+                v.glide(target, f32::from(key) - f32::from(sent), r.glide, e.off);
                 v.last[usize::from(e.colour & 0x0F)] = Some(f32::from(key));
             }
             return;
@@ -581,7 +596,8 @@ fn note_start(v: &mut Voices, r: &Rules, e: &Event, out: &mut Vec<(usize, u32, N
         r.ring * f64::from(1.0 - e.start.clamp(0.0, 1.0)) * 2f64.powf((f64::from(r.root) - f64::from(key)) / 12.0)
     };
     // A retriggered key: its old tuning ends with it.
-    v.glides.retain(|g| g.key != key);
+    let target = (key, e.scheduled.filter(|_| r.addressed_tuning == Some(true)));
+    v.glides.retain(|g| g.target != target);
     out.push((e.ch, e.off, Note::On { key, vel: e.vel, start: e.start, end: e.end, fine: e.fine, levels: e.levels, voice: e.voice, scheduled: e.scheduled }));
     let step_release = if e.long { None } else { e.release_velocity };
     v.pool.push(Voice { sent: key, born: v.tick, group, state: State::Held, left, layer: e.layer, voice: e.voice, colour: e.colour, step_release, scheduled: e.scheduled });
@@ -594,7 +610,7 @@ fn note_start(v: &mut Voices, r: &Rules, e: &Event, out: &mut Vec<(usize, u32, N
         // The channel's setting and the note's own switch differ (spec: audio/note-rules.md "Portamento").
         Some(last) if r.porta != e.porta && r.glide >= 1 && last != f32::from(key) => {
             let from = last - f32::from(key);
-            v.glides.push(Glide { key, now: from, step: -from / (r.glide + 1) as f32, left: r.glide + 1, at: e.off });
+            v.glides.push(Glide { target, now: from, step: -from / (r.glide + 1) as f32, left: r.glide + 1, at: e.off });
         }
         _ => {}
     }

@@ -106,6 +106,14 @@ pub trait Instrument: Send {
     fn tune(&mut self, offset: u32, key: u8, semitones: f32) {
         let _ = (offset, key, semitones);
     }
+    /// Whether tuning can address a scheduled voice separately from the other voices of its key.
+    fn tunes_scheduled(&self) -> bool {
+        false
+    }
+    /// Tunes the scheduled voice named at note-on.
+    fn tune_scheduled(&mut self, offset: u32, key: u8, semitones: f32, _id: u32) {
+        self.tune(offset, key, semitones);
+    }
     /// The pitch-bend range (semitones) the plugin wrapper keeps for the plugin (spec: flp/events/plugins.md, record
     /// 1): an instrument that cannot take a note's tuning plays `tune` as MIDI pitch bend scaled by it ([`TuningBend`]).
     /// Default: ignored.

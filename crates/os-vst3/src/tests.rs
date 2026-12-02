@@ -26,6 +26,23 @@ fn scheduled_release_velocity_targets_the_vst3_note_id_and_channel() {
     assert_eq!(ids.scheduled[0].id, b.note_id);
 }
 
+#[test]
+fn scheduled_tuning_targets_the_vst3_note_id() {
+    let mut ids = NoteIds::new();
+    let note = |name, ch| Note { time: 0, kind: NoteKind::On, key: 60, velocity: 0.8, ch, scheduled: Some(name) };
+    let a = ids.event(note(7, 4)).unwrap();
+    let b = ids.event(note(8, 9)).unwrap();
+    let tune = Note { kind: NoteKind::Tune, time: 11, velocity: 3.0, ..note(7, 0) };
+    let event = ids.event(tune).unwrap();
+    assert_eq!((event.type_, event.sample_offset), (NOTE_EXPRESSION_VALUE_EVENT, 11));
+    // SAFETY: these members match their event kinds.
+    let (a, b, expression) = unsafe { (a.event.note_on, b.event.note_on, event.event.note_expression_value) };
+    assert_ne!(a.note_id, b.note_id);
+    assert_eq!((expression.type_id, expression.note_id, expression.value), (TUNING_TYPE_ID, a.note_id, 0.5 + 3.0 / 240.0));
+    ids.event(Note { kind: NoteKind::Off, ..note(7, 0) }).unwrap();
+    assert!(ids.event(tune).is_none());
+}
+
 /// `<target>/bundled/<name>.vst3` of this test's own build folder, or of the usual ones.
 fn bundle(name: &str) -> Option<PathBuf> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
