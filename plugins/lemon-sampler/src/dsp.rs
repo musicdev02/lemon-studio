@@ -1041,6 +1041,14 @@ impl Engine {
 
     /// Adds the voices into `out_l` / `out_r`, newest voice first (spec: audio/sampler.md "A voice"), tick by tick.
     pub fn render(&mut self, out_l: &mut [f32], out_r: &mut [f32], b: &Block) {
+        self.render_shaped(out_l, out_r, b, |_, left, right| Some((left, right)));
+    }
+
+    /// Applies the instrument's additional per-note gain and pan before mixing each voice.
+    pub fn render_shaped(
+        &mut self, out_l: &mut [f32], out_r: &mut [f32], b: &Block,
+        mut shape: impl FnMut(Option<i32>, f32, f32) -> Option<(f32, f32)>,
+    ) {
         let len = out_l.len();
         let rate = f64::from(self.rate);
         let src = match (&self.disk, &self.sample) {
@@ -1087,7 +1095,7 @@ impl Engine {
                         Src::Ram(_) => v.rt.and_then(|k| self.streams.get_mut(usize::from(k))),
                         Src::Disk(_) => None,
                     };
-                    if !render_voice(v, rt, s, b, &cx, &mut out_l[f..f + chunk], &mut out_r[f..f + chunk]) {
+                    if !render_voice(v, rt, s, b, &cx, &mut out_l[f..f + chunk], &mut out_r[f..f + chunk], &mut shape) {
                         let v = self.voices.remove(i);
                         retire(&v, &mut self.streams, self.disk.as_ref(), &mut self.ended);
                     }
@@ -1234,7 +1242,10 @@ fn start_tick(v: &mut Voice, mut rt: Option<&mut Rt>, src: &Src, b: &Block, cx: 
 
 /// Plays the next `out_l.len()` samples of the voice's current tick, starting the tick when it has not yet. False once
 /// the voice is over.
-fn render_voice(v: &mut Voice, mut rt: Option<&mut Rt>, src: &Src, b: &Block, cx: &Cx, out_l: &mut [f32], out_r: &mut [f32]) -> bool {
+fn render_voice(
+    v: &mut Voice, mut rt: Option<&mut Rt>, src: &Src, b: &Block, cx: &Cx, out_l: &mut [f32], out_r: &mut [f32],
+    shape: &mut impl FnMut(Option<i32>, f32, f32) -> Option<(f32, f32)>,
+) -> bool {
     if v.serial != cx.serial {
         start_tick(v, rt.as_deref_mut(), src, b, cx, cx.left);
         v.serial = cx.serial;
@@ -1345,6 +1356,7 @@ fn render_voice(v: &mut Voice, mut rt: Option<&mut Rt>, src: &Src, b: &Block, cx
             let h = h.next();
             (ol, or) = (ol * h, or * h);
         }
+        let Some((ol, or)) = shape(v.id, ol, or) else { return false };
         out_l[j] += ol;
         out_r[j] += or;
         if v.tick.from.is_none() {

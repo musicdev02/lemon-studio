@@ -10,6 +10,9 @@
 //!
 // spec: plugins/fpc.md §1
 
+use os_dsp::curve::{Curve, ENVELOPE};
+use os_dsp::num::Reader;
+
 /// The head of every state seen.
 pub const HEAD: [u8; 4] = [0x03, 0xe4, 0x84, 0x1e];
 
@@ -168,6 +171,8 @@ pub struct Pad {
     /// Mute, solo, layers taking turns (`SW_*`).
     pub switches: i32,
     pub layers: Vec<Layer>,
+    /// Stored volume and pan envelope curves.
+    pub envelopes: [Option<Curve>; 2],
 }
 
 impl Pad {
@@ -331,6 +336,37 @@ impl State {
         }
     }
 
+    pub fn set_envelope_enabled(&mut self, pad: usize, index: usize, enabled: bool) {
+        let Some(kids) = self.pad_nodes_mut().nth(pad) else { return };
+        let at = match envelope_nodes(kids).get(index).copied().flatten() {
+            Some(at) => at,
+            None if index < 2 => {
+                let template = [&VOLUME_ENV, &PAN_ENV][index];
+                let at = kids.iter().position(|n| n.id() == P_END).unwrap_or(kids.len());
+                let no = [index as u32, 0].into_iter().flat_map(u32::to_le_bytes).collect();
+                kids.insert(at, Node::Leaf(P_ENV_NO, no));
+                kids.insert(at + 1, Node::Leaf(P_ENV, env_bytes(template)));
+                at + 1
+            }
+            None => return,
+        };
+        let Node::Leaf(_, bytes) = &mut kids[at] else { return };
+        let width = match i32_at(bytes, 4) {
+            0 => 12,
+            1 => 16,
+            2 | 3 => 24,
+            _ => return,
+        };
+        let n = i32_at(bytes, 8);
+        if i32_at(bytes, 0) != ENVELOPE || !(1..=4096).contains(&n) {
+            return;
+        }
+        let enabled_at = 12 + width * n as usize + 4;
+        if bytes.len() >= enabled_at + 4 {
+            set_i32_at(bytes, enabled_at, i32::from(enabled));
+        }
+    }
+
     pub fn set_name(&mut self, i: usize, name: &str) {
         if let Some(b) = self.pad_nodes_mut().nth(i).and_then(|k| leaf_mut(k, P_NAME)) {
             *b = utf16(name);
@@ -385,6 +421,18 @@ fn layer_mut(kids: &mut [Node], l: usize) -> Option<&mut Vec<Node>> {
         .nth(l)
 }
 
+fn envelope_nodes(kids: &[Node]) -> [Option<usize>; 2] {
+    let mut nodes = [None; 2];
+    for (i, pair) in kids.windows(2).enumerate() {
+        if let [Node::Leaf(P_ENV_NO, index), Node::Leaf(P_ENV, _)] = pair
+            && let Some(slot) = nodes.get_mut(i32_at(index, 0) as usize)
+        {
+            *slot = Some(i + 1);
+        }
+    }
+    nodes
+}
+
 fn read_pad(kids: &[Node]) -> Pad {
     let s = leaf(kids, P_SETTINGS).unwrap_or(&[]);
     let layers = kids
@@ -404,7 +452,20 @@ fn read_pad(kids: &[Node]) -> Pad {
             _ => None,
         })
         .collect();
+    let envelopes = envelope_nodes(kids).map(|at| {
+        let Node::Leaf(_, bytes) = &kids[at?] else { return None };
+        if !(1..=4096).contains(&i32_at(bytes, 8)) {
+            return None;
+        }
+        let mut c = Curve::read(&mut Reader::new(bytes), ENVELOPE)?;
+        if c.points.iter().any(|p| !p.dist.is_finite() || !p.level.is_finite() || !p.tension.is_finite()) {
+            return None;
+        }
+        c.keep_sytrus();
+        Some(c)
+    });
     Pad {
+        envelopes,
         name: leaf(kids, P_NAME).map(text).unwrap_or_default(),
         key: i32_at(s, PAD_KEY),
         volume: i32_at(s, PAD_VOLUME),
@@ -471,6 +532,22 @@ pub(crate) mod tests {
         st2.set_sample(0, "one.wav");
         assert_eq!(st2.pad(0).unwrap().layers.len(), 1);
         assert_eq!(st2.pad(0).unwrap().name, "soft");
+    }
+
+    #[test]
+    fn toggling_pad_envelopes_preserves_the_other_state_bytes() {
+        let mut st = State::default();
+        let before = st.to_bytes();
+        st.set_envelope_enabled(1, 0, true);
+        st.set_envelope_enabled(1, 1, true);
+        let bytes = st.to_bytes();
+        assert_eq!(before.len(), bytes.len());
+        assert_eq!(before.iter().zip(&bytes).filter(|(a, b)| a != b).count(), 2);
+        let mut st = State::parse(&bytes).unwrap();
+        assert!(st.pad(1).unwrap().envelopes.iter().all(|c| c.as_ref().unwrap().enabled));
+        st.set_envelope_enabled(1, 0, false);
+        st.set_envelope_enabled(1, 1, false);
+        assert_eq!(st.to_bytes(), before);
     }
 
     #[test]

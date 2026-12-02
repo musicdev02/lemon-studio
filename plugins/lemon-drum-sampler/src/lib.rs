@@ -206,6 +206,9 @@ impl Plugin for LemonDrumSampler {
 
     fn process(&mut self, buffer: &mut Buffer, aux: &mut AuxiliaryBuffers, ctx: &mut impl ProcessContext<Self>) -> ProcessStatus {
         self.take_kit();
+        if let Some(tempo) = ctx.transport().tempo {
+            self.engine.set_tempo(tempo);
+        }
         if let Ok(mut q) = self.shared.previews.try_lock() {
             for (key, vel) in q.drain(..) {
                 self.engine.note_on(key, vel, None);
@@ -236,6 +239,7 @@ impl Plugin for LemonDrumSampler {
             }
             match ev {
                 NoteEvent::NoteOn { note, velocity, voice_id, .. } => self.engine.note_on(note, velocity, voice_id),
+                NoteEvent::NoteOff { note, voice_id, .. } => self.engine.note_off(note, voice_id),
                 NoteEvent::Choke { .. } | NoteEvent::MidiCC { cc: 120 | 123, .. } => self.engine.all_off(),
                 _ => {}
             }

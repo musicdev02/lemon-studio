@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use nih_plug::prelude::*;
 use os_plugkit::MenuDef;
-use os_ui::kit::menu::{MenuItem, MenuStyle};
+use os_ui::kit::menu::{Mark, MenuItem, MenuStyle};
 
 use crate::params::DrumParams;
 use crate::state::{self, State};
@@ -99,6 +99,7 @@ pub enum Cmd {
     None,
     TypeIn(Field),
     Reset(Field),
+    Envelope(usize),
     /// Clears the chosen pad's sample.
     Clear,
 }
@@ -377,8 +378,13 @@ impl Logic {
             MenuReq::Pad => {
                 let n = self.view.pad;
                 m.head(&format!("Pad {}{}", if n >= 16 { "B" } else { "A" }, n % 16 + 1), Cmd::None);
-                let has = self.state().pad(n).is_some_and(|p| p.sounding().next().is_some());
+                let pad = self.state().pad(n);
+                let has = pad.as_ref().is_some_and(|p| p.sounding().next().is_some());
                 m.add(MenuItem::item("Clear pad").enabled(has), Cmd::Clear);
+                for (index, name) in ["Volume envelope", "Pan envelope"].into_iter().enumerate() {
+                    let enabled = pad.as_ref().and_then(|p| p.envelopes[index].as_ref()).is_some_and(|c| c.enabled);
+                    m.add(MenuItem::item(name).mark(Mark::Check(enabled)).enabled(pad.is_some()), Cmd::Envelope(index));
+                }
             }
             MenuReq::About => {
                 m.head("Lemon Drum Sampler", Cmd::None);
@@ -394,6 +400,12 @@ impl Logic {
             Cmd::None => {}
             Cmd::TypeIn(f) => return vec![Act::TypeIn(f, x, y)],
             Cmd::Reset(f) => self.set(f, Self::default_of(f)),
+            Cmd::Envelope(index) => {
+                let mut st = self.state();
+                let enabled = st.pad(self.view.pad).and_then(|p| p.envelopes.get(index).and_then(|e| e.as_ref()).map(|c| c.enabled)).unwrap_or(false);
+                st.set_envelope_enabled(self.view.pad, index, !enabled);
+                self.shared.set_state(self.raw(), &st);
+            }
             Cmd::Clear => {
                 let mut st = self.state();
                 st.set_sample(self.view.pad, "");

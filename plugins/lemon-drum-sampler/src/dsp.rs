@@ -16,6 +16,7 @@ use std::f64::consts::{PI, SQRT_2};
 use std::sync::Arc;
 
 use lemon_sampler::dsp::{Block, Engine as Voices};
+use os_dsp::curve::{Curve, SYNCED, Walk};
 use os_engine::sample::Sample;
 
 use crate::state::{Pad, State, OUTPUT_OFFSETS, SW_MUTE, SW_SOLO, SW_TAKE_TURNS};
@@ -95,6 +96,7 @@ pub struct PadKit {
     pub solo: bool,
     pub take_turns: bool,
     pub layers: Vec<LayerKit>,
+    pub envelopes: [Option<Arc<Curve>>; 2],
 }
 
 /// What the voices play: the pads, and the pads on each key.
@@ -156,6 +158,7 @@ fn pad_kit(i: usize, p: &Pad, open: &mut dyn FnMut(usize, usize, &str) -> Option
         solo: p.switches & SW_SOLO != 0,
         take_turns: p.switches & SW_TAKE_TURNS != 0,
         layers,
+        envelopes: p.envelopes.clone().map(|c| c.filter(|c| c.enabled).map(Arc::new)),
     }
 }
 
@@ -180,11 +183,86 @@ struct Live {
     left: u32,
 }
 
+struct PadEnvelopeVoice {
+    id: i32,
+    walks: [Option<Walk>; 2],
+}
+
+/// Each layer keeps its own envelope progress for every overlapping note.
+pub struct LayerVoices {
+    sampler: Voices,
+    envelopes: [Option<Arc<Curve>>; 2],
+    active: Vec<PadEnvelopeVoice>,
+    rate: f32,
+    beats_per_second: f64,
+}
+
+impl LayerVoices {
+    fn new(rate: f32, sample: Option<Arc<Sample>>) -> Self {
+        let mut sampler = Voices::with_room(rate, ROOM);
+        sampler.sample = sample;
+        Self { sampler, envelopes: [None, None], active: Vec::with_capacity(ROOM), rate, beats_per_second: 2.0 }
+    }
+
+    fn set_envelopes(&mut self, envelopes: &[Option<Arc<Curve>>; 2]) {
+        if self.envelopes != *envelopes {
+            self.envelopes = envelopes.clone();
+            self.active.clear();
+        }
+    }
+
+    fn start(&mut self, id: i32, velocity: f32, pan: f32, volume: f32, block: &Block) {
+        self.sampler.note_on_id(ROOT, velocity, Some(id), block);
+        self.sampler.volume(Some(id), ROOT, volume);
+        self.sampler.pan(Some(id), ROOT, pan);
+        if self.envelopes.iter().any(Option::is_some) {
+            let walks = std::array::from_fn(|k| self.envelopes[k].as_ref().map(|c| Walk::new(c, 1.0 / f64::from(self.rate), 0.0, true)));
+            self.active.push(PadEnvelopeVoice { id, walks });
+        }
+    }
+
+    fn release(&mut self, id: i32) {
+        if let Some(note) = self.active.iter_mut().find(|note| note.id == id) {
+            for (walk, curve) in note.walks.iter_mut().zip(&self.envelopes) {
+                if let (Some(walk), Some(curve)) = (walk, curve) {
+                    walk.release(curve);
+                }
+            }
+        }
+    }
+
+    pub fn render(&mut self, left: &mut [f32], right: &mut [f32], block: &Block) {
+        if self.active.is_empty() {
+            self.sampler.render(left, right, block);
+            return;
+        }
+        let dt = self.beats_per_second;
+        let active = &mut self.active;
+        let envelopes = &self.envelopes;
+        self.sampler.render_shaped(left, right, block, |id, left, right| {
+            let Some(note) = id.and_then(|id| active.iter_mut().find(|note| note.id == id)) else { return Some((left, right)) };
+            let mut value = [1.0, 0.5];
+            for (k, (walk, curve)) in note.walks.iter_mut().zip(envelopes).enumerate() {
+                if let (Some(walk), Some(curve)) = (walk, curve) {
+                    value[k] = walk.out.clamp(0.0, 1.0);
+                    walk.advance(curve, if curve.flags & SYNCED != 0 { dt } else { 1.0 });
+                    if k == 0 && value[0] <= 0.0 && walk.finished() {
+                        return None;
+                    }
+                }
+            }
+            let (l, r) = split(2.0 * f64::from(value[1]) - 1.0);
+            Some((left * value[0] * l as f32, right * value[0] * r as f32))
+        });
+    }
+}
+
 pub struct Engine {
     rate: f32,
     kit: Option<Arc<Kit>>,
     /// Voices per pad, per layer, and the settings each layer plays with.
-    voices: Vec<Vec<Voices>>,
+    voices: Vec<Vec<LayerVoices>>,
+    beats_per_second: f64,
     blocks: Vec<Vec<Block>>,
     /// The next layer of each pad whose layers take turns.
     turn: Vec<usize>,
@@ -195,7 +273,7 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(rate: f32) -> Self {
-        Engine { rate: rate.max(1.0), kit: None, voices: Vec::new(), blocks: Vec::new(), turn: Vec::new(), live: Vec::new(), next_id: 0, ended: Vec::new() }
+        Engine { rate: rate.max(1.0), kit: None, voices: Vec::new(), beats_per_second: 2.0, blocks: Vec::new(), turn: Vec::new(), live: Vec::new(), next_id: 0, ended: Vec::new() }
     }
 
     pub fn set_rate(&mut self, rate: f32) {
@@ -216,20 +294,20 @@ impl Engine {
                 let vs = &mut self.voices[i];
                 vs.truncate(p.layers.len());
                 for (j, l) in p.layers.iter().enumerate() {
-                    let same = vs.get(j).is_some_and(|v| match (&v.sample, &l.sample) {
+                    let same = vs.get(j).is_some_and(|v| match (&v.sampler.sample, &l.sample) {
                         (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                         (None, None) => true,
                         _ => false,
                     });
                     if !same {
-                        let mut v = Voices::with_room(self.rate, ROOM);
-                        v.sample = l.sample.clone();
+                        let v = LayerVoices::new(self.rate, l.sample.clone());
                         if j < vs.len() {
                             vs[j] = v;
                         } else {
                             vs.push(v);
                         }
                     }
+                    vs[j].set_envelopes(&p.envelopes);
                 }
                 self.blocks[i] = p.layers.iter().map(|l| Block { cents: p.cents + l.cents, ..Block::default() }).collect();
             }
@@ -239,13 +317,14 @@ impl Engine {
 
     pub fn reset(&mut self) {
         for v in self.voices.iter_mut().flatten() {
-            v.reset();
+            v.sampler.reset();
+            v.active.clear();
         }
         self.live.clear();
     }
 
     pub fn has_voices(&self) -> bool {
-        self.voices.iter().flatten().any(|v| v.has_voices())
+        self.voices.iter().flatten().any(|v| v.sampler.has_voices())
     }
 
     /// Host voices that ended since the last call (key, host voice id).
@@ -276,7 +355,7 @@ impl Engine {
                 for (q, other) in kit.pads.iter().enumerate() {
                     if other.cut_by == pad.cut {
                         for (v, b) in self.voices[q].iter_mut().zip(&self.blocks[q]) {
-                            v.choke(None, ROOT, b);
+                            v.sampler.choke(None, ROOT, b);
                         }
                     }
                 }
@@ -292,9 +371,7 @@ impl Engine {
                 let l = &pad.layers[j];
                 let (v, b) = (&mut self.voices[p][j], &self.blocks[p][j]);
                 let (pan, g) = pan_pair(pad.pan, l.pan);
-                v.note_on_id(ROOT, velocity, Some(id), b);
-                v.volume(Some(id), ROOT, pad.gain * l.gain * g);
-                v.pan(Some(id), ROOT, pan);
+                v.start(id, velocity, pan, pad.gain * l.gain * g, b);
                 left += 1;
             }
         }
@@ -305,10 +382,24 @@ impl Engine {
         }
     }
 
+    pub fn note_off(&mut self, key: u8, host: Option<i32>) {
+        for note in self.live.iter().filter(|note| note.key == key && (host.is_none() || note.host == host)) {
+            for layer in self.voices.iter_mut().flatten() {
+                layer.release(note.id);
+            }
+        }
+    }
+
+    pub fn set_tempo(&mut self, bpm: f64) {
+        if bpm.is_finite() && bpm > 0.0 {
+            self.beats_per_second = bpm / 60.0;
+        }
+    }
+
     /// Every voice stops with a short fade.
     pub fn all_off(&mut self) {
         for v in self.voices.iter_mut().flatten() {
-            v.all_off();
+            v.sampler.all_off();
         }
     }
 
@@ -318,16 +409,18 @@ impl Engine {
     }
 
     /// Renders each active layer into the stereo output selected by its pad.
-    pub fn render_outputs(&mut self, mut render: impl FnMut(usize, &mut Voices, &Block)) {
+    pub fn render_outputs(&mut self, mut render: impl FnMut(usize, &mut LayerVoices, &Block)) {
         let Some(kit) = &self.kit else { return };
         for (pad, (vs, bs)) in self.voices.iter_mut().zip(&self.blocks).enumerate() {
             let output = kit.pads[pad].output;
             for (v, b) in vs.iter_mut().zip(bs) {
-                if v.has_voices() {
+                if v.sampler.has_voices() {
+                    v.beats_per_second = self.beats_per_second;
                     render(output, v, b);
                 }
-                for (_, id) in v.take_ended() {
+                for (_, id) in v.sampler.take_ended() {
                     let Some(id) = id else { continue };
+                    v.active.retain(|voice| voice.id != id);
                     if let Some(i) = self.live.iter().position(|n| n.id == id) {
                         self.live[i].left -= 1;
                         if self.live[i].left == 0 {
@@ -379,6 +472,27 @@ mod tests {
         }
         assert!(!e.has_voices());
         assert_eq!(e.take_ended(), [(36, Some(8))]);
+    }
+
+    #[test]
+    fn an_enabled_pad_volume_envelope_shapes_only_that_pads_voices() {
+        let mut st = state::tests::kit("kick.wav", "soft.wav", "hard.wav");
+        let sample = tone(44100, 44100, 0.5);
+        let make = |st: &State| Arc::new(Kit::new(st, &mut |_, _, _| Some(sample.clone())));
+        let mut engine = Engine::new(44100.0);
+        engine.set_kit(Some(make(&st)));
+        engine.note_on(36, 1.0, None);
+        let untreated = peak(&mut engine, 1024);
+        assert!(untreated > 0.4);
+        engine.reset();
+        st.set_envelope_enabled(1, 0, true);
+        let st = State::parse(&st.to_bytes()).unwrap();
+        assert!(st.pad(1).unwrap().envelopes[0].as_ref().unwrap().enabled);
+        engine.set_kit(Some(make(&st)));
+        engine.note_on(36, 1.0, Some(8));
+        assert!(peak(&mut engine, 1024) < untreated * 0.2);
+        engine.note_on(37, 1.0, None);
+        assert!(peak(&mut engine, 1024) > untreated * 0.9);
     }
 
     #[test]
