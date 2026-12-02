@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -105,6 +106,57 @@ mod tests {
         assert_eq!(app.arm_tracks(&[1], false), None);
         assert!(!app.state.session.project.mixer.iter().any(|m| m.armed));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn looping_audio_recording_places_alternate_takes_with_undo_and_redo() {
+        let mut app = App::new(None);
+        app.state.session.project = crate::locked::Locked::new(crate::projects::test_project());
+        app.state.set_song_mode(true);
+        app.arm_tracks(&[2], true);
+        let settings = &app.state.session.settings;
+        if !Opt::Loop.on(settings) {
+            Opt::Loop.toggle(settings);
+        }
+        app.state.session.transport.pretend_at(96.0, true);
+        app.state.session.rec.armed = true;
+        app.track_rec_tick();
+        let takes = app.state.session.track_rec.as_ref().unwrap().takes.clone();
+        for (tick, value) in [(96, 0.1), (97, 0.1), (96, 0.2), (97, 0.2), (96, 0.3)] {
+            takes.push(2, tick, &vec![value; 2400]);
+        }
+        let channels = app.state.session.project.channels.len();
+        app.state.session.transport.stop();
+        for _ in 0..500 {
+            app.track_rec_tick();
+            if app.state.session.track_rec.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let clips = crate::playlist::clips(&app.state.session);
+        let clips = &clips[clips.len() - 3..];
+        assert!(clips.iter().all(|clip| clip.position == 96));
+        assert!(clips.windows(2).all(|c| c[0].track < c[1].track));
+        assert_eq!(clips.iter().map(|clip| clip.muted).collect::<Vec<_>>(), [true, false, true]);
+        let take = clips[0].recording.unwrap();
+        let paths: Vec<_> = app.state.session.project.channels[channels..].iter().filter_map(|c| c.sample_path.clone()).collect();
+        assert_eq!(paths.len(), 3);
+        for (path, value) in paths.iter().zip([0.1f32, 0.2, 0.3]) {
+            let bytes = std::fs::read(path).unwrap();
+            assert_eq!(&bytes[44..48], &value.to_le_bytes());
+        }
+        assert!(activate_take(&mut app.state.session, take));
+        assert!(crate::playlist::clips(&app.state.session).iter().any(|c| c.recording == Some(take) && !c.muted));
+        assert!(crate::history_ui::undo(&mut app.state).is_some());
+        assert!(crate::playlist::clips(&app.state.session).iter().any(|c| c.recording == Some(take) && c.muted));
+        assert!(crate::history_ui::undo(&mut app.state).is_some());
+        assert_eq!(app.state.session.project.channels.len(), channels);
+        assert!(crate::history_ui::redo(&mut app.state).is_some());
+        assert_eq!(app.state.session.project.channels.len(), channels + 3);
+        for path in paths {
+            std::fs::remove_file(path).unwrap();
+        }
     }
 
 }

@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -123,6 +124,7 @@ pub fn events_in(s: &crate::session::Session, plugins: &Plugins, looks: &Looks) 
     v.push(note_locks(looks));
     v.push(features(s));
     v.push(object_ids(s));
+    v.push(recording_takes(s));
     v
 }
 
@@ -148,6 +150,9 @@ pub fn apply_session(s: &mut crate::session::Session, file: &FlpFile) {
     // Restore stable object ids first so downstream UI state and control-plane clients keep their references.
     if let Some(d) = read(lemon::OBJECT_IDS) {
         read_object_ids(s, &d[1..]);
+    }
+    if let Some(d) = read(lemon::RECORDING_TAKES) {
+        read_recording_takes(s, &d[1..]);
     }
     if let Some(&flags) = read(lemon::MIXER).as_deref().and_then(|d| d.get(1)) {
         s.project.get_mut().pdc_off = flags & PDC_AUTO == 0;
@@ -200,6 +205,41 @@ pub fn apply_session(s: &mut crate::session::Session, file: &FlpFile) {
             if let Some(v) = s.project.get_mut().mixer.iter_mut().find(|m| m.index == t).and_then(|m| m.slot_colors.get_mut(usize::from(k))) {
                 *v = Some(os_model::Rgb::new(c[0], c[1], c[2]));
             }
+        }
+    }
+}
+
+fn recording_takes(s: &crate::session::Session) -> Event {
+    let mut records = Vec::new();
+    for (a, arrangement) in s.project.arrangements.iter().enumerate() {
+        // FLdt writes clips in position order, keeping the existing order of clips at the same tick.
+        let mut clips: Vec<_> = arrangement.clips.iter().collect();
+        clips.sort_by_key(|c| c.position);
+        for (i, clip) in clips.into_iter().enumerate() {
+            if let Some(take) = clip.recording {
+                records.push([a as u32, i as u32, take.group, take.lane]);
+            }
+        }
+    }
+    let mut data = start(records.len());
+    for record in records {
+        for value in record {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    Event::new(lemon::RECORDING_TAKES, Value::var(data))
+}
+
+fn read_recording_takes(s: &mut crate::session::Session, data: &[u8]) {
+    let mut r = Reader(data);
+    let project = s.project.get_mut();
+    let channels = &project.channels;
+    for _ in 0..r.u32().unwrap_or(0) {
+        let (Some(a), Some(i), Some(group), Some(lane)) = (r.u32(), r.u32(), r.u32(), r.u32()) else { break };
+        let Some(clip) = project.arrangements.get_mut(a as usize).and_then(|a| a.clips.get_mut(i as usize)) else { continue };
+        let os_model::ClipSource::Channel(channel) = clip.source else { continue };
+        if group > 0 && lane > 0 && channels.iter().any(|c| c.index == channel && c.kind == os_model::ChannelKind::AudioClip) {
+            clip.recording = Some(os_model::RecordingTake { group, lane });
         }
     }
 }
@@ -670,5 +710,33 @@ mod tests {
         assert!(reopened.control.ids.fresh().0 > 456);
         assert!(reopened.control.ids.part().0 > crate::control::ids::PARTS + 99);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn recording_lanes_survive_file_order_sorting() {
+        use os_model::{Clip, ClipSource, RecordingTake};
+        let d = dir("take_lanes");
+        let path = d.join("song.lemon");
+        let st = crate::settings_file::SettingsStore::memory();
+        let mut session = crate::session::Session::new(crate::projects::test_project(), crate::transport::Transport::new(None), st);
+        let mut channel = crate::edit::playlist::audio_clip_channel();
+        channel.index = 5;
+        session.project.get_mut().channels.push(channel);
+        let mut later = Clip::new(132, 100, 2, ClipSource::Channel(5));
+        let mut earlier = Clip::new(96, 100, 3, ClipSource::Channel(5));
+        later.recording = Some(RecordingTake { group: 1, lane: 1 });
+        earlier.recording = Some(RecordingTake { group: 1, lane: 2 });
+        earlier.muted = true;
+        crate::edit::playlist::arr_mut(&mut session).clips.extend([later, earlier]);
+        let (ok, msg) = crate::project_io::save(&mut session, &path);
+        assert!(ok.is_ok(), "{msg}");
+        let (file, project, _) = crate::project_io::read(&path).unwrap();
+        crate::project_io::open_in(&mut session, file.clone(), project, path);
+        super::apply_session(&mut session, &file);
+        let clips = crate::edit::playlist::clips(&session);
+        assert_eq!(clips[0].recording, earlier.recording);
+        assert_eq!(clips[1].recording, later.recording);
+        assert!(clips[0].muted && !clips[1].muted);
+        std::fs::remove_dir_all(d).unwrap();
     }
 }

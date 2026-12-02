@@ -44,6 +44,8 @@ pub const FEATURES: u8 = 203;
 /// `LMex` event: stable object ids (`os_model::Id`) for channels, patterns, mixer tracks, arrangements, clips, slots,
 /// notes, controls, markers, playlist tracks and automation points so references survive closing and reopening.
 pub const OBJECT_IDS: u8 = 204;
+/// `LMex` event: audio recording take groups and lanes, keyed by arrangement and file-order clip.
+pub const RECORDING_TAKES: u8 = 205;
 
 /// Whether `file` is a `.lemon` file (its first chunk is `LMhd`).
 pub fn is_lemon(file: &FlpFile) -> bool {

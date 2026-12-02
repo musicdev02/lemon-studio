@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // Copyright (C) 2026 thacer13
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
@@ -1776,6 +1777,13 @@ pub enum ClipSource {
 /// Length of a stored clip record (spec: flp/events/playlist.md).
 pub const CLIP_RECORD_LEN: usize = 88;
 
+/// One lane of a loop recording. Pieces split from a take retain its lane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordingTake {
+    pub group: u32,
+    pub lane: u32,
+}
+
 /// A playlist clip. `start` / `end` are the clip's window into its source in the source's unit: pattern ticks,
 /// audio milliseconds, automation beats (spec: flp/events/playlist.md "Clip offsets"); `None` = from the
 /// source's start for the clip's length.
@@ -1790,6 +1798,8 @@ pub struct Clip {
     pub source: ClipSource,
     pub muted: bool,
     pub window: Option<(f64, f64)>,
+    /// Lemon Studio's take lane, independent of the FLP clip group used to move clips together.
+    pub recording: Option<RecordingTake>,
     /// The stored record (fields not modeled are written back from here; a new clip gets FL's defaults).
     pub raw: [u8; CLIP_RECORD_LEN],
 }
@@ -1828,7 +1838,7 @@ impl Clip {
             raw[24..28].copy_from_slice(&(-1.0f32).to_le_bytes());
             raw[28..32].copy_from_slice(&(-1.0f32).to_le_bytes());
         }
-        Clip { id: Id::NONE, position, length, track, source, muted: false, window: None, raw }
+        Clip { id: Id::NONE, position, length, track, source, muted: false, window: None, recording: None, raw }
     }
 
     pub fn end(&self) -> u32 {

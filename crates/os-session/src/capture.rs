@@ -1,5 +1,6 @@
 // Copyright (C) 2026 ItsAlphaNeon
 // Copyright (C) 2026 Samrat Dutta
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -12,30 +13,36 @@
 // spec: ui/one-click-recording.md
 
 use std::cell::UnsafeCell;
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::fs::File;
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// One producer, one consumer ring of samples: the device's callback pushes, the writer thread pops; neither locks.
-pub struct Ring {
-    buf: Box<[UnsafeCell<f32>]>,
-    /// Samples written and read so far (the slot is the count modulo the length).
+/// One producer, one consumer ring: the device's callback pushes, the writer thread pops; neither locks.
+pub struct Ring<T = f32> {
+    buf: Box<[UnsafeCell<T>]>,
+    /// Items written and read so far (the slot is the count modulo the length).
     head: AtomicUsize,
     tail: AtomicUsize,
 }
 
 // Safety: a slot is written only by the producer before `head` moves past it, and read only by the consumer before
 // `tail` moves past it; the counts are published with release / acquire.
-unsafe impl Sync for Ring {}
+unsafe impl<T: Copy + Send> Sync for Ring<T> {}
 
-impl Ring {
-    pub(crate) fn new(len: usize) -> Ring {
-        Ring { buf: (0..len.max(1)).map(|_| UnsafeCell::new(0.0)).collect(), head: AtomicUsize::new(0), tail: AtomicUsize::new(0) }
+impl<T: Copy + Default> Ring<T> {
+    pub(crate) fn new(len: usize) -> Self {
+        Self { buf: (0..len.max(1)).map(|_| UnsafeCell::new(T::default())).collect(), head: AtomicUsize::new(0), tail: AtomicUsize::new(0) }
     }
 
-    /// Pushes `n` samples, the `k`-th being `at(k)`, as far as there is room; returns how many went in. Producer only.
-    pub(crate) fn push_with(&self, n: usize, mut at: impl FnMut(usize) -> f32) -> usize {
+    /// The total items accepted by the ring, including those already read. Producer only.
+    pub(crate) fn written(&self) -> usize {
+        self.head.load(Ordering::Relaxed)
+    }
+
+    /// Pushes `n` items, the `k`-th being `at(k)`, as far as there is room; returns how many went in. Producer only.
+    pub(crate) fn push_with(&self, n: usize, mut at: impl FnMut(usize) -> T) -> usize {
         let head = self.head.load(Ordering::Relaxed);
         let free = self.buf.len() - (head - self.tail.load(Ordering::Acquire));
         let n = n.min(free);
@@ -47,8 +54,8 @@ impl Ring {
         n
     }
 
-    /// Appends every sample waiting to `out`. Consumer only.
-    pub(crate) fn pop_into(&self, out: &mut Vec<f32>) {
+    /// Appends every item waiting to `out`. Consumer only.
+    pub(crate) fn pop_into(&self, out: &mut Vec<T>) {
         let tail = self.tail.load(Ordering::Relaxed);
         let head = self.head.load(Ordering::Acquire);
         // Safety: slots between tail and head were written and published by the producer.
@@ -305,45 +312,63 @@ pub fn file_name(project: &str, now: chrono::NaiveDateTime) -> String {
     format!("{project}_{}_REC.wav", now.format("%Y-%m-%d %H-%M-%S"))
 }
 
-/// The writer: drains the capture into `<file>.part` until finished, then makes the WAV.
+/// A pass starts at this offset in the captured stream and at this position in the project.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct TakeStart {
+    pub frame: u64,
+    pub tick: Option<u64>,
+}
+
+pub(crate) struct RecordedTake {
+    pub path: PathBuf,
+    pub frames: u64,
+    pub tick: Option<u64>,
+}
+
+/// The writer drains the capture into a raw file, then makes a WAV for each pass.
 pub struct Recorder {
     stop: Arc<AtomicBool>,
     /// The first frame of the take (frames before it are left out), set before `finish`.
     head: Arc<AtomicI64>,
     /// The WAV's rate, set before `finish` when it was not known at the start (an ASIO driver's).
     rate: Arc<AtomicU32>,
-    thread: Option<std::thread::JoinHandle<Result<(PathBuf, u64), String>>>,
+    thread: Option<std::thread::JoinHandle<Result<Vec<RecordedTake>, String>>>,
 }
 
 impl Recorder {
     /// Starts writing what the capture takes in into `file` (a WAV at `rate` once finished).
     pub fn start(file: PathBuf, rate: u32) -> Result<Recorder, String> {
-        Recorder::start_from(file, rate, |out| capture().drain(out))
+        Recorder::start_from(file, rate, |out, _| capture().drain(out))
     }
 
-    /// Starts writing what `drain` hands over (stereo frames, appended to its argument) into `file`.
-    pub fn start_from(file: PathBuf, rate: u32, mut drain: impl FnMut(&mut Vec<f32>) + Send + 'static) -> Result<Recorder, String> {
+    /// The drain appends the waiting stereo samples and any new take boundaries.
+    pub(crate) fn start_from(
+        file: PathBuf,
+        rate: u32,
+        mut drain: impl FnMut(&mut Vec<f32>, &mut Vec<TakeStart>) + Send + 'static,
+    ) -> Result<Recorder, String> {
         if let Some(d) = file.parent() {
             std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
         }
-        let part = file.with_extension("wav.part");
-        let raw = std::fs::File::create(&part).map_err(|e| format!("{}: {e}", part.display()))?;
+        let (part, raw) = create_unique(&file.with_extension("wav.part")).map_err(|e| format!("{}: {e}", file.display()))?;
         let stop = Arc::new(AtomicBool::new(false));
         let head = Arc::new(AtomicI64::new(0));
         let rate = Arc::new(AtomicU32::new(rate));
         let (s, h, r) = (stop.clone(), head.clone(), rate.clone());
+        let raw_path = part.clone();
         let thread = std::thread::Builder::new()
             .name("audio recorder".into())
             .spawn(move || {
                 let mut w = BufWriter::new(raw);
                 let mut buf = Vec::with_capacity(1 << 16);
+                let mut starts = Vec::new();
                 let mut samples = 0u64;
                 loop {
                     let last = s.load(Ordering::Acquire);
                     buf.clear();
-                    drain(&mut buf);
+                    drain(&mut buf, &mut starts);
                     for x in &buf {
-                        w.write_all(&x.to_le_bytes()).map_err(|e| e.to_string())?;
+                        w.write_all(&x.to_le_bytes()).map_err(|e| format!("{}: {e}", raw_path.display()))?;
                     }
                     samples += buf.len() as u64;
                     if last {
@@ -351,15 +376,17 @@ impl Recorder {
                     }
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
-                let raw = w.into_inner().map_err(|e| e.to_string())?;
+                let raw = w.into_inner().map_err(|e| format!("{}: {e}", raw_path.display()))?;
                 drop(raw);
-                let frames = samples / 2;
-                let head = h.load(Ordering::Acquire);
-                let n = to_wav(&part, &file, r.load(Ordering::Acquire), head, frames).map_err(|e| e.to_string());
-                let _ = std::fs::remove_file(&part);
-                Ok((file, n?))
+                let takes = finish_takes(&raw_path, &file, r.load(Ordering::Acquire), h.load(Ordering::Acquire), samples / 2, &starts)
+                    .map_err(|e| format!("{}: {e}. Captured audio remains in {}", file.display(), raw_path.display()))?;
+                let _ = std::fs::remove_file(raw_path);
+                Ok(takes)
             })
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| {
+                let _ = std::fs::remove_file(part);
+                e.to_string()
+            })?;
         Ok(Recorder { stop, head, rate, thread: Some(thread) })
     }
 
@@ -383,23 +410,82 @@ impl Recorder {
 
     /// The WAV and its frames.
     pub fn join(mut self) -> Result<(PathBuf, u64), String> {
+        let take = self.take_results()?.into_iter().next().ok_or("nothing was recorded")?;
+        Ok((take.path, take.frames))
+    }
+
+    pub(crate) fn join_takes(mut self) -> Result<Vec<RecordedTake>, String> {
+        self.take_results()
+    }
+
+    fn take_results(&mut self) -> Result<Vec<RecordedTake>, String> {
         self.thread.take().ok_or("already joined")?.join().map_err(|_| "the recorder stopped".to_string())?
     }
 }
 
-/// Makes WAV `wav` (32-bit float stereo at `rate`) of the raw frames in `part` from frame `head` on; returns its frames.
-fn to_wav(part: &Path, wav: &Path, rate: u32, head: i64, frames: u64) -> std::io::Result<u64> {
-    let skip = head.max(0) as u64;
-    let pad = (-head).max(0) as u64;
-    let n = frames.saturating_sub(skip) + pad;
-    let mut out = BufWriter::new(std::fs::File::create(wav)?);
-    os_engine::wav::write_f32_stereo_header(&mut out, rate, n)?;
-    out.write_all(&vec![0u8; (pad * 8) as usize])?;
-    let mut r = std::fs::File::open(part)?;
-    r.seek(SeekFrom::Start(skip.min(frames) * 8))?;
-    std::io::copy(&mut r.take(frames.saturating_sub(skip) * 8), &mut out)?;
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+/// Acquire the file atomically, including when two tracks or successive recordings use the same base name.
+fn create_unique(path: &Path) -> io::Result<(PathBuf, File)> {
+    for n in 1.. {
+        let candidate = if n == 1 { path.to_path_buf() } else { suffixed(path, &format!(" ({n})")) };
+        match File::options().write(true).create_new(true).open(&candidate) {
+            Ok(file) => return Ok((candidate, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!()
+}
+
+fn suffixed(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.file_stem().unwrap_or_default().to_os_string();
+    name.push(suffix);
+    if let Some(extension) = path.extension() {
+        name.push(".");
+        name.push(extension);
+    }
+    path.with_file_name(name)
+}
+
+fn finish_takes(part: &Path, name: &Path, rate: u32, head: i64, frames: u64, starts: &[TakeStart]) -> io::Result<Vec<RecordedTake>> {
+    let initial = [TakeStart::default()];
+    let starts = if starts.is_empty() { &initial } else { starts };
+    let frames = frames as i64;
+    let mut raw = File::open(part)?;
+    let mut takes = Vec::new();
+    for (i, start) in starts.iter().enumerate() {
+        // Align both ends of each pass with the input latency. The final one only has samples up to Stop.
+        let from = (start.frame as i64).saturating_add(head).min(frames);
+        let to = starts.get(i + 1).map_or(frames, |next| (next.frame as i64).saturating_add(head).min(frames));
+        let n = to.saturating_sub(from).max(0) as u64;
+        if n == 0 && starts.len() > 1 {
+            continue;
+        }
+        let wav = if i == 0 { name.to_path_buf() } else { suffixed(name, &format!(" - Take {}", i + 1)) };
+        let (path, out) = create_unique(&wav)?;
+        if let Err(e) = write_take(&mut raw, BufWriter::new(out), rate, from, to.max(from)) {
+            let _ = std::fs::remove_file(&path);
+            return Err(e);
+        }
+        takes.push(RecordedTake { path, frames: n, tick: start.tick });
+    }
+    Ok(takes)
+}
+
+/// WAV of one frame interval. An input with negative latency compensation is padded before frame zero.
+fn write_take(raw: &mut File, mut out: impl Write, rate: u32, from: i64, to: i64) -> io::Result<()> {
+    os_engine::wav::write_f32_stereo_header(&mut out, rate, (to - from) as u64)?;
+    let pad = to.min(0) - from.min(0);
+    io::copy(&mut io::repeat(0).take(pad as u64 * 8), &mut out)?;
+    raw.seek(SeekFrom::Start(from.max(0) as u64 * 8))?;
+    io::copy(&mut raw.take((to.max(0) - from.max(0)) as u64 * 8), &mut out)?;
     out.flush()?;
-    Ok(n)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -439,15 +525,44 @@ mod tests {
         let raw: Vec<u8> = (0..8).flat_map(|i| (i as f32).to_le_bytes()).collect();
         std::fs::write(&part, raw).unwrap();
         let wav = dir.join("t.wav");
-        assert_eq!(to_wav(&part, &wav, 48000, 1, 4).unwrap(), 3);
-        let b = std::fs::read(&wav).unwrap();
+        let positive = finish_takes(&part, &wav, 48000, 1, 4, &[]).unwrap().remove(0);
+        assert_eq!(positive.frames, 3);
+        let b = std::fs::read(&positive.path).unwrap();
         let data: Vec<f32> = b[44..].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
         assert_eq!(data, [2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
-        assert_eq!(to_wav(&part, &wav, 48000, -1, 4).unwrap(), 5);
-        let b = std::fs::read(&wav).unwrap();
+        let negative = finish_takes(&part, &wav, 48000, -1, 4, &[]).unwrap().remove(0);
+        assert_eq!(negative.frames, 5);
+        assert_ne!(positive.path, negative.path, "a second take keeps the first file");
+        assert_eq!(std::fs::metadata(positive.path).unwrap().len(), 44 + 3 * 8);
+        let b = std::fs::read(&negative.path).unwrap();
         assert_eq!(b.len(), 44 + 5 * 8);
         assert_eq!(&b[44..52], &[0u8; 8]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn splits_the_wave_at_loop_boundaries_with_input_latency() {
+        let dir = tempfile_for_recording("loop");
+        let part = dir.join("take.raw");
+        let raw: Vec<u8> = (0..16).flat_map(|i| (i as f32).to_le_bytes()).collect();
+        std::fs::write(&part, raw).unwrap();
+        let starts = [
+            TakeStart { frame: 0, tick: Some(20) },
+            TakeStart { frame: 4, tick: Some(16) },
+        ];
+        let takes = finish_takes(&part, &dir.join("take.wav"), 48000, 1, 8, &starts).unwrap();
+        assert_eq!(takes.iter().map(|t| (t.frames, t.tick)).collect::<Vec<_>>(), [(4, Some(20)), (3, Some(16))]);
+        for (take, samples) in takes.iter().zip([2..10, 10..16]) {
+            let bytes = std::fs::read(&take.path).unwrap();
+            assert_eq!(&bytes[44..], &raw[samples.start * 4..samples.end * 4]);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn tempfile_for_recording(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("lemon_capture_{name}_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
     }
 
     /// A real input device takes in (needs one: `cargo test -- --ignored`).

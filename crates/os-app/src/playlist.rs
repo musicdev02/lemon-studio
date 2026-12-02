@@ -1,5 +1,6 @@
 // Copyright (C) 2026 ItsAlphaNeon
 // Copyright (C) 2026 thacer13
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -440,6 +441,7 @@ pub enum Cmd {
     /// A marker's action: its kind (`TimeMarker::PLAIN` …); Time signature asks for the signature first.
     MarkerAction(usize, u8),
     ClipMute(usize),
+    ClipRecordingTake(os_model::RecordingTake),
     ClipDelete(usize),
     ClipUnique(usize),
     /// An audio clip as heard (trims, fades, gain, the channel's settings) rendered to a new sample, which it then plays.
@@ -4294,12 +4296,19 @@ pub fn run(app: &mut App, cmd: Cmd) -> Option<String> {
             None
         }
         Cmd::ClipMute(i) => {
+            if let Some(take) = clips(&s.session).get(i).filter(|c| c.muted).and_then(|c| c.recording) {
+                crate::track_rec::activate_take(&mut s.session, take);
+                return None;
+            }
             arr_edit(s, ARRANGER_EDIT, |s| {
                 if let Some(c) = arr_mut(&mut s.session).clips.get_mut(i) {
                     c.muted = !c.muted;
                 }
             });
             None
+        }
+        Cmd::ClipRecordingTake(take) => {
+            crate::track_rec::activate_take(&mut s.session, take).then(|| format!("Playing recording take {}", take.lane))
         }
         Cmd::ClipDelete(i) => {
             arr_edit(s, ARRANGER_EDIT, |s| delete(s, vec![i]));
@@ -5282,6 +5291,19 @@ pub fn clip_menu(s: &crate::session::Session, i: usize, x: f32, y: f32) -> Popup
             items.push(PItem::new("Make unique", Cmd::ClipUnique(i)));
         }
         PickKind::Audio => {
+            if let Some(recording) = c.recording {
+                let mut lanes = std::collections::BTreeMap::new();
+                for clip in clips(s) {
+                    if let Some(take) = clip.recording.filter(|take| take.group == recording.group) {
+                        *lanes.entry(take.lane).or_insert(false) |= !clip.muted;
+                    }
+                }
+                let choices = lanes.into_iter().map(|(lane, active)| {
+                    let take = os_model::RecordingTake { group: recording.group, lane };
+                    PItem::new(format!("Take {lane}"), Cmd::ClipRecordingTake(take)).mark(Mark::Radio(active))
+                }).collect();
+                items.push(PItem::sub("Recording takes", choices));
+            }
             items.push(PItem::new("Make unique", Cmd::ClipUnique(i)));
             items.push(PItem::new("Make unique as sample", Cmd::ClipUniqueSample(i)));
         }

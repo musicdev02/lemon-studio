@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -13,10 +14,13 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
 
-use crate::session::{Session, View};
-use crate::capture::{Recorder, Ring};
+use crate::capture::{Recorder, Ring, TakeStart};
+use crate::edit::playlist::{self, Brush, TRACKS};
 use crate::record::Opt;
+use crate::session::{Session, View};
 
 /// About 20 s of stereo at 48 kHz per track: its writer drains it every few milliseconds.
 const RING: usize = 1 << 21;
@@ -24,27 +28,66 @@ const RING: usize = 1 << 21;
 /// The rings the playback's armed tracks push into: one per track armed when the take started.
 pub struct Takes {
     on: AtomicBool,
+    looping: bool,
     tracks: Vec<TrackRing>,
 }
 
 struct TrackRing {
     track: usize,
     ring: Ring,
-    /// The song tick its first frames were mixed on (`u64::MAX`: none yet).
-    first: AtomicU64,
+    starts: Ring<TakeStart>,
+    /// The last tick accepted by the tap (`u64::MAX`: none yet).
+    last_tick: AtomicU64,
+    /// A producer in flight when Stop closes the tap.
+    writing: AtomicBool,
     /// Frames the ring had no room for.
     dropped: AtomicU64,
 }
 
+pub(crate) struct Placement {
+    pub path: PathBuf,
+    pub frames: u64,
+    pub position: u32,
+}
+
+impl TrackRing {
+    fn new(track: usize, capacity: usize) -> Self {
+        Self {
+            track,
+            ring: Ring::new(capacity),
+            starts: Ring::new(1024),
+            last_tick: AtomicU64::new(u64::MAX),
+            writing: AtomicBool::new(false),
+            dropped: AtomicU64::new(0),
+        }
+    }
+
+    fn push(&self, tick: u64, frames: &[f32], looping: bool) {
+        let last = self.last_tick.load(Ordering::Relaxed);
+        if last == u64::MAX || (looping && tick <= last) {
+            let start = TakeStart { frame: (self.ring.written() / 2) as u64, tick: Some(tick) };
+            if self.starts.push_with(1, |_| start) == 0 {
+                self.dropped.fetch_add((frames.len() / 2) as u64, Ordering::Relaxed);
+                return;
+            }
+        }
+        self.last_tick.store(tick, Ordering::Relaxed);
+        let went = self.ring.push_with(frames.len(), |k| frames[k]);
+        self.dropped.fetch_add(((frames.len() - went) / 2) as u64, Ordering::Relaxed);
+    }
+}
+
 impl os_engine::RecordTap for Takes {
     fn push(&self, track: usize, tick: u64, frames: &[f32]) {
-        if !self.on.load(Ordering::Acquire) {
+        if frames.is_empty() || !self.on.load(Ordering::Acquire) {
             return;
         }
         let Some(r) = self.tracks.iter().find(|r| r.track == track) else { return };
-        let _ = r.first.compare_exchange(u64::MAX, tick, Ordering::AcqRel, Ordering::Relaxed);
-        let went = r.ring.push_with(frames.len(), |k| frames[k]);
-        r.dropped.fetch_add(((frames.len() - went) / 2) as u64, Ordering::Relaxed);
+        r.writing.store(true, Ordering::SeqCst);
+        if self.on.load(Ordering::SeqCst) {
+            r.push(tick, frames, self.looping);
+        }
+        r.writing.store(false, Ordering::SeqCst);
     }
 }
 
@@ -100,8 +143,8 @@ fn begin(s: &mut Session, pos: u32) {
     let dir = folder(s);
     let now = chrono::Local::now().naive_local();
     let project = crate::backup::project_name(s.path.as_deref());
-    let tracks = armed.iter().map(|&t| TrackRing { track: usize::from(t), ring: Ring::new(RING), first: AtomicU64::new(u64::MAX), dropped: AtomicU64::new(0) }).collect();
-    let takes = Arc::new(Takes { on: AtomicBool::new(true), tracks });
+    let tracks = armed.iter().map(|&t| TrackRing::new(usize::from(t), RING)).collect();
+    let takes = Arc::new(Takes { on: AtomicBool::new(true), looping: Opt::Loop.on(&s.settings), tracks });
     let mut names: Vec<String> = Vec::new();
     for &t in &armed {
         // Two tracks of one name get files of their own.
@@ -111,7 +154,16 @@ fn begin(s: &mut Session, pos: u32) {
     let mut recs = Vec::new();
     for (i, (&t, name)) in armed.iter().zip(&names).enumerate() {
         let takes = takes.clone();
-        match Recorder::start_from(dir.join(file_name(&project, now, name)), rate, move |out| takes.tracks[i].ring.pop_into(out)) {
+        match Recorder::start_from(dir.join(file_name(&project, now, name)), rate, move |out, starts| {
+            let ring = &takes.tracks[i];
+            if !takes.on.load(Ordering::SeqCst) {
+                while ring.writing.load(Ordering::SeqCst) {
+                    std::thread::yield_now();
+                }
+            }
+            ring.ring.pop_into(out);
+            ring.starts.pop_into(starts);
+        }) {
             Ok(w) => recs.push((t, Some(w))),
             Err(e) => {
                 s.touched.views.push(View::Message(format!("Disk recording: {e}")));
@@ -132,7 +184,7 @@ fn end(s: &mut Session) {
     let p = &s.project;
     let tempo = p.tick_tempo(s.tempo().max(1.0));
     let Some(r) = s.track_rec.as_mut() else { return };
-    r.takes.on.store(false, Ordering::Release);
+    r.takes.on.store(false, Ordering::SeqCst);
     let tick = os_engine::laws::tick_to_frame(1.0, p.ppq.max(1), tempo, r.rate).max(1);
     let delay = s.transport.input_delay(tick) as i64;
     for (t, w) in &r.recs {
@@ -152,55 +204,124 @@ fn end(s: &mut Session) {
 fn place(s: &mut Session, brush: Option<crate::edit::playlist::Brush>) {
     let Some(r) = s.track_rec.take() else { return };
     let auto = s.settings.check(&crate::prefs::AUTO_AUDIO_CLIPS);
-    let mut made: Vec<(u16, std::path::PathBuf, u64, u32)> = Vec::new();
+    let mut made = BTreeMap::<u16, Vec<Placement>>::new();
     let mut errors = Vec::new();
     let mut lost = 0;
     for (i, (t, w)) in r.recs.into_iter().enumerate() {
         let Some(w) = w else { continue };
         let ring = &r.takes.tracks[i];
         lost += ring.dropped.load(Ordering::Relaxed);
-        match w.join() {
-            // Under a millisecond is nothing.
-            Ok((path, frames)) if frames * 1000 < u64::from(r.rate) => {
-                let _ = std::fs::remove_file(path);
-            }
-            Ok((path, frames)) => {
-                let first = ring.first.load(Ordering::Acquire);
-                let at = r.song_pos.unwrap_or(u32::try_from(first).unwrap_or(0));
-                made.push((t, path, frames, at));
+        match w.join_takes() {
+            Ok(takes) => {
+                for take in takes {
+                    // Under a millisecond is nothing.
+                    if take.frames * 1000 < u64::from(r.rate) {
+                        let _ = std::fs::remove_file(take.path);
+                    } else {
+                        let position = r.song_pos.or_else(|| take.tick.and_then(|tick| u32::try_from(tick).ok())).unwrap_or(0);
+                        made.entry(t).or_default().push(Placement { path: take.path, frames: take.frames, position });
+                    }
+                }
             }
             Err(e) => errors.push(e),
         }
     }
-    let mut msg = match (made.len(), auto) {
+    let files = made.values().map(Vec::len).sum::<usize>();
+    let mut msg = match (files, auto) {
         (0, _) => errors.first().map_or_else(|| "Nothing was recorded".to_string(), |e| format!("Disk recording: {e}")),
-        (_, false) => format!("Recorded {} file(s) into the Recorded folder", made.len()),
+        (_, false) => format!("Recorded {files} file(s) into the Recorded folder"),
         (_, true) => {
-            crate::edit::playlist::snapshot_as(s, crate::one_click::RECORDED);
-            let p = &s.project;
-            let tempo = p.tick_tempo(s.tempo().max(1.0));
-            let ppq = f64::from(p.ppq.max(1));
-            let mut placed = 0;
-            for (t, path, frames, at) in &made {
-                let len = (*frames as f64 / f64::from(r.rate) * tempo / 60.0 * ppq).ceil() as u32;
-                // Into the mixer track's audio track when it has one free over the take (spec: ui/playlist.md §6c).
-                let track = crate::track_links::record_track(s, *t, *at, at + len.max(1));
-                if crate::edit::playlist::add_audio_clip_on(s, &path.to_string_lossy(), track, *at, Some(*t), brush).is_some() {
-                    placed += 1;
-                }
-            }
-            s.dirty = true;
-            match (placed, made.first()) {
-                (1, Some((_, path, ..))) => format!("Recorded {}", path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()),
-                (n, _) => format!("Recorded {n} mixer tracks"),
+            let placed = place_recording(s, made.iter().map(|(&m, takes)| (Some(m), takes.as_slice())), r.rate, brush);
+            if placed < files {
+                format!("Placed {placed} of {files} takes. All recorded files are in the Recorded folder")
+            } else if files == 1 {
+                let path = made.values().next().unwrap()[0].path.as_path();
+                format!("Recorded {}", path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default())
+            } else {
+                format!("Recorded {placed} takes")
             }
         }
     };
     if lost > 0 {
         msg = format!("{msg} ({lost} frames were lost: the disk was too slow)");
     }
+    if files > 0 && let Some(error) = errors.first() {
+        msg.push_str(&format!(". Disk recording: {error}"));
+    }
     s.touched.views.push(View::Message(msg));
     s.touched.repaint = true;
+}
+
+/// Place one recording per mixer input, with a distinct row for each pass, as one undo step.
+pub(crate) fn place_recording<'a>(
+    s: &mut Session,
+    recordings: impl IntoIterator<Item = (Option<u16>, &'a [Placement])>,
+    rate: u32,
+    brush: Option<Brush>,
+) -> usize {
+    use crate::control::command::{Region, Taken};
+    let before = Taken::of(s, Region::Project).unwrap();
+    let mut used_groups: HashSet<_> = s.project.arrangements.iter().flat_map(|a| &a.clips).filter_map(|c| c.recording.map(|t| t.group)).collect();
+    let ticks_per_frame = s.project.tick_tempo(s.tempo().max(1.0)) / 60.0 * f64::from(s.project.ppq.max(1)) / f64::from(rate.max(1));
+    let mut placed = 0;
+    for (mixer, takes) in recordings {
+        let mut clips = Vec::new();
+        let mut next_row = None;
+        for take in takes {
+            let length = (take.frames as f64 * ticks_per_frame).ceil().max(1.0) as u32;
+            let end = take.position.saturating_add(length);
+            let preferred = next_row.unwrap_or_else(|| match mixer {
+                Some(m) => crate::track_links::record_track(s, m, take.position, end),
+                None => playlist::free_track(s, 0, take.position, end),
+            });
+            let Some(row) = (preferred..TRACKS).chain(0..preferred).find(|&row| {
+                let link = crate::track_links::link(s, row);
+                let unlocked = playlist::track_info(s, row).is_none_or(|t| t.clip_lock.is_none());
+                let free = !playlist::clips(s).iter().any(|c| c.track == row && c.position < end && c.end() > take.position);
+                (link.is_none() || (mixer.is_some() && mixer == link.audio_mixer())) && unlocked && free
+            }) else { continue };
+            if let Some(index) = playlist::add_audio_clip_on(s, &take.path.to_string_lossy(), row, take.position, mixer, brush) {
+                clips.push((index, take.frames));
+                next_row = Some((row + 1) % TRACKS);
+            }
+        }
+        if clips.len() > 1 {
+            // Choose a complete pass over a short pass at the beginning or at Stop. The last wins ties.
+            let active = clips.iter().max_by_key(|(_, frames)| *frames).unwrap().0;
+            let group = (1..).find(|g| used_groups.insert(*g)).unwrap();
+            let arrangement = playlist::arr_mut(s);
+            for (lane, &(i, _)) in clips.iter().enumerate() {
+                arrangement.clips[i].recording = Some(os_model::RecordingTake { group, lane: lane as u32 + 1 });
+                arrangement.clips[i].muted = i != active;
+            }
+        }
+        placed += clips.len();
+    }
+    if placed > 0 {
+        crate::control::settle_in(s);
+        s.touched.clips = true;
+        let undo = crate::control::Command::Put(Box::new(before));
+        crate::history::record(s, crate::one_click::RECORDED, crate::history::Snap::Commands(vec![undo]));
+    }
+    placed
+}
+
+/// Activate a take lane and silence all alternate passes in its recording.
+pub fn activate_take(s: &mut Session, take: os_model::RecordingTake) -> bool {
+    let in_group = |c: &os_model::Clip| c.recording.is_some_and(|t| t.group == take.group);
+    let muted = |c: &os_model::Clip| c.recording != Some(take);
+    let clips = playlist::clips(s);
+    if !clips.iter().any(|c| c.recording == Some(take)) || !clips.iter().any(|c| in_group(c) && c.muted != muted(c)) {
+        return false;
+    }
+    playlist::snapshot_as(s, "Choose recording take");
+    for clip in playlist::arr_mut(s).clips.iter_mut().filter(|c| in_group(c)) {
+        clip.muted = muted(clip);
+    }
+    s.touched.clips = true;
+    s.touched.repaint = true;
+    s.dirty = true;
+    true
 }
 
 #[cfg(test)]
@@ -218,8 +339,8 @@ mod tests {
     /// The tap: only its tracks, only while on, the first tick kept, what has no room counted.
     #[test]
     fn the_tap_fills_each_tracks_ring() {
-        let tr = |t| TrackRing { track: t, ring: Ring::new(8), first: AtomicU64::new(u64::MAX), dropped: AtomicU64::new(0) };
-        let takes = Takes { on: AtomicBool::new(true), tracks: vec![tr(1), tr(3)] };
+        let tr = |t| TrackRing::new(t, 8);
+        let takes = Takes { on: AtomicBool::new(true), looping: false, tracks: vec![tr(1), tr(3)] };
         takes.push(3, 40, &[0.5, 0.25]);
         takes.push(1, 41, &[0.1, 0.2, 0.3, 0.4]);
         takes.push(2, 41, &[1.0, 1.0]);
@@ -230,11 +351,25 @@ mod tests {
         out.clear();
         takes.tracks[1].ring.pop_into(&mut out);
         assert_eq!(out.len(), 8, "the ring holds 8");
-        assert_eq!((takes.tracks[1].first.load(Ordering::Relaxed), takes.tracks[1].dropped.load(Ordering::Relaxed)), (40, 1));
+        let mut starts = Vec::new();
+        takes.tracks[1].starts.pop_into(&mut starts);
+        assert_eq!((starts[0].tick, takes.tracks[1].dropped.load(Ordering::Relaxed)), (Some(40), 1));
         takes.on.store(false, Ordering::Release);
         takes.push(1, 50, &[0.5, 0.5]);
         out.clear();
         takes.tracks[0].ring.pop_into(&mut out);
         assert!(out.is_empty(), "off: nothing taken");
+    }
+
+    #[test]
+    fn a_loop_boundary_is_stamped_at_the_first_frame_of_the_next_pass() {
+        let takes = Takes { on: AtomicBool::new(true), looping: true, tracks: vec![TrackRing::new(1, 32)] };
+        takes.push(1, 64, &[0.1; 4]);
+        takes.push(1, 65, &[0.2; 6]);
+        takes.push(1, 64, &[0.3; 8]);
+        let mut starts = Vec::new();
+        takes.tracks[0].starts.pop_into(&mut starts);
+        let locations: Vec<_> = starts.iter().map(|start| (start.frame, start.tick)).collect();
+        assert_eq!(locations, [(0, Some(64)), (5, Some(64))]);
     }
 }
