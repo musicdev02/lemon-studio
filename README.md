@@ -134,7 +134,7 @@ These `codex-dex` previews are for manual installation. Downloading a build requ
 
 | Platform | Download |
 |---|---|
-| Windows x64 | [Build status](https://github.com/tomasedisonn80/LM-STUDIO/actions/runs/46918825369) |
+| Windows x64 | [Download ZIP](https://github.com/tomasedisonn80/LM-STUDIO/actions/runs/46918825369/artifacts/15627857817) |
 | macOS Apple silicon | [Build status](https://github.com/tomasedisonn80/LM-STUDIO/actions/runs/46918825369) |
 | Linux x64 | [Download ZIP](https://github.com/tomasedisonn80/LM-STUDIO/actions/runs/46918825369/artifacts/15628425285) |
 
