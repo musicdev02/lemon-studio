@@ -1107,11 +1107,12 @@ pub fn paste(s: &mut State, clip: &[Note], at: u32) {
     let Some(ch) = channel(s) else { return };
     let Some(first) = clip.iter().map(|n| n.position).min() else { return };
     snapshot(&mut s.session);
+    let copies: Vec<_> = clip.iter().map(|n| Note {
+        position: n.position - first + at, channel: ch, id: s.session.control.fresh_note(), ..*n
+    }).collect();
     let p = pattern_mut(&mut s.session);
     let start = p.notes.len();
-    for n in clip {
-        p.notes.push(Note { position: n.position - first + at, channel: ch, ..*n });
-    }
+    p.notes.extend(copies);
     let end = p.notes.len();
     s.piano.select(s.pattern(), ch, (start..end).collect());
     finish_edit(s);

@@ -145,6 +145,10 @@ impl App {
         s.piano.clear_note_click();
         crate::history::rename(&mut s.session, "Piano roll clone note");
         let selected = !s.piano.selection(s.pattern(), Some(ch)).is_empty();
+        let first = piano::notes(&s.session).len();
+        let copies: Vec<(usize, Note)> = orig.iter().enumerate().map(|(k, &(_, o))| {
+            (first + k, Note { id: s.session.control.fresh_note(), ..o })
+        }).collect();
         let p = piano::pattern_mut(&mut s.session);
         for &(i, o) in &orig {
             if let Some(n) = p.notes.get_mut(i) {
@@ -152,9 +156,7 @@ impl App {
                 n.key = o.key;
             }
         }
-        let first = p.notes.len();
-        p.notes.extend(orig.iter().map(|&(_, o)| o));
-        let copies: Vec<(usize, Note)> = orig.iter().enumerate().map(|(k, &(_, o))| (first + k, o)).collect();
+        p.notes.extend(copies.iter().map(|&(_, n)| n));
         if selected {
             s.piano.select(s.pattern(), ch, (first..first + copies.len()).collect());
         }

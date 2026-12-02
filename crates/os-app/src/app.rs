@@ -21964,6 +21964,96 @@ mod tests {
     /// Ctrl+B with a time selection (spec: ui/piano-roll.md §9, §10): the copies move by the range's length, keeping
     /// the space before the notes, and the range moves on over them; without one, right after the notes' end.
     #[test]
+    fn piano_note_copies_get_fresh_ids_without_replacing_the_originals() {
+        use crate::keys::Key;
+        use crate::playlist::Snap;
+        use crate::snap::EditorSnap;
+        use os_engine::{PlayMode, scheduled_notes};
+        use os_model::{Clip, ClipSource};
+
+        let (mut app, mut canvas) = piano_with_note(64);
+        let pattern = app.state.pattern();
+        let ch = piano::channel(&app.state).unwrap();
+        let ghost = app.state.session.project.channels.iter().find(|c| c.index != ch).unwrap().index;
+        let first = Note { key: 60, length: 72, velocity: 87, release: 41, pan: 49, fine_pitch: 123, mod_x: 84, mod_y: 190,
+            group: 9, unk14: 4, ..Note::step(ch, 144) };
+        let second = Note { key: 64, position: 216, length: 0, velocity: 91, ..first };
+        let other = Note { channel: ghost, position: 180, key: 67, length: 22, ..first };
+        piano::pattern_mut(&mut app.state.session).notes = vec![first, other, second];
+        crate::edit::playlist::arr_mut(&mut app.state.session).clips = vec![Clip::new(500, 384, 0, ClipSource::Pattern(pattern))];
+        app.state.piano.snap = EditorSnap::Grid(Snap::None);
+        app.mark_saved();
+        let rows = |app: &App| app.state.session.project.pattern(pattern).unwrap().notes.iter().map(|n| (*n, n.id.0)).collect::<Vec<_>>();
+        let schedule = |app: &App| scheduled_notes(&app.state.session.project, PlayMode::Song);
+        let original = rows(&app);
+        let original_audio = schedule(&app);
+        let history = app.state.session.history.done;
+        frame(&mut app, &mut canvas, None);
+        let g = app.piano_geom().unwrap();
+        let ruler = hit_rect(&app, &Action::PianoRuler);
+        app.mouse_move(g.x_of(144.0), ruler.cy());
+        app.mouse_down_right();
+        app.mouse_move(g.x_of(288.0), ruler.cy());
+        app.mouse_up();
+        assert_eq!(app.state.piano.selection(pattern, Some(ch)), [0, 2]);
+        app.key(&Key::Character("c".into()), true, false);
+        let x = g.x_of(24.0);
+        click(&mut app, &mut canvas, Rect::new(x - 1.0, ruler.cy() - 1.0, 2.0, 2.0));
+        app.key(&Key::Character("v".into()), true, false);
+        crate::control_ui::settle_ids(&mut app.state);
+        let pasted = rows(&app);
+        assert_eq!(pasted[2..], original, "earlier pasted notes cannot take the originals' IDs");
+        assert_eq!((pasted[0].0, pasted[1].0), (Note { position: 24, ..first }, Note { position: 96, ..second }));
+        assert_eq!(app.state.session.history.done, history + 1);
+        let pasted_audio = schedule(&app);
+
+        app.key(&Key::Character("b".into()), true, false);
+        let duplicated = rows(&app);
+        let ids = duplicated.iter().map(|n| n.1).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(ids.len(), duplicated.len(), "copy IDs are unique before the next App frame");
+        assert!(!ids.contains(&0));
+        assert_eq!((duplicated[2].0, duplicated[5].0), (Note { position: 120, ..first }, Note { position: 192, ..second }));
+        assert_eq!([duplicated[0], duplicated[1], duplicated[3], duplicated[4], duplicated[6]], pasted.as_slice());
+        assert_eq!(app.state.session.history.done, history + 2);
+        let audio = schedule(&app);
+        assert_eq!(audio, [
+            (524, 72, usize::from(ch), 60, 87), (596, 24, usize::from(ch), 64, 91),
+            (620, 72, usize::from(ch), 60, 87), (644, 72, usize::from(ch), 60, 87),
+            (680, 22, usize::from(ghost), 67, 87), (692, 24, usize::from(ch), 64, 91), (716, 24, usize::from(ch), 64, 91),
+        ]);
+        let path = std::env::temp_dir().join(format!("lemon-piano-copy-ids-{}.lemon", std::process::id()));
+        app.save_to(path.clone());
+        let mut reopened = App::new(None);
+        crate::project_io::open_headless(&mut reopened.state.session, &path).unwrap();
+        assert_eq!((rows(&reopened), schedule(&reopened)), (duplicated, audio));
+        std::fs::remove_file(path).unwrap();
+        app.undo_key(false);
+        assert_eq!((rows(&app), schedule(&app), app.state.session.history.done), (pasted, pasted_audio, history + 1));
+        app.undo_key(false);
+        assert_eq!((rows(&app), schedule(&app), app.state.session.history.done), (original.clone(), original_audio.clone(), history));
+
+        app.state.piano.clear_selection();
+        frame(&mut app, &mut canvas, None);
+        let g = app.piano_geom().unwrap();
+        let r = g.note_rect(&first).unwrap();
+        app.shift = true;
+        app.mouse_move(r.cx(), r.cy());
+        app.mouse_down();
+        app.mouse_move(r.cx() - 96.0 * g.ppt, r.cy());
+        app.mouse_up();
+        app.shift = false;
+        crate::control_ui::settle_ids(&mut app.state);
+        let dragged = rows(&app);
+        assert_eq!(dragged[1..], original);
+        assert_eq!(dragged[0].0, Note { position: 48, ..first });
+        assert!(!original.iter().any(|n| n.1 == dragged[0].1));
+        assert_eq!(app.state.session.history.done, history + 1);
+        assert!(schedule(&app).contains(&(548, 72, usize::from(ch), 60, 87)));
+        app.undo_key(false);
+        assert_eq!((rows(&app), schedule(&app)), (original, original_audio));
+    }
+
+    #[test]
     fn piano_duplicate_follows_the_time_selection() {
         let mut app = App::new(None);
         app.state.session.project = crate::locked::Locked::new(test_project());
