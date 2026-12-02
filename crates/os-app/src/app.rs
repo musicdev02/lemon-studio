@@ -1422,6 +1422,20 @@ pub(crate) enum ProjectOrigin {
     Backup(Option<PathBuf>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScrubSource {
+    Note(u32),
+    Unassigned(u16, usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PianoAudition {
+    row: usize,
+    key: u16,
+    velocity: u8,
+    source: Option<ScrubSource>,
+}
+
 pub struct App {
     pub state: State,
     pub(crate) piano_script: Option<crate::piano_script::Pending>,
@@ -1477,8 +1491,8 @@ pub struct App {
 
     /// The piano-roll key held with the mouse, sounding as a live note until released: (rack row, key, velocity).
     mouse_note: Option<(usize, u16, u8)>,
-    /// The notes the Playback tool's line holds sounding: (rack row, key, velocity).
-    scrub_notes: Vec<(usize, u16, u8)>,
+    /// Notes held by the Playback tool or a chord stamp until the pointer leaves or is released.
+    scrub_notes: Vec<PianoAudition>,
     /// When the mixer's cables were last stepped (`None` while they are still).
     cables_at: Option<std::time::Instant>,
     /// Velocity of the next key the mouse sounds (a keyboard click sets it from the click's x; back to the default
@@ -7806,36 +7820,42 @@ impl App {
     fn scrub(&mut self, from: f32, to: f32) {
         let Some(ch) = piano::channel(&self.state) else { return };
         let channels = &self.state.session.project.channels;
-        let want: Vec<(usize, u16, u8)> = piano::scrub_keys(&self.state.session, ch, self.state.piano.ghosts, from, to)
+        let pattern = self.state.pattern();
+        let want = piano::scrub_notes(&self.state.session, ch, self.state.piano.ghosts, from, to)
             .into_iter()
-            .filter_map(|(c, k, v)| Some((channels.iter().position(|x| x.index == c)?, k, v)))
+            .filter_map(|(index, n)| Some(PianoAudition {
+                row: channels.iter().position(|x| x.index == n.channel)?,
+                key: n.key,
+                velocity: n.velocity,
+                source: Some(if n.id.is_none() { ScrubSource::Unassigned(pattern, index) } else { ScrubSource::Note(n.id.0) }),
+            }))
             .collect();
         self.preview_piano_notes(want);
     }
 
-    fn preview_piano_notes(&mut self, want: Vec<(usize, u16, u8)>) {
+    fn preview_piano_notes(&mut self, want: Vec<PianoAudition>) {
         let transport = &self.state.session.transport;
-        self.scrub_notes.retain(|&(r, k, _)| {
-            let keep = want.iter().any(|&(wr, wk, _)| (wr, wk) == (r, k));
+        self.scrub_notes.retain(|held| {
+            let keep = want.contains(held);
             if !keep {
-                transport.note_off(r, k);
+                transport.note_off(held.row, held.key);
             }
             keep
         });
-        let new: Vec<(usize, u16, u8)> = want.into_iter().filter(|&(r, k, _)| !self.scrub_notes.iter().any(|n| (n.0, n.1) == (r, k))).collect();
+        let new: Vec<_> = want.into_iter().filter(|n| !self.scrub_notes.contains(n)).collect();
         if !new.is_empty() {
             self.sync_live();
         }
-        for (row, k, velocity) in new {
-            self.state.session.live(crate::session::Live::NoteOn { row, key: k, velocity, midi: 0 });
-            self.scrub_notes.push((row, k, velocity));
+        for n in new {
+            self.state.session.live(crate::session::Live::NoteOn { row: n.row, key: n.key, velocity: n.velocity, midi: 0 });
+            self.scrub_notes.push(n);
         }
     }
 
     /// The Playback tool's notes stop with the button.
     fn scrub_release(&mut self) {
-        for (row, key, _) in std::mem::take(&mut self.scrub_notes) {
-            self.state.session.live(crate::session::Live::NoteOff { row, key });
+        for n in std::mem::take(&mut self.scrub_notes) {
+            self.state.session.live(crate::session::Live::NoteOff { row: n.row, key: n.key });
         }
     }
 
@@ -9127,7 +9147,9 @@ impl App {
                 let added = piano::stamp_notes(s, ch, tick, key);
                 let row = s.selected_channel;
                 if !added.is_empty() && self.audition() {
-                    self.preview_piano_notes(added.iter().filter(|n| piano::auditionable(n)).map(|n| (row, n.key, n.velocity)).collect());
+                    self.preview_piano_notes(added.iter().filter(|n| piano::auditionable(n)).map(|n| PianoAudition {
+                        row, key: n.key, velocity: n.velocity, source: None,
+                    }).collect());
                 }
                 self.damage_piano();
             }
@@ -17738,7 +17760,7 @@ mod tests {
         // G-sharp snaps to G in C major. The G-major shape fits one octave down, still at the compound beat.
         let keys = [115, 117, 119, 120, 122, 124, 126];
         let row = app.state.selected_channel;
-        assert_eq!(app.scrub_notes, keys.map(|key| (row, key, 88)));
+        assert_eq!(scrub_levels(&app), keys.map(|key| (row, key, 88)));
         app.mouse_up();
         assert!(app.scrub_notes.is_empty());
         app.mark_saved();
@@ -19610,7 +19632,7 @@ mod tests {
         assert!(app.scrub_notes.is_empty(), "a standalone slide marker has no attack while scrubbing");
         app.mouse_up();
         press(&mut app, &voice);
-        assert_eq!(app.scrub_notes, [(row, voice.key, voice.velocity)]);
+        assert_eq!(scrub_levels(&app), [(row, voice.key, voice.velocity)]);
         app.mouse_up();
         assert!(app.scrub_notes.is_empty());
 
@@ -19678,7 +19700,7 @@ mod tests {
         let r = app.piano_geom().unwrap().note_rect(&n).unwrap();
         app.mouse_move(r.cx(), r.cy());
         app.mouse_down();
-        let mut held: Vec<(u16, u8)> = app.scrub_notes.iter().map(|&(_, k, v)| (k, v)).collect();
+        let mut held: Vec<(u16, u8)> = app.scrub_notes.iter().map(|n| (n.key, n.velocity)).collect();
         held.sort_unstable();
         assert_eq!(held, [(n.key, 37), (other.key, 90)], "the whole chord sounds, each at its velocity");
         app.mouse_move(r.cx(), r.cy() - 100.0);
@@ -19689,6 +19711,84 @@ mod tests {
         assert_eq!(app.scrub_notes.len(), 2, "back on them");
         app.mouse_up();
         assert!(app.scrub_notes.is_empty(), "they stop with the button");
+    }
+
+    fn scrub_levels(app: &App) -> Vec<(usize, u16, u8)> {
+        app.scrub_notes.iter().map(|n| (n.row, n.key, n.velocity)).collect()
+    }
+
+    #[test]
+    fn piano_playback_tool_rearticulates_on_same_key_source_changes() {
+        use crate::device::sim;
+        use crate::keys::Key;
+        use std::time::{Duration, Instant};
+
+        struct RestoreDevice(Option<sim::Config>);
+        impl Drop for RestoreDevice {
+            fn drop(&mut self) {
+                sim::set(self.0);
+            }
+        }
+        let _restore = RestoreDevice(sim::config());
+        sim::set(Some(sim::STANDARD));
+        let (mut app, mut canvas) = piano_with_note(64);
+        let row = app.state.selected_channel;
+        let ch = piano::channel(&app.state).unwrap();
+        let path = std::env::temp_dir().join(format!("lemon-piano-scrub-{}.wav", std::process::id()));
+        let wave = vec![0.4; 48000 * 2 * 3];
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&path).unwrap(), 48000, &wave).unwrap();
+        app.state.session.project.get_mut().channels[row].sample_path = Some(path.to_string_lossy().into_owned());
+        let note = |position, length, velocity| Note { key: 60, length, velocity, ..Note::step(ch, position) };
+        piano::pattern_mut(&mut app.state.session).notes = vec![note(24, 96, 32), note(120, 96, 100), note(192, 96, 100)];
+        app.mark_saved();
+        let notes = |app: &App| piano::notes(&app.state.session).iter().map(|n| (*n, n.id.0)).collect::<Vec<_>>();
+        let before = notes(&app);
+        let history = app.state.session.history.done;
+        app.key(&Key::Character("y".into()), false, false);
+        frame(&mut app, &mut canvas, None);
+        let geom = app.piano_geom().unwrap();
+        let y = geom.note_rect(&before[0].0).unwrap().cy();
+        let heard = |app: &App| {
+            let transport = &app.state.session.transport;
+            let mut pcm = [0.0f32; 512];
+            let start = transport.tap(&mut pcm);
+            let until = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < until {
+                if transport.tap(&mut pcm).saturating_sub(start) >= 12_000 {
+                    return pcm.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("no rendered audio from the Playback tool");
+        };
+        let current = |app: &App, i: usize| {
+            assert_eq!(app.scrub_notes.len(), 1);
+            assert_eq!(app.scrub_notes[0].source, Some(ScrubSource::Note(before[i].1)));
+        };
+        app.state.session.live_synced = false;
+        app.mouse_move(geom.x_of(48.0), y);
+        app.mouse_down();
+        current(&app, 0);
+        let quiet = heard(&app);
+        assert!(quiet > 0.01, "the first note renders audio: {quiet}");
+        app.mouse_move(geom.x_of(144.0), y);
+        current(&app, 1);
+        let loud = heard(&app);
+        assert!(loud > 1.8 * quiet, "the next note's velocity must render: {quiet} → {loud}");
+        app.mouse_move(geom.x_of(204.0), y);
+        current(&app, 1);
+        app.mouse_move(geom.x_of(240.0), y);
+        current(&app, 2);
+        app.mouse_move(geom.x_of(48.0), y);
+        current(&app, 0);
+        let back = heard(&app);
+        assert!((back - quiet).abs() < quiet * 0.05, "a fast backward jump uses the note under the line: {quiet} → {back}");
+        app.mouse_up();
+        assert!(app.scrub_notes.is_empty());
+        assert_eq!(notes(&app), before);
+        assert_eq!(app.state.session.history.done, history);
+        assert!(!app.unsaved());
+        std::fs::remove_file(path).unwrap();
     }
 
     /// Alt+right and the Playback tool play the other channels' notes of the pattern too, while the ghost notes are
@@ -19712,13 +19812,13 @@ mod tests {
         app.mouse_move(r.cx(), r.cy());
         app.alt = true;
         app.mouse_down_right();
-        let mut held = app.scrub_notes.clone();
+        let mut held = scrub_levels(&app);
         held.sort_unstable();
         let mut want = vec![(row, n.key, 37), (other, ghost.key, 90)];
         want.sort_unstable();
         assert_eq!(held, want, "both channels sound, each at its velocity");
         app.mouse_move(l.cx(), r.cy());
-        assert_eq!(app.scrub_notes, [(other, later.key, 90)], "a column with only a ghost note sounds it");
+        assert_eq!(scrub_levels(&app), [(other, later.key, 90)], "a column with only a ghost note sounds it");
         app.mouse_up();
         app.alt = false;
         assert!(app.scrub_notes.is_empty(), "held until the button goes up");
@@ -19729,7 +19829,7 @@ mod tests {
         frame(&mut app, &mut c, None);
         app.mouse_move(r.cx(), r.cy());
         app.mouse_down();
-        assert_eq!(app.scrub_notes, [(row, n.key, 37)]);
+        assert_eq!(scrub_levels(&app), [(row, n.key, 37)]);
         app.mouse_move(l.cx(), r.cy());
         assert!(app.scrub_notes.is_empty());
         app.mouse_up();
@@ -19744,7 +19844,7 @@ mod tests {
         app.mouse_move(r.cx(), r.cy());
         app.alt = true;
         app.mouse_down_right();
-        assert_eq!(app.scrub_notes.iter().map(|m| m.1).collect::<Vec<_>>(), [n.key]);
+        assert_eq!(app.scrub_notes.iter().map(|m| m.key).collect::<Vec<_>>(), [n.key]);
         app.mouse_up();
         app.alt = false;
         assert!(app.scrub_notes.is_empty());
