@@ -3742,6 +3742,60 @@ mod tests {
         let _ = std::fs::remove_file(&wav);
     }
 
+    #[test]
+    fn live_midi_and_keyboard_same_key_keep_independent_clap_voices() {
+        let wav = dc_wav("same-live-key");
+        let mut ch = os_model::Channel {
+            id: os_model::Id::NONE, index: 0, kind: os_model::ChannelKind::Plugin, name: None, plugin: None,
+            plugin_state: None, color: None, enabled: true, volume: 0.78125, pan: 0.0, pitch_cents: 0, mixer_track: 0,
+            sample_path: None, layer_children: vec![], envelopes: Default::default(), rack: Default::default(),
+            misc: Default::default(), sound: Default::default(), lemon_icon: None,
+        };
+        for arp in [false, true] {
+            if arp {
+                ch.misc.arp = os_model::Arpeggio { direction: 1, time: 1.0, ..Default::default() };
+            }
+            let project = os_model::Project { ppq: 96, tempo: Some(120.0), channels: vec![ch.clone()], ..Default::default() };
+            let run = |two: bool| {
+                let hosted = Arc::new(Mutex::new(sampler_of(&wav)));
+                let make = || {
+                    let mut engine = os_engine::Engine::with_instruments(&project, &mut os_engine::SampleLibrary::default(),
+                        48000, os_engine::PlayMode::Pattern(1), &[(0, hosted.clone())]);
+                    engine.clear_schedule();
+                    engine
+                };
+                let mut engine = make();
+                let mut buffer = [0.0; 500];
+                let work = |engine: &mut os_engine::Engine, buffer: &mut [f32]| {
+                    engine.process(buffer);
+                    hosted.lock().unwrap().notes.iter().map(|e| (e.header.type_, e.channel, e.key, e.note_id)).collect::<Vec<_>>()
+                };
+                engine.note_on(0, 60, 40);
+                if two { engine.note_on_midi(0, 60, 40, 7); }
+                let ons = work(&mut engine, &mut buffer);
+                for _ in 0..5 { work(&mut engine, &mut buffer); }
+                let sample = buffer[400];
+                let mut replacement = make();
+                replacement.continue_from(&mut engine);
+                let mut engine = replacement;
+                engine.note_off(0, 60);
+                let keyboard_off = work(&mut engine, &mut buffer);
+                if !two { return sample; }
+                let [(CLAP_EVENT_NOTE_ON, 0, 60, keyboard), (CLAP_EVENT_NOTE_ON, 7, 60, midi)] = ons.as_slice()
+                else { panic!("independent starts expected, arp={arp}: {ons:?}") };
+                assert_ne!(keyboard, midi);
+                assert_eq!(keyboard_off, [(CLAP_EVENT_NOTE_OFF, 0, 60, *keyboard)]);
+                engine.note_off_midi(0, 60, 7);
+                assert_eq!(work(&mut engine, &mut buffer), [(CLAP_EVENT_NOTE_OFF, 7, 60, *midi)]);
+                sample
+            };
+            let (single, both) = (run(false), run(true));
+            assert!(single.abs() > 1e-4 && (both - 2.0 * single).abs() < single.abs() * 0.01,
+                "both equal voices sound together (arp={arp}: {single} then {both})");
+        }
+        let _ = std::fs::remove_file(&wav);
+    }
+
     /// An audio clip voice's end (`use_end_param`): Lemon Sampler's hidden "Clip end" is found by name and given the
     /// end as per-note modulation with the voice's note id, and the voice closes there (spec: audio/audio-clips.md
     /// "What a clip plays"); the engine is told the instance ends its voices. Without the switch the voice plays on.

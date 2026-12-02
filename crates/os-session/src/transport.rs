@@ -576,7 +576,7 @@ enum Cmd {
     /// Live note (typing keyboard): channel (rack position), key, velocity; `NoteOff` releases.
     /// A live note: channel, key, velocity, MIDI channel (`Engine::note_on_midi`).
     NoteOn(usize, u16, u8, u8),
-    NoteOff(usize, u16),
+    NoteOff(usize, u16, u8),
     /// A controller message for a channel (rack position): message, pitch bend range in cents (`Engine::midi`).
     Midi(usize, [u8; 3], f64),
     /// A tap on the Tempo tapper: a click, accented or not, at the metronome's volume (dB), like a live note.
@@ -996,7 +996,11 @@ impl Transport {
     }
 
     pub fn note_off(&self, channel: usize, key: u16) {
-        let _ = self.tx.send(Cmd::NoteOff(channel, key));
+        self.note_off_midi(channel, key, 0);
+    }
+
+    pub fn note_off_midi(&self, channel: usize, key: u16, midi: u8) {
+        let _ = self.tx.send(Cmd::NoteOff(channel, key, midi));
     }
 
     /// A controller message (not a note) for the channel at rack position `channel`, where a live note would go: a
@@ -2276,12 +2280,12 @@ impl Audio {
                     }
                 }
             }
-            Cmd::NoteOff(ch, key) => {
+            Cmd::NoteOff(ch, key, midi) => {
                 if let Some(s) = &self.main {
-                    s.with(|e| e.note_off(ch, key));
+                    s.with(|e| e.note_off_midi(ch, key, midi));
                 }
                 if let Some((e, _)) = self.parked.as_mut() {
-                    e.note_off(ch, key);
+                    e.note_off_midi(ch, key, midi);
                 }
             }
             Cmd::PreviewFor(project, limit, decode_limit) => self.preview(&project, PlayMode::Pattern(1), limit, decode_limit),

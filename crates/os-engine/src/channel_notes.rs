@@ -651,7 +651,7 @@ pub(crate) struct LiveNotes {
 }
 
 struct LiveChannel {
-    input: BTreeMap<u16, (u32, u32)>,
+    input: BTreeMap<(u16, u8), (u32, u32)>,
     pending: Vec<Play>,
     plain: Vec<Play>,
     arp: Option<(Arps, ArpState)>,
@@ -660,7 +660,7 @@ struct LiveChannel {
 
 impl LiveNotes {
     /// Returns true when the rack processors own this key, including a key excluded by the channel's zone.
-    pub(crate) fn start(&mut self, channel: usize, mut note: Note, misc: &ChannelMisc, pan: f32, ppq: u16, is_layer: bool) -> bool {
+    pub(crate) fn start(&mut self, channel: usize, mut note: Note, input_channel: u8, misc: &ChannelMisc, pan: f32, ppq: u16, is_layer: bool) -> bool {
         let gate = gate_ticks(misc, ppq);
         let shift = shift_ticks(misc, ppq);
         let echo = !misc.mono && misc.echo.feed > 0.0 && (misc.echo.echoes > 0 || misc.echo.fat);
@@ -687,7 +687,7 @@ impl LiveNotes {
             }),
             ended: Vec::new(),
         });
-        lane.input.insert(note.key, (id, now));
+        lane.input.insert((note.key, input_channel), (id, now));
         note.id = os_model::Id(id);
         note.position = now.saturating_add(shift);
         let end = match gate {
@@ -704,9 +704,9 @@ impl LiveNotes {
         true
     }
 
-    pub(crate) fn release(&mut self, channel: usize, key: u16) {
+    pub(crate) fn release(&mut self, channel: usize, key: u16, input_channel: u8) {
         let Some(lane) = self.channels.get_mut(&channel) else { return };
-        let Some((id, start)) = lane.input.remove(&key) else { return };
+        let Some((id, start)) = lane.input.remove(&(key, input_channel)) else { return };
         let length = self.tick.saturating_sub(start).max(1);
         let release = |play: &mut Play| {
             if play.src.id.0 == id {

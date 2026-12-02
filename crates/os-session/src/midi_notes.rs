@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -29,6 +30,9 @@ pub struct Held {
     /// The rack row sounding and the key it sounds at (key 60 for an omni preview).
     pub row: usize,
     pub play: u16,
+    /// The input channel and the channel sent through to the rack. They may differ.
+    input_channel: u8,
+    output_channel: u8,
     /// Released while the foot pedal holds it: its release velocity.
     pub up: Option<u8>,
 }
@@ -230,7 +234,7 @@ fn note_on(s: &mut Session, ch: u8, key: u8, vel: u8, to: To, at: Instant, then:
     if Some(ch) == channel_of(&s.settings, &prefs::OMNI_CHANNEL) {
         let Some(row) = white_index(key).filter(|&r| r < n) else { return };
         extra.channel = Some(s.project.channels[row].index);
-        return start(s, Src::Omni(key), key, row, 60, vel, extra, 0, at, then);
+        return start(s, Src::Omni(key), key, row, 60, vel, extra, (ch, 0), at, then);
     }
     if Some(ch) == channel_of(&s.settings, &prefs::MARKER_CHANNEL) {
         if let Some(i) = white_index(key) {
@@ -259,25 +263,27 @@ fn note_on(s: &mut Session, ch: u8, key: u8, vel: u8, to: To, at: Instant, then:
     if midi > 0 {
         extra.group = Some(midi);
     }
-    start(s, Src::Midi(key), key, to.row, u16::from(key), vel, extra, midi, at, then);
+    let src = if midi == 0 { Src::Midi(key) } else { Src::MidiChannel { key, channel: midi } };
+    start(s, src, key, to.row, u16::from(key), vel, extra, (ch, midi), at, then);
 }
 
 /// Starts a note, on MIDI channel `midi` for a hosted plugin; a key the pedal still holds ends its earlier note first
 /// (spec §3).
 #[allow(clippy::too_many_arguments)]
-fn start(s: &mut Session, src: Src, key: u8, row: usize, play: u16, vel: u8, extra: Extra, midi: u8, at: Instant, then: &mut Vec<Then>) {
+fn start(s: &mut Session, src: Src, key: u8, row: usize, play: u16, vel: u8, extra: Extra, channels: (u8, u8), at: Instant, then: &mut Vec<Then>) {
     while let Some(i) = s.midi_play.held.iter().position(|h| h.src == src) {
         let h = s.midi_play.held.remove(i);
         end(s, h, h.up.unwrap_or(64), at, then);
     }
     s.sync_live();
-    s.live(Live::NoteOn { row, key: play, velocity: vel, midi });
-    s.midi_play.held.push(Held { key, src, row, play, up: None });
+    let (input_channel, output_channel) = channels;
+    s.live(Live::NoteOn { row, key: play, velocity: vel, midi: output_channel });
+    s.midi_play.held.push(Held { key, src, row, play, input_channel, output_channel, up: None });
     then.push(Then::Down { src, key: play, velocity: vel, extra });
 }
 
 fn end(s: &mut Session, h: Held, release: u8, at: Instant, then: &mut Vec<Then>) {
-    s.live(Live::NoteOff { row: h.row, key: h.play });
+    s.live(Live::NoteOff { row: h.row, key: h.play, midi: h.output_channel });
     then.push(Then::Up { src: h.src, release, at });
 }
 
@@ -292,10 +298,9 @@ fn note_off(s: &mut Session, ch: u8, key: u8, vel: u8, at: Instant, then: &mut V
         }
         return;
     }
-    let src = if Some(ch) == channel_of(&s.settings, &prefs::OMNI_CHANNEL) { Src::Omni(key) } else { Src::Midi(key) };
     let release = release_of(&s.settings, vel);
     let pedal = s.midi_play.pedal && s.settings.check(&prefs::FOOT_PEDAL);
-    let Some(i) = s.midi_play.held.iter().position(|h| h.src == src && h.key == key && h.up.is_none()) else { return };
+    let Some(i) = s.midi_play.held.iter().position(|h| h.input_channel == ch && h.key == key && h.up.is_none()) else { return };
     if pedal {
         s.midi_play.held[i].up = Some(release);
     } else {
@@ -320,6 +325,28 @@ fn pedal(s: &mut Session, down: bool, at: Instant, then: &mut Vec<Then>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_midi_key_channel_through_releases_only_its_own_input() {
+        let settings = SettingsStore::memory();
+        let mut s = Session::new(crate::projects::default_project(&settings), crate::transport::Transport::new(None), settings);
+        let to = To { row: 0, through: true };
+        let event = |msg| Ev { dev: Arc::from("Keys"), msg, at: Instant::now() };
+        let on = |ch| event(Msg::On { ch, key: 60, vel: 100 });
+        let off = |ch| event(Msg::Off { ch, key: 60, vel: 64 });
+        let sources = |s: &Session| s.midi_play.held.iter().map(|h| h.src).collect::<Vec<_>>();
+        let one = Src::MidiChannel { key: 60, channel: 4 };
+        let two = Src::MidiChannel { key: 60, channel: 7 };
+        let down = events_in(&mut s, vec![on(4), on(7)], to);
+        assert!(matches!(down.as_slice(), [Then::Down { src: a, .. }, Then::Down { src: b, .. }] if *a == one && *b == two));
+        assert_eq!(sources(&s), [one, two]);
+        let release = events_in(&mut s, vec![off(4)], to);
+        assert!(matches!(release.as_slice(), [Then::Up { src, .. }] if *src == one));
+        assert_eq!(sources(&s), [two]);
+        let release = events_in(&mut s, vec![off(7)], to);
+        assert!(matches!(release.as_slice(), [Then::Up { src, .. }] if *src == two));
+        assert!(sources(&s).is_empty());
+    }
 
     #[test]
     fn white_keys_from_48() {

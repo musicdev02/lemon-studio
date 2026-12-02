@@ -1336,7 +1336,7 @@ pub struct Engine {
     /// Live events for instrument channels waiting for the next tick.
     inst_live: Vec<notes::Event>,
     /// The voice ID of each held direct key on an instrument channel.
-    inst_keys: HashMap<(usize, u16), u32>,
+    inst_keys: HashMap<(usize, u16, u8), u32>,
     rack_live: channel_notes::LiveNotes,
     rack_events: Vec<channel_notes::LiveEvent>,
     /// The children that received a live layer note (layer, source ID, start tick and sounding key).
@@ -2416,27 +2416,30 @@ impl Engine {
         if channel >= self.channels.len() {
             return;
         }
-        // A live key is down or not: pressed again while down (two keyboards, or a client), it retriggers, on every
-        // channel. One release then ends it, as the instruments' note rules count one end per start (a mono channel
-        // would keep a second start listed and its voice sounding).
-        self.note_off(channel, key);
+        // A second press retriggers the same input key. Note-addressable hosts can hold that key independently on
+        // several MIDI channels, even when the rack processors turn it into other keys.
+        self.note_off_midi(channel, key, midi);
         let Some(ch) = self.channels.get(channel) else { return };
+        let input_channel = self.live_key_channel(channel, midi);
         self.tail_done = false;
         let note = os_model::Note { key, velocity, group: midi & 15, ..os_model::Note::step(channel as u16, 0) };
         let is_layer = ch.layer.is_some();
         if (is_layer || ch.instrument.0.is_some() || ch.sample.is_some())
-            && self.rack_live.start(channel, note, &ch.misc, ch.pan as f32, self.ppq, is_layer) {
+            && self.rack_live.start(channel, note, input_channel, &ch.misc, ch.pan as f32, self.ppq, is_layer) {
             return;
         }
         if ch.instrument.0.is_some() {
             let id = self.next_voice;
             self.next_voice = id.wrapping_add(1);
-            self.inst_keys.insert((channel, key), id);
+            self.inst_keys.insert((channel, key, input_channel), id);
             let mut event = notes::Event::on(channel, 0, key.min(127) as u8, f32::from(velocity) / 128.0);
             event.scheduled = Some(id);
             event.levels.channel = midi & 15;
+            event.colour = input_channel;
             self.inst_live.push(event);
-            self.sounding.push((channel, key, u64::MAX));
+            if !self.sounding.contains(&(channel, key, u64::MAX)) {
+                self.sounding.push((channel, key, u64::MAX));
+            }
             return;
         }
         if ch.sample.is_none() {
@@ -2490,10 +2493,19 @@ impl Engine {
 
     /// Release a live note with a short fade.
     pub fn note_off(&mut self, channel: usize, key: u16) {
-        self.rack_live.release(channel, key);
-        if let Some(id) = self.inst_keys.remove(&(channel, key)) {
+        self.note_off_midi(channel, key, 0);
+    }
+
+    /// Releases the same input channel that started the note when the instrument supports addressed voices.
+    pub fn note_off_midi(&mut self, channel: usize, key: u16, midi: u8) {
+        let input_channel = self.live_key_channel(channel, midi);
+        self.rack_live.release(channel, key, input_channel);
+        if let Some(id) = self.inst_keys.remove(&(channel, key, input_channel)) {
             let event = notes::Event::off(channel, 0, key.min(127) as u8);
             self.inst_live.push(notes::Event { scheduled: Some(id), ..event });
+        }
+        if self.inst_keys.keys().any(|&(c, k, _)| c == channel && k == key) {
+            return;
         }
         let fade = (f64::from(self.rate) * RELEASE_SECONDS) as u32;
         let vol_env = self.channels.get(channel).is_some_and(|c| c.vol_env.is_some());
@@ -2508,6 +2520,14 @@ impl Engine {
             }
         }
         self.sounding.retain(|&(c, k, end)| !(c == channel && k == key && end == u64::MAX));
+    }
+
+    fn live_key_channel(&self, channel: usize, midi: u8) -> u8 {
+        if self.channels.get(channel).is_some_and(|c| c.rules.addressed_tuning == Some(true)) {
+            midi & 15
+        } else {
+            0
+        }
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -2966,7 +2986,7 @@ impl Engine {
         self.inst_live = std::mem::take(&mut old.inst_live);
         self.inst_live.retain(|e| e.ch < n);
         self.inst_keys = std::mem::take(&mut old.inst_keys);
-        self.inst_keys.retain(|&(channel, _), _| channel < n);
+        self.inst_keys.retain(|&(channel, _, _), _| channel < n);
         self.rack_live = std::mem::take(&mut old.rack_live);
         self.rack_live.retain_channels(self.channels.len());
         self.rack_live_children = std::mem::take(&mut old.rack_live_children);
@@ -3020,6 +3040,14 @@ impl Engine {
         }
         // The voices playing on keep their names: new ones get others.
         self.next_voice = old.next_voice;
+        for (channel, previous) in self.channels.iter_mut().zip(&old.channels) {
+            if channel.rules.addressed_tuning.is_none()
+                && let (Some(a), Some(b)) = (&channel.instrument.0, &previous.instrument.0)
+                && Arc::ptr_eq(a, b)
+            {
+                channel.rules.addressed_tuning = previous.rules.addressed_tuning;
+            }
+        }
         // An instance that plays on still owes what it missed; a new one starts afresh.
         let same = |c: usize| match (self.channels.get(c).and_then(|ch| ch.instrument.0.as_ref()), old.channels.get(c).and_then(|ch| ch.instrument.0.as_ref())) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),

@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -35,6 +36,8 @@ pub enum Src {
     Typing(u64),
     /// A MIDI keyboard's key.
     Midi(u8),
+    /// A MIDI keyboard's key routed through on an independent MIDI channel.
+    MidiChannel { key: u8, channel: u8 },
     /// A MIDI key on the Omni preview MIDI channel (spec: ui/midi-settings.md §3).
     Omni(u8),
     /// A Touch controller pad or key (spec: ui/touch-controller.md §2).
