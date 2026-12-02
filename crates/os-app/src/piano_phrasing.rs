@@ -72,22 +72,24 @@ pub enum Harmony {
     Progression,
     Tonic,
     Turnaround,
+    Selection,
 }
 
 impl Harmony {
-    pub const ALL: [Self; 3] = [Self::Progression, Self::Tonic, Self::Turnaround];
+    pub const ALL: [Self; 4] = [Self::Progression, Self::Tonic, Self::Turnaround, Self::Selection];
 
     pub fn title(self) -> &'static str {
         match self {
             Self::Progression => "Home progression",
             Self::Tonic => "Tonic pedal",
             Self::Turnaround => "Turnaround",
+            Self::Selection => "From selected notes",
         }
     }
 
     fn degree(self, bar: u8) -> usize {
         let steps = match self {
-            Self::Progression => [0, 3, 4, 0],
+            Self::Progression | Self::Selection => [0, 3, 4, 0],
             Self::Tonic => [0, 0, 0, 0],
             Self::Turnaround => [0, 5, 3, 4],
         };
@@ -200,20 +202,48 @@ pub struct RiffPlace {
     pub channel: u16,
     start: u32,
     cap: u32,
+    cursor: Option<u32>,
+    anchors: [u16; 8],
+    anchor_count: usize,
 }
 
 impl RiffPlace {
     pub fn of(s: &State) -> Option<Self> {
         let channel = piano::channel(s)?;
         let pattern = s.pattern();
-        let (start, cap) = if let Some((start, end)) = s.piano.range {
-            (start, end)
-        } else {
-            let notes = piano::notes(&s.session);
-            let first = s.piano.selection(pattern, Some(channel)).iter().filter_map(|&i| notes.get(i)).map(|n| n.position).min();
-            (first.unwrap_or(s.session.pat_pos), u32::MAX)
-        };
-        Some(Self { pattern, channel, start, cap })
+        let notes = piano::notes(&s.session);
+        let mut selected = s.piano.selection(pattern, Some(channel)).into_iter()
+            .filter_map(|i| notes.get(i)).filter(|n| n.channel == channel).collect::<Vec<_>>();
+        selected.sort_by_key(|n| (n.position, n.key));
+        let (start, cap) = s.piano.range.unwrap_or_else(|| {
+            (selected.first().map_or(s.session.pat_pos, |n| n.position), u32::MAX)
+        });
+        selected.retain(|n| !n.muted() && !n.slide());
+        selected.dedup_by_key(|n| n.position);
+        let mut anchors = [0; 8];
+        let anchor_count = selected.len().min(anchors.len());
+        for (anchor, note) in anchors.iter_mut().zip(selected) {
+            *anchor = note.key;
+        }
+        let cursor = s.piano.range.is_none().then_some(s.session.pat_pos);
+        Some(Self { pattern, channel, start, cap, cursor, anchors, anchor_count })
+    }
+
+    pub fn has_anchors(self) -> bool {
+        self.anchor_count != 0
+    }
+
+    fn harmony_degree(self, bar: u8, set: Riff, pitches: &[i32]) -> usize {
+        if set.harmony != Harmony::Selection || !self.has_anchors() {
+            return set.harmony.degree(bar);
+        }
+        let source = self.anchors[usize::from(bar) % self.anchor_count];
+        let pitch = (i32::from(source) - i32::from(set.root)).rem_euclid(12);
+        // A selected pitch outside the scale takes the nearest scale pitch class.
+        pitches.iter().enumerate().min_by_key(|(_, class)| {
+            let distance = (**class - pitch).abs();
+            distance.min(12 - distance)
+        }).map_or(0, |(degree, _)| degree)
     }
 
     pub fn notes(self, project: &os_model::Project, set: Riff, colour: u8) -> Vec<Note> {
@@ -226,7 +256,11 @@ impl RiffPlace {
             .collect();
         let mut rng = (u64::from(set.seed) << 32) | 1;
         let regs = project.pattern_bars(self.pattern);
-        let mut start = self.start;
+        let mut start = if set.harmony == Harmony::Selection && self.has_anchors() {
+            self.cursor.unwrap_or(self.start)
+        } else {
+            self.start
+        };
         let mut notes = Vec::new();
         for bar in 0..set.bars {
             if start >= self.cap {
@@ -234,7 +268,7 @@ impl RiffPlace {
             }
             let reg = regs.partition_point(|r| r.0 <= start).saturating_sub(1);
             let size = regs[reg].1.min(regs.get(reg + 1).map_or(u32::MAX, |r| r.0 - start));
-            let chord = set.harmony.degree(bar);
+            let chord = self.harmony_degree(bar, set, &pitches);
             let at = |slot: u32| start.saturating_add((u64::from(slot) * u64::from(size) / 16) as u32);
             let end = at(16).min(self.cap);
             for (i, &(slot, degree)) in motif.iter().enumerate() {

@@ -3896,7 +3896,7 @@ impl App {
                 let (x, y) = self.mouse;
                 let items = match a {
                     Act::KeyMenu => dlg::key_menu(dlg::key_scale(&s.piano_dlg).0),
-                    Act::ScaleMenu if s.piano_dlg.tool == dlg::Tool::Riff => dlg::riff_menu(s.piano_dlg.riff, a),
+                    Act::ScaleMenu if s.piano_dlg.tool == dlg::Tool::Riff => dlg::riff_menu(&s.piano_dlg, a),
                     Act::ScaleMenu => dlg::scale_menu(dlg::key_scale(&s.piano_dlg).1),
                     Act::SnapMenu => dlg::snap_menu(&s.piano_dlg.limit),
                     Act::PeriodMenu => dlg::period_menu(&s.piano_dlg.claw),
@@ -3906,7 +3906,7 @@ impl App {
                     Act::TemplateMenu => crate::quantize::template_menu(&s.piano_dlg.quant_tpl, &crate::quantize::folder()),
                     Act::DurMenu => crate::quantize::mode_menu(&s.piano_dlg.quant),
                     Act::GateMenu => dlg::gate_menu(&s.piano_dlg.articulation),
-                    Act::RiffStyle | Act::RiffBars | Act::RiffOctave | Act::RiffHarmony | Act::RiffRhythm | Act::RiffGate => dlg::riff_menu(s.piano_dlg.riff, a),
+                    Act::RiffStyle | Act::RiffBars | Act::RiffOctave | Act::RiffHarmony | Act::RiffRhythm | Act::RiffGate => dlg::riff_menu(&s.piano_dlg, a),
                     _ => dlg::options_menu(),
                 };
                 s.playlist.popup = Some(crate::playlist::Popup { x, y, items, sub: None, scroll: [0; 2] });
@@ -17736,6 +17736,51 @@ mod tests {
         assert_eq!(piano::notes(&app.state.session), [original]);
         assert_eq!(piano::notes(&app.state.session)[0].id.0, original_id);
         assert!(render(&app) == silence, "Undo restores the original waveform");
+    }
+
+    #[test]
+    fn piano_riff_uses_the_selected_notes_as_an_original_progression() {
+        use crate::piano_dlg::{Act, Tool as Dialog};
+        use crate::piano_phrasing::{Harmony, RiffChange};
+        use crate::piano_tools::NCmd;
+        use crate::playlist::Cmd;
+        let (mut app, mut canvas) = piano_with_note(100);
+        let pattern = app.state.pattern();
+        let ch = piano::channel(&app.state).unwrap();
+        let source = |key, at| Note { key, length: 120, ..Note::step(ch, at) };
+        let mut muted = source(64, 24);
+        muted.set_muted(true);
+        let mut slide = source(62, 72);
+        slide.set_slide(true);
+        piano::pattern_mut(&mut app.state.session).notes = vec![
+            source(61, 12), muted, source(67, 60), source(71, 60), slide,
+        ];
+        app.state.session.pat_pos = 384;
+        app.state.piano.select(pattern, ch, (0..5).collect());
+        app.mark_saved();
+        let rows = |app: &App| piano::notes(&app.state.session).iter().map(|n| (*n, n.id.0)).collect::<Vec<_>>();
+        let before = rows(&app);
+        crate::playlist::run(&mut app, Cmd::Piano(NCmd::Dialog(Dialog::Riff)));
+        crate::playlist::run(&mut app, Cmd::Piano(NCmd::RiffChange(RiffChange::Bars(4))));
+        frame(&mut app, &mut canvas, None);
+        let picker = hit_rect(&app, &Action::PianoDlg(Act::RiffHarmony));
+        click(&mut app, &mut canvas, picker);
+        let entries = &app.state.playlist.popup.as_ref().unwrap().items;
+        let selected = Cmd::Piano(NCmd::RiffChange(RiffChange::Harmony(Harmony::Selection)));
+        let index = entries.iter().position(|item| item.cmd == selected && item.enabled).unwrap();
+        let item = hit_rect(&app, &Action::PlPopup(index));
+        click(&mut app, &mut canvas, item);
+        let preview = rows(&app);
+        assert_eq!(&preview[..5], before.as_slice(), "the source notes and their identities stay in place");
+        let anchors = [384, 768, 1152, 1536].map(|tick| preview.iter().find(|(n, _)| n.position == tick).unwrap().0.key);
+        assert_eq!(anchors, [60, 67, 60, 67], "the scale fits C-sharp and the lower G anchors the next bar");
+        assert!(!app.unsaved());
+        let accept = hit_rect(&app, &Action::PianoDlg(Act::Accept));
+        click(&mut app, &mut canvas, accept);
+        assert_eq!(&rows(&app)[..5], before.as_slice());
+        assert_eq!(rows(&app).iter().map(|r| r.0).collect::<Vec<_>>(), preview.iter().map(|r| r.0).collect::<Vec<_>>());
+        app.undo_key(false);
+        assert_eq!(rows(&app), before);
     }
 
     #[test]

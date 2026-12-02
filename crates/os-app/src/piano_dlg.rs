@@ -520,6 +520,9 @@ pub fn open(s: &mut State, tool: Tool) {
         Tool::Riff => {
             d.riff = d.kept_riff;
             d.riff_place = riff_place;
+            if d.riff.harmony == Harmony::Selection && !riff_place.is_some_and(RiffPlace::has_anchors) {
+                d.riff.harmony = Harmony::Progression;
+            }
         }
     }
     preview(s);
@@ -1073,14 +1076,16 @@ pub fn gate_menu(set: &crate::piano_phrasing::Articulation) -> Vec<PItem> {
     }).collect()
 }
 
-pub fn riff_menu(set: Riff, menu: Act) -> Vec<PItem> {
+pub fn riff_menu(d: &Ui, menu: Act) -> Vec<PItem> {
+    let set = d.riff;
     let cmd = |change| Cmd::Piano(crate::piano_tools::NCmd::RiffChange(change));
     match menu {
         Act::RiffStyle => Style::ALL.into_iter().map(|style| {
             PItem::new(style.title(), cmd(RiffChange::Style(style))).mark(Mark::Radio(style == set.style))
         }).collect(),
         Act::RiffHarmony => Harmony::ALL.into_iter().map(|harmony| {
-            PItem::new(harmony.title(), cmd(RiffChange::Harmony(harmony))).mark(Mark::Radio(harmony == set.harmony))
+            let item = PItem::new(harmony.title(), cmd(RiffChange::Harmony(harmony))).mark(Mark::Radio(harmony == set.harmony));
+            if harmony == Harmony::Selection && !d.riff_place.is_some_and(RiffPlace::has_anchors) { item.off() } else { item }
         }).collect(),
         Act::RiffRhythm => Rhythm::ALL.into_iter().map(|rhythm| {
             PItem::new(rhythm.title(), cmd(RiffChange::Rhythm(rhythm))).mark(Mark::Radio(rhythm == set.rhythm))

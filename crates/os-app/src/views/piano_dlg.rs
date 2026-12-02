@@ -227,7 +227,12 @@ fn riff(ui: &mut Ui, s: &State, x: f32, y: f32) {
         super::button_face(ui, r, if hover { Look::Hover } else { Look::Off });
         label(ui, f, r.cx(), r.cy(), 0, t.text, sign);
     }
-    label(ui, Font::new(13), x + 16.0, y + 260.0, -1, t.text_dim, "Adds notes at the cursor or selection start");
+    let placement = if set.harmony == crate::piano_phrasing::Harmony::Selection {
+        "Starts at the cursor or time range"
+    } else {
+        "Adds notes at the cursor or selection start"
+    };
+    label(ui, Font::new(13), x + 16.0, y + 260.0, -1, t.text_dim, placement);
 }
 
 fn properties(ui: &mut Ui, s: &State, x: f32, y: f32) {
