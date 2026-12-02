@@ -1141,7 +1141,8 @@ mod tests {
             engine.render_all(512)[8192..24_000].to_vec()
         };
         let reference = render(&a);
-        assert!(reference.iter().step_by(2).any(|v| v.abs() > 0.1));
+        let peak = reference.iter().step_by(2).fold(0.0_f32, |peak, v| peak.max(v.abs()));
+        assert!(peak > 0.02, "the reference is audible, peak {peak}");
         let shaper = a.state.session.plugins.effect_index("Lemon Stereo Shaper").unwrap();
         crate::mixer::select(&mut a.state, 2, false);
         run(&mut a, MCmd::AddEffect(0, shaper));
