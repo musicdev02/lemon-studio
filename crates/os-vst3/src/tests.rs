@@ -839,6 +839,54 @@ mod separate {
     }
 
     #[test]
+    fn rejected_vst3_audio_does_not_lose_a_manual_edit() {
+        let module = if let Some(path) = std::env::var_os("OS_VST3_PROCESS_ERROR_FIXTURE") {
+            Module::load(Path::new(&path)).unwrap()
+        } else {
+            let probe = Arc::new(Probe::default());
+            probe.reject_process.store(true, Ordering::Release);
+            test_module(&probe)
+        };
+        let id = &module.plugins()[0].id;
+        let mut plugin = Plugin::new(&module, id).unwrap();
+        let rate = 48000;
+        assert!(plugin.activate(rate) && plugin.set_param(GAIN, 0.75));
+        let rejected = |p: &mut Plugin| {
+            let (mut l, mut r) = (vec![0.25; 17], vec![-0.125; 17]);
+            p.process_fx(rate, &mut l, &mut r);
+            assert_eq!((l[0], r[16]), (0.25, -0.125));
+        };
+        let render = |p: &mut Plugin| {
+            let (mut l, mut r) = (vec![0.25; 64], vec![-0.125; 64]);
+            p.process_fx(rate, &mut l, &mut r);
+            (l[0], r[63])
+        };
+
+        rejected(&mut plugin);
+        let requested = plugin.process_requested_fx();
+        let stale_save = plugin.save_state_now();
+        let recovered = render(&mut plugin);
+        eprintln!("VST3 manual edit after error: requests processing {requested}, stale save {}, recovery {recovered:?}", stale_save.is_some());
+        assert_eq!(recovered, (0.375, -0.1875));
+        assert!(requested && stale_save.is_none());
+        let state = plugin.save_state_now().unwrap();
+        let mut reopened = Plugin::new(&module, id).unwrap();
+        assert!(reopened.activate(rate) && reopened.load_state(&state));
+        assert_eq!(render(&mut reopened), recovered);
+
+        assert!(plugin.set_param(GAIN, 0.125));
+        rejected(&mut plugin);
+        assert!(plugin.set_param(GAIN, 0.875));
+        rejected(&mut plugin);
+        assert_eq!(render(&mut plugin), (0.4375, -0.21875));
+
+        assert!(plugin.set_param(GAIN, 0.25));
+        rejected(&mut plugin);
+        assert!(plugin.load_state(&state));
+        assert_eq!(render(&mut plugin), recovered);
+    }
+
+    #[test]
     fn a_hosted_effect_reads_auxiliary_inputs_around_a_disabled_bus() {
         let probe = Arc::new(Probe::default());
         probe.aux_inputs.store(true, Ordering::Release);
