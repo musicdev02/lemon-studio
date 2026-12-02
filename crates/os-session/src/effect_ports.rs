@@ -261,8 +261,10 @@ mod tests {
             ses
         };
         let (dir, mut project) = input_wavs("installed-aux-inputs");
-        project.mixer.push(os_model::MixerTrack::new(4));
-        project.mixer[4].routes.clear();
+        project.mixer.extend([os_model::MixerTrack::new(4), os_model::MixerTrack::new(5)]);
+        for track in &mut project.mixer[4..] {
+            track.routes.clear();
+        }
         project.mixer[1].routes.push(4);
         project.mixer[1].send_levels.push((4, 0.0));
         const EXTRA_RECORD: u32 = 128;
