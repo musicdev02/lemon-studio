@@ -481,6 +481,28 @@ fn hosts_a_plugin_from_env() {
     }
 }
 
+#[test]
+fn installed_eq_saves_a_queued_edit_without_advancing_automation() {
+    use os_host::Plugin as _;
+    let Some(path) = std::env::var_os("OS_VST3_PLUGIN") else { return };
+    let module = Module::load(Path::new(&path)).unwrap();
+    let Some(desc) = module.plugins().iter().find(|d| d.name.contains("Lemon Parametric EQ")) else { return };
+    let mut plugin = Plugin::new(&module, &desc.id).unwrap();
+    assert!(plugin.activate(48_000));
+    let (index, name) = (0..plugin.param_count()).filter_map(|i| plugin.param_info(i).map(|p| (i, p)))
+        .find(|(_, p)| p.name.eq_ignore_ascii_case("Main level")).expect("the EQ's main level");
+    assert!(plugin.set_param(name.id, 0.25));
+    os_engine::Instrument::param(&mut plugin, 113, index as u32, 0.75);
+    let scheduled = plugin.auto.clone();
+    assert!(!scheduled.is_empty());
+    let state = plugin.save_state_now().expect("serialize immediately after the control changed");
+    assert_eq!(plugin.auto, scheduled);
+    let mut reopened = Plugin::new(&module, &desc.id).unwrap();
+    assert!(reopened.activate(48_000) && reopened.load_state(&state));
+    let value = reopened.param_value(name.id).expect("restored parameter");
+    assert!((value - 0.25).abs() < 0.002, "restored value {value}");
+}
+
 /// A plug-in whose edit controller is a class of its own, the layout of most VST 3 plug-ins (`mock.rs`).
 mod separate {
     use super::*;

@@ -220,6 +220,11 @@ pub trait Plugin: Instrument + HostedEffect + Send {
     /// The plugin's whole state as bytes, in the format's own layout (UI thread). Round-trips through `load_state`
     /// of the same plugin; what a project file stores for the instance.
     fn save_state(&self) -> Option<Vec<u8>>;
+    /// Capture a project or preset after delivering any queued edits made by the user.
+    /// The caller owns the instance between audio blocks.
+    fn save_state_now(&mut self) -> Option<Vec<u8>> {
+        self.save_state()
+    }
     /// Restores a `save_state` blob (UI thread).
     fn load_state(&mut self, data: &[u8]) -> bool;
 

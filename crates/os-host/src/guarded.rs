@@ -59,6 +59,15 @@ impl<P: Plugin> Guarded<P> {
         let inner = &*self.inner;
         guard::call(&self.module, || f(inner)).unwrap_or(stopped)
     }
+
+    fn remember_state(&self, saved: Option<Vec<u8>>) -> Option<Vec<u8>> {
+        match &saved {
+            Some(s) => *self.state.borrow_mut() = Some(s.clone()),
+            None if self.stopped().is_some() => return self.state.borrow().clone(),
+            None => {}
+        }
+        saved
+    }
 }
 
 impl<P: Plugin> Drop for Guarded<P> {
@@ -294,12 +303,11 @@ impl<P: Plugin> Plugin for Guarded<P> {
     }
     fn save_state(&self) -> Option<Vec<u8>> {
         let saved = self.look(None, |p| p.save_state());
-        match &saved {
-            Some(s) => *self.state.borrow_mut() = Some(s.clone()),
-            None if self.stopped().is_some() => return self.state.borrow().clone(),
-            None => {}
-        }
-        saved
+        self.remember_state(saved)
+    }
+    fn save_state_now(&mut self) -> Option<Vec<u8>> {
+        let saved = self.run(None, |p| p.save_state_now());
+        self.remember_state(saved)
     }
     fn load_state(&mut self, data: &[u8]) -> bool {
         let ok = self.run(false, |p| p.load_state(data));

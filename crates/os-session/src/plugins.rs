@@ -893,7 +893,7 @@ impl Plugins {
 
     /// The saved state of the instance under `key`, in its format's own bytes.
     pub fn state(&self, key: usize) -> Option<Vec<u8>> {
-        self.hosted.get(&key)?.lock_for_state()?.save_state()
+        self.hosted.get(&key)?.lock_for_state()?.save_state_now()
     }
 
 
@@ -1029,11 +1029,11 @@ impl Plugins {
     pub fn recreation_file_state(&self, key: usize, file: &str) -> Option<Vec<u8>> {
         let lemon = recreation_of(file)?;
         let h = self.hosted.get(&key)?;
-        let p = h.lock_for_state()?;
+        let mut p = h.lock_for_state()?;
         if p.desc().name != lemon || !crate::project_plugins::is_builtin(p.desc()) {
             return None;
         }
-        fl_from_recreation_state(lemon, &p.save_state()?)
+        fl_from_recreation_state(lemon, &p.save_state_now()?)
     }
 
     /// Row `row`'s Lemon Sampler takes the stretch settings `sound` holds (§9b), keeping its other settings.

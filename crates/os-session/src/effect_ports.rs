@@ -438,6 +438,40 @@ mod output_tests {
     use os_model::{Id, SlotPlugin};
     use std::sync::{Arc, Mutex};
 
+    #[cfg(feature = "stock-stereo-shaper")]
+    #[test]
+    fn saving_immediately_commits_the_mixers_latest_parameter_edit() {
+        use crate::control::take_back_in;
+        let session = |p| Session::new(p, crate::transport::Transport::new(None), crate::settings_file::SettingsStore::memory());
+        let mut s = session(crate::projects::test_project());
+        s.plugins.effects = crate::plugins::builtin_effects();
+        settle_in(&mut s);
+        let track = s.project.mixer[1].id.0;
+        let (added, _) = run_in(&mut s, vec![Command::AddEffect { track, slot: Some(0), plugin: "Lemon Stereo Shaper".into() }]).unwrap();
+        let owner = added[0]["slot"].as_u64().unwrap() as u32;
+        let read = |s: &Session| {
+            let key = fx_key(1, 0);
+            let param = s.plugins.param_infos(key).into_iter().find(|p| p.name == "Left").unwrap();
+            (param.id, s.plugins.param_value(key, param.id).unwrap())
+        };
+        let (param, value) = read(&s);
+        assert_eq!(value, 0.75);
+        let (_, undo) = run_in(&mut s, vec![Command::SetParam { owner, param, value: 0.5, from: Some(value) }]).unwrap();
+        assert_eq!(read(&s).1, 0.5);
+
+        let dir = tempfile::tempdir().unwrap();
+        let reopened = |s: &mut Session, file: &str| {
+            let file = dir.path().join(file);
+            let (saved, message) = crate::project_io::save(s, &file);
+            assert!(saved.is_ok(), "{message}");
+            let mut fresh = session(Project::default());
+            crate::project_io::open_headless(&mut fresh, &file).unwrap();
+            read(&fresh).1
+        };
+        assert_eq!(reopened(&mut s, "Edited.lemon"), 0.5, "save requires no audio or idle delay");
+        take_back_in(&mut s, undo);
+        assert_eq!(reopened(&mut s, "Undone.lemon"), 0.75);
+    }
     struct AuxEffect(Descriptor, Option<Vec<u8>>);
 
     impl os_engine::Instrument for AuxEffect {

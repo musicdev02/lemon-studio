@@ -951,13 +951,18 @@ impl Plugin {
 
     /// A `process` call without audio, carrying the waiting parameter changes.
     fn flush(&mut self) {
-        self.start_processing();
         self.fill_params();
         // Automation that waited: the newest value of each parameter, now.
         for &(_, id, v) in &self.auto {
             self.params_in.get().add(id, 0, v);
         }
         self.auto.clear();
+        self.process_param_flush();
+    }
+
+    /// Apply the prepared parameter packet without advancing the song, notes or automation.
+    fn process_param_flush(&mut self) -> bool {
+        self.start_processing();
         self.params_out.get().clear();
         let mut data = ProcessData {
             process_mode: 0,
@@ -973,8 +978,9 @@ impl Plugin {
             output_events: null_static(),
             context: &mut self.context,
         };
-        unsafe { self.processor.process(&mut data) };
+        let applied = unsafe { self.processor.process(&mut data) } == kResultOk;
         self.take_outputs();
+        applied
     }
 
     /// Host and editor edits into this block's input parameter changes (offset 0).
@@ -1500,6 +1506,26 @@ impl os_host::Plugin for Plugin {
 
     fn save_state(&self) -> Option<Vec<u8>> {
         Plugin::save_state(self)
+    }
+
+    fn save_state_now(&mut self) -> Option<Vec<u8>> {
+        let waiting = self.shared.to_processor.lock().ok()?.clone();
+        if !waiting.is_empty() {
+            if self.rate == 0 {
+                return None;
+            }
+            let params = self.params_in.get();
+            params.clear();
+            for &(id, value) in &waiting {
+                params.add(id, 0, value);
+            }
+            if !self.process_param_flush() {
+                return None;
+            }
+            // A newer value arriving during the callback is still due for the next audio block.
+            self.shared.to_processor.lock().ok()?.retain(|edit| !waiting.contains(edit));
+        }
+        self.save_state()
     }
 
     fn load_state(&mut self, data: &[u8]) -> bool {

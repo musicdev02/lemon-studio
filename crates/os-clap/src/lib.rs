@@ -2104,6 +2104,16 @@ impl os_host::Plugin for Plugin {
         Plugin::save_state(self)
     }
 
+    fn save_state_now(&mut self) -> Option<Vec<u8>> {
+        if !self.param_queue.is_empty() {
+            if self.params.is_null() || unsafe { (*self.params).flush.is_none() } {
+                return None;
+            }
+            self.flush_params();
+        }
+        self.save_state()
+    }
+
     fn load_state(&mut self, data: &[u8]) -> bool {
         Plugin::load_state(self, data)
     }
