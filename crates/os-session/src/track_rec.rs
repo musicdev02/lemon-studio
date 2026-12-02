@@ -498,7 +498,7 @@ pub fn comp_take(s: &Session, index: usize, selection: (u32, u32)) -> Result<Opt
     Ok((out != clips).then_some(out))
 }
 
-fn take_timing(s: &Session, index: u16) -> Option<TakeTiming> {
+pub(crate) fn take_timing(s: &Session, index: u16) -> Option<TakeTiming> {
     let channel = s.project.channel(index)?;
     let sound = &channel.sound;
     let fx = &sound.fx;
@@ -514,7 +514,7 @@ fn take_timing(s: &Session, index: u16) -> Option<TakeTiming> {
     TakeTiming::read(std::path::Path::new(&real), wave.rate, wave.frames)
 }
 
-fn take_piece(s: &Session, original: Clip, start: u32, end: u32, timing: Option<&TakeTiming>) -> Clip {
+pub(crate) fn take_piece(s: &Session, original: Clip, start: u32, end: u32, timing: Option<&TakeTiming>) -> Clip {
     if start == original.position && end == original.end() {
         return original;
     }

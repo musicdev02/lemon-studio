@@ -179,6 +179,7 @@ change only the fields they are given. Positions and lengths are ticks (`state.p
 | `set_points` | `channel`, `points`: `[{"beat", "value"; "tension", "mode", "flag", "id"}]` | The automation clip's points (beats from its start, values 0..1, at least two); a point named by its id keeps what is not given |
 | `set_automation_targets` | `channel`, `targets` (list of automation target ids) | Replace the clip's targets in order. An empty list clears the links. |
 | `set_controller_link` | `target`, `source` (optional `{"track", "slot", "output"}`, all zero-based) | Link a stock mixer-slot controller output to the automation target. Omit the source to remove the link. Peak Controller outputs are Peak + LFO, Peak and LFO. Formula Controller has one output. |
+| `set_controller_mapping` | `target`; `formula`, `smoothing` (optional) | Edit an existing internal link. A formula uses `Input` and an empty string restores the direct mapping. Omitted settings keep their values. |
 | `add_arrangement` | `name`, `copy` (an arrangement's id) (optional) | After the others; a copy of `copy`, else empty. Result: `arrangement` |
 | `delete_arrangement` | `arrangement` | A project keeps one; the one shown going, the one before it is shown |
 | `set_arrangement` | `arrangement`, `name` | |

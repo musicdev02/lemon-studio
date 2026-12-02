@@ -169,6 +169,11 @@ pub(crate) fn transforms(ch: &Channel) -> bool {
     generates(ch) || time_stored(ch.misc.gate) < TIME_OFF
 }
 
+/// A configured keyboard region includes both of its endpoints.
+pub(crate) fn key_in_range(misc: &ChannelMisc, key: u16) -> bool {
+    (misc.key_range[0]..=misc.key_range[1]).contains(&i32::from(key))
+}
+
 /// The sounding notes, including gate-only changes on channels without a note generator.
 pub(crate) fn transform(ch: &Channel, notes: &[Note], ppq: u16, before: u32) -> Vec<Note> {
     let m = &ch.misc;
@@ -178,8 +183,7 @@ pub(crate) fn transform(ch: &Channel, notes: &[Note], ppq: u16, before: u32) -> 
     // The notes as the engine sends them: a note repeat's retriggers one by one (spec: audio/pattern-controls.md).
     let mut plays = Vec::new();
     for n in notes.iter().filter(|n| n.position < before && !n.muted() && !n.slide()) {
-        let key = i32::from(n.key);
-        if key < m.key_range[0] || key > m.key_range[1] {
+        if !key_in_range(m, n.key) {
             continue;
         }
         match n.repeat_ticks(ppq) {
@@ -667,7 +671,7 @@ impl LiveNotes {
         if !is_layer && gate.is_none() && shift == 0 && !echo && misc.arp.direction == 0 {
             return false;
         }
-        if !(misc.key_range[0]..=misc.key_range[1]).contains(&i32::from(note.key)) {
+        if !key_in_range(misc, note.key) {
             return true;
         }
         let id = self.next_id;

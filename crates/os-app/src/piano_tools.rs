@@ -37,6 +37,7 @@ pub enum NCmd {
     /// ui/piano-randomize.md).
     Dialog(crate::piano_dlg::Tool),
     Ghosts,
+    EditableGhosts,
     AddMarker,
     /// The magnet button's menus (spec: ui/piano-snap.md): the snap setting, a stock length for new notes.
     Snap(crate::snap::EditorSnap),
@@ -152,6 +153,7 @@ pub fn options_menu(s: &State, x: f32, y: f32) -> Popup {
         item("Select notes in the selected groups", SelectGroup),
         PItem::head("View"),
         item("Ghost channels", Ghosts).key("Alt+V").mark(Mark::Check(s.piano.ghosts)),
+        item("Editable ghost notes", EditableGhosts).key("Ctrl+Alt+V").mark(Mark::Check(s.piano.editable_ghosts)),
         item("Event panel", EventPanel).mark(Mark::Check(!s.piano.split.panel_collapsed())),
         item("Fit notes", FitNotes),
         item("Add time marker", AddMarker).key("Alt+T"),
@@ -240,6 +242,7 @@ pub fn key(app: &mut App, key: &crate::keys::Key, ctrl: bool, alt: bool) -> bool
         Key::Character(c) if alt && !ctrl && is(c, "x") => NCmd::Dialog(crate::piano_dlg::Tool::Levels),
         Key::Character(c) if alt && !ctrl && is(c, "o") => NCmd::Dialog(crate::piano_dlg::Tool::Lfo),
         Key::Character(c) if alt && !ctrl && is(c, "r") => NCmd::Dialog(crate::piano_dlg::Tool::Randomize),
+        Key::Character(c) if alt && ctrl && !shift && is(c, "v") => NCmd::EditableGhosts,
         Key::Character(c) if alt && !ctrl && is(c, "v") => NCmd::Ghosts,
         Key::Character(c) if alt && !ctrl && !shift && is(c, "t") => NCmd::AddMarker,
         Key::Character(c) if ctrl && !alt && is(c, "d") => {
@@ -370,7 +373,7 @@ fn has_notes(s: &State, row: usize) -> bool {
     piano::notes(&s.session).iter().any(|nt| nt.channel == ch)
 }
 
-fn channel_name(s: &State, row: usize) -> String {
+pub(crate) fn channel_name(s: &State, row: usize) -> String {
     s.session.project.channels[row].name.clone().unwrap_or_else(|| format!("Channel {}", row + 1))
 }
 
@@ -464,6 +467,15 @@ pub fn run(app: &mut App, cmd: NCmd) -> Option<String> {
         NCmd::Ghosts => {
             s.piano.ghosts = !s.piano.ghosts;
             format!("Ghost channels {}", if s.piano.ghosts { "on" } else { "off" })
+        }
+        NCmd::EditableGhosts => {
+            s.piano.editable_ghosts = !s.piano.editable_ghosts;
+            if s.piano.editable_ghosts {
+                s.piano.ghosts = true;
+                "Drag visible ghost notes with Draw to move or resize them".into()
+            } else {
+                "Editable ghost notes off".into()
+            }
         }
         NCmd::AddMarker => {
             let tick = if app.state.session.transport.playing() && !app.state.session.transport.song() { app.state.session.transport.tick() as u32 } else { app.state.session.pat_pos };
@@ -827,19 +839,31 @@ pub fn chop_from_start(notes: Vec<Note>, size: u32) -> Vec<Note> {
     out
 }
 
-/// Join notes of the same key that touch or overlap into one (the first note's properties).
+/// Join touching notes of the same channel and pitch. The first note keeps its identity and properties.
 pub fn glue(mut notes: Vec<Note>) -> Vec<Note> {
-    notes.sort_by_key(|n| (n.key, n.position));
-    let mut out: Vec<Note> = Vec::new();
-    for n in notes {
-        if let Some(last) = out.last_mut().filter(|l| l.key == n.key && l.length > 0 && n.position <= l.position + l.length) {
-            let end = (last.position + last.length).max(n.position + n.length);
-            last.length = end - last.position;
+    let mut order: Vec<_> = (0..notes.len()).collect();
+    order.sort_by_key(|&i| notes[i].position);
+    let mut ends = std::collections::HashMap::<_, Vec<usize>>::new();
+    let mut joined = vec![false; notes.len()];
+    for i in order {
+        let n = notes[i];
+        if n.length == 0 {
             continue;
         }
-        out.push(n);
+        // A different voice can overlap the seam. Find an exact end instead of the previous start.
+        let start = (n.channel, n.key, u64::from(n.position));
+        let head = if let Some(head) = ends.get_mut(&start).and_then(Vec::pop) {
+            notes[head].length = notes[head].length.saturating_add(n.length);
+            joined[i] = true;
+            head
+        } else {
+            i
+        };
+        let kept = &notes[head];
+        let end = u64::from(kept.position) + u64::from(kept.length);
+        ends.entry((n.channel, n.key, end)).or_default().push(head);
     }
-    out
+    notes.into_iter().zip(joined).filter_map(|(n, joined)| (!joined).then_some(n)).collect()
 }
 
 /// splitmix64: a small, good-enough generator for humanizing.

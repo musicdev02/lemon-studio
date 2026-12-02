@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -19,6 +20,20 @@ use std::time::{Duration, Instant};
 /// The user's themes folder (`themes` in the user folder; in tests, under the test's theme folder).
 pub fn user_dir() -> Option<PathBuf> {
     crate::user_dir::theme_dir().map(|d| d.join("themes"))
+}
+
+/// Saves the applied colours before a persistent theme change takes effect.
+pub(crate) fn persist_current(text: Option<&str>) -> std::io::Result<()> {
+    let Some(folder) = crate::user_dir::theme_dir() else { return Ok(()) };
+    let path = folder.join("current.flstheme");
+    if let Some(text) = text {
+        std::fs::create_dir_all(&folder)?;
+        return os_session::replace_file::replace(&path, text.as_bytes());
+    }
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 
 /// The user's themes: (name, text) of each `.flstheme` in `user_dir`, by name.
@@ -213,14 +228,26 @@ impl App {
 
     /// Theme undo (`redo` = redo): goes back to the last state that differs from now. Returns the message.
     pub fn theme_undo(&mut self, redo: bool) -> String {
-        self.picker_close();
         let now = self.snap();
+        let history = &self.state.settings.history;
+        let from = if redo { &history.redo } else { &history.undo };
+        let Some(at) = from.iter().rposition(|snap| *snap != now) else {
+            self.picker_close();
+            let history = &mut self.state.settings.history;
+            history.last = None;
+            if redo { history.redo.clear(); } else { history.undo.clear(); }
+            return if redo { "Nothing to redo".into() } else { "Nothing to undo".into() };
+        };
+        let snap = from[at].clone();
+        if let Err(e) = persist_current(snap.text.as_deref()) {
+            return format!("Could not save theme: {e}");
+        }
+
+        self.picker_close();
         let h = &mut self.state.settings.history;
         h.last = None;
         let (from, to) = if redo { (&mut h.redo, &mut h.undo) } else { (&mut h.undo, &mut h.redo) };
-        let Some(snap) = std::iter::from_fn(|| from.pop()).find(|s| *s != now) else {
-            return if redo { "Nothing to redo".into() } else { "Nothing to undo".into() };
-        };
+        from.truncate(at);
         to.push(now);
         self.theme_restore(snap);
         let what = self.theme_name();
@@ -241,25 +268,26 @@ impl App {
         }
     }
 
-    /// Applies a theme state: the window, the skin and theme tiles, and `current.flstheme` (removed for none).
-    pub fn theme_restore(&mut self, s: Snap) {
+    /// Updates the view after the chosen undo or redo state was saved.
+    fn theme_restore(&mut self, s: Snap) {
         self.theme = crate::app::skin_theme(self.design(), &self.theme.name.clone(), s.text.as_deref());
         os_theme::set_current(&self.theme.colors);
-        if let Some(d) = crate::user_dir::theme_dir() {
-            match &s.text {
-                Some(t) => {
-                    let _ = std::fs::create_dir_all(&d);
-                    let _ = std::fs::write(d.join("current.flstheme"), t);
-                }
-                None => {
-                    let _ = std::fs::remove_file(d.join("current.flstheme"));
-                }
-            }
-        }
+        crate::wallpaper::forget();
         self.state.fl_text = s.text;
         self.state.theme_base = s.base;
         self.sync_preset();
         self.invalidate();
+    }
+
+    /// Persists the next active theme. A failed write leaves the current theme and history in place.
+    pub(crate) fn save_theme_change(&mut self, text: Option<&str>) -> bool {
+        if let Err(e) = persist_current(text) {
+            self.state.message = Some(format!("Could not save theme: {e}"));
+            self.invalidate();
+            return false;
+        }
+        self.theme_mark(Step::Other);
+        true
     }
 
     /// Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y while the Theme page is open: theme undo / redo. Returns whether the key was taken.

@@ -18,7 +18,8 @@ pub fn has_target(p: &Project, id: u32) -> bool {
         Target::ChannelParam(ch, _) => p.channel(ch).is_some_and(|c| c.kind.is_sampler() || c.kind == ChannelKind::Plugin),
         Target::MixerVolume(t) | Target::MixerPan(t) | Target::MixerSeparation(t) | Target::MixerEq(t, _, _) | Target::SlotOn(t, _) | Target::SlotMix(t, _) => mixer(t).is_some(),
         Target::MixerSend(t, d) => mixer(t).is_some_and(|m| m.routes.contains(&d)) && mixer(d).is_some(),
-        Target::SlotParam(t, s, _) => mixer(t).and_then(|m| m.slots.get(usize::from(s))).is_some_and(Option::is_some),
+        Target::SlotParam(t, s, index) => mixer(t).and_then(|m| m.slots.get(usize::from(s))).and_then(Option::as_ref)
+            .is_some_and(|effect| effect.name != control_surface::NAME || surface_input(p, t, s, usize::from(index)).is_some()),
         Target::Tempo | Target::MainVolume | Target::MainSwing | Target::MainPitch => true,
         Target::Other(_) => false,
     }
@@ -101,6 +102,23 @@ pub fn surface_output_links(p: &Project, owner: u32, output: u16) -> usize {
     let Some((track, slot)) = surface_slot(p, owner) else { return 0 };
     let place = (p.mixer[track].index, slot as u8);
     p.controller_links.iter().filter(|link| link.source_slot() == Some(place) && link.output() == output).count()
+}
+
+/// A native Surface's addressable input, with its owner, display name and persisted level.
+pub fn surface_input(p: &Project, track: u16, slot: u8, output: usize) -> Option<(u32, String, u16)> {
+    let effect = p.mixer.iter().find(|m| m.index == track)?.slots.get(usize::from(slot))?.as_ref()?;
+    if effect.name != control_surface::NAME {
+        return None;
+    }
+    let surface = Surface::from_state(&effect.state)?;
+    let (control, axis) = surface.input(output)?;
+    let name = if control.y.is_none() {
+        control.name.clone()
+    } else {
+        let suffix = if control.id == axis.id { "X" } else { "Y" };
+        format!("{} {suffix}", control.name)
+    };
+    Some((effect.id.0, name, axis.level))
 }
 
 /// A native surface follows its slot ID through normal mixer graph edits.

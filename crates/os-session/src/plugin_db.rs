@@ -258,14 +258,22 @@ impl Record {
             vendor: self.vendor.clone(),
             version: self.version.clone(),
             features: self.features.clone(),
-            kind: kind_of(&self.kind),
+            kind: self.effective_kind(),
             path: path.to_path_buf(),
         }
     }
 
     /// An instrument or an effect (offered in the menus).
     pub fn usable(&self) -> bool {
-        kind_of(&self.kind) != Kind::Other
+        self.effective_kind() != Kind::Other
+    }
+
+    fn effective_kind(&self) -> Kind {
+        // Older scans recorded CLAP note effects as Other. Their features can place them in the rack without a rescan.
+        match kind_of(&self.kind) {
+            Kind::Other if self.features.iter().any(|feature| feature == "note-effect") => Kind::Instrument,
+            kind => kind,
+        }
     }
 }
 
@@ -714,7 +722,7 @@ pub fn format_label(f: Format) -> &'static str {
 }
 
 /// Generator categories, then effect categories, in table order (spec: ui/plugin-menu.md §4); "Other" last.
-const GEN_CATS: &[(&str, &[&str])] = &[("Drum", &["drum", "drum-machine"]), ("Sampler", &["sampler", "granular"]), ("Keys", &["piano"]), ("Synth", &["synthesizer", "synth"])];
+const GEN_CATS: &[(&str, &[&str])] = &[("Drum", &["drum", "drum-machine"]), ("Sampler", &["sampler", "granular"]), ("Keys", &["piano"]), ("Synth", &["synthesizer", "synth"]), ("MIDI", &["note-effect"])];
 const FX_CATS: &[(&str, &[&str])] = &[
     ("Analyzer", &["analyzer"]),
     ("Dynamics", &["dynamics", "compressor", "limiter", "expander", "gate", "transient-shaper", "de-esser"]),
@@ -1187,6 +1195,19 @@ mod tests {
         assert_eq!(c(Kind::Effect, &["Fx", "Pitch Shift"]), "Pitch");
         assert_eq!(c(Kind::Effect, &["audio-effect", "mono"]), "Other");
         assert_eq!(categories(true).last(), Some("Other"));
+    }
+
+    #[test]
+    fn legacy_note_effect_scans_are_available_in_the_rack() {
+        let d = desc(Format::Clap, "x", "MIDI Processor", "", Kind::Other, &["note-effect", "utility"]);
+        let record = Record::of(&d);
+        assert_eq!(record.kind, "other");
+        assert!(record.usable());
+        let loaded = record.descriptor(d.format, &d.path);
+        assert!(loaded.is_instrument());
+        assert_eq!(category(&loaded), "MIDI");
+        let analyzer = desc(Format::Clap, "y", "Analyzer", "", Kind::Other, &["analyzer"]);
+        assert!(!Record::of(&analyzer).usable());
     }
 
     fn temp(name: &str) -> PathBuf {

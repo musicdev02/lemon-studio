@@ -6,7 +6,7 @@
 //! Playlist window: tools, picker, track headers, ruler, markers, clips, overlays and popup menus.
 // spec: ui/main-window.md §5–6; ui/playlist.md
 
-use os_model::{AutoMode, Clip, ClipSource, TimeMarker};
+use os_model::{Clip, ClipSource, TimeMarker};
 use os_ui::kit::lemon as lk;
 use os_theme::waves::Waves;
 use os_ui::{Color, Font, Rect};
@@ -1489,21 +1489,13 @@ fn curve(ui: &mut Ui, s: &State, g: &PGeom, i: usize, c: &Clip, ch: u16, edges: 
     if s.playlist.hover_clip == Some(i) {
         for (k, p) in a.points.iter().enumerate() {
             let px = pl::point_x(&s.session, g, c, p.beat);
-            if px < body.x - 4.0 || px > body.right() + 4.0 {
-                continue;
+            if px >= body.x - 4.0 && px <= body.right() + 4.0 {
+                let py = pl::value_y(body, p.value);
+                ui.c.fill_circle(px, py, 4.0, bg.with_alpha(255));
+                ui.c.stroke_circle(px, py, 4.0, 1.5, col);
             }
-            let py = pl::value_y(body, p.value);
-            ui.c.fill_circle(px, py, 4.0, bg.with_alpha(255));
-            ui.c.stroke_circle(px, py, 4.0, 1.5, col);
-            if k > 0 {
-                let q = a.points[k - 1];
-                let x_a = pl::point_x(&s.session, g, c, q.beat);
-                if p.mode.has_tension() && p.mode != AutoMode::Hold && px - x_a > 16.0 {
-                    let mid = (q.beat + p.beat) / 2.0;
-                    let hx = pl::point_x(&s.session, g, c, mid);
-                    let hy = pl::value_y(body, a.value_at(mid).unwrap_or(0.0));
-                    ui.c.stroke_circle(hx, hy, 2.5, 1.0, col.with_alpha(200));
-                }
+            if let Some((hx, hy)) = pl::tension_handle(&s.session, g, c, a, k) {
+                ui.c.stroke_circle(hx, hy, 2.5, 1.0, col.with_alpha(200));
             }
         }
     }
@@ -1662,8 +1654,15 @@ pub fn paint_overlays(ui: &mut Ui, s: &State) {
         super::typein::paint(ui, s, e, t, norm);
     } else if let Some(e) = &s.playlist.edit {
         let t = ui.t;
-        let r = Rect::new(e.at.0, e.at.1, 150.0, 20.0);
+        let width = if matches!(e.target, pl::EditTarget::InternalMapping(_)) { crate::automation_ui::MAPPING_FIELD_WIDTH } else { 150.0 };
+        let r = Rect::new(e.at.0, e.at.1, width, 20.0);
         let hint = match e.target {
+            pl::EditTarget::InternalMapping(_) => "Mapping formula using Input, such as 1-Input. Enter applies, Esc cancels.",
+            pl::EditTarget::PointValue(point) => match point.unit {
+                pl::PointUnit::Normalized => "Percentage or normalized value (0 to 1). Enter applies, Esc cancels.",
+                pl::PointUnit::Bpm => "Beats per minute, a percentage, or a normalized value (0 to 1). Enter applies, Esc cancels.",
+                pl::PointUnit::Pitch { .. } => "Cents (700 cents), semitones (+7 st), or a percentage. Enter applies, Esc cancels.",
+            },
             pl::EditTarget::TrackHeight(_) => "Height in pixels. Enter applies, Esc cancels",
             pl::EditTarget::MixerInsert(_) => "How many mixer tracks to insert: type a number, Enter inserts, Esc cancels",
             pl::EditTarget::MixerGroup(_) => "Group name: type, Enter creates the group, Esc cancels",

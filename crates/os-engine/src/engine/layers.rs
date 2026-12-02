@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -106,10 +107,8 @@ impl Layer {
         }
     }
 
-    /// The places in `children` that get the next note: every child (flags 0), one in turn starting with the first
-    /// (flag 4 without flag 1), or one at random from `rng` (flag 1).
-    pub fn places(&mut self, rng: &mut Mt19937) -> std::ops::Range<usize> {
-        let count = self.children.len();
+    /// The places among the eligible children that get the next note: all, one in turn, or one at random.
+    pub fn places(&mut self, count: usize, rng: &mut Mt19937) -> std::ops::Range<usize> {
         if count == 0 {
             return 0..0;
         }
@@ -180,18 +179,18 @@ mod tests {
     fn which_children_get_a_note() {
         let mut rng = Mt19937::for_playback();
         let mut all = Layer { children: vec![3, 4, 5], random: false, in_turn: false, crossfade: None, turn: 0 };
-        assert_eq!(all.places(&mut rng), 0..3);
+        assert_eq!(all.places(all.children.len(), &mut rng), 0..3);
         let mut turn = Layer { in_turn: true, ..all.clone() };
-        let got: Vec<usize> = (0..5).map(|_| turn.places(&mut rng).start).collect();
+        let got: Vec<usize> = (0..5).map(|_| turn.places(turn.children.len(), &mut rng).start).collect();
         assert_eq!(got, [0, 1, 2, 0, 1]);
         // Random wins over in turn; it draws from the project's generator.
         let mut random = Layer { random: true, in_turn: true, ..all.clone() };
         let mut check = Mt19937::for_playback();
         for _ in 0..8 {
             let want = place(check.next_u32(), 3);
-            assert_eq!(random.places(&mut rng), want..want + 1);
+            assert_eq!(random.places(random.children.len(), &mut rng), want..want + 1);
         }
         all.children.clear();
-        assert_eq!(all.places(&mut rng), 0..0);
+        assert_eq!(all.places(all.children.len(), &mut rng), 0..0);
     }
 }

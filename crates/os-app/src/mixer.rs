@@ -184,6 +184,7 @@ pub enum MCmd {
     AddControlSurface,
     EditSurfaceControl(u32, usize, crate::control_surface_ui::Field),
     SetSurfaceKind(u32, usize, os_engine::effects::control_surface::ControlKind),
+    SurfaceParameter(u32, usize),
     EditSurfaceLayout(u32, crate::edit::automation::SurfaceLayout),
     SurfacePreset(u32, crate::control_surface_ui::PresetAction),
     SlotDelete(u8),
@@ -246,10 +247,13 @@ pub enum MCmd {
     MemberReplaceInst(u8, usize, usize),
     ContainerList(u8),
     ContainerAudioRoute(u32, crate::container::AudioEndpoint, crate::container::AudioEndpoint, Option<u8>),
+    ContainerNoteRoute(u32, u32, u32, bool),
     /// A member window's Rename, color and icon..., Change color... ▸ and Random color on member `.1` (its place) of the
     /// container in the current track's slot `.0`, as `Member` addresses it: the member's own name and colour, one undo
     /// step each (`crate::container_ui::edit_own`).
     MemberRename(u8, usize),
+    EditMacro(u32, crate::container::MacroEdit),
+    MacroText(crate::playlist::EditTarget),
     MemberColor(u8, usize, Option<Rgb>),
     MemberRandomColor(u8, usize),
     /// The slot menu's Scaling ▸: the hosted plugin's window at this percent, `None` = Main (`Plugins::editor_scales`).
@@ -1956,6 +1960,10 @@ fn run_now(app: &mut App, c: MCmd) -> Option<String> {
         }
         MCmd::AddControlSurface => crate::control_surface_ui::add(s),
         MCmd::SetSurfaceKind(owner, output, kind) => crate::control_surface_ui::set_kind(s, owner, output, kind),
+        MCmd::SurfaceParameter(owner, output) => {
+            crate::control_surface_ui::parameter_menu(s, owner, output, at);
+            None
+        }
         MCmd::EditSurfaceLayout(owner, edit) => crate::control_surface_ui::layout(s, owner, edit),
         MCmd::SurfacePreset(owner, action) => crate::control_surface_ui::run_preset(app, owner, action),
         MCmd::EditSurfaceControl(owner, output, field) => {
@@ -1986,6 +1994,11 @@ fn run_now(app: &mut App, c: MCmd) -> Option<String> {
             }
             None
         }
+        MCmd::EditMacro(owner, edit) => crate::container_ui::apply_macro(s, owner, edit),
+        MCmd::MacroText(target) => {
+            crate::playlist::start_edit(s, target, at);
+            None
+        }
         MCmd::MemberColor(slot, i, c) => {
             let t = s.selected_mixer;
             if let Some(m) = crate::edit::container::members(&s.session, t, slot).and_then(|l| l.get(i).cloned()) {
@@ -2007,6 +2020,7 @@ fn run_now(app: &mut App, c: MCmd) -> Option<String> {
             None
         }
         MCmd::ContainerAudioRoute(container, from, to, gain) => crate::container_ui::edit_audio_route(s, container, from, to, gain),
+        MCmd::ContainerNoteRoute(container, from, to, connected) => crate::container_ui::edit_note_route(s, container, from, to, connected),
         MCmd::SlotRename(slot) => {
             let t = s.selected_mixer;
             crate::playlist::start_edit(s, EditTarget::SlotName(t, slot), at);

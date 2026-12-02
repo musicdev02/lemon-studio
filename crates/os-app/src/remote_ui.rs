@@ -297,13 +297,13 @@ impl App {
                 self.record_control(&crate::app::Action::Fader(m));
             }
             Target::Param(key, index) => {
-                crate::params_ui::set_param_value(&mut self.state, key, index, f64::from(v));
+                crate::params_ui::set_remote_parameter(&mut self.state, key, index, f64::from(v));
                 self.record_plugin_param(key, index, f64::from(v));
             }
             // An effect inside a container: its instance while it is loaded.
             Target::MemberParam(m, k, id, index) => {
                 if let Some(key) = crate::edit::container::member_key(&self.state.session, crate::container::place_key(m, k), id) {
-                    crate::params_ui::set_param_value(&mut self.state, key, index, f64::from(v));
+                    crate::params_ui::set_remote_parameter(&mut self.state, key, index, f64::from(v));
                     self.record_plugin_param(key, index, f64::from(v));
                 }
             }

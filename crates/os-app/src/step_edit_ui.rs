@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -32,8 +33,38 @@ impl App {
 
     /// Whether step editing takes notes now: the switch is on and the transport is stopped (while playing it writes
     /// nothing: Lemon Studio's choice).
-    fn step_edit_live(&self) -> bool {
+    pub(crate) fn step_edit_live(&self) -> bool {
         on(&self.state.session.settings) && !self.state.session.transport.playing()
+    }
+
+    /// Keypad controls also work when notes come from MIDI and the typing keyboard is turned off.
+    pub fn step_edit_key(&mut self, code: KeyCode, pressed: bool) -> bool {
+        let back = code == KeyCode::NumpadDivide;
+        if !(back || matches!(code, KeyCode::NumpadMultiply | KeyCode::NumpadStar)) || !self.step_edit_live() {
+            return false;
+        }
+        if pressed {
+            self.step_edit_move(back);
+        }
+        true
+    }
+
+    /// One cursor step, or one more step of gate time for a held chord.
+    pub(crate) fn step_edit_move(&mut self, back: bool) {
+        if !self.step_edit_live() {
+            return;
+        }
+        let len = step(&self.state);
+        if self.step_chord.is_held() {
+            if !back {
+                let extra = self.step_chord.extend(len);
+                self.say(format!("Step edit note length {} ticks", len.saturating_add(extra)));
+            }
+        } else {
+            let now = crate::song_pos_ui::stored(&self.state);
+            let to = if back { now.saturating_sub(len) } else { now.saturating_add(len) };
+            self.step_edit_seek(to);
+        }
     }
 
     /// A note started sounding (typing keyboard or MIDI): collected while step editing takes notes.
@@ -58,17 +89,16 @@ impl App {
     /// `step_edit_up` with the note's release velocity and when it arrived, when it has them.
     pub fn step_edit_up_with(&mut self, src: Src, release: Option<u8>, at: Option<std::time::Instant>) {
         self.record_up_with(src, release, at);
-        let Some(keys) = self.step_chord.up(src) else { return };
-        if self.step_edit_live() && !keys.is_empty() {
-            self.step_edit_write(&keys);
+        let Some(entry) = self.step_chord.up(src) else { return };
+        if self.step_edit_live() && !entry.keys.is_empty() {
+            self.step_edit_write(entry);
         }
     }
 
-    /// Writes `keys` as notes at the song position, one step long, for the selected channel; they become the
-    /// selection, the position moves on one step (the start is where the position was, not snapped). One undo step.
+    /// Writes a chord at the song position and advances by its length. Its notes become the selection in one undo step.
     /// In SONG mode the notes go where the pattern plays at the song position, as the piano roll shows it
     /// (`piano::pattern_tick_in_song`); where no clip of it plays, nothing is written.
-    fn step_edit_write(&mut self, keys: &[(u16, u8)]) {
+    fn step_edit_write(&mut self, entry: Entry) {
         let s = &mut self.state;
         let Some(ch) = crate::piano::channel(s) else { return };
         let pos = crate::song_pos_ui::stored(s);
@@ -81,25 +111,34 @@ impl App {
         } else {
             pos
         };
-        let len = step(s);
+        let len = step(s).saturating_add(entry.extra_ticks).min(u32::MAX - at);
+        if len == 0 {
+            return;
+        }
         let snap = crate::history::Snap::pattern(&s.session, s.pattern());
         crate::history::record(&mut s.session, crate::history::STEP_EDIT, snap);
-        let mut new = Vec::with_capacity(keys.len());
-        for &(key, velocity) in keys {
+        let mut new = Vec::with_capacity(entry.keys.len());
+        for (key, velocity) in entry.keys {
             let i = crate::piano::add_note(s, ch, at, i32::from(key));
             let n = &mut crate::edit::notes::pattern_mut(&mut s.session).notes[i];
             (n.length, n.velocity) = (len, velocity);
             new.push(i);
         }
         s.piano.select(s.pattern(), ch, new);
+        crate::piano::finish_edit(s);
         s.session.dirty = true;
-        let to = pos + len;
+        self.step_edit_seek(pos.saturating_add(len));
+    }
+
+    fn step_edit_seek(&mut self, to: u32) {
+        let s = &mut self.state;
         if s.song_mode() {
             s.session.song_pos = to;
             // The initial values follow a song position move, as with the slider (`App::set_song_pos`).
             crate::init::apply(&mut s.session);
         } else {
             s.session.pat_pos = to;
+            s.piano.marker_placed = true;
         }
         self.hint = Cow::Owned(crate::song_pos_ui::hint(&self.state, to));
         self.damage_band(HINT_RECT);
@@ -327,6 +366,144 @@ mod tests {
         assert!(notes(&app).is_empty(), "one undo removes the chord");
         assert_eq!(app.state.session.history.at(), at);
     }
+
+    #[test]
+    fn step_edit_pedal_advances_once_and_preserves_running_sustain() {
+        let mut app = app();
+        let cc = |v| Msg::Cc { ch: 0, n: 64, v };
+        let settings = app.state.session.settings.clone();
+        let st = one_step(&app);
+        let history = app.state.session.history.at();
+        let on = |key| Msg::On { ch: 0, key, vel: 84 };
+        let off = |key| Msg::Off { ch: 0, key, vel: 64 };
+
+        app.midi_notes(vec![cc(127), cc(100), on(60), off(60)]);
+        assert_eq!(notes(&app), [(st, st, 60, 84)], "one skip, then the key releases normally while the pedal is down");
+        assert_eq!(app.state.session.pat_pos, 2 * st);
+        assert_eq!(app.state.session.history.at(), history + 1);
+        assert!(app.state.session.midi_play.held.is_empty());
+        app.midi_notes(vec![cc(0), on(62), cc(127), cc(65), off(62), cc(0)]);
+        assert_eq!(notes(&app), [(st, st, 60, 84), (2 * st, 2 * st, 62, 84)], "pedal after note-on extends the pending chord once");
+        assert_eq!(app.state.session.pat_pos, 4 * st);
+        assert_eq!(app.state.session.history.at(), history + 2);
+        app.undo_key(false);
+        assert_eq!(notes(&app), [(st, st, 60, 84)]);
+
+        app.midi_notes(vec![cc(127)]);
+        let pos = app.state.session.pat_pos;
+        app.state.session.transport.pretend_playing();
+        app.midi_notes(vec![cc(100), on(64), off(64), cc(0)]);
+        assert!(app.state.session.midi_play.held.is_empty(), "the Step Edit press keeps its meaning until release");
+        app.midi_notes(vec![cc(127), on(64), off(64)]);
+        let play = &app.state.session.midi_play;
+        assert!(play.pedal);
+        assert_eq!(play.held.len(), 1);
+        assert!(play.held[0].up.is_some(), "ordinary sustain keeps the released note while playback runs");
+        app.midi_notes(vec![cc(0)]);
+        assert!(app.state.session.midi_play.held.is_empty());
+        assert_eq!(app.state.session.pat_pos, pos);
+        assert_eq!(notes(&app), [(st, st, 60, 84)]);
+
+        // A synced song-position message stops paused playback before the next pedal message in the same batch.
+        app.state.session.transport.pause();
+        crate::midi_cfg::set_ext_sync(&settings, Some("Test"));
+        app.midi_notes(vec![Msg::Spp(8), cc(127), cc(0)]);
+        assert!(!app.state.session.transport.playing());
+        assert_eq!(app.state.session.pat_pos, 9 * st);
+        assert_eq!(app.state.session.history.at(), history + 1);
+
+        settings.set_check(&crate::prefs::FOOT_PEDAL, false);
+        app.midi_notes(vec![cc(127), on(65), off(65), cc(0)]);
+        assert_eq!(notes(&app), [(st, st, 60, 84), (9 * st, st, 65, 84)], "disabled pedal handling leaves CC64 out of step entry");
+        assert_eq!(app.state.session.pat_pos, 10 * st);
+    }
+
+    #[test]
+    fn keypad_skips_and_extends_a_step_chord_through_playback_and_reopen() {
+        use os_engine::{Clock, Engine, PlayMode, SampleLibrary};
+        use os_model::{ChannelKind, Envelope};
+
+        const RATE: u32 = 24000;
+        let dir = std::env::temp_dir().join(format!("lemon-step-keypad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wave = dir.join("step-tone.wav");
+        let samples: Vec<_> = (0..RATE).flat_map(|i| {
+            let radians = std::f64::consts::TAU * 240.0 * f64::from(i) / f64::from(RATE);
+            [0.2 * radians.sin() as f32; 2]
+        }).collect();
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&wave).unwrap(), RATE, &samples).unwrap();
+
+        let mut app = app();
+        let pattern = app.state.pattern();
+        let ch = &mut app.state.session.project.get_mut().channels[0];
+        ch.kind = ChannelKind::Sampler;
+        ch.sample_path = Some(wave.to_string_lossy().into_owned());
+        ch.plugin = None;
+        ch.plugin_state = None;
+        ch.enabled = true;
+        ch.mixer_track = 0;
+        ch.envelopes[Envelope::VOLUME] = Envelope {
+            enabled: true, delay: 100, attack: 100, hold: 100, decay: 100, sustain: 128, release: 100,
+            ..Envelope::default()
+        };
+        let st = one_step(&app);
+        tap(&mut app, KeyCode::NumpadDivide);
+        assert_eq!(app.state.session.pat_pos, 0);
+        tap(&mut app, KeyCode::KeyZ);
+        let history = app.state.session.history.at();
+        let before = notes(&app);
+        tap(&mut app, KeyCode::NumpadMultiply);
+        assert_eq!(app.state.session.pat_pos, 2 * st);
+        assert_eq!(app.state.session.history.at(), history);
+        assert_eq!(notes(&app), before);
+
+        typed(&mut app, KeyCode::KeyC, true);
+        app.midi_notes(vec![Msg::On { ch: 0, key: 55, vel: 86 }]);
+        tap(&mut app, KeyCode::NumpadMultiply);
+        tap(&mut app, KeyCode::NumpadStar);
+        typed(&mut app, KeyCode::KeyC, false);
+        assert_eq!(notes(&app), before);
+        assert_eq!(app.state.session.pat_pos, 2 * st);
+        app.midi_notes(vec![Msg::Off { ch: 0, key: 55, vel: 64 }]);
+        assert_eq!(notes(&app), [(0, st, 48, 100), (2 * st, 3 * st, 52, 100), (2 * st, 3 * st, 55, 86)]);
+        assert_eq!((app.state.session.pat_pos, selected(&app)), (5 * st, vec![1, 2]));
+        assert_eq!(app.state.session.history.at(), history + 1);
+
+        let render = |app: &App| {
+            let project = &app.state.session.project;
+            let mut lib = SampleLibrary::new(None);
+            let mut engine = Engine::new(project, &mut lib, RATE, PlayMode::Pattern(pattern));
+            let frame = |tick| Clock::frame_of_tick(RATE, project.ppq, engine.tempo(), u64::from(tick)) as usize;
+            let cuts = [(2, st - 2), (st + 6, 2 * st - 5), (4 * st, 5 * st - 5), (5 * st + 6, 6 * st - 5)]
+                .map(|(a, b)| (2 * frame(a), 2 * frame(b)));
+            let mut audio = Vec::new();
+            engine.render_ticks((6 * st) as usize, &mut audio);
+            cuts.map(|(a, b)| audio[a..b].iter().map(|x| x.abs()).fold(0.0, f32::max))
+        };
+        let heard = render(&app);
+        assert!(heard[0] > 0.01 && heard[1] < 1e-5 && heard[2] > 0.01 && heard[3] < 1e-5, "window peaks {heard:?}");
+        crate::control_ui::settle_ids(&mut app.state);
+        let written = piano::notes(&app.state.session).to_vec();
+        let path = dir.join("Steps.lemon");
+        app.save_to(path.clone());
+        let mut reopened = App::new(None);
+        crate::project_io::open_headless(&mut reopened.state.session, &path).unwrap();
+        reopened.state.set_pattern(pattern);
+        assert_eq!(piano::notes(&reopened.state.session), written);
+        assert_eq!(render(&reopened), heard);
+
+        app.undo_key(false);
+        assert_eq!(notes(&app), before);
+        assert_eq!(app.state.session.history.at(), history);
+        assert!(render(&app)[2] < 1e-5);
+        for _ in 0..4 {
+            tap(&mut app, KeyCode::NumpadDivide);
+        }
+        assert_eq!(app.state.session.pat_pos, st, "back to the skipped step");
+        tap(&mut app, KeyCode::KeyX);
+        assert_eq!(notes(&app), [(0, st, 48, 100), (st, st, 50, 100)], "the next chord uses the normal gate again");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -344,7 +521,7 @@ mod tests_moved {
         assert_eq!(c.up(a), None, "a key is still held");
         c.down(m, 67, 90);
         assert_eq!(c.up(b), None);
-        assert_eq!(c.up(m), Some(vec![(48, 100), (52, 100), (67, 90)]));
+        assert_eq!(c.up(m), Some(Entry { keys: vec![(48, 100), (52, 100), (67, 90)], extra_ticks: 0 }));
         assert_eq!(c.up(a), None, "a note not held gives nothing");
         c.down(a, 48, 100);
         c.clear();

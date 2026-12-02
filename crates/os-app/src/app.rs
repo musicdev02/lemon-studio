@@ -15,7 +15,7 @@ use crate::knobs::KnobUi;
 use crate::history::ChannelControl;
 use crate::project_io::WriteKind;
 use std::borrow::Cow;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use os_engine::PlayMode;
 use os_model::{ChannelKind, Note, Project};
@@ -1000,6 +1000,7 @@ pub enum Drag {
     /// Piano roll: move notes (originals by index), resize their ends, erase, draw velocities.
     NoteMove { x0: f32, y0: f32, orig: Vec<(usize, Note)> },
     NoteResize { x0: f32, orig: Vec<(usize, Note)> },
+    GhostNote { pattern: u16, history: usize, x0: f32, y0: f32, index: usize, original: Note, resize: bool },
     NoteErase,
     /// Mute tool swipe: every note touched gets `on` (the first note's new state, §9).
     NoteMute { on: bool },
@@ -1009,7 +1010,7 @@ pub enum Drag {
     /// Select tool marquee from (x0, y0); `base` = selection kept (Ctrl adds).
     Marquee { x0: f32, y0: f32, base: Vec<usize> },
     /// Slice tool line, Zoom tool box, Playback scrub.
-    Slice,
+    Slice { from: (f32, f32), pattern: u16, channel: u16 },
     ZoomBox { x0: f32, y0: f32 },
     Scrub { tick: f32 },
     /// Ruler: move the play-start marker; right-drag a time selection from `t0`.
@@ -1427,6 +1428,8 @@ pub struct App {
     pub theme: Theme,
     #[cfg(feature = "stock-soundfont")]
     pub(crate) instrument_capture: Option<crate::instrument_capture_ui::Pending>,
+    #[cfg(feature = "stock-soundfont")]
+    pub(crate) sample_map_work: Option<crate::sample_map_ui::Pending>,
     /// The dropout log's watch (`crate::dropout_log`), and whether the transport played at the last tick: a start is
     /// logged.
     #[cfg(target_os = "linux")]
@@ -1627,6 +1630,8 @@ impl App {
         let mut app = App {
             #[cfg(feature = "stock-soundfont")]
             instrument_capture: None,
+            #[cfg(feature = "stock-soundfont")]
+            sample_map_work: None,
             #[cfg(target_os = "linux")]
             audio_watch: Default::default(),
             #[cfg(target_os = "linux")]
@@ -2014,7 +2019,17 @@ impl App {
     }
 
     pub fn cancel_export(&mut self) {
-        if self.state.session.export.is_some() && self.state.session.transport.cancel_export() {
+        if self.state.session.export.is_none() {
+            return;
+        }
+        let worker = self.state.session.transport.cancel_export();
+        // A completed track is still staged until the final playlist batch publishes.
+        let playlist = if let Some(crate::playlist::Render::Tracks { cancelled, .. }) = &mut self.playlist_render {
+            !std::mem::replace(cancelled, true)
+        } else {
+            false
+        };
+        if worker || playlist {
             self.state.message = Some("Cancelling export…".into());
             self.invalidate();
         }
@@ -2321,6 +2336,20 @@ impl App {
                     self.quant_command(crate::quantize::QCmd::Template(Some(p)));
                 }
             }
+            Then::SaveQuantGroove(groove) => {
+                if let Some(path) = file {
+                    let ext = crate::quantize::GROOVE_EXTENSION;
+                    let message = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext)) {
+                        match groove.save(&path) {
+                            Ok(()) => format!("Saved groove {}", path.display()),
+                            Err(e) => format!("Could not save groove: {e}"),
+                        }
+                    } else {
+                        format!("Use the .{ext} file extension to save a groove")
+                    };
+                    self.say(message);
+                }
+            }
             Then::ChopPattern => {
                 if let Some(p) = file {
                     self.chop_command(Some(p));
@@ -2462,7 +2491,7 @@ impl App {
             #[cfg(feature = "stock-soundfont")]
             Then::OpenSampleMap => {
                 if let Some(path) = file {
-                    crate::sample_map_ui::read_bank(self, &path);
+                    crate::sample_map_ui::read_bank(self, path);
                 }
             }
             #[cfg(feature = "stock-soundfont")]
@@ -2585,7 +2614,10 @@ impl App {
         self.remote = Default::default();
         self.piano_script = None;
         #[cfg(feature = "stock-soundfont")]
-        crate::instrument_capture_ui::cancel(self, false);
+        {
+            crate::instrument_capture_ui::cancel(self, false);
+            crate::sample_map_ui::forget_project(self);
+        }
         let s = &mut self.state;
         s.link_box = None;
         s.multilink = Default::default();
@@ -2755,7 +2787,6 @@ impl App {
             self.sync_effects();
             self.sync_wrapped();
             self.sync_osc3();
-            self.follow_osc3_samples();
             self.sync_citrus();
             self.sync_smith();
             self.sync_slicer();
@@ -2764,6 +2795,9 @@ impl App {
             self.sync_native();
         }
         self.host(crate::control::host::sample_loads);
+        if self.state.session.loading.is_none() {
+            self.follow_osc3_samples();
+        }
         // A native generator waits for its first check in a child process (`Plugins::instrument_ready`).
         if let Some(index) = self.host(crate::control::host::pending_plugin) {
             let name = self.state.session.plugins.available.get(index).map(|a| a.desc.name.clone()).unwrap_or_default();
@@ -3816,6 +3850,15 @@ impl App {
 
     /// A template or duration mode picked for the Quantize dialog (its menus, its file dialog).
     pub fn quant_command(&mut self, c: crate::quantize::QCmd) {
+        if c == crate::quantize::QCmd::SaveGroove {
+            match crate::piano_dlg::capture_groove(&self.state) {
+                Ok(groove) => self.file_dialog(crate::filedlg::FileDlg::new(
+                    crate::filedlg::Mode::Save, "Save quantize groove", "quantizer", crate::dialog::Then::SaveQuantGroove(groove),
+                ).filter("Lemon groove", &[crate::quantize::GROOVE_EXTENSION]).name("Groove")),
+                Err(e) => self.say(e),
+            }
+            return;
+        }
         if let Some(m) = crate::piano_dlg::quant_cmd(&mut self.state, c) {
             self.state.message = Some(m);
         }
@@ -3935,14 +3978,17 @@ impl App {
             }
             Act::TemplateFolder => {
                 let chop = s.piano_dlg.tool == dlg::Tool::Chop;
-                let (path, home) = if chop {
-                    (s.piano_dlg.chop_pat.0.path.as_deref(), crate::chop::folder())
+                use crate::dialog::Then;
+                use crate::filedlg::{FileDlg, Mode};
+                let dlg = if chop {
+                    let home = crate::chop::folder();
+                    let dir = s.piano_dlg.chop_pat.0.path.as_deref().and_then(Path::parent).unwrap_or(&home);
+                    FileDlg::new(Mode::Open, "Load chopping pattern", "chopper", Then::ChopPattern).filter("Score", &["fsc"]).start(Some(dir))
                 } else {
-                    (s.piano_dlg.quant_tpl.path(), crate::quantize::folder())
+                    FileDlg::new(Mode::Open, "Load quantize template", "quantizer", Then::QuantTemplate)
+                        .filter("Groove or score", &[crate::quantize::GROOVE_EXTENSION, "fsc"])
+                        .start(s.piano_dlg.quant_tpl.path().and_then(Path::parent))
                 };
-                let dir = path.and_then(std::path::Path::parent).map(std::path::Path::to_path_buf).unwrap_or(home);
-                let (title, key, then) = if chop { ("Load chopping pattern", "chopper", crate::dialog::Then::ChopPattern) } else { ("Load quantize template", "quantizer", crate::dialog::Then::QuantTemplate) };
-                let dlg = crate::filedlg::FileDlg::new(crate::filedlg::Mode::Open, title, key, then).filter("Score", &["fsc"]).start(Some(&dir));
                 self.file_dialog(dlg);
             }
             Act::Keys => {
@@ -4481,6 +4527,7 @@ impl App {
         }
         let _ = crate::rack::sync_playback(&mut self.state.session);
         self.playback_damage();
+        self.surface_tick();
         self.has_damage()
     }
 
@@ -5260,26 +5307,24 @@ impl App {
         };
         match loaded {
             Ok((t, text)) => {
-                self.theme_mark(crate::theme_library::Step::Other);
                 let to_citrus = !fl && self.design() != Design::Citrus;
+                if remember && to_citrus && let Err(e) = save_design(Design::Citrus) {
+                    self.state.message = Some(format!("Could not save skin: {e}"));
+                    return self.invalidate();
+                }
+                if remember && fl {
+                    if !self.save_theme_change(text.as_deref()) {
+                        return;
+                    }
+                } else {
+                    self.theme_mark(crate::theme_library::Step::Other);
+                }
                 self.theme = t;
-                // Theme ▸ Options read and rewrite the applied .flstheme (spec: ui/settings-choices.md "Light mode and
-                // clip note colours").
+                // Theme ▸ Options read and rewrite the applied .flstheme.
                 self.state.theme_base = text.clone();
                 self.state.fl_text = text;
                 os_theme::set_current(&self.theme.colors);
                 crate::wallpaper::forget();
-                if remember && to_citrus {
-                    save_design(Design::Citrus);
-                }
-                // Kept as the text taken in: its picture names made absolute.
-                if remember && fl && let (Some(d), Some(text)) = (theme_dir(), &self.state.fl_text) {
-                    let _ = std::fs::create_dir_all(&d);
-                    let keep = d.join("current.flstheme");
-                    if keep.as_path() != path {
-                        let _ = std::fs::write(keep, text);
-                    }
-                }
                 self.sync_preset();
                 self.state.message = Some(if to_citrus { format!("Theme: {name} (Citrus skin)") } else { format!("Theme: {name}") });
             }
@@ -5296,14 +5341,15 @@ impl App {
     /// Switch to skin `d`, keeping the applied theme (a `.flstheme` colours either skin; with none, Citrus may load the
     /// saved `theme.txt`). `remember` = keep the choice for the next start (`design.txt` in the user folder).
     pub fn set_design(&mut self, d: Design, remember: bool) {
+        if remember && let Err(e) = save_design(d) {
+            self.state.message = Some(format!("Could not save skin: {e}"));
+            return self.invalidate();
+        }
         self.theme = match &self.state.fl_text {
             Some(text) => skin_theme(d, &self.theme.name.clone(), Some(text)),
             None => design_theme(d, remember),
         };
         os_theme::set_current(&self.theme.colors);
-        if remember {
-            save_design(d);
-        }
         self.sync_preset();
         self.state.message = Some(format!("Skin: {}", d.name()));
         self.invalidate();
@@ -5313,17 +5359,15 @@ impl App {
     /// stock Dark theme's text when no `.flstheme` is applied, and keeps it as `current.flstheme` for the next start
     /// (spec: ui/settings-choices.md "Light mode and clip note colours").
     pub fn toggle_theme_option(&mut self, label: &str) {
-        self.theme_mark(crate::theme_library::Step::Other);
         let on = !self.state.fl_theme().override_clips;
         let text = self.state.fl_text.as_deref().unwrap_or(os_theme::fl::DARK_TEXT);
         let text = os_theme::fl::set_key(text, "OverrideClips", if on { "1" } else { "0" });
+        if !self.save_theme_change(Some(&text)) {
+            return;
+        }
         let palette = os_theme::design::palette(self.design(), Some(&os_theme::FlTheme::parse(&text)));
         self.theme = os_theme::Theme::new(&self.theme.name.clone(), palette, self.theme.adjust);
         os_theme::set_current(&self.theme.colors);
-        if let Some(d) = theme_dir() {
-            let _ = std::fs::create_dir_all(&d);
-            let _ = std::fs::write(d.join("current.flstheme"), &text);
-        }
         self.state.fl_text = Some(text);
         self.sync_preset();
         self.state.message = Some(format!("{label}: {}", if on { "on" } else { "off" }));
@@ -5875,16 +5919,14 @@ impl App {
             SAct::Skin(i) => {
                 if let Some(d) = Design::ALL.get(i).copied() {
                     self.set_design(d, true);
-                    self.state.message = Some(format!("Skin: {}", d.name()));
                 }
             }
             SAct::Button("Reset") => {
-                self.theme_mark(crate::theme_library::Step::Other);
+                if !self.save_theme_change(None) {
+                    return;
+                }
                 self.theme = design_theme(self.design(), false);
                 os_theme::set_current(&self.theme.colors);
-                if let Some(d) = theme_dir() {
-                    let _ = std::fs::remove_file(d.join("current.flstheme"));
-                }
                 self.state.fl_text = None;
                 self.state.theme_base = None;
                 self.sync_preset();
@@ -5892,16 +5934,13 @@ impl App {
             }
             SAct::Preset(i) => {
                 if let Some((name, text)) = st.themes.get(i).cloned() {
-                    self.theme_mark(crate::theme_library::Step::Other);
+                    if !self.save_theme_change(Some(&text)) {
+                        return;
+                    }
                     self.theme = skin_theme(self.design(), &name, Some(&text));
                     os_theme::set_current(&self.theme.colors);
                     self.state.fl_text = Some(text.clone());
-                    self.state.theme_base = Some(text.clone());
-                    // Remembered like an imported theme (loaded at the next start).
-                    if let Some(d) = theme_dir() {
-                        let _ = std::fs::create_dir_all(&d);
-                        let _ = std::fs::write(d.join("current.flstheme"), &text);
-                    }
+                    self.state.theme_base = Some(text);
                     self.sync_preset();
                     self.state.message = Some(format!("Theme: {name}"));
                 }
@@ -5950,6 +5989,7 @@ impl App {
             s.session.project.mixer.iter().find(|m| m.index == t).and_then(|m| m.name.clone()).unwrap_or_else(|| if t == 0 { "Master".into() } else { format!("Bus {t}") })
         };
         Some(match *a {
+            Action::Knob(crate::knobs::KnobId::Macro(t, k, id)) => return crate::container_ui::macro_automation(s, t, k, id),
             Action::Knob(crate::knobs::KnobId::ChanVol(row)) => {
                 let ch = chan(row).filter(|ch| ch.kind != ChannelKind::Automation)?;
                 (target::channel(ch.index, target::CHANNEL_VOLUME), format!("{} - Channel volume", chan_name(row)), ch.volume)
@@ -6139,6 +6179,21 @@ impl App {
                     self.drag_notes(x0, 0.0, &orig, true);
                     self.state.session.dirty = true;
                 }
+                Drag::GhostNote { pattern, history, x0, y0, index, original, resize } => {
+                    if self.state.pattern() == pattern && self.state.session.history.done == history
+                        && piano::notes(&self.state.session).get(index).is_some_and(|n| n.id.0 == original.id.0)
+                    {
+                        self.drag_notes(x0, y0, &[(index, original)], resize);
+                        self.state.session.dirty = true;
+                    } else {
+                        self.drag = None;
+                        if self.state.session.history.done == history {
+                            piano::finish_edit_in(&mut self.state, pattern);
+                        }
+                        self.hold_key(None, false);
+                        self.damage_piano();
+                    }
+                }
                 Drag::NoteErase => self.erase_at(x, y),
                 Drag::NoteMute { on } => self.mute_at(x, y, on),
                 Drag::NotePaint { key, start, len } => self.paint_notes(key, start, len),
@@ -6156,10 +6211,9 @@ impl App {
                     }
                     self.damage_piano();
                 }
-                Drag::Slice => {
+                Drag::Slice { from, pattern, channel } => {
                     if let Some(g) = self.piano_geom() {
-                        let t = crate::piano_snap::place(&self.state, &g, g.tick_at(x), self.alt);
-                        self.state.piano.overlay = Some(Overlay::Slice(t));
+                        self.state.piano.overlay = self.piano_slice_cut(&g, from, pattern, channel).map(Overlay::Slice);
                     }
                     self.damage_piano();
                 }
@@ -6461,7 +6515,7 @@ impl App {
             }
             return true;
         }
-        let (hover, mut hint, rect) = match self.top_hit(x, y) {
+        let (hover, mut hint, mut rect) = match self.top_hit(x, y) {
             Some(h) => (Some(h.action.clone()), h.hint.clone(), Some(h.rect)),
             None => (None, Cow::Borrowed(""), None),
         };
@@ -6483,8 +6537,14 @@ impl App {
         let resize = matches!(hover, Some(Action::PianoNote(_)))
             && matches!(self.state.piano.tool, Tool::Draw | Tool::Paint | Tool::Select)
             && rect.is_some_and(|r| x >= r.right() - resize_zone(r.w));
+        let ghost = (hover == Some(Action::PianoGrid)).then(|| self.editable_ghost(x, y)).flatten();
+        if let Some((_, nr, row)) = ghost {
+            let name = crate::piano_tools::channel_name(&self.state, row);
+            hint = Cow::Owned(format!("{name} ghost note. Drag to move it or drag its end to resize"));
+            rect = Some(nr);
+        }
         // Playlist: the clip under the mouse (automation clips show their points) and the resize cursor on clip edges.
-        let mut resize = resize;
+        let mut resize = resize || ghost.is_some_and(|(_, nr, _)| x >= nr.right() - resize_zone(nr.w));
         // The ends of the Playlist's and Piano roll's horizontal thumbs zoom (spec: ui/scroll-bars.md §4).
         if let Some(b) = hover.as_ref().and_then(|a| if let Action::Scrollbar(t) = a { self.bar(*t) } else { None }) {
             let along = if b.vertical { y - b.track.y } else { x - b.track.x };
@@ -7312,9 +7372,7 @@ impl App {
     /// ui/piano-roll.md §8). Returns whether this press was the second click.
     fn ghost_double(&mut self, x: f32, y: f32) -> bool {
         let s = &self.state;
-        let Some(g) = self.piano_geom().filter(|_| s.piano.ghosts) else { return false };
-        let ch = piano::channel(s);
-        let ghost = piano::notes(&s.session).iter().rev().filter(|n| Some(n.channel) != ch).find(|n| g.note_rect(n).is_some_and(|r| r.contains(x, y)));
+        let ghost = self.piano_geom().and_then(|g| piano::ghost_at(s, &g, x, y)).map(|i| &piano::notes(&s.session)[i]);
         let Some(row) = ghost.and_then(|n| s.session.project.channels.iter().position(|c| c.index == n.channel)) else {
             self.ghost_right = None;
             return false;
@@ -7413,11 +7471,15 @@ impl App {
         }
         let had_overlay = self.state.piano.overlay.take().is_some();
         match self.drag.clone() {
-            Some(Drag::Slice) => {
+            Some(Drag::Slice { from, pattern, channel }) => {
                 if let Some(g) = self.piano_geom() {
-                    let t = crate::piano_snap::place(&self.state, &g, g.tick_at(self.mouse.0), self.alt);
-                    if piano::slice(&mut self.state, t) > 0 {
-                        self.state.session.dirty = true;
+                    match self.piano_slice_cut(&g, from, pattern, channel) {
+                        Some(piano::SliceCut::Full(tick)) => { piano::slice(&mut self.state, tick); }
+                        Some(piano::SliceCut::Line { line, alt }) => {
+                            let cut = piano::slice_line_positions(&self.state, &g, line, alt);
+                            piano::split_at(&mut self.state, &cut);
+                        }
+                        None => {}
                     }
                 }
             }
@@ -7438,6 +7500,12 @@ impl App {
         }
         if had_overlay {
             self.damage_piano();
+        }
+        if let Some(Drag::GhostNote { pattern, history, .. }) = self.drag.take_if(|d| matches!(d, Drag::GhostNote { .. })) {
+            if self.state.session.history.done == history {
+                piano::finish_edit_in(&mut self.state, pattern);
+            }
+            return self.damage_piano();
         }
         if matches!(self.drag, Some(Drag::NoteMove { .. } | Drag::NoteResize { .. } | Drag::NoteErase | Drag::NoteMute { .. } | Drag::NotePaint { .. } | Drag::NotePaintDrums { .. })) {
             piano::finish_edit(&mut self.state);
@@ -7467,6 +7535,8 @@ impl App {
         let mut dt = crate::piano_snap::delta(&self.state, &g, from, (x - x0) / g.ppt, self.alt, &skip);
         let mut held = None;
         let was_held = self.state.piano.held;
+        let channel = orig.first().map(|(_, note)| note.channel);
+        let active = channel == piano::channel(&self.state);
         let rects = |s: &State| -> Vec<Rect> {
             let notes = piano::notes(&s.session);
             orig.iter().filter_map(|&(i, _)| notes.get(i).and_then(|n| g.note_rect(n))).collect()
@@ -7484,7 +7554,7 @@ impl App {
                 }
             }
             let first = orig.first().and_then(|&(i, _)| p.notes.get(i)).map(|n| n.length);
-            if let Some(len) = first {
+            if let Some(len) = first.filter(|_| active) {
                 s.piano.last_len = len;
             }
         } else {
@@ -7526,7 +7596,7 @@ impl App {
                 self.key_velocity = o.velocity;
             }
             let play = self.audition();
-            self.hold_key(held, play);
+            self.hold_key_on(held, play, channel);
         }
     }
 
@@ -7545,6 +7615,10 @@ impl App {
     }
 
     fn hold_key(&mut self, key: Option<i32>, play: bool) {
+        self.hold_key_on(key, play, piano::channel(&self.state));
+    }
+
+    fn hold_key_on(&mut self, key: Option<i32>, play: bool, channel: Option<u16>) {
         if self.state.piano.held == key {
             return;
         }
@@ -7552,7 +7626,7 @@ impl App {
         if let Some((row, k, _)) = self.mouse_note.take() {
             self.state.session.live(crate::session::Live::NoteOff { row, key: k });
         }
-        let row = piano::channel(&self.state).and_then(|ch| self.state.session.project.channels.iter().position(|c| c.index == ch));
+        let row = channel.and_then(|ch| self.state.session.project.channels.iter().position(|c| c.index == ch));
         if let (Some(k), true, Some(row)) = (key, play, row) {
             let k = k.clamp(0, crate::piano::TOP_KEY) as u16;
             self.sync_live();
@@ -8658,6 +8732,9 @@ impl App {
         if pressed && (self.info_editing() || self.folder_cell_editing() || self.name_editing()) {
             return false;
         }
+        if !ctrl && !alt && !self.shift && self.step_edit_key(code, pressed) {
+            return true;
+        }
         if !pressed {
             if let Some(i) = self.perf_typed.iter().position(|h| h.0 == code) {
                 let (_, note) = self.perf_typed.remove(i);
@@ -8833,9 +8910,65 @@ impl App {
         if alt { key } else { s.piano.snap_key(key, 0, piano::TOP_KEY) }
     }
 
+    fn editable_ghost(&self, x: f32, y: f32) -> Option<(usize, Rect, usize)> {
+        let s = &self.state;
+        if !s.piano.editable_ghosts || s.piano.tool != Tool::Draw || self.ctrl {
+            return None;
+        }
+        let g = self.piano_geom()?;
+        let index = piano::ghost_at(s, &g, x, y)?;
+        let note = &piano::notes(&s.session)[index];
+        let row = s.session.project.channels.iter().position(|c| c.index == note.channel)?;
+        g.note_rect(note).map(|r| (index, r, row))
+    }
+
+    fn piano_slice_cut(&self, g: &Geom, from: (f32, f32), pattern: u16, channel: u16) -> Option<piano::SliceCut> {
+        if self.state.pattern() != pattern || piano::channel(&self.state) != Some(channel) {
+            return None;
+        }
+        let to = g.slice_point(self.mouse.0, self.mouse.1);
+        let place = || crate::piano_snap::place(&self.state, g, to.0, self.alt);
+        if self.shift || from == to {
+            return Some(piano::SliceCut::Full(place()));
+        }
+        let mut line = piano::SliceLine { from, to }.visible(g)?;
+        let vertical = from.0 == to.0;
+        if vertical {
+            let tick = place() as f32;
+            line.from.0 = tick;
+            line.to.0 = tick;
+        }
+        Some(piano::SliceCut::Line { line, alt: self.alt || vertical })
+    }
+
+    fn start_ghost_drag(&mut self, x: f32, y: f32) {
+        crate::piano_dlg::cancel_note_tool(&mut self.state);
+        let Some((index, rect, _)) = self.editable_ghost(x, y) else { return };
+        let Some(g) = self.piano_geom() else { return };
+        if piano::note_at(&self.state, &g, x, y).is_some() {
+            return;
+        }
+        crate::control_ui::settle_ids(&mut self.state);
+        let original = piano::notes(&self.state.session)[index];
+        let resize = x >= rect.right() - resize_zone(rect.w);
+        piano::snapshot_as(&mut self.state.session, "Edit Piano roll ghost note");
+        self.drag = Some(Drag::GhostNote {
+            pattern: self.state.pattern(), history: self.state.session.history.done, x0: x, y0: y, index, original, resize,
+        });
+        if resize {
+            self.resize_cursor = true;
+        } else {
+            self.key_velocity = original.velocity;
+            self.hold_key_on(Some(i32::from(original.key)), self.audition(), Some(original.channel));
+        }
+    }
+
     /// Left click in the piano roll (spec: ui/piano-roll.md §8 Draw tool, §9 other tools).
     fn piano_click(&mut self, a: &Action) {
         let (x, y) = self.mouse;
+        if *a == Action::PianoGrid && self.editable_ghost(x, y).is_some() {
+            return self.start_ghost_drag(x, y);
+        }
         let Some(g) = self.piano_geom() else { return };
         let Some(ch) = piano::channel(&self.state) else {
             self.state.message = Some("Piano roll: no channel selected".into());
@@ -8905,8 +9038,10 @@ impl App {
                     return;
                 }
                 Tool::Slice => {
-                    self.drag = Some(Drag::Slice);
-                    self.state.piano.overlay = Some(Overlay::Slice(crate::piano_snap::place(&self.state, &g, g.tick_at(x), self.alt)));
+                    crate::piano_dlg::cancel_note_tool(s);
+                    let (from, pattern) = (g.slice_point(x, y), s.pattern());
+                    self.drag = Some(Drag::Slice { from, pattern, channel: ch });
+                    self.state.piano.overlay = self.piano_slice_cut(&g, from, pattern, ch).map(Overlay::Slice);
                     self.damage_piano();
                     return;
                 }
@@ -10555,11 +10690,10 @@ pub fn saved_design() -> Design {
         .unwrap_or(if cfg!(test) { Design::Citrus } else { Design::Lemon })
 }
 
-fn save_design(d: Design) {
-    if let Some(dir) = theme_dir() {
-        let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(dir.join("design.txt"), d.name());
-    }
+fn save_design(d: Design) -> std::io::Result<()> {
+    let Some(dir) = theme_dir() else { return Ok(()) };
+    std::fs::create_dir_all(&dir)?;
+    os_session::replace_file::replace(&dir.join("design.txt"), d.name().as_bytes())
 }
 
 /// The saved `current.flstheme` colors either skin. Citrus falls back to the legacy token file when no FL theme is
@@ -11501,6 +11635,69 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(&legacy_file).unwrap(), legacy);
         assert!(std::fs::read_to_string(dir.join("current.flstheme")).unwrap().contains("OverrideClips=1"));
+        THEME_DIR.with(|d| *d.borrow_mut() = None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_theme_import_or_undo_keeps_the_active_theme_and_history() {
+        use crate::views::settings::{NOTE_COLORS_CHECK, SAct, THEME};
+        let dir = std::env::temp_dir().join(format!("lemon-theme-commit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        THEME_DIR.with(|d| *d.borrow_mut() = Some(dir.clone()));
+        let original = "Option=255\nOverrideClips=0\n";
+        let replacement = "Option=16711680\nOverrideClips=0\n";
+        let current = dir.join("current.flstheme");
+        let saved = dir.join("earlier.flstheme");
+        let imported = dir.join("Indigo.flstheme");
+        std::fs::write(&current, original).unwrap();
+        std::fs::write(&imported, replacement).unwrap();
+        let mut app = App::new(None);
+        app.open_settings(THEME);
+        let old_palette = app.theme.colors.clone();
+        let load = |app: &mut App| {
+            crate::dialog::fake::answer(Some(imported.clone()));
+            app.settings_act(SAct::Button("Load theme..."));
+        };
+        let block = || {
+            std::fs::rename(&current, &saved).unwrap();
+            std::fs::create_dir(&current).unwrap();
+        };
+        let unblock = || {
+            std::fs::remove_dir(&current).unwrap();
+            std::fs::rename(&saved, &current).unwrap();
+        };
+        block();
+        load(&mut app);
+        assert!(app.state.message.as_deref().unwrap().contains("Could not save"));
+        assert_eq!(app.theme.colors, old_palette);
+        assert_eq!(app.state.fl_text.as_deref(), Some(original));
+        assert!(app.state.settings.history.undo.is_empty());
+        app.settings_act(SAct::Preset(3));
+        app.settings_act(SAct::Check(NOTE_COLORS_CHECK));
+        app.settings_act(SAct::Button("Reset"));
+        assert_eq!(app.theme.colors, old_palette);
+        assert!(app.state.settings.history.undo.is_empty());
+        assert_eq!(std::fs::read_to_string(&saved).unwrap(), original);
+        unblock();
+
+        load(&mut app);
+        assert_eq!(app.state.fl_text.as_deref(), Some(replacement));
+        assert_ne!(app.theme.colors, old_palette);
+        assert_eq!(app.state.settings.history.undo.len(), 1);
+        assert_eq!(App::new(None).state.fl_text.as_deref(), Some(replacement));
+        block();
+        assert!(app.theme_undo(false).contains("Could not save"));
+        assert_eq!(app.state.fl_text.as_deref(), Some(replacement));
+        assert_eq!(app.state.settings.history.undo.len(), 1);
+        assert!(app.state.settings.history.redo.is_empty());
+        unblock();
+
+        assert!(app.theme_undo(false).starts_with("Undo:"));
+        assert_eq!(App::new(None).theme.colors, old_palette);
+        assert!(app.theme_undo(true).starts_with("Redo:"));
+        assert_eq!(App::new(None).state.fl_text.as_deref(), Some(replacement));
+        assert_eq!(std::fs::read_to_string(imported).unwrap(), replacement);
         THEME_DIR.with(|d| *d.borrow_mut() = None);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -15601,6 +15798,240 @@ mod tests {
         assert_eq!(app.state.session.project.automation(ch).unwrap().points[0].value, 0.25);
     }
 
+    #[test]
+    fn automation_point_units_apply_undo_and_reopen_with_exact_playback() {
+        use crate::keys::{Key, NamedKey};
+        use crate::playlist as pl;
+        use os_model::{Clip, ClipSource, Note, target};
+
+        let dir = std::env::temp_dir().join(format!("lemon-point-units-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("Tone.wav");
+        let stereo: Vec<_> = (0..48_000).flat_map(|i| [(i as f32 * 0.07).sin() * 0.25; 2]).collect();
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&wav).unwrap(), 48_000, &stereo).unwrap();
+        let mut p = test_project();
+        p.channels[0].sample_path = Some(wav.to_string_lossy().into_owned());
+        p.channels[0].misc.main_pitch = true;
+        p.channels[0].misc.pitch_range = 2;
+        p.patterns[0].notes = vec![Note { length: 96, ..Note::step(0, 0) }];
+        let mut arr = os_flp::project::default_arrangement();
+        arr.clips.push(Clip::new(0, 384, 0, ClipSource::Pattern(1)));
+        p.arrangements = vec![arr];
+        let mut app = App::new(None);
+        app.state.session.project = crate::locked::Locked::new(p);
+
+        let begin = |app: &mut App, channel, point| {
+            let menu = pl::point_menu(&app.state, channel, point, 0.0, 0.0);
+            let i = menu.items.iter().position(|item| item.label == "Enter value..." && item.enabled).unwrap();
+            app.state.playlist.popup = Some(menu);
+            app.act(Action::PlPopup(i));
+            app.state.playlist.edit.as_ref().unwrap().text.clone()
+        };
+        let apply = |app: &mut App, text: &str| {
+            assert!(app.state.playlist.edit.as_ref().unwrap().sel);
+            for ch in text.chars() {
+                app.key(&Key::Character(ch.to_string()), false, false);
+            }
+            app.key(&Key::Named(NamedKey::Enter), false, false);
+        };
+        let value = |app: &App, channel| app.state.session.project.automation(channel).unwrap().points[0].value;
+        let initial = 0.331_234_567;
+        let tempo = pl::create_automation(&mut app.state, target::TEMPO, "Tempo", initial);
+        let point = &mut app.state.session.project.get_mut().automation_mut(tempo).unwrap().points[0];
+        point.beat = 0.125;
+        point.tension = -0.25;
+        let steps = app.state.session.history.done();
+        assert!(begin(&mut app, tempo, 0).ends_with(" BPM"));
+        app.key(&Key::Named(NamedKey::Enter), false, false);
+        assert_eq!(value(&app, tempo), initial);
+        assert_eq!(app.state.session.history.done(), steps);
+        begin(&mut app, tempo, 0);
+        apply(&mut app, "50%");
+        assert_eq!(value(&app, tempo), 0.5);
+        let point = app.state.session.project.automation(tempo).unwrap().points[0];
+        assert_eq!((point.beat, point.tension), (0.125, -0.25));
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Arranger edit"));
+        assert_eq!(value(&app, tempo), initial);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some("Arranger edit"));
+        begin(&mut app, tempo, 0);
+        apply(&mut app, "0.625");
+        assert_eq!(value(&app, tempo), 0.625);
+        for point in 0..2 {
+            begin(&mut app, tempo, point);
+            apply(&mut app, if point == 0 { "120" } else { "120 bpm" });
+        }
+        assert_eq!(value(&app, tempo), pl::tempo_value(120.0));
+
+        let pitch_target = target::channel(0, target::CHANNEL_PITCH);
+        let channel_pitch = pl::create_automation(&mut app.state, pitch_target, "Channel pitch", 0.5);
+        let main_pitch = pl::create_automation(&mut app.state, target::MAIN_PITCH, "Main pitch", 0.5);
+        for point in 0..2 {
+            assert_eq!(begin(&mut app, channel_pitch, point), "+0 cents");
+            apply(&mut app, "+7 ST");
+            assert_eq!(begin(&mut app, main_pitch, point), "+0 cents");
+            apply(&mut app, "-300 cents");
+        }
+        assert_eq!(value(&app, channel_pitch), 5500.0 / 9600.0);
+        assert_eq!(value(&app, main_pitch), 900.0 / 2400.0);
+
+        let id = app.state.session.project.channel(channel_pitch).unwrap().id.0;
+        let command = crate::control::command::Command::SetAutomationTargets { channel: id, targets: vec![pitch_target, target::MAIN_PITCH] };
+        assert_eq!(begin(&mut app, channel_pitch, 0), "+700 cents");
+        crate::control_ui::command(&mut app.state, command.name(), None, vec![command]).unwrap();
+        let steps = app.state.session.history.done();
+        apply(&mut app, "12 st");
+        assert!(app.state.message.as_deref().is_some_and(|m| m.contains("units changed")));
+        assert_eq!(app.state.session.history.done(), steps);
+        assert_eq!(pl::value_text(&app.state, channel_pitch, value(&app, channel_pitch)), "57%");
+        assert_eq!(begin(&mut app, channel_pitch, 0), "57.3%");
+        apply(&mut app, "100 cents");
+        assert!(app.state.message.as_deref().is_some_and(|m| m.contains("normalized")));
+        assert_eq!(app.state.session.history.done(), steps);
+        begin(&mut app, channel_pitch, 0);
+        apply(&mut app, "0.625");
+        assert_eq!(value(&app, channel_pitch), 0.625);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Arranger edit"));
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Automation clip targets"));
+        assert_eq!(value(&app, channel_pitch), 5500.0 / 9600.0);
+
+        let path = dir.join("Points.lemon");
+        assert!(app.save_to_result(path.clone()));
+        app.open(path);
+        let reopened = &app.state.session.project;
+        let render = |p: &os_model::Project| {
+            let mut engine = os_engine::Engine::new(p, &mut os_engine::SampleLibrary::new(None), 48_000, os_engine::PlayMode::Song);
+            let mut out = Vec::new();
+            assert!(!engine.render_ticks(12, &mut out));
+            assert_eq!(engine.tempo(), 120.0);
+            out
+        };
+        let actual = render(reopened);
+        assert!(actual.iter().any(|s| s.abs() > 0.01));
+        let mut expected = (**reopened).clone();
+        expected.automations.iter_mut().filter(|a| a.channel == channel_pitch || a.channel == main_pitch).for_each(|a| a.targets.clear());
+        expected.init_controls.retain(|c| c.target != pitch_target && c.target != target::MAIN_PITCH);
+        expected.channels[0].pitch_cents = 700;
+        expected.main_pitch = Some(-300);
+        assert!(actual == render(&expected), "automation renders at the same pitch as the exact static cents");
+        expected.main_pitch = Some(0);
+        assert!(actual != render(&expected), "main pitch automation contributes to the rendered result");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn automation_tension_handles_work_on_trimmed_clips_and_reopen() {
+        use crate::playlist::{self as pl, PlDrag};
+        use os_model::{AutoMode, AutoPoint, Clip, ClipSource, target};
+
+        let dir = std::env::temp_dir().join(format!("lemon-auto-tension-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("Held.wav");
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&wav).unwrap(), 48_000, &vec![0.4; 96_000]).unwrap();
+        let mut project = test_project();
+        project.channels[0].sample_path = Some(wav.to_string_lossy().into_owned());
+        let mut app = App::new(None);
+        app.state.session.project = crate::locked::Locked::new(project);
+        let channel = pl::create_automation(&mut app.state, target::mixer(0, target::MIXER_VOLUME), "Gain curve", 0.25);
+        let ppq = u32::from(app.state.session.project.ppq);
+        let source = ClipSource::Channel(channel);
+        let p = app.state.session.project.get_mut();
+        let ch = p.channels.iter_mut().find(|ch| ch.index == channel).unwrap();
+        (ch.pan, ch.volume) = (-0.5, 0.75);
+        let a = p.automation_mut(channel).unwrap();
+        a.points = vec![
+            AutoPoint::new(0.0, 0.1),
+            AutoPoint { tension: 0.5, ..AutoPoint::new(4.0, 0.9) },
+            AutoPoint { mode: AutoMode::SmoothStairs, tension: -0.25, flag: 0, ..AutoPoint::new(5.0, 0.2) },
+        ];
+        a.lfo.speed = 12345;
+        let lfo = a.lfo.clone();
+        let arr = p.arrangement_mut().unwrap();
+        let trimmed = arr.clips.iter_mut().find(|c| c.source == source).unwrap();
+        trimmed.length = ppq * 5 / 2;
+        trimmed.window = Some((0.5, 3.0));
+        arr.clips.push(Clip::new(ppq * 4, ppq * 5, 2, source));
+        crate::control_ui::settle_ids(&mut app.state);
+        app.state.raise(Win::Playlist);
+        app.state.playlist_bar_w = 480.0;
+        app.state.playlist.row_h = 100.0;
+        let mut c = Canvas::new(1920, 1080, 1.0).unwrap();
+        frame(&mut app, &mut c, None);
+        let grid = hit_rect(&app, &Action::PlaylistArea);
+        let handle = |app: &App| {
+            let geom = pl::PGeom::new(&app.state, grid);
+            let clips = pl::clips(&app.state.session);
+            let i = clips.iter().position(|c| c.source == source && c.window.is_some()).unwrap();
+            let a = app.state.session.project.automation(channel).unwrap();
+            assert!(pl::point_x(&app.state.session, &geom, &clips[i], a.points[1].beat) > geom.body(&clips[i]).right());
+            let (x, y) = pl::tension_handle(&app.state.session, &geom, &clips[i], a, 1).unwrap();
+            assert_eq!(pl::handle_near(&app.state.session, &geom, i, x, y), Some(1));
+            assert_eq!(pl::point_near(&app.state.session, &geom, i, x, y), None);
+            (x, y)
+        };
+        let points = |app: &App| app.state.session.project.automation(channel).unwrap().points.clone();
+        let tension = |app: &App| points(app)[1].tension;
+        let original = points(&app);
+        let before_clips = pl::clips(&app.state.session).to_vec();
+        let steps = app.state.session.history.done();
+        let (x, y) = handle(&app);
+        app.mouse_move(x, y);
+        app.ctrl = true;
+        app.mouse_down();
+        assert!(matches!(app.drag, Some(Drag::Pl(PlDrag::Tension { .. }))));
+        app.mouse_move(x, y - 8.0);
+        assert!((tension(&app) - 0.51).abs() < 1e-6);
+        app.ctrl = false;
+        app.mouse_move(x, y - 16.0);
+        assert!((tension(&app) - 0.61).abs() < 1e-6, "releasing Ctrl affects only the added motion");
+        app.mouse_up();
+        assert_eq!(app.state.session.history.done(), steps + 1);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Arranger edit"));
+        assert_eq!(points(&app), original);
+
+        let render = |project: &os_model::Project| {
+            let mut e = os_engine::Engine::new(project, &mut os_engine::SampleLibrary::new(None), 48_000, os_engine::PlayMode::Song);
+            e.seek_tick(u64::from(ppq));
+            e.note_on(0, 60, 100);
+            let mut audio = [0.0f32; 1024];
+            e.process(&mut audio);
+            audio
+        };
+        let before = render(&app.state.session.project);
+        let reset = |app: &mut App, c: &mut Canvas| {
+            frame(app, c, None);
+            let (x, y) = handle(app);
+            app.mouse_move(x, y);
+            app.mouse_down_right();
+            app.mouse_up();
+        };
+        reset(&mut app, &mut c);
+        let mut straight = original.clone();
+        straight[1].tension = 0.0;
+        assert_eq!(points(&app), straight);
+        assert_eq!(pl::clips(&app.state.session), before_clips);
+        assert_eq!(app.state.session.history.done(), steps + 1);
+        reset(&mut app, &mut c);
+        assert_eq!(app.state.session.history.done(), steps + 1, "resetting zero creates no step");
+        let after = render(&app.state.session.project);
+        assert!(before.iter().zip(after).any(|(a, b)| (*a - b).abs() > 0.005), "tension changes audible gain");
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Reset automation tension"));
+        assert!(render(&app.state.session.project) == before);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some("Reset automation tension"));
+
+        let path = dir.join("Tension.lemon");
+        assert!(app.save_to_result(path.clone()));
+        app.open(path);
+        let p = &app.state.session.project;
+        let a = p.automation(channel).unwrap();
+        assert_eq!(a.points, straight);
+        assert_eq!(a.lfo, lfo);
+        assert_eq!((p.channel(channel).unwrap().pan, p.channel(channel).unwrap().volume), (-0.5, 0.75));
+        let trimmed = p.arrangement().unwrap().clips.iter().find(|c| c.source == source && c.window.is_some()).unwrap();
+        assert_eq!((trimmed.length, trimmed.window), (ppq * 5 / 2, Some((0.5, 3.0))));
+        assert!(render(p) == after);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// The CPU panel opens Settings > Audio; its combos open menus over the window and a choice becomes the audio
     /// settings (spec: ui/main-window.md "CPU panel", ui/settings.md "Audio").
     #[test]
@@ -17821,6 +18252,336 @@ mod tests {
     }
 
     #[test]
+    fn piano_slice_gesture_cuts_only_the_visible_crossings_with_snap_and_alt() {
+        use crate::keys::Key;
+        use crate::playlist::Snap;
+        use crate::snap::EditorSnap;
+        use os_engine::{Engine, PlayMode, SampleLibrary};
+        use os_model::{ChannelKind, Envelope};
+
+        let (mut app, mut canvas) = piano_with_note(100);
+        let pattern = app.state.pattern();
+        let row = app.state.selected_channel;
+        let other = app.state.session.project.channels.iter().enumerate().find(|(i, _)| *i != row).unwrap().1.index;
+        let channel = &mut app.state.session.project.get_mut().channels[row];
+        channel.kind = ChannelKind::Sampler;
+        channel.sample_path = None;
+        channel.plugin = None;
+        channel.plugin_state = None;
+        channel.enabled = true;
+        channel.mixer_track = 0;
+        channel.envelopes[Envelope::VOLUME] = Envelope {
+            enabled: true, delay: 100, attack: 100, hold: 100, decay: 100, sustain: 128, release: 100,
+            ..Envelope::default()
+        };
+        let ch = channel.index;
+        let make = |key, pan| {
+            let mut n = Note { key, pan, length: 144, release: 36, fine_pitch: 127, velocity: 94, ..Note::step(ch, 0) };
+            n.set_colour(6);
+            n
+        };
+        let mut ghost = Note { position: 12, channel: other, ..make(64, 0) };
+        ghost.set_muted(true);
+        piano::pattern_mut(&mut app.state.session).notes = vec![
+            make(70, 128), make(67, 0), make(64, 0), make(61, 0), make(58, 128), ghost,
+            Note { position: 135, length: 24, ..make(64, 0) },
+        ];
+        app.mark_saved();
+        let notes = |app: &App| piano::notes(&app.state.session).iter().map(|n| (*n, n.id.0)).collect::<Vec<_>>();
+        let original = notes(&app);
+        let history = app.state.session.history.done;
+        let render_voice = |app: &App| {
+            let mut lib = SampleLibrary::new(None);
+            let mut engine = Engine::new(&app.state.session.project, &mut lib, 24000, PlayMode::Pattern(pattern));
+            let mut stereo = Vec::new();
+            engine.render_ticks(180, &mut stereo);
+            stereo.chunks_exact(2).map(|f| f[1]).collect::<Vec<_>>()
+        };
+        let unsliced = render_voice(&app);
+        assert!(unsliced.iter().any(|x| x.abs() > 0.01));
+        app.key(&Key::Character("c".into()), false, false);
+        assert_eq!(app.state.piano.tool, Tool::Slice);
+        frame(&mut app, &mut canvas, None);
+        let g = app.piano_geom().unwrap();
+        let y = |key| g.y_of(key) + g.row * 0.5;
+        let point = |tick, key| (g.x_of(tick), y(key));
+
+        let verify = |app: &App, cuts: &[(u16, u32)]| {
+            let now = notes(app);
+            assert_eq!(now.len(), original.len() + cuts.len());
+            assert_eq!(now.iter().map(|v| v.1).collect::<std::collections::HashSet<_>>().len(), now.len());
+            for &(n, id) in &original {
+                let (head, _) = *now.iter().find(|v| v.1 == id).unwrap();
+                if let Some((_, cut)) = cuts.iter().find(|&&(key, cut)| n.channel == ch && key == n.key && n.position < cut && cut < n.position + n.length) {
+                    assert_eq!(head, Note { length: cut - n.position, ..n });
+                    let tail = now.iter().find(|(piece, _)| piece.channel == ch && piece.key == n.key && piece.position == *cut).unwrap();
+                    assert_eq!(tail.0, Note { position: *cut, length: n.position + n.length - cut, ..n });
+                    assert!(tail.1 != 0 && !original.iter().any(|v| v.1 == tail.1));
+                } else {
+                    assert_eq!(head, n);
+                }
+            }
+        };
+        let drag = |app: &mut App, from: (f32, f32), to: (f32, f32)| {
+            app.mouse_move(from.0, from.1);
+            app.mouse_down();
+            app.mouse_move(to.0, to.1);
+        };
+        let exact = [(67, 39), (64, 75), (61, 111)];
+        let snapped = [(67, 48), (64, 72), (61, 120)];
+        for (snap, alt, hits) in [(Snap::None, false, exact), (Snap::Step, false, snapped), (Snap::Step, true, exact)] {
+            app.state.piano.snap = EditorSnap::Grid(snap);
+            app.alt = alt;
+            frame(&mut app, &mut canvas, None);
+            let clean = canvas.pixmap.clone();
+            drag(&mut app, point(39.0, 67), point(111.0, 61));
+            let Some(Overlay::Slice(piano::SliceCut::Line { line, .. })) = app.state.piano.overlay else { panic!("the drag previews a segment") };
+            assert!((line.from.0 - 39.0).abs() < 0.01 && (line.to.0 - 111.0).abs() < 0.01);
+            assert!((line.from.1 - 67.0).abs() < 0.01 && (line.to.1 - 61.0).abs() < 0.01);
+            assert_eq!(notes(&app), original, "the preview leaves the project intact");
+            frame(&mut app, &mut canvas, None);
+            let pixel = |p: &tiny_skia::Pixmap, tick, key| p.pixel(g.x_of(tick).round() as u32, y(key).round() as u32);
+            assert_ne!(pixel(&canvas.pixmap, 75.0, 64), pixel(&clean, 75.0, 64));
+            assert_eq!(pixel(&canvas.pixmap, 111.0, 70), pixel(&clean, 111.0, 70));
+            app.mouse_up();
+            assert!(app.state.piano.overlay.is_none());
+            verify(&app, &hits);
+            assert_eq!(render_voice(&app), unsliced);
+            assert_eq!(app.state.session.history.done, history + 1);
+            app.undo_key(false);
+            assert_eq!(notes(&app), original);
+        }
+
+        crate::history_ui::ctrl_shift_z(&mut app.state);
+        let written = notes(&app);
+        let path = std::env::temp_dir().join(format!("lemon-piano-slice-line-{}.lemon", std::process::id()));
+        app.save_to(path.clone());
+        let mut reopened = App::new(None);
+        crate::project_io::open_headless(&mut reopened.state.session, &path).unwrap();
+        reopened.state.set_pattern(pattern);
+        assert_eq!(notes(&reopened), written);
+        assert_eq!(render_voice(&reopened), unsliced);
+        std::fs::remove_file(path).unwrap();
+        app.undo_key(false);
+        assert_eq!(notes(&app), original);
+
+        app.alt = false;
+        frame(&mut app, &mut canvas, None);
+        let x = g.x_of(40.0);
+        drag(&mut app, (x, y(64) - g.row * 0.25), (x, y(64) + g.row * 0.25));
+        app.mouse_up();
+        verify(&app, &[(64, 48)]);
+        app.undo_key(false);
+        assert_eq!(notes(&app), original);
+        frame(&mut app, &mut canvas, None);
+        drag(&mut app, (x, g.grid.y + 1.0), (x, g.grid.bottom() + 10.0));
+        app.mouse_up();
+        verify(&app, &[(70, 48), (67, 48), (64, 48), (61, 48), (58, 48)]);
+        assert_eq!(app.state.session.history.done, history + 1);
+    }
+
+    #[test]
+    fn piano_glue_joins_touching_notes_and_keeps_an_overlapping_voice() {
+        use crate::piano_tools::NCmd;
+        use crate::playlist::Cmd;
+        use os_engine::{Engine, PlayMode, SampleLibrary};
+        use os_model::{ChannelKind, Envelope};
+
+        let (mut app, mut canvas) = piano_with_note(100);
+        let pattern = app.state.pattern();
+        let channel = &mut app.state.session.project.get_mut().channels[app.state.selected_channel];
+        channel.kind = ChannelKind::Sampler;
+        channel.sample_path = None;
+        channel.plugin = None;
+        channel.plugin_state = None;
+        channel.enabled = true;
+        channel.mixer_track = 0;
+        channel.envelopes[Envelope::VOLUME] = Envelope {
+            enabled: true, delay: 100, attack: 100, hold: 100, decay: 100, sustain: 128, release: 100,
+            ..Envelope::default()
+        };
+        let ch = channel.index;
+        let note = |position, length, key| Note { length, key, pan: 0, ..Note::step(ch, position) };
+        let mut first = note(0, 72, 60);
+        first.set_colour(3);
+        let mut overlap = Note { pan: 128, release: 35, fine_pitch: 131, velocity: 70, ..note(36, 72, 60) };
+        overlap.set_colour(8);
+        let continuation = Note { position: 72, length: 24, ..first };
+        piano::pattern_mut(&mut app.state.session).notes = vec![first, overlap, continuation, note(90, 12, 64), note(96, 18, 60)];
+        app.mark_saved();
+        let rows = |app: &App| piano::notes(&app.state.session).iter().map(|n| (*n, n.id.0)).collect::<Vec<_>>();
+        let baseline = rows(&app);
+        let history = app.state.session.history.done;
+        let render = |app: &App| {
+            let mut lib = SampleLibrary::new(None);
+            let mut engine = Engine::new(&app.state.session.project, &mut lib, 24000, PlayMode::Pattern(pattern));
+            let mut stereo = Vec::new();
+            engine.render_ticks(144, &mut stereo);
+            stereo
+        };
+        let unchanged_voice = |audio: &[f32]| audio.chunks_exact(2).map(|f| f[1]).collect::<Vec<_>>();
+        let before = unchanged_voice(&render(&app));
+        assert!(before.iter().any(|x| x.abs() > 0.01), "the voice on the right is audible");
+
+        let glue = |app: &mut App, canvas: &mut Canvas| {
+            frame(app, canvas, None);
+            let button = hit_rect(app, &Action::PianoToolsMenu);
+            click(app, canvas, button);
+            let popup = app.state.playlist.popup.as_ref().unwrap();
+            let index = popup.items.iter().position(|i| i.cmd == Cmd::Piano(NCmd::Glue)).unwrap();
+            let item = hit_rect(app, &Action::PlPopup(index));
+            click(app, canvas, item);
+        };
+        app.state.piano.select(pattern, ch, vec![0, 1]);
+        glue(&mut app, &mut canvas);
+        assert_eq!(rows(&app), baseline, "overlapping voices alone do not glue");
+        assert_eq!(app.state.session.history.done, history);
+
+        app.state.piano.select(pattern, ch, vec![0, 1, 2, 3]);
+        glue(&mut app, &mut canvas);
+        let mut expected = baseline.clone();
+        expected[0].0.length = 96;
+        expected.remove(2);
+        assert_eq!(rows(&app), expected, "only the explicitly touching pair is joined");
+        assert_eq!(unchanged_voice(&render(&app)), before);
+        assert_eq!(app.state.session.history.done, history + 1);
+        app.undo_key(false);
+        assert_eq!(rows(&app), baseline);
+        crate::history_ui::ctrl_shift_z(&mut app.state);
+        assert_eq!(rows(&app), expected);
+
+        let path = std::env::temp_dir().join(format!("lemon-piano-glue-{}.lemon", std::process::id()));
+        app.save_to(path.clone());
+        let mut reopened = App::new(None);
+        crate::project_io::open_headless(&mut reopened.state.session, &path).unwrap();
+        reopened.state.set_pattern(pattern);
+        assert_eq!(rows(&reopened), expected);
+        assert_eq!(unchanged_voice(&render(&reopened)), before);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn piano_quantize_saves_and_reloads_a_selected_groove_in_another_meter() {
+        use crate::dialog::{DHit, fake};
+        use crate::keys::NamedKey;
+        use crate::knobs::KnobId;
+        use crate::piano_dlg::{Act, Knob, Tool};
+        use crate::piano_tools::NCmd;
+        use crate::playlist::{Cmd, Snap};
+        use crate::quantize::{Mode, QCmd};
+        use os_model::TimeMarker;
+
+        let (mut app, mut canvas) = piano_with_note(100);
+        let (source, ch) = (app.state.pattern(), piano::channel(&app.state).unwrap());
+        let other = app.state.session.project.channels.iter().find(|c| c.index != ch).unwrap().index;
+        let note = |channel, position, key, length, velocity| {
+            let mut n = Note { key, length, velocity, pan: 90, release: 33, ..Note::step(channel, position) };
+            n.set_colour(4);
+            n
+        };
+        piano::pattern_mut(&mut app.state.session).notes = vec![
+            note(ch, 84, 54, 36, 70), note(ch, 110, 60, 20, 85), note(other, 131, 60, 5, 50),
+            note(ch, 171, 62, 33, 120), note(ch, 240, 64, 12, 60),
+        ];
+        app.mark_saved();
+
+        let button = |app: &mut App, canvas: &mut Canvas, action| {
+            frame(app, canvas, None);
+            let r = hit_rect(app, &action);
+            click(app, canvas, r);
+        };
+        let menu = |app: &mut App, canvas: &mut Canvas, action, cmd| {
+            button(app, canvas, action);
+            let popup = app.state.playlist.popup.as_ref().unwrap();
+            let index = popup.items.iter().position(|i| i.cmd == cmd).unwrap();
+            button(app, canvas, Action::PlPopup(index));
+        };
+        let open = |app: &mut App, canvas: &mut Canvas| menu(app, canvas, Action::PianoToolsMenu, Cmd::Piano(NCmd::Dialog(Tool::Quantize)));
+        let rows = |app: &App| piano::notes(&app.state.session).to_vec();
+        let original = rows(&app);
+        let history = app.state.session.history.done;
+        app.state.piano.snap = crate::snap::EditorSnap::Grid(Snap::None);
+        frame(&mut app, &mut canvas, None);
+        let geom = app.piano_geom().unwrap();
+        let ruler = hit_rect(&app, &Action::PianoRuler);
+        app.mouse_move(geom.x_of(96.0), ruler.cy());
+        app.mouse_down_right();
+        app.mouse_move(geom.x_of(240.0), ruler.cy());
+        app.mouse_up();
+        assert_eq!(app.state.piano.range, Some((96, 240)));
+        open(&mut app, &mut canvas);
+        assert_ne!(rows(&app), original, "the built-in groove is audible while authoring");
+
+        let dir = std::env::temp_dir().join(format!("lemon-groove-app-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let groove = dir.join("Lopsided.lemon-groove");
+        fake::live(true);
+        menu(&mut app, &mut canvas, Action::PianoDlg(Act::TemplateMenu), Cmd::Quant(QCmd::SaveGroove));
+        assert!(app.modal_open());
+        typed(&mut app, dir.join("Lopsided").to_str().unwrap());
+        named(&mut app, NamedKey::Enter);
+        assert!(!app.modal_open());
+        let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&groove).unwrap()).unwrap();
+        assert_eq!(json, serde_json::json!({"version": 1, "ppq": 96, "cycle_ticks": 144, "notes": [
+            {"tick": 14, "length": 20, "velocity": 85}, {"tick": 75, "length": 33, "velocity": 120}
+        ]}));
+        assert_eq!(app.state.session.history.done, history);
+        assert!(!app.unsaved());
+        app.act(Action::CloseWin(Win::PianoDlg));
+        assert_eq!(rows(&app), original);
+
+        app.state.set_pattern(source + 1);
+        let sig = |position, numerator| TimeMarker {
+            kind: TimeMarker::SIGNATURE, numerator, denominator: 8, ..TimeMarker::new(position, "Meter")
+        };
+        let dest = piano::pattern_mut(&mut app.state.session);
+        dest.markers = vec![sig(0, 7), sig(355, 5)];
+        dest.notes = vec![
+            note(ch, 354, 53, 10, 100), note(ch, 366, 60, 13, 100), note(other, 368, 60, 28, 104),
+            note(ch, 427, 62, 27, 100), note(ch, 510, 64, 13, 100), note(ch, 540, 65, 29, 101),
+        ];
+        app.mark_saved();
+        app.state.piano.select(source + 1, ch, vec![1, 3, 4]);
+        let before = rows(&app);
+        let history = app.state.session.history.done;
+        open(&mut app, &mut canvas);
+        button(&mut app, &mut canvas, Action::PianoDlg(Act::TemplateFolder));
+        assert_eq!(top_file(&app).dir, dir);
+        assert_eq!(top_file(&app).entries[0].name, "Lopsided.lemon-groove");
+        button(&mut app, &mut canvas, Action::Dlg(DHit::Row(0)));
+        named(&mut app, NamedKey::Enter);
+        assert!(!app.modal_open());
+        fake::live(false);
+        assert_eq!(app.state.piano_dlg.quant_tpl.name(), "Lopsided");
+        menu(&mut app, &mut canvas, Action::PianoDlg(Act::DurMenu), Cmd::Quant(QCmd::Mode(Mode::QuantizeDuration)));
+        for knob in [Knob::QStart, Knob::QDur] {
+            frame(&mut app, &mut canvas, None);
+            let r = hit_rect(&app, &Action::Knob(KnobId::PianoDlg(knob)));
+            app.mouse_move(r.cx(), r.cy());
+            for _ in 0..16 {
+                app.wheel(0.0, 1.0, false, false);
+            }
+        }
+        let mut expected = before.clone();
+        for (index, pos, len, vel) in [(1, 369, 20, 85), (3, 430, 33, 120), (4, 513, 20, 85)] {
+            let n = &mut expected[index];
+            (n.position, n.length, n.velocity) = (pos, len, vel);
+        }
+        expected.sort_by_key(|n| n.position);
+        assert_eq!(rows(&app), expected);
+        assert_eq!(app.state.session.history.done, history);
+        assert!(!app.unsaved());
+        button(&mut app, &mut canvas, Action::PianoDlg(Act::Accept));
+        assert_eq!(rows(&app), expected);
+        assert_eq!(app.state.session.history.done, history + 1);
+        app.undo_key(false);
+        assert_eq!(rows(&app), before);
+        assert_eq!(app.state.session.project.pattern(source).unwrap().notes, original);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn piano_articulate_previews_gates_and_undoes_after_accept() {
         use crate::piano_dlg::{Act, Tool as Dialog};
         use crate::piano_tools::NCmd;
@@ -19852,6 +20613,104 @@ mod tests {
         app.mouse_up();
         let v = piano::controls(&app.state.session).iter().find(|p| p.param() == os_model::ControlPoint::PITCH).map(|p| p.value);
         assert!(v.is_some_and(|v| (v - 1365).abs() <= 2), "{v:?}");
+    }
+
+    #[test]
+    fn editable_ghost_notes_move_and_resize_only_the_hit_channel() {
+        use crate::piano_tools::NCmd;
+        use crate::playlist::{Cmd, Mark, Snap};
+
+        let (mut app, mut canvas) = piano_with_note(100);
+        let original_pattern = app.state.pattern();
+        let other_pattern = piano::notes(&app.state.session).to_vec();
+        let pattern = original_pattern + 1;
+        let row = app.state.selected_channel;
+        let ch = piano::channel(&app.state).unwrap();
+        let ghost_rows: Vec<_> = app.state.session.project.channels.iter().enumerate().filter(|(r, _)| *r != row)
+            .take(2).map(|(r, c)| (r, c.index)).collect();
+        let (target_row, target_channel) = ghost_rows[1];
+        let note = |channel, position, length, velocity| Note { key: 60, length, velocity, ..Note::step(channel, position) };
+        app.state.set_pattern(pattern);
+        piano::pattern_mut(&mut app.state.session).notes = vec![
+            note(ghost_rows[0].1, 96, 140, 64), note(target_channel, 120, 96, 78), note(ch, 144, 38, 100),
+        ];
+        app.state.piano.snap = crate::snap::EditorSnap::Grid(Snap::None);
+        app.mark_saved();
+        app.state.piano.select(pattern, ch, vec![2]);
+        let baseline = piano::notes(&app.state.session).to_vec();
+        let history = app.state.session.history.done;
+        frame(&mut app, &mut canvas, None);
+        let g = app.piano_geom().unwrap();
+        let y = g.y_of(60) + 4.0;
+
+        let options = hit_rect(&app, &Action::PianoOptionsMenu);
+        click(&mut app, &mut canvas, options);
+        let popup = app.state.playlist.popup.as_ref().unwrap();
+        let index = popup.items.iter().position(|i| i.cmd == Cmd::Piano(NCmd::EditableGhosts)).unwrap();
+        assert_eq!(popup.items[index].mark, Mark::Check(false));
+        let item = hit_rect(&app, &Action::PlPopup(index));
+        click(&mut app, &mut canvas, item);
+        assert!(app.state.piano.editable_ghosts);
+        let hover = |app: &mut App, tick| app.mouse_move(g.x_of(tick), y);
+        let selected = |app: &App| app.state.piano.selection(pattern, Some(ch)).into_iter()
+            .map(|i| piano::notes(&app.state.session)[i].id.0).collect::<Vec<_>>();
+        hover(&mut app, 151.0);
+        assert_eq!(app.top_hit(g.x_of(151.0), y).unwrap().action, Action::PianoNote(2), "the active note covers both ghosts");
+
+        hover(&mut app, 128.0);
+        let name = crate::piano_tools::channel_name(&app.state, target_row);
+        assert!(app.hint.starts_with(name.as_str()));
+        app.mouse_down();
+        assert_eq!(app.mouse_note, Some((target_row, 60, 78)), "the uppermost ghost auditions on its own channel");
+        hover(&mut app, 176.0);
+        app.mouse_up();
+        frame(&mut app, &mut canvas, None);
+        let mut moved = baseline.clone();
+        moved[1].position += 48;
+        moved.sort_by_key(|n| n.position);
+        assert_eq!(piano::notes(&app.state.session), moved);
+        assert_eq!(selected(&app), [baseline[2].id.0]);
+        assert_eq!((app.state.pattern(), app.state.selected_channel), (pattern, row));
+        assert_eq!(app.state.session.history.done, history + 1);
+
+        hover(&mut app, 263.0);
+        assert!(app.resize_cursor);
+        app.mouse_down();
+        hover(&mut app, 287.0);
+        app.mouse_up();
+        let mut resized = moved.clone();
+        resized[2].length += 24;
+        assert_eq!(piano::notes(&app.state.session), resized);
+        assert_eq!(app.state.session.history.done, history + 2);
+        assert_eq!(app.state.session.project.pattern(original_pattern).unwrap().notes, other_pattern);
+        app.undo_key(false);
+        assert_eq!(piano::notes(&app.state.session), moved);
+        app.undo_key(false);
+        assert_eq!(piano::notes(&app.state.session), baseline);
+
+        frame(&mut app, &mut canvas, None);
+        hover(&mut app, 128.0);
+        app.mouse_down();
+        hover(&mut app, 176.0);
+        app.state.set_pattern(original_pattern);
+        hover(&mut app, 190.0);
+        app.mouse_up();
+        assert_eq!(piano::notes(&app.state.session), other_pattern);
+        assert_eq!(app.state.session.project.pattern(pattern).unwrap().notes, moved);
+
+        app.state.set_pattern(pattern);
+        frame(&mut app, &mut canvas, None);
+        hover(&mut app, 196.0);
+        app.mouse_down();
+        hover(&mut app, 214.0);
+        app.undo_key(false);
+        hover(&mut app, 230.0);
+        app.mouse_up();
+        assert_eq!(piano::notes(&app.state.session), moved, "moving again while held cannot overwrite the Undo");
+        assert_eq!(app.state.session.history.done, history + 1);
+        frame(&mut app, &mut canvas, None);
+        press(&mut app, crate::keys::Key::Character("v".into()), true, true);
+        assert!(!app.state.piano.editable_ghosts, "Ctrl+Alt+V toggles the option");
     }
 
     /// A double right click on a ghost note makes its channel the piano roll's; one right click doesn't. A pattern clip
@@ -22251,6 +23110,18 @@ mod tests {
         app.state.message.clone().unwrap_or_default()
     }
 
+    /// Hold an extra instrument while the worker resets its instances so Escape reaches the running export.
+    fn cancel_render_before_audio(app: &mut App, start: impl FnOnce(&mut App)) {
+        let gate = std::sync::Arc::new(std::sync::Mutex::new(os_engine::chain::Chain::new(Vec::new())));
+        let guard = gate.lock().unwrap();
+        let mut instruments = app.state.session.plugins.instruments();
+        instruments.push((999, gate.clone()));
+        app.state.session.transport.set_instruments(instruments);
+        start(app);
+        app.key(&crate::keys::Key::Named(crate::keys::NamedKey::Escape), false, false);
+        drop(guard);
+    }
+
     #[test]
     fn mixer_stems_preserve_existing_outputs_when_the_second_destination_is_blocked() {
         let (mut app, _) = plugin_clip_app();
@@ -22283,16 +23154,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
 
         std::fs::remove_dir(&second).unwrap();
-        // The audio worker resets the installed instruments before rendering. Hold one extra instance so the
-        // Escape event always reaches the running operation before it can finish.
-        let gate = std::sync::Arc::new(std::sync::Mutex::new(os_engine::chain::Chain::new(Vec::new())));
-        let guard = gate.lock().unwrap();
-        let mut instruments = app.state.session.plugins.instruments();
-        instruments.push((999, gate.clone()));
-        app.state.session.transport.set_instruments(instruments);
-        start(&mut app);
-        app.key(&crate::keys::Key::Named(crate::keys::NamedKey::Escape), false, false);
-        drop(guard);
+        cancel_render_before_audio(&mut app, start);
         assert_eq!(finish_playlist_render(&mut app), "Export cancelled");
         assert!(std::fs::read(&first).unwrap() == original && !second.exists());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
@@ -22307,6 +23169,61 @@ mod tests {
         assert!(second.left.iter().any(|sample| sample.abs() > 0.01));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn playlist_stems_publish_only_after_every_track_renders() {
+        use crate::playlist as pl;
+        let (mut app, ppq) = plugin_clip_app();
+        let root = std::env::temp_dir().join(format!("lemon-playlist-stem-batch-{}", std::process::id()));
+        let dir = root.join("Rendered");
+        let old_folder = dir.join("Batch tracks");
+        let preserved = old_folder.join("Showcase.wav");
+        let original = crate::missing_ui::tests::wav(512);
+        std::fs::create_dir_all(&old_folder).unwrap();
+        std::fs::write(&preserved, &original).unwrap();
+        app.state.session.path = Some(root.join("Batch.lemon"));
+        pl::arr_mut(&mut app.state.session).clips.push(os_model::Clip::new(4 * ppq, 4 * ppq, 1, os_model::ClipSource::Pattern(1)));
+        let start = |app: &mut App| {
+            assert_eq!(pl::run(app, pl::Cmd::ExportTracks).as_deref(), Some("Exporting track 1..."));
+        };
+        let new_folder = dir.join("Batch tracks #2");
+
+        start(&mut app);
+        assert!(!new_folder.exists());
+        app.state.session.project.get_mut().channels[0].name = Some("Changed during render".into());
+        let failed = finish_playlist_render(&mut app);
+        assert!(failed.contains("Project changed during export"), "{failed}");
+        assert!(std::fs::read(&preserved).unwrap() == original);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+        start(&mut app);
+        let Some(pl::Render::Tracks { stems, .. }) = &app.playlist_render else { panic!("the playlist batch started") };
+        let staged = stems.staging_dir().join("01 Track 1.wav");
+        let at = std::time::Instant::now();
+        while !staged.is_file() {
+            assert!(at.elapsed() < std::time::Duration::from_secs(10), "the first track was never staged");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(!new_folder.exists());
+        app.key(&crate::keys::Key::Named(crate::keys::NamedKey::Escape), false, false);
+        assert_eq!(finish_playlist_render(&mut app), "Export cancelled");
+        assert!(!new_folder.exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+        start(&mut app);
+        assert!(!new_folder.exists());
+        let message = finish_playlist_render(&mut app);
+        assert!(message.starts_with("Exported 2 tracks"), "{message}");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        assert!(std::fs::read(&preserved).unwrap() == original);
+        let wav = |name| os_engine::sample::load(&new_folder.join(name)).unwrap();
+        let (first, second) = (wav("01 Track 1.wav"), wav("02 Track 2.wav"));
+        assert_eq!(first.frames(), second.frames());
+        for wave in [first, second] {
+            assert!(wave.left.iter().any(|s| s.abs() > 0.01));
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// An app whose rack has a hosted plugin channel (Lemon Trio) playing a note in pattern 1, which one playlist clip
@@ -25920,6 +26837,115 @@ mod tests {
         assert!(app.state.session.project.controller_links.is_empty());
         assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Remove effect"));
         assert_eq!(app.state.session.project.controller_links[0].source_slot(), Some((1, 3)));
+    }
+
+    #[test]
+    fn internal_mapping_edits_round_trip_and_mix_with_tempo_automation() {
+        use crate::keys::{Key, NamedKey};
+        use crate::playlist::EditTarget;
+        use os_model::{Id, MixerTrack, SlotPlugin, target};
+
+        let mut app = App::new(None);
+        let mut p = test_project();
+        p.mixer.extend((18..=131).map(MixerTrack::new));
+        let source = os_engine::effects::formula_ctrl::Settings { formula: "0.25".into(), ..Default::default() };
+        p.mixer[130].slots[2] = Some(SlotPlugin { id: Id::NONE, name: "Fruity Formula Controller".into(), state: source.to_state() });
+        app.state.session.project = crate::locked::Locked::new(p);
+        let mut c = Canvas::new(1920, 1080, 1.0).unwrap();
+        let top = |app: &mut App, c: &mut Canvas, label: &str| {
+            frame(app, c, None);
+            let r = hit_rect(app, &Action::Tempo);
+            app.mouse_move(r.cx(), r.cy());
+            app.mouse_down_right();
+            app.mouse_up();
+            let i = app.state.playlist.popup.as_ref().unwrap().items.iter().position(|item| item.label == label && item.enabled).unwrap();
+            app.act(Action::PlPopup(i));
+        };
+        let mapping = |app: &mut App, c: &mut Canvas, choice| tempo_menu_pick(app, c, "Link internal controller", choice);
+        let enter = |app: &mut App, text: &str| {
+            assert!(app.state.playlist.edit.is_some());
+            for ch in text.chars() {
+                app.key(&Key::Character(ch.to_string()), false, false);
+            }
+            app.key(&Key::Named(NamedKey::Enter), false, false);
+        };
+
+        top(&mut app, &mut c, "Enter value...");
+        enter(&mut app, "180 BPM");
+        assert_eq!(app.state.tempo(), 180.0);
+        top(&mut app, &mut c, "Create automation clip");
+        assert_eq!(first_tempo(&app.state.session.project), 180.0);
+        mapping(&mut app, &mut c, "Bus 130 / Slot 3");
+        let original = &mut app.state.session.project.get_mut().controller_links[0];
+        assert_eq!(original.source_slot(), Some((130, 2)));
+        original.bytes[12] |= 0x80;
+        let original = original.clone();
+        assert_eq!(first_tempo(&app.state.session.project), 138.0);
+
+        let count = app.state.session.history.done();
+        mapping(&mut app, &mut c, "Edit mapping formula...");
+        let edit = app.state.playlist.edit.as_ref().unwrap();
+        assert_eq!(edit.target, EditTarget::InternalMapping(target::TEMPO));
+        assert_eq!(edit.text, "Input");
+        enter(&mut app, "Input");
+        mapping(&mut app, &mut c, "Edit mapping formula...");
+        enter(&mut app, "Input +");
+        assert!(app.state.message.as_deref().is_some_and(|m| m.starts_with("Mapping formula:")), "{:?}", app.state.message);
+        assert_eq!(app.state.session.history.done(), count);
+        assert_eq!(app.state.session.project.controller_links, [original.clone()]);
+
+        mapping(&mut app, &mut c, "Edit mapping formula...");
+        enter(&mut app, "1-Input");
+        assert_eq!(first_tempo(&app.state.session.project), 394.0);
+        mapping(&mut app, &mut c, "Smoothing");
+        let adjusted = app.state.session.project.controller_links[0].clone();
+        assert_eq!(adjusted.formula.as_deref(), Some("1-Input"));
+        let mut expected = original.bytes;
+        expected[12] |= 0x02;
+        assert_eq!(adjusted.bytes, expected);
+
+        mapping(&mut app, &mut c, "Reset mapping");
+        assert_eq!(app.state.session.project.controller_links, [original]);
+        assert_eq!(first_tempo(&app.state.session.project), 138.0);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Internal controller mapping"));
+        assert_eq!(app.state.session.project.controller_links, [adjusted.clone()]);
+
+        let remote_in = "Tempo controller";
+        crate::midi_cfg::set_input(&app.state.session.settings, remote_in, crate::midi_cfg::InCfg { enabled: true, port: Some(7) });
+        crate::midi_cfg::Switch::Remote.set(&app.state.session.settings, true);
+        crate::prefs::set_check(&crate::prefs::PICKUP, false);
+        let cc = |app: &mut App, value| {
+            use crate::midi_in::{self, Ev};
+            app.midi_events(vec![Ev { dev: std::sync::Arc::from(remote_in), msg: midi_in::parse(&[0xb1, 74, value]).unwrap(), at: std::time::Instant::now() }]);
+        };
+        top(&mut app, &mut c, "MIDI learn...");
+        cc(&mut app, 20);
+        if app.state.link_box.is_some() {
+            app.act(Action::Remote(crate::remote::RAct::Accept));
+        }
+        cc(&mut app, 127);
+        assert_eq!(app.state.tempo(), 522.0);
+        assert_eq!(first_tempo(&app.state.session.project), 394.0, "the adjusted internal source wins after clip automation");
+
+        let path = std::env::temp_dir().join(format!("os_controller_mapping_{}.lemon", std::process::id()));
+        assert!(app.save_to_result(path.clone()));
+        app.open(path.clone());
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(app.state.session.project.controller_links, [adjusted]);
+        assert_eq!(first_tempo(&app.state.session.project), 394.0);
+        cc(&mut app, 0);
+        assert_eq!(app.state.tempo(), 10.0);
+        assert_eq!(first_tempo(&app.state.session.project), 394.0);
+        let start = std::time::Instant::now();
+        while app.loading() {
+            app.plugin_tick();
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        mapping(&mut app, &mut c, "Remove internal controller link");
+        assert_eq!(first_tempo(&app.state.session.project), 180.0, "the unchanged arranged clip now drives tempo");
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Internal controller link"));
+        assert_eq!(first_tempo(&app.state.session.project), 394.0);
     }
 
     /// An automation clip's channel window (spec: audio/automation.md "Range", "The LFO"): a new clip's range is 0..1

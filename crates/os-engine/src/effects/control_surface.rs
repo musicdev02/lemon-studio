@@ -90,6 +90,32 @@ pub struct Axis {
     pub level: u16,
 }
 
+/// A bounded snapshot of one surface. A UI edit uses its saved value immediately until the audio catches up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Levels {
+    values: [(u16, u16, u16); MAX_CONTROLS * 2],
+    len: usize,
+}
+
+impl Levels {
+    pub(crate) fn of(state: &[u8], value: impl Fn(usize) -> Option<f32>) -> Self {
+        let mut levels = Self { values: [(0, 0, 0); MAX_CONTROLS * 2], len: 0 };
+        state_levels(state, |id, saved| {
+            if let Some(v) = value(id) {
+                let current = (v * 10_000.0).round() as u16;
+                levels.values[levels.len] = (id as u16, saved, current);
+                levels.len += 1;
+            }
+        });
+        levels
+    }
+
+    pub fn shown(&self, axis: Axis) -> u16 {
+        self.values[..self.len].iter().find(|&&(id, saved, _)| id == axis.id && saved == axis.level)
+            .map_or(axis.level, |&(_, _, current)| current)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Control {
     pub id: u16,
@@ -200,6 +226,12 @@ impl Surface {
     pub fn get_mut(&mut self, id: usize) -> Option<&mut Control> {
         let row = self.row(id)?;
         self.controls.get_mut(row)
+    }
+
+    /// Editable input for a stable output ID. Momentary controls are driven by press/release only.
+    pub fn input(&self, id: usize) -> Option<(&Control, Axis)> {
+        self.controls.iter().filter(|control| control.kind != ControlKind::Momentary)
+            .find_map(|control| control.outputs().find(|axis| usize::from(axis.id) == id).map(|axis| (control, axis)))
     }
 
     pub fn set_kind(&mut self, id: usize, kind: ControlKind) -> Result<(), &'static str> {
@@ -388,6 +420,23 @@ fn record(bytes: &[u8], version: u8, row: usize) -> Option<Record<'_>> {
     let x_at = offset + if y.is_some() { 4 } else { 0 };
     let name_len = usize::from(*bytes.get(x_at + 2)?);
     Some(Record { id, kind, x_at, y, rest: bytes.get(x_at + 3 + name_len..)? })
+}
+
+/// Visit persisted positions without building a layout on the audio thread.
+pub(crate) fn state_levels(state: &[u8], mut visit: impl FnMut(usize, u16)) {
+    let Some((version, _, count, mut bytes)) = header(state) else { return };
+    for row in 0..count {
+        let Some(record) = record(bytes, version, row) else { return };
+        if let Some(level) = read_u16(bytes, record.x_at) {
+            visit(usize::from(record.id), level);
+        }
+        if let Some(y) = record.y
+            && let Some(level) = read_u16(bytes, y.at)
+        {
+            visit(usize::from(y.id), level);
+        }
+        bytes = record.rest;
+    }
 }
 
 /// Update one saved level without rebuilding the payload or allocating on the audio feeder.

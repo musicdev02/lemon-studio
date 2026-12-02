@@ -8,9 +8,11 @@
 //! meter. The dialog's session is `piano_dlg.rs`, the window `views/piano_dlg.rs`.
 // spec: ui/piano-quantize.md
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use os_model::{Note, Project};
+use serde::{Deserialize, Serialize};
 
 use crate::arpeggiate::{self, Pattern, Row};
 use crate::playlist::{Cmd, Mark, PItem};
@@ -117,7 +119,81 @@ impl Settings {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Template {
     Score(Pattern),
+    Groove { name: String, path: PathBuf, groove: Groove },
     Snap(usize),
+}
+
+pub const GROOVE_EXTENSION: &str = "lemon-groove";
+const GROOVE_BYTES: u64 = 1024 * 1024;
+
+/// Native groove timing uses an explicit cycle and records only the properties it applies.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Groove {
+    version: u8,
+    ppq: u16,
+    cycle_ticks: u32,
+    notes: Vec<GrooveNote>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct GrooveNote {
+    tick: u32,
+    length: u32,
+    velocity: u8,
+}
+
+impl Groove {
+    pub(crate) fn capture(session: &os_session::session::Session, notes: impl Iterator<Item = Note>, (start, end): (u32, u32)) -> Result<Self, String> {
+        let notes: Vec<_> = notes.filter(|n| (start..end).contains(&n.position)).map(|n| GrooveNote {
+            tick: n.position - start,
+            length: crate::piano::shown_len(session, &n).min(end - n.position),
+            velocity: n.velocity.min(128),
+        }).collect();
+        if notes.is_empty() {
+            return Err("Select notes inside the piano roll ruler range first".into());
+        }
+        Ok(Self { version: 1, ppq: session.project.ppq.max(4), cycle_ticks: end - start, notes })
+    }
+
+    pub(crate) fn save(&self, path: &Path) -> Result<(), String> {
+        let mut json = serde_json::to_vec(self).map_err(|e| e.to_string())?;
+        json.push(b'\n');
+        if json.len() as u64 > GROOVE_BYTES {
+            return Err("Groove exceeds 1 MiB".into());
+        }
+        os_session::replace_file::replace(path, &json).map_err(|e| e.to_string())
+    }
+
+    fn load(path: &Path) -> Result<Self, String> {
+        let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        let mut json = Vec::new();
+        file.take(GROOVE_BYTES + 1).read_to_end(&mut json).map_err(|e| e.to_string())?;
+        if json.len() as u64 > GROOVE_BYTES {
+            return Err("Groove exceeds 1 MiB".into());
+        }
+        let groove: Self = serde_json::from_slice(&json).map_err(|e| e.to_string())?;
+        if groove.version != 1 {
+            return Err(format!("Unknown groove version {}", groove.version));
+        }
+        if groove.ppq < 4 || groove.cycle_ticks == 0 || groove.notes.is_empty() || groove.notes.iter().any(|n| {
+            n.length == 0 || n.tick >= groove.cycle_ticks || n.length > groove.cycle_ticks - n.tick || n.velocity > 128
+        }) {
+            return Err("Groove has invalid timing or velocity".into());
+        }
+        Ok(groove)
+    }
+}
+
+pub fn load_template(path: &Path) -> Result<Template, String> {
+    if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case(GROOVE_EXTENSION)) {
+        let groove = Groove::load(path)?;
+        let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        Ok(Template::Groove { name, path: path.to_owned(), groove })
+    } else {
+        arpeggiate::load(path).map(Template::Score)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,6 +224,7 @@ impl Template {
     pub fn name(&self) -> &str {
         match self {
             Self::Score(score) => &score.name,
+            Self::Groove { name, .. } => name,
             Self::Snap(i) => snap(*i).0,
         }
     }
@@ -155,6 +232,7 @@ impl Template {
     pub fn path(&self) -> Option<&Path> {
         match self {
             Self::Score(score) => score.path.as_deref(),
+            Self::Groove { path, .. } => Some(path),
             Self::Snap(_) => None,
         }
     }
@@ -180,17 +258,19 @@ pub fn folder() -> PathBuf {
 pub enum QCmd {
     /// A template file; None for the built-in Default.
     Template(Option<PathBuf>),
+    SaveGroove,
     /// One of the Snap entries (an index into `SNAPS`).
     Snap(u8),
     Mode(Mode),
 }
 
-/// The ▸ menu (§2): the folder's templates, then each sub-folder under its name as a heading with its templates, deeper
+/// The ▸ menu (§2): save the selection, the folder's templates, each sub-folder under its name as a heading, deeper
 /// folders as submenus, then the Snap grids under their heading. Entries named as the current template are ticked (FL
 /// marks every "Default" when it is current). Without a Default file in the folder the built-in one comes first.
 pub fn template_menu(cur: &Template, root: &Path) -> Vec<PItem> {
-    let current_score = match cur { Template::Score(score) => &score.name, Template::Snap(_) => "" };
+    let current_score = match cur { Template::Score(score) => &score.name, _ => "" };
     let mut items = score_items(current_score, root, |p| Cmd::Quant(QCmd::Template(p)));
+    items.insert(0, PItem::new("Save selection as groove...", Cmd::Quant(QCmd::SaveGroove)));
     items.push(PItem::head("Snap"));
     for (i, &(name, _)) in SNAPS.iter().enumerate() {
         let on = matches!(cur, Template::Snap(current) if *current == i);
@@ -312,7 +392,7 @@ pub fn quantize(notes: Vec<Note>, tpl: &Pattern, set: &Settings, ppq: u32) -> Ve
     }
     apply_grid(notes, set, ppq, |x, end| {
         let (at, i) = nearest(x, ms.iter().map(|m| if end { m.end } else { m.start }), period)?;
-        Some(Hit { at, length: ms[i].len, levels: Some(ms[i].row) })
+        Some(Hit { at, length: ms[i].len, levels: HitLevels::Score(ms[i].row) })
     })
 }
 
@@ -321,6 +401,7 @@ pub fn in_pattern(notes: Vec<Note>, template: &Template, set: &Settings, project
     let ppq = u32::from(project.ppq.max(4));
     let grid = match template {
         Template::Score(score) => return quantize(notes, score, set, ppq),
+        Template::Groove { groove, .. } => return groove_quantize(notes, groove, set, ppq, &crate::piano::bar_regions(project, pattern)),
         Template::Snap(i) => snap(*i).1,
     };
     let regions = if matches!(grid, Grid::Step(_)) {
@@ -331,11 +412,47 @@ pub fn in_pattern(notes: Vec<Note>, template: &Template, set: &Settings, project
     apply_grid(notes, set, ppq, |x, _| Some(grid_nearest(x, grid, ppq, &regions)))
 }
 
+fn groove_quantize(notes: Vec<Note>, groove: &Groove, set: &Settings, ppq: u32, regions: &[(u32, u32, u32)]) -> Vec<Note> {
+    let at = |tick| (f64::from(tick) * f64::from(ppq) / f64::from(groove.ppq)).round_ties_even() as i64;
+    let period = at(groove.cycle_ticks).max(1);
+    let marks: Vec<_> = groove.notes.iter().map(|n| {
+        let start = at(n.tick).min(period - 1);
+        let end = at(n.tick + n.length).clamp(start + 1, period);
+        (start, end, n.velocity)
+    }).collect();
+    apply_grid(notes, set, ppq, |x, end| {
+        // An end exactly on a signature marker can still be the end of the preceding region.
+        let tick = x - i64::from(end);
+        let i = regions.partition_point(|&(start, _, _)| i64::from(start) <= tick).saturating_sub(1);
+        let anchor = i64::from(regions[i].0);
+        let limit = regions.get(i + 1).map_or(i64::MAX, |r| i64::from(r.0));
+        let cycle = (x - anchor) / period;
+        ((cycle - 1).max(0)..=cycle + 1).flat_map(|k| {
+            let offset = anchor + k * period;
+            marks.iter().filter_map(move |&(start, finish, velocity)| {
+                let start = offset + start;
+                if start >= limit {
+                    return None;
+                }
+                let finish = (offset + finish).min(limit);
+                Some(Hit { at: if end { finish } else { start }, length: finish - start, levels: HitLevels::Velocity(velocity) })
+            })
+        }).min_by_key(|h| ((h.at - x).abs(), h.at))
+    })
+}
+
+#[derive(Clone, Copy)]
+enum HitLevels {
+    None,
+    Score(Row),
+    Velocity(u8),
+}
+
 #[derive(Clone, Copy)]
 struct Hit {
     at: i64,
     length: i64,
-    levels: Option<Row>,
+    levels: HitLevels,
 }
 
 /// Nearest grid line, with ties toward the earlier line. A meter marker ends one region and anchors the next.
@@ -357,7 +474,7 @@ fn grid_nearest(x: i64, grid: Grid, ppq: u32, regions: &[(u32, u32, u32)]) -> Hi
     } else {
         next - nearest
     };
-    Hit { at: nearest, length, levels: None }
+    Hit { at: nearest, length, levels: HitLevels::None }
 }
 
 fn grid_spacing(grid: Grid, ppq: u32, bar: u32, beat: u32) -> (i64, i64) {
@@ -387,12 +504,16 @@ fn apply_grid(notes: Vec<Note>, set: &Settings, ppq: u32, nearest: impl Fn(i64, 
             let e = s + len;
             let hit = near(s, false);
             let s2 = hit.map_or(s, |p| toward(s, p.at as f64, set.start)).clamp(0, i64::from(u32::MAX));
-            if let Some(row) = hit.and_then(|p| p.levels) {
-                let levels = [row.pan, row.vel, row.rel, row.mod_x, row.mod_y, row.fine];
-                let mine = [&mut n.pan, &mut n.velocity, &mut n.release, &mut n.mod_x, &mut n.mod_y, &mut n.fine_pitch];
-                for (j, x) in mine.into_iter().enumerate() {
-                    *x = level(*x, levels[j], j, set.levels[j]);
+            match hit.map(|p| p.levels) {
+                Some(HitLevels::Score(row)) => {
+                    let levels = [row.pan, row.vel, row.rel, row.mod_x, row.mod_y, row.fine];
+                    let mine = [&mut n.pan, &mut n.velocity, &mut n.release, &mut n.mod_x, &mut n.mod_y, &mut n.fine_pitch];
+                    for (j, x) in mine.into_iter().enumerate() {
+                        *x = level(*x, levels[j], j, set.levels[j]);
+                    }
                 }
+                Some(HitLevels::Velocity(v)) => n.velocity = level(n.velocity, v, 1, set.levels[1]),
+                _ => {}
             }
             let len2 = match set.mode {
                 Mode::LeaveDuration => len,
@@ -599,10 +720,10 @@ mod tests {
     fn template_menu_without_fl() {
         let items = template_menu(&Template::default(), Path::new("/nonexistent"));
         let labels: Vec<_> = items.iter().map(|i| i.label.as_ref()).collect();
-        assert_eq!(labels, ["Default", "Snap", "Bar", "Beat", "Half-beat", "Half-step", "Quarter-step", "Sixth-beat", "Step", "Third-beat"]);
-        assert!(items[0].mark == Mark::Radio(true) && items[3].mark == Mark::Radio(false));
+        assert_eq!(labels, ["Save selection as groove...", "Default", "Snap", "Bar", "Beat", "Half-beat", "Half-step", "Quarter-step", "Sixth-beat", "Step", "Third-beat"]);
+        assert!(items[1].mark == Mark::Radio(true) && items[4].mark == Mark::Radio(false));
         let beat = template_menu(&Template::Snap(1), Path::new("/nonexistent"));
-        assert!(beat[3].mark == Mark::Radio(true) && beat[0].mark == Mark::Radio(false));
+        assert!(beat[4].mark == Mark::Radio(true) && beat[1].mark == Mark::Radio(false));
     }
 
     /// §1: the knobs' hints and Sensitivity's steps.

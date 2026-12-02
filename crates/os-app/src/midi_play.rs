@@ -99,7 +99,7 @@ impl App {
     /// Where the devices' notes go: the selected channel.
     fn midi_to(&self) -> To {
         let row = self.state.selected_channel;
-        To { row, through: crate::rack::through(&self.state, row) }
+        To { row, through: crate::rack::through(&self.state, row), step_edit: self.step_edit_live() }
     }
 
     /// Messages received, oldest first (spec §3, §4, §8): the session plays them (`crate::midi_notes`), and what else
@@ -117,27 +117,38 @@ impl App {
             let waited = evs.iter().map(|e| e.at.elapsed()).max().unwrap_or_default();
             eprintln!("[midi] {} message(s), the oldest waited {:.2} ms for the window", evs.len(), waited.as_secs_f64() * 1000.0);
         }
-        let to = self.midi_to();
+        let settings = &self.state.session.settings;
+        let sync = cfg::ext_sync(settings).filter(|_| crate::step_edit::on(settings));
         // Keep bend in order with the notes on either side of it, including when no mapping takes it.
         let mut ordinary = Vec::new();
         for event in evs {
             if let Msg::Bend { ch, v } = event.msg {
-                let then = midi_notes::events_in(&mut self.state.session, ordinary.drain(..), to);
-                self.midi_then(then);
+                self.midi_batch(ordinary.drain(..));
                 if self.remote_bend(&event.dev, ch, v) {
                     midi_notes::release_bend_source(&mut self.state.session, &event.dev, ch);
                 } else {
-                    midi_notes::bend_in(&mut self.state.session, event.dev, event.msg, to.row);
+                    midi_notes::bend_in(&mut self.state.session, event.dev, event.msg, self.state.selected_channel);
                 }
             } else {
+                // A synced transport message can change whether the next pedal message advances or sustains.
+                let transport = sync.as_deref() == Some(event.dev.as_ref())
+                    && matches!(event.msg, Msg::Start | Msg::Continue | Msg::Stop | Msg::Spp(_));
                 ordinary.push(event);
+                if transport {
+                    self.midi_batch(ordinary.drain(..));
+                }
             }
         }
-        let then = midi_notes::events_in(&mut self.state.session, ordinary, to);
-        self.midi_then(then);
+        self.midi_batch(ordinary);
         if notes {
             self.typing_lit_changed();
         }
+    }
+
+    fn midi_batch(&mut self, evs: impl IntoIterator<Item = Ev>) {
+        let to = self.midi_to();
+        let then = midi_notes::events_in(&mut self.state.session, evs, to);
+        self.midi_then(then);
     }
 
     /// What the messages do besides sounding: recording and step input, marker jumps, Performance mode, the muting
@@ -148,6 +159,7 @@ impl App {
             match t {
                 Then::Down { src, key, velocity, extra } => self.step_edit_down_with(src, key, velocity, extra),
                 Then::Up { src, release, at } => self.step_edit_up_with(src, Some(release), Some(at)),
+                Then::StepAdvance => self.step_edit_move(false),
                 Then::Marker(i) => self.marker_jump(i),
                 Then::Perform { key, velocity, down } => self.perform_note(key, velocity, down),
                 Then::Mute(row) => {

@@ -6,6 +6,8 @@
 
 use lemon_soundfont::sf2::{MAX_CYCLE_GROUPS, ROUND_ROBIN_GROUPS_PREFIX, ROUND_ROBIN_PREFIX, g, round_robin_programs};
 
+use super::instrument_capture::ZoneTone;
+
 pub(super) struct Zone {
     pub low: u8,
     pub high: u8,
@@ -14,12 +16,13 @@ pub(super) struct Zone {
     pub loop_frames: Option<[u32; 2]>,
     pub velocity: [u8; 2],
     pub cycle_group: u8,
+    pub tone: ZoneTone,
     pub left: Vec<f32>,
     pub right: Vec<f32>,
 }
 
 /// A 16-bit stereo SF2. Two panned sample zones share each pitch range and root.
-pub(super) fn encode(name: &str, zones: &[Zone]) -> Vec<u8> {
+pub(super) fn encode(name: &str, zones: &[Zone]) -> Result<Vec<u8>, String> {
     let peak = zones.iter().flat_map(|z| z.left.iter().chain(&z.right)).fold(1.0f32, |p, x| p.max(x.abs()));
 
     let mut info = b"INFO".to_vec();
@@ -82,11 +85,13 @@ pub(super) fn encode(name: &str, zones: &[Zone]) -> Vec<u8> {
             if layered {
                 word(&mut generators, g::VEL_RANGE as u16, u16::from_le_bytes(zone.velocity));
             }
-            word(&mut generators, g::PAN as u16, if side == 0 { -500i16 as u16 } else { 500 });
+            for (operator, amount) in zone.tone.generators(side) {
+                word(&mut generators, operator, amount as u16);
+            }
             if let Some([start, _]) = zone.loop_frames {
                 // The remainder of the sample plays past the loop end after note-off. SF2's release time
                 // is a 96 dB fall, so leave enough time for the tail to be heard at the lowest key.
-                let release = loop_release(zone.low, zone.root, zone.rate, samples.len() as u32, start);
+                let release = loop_release(zone.low, zone.root, zone.rate, samples.len() as u32, start, zone.tone.fine_cents);
                 word(&mut generators, g::VOLENV_RELEASE as u16, release as u16);
                 word(&mut generators, g::SAMPLE_MODES as u16, 3);
             }
@@ -111,7 +116,7 @@ pub(super) fn encode(name: &str, zones: &[Zone]) -> Vec<u8> {
         instrument.extend(((bags.len() / 4) as u16).to_le_bytes());
         if layered {
             // Captured layers already carry any velocity-dependent level and timbre.
-            word(&mut bags, (generators.len() / 4) as u16, (modulators.len() / 10) as u16);
+            word(&mut bags, generator_index(&generators)?, (modulators.len() / 10) as u16);
             for (source, target) in [(0x0502, g::ATTENUATION), (0x0102, g::FILTER_FC)] {
                 word(&mut modulators, source, target as u16);
                 modulators.extend([0; 6]);
@@ -119,14 +124,14 @@ pub(super) fn encode(name: &str, zones: &[Zone]) -> Vec<u8> {
         }
         for (index, local) in local_generators.iter().enumerate() {
             if selected.is_none_or(|active| zones[index / 2].cycle_group == 0 || active.contains(&(index / 2))) {
-                word(&mut bags, (generators.len() / 4) as u16, (modulators.len() / 10) as u16);
+                word(&mut bags, generator_index(&generators)?, (modulators.len() / 10) as u16);
                 generators.extend_from_slice(local);
             }
         }
     }
     instrument.extend(label("EOI"));
     instrument.extend(((bags.len() / 4) as u16).to_le_bytes());
-    word(&mut bags, (generators.len() / 4) as u16, (modulators.len() / 10) as u16);
+    word(&mut bags, generator_index(&generators)?, (modulators.len() / 10) as u16);
     word(&mut generators, 0, 0);
     modulators.extend([0; 10]);
 
@@ -167,11 +172,16 @@ pub(super) fn encode(name: &str, zones: &[Zone]) -> Vec<u8> {
     }
     let mut font = Vec::new();
     chunk(&mut font, b"RIFF", &contents);
-    font
+    Ok(font)
 }
 
-pub(super) fn loop_release(low: u8, root: u8, rate: u32, frames: u32, start: u32) -> i16 {
-    let pitch = 2.0f64.powf((f64::from(low) - f64::from(root)) / 12.0);
+fn generator_index(generators: &[u8]) -> Result<u16, String> {
+    u16::try_from(generators.len() / 4).map_err(|_| "This SoundFont has too many zone generators. Reduce the number of zones or cycle takes.".into())
+}
+
+pub(super) fn loop_release(low: u8, root: u8, rate: u32, frames: u32, start: u32, fine_cents: i16) -> i16 {
+    let semitones = f64::from(low) - f64::from(root) + f64::from(fine_cents) / 100.0;
+    let pitch = 2.0f64.powf(semitones / 12.0);
     let seconds = f64::from(frames - start) / (f64::from(rate) * pitch);
     (1200.0 * (seconds * 8.0).log2()).round().clamp(-12000.0, 8000.0) as i16
 }

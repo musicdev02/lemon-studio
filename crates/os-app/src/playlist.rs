@@ -93,7 +93,12 @@ pub fn arr_commit(s: &mut State, extra: Vec<Command>) -> bool {
     let p = &s.session.project;
     let mut commands = Vec::new();
     if clips_changed {
-        commands.push(Command::SetClips { clips: clips1.iter().map(|c| crate::control::command::ClipIn::of(c, p)).collect() });
+        let clips = clips1.iter().map(|clip| {
+            let mut input = crate::control::command::ClipIn::of(clip, p);
+            input.copy_timeline_length(clip);
+            input
+        }).collect();
+        commands.push(Command::SetClips { clips });
     }
     if markers_changed {
         commands.push(Command::SetMarkers { markers: markers1.iter().map(crate::control::command::MarkerIn::of).collect() });
@@ -386,6 +391,7 @@ pub enum Cmd {
     Mute(bool),
     MakeUnique,
     InsertSpace,
+    SliceInsertSpace,
     DeleteSpace,
     /// Shift+G / Alt+G (§3a): group the selected clips / take their groups apart.
     GroupClips,
@@ -719,6 +725,55 @@ pub enum ThemeCmd {
     Show(usize),
 }
 
+/// The point's identity and the units and value shown when its edit began.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PointValueEdit {
+    channel: u32,
+    point: u32,
+    pub unit: PointUnit,
+    shown: f64,
+}
+
+impl PointValueEdit {
+    fn open(s: &mut State, ch: u16, i: usize) -> Option<Self> {
+        crate::control_ui::settle_ids(s);
+        let channel = s.session.project.channel(ch)?.id.0;
+        let automation = s.session.project.automation(ch)?;
+        let point = automation.points.get(i)?;
+        Some(Self { channel, point: point.id.0, unit: point_unit(automation), shown: point.value })
+    }
+
+    fn text(self) -> String {
+        match self.unit {
+            PointUnit::Bpm => format!("{:.3} BPM", auto_tempo(self.shown)),
+            PointUnit::Pitch { min, max } => format!("{:+.0} cents", min + ((max - min) * self.shown).round_ties_even()),
+            PointUnit::Normalized => format!("{:.1}%", self.shown * 100.0),
+        }
+    }
+
+    fn accept(self, s: &mut State, text: &str) -> Result<(), &'static str> {
+        if text == self.text() {
+            return Ok(());
+        }
+        let ch = s.session.project.channels.iter().find(|channel| channel.id.0 == self.channel)
+            .ok_or("This automation clip is gone")?.index;
+        let auto = s.session.project.automation(ch).ok_or("This automation clip is gone")?;
+        let i = auto.points.iter().position(|point| point.id.0 == self.point).ok_or("This automation point is gone")?;
+        if point_unit(auto) != self.unit {
+            return Err("The point's units changed. Open its value editor again.");
+        }
+        let value = parse_point_value(self.unit, text).ok_or(match self.unit {
+            PointUnit::Normalized => "Enter a percentage or a normalized value",
+            PointUnit::Bpm => "Enter BPM or a percentage",
+            PointUnit::Pitch { .. } => "Enter cents, semitones, or a percentage",
+        })?;
+        if value != auto.points[i].value {
+            auto_edit(s, ch, |s| set_point_value(&mut s.session, ch, i, value));
+        }
+        Ok(())
+    }
+}
+
 /// What an inline text box edits.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum EditTarget {
@@ -730,7 +785,8 @@ pub enum EditTarget {
     MarkerBase(u32),
     /// Add two...: the base name of the markers at the time selection's start and end (§7a).
     MarkerTwo(u32, u32),
-    PointValue(u16, usize),
+    InternalMapping(u32),
+    PointValue(PointValueEdit),
     ClipHandleValue(u32, Handle),
     PatternName(u16),
     /// Mixer track name (spec: ui/mixer.md §2) and a mixer slot's plugin name (§7).
@@ -739,6 +795,8 @@ pub enum EditTarget {
     /// The name of member `.2` (its id) of the container at place (`.0`, `.1`): a track and slot, or a rack row and
     /// `container::CHANNEL` (Lemon Studio's design, `crate::container_ui::rename`).
     MemberName(u16, u8, u32),
+    MacroName(u32, u8),
+    MacroRange(u32, u8, u32, u16),
     SurfaceControl(u32, usize, crate::control_surface_ui::Field),
     /// The mixer track menu's Insert multiple...: how many tracks to insert in front of this one.
     MixerInsert(u16),
@@ -1513,14 +1571,12 @@ pub fn paste(s: &mut State) {
     s.session.dirty = true;
 }
 
-/// Ctrl+Insert: insert the time selection's length of empty space at its start (all tracks); without a time
-/// selection, one bar at the song position (§5, OS).
-pub fn insert_space(s: &mut State) -> (u32, u32) {
+/// Insert the selection's length at its start. Slice and insert also splits the clips spanning that boundary.
+fn insert_space(s: &mut State, slice_overlaps: bool) {
     let (r0, r1) = s.playlist.range.filter(|r| r.1 > r.0).unwrap_or_else(|| (s.session.song_pos, s.session.song_pos + bar(&s.session)));
     let len = r1 - r0;
-    let ids: Vec<usize> = clips(&s.session).iter().enumerate().filter(|(_, c)| c.position < r0 && c.end() > r0).map(|(i, _)| i).collect();
-    for i in ids {
-        split(&mut s.session, i, r0);
+    if slice_overlaps {
+        slice(&mut s.session, r0, 0, TRACKS - 1);
     }
     let arr = arr_mut(&mut s.session);
     for c in &mut arr.clips {
@@ -1534,7 +1590,6 @@ pub fn insert_space(s: &mut State) -> (u32, u32) {
         }
     }
     s.session.dirty = true;
-    (r0, r1)
 }
 
 /// Ctrl+Delete: remove the time selection and pull later clips left.
@@ -2261,7 +2316,11 @@ pub fn auto_tempo(v: f64) -> f64 {
 /// The text shown for an automation value: the target's own unit where known (spec: audio/voice-levels.md "Values
 /// from automation").
 pub fn value_text(s: &State, ch: u16, v: f64) -> String {
-    let tgt = s.session.project.automation(ch).and_then(|a| a.target()).map(target::decode);
+    let auto = s.session.project.automation(ch);
+    if auto.is_some_and(|a| a.targets.len() > 1 && point_unit(a) == PointUnit::Normalized) {
+        return format!("{:.0}%", v * 100.0);
+    }
+    let tgt = auto.and_then(|a| a.target()).map(target::decode);
     match tgt {
         Some(target::Target::Tempo) => format!("{:.3} BPM", auto_tempo(v)),
         Some(target::Target::ChannelPan(_) | target::Target::MixerPan(_)) => crate::knobs::pan_text(((v - 0.5) * 2.0) as f32),
@@ -2308,6 +2367,7 @@ pub fn options_menu(s: &State, x: f32, y: f32) -> Popup {
                 PItem::new("Unmute", Cmd::Mute(false)).key("Shift+Alt+M"),
                 PItem::sep(),
                 PItem::new("Insert space", Cmd::InsertSpace).key("Ctrl+Ins"),
+                PItem::new("Slice and insert space", Cmd::SliceInsertSpace).key("Ctrl+Alt+Ins"),
                 PItem::new("Delete space", Cmd::DeleteSpace).key("Ctrl+Del"),
             ],
         ),
@@ -2698,7 +2758,7 @@ pub enum PlDrag {
     TimeSel { t0: u32 },
     Marker { i: usize, dt: i64, t0: u32 },
     Point { ch: u16, clip: usize, i: usize, x0: f32, y0: f32, beat0: f64, v0: f64, lock: Option<bool> },
-    Tension { ch: u16, i: usize, y0: f32, t0: f32 },
+    Tension { ch: u16, i: usize, last_y: f32, tension: f32 },
     /// An audio clip's fade-in (`out` false) or fade-out handle (§9a).
     Fade { clip: usize, out: bool },
     FadeTension { clip: usize, out: bool, y0: f32, t0: f32 },
@@ -3002,9 +3062,9 @@ pub fn press_grid(app: &mut App, grid: Rect, right: bool) {
             }
         }
         let auto_clip = matches!(c.source, ClipSource::Channel(ch) if s.session.project.automation(ch).is_some());
-        if auto_clip && matches!(tool, PlTool::Draw | PlTool::Paint | PlTool::Select) && !app.ctrl && g.body(&c).contains(x, y) {
+        if auto_clip && matches!(tool, PlTool::Draw | PlTool::Paint | PlTool::Select) && g.body(&c).contains(x, y) {
             let ClipSource::Channel(ch) = c.source else { return };
-            if let Some(i) = point_near(&s.session, &g, ci, x, y) {
+            if !app.ctrl && let Some(i) = point_near(&s.session, &g, ci, x, y) {
                 if right {
                     s.playlist.popup = Some(point_menu(s, ch, i, x, y));
                     return;
@@ -3015,15 +3075,21 @@ pub fn press_grid(app: &mut App, grid: Rect, right: bool) {
                 app.hint = Cow::Owned(value_text(s, ch, p.value));
                 return;
             }
-            if !right {
-                if let Some(i) = handle_near(&s.session, &g, ci, x, y) {
+            if (!right || !app.ctrl) && let Some(i) = handle_near(&s.session, &g, ci, x, y) {
+                let tension = s.session.project.automation(ch).map_or(0.0, |a| a.points[i].tension);
+                if right {
+                    if tension != 0.0 {
+                        auto_begin(s, ch, "Reset automation tension");
+                        set_point_tension(&mut s.session, ch, i, 0.0);
+                        auto_commit(s);
+                    }
+                } else {
                     auto_begin(s, ch, ARRANGER_EDIT);
-                    let t0 = s.session.project.automation(ch).map_or(0.0, |a| a.points[i].tension);
-                    app.drag = Some(Drag::Pl(PlDrag::Tension { ch, i, y0: y, t0 }));
-                    return;
+                    app.drag = Some(Drag::Pl(PlDrag::Tension { ch, i, last_y: y, tension }));
                 }
+                return app.invalidate();
             }
-            if edge(g.clip_rect(&c), x) == 0 && curve_dist(&s.session, &g, ci, x, y).is_some_and(|d| d <= 6.0) {
+            if !app.ctrl && edge(g.clip_rect(&c), x) == 0 && curve_dist(&s.session, &g, ci, x, y).is_some_and(|d| d <= 6.0) {
                 // Left-click on the curve adds a point (owner); FL's right-click adds one too.
                 auto_begin(s, ch, ARRANGER_EDIT);
                 let beat = beat_at(&s.session, &g, &c, x);
@@ -3469,8 +3535,15 @@ pub fn drag_move(app: &mut App, d: PlDrag, grid: Rect) {
             let v = s.session.project.automation(ch).and_then(|a| a.points.get(i)).map_or(v, |p| p.value);
             app.hint = Cow::Owned(value_text(&app.state, ch, v));
         }
-        PlDrag::Tension { ch, i, y0, t0 } => {
-            crate::edit::playlist::set_point_tension(&mut s.session, ch, i, t0 + (y0 - y) / 80.0);
+        PlDrag::Tension { ch, i, last_y, tension } => {
+            // Apply the modifier to this motion only, so pressing it mid-drag does not jump.
+            let scale = if app.ctrl { 800.0 } else { 80.0 };
+            let next = (tension + (last_y - y) / scale).clamp(-1.0, 1.0);
+            if next != tension {
+                set_point_tension(&mut s.session, ch, i, next);
+            }
+            app.drag = Some(Drag::Pl(PlDrag::Tension { ch, i, last_y: y, tension: next }));
+            app.hint = Cow::Owned(format!("Curve tension {next:+.2}"));
         }
         PlDrag::Fade { clip, out } => {
             let Some(c) = clips(&s.session).get(clip).copied() else { return };
@@ -3933,17 +4006,16 @@ pub fn start_edit(s: &mut State, target: EditTarget, at: (f32, f32)) {
         EditTarget::ArrangementName => arrangement_name(&s.session),
         EditTarget::MarkerName(i) => markers(&s.session).get(i).map(|m| m.name.clone()).unwrap_or_default(),
         EditTarget::NewMarker(_) | EditTarget::MarkerBase(_) | EditTarget::MarkerTwo(..) => String::new(),
-        EditTarget::PointValue(ch, i) => {
-            let v = s.session.project.automation(ch).and_then(|a| a.points.get(i)).map_or(0.0, |p| p.value);
-            match s.session.project.automation(ch).and_then(|a| a.target()).map(target::decode) {
-                Some(target::Target::Tempo) => format!("{:.3}", auto_tempo(v)),
-                _ => format!("{:.1}%", v * 100.0),
-            }
-        }
+        EditTarget::InternalMapping(target) => crate::automation_ui::mapping_text(s, target),
+        EditTarget::PointValue(point) => point.text(),
         EditTarget::PatternName(n) => source_name(&s.session, ClipSource::Pattern(n)),
         EditTarget::MixerName(n) => crate::edit::mixer::name(&s.session, n),
         EditTarget::SlotName(t, k) => crate::edit::mixer::slot_name(&s.session, t, k).unwrap_or_default(),
         EditTarget::MemberName(t, k, id) => crate::edit::container::member(&s.session, t, k, id).map(|m| m.shown().to_string()).unwrap_or_default(),
+        EditTarget::MacroName(owner, id) => crate::container_ui::macro_control(s, owner, id).map(|m| m.name).unwrap_or_default(),
+        EditTarget::MacroRange(owner, id, member, item) => crate::container_ui::macro_control(s, owner, id)
+            .and_then(|m| m.links.into_iter().find(|l| (l.member, l.item) == (member, item)))
+            .map(|l| format!("{}..{}", l.low * 100.0, l.high * 100.0)).unwrap_or_default(),
         EditTarget::SurfaceControl(owner, output, field) => crate::control_surface_ui::edit_text(s, owner, output, field),
         EditTarget::MixerInsert(_) => "2".into(),
         EditTarget::MixerGroup(_) => String::new(),
@@ -3996,7 +4068,7 @@ pub fn commit_edit(s: &mut State) {
             return;
         }
     }
-    if !matches!(e.target, EditTarget::NoteProperty(_) | EditTarget::ScriptNumber(_)) {
+    if !matches!(e.target, EditTarget::NoteProperty(_) | EditTarget::ScriptNumber(_) | EditTarget::InternalMapping(_) | EditTarget::PointValue(_)) {
         snapshot(&mut s.session);
     }
     let text = e.text.trim().to_string();
@@ -4048,10 +4120,12 @@ pub fn commit_edit(s: &mut State) {
             let base = if text.is_empty() { "Marker".to_string() } else { text };
             add_markers(s, vec![TimeMarker::new(a, &format!("{base} -  start")), TimeMarker::new(b, &format!("{base} -  end"))]);
         }
-        EditTarget::PointValue(ch, i) => {
-            if let Some(v) = parse_value(&s.session, ch, &text) {
-                let beat = s.session.project.automation(ch).and_then(|a| a.points.get(i)).map_or(0.0, |p| p.beat);
-                auto_edit(s, ch, |s| move_point(&mut s.session, ch, i, beat, v));
+        EditTarget::InternalMapping(target) => {
+            s.message = crate::automation_ui::set_mapping(s, target, Some(e.text), None);
+        }
+        EditTarget::PointValue(point) => {
+            if let Err(error) = point.accept(s, &text) {
+                s.message = Some(error.into());
             }
         }
         EditTarget::MixerName(n) => {
@@ -4073,6 +4147,12 @@ pub fn commit_edit(s: &mut State) {
             }
         }
         EditTarget::MemberName(t, k, id) => crate::container_ui::rename(s, t, k, id, &text),
+        EditTarget::MacroName(owner, id) => {
+            s.message = crate::container_ui::apply_macro(s, owner, crate::container::MacroEdit::Rename { id, name: text });
+        }
+        EditTarget::MacroRange(owner, id, member, item) => {
+            s.message = crate::container_ui::set_macro_range(s, owner, id, member, item, &text);
+        }
         EditTarget::SurfaceControl(owner, output, field) => {
             s.message = crate::control_surface_ui::accept(s, owner, output, field, &text).err();
         }
@@ -4439,9 +4519,13 @@ pub fn run(app: &mut App, cmd: Cmd) -> Option<String> {
             return Some(m);
         }
         Cmd::PointValue(ch, i) => {
-            let at = app.mouse;
-            start_edit(&mut app.state, EditTarget::PointValue(ch, i), at);
-            app.invalidate();
+            if let Some(point) = PointValueEdit::open(&mut app.state, ch, i) {
+                start_edit(&mut app.state, EditTarget::PointValue(point), app.mouse);
+                if let Some(edit) = &mut app.state.playlist.edit {
+                    edit.sel = true;
+                }
+                app.invalidate();
+            }
             return None;
         }
         Cmd::ClipPreview(i) => {
@@ -4537,8 +4621,16 @@ pub fn run(app: &mut App, cmd: Cmd) -> Option<String> {
             }
         }
         Cmd::InsertSpace => {
-            arr_edit(s, ARRANGER_EDIT, insert_space);
+            arr_edit(s, ARRANGER_EDIT, |s| insert_space(s, false));
             None
+        }
+        Cmd::SliceInsertSpace => {
+            if s.playlist.range.is_none_or(|(a, b)| a >= b) {
+                Some("Slice and insert space needs a time selection in the Playlist ruler".into())
+            } else {
+                arr_edit(s, ARRANGER_EDIT, |s| insert_space(s, true));
+                None
+            }
         }
         // Nothing to group: no step.
         Cmd::GroupClips => match arr_edit(s, ARRANGER_EDIT, group_clips) {
@@ -4837,8 +4929,8 @@ pub fn run(app: &mut App, cmd: Cmd) -> Option<String> {
             None
         }
         Cmd::PointPaste(ch, i) => {
-            let (Some(v), Some(beat)) = (s.value_clip, s.session.project.automation(ch).and_then(|a| a.points.get(i)).map(|p| p.beat)) else { return None };
-            auto_edit(s, ch, |s| move_point(&mut s.session, ch, i, beat, v));
+            let Some(v) = s.value_clip else { return None };
+            auto_edit(s, ch, |s| set_point_value(&mut s.session, ch, i, v));
             None
         }
         Cmd::PointMode(ch, i, m) => {
@@ -4970,7 +5062,7 @@ pub fn run(app: &mut App, cmd: Cmd) -> Option<String> {
             s.raise(crate::app::Win::Playlist);
             Some(format!("Created automation clip \"{name}\""))
         }
-        Cmd::Automation(c) => crate::automation_ui::run(s, c),
+        Cmd::Automation(c) => crate::automation_ui::run(s, c, app.mouse),
         Cmd::OpenAutomationMenu(..) => None,
         // "Set as song start value": one undo step; "Remove start value": none (FL makes none). Nothing for a control
         // whose stored units aren't known (a plugin parameter).
@@ -5340,8 +5432,8 @@ pub enum Render {
         before: Box<os_model::Project>,
         path: Option<PathBuf>,
         end: u32,
-        dir: PathBuf,
-        written: usize,
+        stems: crate::export::PlaylistStems,
+        cancelled: bool,
     },
 }
 
@@ -5358,20 +5450,6 @@ fn render_job(s: &State, dir: &Path, name: &str, a: u32, b: u32, master_fx: bool
 
 fn render_dir(s: &State) -> PathBuf {
     s.session.path.as_ref().and_then(|p| p.parent()).map(|d| d.join("Rendered")).unwrap_or_else(|| std::env::temp_dir().join("Lemon Studio").join("Rendered"))
-}
-
-fn stems_dir(root: &Path, stem: &str) -> std::io::Result<PathBuf> {
-    use crate::pattern_render::{FILE_NAME_BYTES, filename_prefix};
-    (1..).find_map(|n| {
-        let suffix = if n == 1 { " tracks".into() } else { format!(" tracks #{n}") };
-        let prefix = filename_prefix(stem, FILE_NAME_BYTES - suffix.len());
-        let dir = root.join(format!("{prefix}{suffix}"));
-        match std::fs::create_dir(&dir) {
-            Ok(()) => Some(Ok(dir)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
-            Err(e) => Some(Err(e)),
-        }
-    }).unwrap_or_else(|| Err(std::io::Error::other("no available output folder")))
 }
 
 fn automation_source(project: &os_model::Project, source: ClipSource) -> bool {
@@ -5398,40 +5476,37 @@ pub fn export_tracks(app: &mut App) -> String {
         return format!("Export tracks: {problem}");
     }
     let stem = s.session.path.as_ref().and_then(|p| p.file_stem()).map_or_else(|| "Untitled".to_string(), |n| n.to_string_lossy().into_owned());
-    let root = render_dir(s);
-    if let Err(e) = std::fs::create_dir_all(&root) {
-        return format!("Export tracks: {e}");
-    }
-    let dir = match stems_dir(&root, &stem) {
-        Ok(dir) => dir,
+    let stems = match crate::export::PlaylistStems::new(&render_dir(s), &stem) {
+        Ok(stems) => stems,
         Err(e) => return format!("Export tracks: {e}"),
     };
     let before = Box::new((*s.session.project).clone());
     let path = s.session.path.clone();
-    app.playlist_render = Some(Render::Tracks { todo, project: Box::new(project), before, path, end, dir, written: 0 });
+    app.playlist_render = Some(Render::Tracks { todo, project: Box::new(project), before, path, end, stems, cancelled: false });
     next_track(app)
 }
 
 /// Starts the next track. Automation lanes control the whole mix, including individual stems.
 fn next_track(app: &mut App) -> String {
-    let Some(Render::Tracks { todo, project, before, path, end, dir, written }) = &mut app.playlist_render else {
+    let Some(Render::Tracks { todo, project, before, path, end, stems, .. }) = &mut app.playlist_render else {
         return String::new();
-    };
-    let Some((t, name)) = todo.pop() else {
-        let m = format!("Exported {written} track{} to {}", if *written == 1 { "" } else { "s" }, dir.display());
-        app.playlist_render = None;
-        return m;
     };
     // The engine uses the session's loaded instruments and effects. If the project changed between files, those
     // hosts may now belong to other rows even though the batch still has the starting arrangement.
     if *app.state.session.project != **before || app.state.session.path != *path {
-        let files = if *written == 1 { "file" } else { "files" };
-        let message = format!("Project changed during export. Kept {written} completed {files} in {}", dir.display());
         app.playlist_render = None;
-        return message;
+        return "Project changed during export. Stem files were discarded.".into();
     }
+    let Some((t, name)) = todo.pop() else {
+        let Some(Render::Tracks { stems, .. }) = app.playlist_render.take() else { unreachable!() };
+        return match stems.publish() {
+            Ok((count, dir)) => format!("Exported {count} track{} to {}", if count == 1 { "" } else { "s" }, dir.display()),
+            Err(e) => format!("Export tracks: {e}"),
+        };
+    };
     let mut p = (**project).clone();
     render_context::isolate(&mut p, |c| c.track == t);
+    let dir = stems.staging_dir();
     let stem = crate::pattern_render::file_stem(dir, &format!("{:02} {name}", t + 1));
     let job = render_job(&app.state, dir, &stem, 0, *end, true);
     app.start_export_of(job, p, true);
@@ -5614,9 +5689,9 @@ impl App {
     pub(crate) fn playlist_render_done(&mut self, r: Render, result: Result<(f64, Vec<PathBuf>), String>) {
         let msg = match (r, result) {
             (Render::Consolidate { .. }, Err(e)) => format!("Consolidate: {e}"),
-            (Render::Tracks { dir, written, .. }, Err(e)) => {
-                format!("Export tracks: {e} ({written} completed in {})", dir.display())
-            }
+            (Render::Tracks { cancelled: true, .. }, _) => crate::export::CANCELLED.into(),
+            (Render::Tracks { .. }, Err(e)) if e == crate::export::CANCELLED => e,
+            (Render::Tracks { .. }, Err(e)) => format!("Export tracks: {e}"),
             (Render::Consolidate { a, b, used, before, path }, Ok((_, files))) => match files.first() {
                 Some(f) if *self.state.session.project == *before && self.state.session.path == path
                     && used.iter().all(|id| clips(&self.state.session).iter().any(|c| c.id.0 == *id)) =>
@@ -5624,9 +5699,14 @@ impl App {
                 Some(f) => format!("Project changed during consolidation. Kept the render at {}", f.display()),
                 None => "Consolidate: no file was written".into(),
             },
-            (Render::Tracks { todo, project, before, path, end, dir, written }, Ok(_)) => {
-                self.playlist_render = Some(Render::Tracks { todo, project, before, path, end, dir, written: written + 1 });
-                next_track(self)
+            (Render::Tracks { todo, project, before, path, end, mut stems, cancelled }, Ok((_, files))) => {
+                match stems.track_done(files) {
+                    Ok(()) => {
+                        self.playlist_render = Some(Render::Tracks { todo, project, before, path, end, stems, cancelled });
+                        next_track(self)
+                    }
+                    Err(e) => format!("Export tracks: {e}"),
+                }
             }
         };
         self.state.message = Some(msg);
@@ -5658,7 +5738,7 @@ pub fn key(app: &mut App, key: &crate::keys::Key, ctrl: bool, alt: bool) -> bool
                 }
                 e.text.push_str(if let Key::Character(c) = key { c } else { " " });
             }
-            Key::Character(c) if c.eq_ignore_ascii_case("a") && matches!(e.target, EditTarget::TypeIn(..)) => e.sel = !e.text.is_empty(),
+            Key::Character(c) if c.eq_ignore_ascii_case("a") && matches!(e.target, EditTarget::TypeIn(..) | EditTarget::InternalMapping(_) | EditTarget::PointValue(_)) => e.sel = !e.text.is_empty(),
             _ => {}
         }
         app.invalidate();
@@ -5711,6 +5791,7 @@ pub fn key(app: &mut App, key: &crate::keys::Key, ctrl: bool, alt: bool) -> bool
         }
         Key::Named(NamedKey::Delete) if ctrl_only => Cmd::DeleteSpace,
         Key::Named(NamedKey::Insert) if ctrl_only => Cmd::InsertSpace,
+        Key::Named(NamedKey::Insert) if ctrl && alt && !shift => Cmd::SliceInsertSpace,
         Key::Named(NamedKey::Delete) if !ctrl && !alt && !shift => Cmd::Delete,
         Key::Named(NamedKey::PageUp) => Cmd::ZoomIn,
         Key::Named(NamedKey::PageDown) => Cmd::ZoomOut,
@@ -6004,22 +6085,29 @@ pub fn point_near(s: &crate::session::Session, g: &PGeom, ci: usize, x: f32, y: 
         .map(|(i, _)| i)
 }
 
-/// The tension handle (the segment's midpoint on the curve) near (x, y): index of the segment's end point.
+/// The visible handle for the segment ending at point `i`, including segments cut by a clip's trim.
+pub fn tension_handle(s: &crate::session::Session, g: &PGeom, c: &Clip, a: &os_model::Automation, i: usize) -> Option<(f32, f32)> {
+    let p = a.points.get(i.checked_sub(1)?)?;
+    let q = a.points.get(i)?;
+    if !q.mode.has_tension() || point_x(s, g, c, q.beat) - point_x(s, g, c, p.beat) <= 16.0 {
+        return None;
+    }
+    let body = g.body(c);
+    let mid = (p.beat + q.beat) / 2.0;
+    let x = point_x(s, g, c, mid);
+    if x < body.x || x >= body.right() {
+        return None;
+    }
+    let y = value_y(body, a.value_at(mid)?);
+    body.contains(x, y).then_some((x, y))
+}
+
+/// The visible tension handle near (x, y), by index of the segment's end point.
 pub fn handle_near(s: &crate::session::Session, g: &PGeom, ci: usize, x: f32, y: f32) -> Option<usize> {
     let c = clips(s).get(ci)?;
     let ClipSource::Channel(ch) = c.source else { return None };
     let a = s.project.automation(ch)?;
-    let body = g.body(c);
-    (1..a.points.len()).find(|&i| {
-        let (p, q) = (a.points[i - 1], a.points[i]);
-        if !q.mode.has_tension() || matches!(q.mode, AutoMode::Hold) {
-            return false;
-        }
-        let mid = (p.beat + q.beat) / 2.0;
-        let hx = point_x(s, g, c, mid);
-        let hy = value_y(body, a.value_at(mid).unwrap_or(0.0));
-        (hx - x).hypot(hy - y) <= 6.0 && (point_x(s, g, c, q.beat) - point_x(s, g, c, p.beat)) > 16.0
-    })
+    (1..a.points.len()).find(|&i| tension_handle(s, g, c, a, i).is_some_and(|(hx, hy)| (hx - x).hypot(hy - y) <= 6.0))
 }
 
 /// Distance from (x, y) to the curve at x.
@@ -6463,6 +6551,143 @@ mod tests {
     }
 
     #[test]
+    fn slice_insert_space_splits_at_the_ruler_and_keeps_the_measured_source() {
+        use crate::app::Win;
+        use crate::keys::{Key, NamedKey};
+
+        const RATE: u32 = 48_000;
+        const CUT: u32 = 120;
+        const RESUME: u32 = 192;
+        let dir = std::env::temp_dir().join(format!("lemon-slice-insert-space-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("Recorded take.wav");
+        // The first beat was captured at 120 BPM and the second at 240 BPM. The lmpt chunk records each boundary.
+        let frames_at = |tick: u32| tick.min(96) * 250 + tick.saturating_sub(96) * 125;
+        let frames = frames_at(192);
+        let clock_bytes = 12 + 4 * 193;
+        let mut wav = Vec::new();
+        os_engine::wav::write_f32_stereo_header_with_trailing_bytes(&mut wav, RATE, u64::from(frames), 8 + clock_bytes).unwrap();
+        for frame in 0..frames {
+            let level = 0.10 + frame as f32 / 100_000.0;
+            for _ in 0..2 {
+                wav.extend_from_slice(&level.to_le_bytes());
+            }
+        }
+        wav.extend_from_slice(b"lmpt");
+        for value in [clock_bytes, 1, RATE, 96].into_iter().chain((0..=192).map(frames_at)) {
+            wav.extend_from_slice(&value.to_le_bytes());
+        }
+        std::fs::write(&source, wav).unwrap();
+
+        let mut app = app();
+        app.state.z = vec![Win::Playlist];
+        app.state.set_tempo(120.0);
+        app.state.session.project.get_mut().ppq = 96;
+        app.state.session.project.get_mut().auto_crossfades = Some(false);
+        let audio = add_audio_clip(&mut app.state, &source.to_string_lossy(), 0, 0).unwrap();
+        assert!(preserve_timeline_length(&mut app.state.session, audio, 192));
+        let take = os_model::RecordingTake { group: 7, lane: 1 };
+        let section = &mut arr_mut(&mut app.state.session).clips[audio];
+        section.recording = Some(take);
+        section.set_fade_out(Some((10.0, 0.0)));
+
+        let target = target::mixer(4, target::MIXER_VOLUME);
+        let row = automation_channel(&mut app.state, target, "Send volume", vec![AutoPoint::new(0.0, 0.1), AutoPoint::new(2.0, 0.9)]);
+        let auto = ClipSource::Channel(app.state.session.project.channels[row].index);
+        let arrangement = arr_mut(&mut app.state.session);
+        arrangement.clips.extend([Clip::new(0, 192, 1, auto), Clip::new(216, 384, 2, ClipSource::Pattern(1))]);
+        arrangement.markers = vec![sig(96, 7, 8), sig(156, 5, 8), TimeMarker::new(216, "Following section")];
+        crate::control_ui::settle_ids(&mut app.state);
+        let before = clips(&app.state.session).to_vec();
+        let before_markers = markers(&app.state.session).to_vec();
+        let steps = app.state.session.history.done();
+        let key = Key::Named(NamedKey::Insert);
+        app.key_on(None, &key, true, true);
+        assert_eq!(app.state.session.history.done(), steps, "slice and insert requires a time selection");
+        let grid = Rect::new(150.0, 100.0, 850.0, 360.0);
+        let geom = PGeom::new(&app.state, grid);
+        app.alt = true;
+        app.mouse = (geom.x_of(CUT as f32), grid.y - 6.0);
+        press_ruler(&mut app, grid, true);
+        let Drag::Pl(drag) = app.drag.take().unwrap() else { panic!("ruler time selection") };
+        app.mouse.0 = geom.x_of(RESUME as f32);
+        drag_move(&mut app, drag.clone(), grid);
+        drag_end(&mut app, drag, grid);
+        app.alt = false;
+        assert_eq!(app.state.playlist.range, Some((CUT, RESUME)));
+
+        let menu = options_menu(&app.state, 0.0, 0.0);
+        let edit_menu = menu.items.iter().find(|item| item.label == "Edit").unwrap();
+        assert!(edit_menu.children.iter().any(|item| item.cmd == Cmd::SliceInsertSpace && item.key == "Ctrl+Alt+Ins"));
+        app.key_on(None, &key, true, true);
+        let after = clips(&app.state.session).to_vec();
+        let after_markers = markers(&app.state.session).to_vec();
+        assert_eq!(after.len(), 5, "Ctrl+Alt+Insert splits both clips that cross the selection start");
+        assert_eq!(app.state.session.history.done(), steps + 1);
+        let pieces = |track| after.iter().filter(|c| c.track == track).collect::<Vec<_>>();
+        let audio = pieces(0);
+        assert_eq!((audio[0].position, audio[0].length, audio[0].window, audio[0].timeline_length),
+            (0, CUT, Some((0.0, 562.5)), Some(CUT)));
+        assert_eq!((audio[1].position, audio[1].length, audio[1].window, audio[1].timeline_length),
+            (RESUME, RESUME - CUT, Some((562.5, 750.0)), Some(RESUME - CUT)));
+        assert_eq!((audio[0].recording, audio[1].recording, audio[0].fade_out(), audio[1].fade_out()),
+            (Some(take), Some(take), None, before[0].fade_out()));
+        let automation = pieces(1);
+        assert_eq!((automation[0].window, automation[1].position, automation[1].window),
+            (Some((0.0, 1.25)), RESUME, Some((1.25, 2.0))));
+        assert_eq!(pieces(2)[0].position, 288);
+        assert_eq!(after_markers.iter().map(|m| (m.id.0, m.position)).collect::<Vec<_>>(),
+            before_markers.iter().zip([96, 228, 288]).map(|(m, tick)| (m.id.0, tick)).collect::<Vec<_>>());
+        let bars = Bars::new(&app.state.session);
+        assert_eq!((bars.floor(200), bars.floor(230), bars.next_grid(228, None)), (96, 228, Some(468)));
+        assert_eq!(audio[0].id.0, before[0].id.0);
+        assert_ne!(audio[0].id.0, audio[1].id.0);
+        let play = |state: &State| {
+            let mut engine = os_engine::Engine::new(&crate::rack::play_project(state), &mut os_engine::SampleLibrary::default(), RATE, os_engine::PlayMode::Song);
+            engine.set_span(0, 300);
+            engine.render_all(512)
+        };
+        let rendered = play(&app.state);
+        assert_ne!(rendered[2 * 250 * 100], 0.0);
+        assert_eq!(rendered[2 * 250 * 150], 0.0);
+        assert!((rendered[2 * 250 * RESUME as usize] - 0.370).abs() < 1e-4);
+
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(ARRANGER_EDIT));
+        assert_eq!(clips(&app.state.session), before);
+        assert_eq!(markers(&app.state.session), before_markers);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(ARRANGER_EDIT));
+        assert_eq!(clips(&app.state.session), after);
+        assert_eq!(markers(&app.state.session), after_markers);
+        let path = dir.join("Inserted space.lemon");
+        crate::project_io::save(&mut app.state.session, &path).0.unwrap();
+        let mut reopened = self::app();
+        crate::project_io::open_headless(&mut reopened.state.session, &path).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while reopened.state.session.loading.is_some() && std::time::Instant::now() < deadline {
+            crate::project_io::host_tick(&mut reopened.state.session);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(reopened.state.session.loading.is_none());
+        let reopened_clips = clips(&reopened.state.session);
+        let fields = |c: &Clip| (c.id.0, c.position, c.length, c.recording, c.timeline_length, c.window, c.fade_out());
+        for clip in &after {
+            assert!(reopened_clips.iter().any(|c| fields(c) == fields(clip)));
+        }
+        assert_eq!(markers(&reopened.state.session), after_markers);
+        assert_eq!(play(&reopened.state), rendered);
+
+        // Plain Insert moves the following clips and markers with the same span, leaving the overlapping clips whole.
+        crate::history_ui::undo(&mut app.state).unwrap();
+        app.state.playlist.range = Some((CUT, RESUME));
+        app.key_on(None, &key, true, false);
+        let moved = clips(&app.state.session);
+        assert_eq!(moved.len(), 3);
+        assert_eq!((&moved[..2], moved[2].position), (&before[..2], 288));
+        assert_eq!(markers(&app.state.session), after_markers);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn arranger_output_names_fit_with_unicode_and_collision_suffixes() {
         let app = app();
         let root = std::env::temp_dir().join(format!("lemon-stem-names-{}", std::process::id()));
@@ -6470,11 +6695,18 @@ mod tests {
         let project = root.join(format!("{}.lemon", "P".repeat(249)));
         std::fs::File::create(&project).unwrap();
         let title = project.file_stem().unwrap().to_str().unwrap();
-        let first = stems_dir(&root, title).unwrap();
-        let second = stems_dir(&root, title).unwrap();
+        let publish = |name| {
+            let mut stems = crate::export::PlaylistStems::new(&root, name).unwrap();
+            let file = stems.staging_dir().join("fixture.wav");
+            std::fs::write(&file, b"staged output").unwrap();
+            stems.track_done(vec![file]).unwrap();
+            stems.publish().unwrap().1
+        };
+        let first = publish(title);
+        let second = publish(title);
         assert_ne!(first, second);
         assert!(second.file_name().unwrap().to_str().unwrap().ends_with(" tracks #2"));
-        assert_eq!(stems_dir(&root, "Song").unwrap(), root.join("Song tracks"));
+        assert_eq!(publish("Song"), root.join("Song tracks"));
 
         let label = format!("01 {}", "音".repeat(96));
         let stem = crate::pattern_render::file_stem(&second, &label);
@@ -6764,20 +6996,26 @@ mod tests {
         let p = Box::new((*app.state.session.project).clone());
         let path = app.state.session.path.clone();
         app.state.session.project.get_mut().channels.swap(0, 1);
+        let root = std::env::temp_dir().join(format!("lemon-stem-moved-{}", std::process::id()));
+        let stems = crate::export::PlaylistStems::new(&root, "Project").unwrap();
+        let finished = stems.staging_dir().join("01 Track 1.wav");
+        std::fs::write(&finished, b"rendered before the project changed").unwrap();
         let pending = Render::Tracks {
             todo: vec![(1, "Track 2".into())],
             project: p.clone(),
             before: p,
             path,
             end: 96,
-            dir: PathBuf::from("Rendered"),
-            written: 0,
+            stems,
+            cancelled: false,
         };
 
-        app.playlist_render_done(pending, Ok((0.5, vec![PathBuf::from("Rendered/01 Track 1.wav")])));
-        assert!(app.state.message.as_deref().unwrap().contains("Kept 1 completed file"));
+        app.playlist_render_done(pending, Ok((0.5, vec![finished])));
+        assert!(app.state.message.as_deref().unwrap().contains("Stem files were discarded"));
         assert!(app.playlist_render.is_none());
         assert!(app.state.session.export.is_none());
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        std::fs::remove_dir(root).unwrap();
     }
 
     #[test]

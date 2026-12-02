@@ -65,11 +65,11 @@ impl Format {
 /// What a plugin is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Kind {
-    /// A note-driven generator (channel rack).
+    /// An instrument or note processor (channel rack).
     Instrument,
     /// An insert effect (mixer slots).
     Effect,
-    /// Anything else (analyzers without audio out, note effects...): not offered yet.
+    /// Any other role (for example, an analyzer without audio out).
     #[default]
     Other,
 }
@@ -382,16 +382,7 @@ pub trait Plugin: Instrument + HostedEffect + Send {
     }
 }
 
-/// A note a plugin put out: a note on (velocity 0..1; a MIDI note on of velocity 0 is a note off) or off, on `key`
-/// and MIDI `channel` (0..15), `offset` frames into the `process` call it came in.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct NoteOut {
-    pub offset: u32,
-    pub key: u8,
-    pub channel: u8,
-    pub velocity: f32,
-    pub on: bool,
-}
+pub use os_engine::NoteOutput as NoteOut;
 
 pub type SharedPlugin = Arc<Mutex<dyn Plugin>>;
 

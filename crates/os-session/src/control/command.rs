@@ -244,6 +244,8 @@ pub enum Command {
     },
     /// A sample file into a sampler channel (empty: none).
     LoadSample { channel: u32, path: String },
+    /// Reattach a located sample while keeping the channel sound and name.
+    RelinkSample { channel: u32, path: String },
     /// The sampler channel's playback direction.
     SetSampleReverse {
         channel: u32,
@@ -570,6 +572,8 @@ pub enum Command {
         #[serde(default)]
         source: Option<crate::edit::automation::ControllerSource>,
     },
+    /// Configure an existing internal route. An empty formula restores the unmodified input.
+    SetControllerMapping { target: u32, formula: Option<String>, smoothing: Option<bool> },
     /// Edit a Control Surface output by its mixer-slot owner and stable output ID. Kind is fader, knob, switch, or momentary.
     SetSurfaceControl {
         owner: u32,
@@ -719,6 +723,10 @@ pub enum Command {
     SetContainerAudioRoutes { container: u32, routes: Option<Vec<ContainerAudioRouteIn>> },
     /// Instruments receiving this channel's notes. Null restores the default fan-out.
     SetContainerNoteInputs { container: u32, members: Option<Vec<u32>> },
+    /// Connect or disconnect notes between two members of a rack Container.
+    SetContainerNoteRoute { container: u32, from: u32, to: u32, connected: bool },
+    /// Edit a macro control or one of its mapped member parameters.
+    EditContainerMacros { container: u32, edit: crate::edit::container::MacroEdit },
     /// Plugin `plugin` (its identity, else its name; an instrument with `instrument`, in a channel's container only)
     /// at the end of the container, from its defaults: an effect wet only, an instrument at the container's instrument
     /// levels. The result names its member id.
@@ -1604,6 +1612,7 @@ impl Command {
             Command::SetChannel { .. } => "Channel settings",
             Command::SetSampleReverse { .. } => "Reverse sample",
             Command::LoadSample { .. } => crate::history::LOAD_SAMPLE,
+            Command::RelinkSample { .. } => "Relink missing samples",
             Command::LoadChannelState { .. } => "Load channel state",
             Command::InsertContainerPreset { .. } => "Add Container preset",
             Command::SetMisc { .. } => "Channel settings",
@@ -1653,6 +1662,7 @@ impl Command {
             Command::SetPoints { .. } => crate::edit::playlist::ARRANGER_EDIT,
             Command::SetAutomationTargets { .. } => "Automation clip targets",
             Command::SetControllerLink { .. } => "Internal controller link",
+            Command::SetControllerMapping { .. } => "Internal controller mapping",
             Command::SetSurfaceControl { .. } => "Edit surface control",
             Command::EditSurfaceLayout { edit, .. } => {
                 use crate::edit::automation::SurfaceLayout;
@@ -1675,6 +1685,8 @@ impl Command {
             Command::RemoveMember { .. } => crate::container::REMOVE,
             Command::SetContainerAudioRoutes { .. } => "Container audio routing",
             Command::SetContainerNoteInputs { .. } => "Container note inputs",
+            Command::SetContainerNoteRoute { .. } => "Container note routing",
+            Command::EditContainerMacros { edit, .. } => edit.label(),
             Command::AddMember { instrument: false, .. } => crate::container::ADD,
             Command::AddMember { instrument: true, .. } => crate::container::ADD_INSTRUMENT,
             Command::ReplaceMember { .. } => crate::container::REPLACE,
@@ -1788,6 +1800,7 @@ impl Command {
             | Command::SetProject { .. } => Taken::Settings(Box::new(Settings::of(s))),
             Command::SetChannel { channel, .. }
             | Command::LoadSample { channel, .. }
+            | Command::RelinkSample { channel, .. }
             | Command::SetSampleReverse { channel, .. }
             | Command::SetMisc { channel, .. }
             | Command::SetLayer { channel, .. } => Taken::Channel(Box::new(p.channels[channel_row(p, *channel)?].clone())),
@@ -1844,7 +1857,7 @@ impl Command {
             Command::SetArrangement { arrangement, .. } => Taken::Arrangement(Box::new(arrangement_of(p, *arrangement)?.clone())),
             Command::SetPoints { channel, .. } => Taken::Points(*channel, auto_of(p, *channel)?.points.clone()),
             Command::SetAutomationTargets { channel, .. } => Taken::AutomationTargets(*channel, auto_of(p, *channel)?.targets.clone()),
-            Command::SetControllerLink { .. } => Taken::ControllerLinks(p.controller_links.clone()),
+            Command::SetControllerLink { .. } | Command::SetControllerMapping { .. } => Taken::ControllerLinks(p.controller_links.clone()),
             Command::SetSurfaceControl { owner, .. } => {
                 let (track, _) = crate::edit::automation::surface_slot(p, *owner).ok_or("the Control Surface slot is gone")?;
                 Taken::Track(Box::new(p.mixer[track].clone()))
@@ -1856,6 +1869,7 @@ impl Command {
             Command::SetSlotOutput { .. } => Taken::EffectOutputs(p.effect_outputs.clone()),
             // A wrap moves plugins and what names them across the project.
             Command::WrapEffects { .. } | Command::WrapInstrument { .. } => Taken::Project(Box::new(Side::of(s))),
+            Command::EditContainerMacros { edit: crate::container::MacroEdit::Delete { .. }, .. } => Taken::Project(Box::new(Side::of(s))),
             Command::SetClipLfo { channel, .. } => Taken::Lfo(*channel, Box::new(clip_lfo(p, *channel)?.clone())),
             Command::SetMidiOut { channel, .. } => Taken::Channel(Box::new(p.channels[channel_row(p, *channel)?].clone())),
             Command::SetMember { container, .. }
@@ -1863,6 +1877,8 @@ impl Command {
             | Command::RemoveMember { container, .. }
             | Command::SetContainerAudioRoutes { container, .. }
             | Command::SetContainerNoteInputs { container, .. }
+            | Command::SetContainerNoteRoute { container, .. }
+            | Command::EditContainerMacros { container, .. }
             | Command::AddMember { container, .. }
             | Command::ReplaceMember { container, .. } => match crate::edit::container::id_place(s, *container).ok_or_else(|| format!("no container {container}"))? {
                 (row, crate::container::CHANNEL) => Taken::Channel(Box::new(p.channels[usize::from(row)].clone())),
@@ -2508,6 +2524,18 @@ impl Command {
                     ch.sample_path = Some(path.clone());
                 }
                 s.sample_loads.push((row, path));
+                none
+            }
+            Command::RelinkSample { channel, path } => {
+                let row = channel_row(&s.project, channel)?;
+                let old = &s.project.channels[row];
+                if old.sample_path.is_none() || !std::path::Path::new(&path).is_file() {
+                    return Err(format!("Could not relink channel {channel} to {path}"));
+                }
+                if old.kind.is_sampler() || crate::osc3::is_osc3(old) {
+                    s.sample_loads.push((row, path.clone()));
+                }
+                s.project.get_mut().channels[row].sample_path = Some(path);
                 none
             }
 
@@ -3368,6 +3396,32 @@ impl Command {
                 s.touched.repaint = true;
                 none
             }
+            Command::SetControllerMapping { target, formula, smoothing } => {
+                let links = &s.project.controller_links;
+                let index = links.iter().rposition(|link| os_model::target::same(link.target(), target))
+                    .ok_or("No internal controller is linked to this control")?;
+                let mut link = links[index].clone();
+                if let Some(text) = formula.filter(|text| link.formula.as_deref() != Some(text.as_str())) {
+                    let text = text.trim();
+                    if text.len() > 512 {
+                        return Err("Enter a mapping formula of up to 512 bytes".into());
+                    }
+                    link.formula = if text.is_empty() {
+                        None
+                    } else {
+                        let mapping = os_engine::formula::Formula::compile(text).map_err(|error| format!("Mapping formula: {error}"))?;
+                        (!mapping.is_identity()).then(|| text.to_owned())
+                    };
+                }
+                if let Some(enabled) = smoothing {
+                    link.set_smoothing(enabled);
+                }
+                if link != links[index] {
+                    s.project.get_mut().controller_links[index] = link;
+                    s.touched.repaint = true;
+                }
+                none
+            }
             Command::SetSurfaceControl { owner, output, name, level, kind, position } => {
                 use os_engine::effects::control_surface::{valid_name, ControlKind, Surface, MAX_NAME_BYTES};
 
@@ -3377,25 +3431,28 @@ impl Command {
                 if let Some(kind) = kind {
                     surface.set_kind(output, ControlKind::parse(&kind).ok_or("unknown Control Surface control type")?)?;
                 }
-                let control = surface.get_mut(output).ok_or("no such surface control")?;
                 if let Some(name) = name {
                     let name = name.trim();
                     if !valid_name(name) {
                         return Err(format!("Enter a control name of up to {MAX_NAME_BYTES} UTF-8 bytes"));
                     }
-                    control.name = name.to_string();
+                    surface.get_mut(output).ok_or("no such surface control")?.name = name.to_string();
                 }
                 if let Some(level) = level {
                     if level > 10_000 {
                         return Err("Enter a control value from 0% to 100%".into());
                     }
-                    control.level = control.kind.adjust_level(level);
+                    if surface.input(output).is_none() {
+                        return Err("no such adjustable surface control".into());
+                    }
+                    use os_engine::effects::Effect;
+                    surface.set_control(output, level);
                 }
                 if let Some(position) = position {
                     if position.into_iter().any(|axis| axis > 10_000) {
                         return Err("Enter X and Y positions from 0% to 100%".into());
                     }
-                    control.set_position(position)?;
+                    surface.get_mut(output).ok_or("no such surface control")?.set_position(position)?;
                 }
                 let state = surface.state();
                 if effect.state != state {
@@ -3714,6 +3771,24 @@ impl Command {
                 s.touched.repaint = true;
                 none
             }
+            Command::SetContainerNoteRoute { container, from, to, connected } => {
+                let (row, place) = crate::edit::container::id_place(s, container).ok_or_else(|| format!("no container {container}"))?;
+                if place != crate::container::CHANNEL {
+                    return Err("Note routing belongs to a channel Container".into());
+                }
+                crate::edit::container::set_note_route(s, row, crate::container::NoteRoute { from, to }, connected)?;
+                s.touched.repaint = true;
+                none
+            }
+            Command::EditContainerMacros { container, edit } => {
+                let (t, k) = crate::edit::container::id_place(s, container).ok_or_else(|| format!("no container {container}"))?;
+                let added = crate::edit::container::edit_macros(s, t, k, edit)?;
+                s.touched.repaint = true;
+                match added {
+                    Some(id) => Ok(serde_json::json!({ "macro": id })),
+                    None => none,
+                }
+            }
             Command::AddMember { container, plugin, instrument } => {
                 let (t, k) = crate::edit::container::id_place(s, container).ok_or_else(|| format!("no container {container}"))?;
                 if instrument && k != crate::container::CHANNEL {
@@ -3784,8 +3859,8 @@ fn put(s: &mut crate::session::Session, t: Taken) {
         Taken::Channel(c) => {
             if let Ok(row) = channel_row(&s.project, c.id.0) {
                 let ch = &mut s.project.get_mut().channels[row];
-                // A sampler's sample: its Lemon Sampler follows.
-                if ch.sample_path != c.sample_path && c.kind.is_sampler() {
+                // A sample or custom oscillator shape follows its saved path.
+                if ch.sample_path != c.sample_path && (c.kind.is_sampler() || crate::osc3::is_osc3(&c)) {
                     s.sample_loads.push((row, c.sample_path.clone().unwrap_or_default()));
                 }
                 // And its Misc values it plays.

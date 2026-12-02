@@ -267,9 +267,19 @@ pub fn paint(ui: &mut Ui, s: &State, r: Rect, f: &FrameInfo) {
             ui.c.fill_rrect(m, 4.0, orange.with_alpha(48));
             ui.c.stroke_rrect(m.inset(0.5), 4.0, 1.5, orange);
         }
-        Some(Overlay::Slice(tick)) => {
+        Some(Overlay::Slice(piano::SliceCut::Full(tick))) => {
             let x = g.x_of(tick as f32).round();
             ui.c.fill_rect(Rect::new(x - 1.0, l.grid.y, 2.0, l.grid.h), t.pill);
+        }
+        Some(Overlay::Slice(piano::SliceCut::Line { line, alt })) => {
+            let (x0, y0) = g.slice_pixel(line.from);
+            let (x1, y1) = g.slice_pixel(line.to);
+            ui.c.line(x0, y0, x1, y1, 2.0, t.pill);
+            for (i, tick) in piano::slice_line_positions(s, &g, line, alt) {
+                let x = g.x_of(tick as f32).round();
+                let y = g.y_of(i32::from(notes[i].key));
+                ui.c.fill_rect(Rect::new(x - 1.0, y + g.row * 0.25, 2.0, g.row * 0.5), t.pill);
+            }
         }
         Some(Overlay::Scrub(tick)) => {
             let x = g.x_of(tick).round();

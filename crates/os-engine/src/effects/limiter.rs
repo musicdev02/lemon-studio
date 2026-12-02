@@ -26,10 +26,19 @@ pub struct Limiter {
 }
 
 impl Limiter {
+    /// The imported sidechain input number, or zero for the main signal and pre-sidechain states.
+    pub fn sidechain_input(state: &[u8]) -> usize {
+        if field(state, 0).is_some_and(|version| version >= 6) {
+            field(state, SIDECHAIN_FIELD).unwrap_or(0).max(0) as usize
+        } else {
+            0
+        }
+    }
+
     pub fn from_state(state: &[u8], sample_rate: u32) -> Option<Self> {
         let version = field(state, 0)?;
         let p = ints::<PARAMS>(state, 1)?;
-        let key = if version >= 6 { field(state, SIDECHAIN_FIELD).unwrap_or(0).max(0) as usize } else { 0 };
+        let key = Self::sidechain_input(state);
         let flags = if version >= 7 { state.get(FLAGS_BYTE).copied().unwrap_or(0) } else { 0 };
         Some(Limiter { d: Dynamics::new(f64::from(sample_rate), p, flags), key, l: Vec::new(), r: Vec::new(), kl: Vec::new(), kr: Vec::new() })
     }

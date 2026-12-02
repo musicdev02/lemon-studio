@@ -615,11 +615,12 @@ impl IBStream for Stream {
 #[VST3(implements(IEventList))]
 pub struct EventList {
     events: RefCell<Vec<Event>>,
+    discard: Cell<bool>,
 }
 
 impl EventList {
     pub fn create() -> Com<EventList> {
-        Com::new(EventList::allocate(RefCell::new(Vec::with_capacity(256))))
+        Com::new(EventList::allocate(RefCell::new(Vec::with_capacity(256)), Cell::new(false)))
     }
 
     pub fn clear(&self) {
@@ -630,7 +631,26 @@ impl EventList {
         self.events.borrow_mut().push(e);
     }
 
+    /// Accept the processor's output without retaining any events.
+    pub fn set_discard(&self, discard: bool) {
+        self.discard.set(discard);
+    }
+
+    pub fn reserve(&self, capacity: usize) {
+        let mut events = self.events.borrow_mut();
+        let additional = capacity.saturating_sub(events.len());
+        events.reserve(additional);
+    }
+
+    /// Reuse the event queue storage across audio blocks.
+    pub fn drain(&self, use_events: impl FnOnce(&[Event])) {
+        let mut events = self.events.borrow_mut();
+        use_events(&events);
+        events.clear();
+    }
+
     /// The events added since the last call (a processor's output events), oldest first.
+    #[cfg(test)]
     pub fn take(&self) -> Vec<Event> {
         std::mem::take(&mut *self.events.borrow_mut())
     }
@@ -655,7 +675,13 @@ impl IEventList for EventList {
         if e.is_null() {
             return kInvalidArgument;
         }
-        self.events.borrow_mut().push(unsafe { *e });
+        if !self.discard.get() {
+            let mut events = self.events.borrow_mut();
+            if events.len() >= crate::MAX_NOTES_OUT {
+                return kResultFalse;
+            }
+            events.push(unsafe { *e });
+        }
         kResultOk
     }
 }

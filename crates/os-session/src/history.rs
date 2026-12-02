@@ -125,6 +125,7 @@ fn knob_name(id: KnobId) -> &'static str {
         KnobId::AutoLfo(..) => "Automation clip LFO",
         KnobId::MidiOut(..) => "MIDI Out setting",
         KnobId::Member(..) => crate::container::LEVEL,
+        KnobId::Macro(..) => "Turn container macro",
     }
 }
 

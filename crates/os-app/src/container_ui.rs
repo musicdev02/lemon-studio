@@ -32,15 +32,7 @@ pub fn show(s: &mut State, t: u16, slot: u8) {
 }
 
 pub(crate) fn shown_audio_routes(s: &State, t: u16, k: u8, list: &[Member]) -> Vec<AudioRoute> {
-    audio_routes(&s.session, t, k).unwrap_or_else(|| {
-        let mut from = AudioEndpoint::Input;
-        let mut routes = Vec::with_capacity(list.len() + 1);
-        for to in list.iter().map(|m| AudioEndpoint::Member(m.id)).chain([AudioEndpoint::Output]) {
-            routes.push(AudioRoute { from, to, gain: 1.0 });
-            from = to;
-        }
-        routes
-    })
+    audio_routes(&s.session, t, k).unwrap_or_else(|| chain::serial_audio_routes(list.iter().map(|m| m.id)))
 }
 
 fn audio_route_name(endpoint: AudioEndpoint, list: &[Member]) -> &str {
@@ -72,6 +64,11 @@ pub(crate) fn edit_audio_route(
         (None, None) => return None,
     }
     replace_audio_routes(s, container, Some(routes))
+}
+
+pub(crate) fn edit_note_route(s: &mut State, container: u32, from: u32, to: u32, connected: bool) -> Option<String> {
+    use crate::control::command::Command;
+    member_edit(s, "Container note routing", None, false, Command::SetContainerNoteRoute { container, from, to, connected })
 }
 
 /// What a member's level knob shows: the level the chain plays while the window shows its container, else the list's.
@@ -153,6 +150,86 @@ fn level_cmd(s: &mut State, t: u16, k: u8, id: u32, wet: bool, v: f32) -> Option
 fn member_edit(s: &mut State, name: &'static str, run: Option<crate::history::Run>, knob: bool, c: crate::control::command::Command) -> Option<String> {
     let r = if knob { crate::control_ui::knob_command(s, name, run, vec![c]) } else { crate::control_ui::command(s, name, run, vec![c]) };
     r.err()
+}
+
+pub(crate) fn apply_macro(s: &mut State, container: u32, edit: MacroEdit) -> Option<String> {
+    use crate::control::command::Command;
+    member_edit(s, edit.label(), None, false, Command::EditContainerMacros { container, edit })
+}
+
+pub(crate) fn macro_control(s: &State, owner: u32, id: u8) -> Option<MacroControl> {
+    let (t, k) = id_place(&s.session, owner)?;
+    macros(&s.session, t, k).into_iter().find(|m| m.id == id)
+}
+
+pub(crate) fn macro_automation(s: &State, t: u16, k: u8, id: u8) -> Option<(u32, String, f64)> {
+    let control = macros(&s.session, t, k).into_iter().find(|m| m.id == id)?;
+    let name = format!("{} - {}", place_name(&s.session, t, k), control.name);
+    let target = item_target(&s.session, t, k, u16::from(id))?;
+    Some((target, name, f64::from(s.knob(KnobId::Macro(t, k, id)))))
+}
+
+pub(crate) fn set_macro_range(s: &mut State, owner: u32, id: u8, member: u32, item: u16, text: &str) -> Option<String> {
+    let percent = |text: &str| text.trim().trim_end_matches('%').trim().parse::<f32>().ok()
+        .filter(|x| (0.0..=100.0).contains(x)).map(|x| x / 100.0);
+    let Some((low, high)) = text.split_once("..").and_then(|(a, b)| Some((percent(a)?, percent(b)?))) else {
+        return Some("Enter the lower and upper percentages, such as 20..80".into());
+    };
+    apply_macro(s, owner, MacroEdit::SetRange { id, member, item, low, high })
+}
+
+fn macro_parameter_items(s: &State, t: u16, k: u8, member: u32) -> Vec<(u16, String)> {
+    let mut params = vec![(target::MEMBER_WET, "Wet level".into()), (target::MEMBER_DRY, "Dry level".into())];
+    if let Some(p) = member_key(&s.session, place_key(t, k), member).and_then(|key| s.session.plugins.hosted.get(&key))
+        && let Ok(p) = p.plugin.try_lock()
+    {
+        params.extend((0..p.param_count().min(usize::from(MEMBER_WET))).filter_map(|i| {
+            let info = p.param_info(i).filter(|p| p.automatable && !p.read_only && !p.hidden)?;
+            Some((i as u16, info.name))
+        }));
+    }
+    params
+}
+
+fn macro_items(s: &State, owner: u32, t: u16, k: u8, id: u8, list: &[Member]) -> Option<Vec<PItem>> {
+    use crate::{mixer::MCmd, playlist::EditTarget};
+    let controls = macros(&s.session, t, k);
+    let control = controls.iter().find(|m| m.id == id)?;
+    let edit = |edit| Cmd::Mixer(MCmd::EditMacro(owner, edit));
+    let text = |target| Cmd::Mixer(MCmd::MacroText(target));
+    let knob = KnobId::Macro(t, k, id);
+    let mut items = vec![PItem::new("Reset", Cmd::Reset(crate::knobs::Control::Knob(knob)))];
+    items.extend(crate::params_ui::level_items(s, macro_automation(s, t, k, id), knob.target()));
+    items.push(PItem::new("Rename...", text(EditTarget::MacroName(owner, id))));
+    let mut available = Vec::new();
+    let mut connected = Vec::new();
+    for member in list {
+        let params = macro_parameter_items(s, t, k, member.id);
+        let free: Vec<_> = params.iter().filter(|(item, _)| !controls.iter().flat_map(|m| &m.links)
+            .any(|l| (l.member, l.item) == (member.id, *item))).map(|(item, name)| {
+            PItem::new(name.clone(), edit(MacroEdit::Connect { id, member: member.id, item: *item, low: 0.0, high: 1.0 }))
+        }).collect();
+        if !free.is_empty() {
+            available.push(PItem::sub(member.shown().to_owned(), free));
+        }
+        for link in control.links.iter().filter(|l| l.member == member.id) {
+            let param = params.iter().find(|(item, _)| *item == link.item).map(|p| p.1.as_str());
+            let title = format!("{} · {}  {}–{}%", member.shown(), param.unwrap_or("Parameter"), pct(link.low), pct(link.high));
+            connected.push(PItem::sub(title, vec![
+                PItem::new("Edit range...", text(EditTarget::MacroRange(owner, id, member.id, link.item))),
+                PItem::new("Disconnect", edit(MacroEdit::Disconnect { id, member: member.id, item: link.item })),
+            ]));
+        }
+    }
+    if !available.is_empty() {
+        items.push(PItem::sub("Connect to", available));
+    }
+    if !connected.is_empty() {
+        items.push(PItem::sub("Connections", connected));
+    }
+    items.push(PItem::sep());
+    items.push(PItem::new("Delete macro", edit(MacroEdit::Delete { id })));
+    Some(items)
 }
 
 /// `set_level` from a controller (a remote link): one undo step while the same level keeps moving, none while Undo
@@ -424,6 +501,25 @@ impl App {
                 self.invalidate();
                 return;
             }
+            CAct::AddMacro => {
+                let existing = macros(&s.session, t, k);
+                let name = (1..=MACRO_COUNT + 1).map(|i| format!("Macro {i}"))
+                    .find(|name| !existing.iter().any(|m| m.name == *name)).unwrap_or_else(|| "Macro".into());
+                if let Some(owner) = container_id(&mut self.state, t, k) {
+                    self.state.message = apply_macro(&mut self.state, owner, MacroEdit::Add { name });
+                }
+                self.invalidate();
+                return;
+            }
+            CAct::MacroMenu(id) => {
+                let Some(owner) = container_id(&mut self.state, t, k) else { return };
+                if let Some(items) = macro_items(&self.state, owner, t, k, id, &list) {
+                    self.state.playlist.popup = Some(Popup { x, y, items, sub: None, scroll: [0; 2] });
+                }
+                return;
+            }
+            CAct::NoteRouteMenu(from) if k == CHANNEL => return self.container_note_menu(from),
+            CAct::NoteRouteMenu(_) => return,
             CAct::ToggleNoteInput(_) | CAct::RestoreNoteInputs if k == CHANNEL => {
                 let members = match a {
                     CAct::ToggleNoteInput(member) => {
@@ -476,6 +572,8 @@ impl App {
         match *a {
             Action::Container(CAct::Open(i) | CAct::Menu(i)) => self.container_act(CAct::Menu(i)),
             Action::Container(CAct::AudioDestination(to)) => self.container_audio_menu(to),
+            Action::Container(CAct::NoteRouteMenu(from)) => self.container_note_menu(from),
+            Action::Container(CAct::MacroMenu(id)) | Action::Knob(KnobId::Macro(_, _, id)) => self.container_act(CAct::MacroMenu(id)),
             Action::Knob(id @ KnobId::Member(..)) => self.state.playlist.popup = knob_menu(&self.state, id, x, y),
             _ => return false,
         }
@@ -502,6 +600,32 @@ impl App {
         }
         if items.is_empty() {
             items.push(PItem::head("No incoming audio cables"));
+        }
+        let (x, y) = self.mouse;
+        self.state.playlist.popup = Some(Popup { x, y, items, sub: None, scroll: [0; 2] });
+        self.invalidate();
+    }
+
+    fn container_note_menu(&mut self, from: u32) {
+        use crate::{mixer::MCmd, playlist::Mark};
+        let (row, slot) = self.state.container.at;
+        if slot != CHANNEL {
+            return;
+        }
+        let Some(container) = container_id(&mut self.state, row, slot) else { return };
+        let ses = &self.state.session;
+        let Some(list) = members(ses, row, slot) else { return };
+        let routes = note_routes(ses, row);
+        let available = sends_notes(ses, row, from);
+        let mut items = vec![PItem::head("Send notes to")];
+        for member in list.iter().filter(|m| m.instrument && m.id != from) {
+            let connected = routes.contains(&NoteRoute { from, to: member.id });
+            let item = PItem::new(member.shown().to_owned(),
+                Cmd::Mixer(MCmd::ContainerNoteRoute(container, from, member.id, !connected))).mark(Mark::Check(connected));
+            items.push(if available || connected { item } else { item.off() });
+        }
+        if items.len() == 1 {
+            items.push(PItem::head("Add an instrument to receive the notes"));
         }
         let (x, y) = self.mouse;
         self.state.playlist.popup = Some(Popup { x, y, items, sub: None, scroll: [0; 2] });
@@ -705,6 +829,108 @@ mod tests {
 
     fn names(a: &App, slot: u8) -> Vec<String> {
         members(&a.state.session, 2, slot).unwrap_or_default().into_iter().map(|m| m.name).collect()
+    }
+
+    #[cfg(all(feature = "stock-limiter", feature = "stock-delay"))]
+    #[test]
+    fn macro_panel_connects_two_members_preserves_audio_and_reopens() {
+        use crate::{app::Action, playlist::EditTarget};
+        use os_engine::HostedEffect;
+        let (mut a, first, second) = two_effects();
+        crate::playlist::run(&mut a, Cmd::Mixer(MCmd::Wrap(0, true)));
+        tick(&mut a);
+        for member in [1, 2] {
+            set_level(&mut a.state, 2, 0, member, true, 0.0);
+            set_level(&mut a.state, 2, 0, member, false, 1.0);
+        }
+        tick(&mut a);
+        a.state.session.history.reset();
+        show(&mut a.state, 2, 0);
+        let mut canvas = os_ui::Canvas::new(1280, 720, 1.0).unwrap();
+        let click = |a: &mut App, canvas: &mut os_ui::Canvas, control| {
+            a.paint(canvas, None);
+            let hit = a.hits.iter().rev().find(|h| h.action == Action::Container(control)).unwrap().rect;
+            a.mouse_move(hit.cx(), hit.cy());
+            a.mouse_down();
+            a.mouse_up();
+        };
+        click(&mut a, &mut canvas, CAct::Panel(Panel::Macros));
+        click(&mut a, &mut canvas, CAct::AddMacro);
+        let owner = container_id(&mut a.state, 2, 0).unwrap();
+        let edit_menu = |a: &mut App| {
+            a.container_act(CAct::MacroMenu(0));
+            a.state.playlist.popup.take().unwrap().items
+        };
+        let mapping_item = |items: &[PItem], name: &str| {
+            let connect = items.iter().find(|i| i.label == "Connect to").unwrap();
+            let plugin = connect.children.iter().find(|i| i.label == name).unwrap();
+            cmd_of(&plugin.children, "Dry level")
+        };
+        let cmd = mapping_item(&edit_menu(&mut a), &first);
+        crate::playlist::run(&mut a, cmd);
+        let cmd = mapping_item(&edit_menu(&mut a), &second);
+        crate::playlist::run(&mut a, cmd);
+        assert!(set_macro_range(&mut a.state, owner, 0, 2, target::MEMBER_DRY, "100..50").is_none());
+
+        let knob = KnobId::Macro(2, 0, 0);
+        a.paint(&mut canvas, None);
+        assert!(a.hits.iter().any(|h| h.action == Action::Knob(knob)));
+        crate::history::knob(&mut a.state.session, knob, false);
+        a.state.set_knob(knob, 0.5);
+        tick(&mut a);
+        let audio = |a: &App| {
+            let mut chain = a.state.session.plugins.containers[&fx_key(2, 0)].fx.lock().unwrap();
+            let mut pair = (0.0, 0.0);
+            for _ in 0..12 {
+                let (mut left, mut right) = ([0.25; 512], [0.5; 512]);
+                chain.process_fx(48_000, &mut left, &mut right);
+                pair = (left[511], right[511]);
+            }
+            pair
+        };
+        let heard = (0.09375, 0.1875);
+        assert_eq!(audio(&a), heard);
+        assert_eq!(crate::history_ui::undo(&mut a.state).as_deref(), Some("Turn container macro"));
+        tick(&mut a);
+        assert_eq!(audio(&a), (0.0, 0.0));
+        assert_eq!(crate::history_ui::redo(&mut a.state).as_deref(), Some("Turn container macro"));
+        tick(&mut a);
+        assert_eq!(audio(&a), heard);
+
+        crate::playlist::start_edit(&mut a.state, EditTarget::MacroName(owner, 0), (20.0, 40.0));
+        assert_eq!(a.state.playlist.edit.take().unwrap().text, "Macro 1");
+        assert!(apply_macro(&mut a.state, owner, MacroEdit::Rename { id: 0, name: "Crossfade".into() }).is_none());
+        tick(&mut a);
+        assert_eq!(audio(&a), heard);
+        let items = edit_menu(&mut a);
+        let automation = cmd_of(&items, "Create automation clip");
+        let macro_target = item_target(&a.state.session, 2, 0, 0).unwrap();
+        assert!(matches!(&automation, Cmd::CreateAutomation(id, label, value)
+            if *id == macro_target && label.ends_with("Crossfade") && *value == 0.5));
+        crate::playlist::run(&mut a, automation);
+        assert!(a.state.session.project.automations.iter().any(|clip| clip.targets.contains(&macro_target)));
+
+        let path = std::env::temp_dir().join(format!("lemon-container-macro-{}.lemon", std::process::id()));
+        a.save_to(path.clone());
+        let saved = macros(&a.state.session, 2, 0);
+        let mut reopened = App::new(None);
+        reopened.state.session.plugins.effects = crate::plugins::builtin_effects();
+        reopened.open(path.clone());
+        tick(&mut reopened);
+        assert_eq!(reopened.state.session.path.as_deref(), Some(path.as_path()));
+        assert_eq!(macros(&reopened.state.session, 2, 0), saved);
+        assert!(reopened.state.session.plugins.containers[&fx_key(2, 0)].keys.iter().all(Option::is_some));
+        assert_eq!(audio(&reopened), heard);
+        let owner = container_id(&mut reopened.state, 2, 0).unwrap();
+        assert!(apply_macro(&mut reopened.state, owner, MacroEdit::Delete { id: 0 }).is_none());
+        tick(&mut reopened);
+        assert!(reopened.state.session.project.automations.iter().all(|clip| !clip.targets.contains(&macro_target)));
+        assert_eq!(audio(&reopened), (0.25, 0.5));
+        assert_eq!(crate::history_ui::undo(&mut reopened.state).as_deref(), Some("Delete container macro"));
+        tick(&mut reopened);
+        assert!(reopened.state.session.project.automations.iter().any(|clip| clip.targets.contains(&macro_target)));
+        assert_eq!(audio(&reopened), heard);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
@@ -1094,6 +1320,147 @@ mod tests {
         assert_eq!(note_inputs(&back.state.session, 0), Some(vec![2]));
         assert_eq!(audio_routes(&back.state.session, 0, CHANNEL), Some(routed.to_vec()));
         assert!(peak(&back) > 0.01);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[cfg(feature = "stock-trio")]
+    #[test]
+    #[ignore = "requires the installed NIH MIDI Inverter in each enabled format"]
+    fn route_generated_notes_to_a_synth_and_restore_the_playing_patch() {
+        use crate::{app::Action, playlist::Mark};
+        use os_engine::{Instrument, NoteLevels};
+        use os_host::Format;
+        use os_session::plugin_db::{Cache, FileScan, Status};
+
+        let files = std::path::PathBuf::from(std::env::var_os("OS_MIDI_INVERTER_FIXTURES").expect("set OS_MIDI_INVERTER_FIXTURES"));
+        let d = std::env::temp_dir().join(format!("lemon-routed-notes-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        for format in [Format::Clap, #[cfg(feature = "vst3")] Format::Vst3] {
+            let fixture = files.join(format!("MIDI Inverter.{}", format.as_str()));
+            let scan = os_session::plugin_scan::scan_here(&fixture, format);
+            assert_eq!(scan.status, Status::Ok, "{}", scan.error);
+            let uid = format!("{}:{}", format.as_str(), scan.plugins[0].id);
+            let cache = Cache { version: 1, files: vec![FileScan {
+                path: fixture.to_string_lossy().into_owned(), format: format.as_str().into(), size: 0, modified: 0,
+                status: scan.status, error: scan.error, plugins: scan.plugins,
+            }] };
+
+            let mut a = trio_channel();
+            a.state.session.plugins.merge(&cache);
+            a.wrap_channel(0);
+            ticks(&mut a);
+            a.state.selected_mixer = 0;
+            let source = a.state.session.plugins.index_of_uid(&uid).expect("available note processor");
+            a.add_member(CHANNEL, source, true);
+            ticks(&mut a);
+            assert!(sends_notes(&a.state.session, 0, 2));
+            assert!(audio_routes(&a.state.session, 0, CHANNEL).is_none());
+
+            let mut canvas = os_ui::Canvas::new(1280, 720, 1.0).unwrap();
+            let click = |app: &mut App, canvas: &mut os_ui::Canvas, action| {
+                app.paint(canvas, None);
+                let hit = app.hits.iter().rev().find(|h| h.action == Action::Container(action)).unwrap().rect;
+                app.mouse_move(hit.cx(), hit.cy());
+                app.mouse_down();
+                app.mouse_up();
+                ticks(app);
+            };
+            show(&mut a.state, 0, CHANNEL);
+            click(&mut a, &mut canvas, CAct::Panel(Panel::Notes));
+            click(&mut a, &mut canvas, CAct::ToggleNoteInput(1));
+            assert_eq!(note_inputs(&a.state.session, 0), Some(vec![2]));
+            let peak = |app: &App, row: usize| {
+                let mut chain = app.state.session.plugins.containers[&row].fx.lock().unwrap();
+                chain.reset();
+                chain.scheduled_note_start(11, 60, 0.25, 0.0, NoteLevels::default(), 7);
+                let (mut l, mut r) = ([0.0; 512], [0.0; 512]);
+                chain.process(48_000, &mut l, &mut r);
+                assert!(l[..11].iter().chain(&r[..11]).all(|&v| v == 0.0));
+                let mut peak = l.iter().chain(&r).fold(0.0f32, |p, v| p.max(v.abs()));
+                for _ in 0..3 {
+                    chain.process(48_000, &mut l, &mut r);
+                    peak = l.iter().chain(&r).fold(peak, |p, v| p.max(v.abs()));
+                }
+                chain.reset();
+                peak
+            };
+            assert_eq!(peak(&a, 0), 0.0);
+            a.state.session.history.reset();
+            let toggle = |app: &mut App, canvas: &mut os_ui::Canvas, was_connected| {
+                click(app, canvas, CAct::NoteRouteMenu(2));
+                let popup = app.state.playlist.popup.take().expect("the note output menu");
+                let item = popup.items.iter().find(|it| it.label == crate::osc3::LEMON_TRIO).unwrap();
+                assert!(item.enabled);
+                assert_eq!(item.mark, Mark::Check(was_connected));
+                assert!(crate::playlist::run(app, item.cmd.clone()).is_none());
+                ticks(app);
+            };
+            let cables = [NoteRoute { from: 2, to: 1 }];
+            toggle(&mut a, &mut canvas, false);
+            assert_eq!(a.state.session.history.len(), 1);
+            assert_eq!(note_routes(&a.state.session, 0), cables);
+            assert_eq!(audio_routes(&a.state.session, 0, CHANNEL), Some(chain::serial_audio_routes([1])));
+            assert!(peak(&a, 0) > 0.01, "{format:?} now drives audible Trio voices");
+
+            toggle(&mut a, &mut canvas, true);
+            assert_eq!(a.state.session.history.len(), 2);
+            assert_eq!(peak(&a, 0), 0.0);
+            assert_eq!(crate::history_ui::undo(&mut a.state).as_deref(), Some("Container note routing"));
+            ticks(&mut a);
+            assert!(peak(&a, 0) > 0.01);
+            let owner = container_id(&mut a.state, 0, CHANNEL).unwrap();
+            assert!(apply_macro(&mut a.state, owner, MacroEdit::Add { name: "Tone blend".into() }).is_none());
+            assert!(apply_macro(&mut a.state, owner, MacroEdit::Connect { id: 0, member: 1, item: target::MEMBER_DRY, low: 0.25, high: 1.0 }).is_none());
+            ticks(&mut a);
+            let control = macros(&a.state.session, 0, CHANNEL);
+            assert_eq!(control[0].links.len(), 1);
+            let preset = d.join(format!("Routed {}.{}", format.as_str(), os_session::presets::EXT));
+            assert!(crate::container_presets::save(&a.state, owner, preset.clone()).starts_with("Saved preset"));
+            let path = d.join(format!("Routed {}.lemon", format.as_str()));
+            a.save_to(path.clone());
+
+            let mut back = App::new(None);
+            back.state.session.plugins.available = crate::plugins::builtin();
+            back.state.session.plugins.merge(&cache);
+            back.state.session.plugins.set_rate(48_000);
+            back.open(path.clone());
+            ticks(&mut back);
+            assert_eq!(back.state.session.path.as_deref(), Some(path.as_path()));
+            assert_eq!(note_routes(&back.state.session, 0), cables);
+            assert_eq!(macros(&back.state.session, 0, CHANNEL), control);
+            assert!(peak(&back, 0) > 0.01, "{format:?} after reopening");
+            assert!(crate::container_presets::insert(&mut back, os_session::container_preset::Target::Rack, &preset).starts_with("Preset:"));
+            ticks(&mut back);
+            let row = back.state.selected_channel;
+            assert_ne!(row, 0);
+            assert_eq!(note_routes(&back.state.session, row as u16), cables);
+            assert_eq!(macros(&back.state.session, row as u16, CHANNEL), control);
+            assert!(peak(&back, row) > 0.01, "{format:?} from inserted preset");
+
+            let mut late = App::new(None);
+            late.state.session.plugins.available = crate::plugins::builtin();
+            late.state.session.plugins.set_rate(48_000);
+            late.open(path);
+            ticks(&mut late);
+            let before = &late.state.session.plugins.containers[&0];
+            let synth = before.keys[0].expect("the stock member opens on its own");
+            assert_eq!(before.keys[1], None);
+            let chain = before.fx.clone();
+            let saved = state_in(&late.state.session.project, 0, CHANNEL).unwrap().to_vec();
+            assert_eq!(peak(&late, 0), 0.0);
+            late.state.session.plugins.merge(&Cache::default());
+            ticks(&mut late);
+            assert!(Arc::ptr_eq(&chain, &late.state.session.plugins.containers[&0].fx), "an unrelated scan does not rebuild the patch");
+            late.state.session.plugins.merge(&cache);
+            ticks(&mut late);
+            let resolved = &late.state.session.plugins.containers[&0];
+            assert_eq!(resolved.keys[0], Some(synth), "the existing member keeps its instance");
+            assert!(resolved.keys[1].is_some());
+            assert!(sends_notes(&late.state.session, 0, 2));
+            assert_eq!(state_in(&late.state.session.project, 0, CHANNEL), Some(saved.as_slice()));
+            assert!(!late.unsaved(), "plugin discovery leaves the saved project intact");
+            assert!(peak(&late, 0) > 0.01, "{format:?} after late discovery");
+        }
         std::fs::remove_dir_all(d).unwrap();
     }
 

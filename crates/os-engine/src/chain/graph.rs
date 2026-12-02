@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use super::Member;
+use super::{Member, NoteRoute, events::Events};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AudioEndpoint {
@@ -24,7 +24,7 @@ pub struct AudioRoute {
 }
 
 pub fn validate_audio_routes(ids: &[u32], routes: &[AudioRoute]) -> Result<(), &'static str> {
-    Graph::new(ids, routes).map(|_| ())
+    Graph::new(ids, routes, &[]).map(|_| ())
 }
 
 struct Route {
@@ -59,6 +59,7 @@ impl Route {
 }
 
 pub(super) struct Graph {
+    ids: Vec<u32>,
     incoming: Vec<Vec<Route>>,
     order: Vec<usize>,
     signals: Vec<[Vec<f32>; 2]>,
@@ -67,7 +68,7 @@ pub(super) struct Graph {
 }
 
 impl Graph {
-    pub(super) fn new(ids: &[u32], routes: &[AudioRoute]) -> Result<Self, &'static str> {
+    pub(super) fn new(ids: &[u32], routes: &[AudioRoute], notes: &[NoteRoute]) -> Result<Self, &'static str> {
         // Vertices 0 and output are the container's audio ports. Other vertices follow member
         // order in the container so dependencies with no link between them have a stable order.
         let output = ids.len() + 1;
@@ -84,6 +85,7 @@ impl Graph {
         let mut edges = HashSet::new();
         let mut incoming = (0..count).map(|_| Vec::new()).collect::<Vec<_>>();
         let mut outgoing = vec![Vec::new(); count];
+        let mut needed = vec![0usize; count];
         for route in routes {
             if route.from == AudioEndpoint::Output || route.to == AudioEndpoint::Input {
                 return Err("Connect audio from an output to an input");
@@ -98,8 +100,20 @@ impl Graph {
             }
             incoming[dest].push(Route { source, gain: route.gain, pad: Vec::new(), cursor: 0 });
             outgoing[source].push(dest);
+            needed[dest] += 1;
         }
-        let mut needed = incoming.iter().map(Vec::len).collect::<Vec<_>>();
+        let mut note_edges = HashSet::new();
+        for route in notes {
+            let source = *indices.get(&AudioEndpoint::Member(route.from)).ok_or("Note source is missing")?;
+            let dest = *indices.get(&AudioEndpoint::Member(route.to)).ok_or("Note destination is missing")?;
+            if !note_edges.insert((source, dest)) {
+                return Err("These note ports are already connected");
+            }
+            if edges.insert((source, dest)) {
+                outgoing[source].push(dest);
+                needed[dest] += 1;
+            }
+        }
         let mut ready = (0..count).filter(|&i| needed[i] == 0).collect::<VecDeque<_>>();
         let mut order = Vec::with_capacity(count);
         while let Some(src) = ready.pop_front() {
@@ -114,9 +128,10 @@ impl Graph {
             }
         }
         if order.len() + 1 != count {
-            return Err("This audio connection would create feedback");
+            return Err("These container connections would create feedback");
         }
         Ok(Self {
+            ids: ids.to_vec(),
             incoming,
             order,
             signals: vec![[Vec::new(), Vec::new()]; count],
@@ -140,6 +155,22 @@ impl Graph {
         self.leaving[self.output]
     }
 
+    pub(super) fn adopt_buffers(&mut self, old: &mut Graph) {
+        // Nodes still refer to the same members. Keep the delay history of cables that stayed connected.
+        if self.ids != old.ids {
+            return;
+        }
+        std::mem::swap(&mut self.signals, &mut old.signals);
+        for (incoming, old) in self.incoming.iter_mut().zip(&mut old.incoming) {
+            for route in incoming {
+                if let Some(prior) = old.iter_mut().find(|r| r.source == route.source) {
+                    route.pad = std::mem::take(&mut prior.pad);
+                    route.cursor = prior.cursor;
+                }
+            }
+        }
+    }
+
     pub(super) fn reset(&mut self) {
         for route in self.incoming.iter_mut().flatten() {
             route.pad.fill([0.0; 2]);
@@ -151,6 +182,7 @@ impl Graph {
         &mut self,
         members: &mut [Member],
         scratch: &mut [Vec<f32>; 2],
+        events: &mut Events,
         rate: u32,
         left: &mut [f32],
         right: &mut [f32],
@@ -178,8 +210,14 @@ impl Graph {
             if let Some(member) = members.get_mut(node - 1) {
                 let member_key = if keyed == Some(node - 1) { key.take() } else { None };
                 let [left, right] = &mut signal;
-                member.run(rate, left, right, member_key, scratch, auto);
+                let id = member.id;
+                let supplied_notes = member.run(rate, left, right, member_key, scratch, auto, events.output_for(id));
                 delay = member.delay;
+                if supplied_notes == Some(false) {
+                    events.lost_source(id, members);
+                } else {
+                    events.dispatch(id, frames, members);
+                }
             }
             self.leaving[node] = arrival.saturating_add(delay);
             self.signals[node] = signal;

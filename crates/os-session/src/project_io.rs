@@ -16,6 +16,8 @@ use crate::session::Session;
 
 /// Sampler channels keep their sample and settings in Lemon Sampler: copied to the channel so the FLP stores them.
 pub fn store_samplers(ses: &mut Session) {
+    // Save can run before the next host tick, including immediately after Undo or Redo.
+    crate::control::host::sample_loads(ses);
     for row in ses.hosted_rows.clone() {
         if ses.project.channels.get(row).is_some_and(|c| c.kind.is_sampler()) {
             let lemon = ses.plugins.descriptor(row).is_some_and(|d| d.name == crate::plugins::LEMON_SAMPLER);

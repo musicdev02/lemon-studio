@@ -187,6 +187,9 @@ impl<P: Plugin> Instrument for Guarded<P> {
     fn active(&self) -> bool {
         self.look(false, |p| p.active())
     }
+    fn note_only(&self) -> bool {
+        self.inner.note_only()
+    }
     fn voices(&self) -> usize {
         self.look(0, |p| p.voices())
     }
@@ -198,6 +201,9 @@ impl<P: Plugin> Instrument for Guarded<P> {
     fn param(&mut self, offset: u32, index: u32, value: f64) {
         self.run((), |p| p.param(offset, index, value))
     }
+    fn param_range(&self, index: usize) -> Option<(f64, f64)> {
+        self.look(None, |p| p.param_range(index))
+    }
     fn tick_params(&self) -> bool {
         self.look(false, |p| p.tick_params())
     }
@@ -206,6 +212,12 @@ impl<P: Plugin> Instrument for Guarded<P> {
     }
     fn midi(&mut self, offset: u32, bytes: [u8; 3]) {
         self.run((), |p| p.midi(offset, bytes))
+    }
+    fn capture_note_output(&mut self, enabled: bool) -> bool {
+        self.run(false, |p| p.capture_note_output(enabled))
+    }
+    fn drain_note_output(&mut self, events: &mut Vec<NoteOut>) -> bool {
+        self.run(false, |p| p.drain_note_output(events))
     }
     fn channel_levels(&mut self, levels: ChannelLevels) -> bool {
         self.run(false, |p| p.channel_levels(levels))
@@ -222,6 +234,9 @@ impl<P: Plugin> Instrument for Guarded<P> {
 }
 
 impl<P: Plugin> HostedEffect for Guarded<P> {
+    fn process_requested_fx(&self) -> bool {
+        self.module.crashed().is_none() && self.inner.process_requested_fx()
+    }
     fn process_fx(&mut self, rate: u32, left: &mut [f32], right: &mut [f32]) {
         // A crash midway leaves the block as far as the plugin got; later blocks pass through untouched.
         let t0 = Instant::now();
@@ -253,6 +268,9 @@ impl<P: Plugin> HostedEffect for Guarded<P> {
     }
     fn param_fx(&mut self, offset: u32, index: u32, value: f64) {
         self.run((), |p| p.param_fx(offset, index, value))
+    }
+    fn param_range_fx(&self, index: usize) -> Option<(f64, f64)> {
+        self.look(None, |p| p.param_range_fx(index))
     }
     fn tick_params_fx(&self) -> bool {
         self.look(false, |p| p.tick_params_fx())

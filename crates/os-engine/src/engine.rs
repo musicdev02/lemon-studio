@@ -35,6 +35,7 @@ use crate::sample::{Sample, SampleLibrary};
 
 pub mod auto_bypass;
 mod controllers;
+mod surface;
 mod layers;
 mod marks;
 mod notes;
@@ -1233,6 +1234,21 @@ impl MixTrack {
     }
 }
 
+/// A requested song jump as it enters the output stream.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SongJump {
+    pub id: u64,
+    pub from: u64,
+    pub to: u64,
+}
+
+/// The frame of a song jump within the returned audio block.
+#[derive(Debug, Clone, Copy)]
+pub struct OutputJump {
+    pub offset: u64,
+    pub jump: SongJump,
+}
+
 /// Things the engine skipped, so callers can report them.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct EngineReport {
@@ -1322,7 +1338,7 @@ pub struct Engine {
     /// The next tick was arrived at by a start or a jump: markers on it do not act.
     landed: bool,
     /// A quantized song jump (`jump_on`): (unit, target) in ticks.
-    quantized_jump: Option<(u64, u64)>,
+    quantized_jump: Option<(u64, u64, u64)>,
     /// A Start recording marker was passed: the song runs on past its end.
     punched: bool,
     /// The Marker pause the channels are fading out toward, and the one playback holds on until it is taken
@@ -1354,6 +1370,7 @@ pub struct Engine {
     out_frame: u64,
     out_held: bool,
     out_len: u64,
+    out_jumps: Vec<OutputJump>,
     /// Playing on a device (`set_device`): `out` holds its output pairs instead of the master.
     io: Option<DeviceIo>,
     /// Scheduled ends on instrument channels, including audio clips choked at their end.
@@ -1879,6 +1896,8 @@ impl Engine {
         };
         let mut pdc = pdc::Pdc::new(channels.len(), tracks.iter().map(|t| t.slot_on));
         pdc.manual = project.pdc_off;
+        let param_curves = autos.iter().flat_map(|a| &a.targets)
+            .any(|&t| param_auto::is_param(t) && !surface::is_surface(&tracks, t));
         Engine {
             main_gain,
             main_glide: os_dsp::glide::Glide::new(main_gain),
@@ -1886,7 +1905,7 @@ impl Engine {
             exporting: false,
             current_source: None,
             current_selection: None,
-            params: param_auto::ParamAuto::new(autos.iter().flat_map(|a| &a.targets).any(|&t| param_auto::is_param(t))),
+            params: param_auto::ParamAuto::new(param_curves),
             // Seeded, one output taken, at every start of playback or of a render (spec: audio/channel-misc.md "FL's
             // random generator"; whether FL's live playback draws as its render does is not covered, Lemon Studio
             // does).
@@ -1956,6 +1975,7 @@ impl Engine {
             out_frame: 0,
             out_held: false,
             out_len: 1,
+            out_jumps: Vec::new(),
             io: None,
             inst_offs: Vec::with_capacity(64),
             inst_shapes: Vec::new(),
@@ -2357,7 +2377,11 @@ impl Engine {
     /// that is a multiple of `unit` (this one if it is), then jumps to `to`, the way a marker jump lands. A later call
     /// replaces one still waiting.
     pub fn jump_on(&mut self, unit: u64, to: u64) {
-        self.quantized_jump = Some((unit.max(1), to));
+        self.jump_on_tagged(unit, to, 0);
+    }
+
+    pub fn jump_on_tagged(&mut self, unit: u64, to: u64, id: u64) {
+        self.quantized_jump = Some((unit.max(1), to, id));
     }
 
     /// "Play truncated notes on transport" (Settings > Audio > Mixer; spec: ui/settings-choices.md "Transport: Play
@@ -2475,7 +2499,7 @@ impl Engine {
         // A second press retriggers the same input key. Note-addressable hosts can hold that key independently on
         // several MIDI channels, even when the rack processors turn it into other keys.
         self.note_off_midi(channel, key, midi);
-        let Some(ch) = self.channels.get(channel) else { return };
+        let Some(ch) = self.channels.get(channel).filter(|ch| channel_notes::key_in_range(&ch.misc, key)) else { return };
         let input_channel = self.live_key_channel(channel, midi);
         self.tail_done = false;
         let note = os_model::Note { key, velocity, group: midi & 15, ..os_model::Note::step(channel as u16, 0) };
@@ -2486,7 +2510,7 @@ impl Engine {
         }
         if ch.instrument.0.is_some() {
             let id = self.next_voice;
-            self.next_voice = id.wrapping_add(1);
+            self.next_voice = id.wrapping_add(1) & !crate::chain::ROUTED_NOTE_ID;
             self.inst_keys.insert((channel, key, input_channel), id);
             let mut event = notes::Event::on(channel, 0, key.min(127) as u8, f32::from(velocity) / 128.0);
             event.scheduled = Some(id);
@@ -2878,6 +2902,9 @@ impl Engine {
                     self.set_auto_values(vec![(t, (v * 1_073_741_824.0).round() as i64)], len);
                 }
             }
+            CtlTo::Param(t, _) if self.is_surface_target(t) => {
+                self.surface_value(t, os_model::target::plugin_point_level(0.0, 1.0, e.value));
+            }
             CtlTo::Param(t, Some(v)) => self.params.point(t, v),
             CtlTo::Param(_, None) => {}
         }
@@ -2903,6 +2930,7 @@ impl Engine {
             let clip = &self.autos[i];
             match target {
                 Target::MixerVolume(_) | Target::MixerPan(_) | Target::MixerSeparation(_) => clip.end,
+                _ if self.is_surface_target(target) => clip.end,
                 _ => clip.start, // Keep the overlap behavior of other targets.
             }
         };
@@ -2923,7 +2951,7 @@ impl Engine {
             let Some(level) = os_model::curve::value_at(&self.curves[a.curve].points, a.from_beat + steps as f64 * beat) else { continue };
             let env = a.out.envelope(&mut None, steps, self.ppq);
             let n = os_model::clip_lfo::handed_on(a.out.out(level as f32, steps, env));
-            if param_auto::is_param(t) {
+            if param_auto::is_param(t) && !self.is_surface_target(t) {
                 self.params.point(t, n as f64 / 1_073_741_824.0);
             } else {
                 self.auto_value(t, n, 0);
@@ -2947,6 +2975,7 @@ impl Engine {
         self.next_ctl = 0;
         self.params.points.clear();
         self.set_main_volume(self.main_volume_start, 0);
+        self.reset_surface_levels();
         while let Some(&e) = self.controls.get(self.next_ctl) {
             if e.tick >= tick {
                 break;
@@ -3009,6 +3038,7 @@ impl Engine {
             self.out_frame = old.out_frame;
             self.out_held = old.out_held;
             self.out_len = old.out_len;
+            self.out_jumps = std::mem::take(&mut old.out_jumps);
             // Delay compensation goes on: no new head is skipped; the delays are read again on the first tick.
             self.pdc.take_over(&mut old.pdc);
         } else {
@@ -3190,7 +3220,7 @@ impl Engine {
                     for (a, b) in new.effects.iter_mut().zip(&mut o.effects) {
                         a.dry = b.dry;
                         let same_effect = match (&mut a.fx, &mut b.fx) {
-                            (Fx::Own(a, saved), Fx::Own(b, before)) if saved == before => {
+                            (Fx::Own(a, saved), Fx::Own(b, before)) if saved == before && saved.name != crate::effects::control_surface::NAME => {
                                 std::mem::swap(a, b);
                                 true
                             }
@@ -3295,7 +3325,7 @@ impl Engine {
     /// audio/delay-compensation.md "Automation waits for late audio").
     fn set_auto_values(&mut self, values: Vec<(os_model::target::Target, i64)>, len: u32) {
         for (target, n) in values {
-            let wait = if len == 0 { 0 } else { self.wait_ticks(target) };
+            let wait = if len == 0 || self.is_surface_target(target) { 0 } else { self.wait_ticks(target) };
             if wait > 0 {
                 self.pdc.waiting.push((self.tick + wait, target, n));
             } else {
@@ -3307,6 +3337,10 @@ impl Engine {
     /// Passes automation value `n` on to `target` when it differs from the one last passed on (`set_auto_values`).
     fn auto_value(&mut self, target: os_model::target::Target, n: i64, len: u32) {
         use os_model::target::Target;
+        if self.is_surface_target(target) {
+            self.surface_value(target, n as f64 / 1_073_741_824.0);
+            return;
+        }
         // Plugin parameters: per-tick plugins get this value, the others the curve sampled through the tick
         // (`run_param_automation`).
         if param_auto::is_param(target) {
@@ -3561,6 +3595,11 @@ impl Engine {
     /// compensation the samples are those heard now and the position where the song was when they were made (a tick's
     /// worth of samples can then span two ticks of the song).
     pub fn next_tick(&mut self) -> Option<(&[f32], f64, u64, bool, u64)> {
+        self.next_tick_with_jumps().map(|(audio, tick, frame, held, length, _)| (audio, tick, frame, held, length))
+    }
+
+    /// The audio and any tagged changes of position that become audible within it.
+    pub fn next_tick_with_jumps(&mut self) -> Option<(&[f32], f64, u64, bool, u64, &[OutputJump])> {
         self.exporting = false;
         // A tick wholly inside the head of the stream that delay compensation skips hands out nothing: on to the next.
         while self.out_pos >= self.out.len() {
@@ -3575,7 +3614,7 @@ impl Engine {
             true => (self.out_tick, self.out_frame),
             false => (self.out_tick + (from / w) as f64 / self.out_len as f64, self.out_frame + (from / w) as u64),
         };
-        Some((&self.out[from..], tick, frame, self.out_held, self.out_len))
+        Some((&self.out[from..], tick, frame, self.out_held, self.out_len, &self.out_jumps))
     }
 
     /// Takes a project edit in place (see [`LiveEdit`]), as a new engine for the edited project would have it.
@@ -3690,16 +3729,18 @@ impl Engine {
             let channel = event.channel;
             let note = event.note;
             let playing = event.started;
-            if let Some(layer) = self.channels.get_mut(channel).and_then(|ch| ch.layer.as_mut()) {
+            if self.channels.get(channel).is_some_and(|ch| ch.layer.is_some()) {
                 let id = live_note_key(channel, &note);
                 if playing {
-                    let mut picked = layer.places(&mut self.rng).map(|i| (layer.children[i], layer.gain(i))).collect::<Vec<_>>();
+                    let mut picked = self.layer_picks(channel, note.key);
                     picked.retain(|&(i, _)| self.channels.get(i).is_some_and(|ch|
                         ch.enabled && ch.layer.is_none() && (ch.instrument.0.is_some() || ch.sample.is_some())));
                     for &(child, gain) in &picked {
                         self.rack_live_event(child, note, true, Some(Via { layer: channel, gain }));
                     }
-                    self.rack_live_children.entry(id).or_default().extend(picked);
+                    if !picked.is_empty() {
+                        self.rack_live_children.entry(id).or_default().extend(picked);
+                    }
                 } else if let Some(children) = self.rack_live_children.remove(&id) {
                     for (child, gain) in children {
                         self.rack_live_event(child, note, false, Some(Via { layer: channel, gain }));
@@ -3715,7 +3756,7 @@ impl Engine {
     fn rack_live_event(&mut self, channel: usize, note: os_model::Note, playing: bool, via: Option<Via>) {
         let layer_cents = via.and_then(|v| self.channels.get(v.layer)).map_or(0.0, |ch| ch.layer_adds().cents / 100.0);
         let Some(ch) = self.channels.get_mut(channel) else { return };
-        if ch.layer.is_some() {
+        if ch.layer.is_some() || (playing && !channel_notes::key_in_range(&ch.misc, note.key)) {
             return;
         }
         if ch.instrument.0.is_some() {
@@ -3723,7 +3764,7 @@ impl Engine {
             let source = live_note_key(channel, &note);
             let mut event = if playing {
                 let id = self.next_voice;
-                self.next_voice = id.wrapping_add(1);
+                self.next_voice = id.wrapping_add(1) & !crate::chain::ROUTED_NOTE_ID;
                 self.rack_live_hosted.entry(source).or_default().push_back(id);
                 notes::Event { scheduled: Some(id), ..notes::Event::on(channel, 0, key, f32::from(note.velocity) / 128.0) }
             } else {
@@ -3780,9 +3821,11 @@ impl Engine {
             self.jump_to(self.spans[0].0, true);
         }
         // A quantized song jump waits for a tick on its unit; markers on the tick it lands on do not act.
-        if let Some((unit, to)) = self.quantized_jump {
+        let mut jump = None;
+        if let Some((unit, to, id)) = self.quantized_jump {
             if self.tick % unit == 0 && !self.landed {
                 self.quantized_jump = None;
+                jump = (id != 0).then_some(SongJump { id, from: self.tick, to });
                 self.jump_to(to, false);
                 self.landed = true;
             }
@@ -3944,7 +3987,7 @@ impl Engine {
             }
         }
         self.route_out();
-        self.hand_out(tick, start, false, was_done);
+        self.hand_out(tick, start, false, was_done, jump.map(|mut jump| { jump.to = tick; jump }));
         // The file keeps its length: as many frames as the head skipped follow the tick that ended the song.
         if self.tail_done && !was_done && self.pdc.lag > 0 {
             self.pdc.flush = Some(self.pdc.lag - self.pdc.head);
@@ -3999,7 +4042,7 @@ impl Engine {
             }
         }
         self.route_out();
-        self.hand_out(self.tick, self.frame, true, false);
+        self.hand_out(self.tick, self.frame, true, false, None);
     }
 
     /// A tick's worth of the hosted instruments and the mixer while paused (`pause`): the position, the sampler
@@ -4040,7 +4083,7 @@ impl Engine {
             }
         }
         self.route_out();
-        self.hand_out(self.tick, self.frame, true, false);
+        self.hand_out(self.tick, self.frame, true, false, None);
     }
 
     /// Releases what ends on `tick`: notes whose length is over and audio clips whose end has come; with `song_end`
@@ -4196,7 +4239,8 @@ impl Engine {
     /// Starts one note or audio clip: a voice of the engine's sampler, or a note at the channel's instrument.
     fn start_trigger(&mut self, t: Trigger, step: u64) {
         // A channel that is off starts no notes (`switch_channel`); an audio clip starts, silenced by its level.
-        if !self.channels[t.channel].enabled && t.cut.is_none() {
+        let ch = &self.channels[t.channel];
+        if t.cut.is_none() && (!ch.enabled || !channel_notes::key_in_range(&ch.misc, t.key)) {
             return;
         }
         self.sounding.push((t.channel, t.key, t.end.unwrap_or(t.tick + step)));
@@ -4207,7 +4251,7 @@ impl Engine {
                 // An audio clip's voice gets a name: its gains and its end reach it alone, while another clip of the
                 // channel plays on the same key (spec: audio/audio-clips.md "Automatic crossfades").
                 let id = self.next_voice;
-                self.next_voice = id.wrapping_add(1);
+                self.next_voice = id.wrapping_add(1) & !crate::chain::ROUTED_NOTE_ID;
                 let voice = (t.cut.is_some() || t.shape.is_some()).then_some(id);
                 let scheduled = voice.is_none().then_some(id);
                 self.inst_events.push(notes::Event {
@@ -4300,6 +4344,24 @@ impl Engine {
         });
     }
 
+    /// A split restricts the candidates before Random or Sequential chooses a child. Crossfade still uses the
+    /// child's place in the full list. The stored order remains the play order.
+    fn layer_picks(&mut self, channel: usize, key: u16) -> Vec<(usize, f64)> {
+        let ch = &self.channels[channel];
+        if !channel_notes::key_in_range(&ch.misc, key) {
+            return Vec::new();
+        }
+        let Some(layer) = &ch.layer else { return Vec::new() };
+        let eligible: Vec<_> = layer.children.iter().enumerate().filter_map(|(i, &child)| {
+            self.channels.get(child).filter(|ch| channel_notes::key_in_range(&ch.misc, key)).map(|_| i)
+        }).collect();
+        let layer = self.channels[channel].layer.as_mut().expect("layer channel");
+        layer.places(eligible.len(), &mut self.rng).map(|i| {
+            let place = eligible[i];
+            (layer.children[place], layer.gain(place))
+        }).collect()
+    }
+
     /// A note on a layer channel (spec: audio/note-rules.md "Layer channels"). It makes no voice of its own: its cut
     /// group acts with the layer's own numbers (by the rule for channels whose voices are not one-shot voices), then
     /// the note goes to the children the layer's mode picks, in the order of the list. A child whose voices are
@@ -4309,9 +4371,10 @@ impl Engine {
     /// volume. A child that is switched off is passed over; so is a child that is itself a layer (a Lemon Studio
     /// choice: layers among a layer's children are not covered).
     fn hand_on(&mut self, t: Trigger, step: u64) {
-        let rng = &mut self.rng;
-        let Some(layer) = self.channels[t.channel].layer.as_mut() else { return };
-        let picked: Vec<(usize, f64)> = layer.places(rng).map(|i| (layer.children[i], layer.gain(i))).collect();
+        if !channel_notes::key_in_range(&self.channels[t.channel].misc, t.key) {
+            return;
+        }
+        let picked = self.layer_picks(t.channel, t.key);
         let r = self.channels[t.channel].rules;
         let mut cuts = (r.cut, notes::voice_group(&r, r.cut, r.cut_by, t.end.is_some()));
         if cuts.0 > 0 {
@@ -5438,6 +5501,7 @@ fn run_slot(
     let smart = fx.smart && auto;
     let quiet_in = smart && auto_bypass::silent(buf) && key.is_none_or(auto_bypass::silent) && main.is_none_or(auto_bypass::silent)
         && fx.aux_inputs.iter().all(|input| auto_bypass::silent(&input.audio));
+    let mut waking = false;
     if smart {
         let hold = match &fx.fx {
             Fx::Own(e, _) => e.quiet_hold(),
@@ -5447,8 +5511,11 @@ fn run_slot(
         let aux_wait = u32::try_from(aux_wait).unwrap_or(u32::MAX);
         let delay = fx.delay.saturating_add(aux_wait);
         if fx.quiet.skip(quiet_in, hold.map(|h| auto_bypass::hold_frames(h, rate, delay))) {
-            fx.aux_outputs.iter_mut().for_each(HostedOutput::clear);
-            return true;
+            waking = matches!(&fx.fx, Fx::Hosted(h) if h.try_lock().is_ok_and(|h| h.process_requested_fx()));
+            if !waking {
+                fx.aux_outputs.iter_mut().for_each(HostedOutput::clear);
+                return true;
+            }
         }
     }
     let mut loud_extra = false;
@@ -5498,11 +5565,16 @@ fn run_slot(
         Fx::Hosted(h) => {
             // An instance still busy elsewhere after the tick's wait passes the sound through for this tick (a
             // poisoned one always does).
-            let Some(mut h) = lock_busy(h, until, wait, export) else {
-                *missed += u64::from(!h.is_poisoned());
+            let plugin = if waking { h.try_lock().ok() } else { lock_busy(h, until, wait, export) };
+            let Some(mut h) = plugin else {
                 fx.fresh |= fresh;
-                fx.quiet.note(false, n);
                 fx.aux_outputs.iter_mut().for_each(HostedOutput::clear);
+                // An editor may take the lock after the wake check. Retry on the next silent tick.
+                if waking {
+                    return true;
+                }
+                *missed += u64::from(!h.is_poisoned());
+                fx.quiet.note(false, n);
                 return false;
             };
             if fresh {
@@ -8425,6 +8497,40 @@ mod tests {
         p.patterns[0].notes = vec![long_note(0, 48, 0)];
         let got = peak(&render(&p), 0);
         assert!((got - reference * layer * 2.0).abs() < 1e-4, "{got}");
+    }
+
+    #[test]
+    fn layer_key_zones_choose_only_eligible_children_in_playback_and_live_input() {
+        use os_model::LayerSettings;
+
+        for flags in [0, LayerSettings::RANDOM, LayerSettings::IN_TURN] {
+            for key in [60, 61, 62] {
+                let mut p = layered(flags, vec![Note { key, ..long_note(0, 48, 0) }], &[ChannelKind::Sampler, ChannelKind::Sampler]);
+                for (row, assigned, pan) in [(1, 60, -1.0), (2, 61, 1.0)] {
+                    p.channels[row].misc.root = assigned as u8;
+                    p.channels[row].misc.key_range = [assigned, assigned];
+                    p.channels[row].pan = pan;
+                }
+                let output = render(&p);
+                let check = |out: &[f32], input: &str| {
+                    for (lane, wanted) in [60, 61].into_iter().enumerate() {
+                        let level = peak(out, lane);
+                        if wanted == key {
+                            assert!(level > 0.03, "{input}, mode {flags}, key {key}: missing child output");
+                        } else {
+                            assert!(level < 1e-6, "{input}, mode {flags}, key {key}: unexpected child output ({level})");
+                        }
+                    }
+                };
+                check(&output, "scheduled");
+                let mut live = Engine::new(&p, &mut SampleLibrary::default(), 48000, PlayMode::Pattern(1));
+                live.clear_schedule();
+                live.note_on(0, key, 100);
+                let mut output = vec![0.0; 1024];
+                live.process(&mut output);
+                check(&output, "live");
+            }
+        }
     }
 
     #[test]

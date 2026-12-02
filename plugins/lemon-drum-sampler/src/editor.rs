@@ -100,14 +100,18 @@ pub enum Cmd {
     TypeIn(Field),
     Reset(Field),
     Envelope(usize),
-    /// Clears the chosen pad's sample.
+    /// Clears the chosen pad's samples.
     Clear,
+    AddLayer,
+    RemoveLayer,
+    SpreadEven,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum MenuReq {
     Value(Field),
     Pad,
+    Layers,
     About,
 }
 
@@ -119,7 +123,7 @@ pub enum Act {
     Lock,
     Menu(MenuReq, f32, f32),
     TypeIn(Field, f32, f32),
-    OpenDialog,
+    OpenDialog { append: bool },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -247,7 +251,8 @@ impl Logic {
             },
             Some(Target::Prev) => "Previous layer".into(),
             Some(Target::Next) => "Next layer".into(),
-            Some(Target::Load) => "Load a sample onto the pad".into(),
+            Some(Target::Load) => "Load a sample into the selected layer".into(),
+            Some(Target::LayerActions) => "Add, remove or spread sample layers".into(),
             Some(Target::Logo) => "Lemon Drum Sampler".into(),
             None => String::new(),
         }
@@ -303,7 +308,10 @@ impl Logic {
             (Target::Value(f), Btn::Right) => acts.push(Act::Menu(MenuReq::Value(*f), x, y)),
             (Target::Prev, Btn::Left) => self.view.layer = self.view.layer.saturating_sub(1),
             (Target::Next, Btn::Left) => self.view.layer += 1,
-            (Target::Load, Btn::Left) => acts.push(Act::OpenDialog),
+            (Target::Load, Btn::Left) => acts.push(Act::OpenDialog { append: false }),
+            (Target::LayerActions, Btn::Left | Btn::Right) | (Target::Load, Btn::Right) => {
+                acts.push(Act::Menu(MenuReq::Layers, x, y));
+            }
             (Target::Logo, Btn::Left | Btn::Right) => acts.push(Act::Menu(MenuReq::About, x, y)),
             _ => {}
         }
@@ -386,6 +394,16 @@ impl Logic {
                     m.add(MenuItem::item(name).mark(Mark::Check(enabled)).enabled(pad.is_some()), Cmd::Envelope(index));
                 }
             }
+            MenuReq::Layers => {
+                m.head("Sample layers", Cmd::None);
+                let pad = self.state().pad(self.view.pad);
+                let count = pad.as_ref().map_or(0, |p| p.layers.len());
+                let has_sample = pad.as_ref().and_then(|p| p.layers.get(self.view.layer)).is_some_and(|l| !l.path.is_empty());
+                let sounding = pad.as_ref().map_or(0, |p| p.sounding().count());
+                m.add(MenuItem::item("Add sample layer...").enabled(pad.is_some() && count < state::MAX_LAYERS), Cmd::AddLayer);
+                m.add(MenuItem::item("Remove selected layer").enabled(count > 1 || has_sample), Cmd::RemoveLayer);
+                m.add(MenuItem::item("Spread Even").enabled((2..=state::MAX_LAYERS).contains(&sounding)), Cmd::SpreadEven);
+            }
             MenuReq::About => {
                 m.head("Lemon Drum Sampler", Cmd::None);
                 m.add(MenuItem::item(&format!("Version {}", env!("CARGO_PKG_VERSION"))).enabled(false), Cmd::None);
@@ -405,6 +423,19 @@ impl Logic {
                 let enabled = st.pad(self.view.pad).and_then(|p| p.envelopes.get(index).and_then(|e| e.as_ref()).map(|c| c.enabled)).unwrap_or(false);
                 st.set_envelope_enabled(self.view.pad, index, !enabled);
                 self.shared.set_state(self.raw(), &st);
+            }
+            Cmd::AddLayer => return vec![Act::OpenDialog { append: true }],
+            Cmd::RemoveLayer | Cmd::SpreadEven => {
+                let mut st = self.state();
+                let changed = if cmd == Cmd::RemoveLayer {
+                    st.remove_layer(self.view.pad, self.view.layer)
+                } else {
+                    st.spread_even(self.view.pad)
+                };
+                if changed {
+                    self.shared.set_state(self.raw(), &st);
+                    self.clamp_layer();
+                }
             }
             Cmd::Clear => {
                 let mut st = self.state();
@@ -441,13 +472,28 @@ impl Logic {
         self.set(f, v);
     }
 
-    /// Loads sample file `path` onto pad `n` (the chosen one when `None`), which becomes the chosen pad.
+    /// Replace the selected layer. A drop over another pad replaces that pad's first layer.
     pub fn load(&mut self, n: Option<usize>, path: &str) {
-        let n = n.unwrap_or(self.view.pad);
-        self.view.pad = n;
-        self.view.layer = 0;
-        if let Err(e) = self.shared.load(self.raw(), n, path) {
-            self.hint = e;
+        self.load_with(n, path, false);
+    }
+
+    fn load_with(&mut self, n: Option<usize>, path: &str, append: bool) {
+        let pad = n.unwrap_or(self.view.pad);
+        let layer = if append {
+            self.state().pad(pad).map_or(0, |p| p.layers.len())
+        } else if pad == self.view.pad {
+            self.view.layer
+        } else {
+            0
+        };
+        match self.shared.load(&self.params, pad, layer, path) {
+            Ok(()) => {
+                self.made.set(self.made.get() + 1);
+                self.view.pad = pad;
+                self.view.bank = pad / 16;
+                self.view.layer = layer;
+            }
+            Err(error) => self.hint = error,
         }
     }
 
@@ -832,9 +878,9 @@ mod win32 {
                         }
                         repaint = true;
                     }
-                    Act::OpenDialog => {
+                    Act::OpenDialog { append } => {
                         if let Some(path) = file_dialog(self.hwnd) {
-                            self.logic.load(None, &path);
+                            self.logic.load_with(None, &path, append);
                         }
                         repaint = true;
                     }
@@ -1071,9 +1117,9 @@ mod gui {
                         }
                         self.dirty = true;
                     }
-                    Act::OpenDialog => {
+                    Act::OpenDialog { append } => {
                         if let Some(path) = file_dialog(&self.win) {
-                            self.logic.load(None, &path);
+                            self.logic.load_with(None, &path, append);
                         }
                         self.dirty = true;
                     }
@@ -1151,6 +1197,41 @@ mod tests {
         paint(&mut l);
         assert!(l.hits.iter().any(|h| h.t == Target::Pad(31)) && !l.hits.iter().any(|h| h.t == Target::Pad(0)));
         let _ = std::fs::remove_file(wav);
+    }
+
+    #[test]
+    fn the_layer_menu_loads_and_spreads_without_erasing_sibling_samples() {
+        let mut l = logic();
+        let files: Vec<_> = (0..3).map(|i| crate::tests::wav(&format!("layer-edit-{i}"), 0.2 * (i + 1) as f32)).collect();
+        l.load(None, &files[0].to_string_lossy());
+        assert!(l.take_edit());
+        let menu = l.menu(&MenuReq::Layers);
+        assert_eq!(menu.find("Add sample layer..."), Some(Cmd::AddLayer));
+        assert_eq!(l.pick(&MenuReq::Layers, Cmd::AddLayer, 0.0, 0.0), [Act::OpenDialog { append: true }]);
+        l.load_with(None, &files[1].to_string_lossy(), true);
+        assert!(l.take_edit());
+        assert_eq!(l.view.layer, 1);
+        l.pick(&MenuReq::Layers, Cmd::SpreadEven, 0.0, 0.0);
+        assert!(l.take_edit());
+        let before = l.state().pad(0).unwrap();
+        assert_eq!(before.layers.iter().map(|layer| (layer.vel_lo, layer.vel_hi)).collect::<Vec<_>>(), [(0, 64), (64, 127)]);
+
+        l.load(None, &files[2].to_string_lossy());
+        assert!(l.take_edit());
+        let after = l.state().pad(0).unwrap();
+        assert_eq!(l.view.layer, 1);
+        assert_eq!(after.layers[0], before.layers[0]);
+        assert_eq!((after.layers[1].path.as_str(), after.layers[1].vel_lo, after.layers[1].vel_hi), (files[2].to_str().unwrap(), 64, 127));
+        l.pick(&MenuReq::Layers, Cmd::SpreadEven, 0.0, 0.0);
+        assert!(!l.take_edit(), "unchanged ranges do not emit an edit");
+        l.load(None, "missing-sample.wav");
+        assert!(!l.take_edit(), "a missing file leaves history and the kit alone");
+        assert_eq!(l.state().pad(0).unwrap(), after);
+        l.pick(&MenuReq::Layers, Cmd::RemoveLayer, 0.0, 0.0);
+        assert!(l.take_edit());
+        assert_eq!(l.view.layer, 0);
+        assert_eq!(l.state().pad(0).unwrap().layers, [before.layers[0].clone()]);
+        for file in files { std::fs::remove_file(file).unwrap(); }
     }
 
     #[test]

@@ -59,6 +59,8 @@ pub const SW_TAKE_TURNS: i32 = 8;
 
 /// Pads in a state: banks A and B of 16.
 pub const PADS: usize = 32;
+/// Maximum number of nonempty, nonoverlapping velocity ranges this editor can author.
+pub const MAX_LAYERS: usize = 127;
 /// Stereo buses after the plugin's main output, indexed by the pad's mixer offset.
 pub const OUTPUT_OFFSETS: usize = PADS;
 /// The keys a new instance's pads play, bank A from the bottom left (pad 1) to the top right, then bank B.
@@ -398,6 +400,61 @@ impl State {
         changed
     }
 
+    /// Replace one layer's file, or append a default layer at the end. Keep all other chunk payloads.
+    pub fn load_layer(&mut self, pad: usize, layer: usize, path: &str) -> bool {
+        let Some(kids) = self.pad_nodes_mut().nth(pad) else { return false };
+        if let Some(nodes) = layer_mut(kids, layer) {
+            let Some(stored) = leaf_mut(nodes, L_PATH).filter(|b| b.len() % 2 == 0) else { return false };
+            let terminators = stored.rchunks_exact(2).take_while(|pair| *pair == [0, 0]).count();
+            *stored = utf16(path);
+            stored.resize(stored.len() + terminators * 2, 0);
+        } else {
+            let (count, at) = kids.iter().enumerate().filter(|(_, node)| matches!(node, Node::Tree(P_LAYER, _)))
+                .fold((0, None), |(count, _), (i, _)| (count + 1, Some(i + 1)));
+            if layer != count || count >= MAX_LAYERS {
+                return false;
+            }
+            let at = at.unwrap_or_else(|| kids.iter().position(|node| matches!(node.id(), P_ENV_NO | P_END)).unwrap_or(kids.len()));
+            kids.insert(at, new_layer(path));
+        }
+        name_from_path(kids, path);
+        true
+    }
+
+    /// Keeps an empty default layer when the last one is removed.
+    pub fn remove_layer(&mut self, pad: usize, layer: usize) -> bool {
+        let Some(kids) = self.pad_nodes_mut().nth(pad) else { return false };
+        let Some((index, _)) = kids.iter().enumerate().filter(|(_, node)| matches!(node, Node::Tree(P_LAYER, _))).nth(layer) else { return false };
+        if kids.iter().filter(|node| matches!(node, Node::Tree(P_LAYER, _))).count() == 1 {
+            kids[index] = new_layer("");
+        } else {
+            kids.remove(index);
+        }
+        true
+    }
+
+    /// Split the velocity span among assigned samples without overlaps or gaps. A high end of 127 includes the top
+    /// velocity, while every interior high end is exclusive.
+    pub fn spread_even(&mut self, pad: usize) -> bool {
+        let Some(p) = self.pad(pad) else { return false };
+        let layers: Vec<_> = p.sounding().collect();
+        let count = layers.len();
+        if !(2..=MAX_LAYERS).contains(&count) {
+            return false;
+        }
+        let mut changed = false;
+        for (i, &(lane, old)) in layers.iter().enumerate() {
+            let lo = (i * 128 / count) as i32;
+            let hi = if i + 1 == count { 127 } else { ((i + 1) * 128 / count) as i32 };
+            if (old.vel_lo, old.vel_hi) != (lo, hi) {
+                self.set_layer(pad, lane, L_VEL_LO, lo);
+                self.set_layer(pad, lane, L_VEL_HI, hi);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Puts sample `path` on pad `i`: into its first layer, which then plays every velocity; the other layers go. A
     /// pad named after nothing takes the file's name.
     pub fn set_sample(&mut self, i: usize, path: &str) {
@@ -405,14 +462,15 @@ impl State {
         let first = kids.iter().position(|n| n.id() == P_LAYER).unwrap_or_else(|| kids.iter().position(|n| n.id() == P_ENV_NO).unwrap_or(kids.len()));
         kids.retain(|n| n.id() != P_LAYER);
         kids.insert(first.min(kids.len()), new_layer(path));
-        let named = kids.iter().any(|n| matches!(n, Node::Leaf(P_NAME, b) if !b.is_empty()));
-        if !named {
-            let stem = path.rsplit(['\\', '/']).next().unwrap_or("");
-            let stem = stem.rsplit_once('.').map_or(stem, |(a, _)| a);
-            if let Some(b) = leaf_mut(kids, P_NAME) {
-                *b = utf16(stem);
-            }
-        }
+        name_from_path(kids, path);
+    }
+}
+
+fn name_from_path(kids: &mut [Node], path: &str) {
+    if let Some(name) = leaf_mut(kids, P_NAME).filter(|b| b.is_empty()) {
+        let stem = path.rsplit(['\\', '/']).next().unwrap_or("");
+        let stem = stem.rsplit_once('.').map_or(stem, |(a, _)| a);
+        *name = utf16(stem);
     }
 }
 

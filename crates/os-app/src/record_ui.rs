@@ -291,6 +291,13 @@ impl App {
             }
             return;
         }
+        if let KnobId::Macro(t, k, m) = id {
+            let s = &self.state.session;
+            if let (Some(target), Some(value)) = (crate::container::item_target(s, t, k, u16::from(m)), s.knob(id)) {
+                self.record_param(target, (0.0, 1.0), f64::from(value));
+            }
+            return;
+        }
         self.record_control(&crate::app::Action::Knob(id));
     }
 

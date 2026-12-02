@@ -75,6 +75,7 @@ pub enum Then {
     ArpPattern,
     /// The Quantize dialog's folder button (spec: ui/piano-quantize.md §1).
     QuantTemplate,
+    SaveQuantGroove(crate::quantize::Groove),
     /// The Chop dialog's folder button (spec: ui/piano-chop.md §1).
     ChopPattern,
     PluginFolder,

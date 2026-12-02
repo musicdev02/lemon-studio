@@ -172,17 +172,23 @@ fn catch(targets: &[u32], tick: f32, ppt: f32) -> Option<u32> {
 /// Where a click at `tick` lands (§5): the nearest unit (Cell: the start of the unit it is in), the tick under the
 /// pointer without a unit, a note edge or marker within 5 px for Events and Markers. Alt: no snapping.
 pub fn place(s: &State, g: &Geom, tick: f32, alt: bool) -> u32 {
-    let t = tick.max(0.0);
-    if alt {
-        return t as u32;
-    }
-    if let Some(c) = catch(&targets(s, &[]), t, g.ppt) {
-        return c;
-    }
-    match Grid::new(s, &g.bars) {
-        Some(grid) if grid.snap == Snap::Cell => grid.cell(t as u32).0,
-        Some(grid) => grid.nearest(f64::from(t), true),
-        None => t as u32,
+    placement(s, g, alt)(tick)
+}
+
+/// Resolve the placement grid and catch targets once for a gesture that uses it at several ticks.
+pub(crate) fn placement<'a>(s: &State, g: &'a Geom, alt: bool) -> impl Fn(f32) -> u32 + 'a {
+    let points = if alt { Vec::new() } else { targets(s, &[]) };
+    let grid = (!alt).then(|| Grid::new(s, &g.bars)).flatten();
+    move |tick| {
+        let t = tick.max(0.0);
+        if let Some(c) = catch(&points, t, g.ppt) {
+            return c;
+        }
+        match grid {
+            Some(grid) if grid.snap == Snap::Cell => grid.cell(t as u32).0,
+            Some(grid) => grid.nearest(f64::from(t), true),
+            None => t as u32,
+        }
     }
 }
 

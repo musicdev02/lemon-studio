@@ -6,12 +6,15 @@
 //! The input ports of the hosted effects in the mixer's slots, as the project saves them, and attaching the effects to
 //! an engine with them (spec: audio/sidechain.md "Hosted plugins' input buses").
 
+use os_engine::effects::limiter::Limiter;
 use os_flp::wrapper::{self, WRAPPER};
 use os_model::Project;
 
 /// The plugin name a project file stores for Vocodex (file-format identifier, kept for interop): slots with it are
 /// played and edited by Lemon Vocoder (spec: plugins/lemon-vocoder.md §6).
 pub const VOCODEX_FILE_NAME: &str = "Vocodex";
+const LIMITER_FILE_NAME: &str = "Fruity Limiter";
+const LEMON_LIMITER: &str = "Lemon Limiter";
 
 /// The input ports a mixer slot's wrapped plugin is saved with: its main and first auxiliary input bus, each the number
 /// of a track's input counted from 1, 0 for none (spec: audio/sidechain.md "Hosted plugins' input buses"). Vocodex
@@ -29,6 +32,13 @@ pub fn slot_input_ports(project: &Project, track: usize, slot: usize) -> (usize,
     if s.name.eq_ignore_ascii_case(VOCODEX_FILE_NAME) {
         let (main, key) = vocoder_ports(&s.state);
         return (main, key, Vec::new());
+    }
+    if s.name.eq_ignore_ascii_case(LIMITER_FILE_NAME) {
+        // Native slots fall back to the last available cable when a numbered input disappeared.
+        let inputs = project.mixer.iter().filter(|m| {
+            m.index != 0 && usize::from(m.index) != track && m.routes.iter().any(|&dest| usize::from(dest) == track)
+        }).count();
+        return (0, Limiter::sidechain_input(&s.state).min(inputs), Vec::new());
     }
     if s.name != WRAPPER {
         return (0, 0, Vec::new());
@@ -94,23 +104,33 @@ fn soundfont_sends(raw: &[u8]) -> [Option<usize>; 2] {
 pub(crate) fn refresh_port_state(ses: &mut crate::session::Session, key: usize) {
     let changed = if let Some((track, slot)) = crate::plugins::fx_of(key) {
         let Some(current) = ses.project.mixer.iter().find(|m| m.index == track).and_then(|m| m.slots[usize::from(slot)].as_ref()) else { return };
-        if !current.name.eq_ignore_ascii_case(VOCODEX_FILE_NAME) {
+        let limiter = current.name.eq_ignore_ascii_case(LIMITER_FILE_NAME);
+        let expected = if limiter {
+            LEMON_LIMITER
+        } else if current.name.eq_ignore_ascii_case(VOCODEX_FILE_NAME) {
+            crate::plugins::LEMON_VOCODER
+        } else {
             return;
-        }
+        };
         let Some(desc) = ses.plugins.descriptor(key).filter(crate::project_plugins::is_builtin) else { return };
-        if desc.name != crate::plugins::LEMON_VOCODER {
+        if desc.name != expected {
             return;
         }
         let Some(blob) = ses.plugins.state(key) else { return };
-        let Some(now) = crate::plugins::fl_from_recreation_state(crate::plugins::LEMON_VOCODER, &blob) else { return };
-        if let Some(contour) = lemon_small_fx::vocoder::contour_from_plugin_state(&blob) {
-            if contour.packed() == 0 {
-                ses.vocoder_contour.remove(&current.id.0);
-            } else {
-                ses.vocoder_contour.insert(current.id.0, contour.packed());
+        let Some(now) = crate::plugins::fl_from_recreation_state(expected, &blob) else { return };
+        let same = if limiter {
+            Limiter::sidechain_input(&current.state) == Limiter::sidechain_input(&now)
+        } else {
+            if let Some(contour) = lemon_small_fx::vocoder::contour_from_plugin_state(&blob) {
+                if contour.packed() == 0 {
+                    ses.vocoder_contour.remove(&current.id.0);
+                } else {
+                    ses.vocoder_contour.insert(current.id.0, contour.packed());
+                }
             }
-        }
-        if vocoder_ports(&current.state) == vocoder_ports(&now) {
+            vocoder_ports(&current.state) == vocoder_ports(&now)
+        };
+        if same {
             return;
         }
         ses.project.write_if(|project| {
@@ -244,6 +264,96 @@ mod tests {
             });
             real.hypot(imag) * 2.0 / range.len() as f64
         })
+    }
+
+    #[test]
+    #[cfg(feature = "stock-limiter")]
+    fn an_imported_limiter_ducks_to_the_saved_source_and_keeps_ratio_automation() {
+        use crate::{project_io, project_plugins, session::Session, settings_file::SettingsStore, transport::Transport};
+        use crate::control::{By, Command, apply_in, command::ControlIn, host::host_commands, run_in};
+        use os_engine::effects::dynamics::{COMP_RATIO, COMP_REL, COMP_THRES, LIM_ATT};
+        use lemon_limiter::params::{self as limiter, SIDECHAIN_BYTE};
+        use os_model::target;
+
+        let (dir, mut project) = input_wavs("imported-limiter");
+        project.mixer.push(os_model::MixerTrack::new(4));
+        project.mixer[4].routes.clear();
+        let source = dir.join("Kick.wav");
+        let wave: Vec<_> = (0..RATE).flat_map(|n| {
+            let v = if n < RATE / 2 { (n as f32 * 0.15).sin() * 0.9 } else { 0.0 };
+            [v, v]
+        }).collect();
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&source).unwrap(), RATE, &wave).unwrap();
+        project.channels[1].sample_path = Some(source.to_string_lossy().into_owned());
+        let silence = dir.join("Silence.wav");
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&silence).unwrap(), RATE, &vec![0.0; wave.len()]).unwrap();
+        project.channels[2].sample_path = Some(silence.to_string_lossy().into_owned());
+        let mut input_state = limiter::default_state();
+        for (param, value) in [(COMP_THRES, 170), (COMP_RATIO, 1000), (COMP_REL, 2500), (LIM_ATT, 0)] {
+            limiter::set_field(&mut input_state, param + 1, value);
+        }
+        input_state[SIDECHAIN_BYTE] = 1;
+        input_state[160] = 73;
+        project.mixer[1].slots[0] = Some(SlotPlugin { id: Id::NONE, name: "Fruity Limiter".into(), state: input_state.clone() });
+        let make_session = |project| {
+            let mut s = Session::new(project, Transport::new(None), SettingsStore::memory());
+            s.plugins = crate::plugins::Plugins::builtins();
+            s.plugins.set_rate(RATE);
+            s
+        };
+        let render = |s: &Session| {
+            let mut e = Engine::new(&s.project, &mut SampleLibrary::new(None), RATE, PlayMode::Pattern(1));
+            attach_effects(&mut e, &s.project, s.plugins.effects());
+            e.render_all(512)
+        };
+        let rms = |out: &[f32], from: usize, to: usize| {
+            (out[from * 2..to * 2].chunks_exact(2).map(|f| f[0] * f[0]).sum::<f32>() / (to - from) as f32).sqrt()
+        };
+        let reference = render(&Session::new(project.clone(), Transport::new(None), SettingsStore::memory()));
+        let mut s = make_session(project);
+        crate::control::settle_in(&mut s);
+        project_plugins::sync_effects(&mut s);
+        assert_eq!(s.plugins.descriptor(crate::plugins::fx_key(1, 0)).unwrap().name, "Lemon Limiter");
+        let before = render(&s);
+        let levels = |out: &[f32]| (rms(out, 4000, 8000), rms(out, 27000, 35000));
+        let (ref_ducked, ref_open) = levels(&reference);
+        assert!(ref_open > 2.0 * ref_ducked, "native {:.6} ducked, {:.6} open", ref_ducked, ref_open);
+        let (ducked, open) = levels(&before);
+        assert!((ducked - ref_ducked).abs() < 1e-4 && (open - ref_open).abs() < 1e-4,
+            "hosted {:?}, native {:?}", (ducked, open), (ref_ducked, ref_open));
+        let mut another_input = input_state.clone();
+        another_input[SIDECHAIN_BYTE] = 2;
+        let owner = s.project.mixer[1].slots[0].as_ref().unwrap().id.0;
+        apply_in(&mut s, &By::User, None, vec![Command::SetPluginState { owner, state: limiter::plugin_state_from_fl(&another_input) }]).unwrap();
+        host_commands(&mut s);
+        assert_eq!(slot_ports(&s.project, 1, 0), (0, 2));
+        assert!(levels(&render(&s)).0 > 2.0 * ducked);
+        crate::history::undo_in(&mut s).unwrap();
+        host_commands(&mut s);
+        assert_eq!(slot_ports(&s.project, 1, 0), (0, 1));
+        assert!((levels(&render(&s)).0 - ducked).abs() < 1e-4);
+
+        let ratio = target::slot_param(1, 0, COMP_RATIO as u16);
+        let pattern = s.project.patterns[0].id.0;
+        run_in(&mut s, vec![Command::SetControls { pattern, controls: vec![ControlIn {
+            position: 48, kind: Some(ratio), value: target::plugin_point_value(-1000.0, 1000.0, 0.5), channel: None, param: None, id: None,
+        }] }]).unwrap();
+        let file = dir.join("Ducking.lemon");
+        let (saved, message) = project_io::save(&mut s, &file);
+        assert!(saved.is_ok(), "{message}");
+        let mut reopened = make_session(Project::default());
+        project_io::open_headless(&mut reopened, &file).unwrap();
+        let slot = reopened.project.mixer[1].slots[0].as_ref().unwrap();
+        assert_eq!(slot.name, "Fruity Limiter");
+        assert_eq!(slot.state, input_state);
+        assert_eq!(reopened.project.patterns[0].controls[0].kind, ratio);
+        project_plugins::sync_effects(&mut reopened);
+        let automated = render(&reopened);
+        assert!((rms(&automated, 4000, 8000) - ducked).abs() < 1e-4);
+        let while_kick_is_playing = rms(&automated, 14000, 18000);
+        assert!(while_kick_is_playing > 2.0 * ducked && while_kick_is_playing > open * 0.95,
+            "ratio automation should stop the ducking while the sidechain is still loud: {while_kick_is_playing}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

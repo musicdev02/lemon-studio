@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -10,7 +11,7 @@
 // spec: flp/sample-paths.md "Missing samples", ui/project-loading.md §5-6
 
 #![allow(deprecated)] // writes the project directly (`crate::locked`; control-plane step 14 removes this)
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
@@ -27,17 +28,16 @@ const SEARCH_DEPTH: usize = 16;
 /// What the missing files box knows about the open project.
 #[derive(Default)]
 pub struct Missing {
-    /// Folders picked with Find samples... (where missing samples were found), searched after the project's own.
-    pub picked: Vec<PathBuf>,
     /// The project was opened and the box has not been considered yet: it is, once the project has loaded.
     pub pending: bool,
     /// A Find samples... search running.
     pub search: Option<Search>,
 }
 
-/// A running Find samples... search: the folders it found missing samples in come back once it is over.
+/// A running search and the channel paths it was requested to find.
 pub struct Search {
-    pub rx: Receiver<Vec<PathBuf>>,
+    pub rx: Receiver<HashMap<String, PathBuf>>,
+    pub requested: HashMap<u32, String>,
     pub folder: PathBuf,
     pub started: Instant,
 }
@@ -59,14 +59,14 @@ pub fn listed(mut names: Vec<String>) -> String {
     s
 }
 
-/// The folders under `root` (itself included) that hold a file named as one of `wanted` (lower case), in the order
-/// found, until every name is found, `deadline` passes or `SEARCH_FOLDERS` folders were listed.
-pub fn find_in(root: &Path, mut wanted: HashSet<String>, deadline: Instant) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    if !os_engine::sample::reachable(root) {
+/// The first readable sample found for each wanted basename in the selected folder and its subfolders.
+pub fn find_in(root: &Path, mut wanted: HashSet<String>, deadline: Instant) -> HashMap<String, PathBuf> {
+    let mut found = HashMap::new();
+    let Ok(root) = std::path::absolute(root) else { return found };
+    if !os_engine::sample::reachable(&root) {
         return found;
     }
-    let mut stack = vec![(root.to_path_buf(), 0)];
+    let mut stack = vec![(root, 0)];
     let mut listed = 0;
     while let Some((dir, depth)) = stack.pop() {
         if wanted.is_empty() || Instant::now() >= deadline || listed >= SEARCH_FOLDERS {
@@ -74,19 +74,28 @@ pub fn find_in(root: &Path, mut wanted: HashSet<String>, deadline: Instant) -> V
         }
         listed += 1;
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-        let mut here = false;
         for e in entries.flatten() {
+            if wanted.is_empty() || Instant::now() >= deadline {
+                break;
+            }
             let Ok(kind) = e.file_type() else { continue };
             if kind.is_dir() {
                 if depth < SEARCH_DEPTH {
                     stack.push((e.path(), depth + 1));
                 }
-            } else if wanted.remove(&e.file_name().to_string_lossy().to_lowercase()) {
-                here = true;
+                continue;
             }
-        }
-        if here {
-            found.push(dir);
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            if !wanted.contains(&name) {
+                continue;
+            }
+            let path = e.path();
+            if path.to_str().is_some() && path.is_file()
+                && os_engine::sample::length(&path).is_some_and(|(frames, _)| frames > 0)
+            {
+                wanted.remove(&name);
+                found.insert(name, path);
+            }
         }
     }
     found

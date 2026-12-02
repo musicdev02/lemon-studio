@@ -40,6 +40,10 @@ fn height(n: usize) -> f32 {
 pub fn rect(s: &State) -> Rect {
     let (t, k) = s.container.at;
     let n = member_count(&s.session, t, k).unwrap_or(0);
+    if s.container.panel == Panel::Macros {
+        let count = crate::container::macros(&s.session, t, k).len();
+        return Rect::new(s.container.pos.0, s.container.pos.1, ROUTING_W, TOP + ROW_H * count.div_ceil(2).max(1) as f32 + FOOT);
+    }
     if s.container.panel != Panel::Members {
         return Rect::new(s.container.pos.0, s.container.pos.1, ROUTING_W, TOP + NODE_H * (n + 2) as f32 + FOOT);
     }
@@ -65,20 +69,29 @@ pub fn paint(ui: &mut Ui, s: &State, _f: &FrameInfo) {
     ui.hit(win, Action::Swallow, "");
     let (track, slot) = s.container.at;
     let title = crate::container::title(&s.session, track, slot).unwrap_or_else(|| "Container".into());
-    ui.hit(Rect::new(x0 + 1.0, y0 + 1.0, win.w - 108.0, TITLE_H - 4.0), Action::WinDrag(Win::Container), "");
+    let presets = Rect::new(win.right() - 105.0, y0 + 4.0, 72.0, 22.0);
+    let macro_button = Rect::new(presets.x - 72.0, y0 + 4.0, 66.0, 22.0);
+    let title_end = if s.container.panel == Panel::Members { macro_button.x } else { presets.x };
+    ui.hit(Rect::new(x0 + 1.0, y0 + 1.0, title_end - x0 - 3.0, TITLE_H - 4.0), Action::WinDrag(Win::Container), "");
     let title_font = Font::new(17);
     let title_y = (y0 + TITLE_H / 2.0 - ui.c.line_height(title_font) / 2.0).round();
-    ui.c.text_clip(title_font, x0 + 9.0, title_y, win.w - 120.0, t.text, &title);
-    routing_button(ui, Rect::new(win.right() - 105.0, y0 + 4.0, 72.0, 22.0), CAct::Presets, "Presets", true);
+    ui.c.text_clip(title_font, x0 + 9.0, title_y, title_end - x0 - 14.0, t.text, &title);
+    if s.container.panel == Panel::Members {
+        routing_button(ui, macro_button, CAct::Panel(Panel::Macros), "Macros", true);
+    }
+    routing_button(ui, presets, CAct::Presets, "Presets", true);
     let close = Rect::new(win.right() - 20.0, y0 + 10.0, 10.0, 10.0);
     let hov = super::close_button(ui, close.outset(4.0), close.outset(3.0), Action::CloseWin(Win::Container), "Close");
     icons::draw(ui.c, Icon::Close, close.outset(1.0), if hov { t.tx(0xffffff) } else { t.glyph });
 
+    if s.container.panel == Panel::Macros {
+        return macros(ui, s, win);
+    }
     let list = members(&s.session, track, slot).unwrap_or_default();
     match s.container.panel {
         Panel::Audio => return routing(ui, s, win, &list),
         Panel::Notes => return note_inputs(ui, s, win, &list),
-        Panel::Members => {}
+        Panel::Members | Panel::Macros => {}
     }
     let small = Font::new(9);
     let lf = Font::new(15);
@@ -154,6 +167,36 @@ fn routing_button(ui: &mut Ui, rect: Rect, action: CAct, label: &str, enabled: b
     ui.c.text_center(Font::new(14), rect, ink, label);
 }
 
+fn macros(ui: &mut Ui, s: &State, win: Rect) {
+    let (t, k) = s.container.at;
+    let controls = crate::container::macros(&s.session, t, k);
+    let w = (win.w - 28.0) / 2.0;
+    if controls.is_empty() {
+        ui.c.text_clip(Font::new(15), win.x + 12.0, win.y + TOP, win.w - 24.0, ui.t.text_dim, "Add a macro to control member parameters together.");
+    }
+    for (i, m) in controls.iter().enumerate() {
+        let x = win.x + 10.0 + (i % 2) as f32 * (w + 8.0);
+        let y = win.y + TOP + (i / 2) as f32 * ROW_H;
+        let row = Rect::new(x, y, w, ROW_H - 4.0);
+        let menu = Rect::new(row.right() - 31.0, row.y + 3.0, 27.0, 24.0);
+        let name = Rect::new(row.x + 35.0, row.y, row.w - 67.0, row.h);
+        ui.c.fill_rrect(row, 4.0, ui.t.button_hi);
+        let id = KnobId::Macro(t, k, m.id);
+        let value = crate::container::live_macro_value(&s.session, t, k, m.id).unwrap_or(m.value);
+        let (cx, cy) = (row.x + 17.0, row.cy());
+        ui.hit(Rect::new(cx - 14.0, cy - 14.0, 28.0, 28.0), Action::Knob(id), format!("{}  {:.0}%", m.name, value * 100.0));
+        super::knob(ui, cx, cy, 11.0, value, false, ui.t.text, ui.t.text_dim);
+        let action = Action::Container(CAct::MacroMenu(m.id));
+        let hover = ui.hit(name, action.clone(), m.name.clone());
+        ui.c.text_clip(Font::new(15), name.x, name.y + 5.0, name.w, if hover { ui.t.accent } else { ui.t.text }, &m.name);
+        let menu_hover = ui.hit(menu, action, "Macro settings and connections");
+        icons::draw(ui.c, Icon::ArrowRight, menu.inset(5.0), if menu_hover { ui.t.accent } else { ui.t.glyph });
+    }
+    let y = win.bottom() - 30.0;
+    routing_button(ui, Rect::new(win.x + 10.0, y, 90.0, 24.0), CAct::Panel(Panel::Members), "Members", true);
+    routing_button(ui, Rect::new(win.right() - 112.0, y, 102.0, 24.0), CAct::AddMacro, "Add macro", controls.len() < crate::container::MACRO_COUNT);
+}
+
 fn routing(ui: &mut Ui, s: &State, win: Rect, list: &[Member]) {
     use AudioEndpoint::{Input, Member as Port, Output};
 
@@ -215,13 +258,19 @@ fn routing(ui: &mut Ui, s: &State, win: Rect, list: &[Member]) {
 }
 
 fn note_inputs(ui: &mut Ui, s: &State, win: Rect, list: &[Member]) {
-    let selected = crate::container::note_inputs(&s.session, s.container.at.0);
+    let track = s.container.at.0;
+    let selected = crate::container::note_inputs(&s.session, track);
+    let routes = crate::container::note_routes(&s.session, track);
     let source = Rect::new(win.x + 14.0, win.y + TOP, 128.0, 24.0);
     ui.c.fill_rrect(source, 4.0, ui.t.button_hi);
     ui.c.text_center(Font::new(15), source, ui.t.text, "Channel notes");
     let line = (source.right() + 15.0, source.cy());
     for (row, member) in list.iter().filter(|m| m.instrument).enumerate() {
-        let r = Rect::new(win.x + 190.0, source.y + row as f32 * NODE_H, win.w - 206.0, source.h);
+        let cable_count = routes.iter().filter(|route| route.from == member.id).count();
+        let note_out = cable_count > 0 || crate::container::sends_notes(&s.session, track, member.id);
+        let y = source.y + row as f32 * NODE_H;
+        let w = win.w - if note_out { 303.0 } else { 206.0 };
+        let r = Rect::new(win.x + 190.0, y, w, source.h);
         let connected = selected.as_ref().is_none_or(|ids| ids.contains(&member.id));
         let hint = if connected { "Disconnect notes from" } else { "Send notes to" };
         let hover = ui.hit(r, Action::Container(CAct::ToggleNoteInput(member.id)), format!("{hint} {}", member.shown()));
@@ -232,6 +281,11 @@ fn note_inputs(ui: &mut Ui, s: &State, win: Rect, list: &[Member]) {
         ui.c.fill_rrect(r, 4.0, if hover { ui.t.button_hi } else { ui.t.button });
         ui.c.fill_circle(r.x + 9.0, r.cy(), 3.0, ink);
         ui.c.text_clip(Font::new(15), r.x + 17.0, r.y + 3.0, r.w - 24.0, ui.t.text, member.shown());
+        if note_out {
+            let caption = if cable_count > 0 { format!("Note out ({cable_count})") } else { "Note out".into() };
+            let button = Rect::new(r.right() + 8.0, y, 89.0, source.h);
+            routing_button(ui, button, CAct::NoteRouteMenu(member.id), &caption, true);
+        }
     }
     if !list.iter().any(|m| m.instrument) {
         ui.c.text(Font::new(14), win.x + 190.0, source.y + 3.0, ui.t.text_dim, "Add an instrument to send it notes.");

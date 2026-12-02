@@ -18,7 +18,7 @@ use crate::params::*;
 
 /// The automation clip name for parameter `index` of instance `key` (spec §4).
 pub fn clip_name(s: &State, key: usize, index: usize) -> String {
-    let param = s.session.params.lists.get(&key).and_then(|l| l.params.get(index)).map_or_else(|| format!("Parameter {}", index + 1), |e| e.name.clone());
+    let param = param_name(s, key, index).unwrap_or_else(|| format!("Parameter {}", index + 1));
     format!("{} - {param}", owner_name(&s.session, key))
 }
 
@@ -30,17 +30,44 @@ fn value_of(s: &State, key: usize, index: usize) -> Option<f64> {
     v
 }
 
+pub fn surface_input(s: &State, key: usize, index: usize) -> Option<(u32, String, u16)> {
+    let (track, slot) = fx_of(key)?;
+    crate::edit::automation::surface_input(&s.session.project, track, slot, index)
+}
+
+pub fn surface_point_range(s: &State, key: usize, index: usize) -> Option<(f64, f64)> {
+    surface_input(s, key, index).map(|_| (0.0, 1.0))
+}
+
 /// Parameter `index` of instance `key`: its name, its normalized value, and setting it (the value box, spec:
 /// ui/type-in-value.md).
 pub fn param_name(s: &State, key: usize, index: usize) -> Option<String> {
-    Some(s.session.params.lists.get(&key)?.params.get(index)?.name.clone())
+    surface_input(s, key, index).map(|(_, name, _)| name)
+        .or_else(|| Some(s.session.params.lists.get(&key)?.params.get(index)?.name.clone()))
 }
 
 pub fn param_value(s: &State, key: usize, index: usize) -> Option<f64> {
-    value_of(s, key, index)
+    surface_input(s, key, index).map(|(_, _, level)| f64::from(level) / 10_000.0)
+        .or_else(|| value_of(s, key, index))
 }
 
 pub fn set_param_value(s: &mut State, key: usize, index: usize, v: f64) -> bool {
+    set_parameter(s, key, index, v, false)
+}
+
+pub fn set_remote_parameter(s: &mut State, key: usize, index: usize, v: f64) -> bool {
+    set_parameter(s, key, index, v, true)
+}
+
+fn set_parameter(s: &mut State, key: usize, index: usize, v: f64, remote: bool) -> bool {
+    if let Some((owner, _, _)) = surface_input(s, key, index) {
+        let level = (v.clamp(0.0, 1.0) * 10_000.0).round_ties_even() as u16;
+        let command = crate::control::command::Command::SetSurfaceControl {
+            owner, output: index, level: Some(level), name: None, kind: None, position: None,
+        };
+        let run = remote.then_some(crate::history::Run::Surface(owner, index));
+        return crate::control_ui::command(s, command.name(), run, vec![command]).is_ok();
+    }
     let Some(id) = s.session.params.lists.get(&key).and_then(|l| l.params.get(index)).map(|e| e.id) else { return false };
     let set = s.session.params.plugin(key).is_some_and(|p| p.lock().is_ok_and(|mut p| p.set_param(id, v)));
     if set {
@@ -51,7 +78,7 @@ pub fn set_param_value(s: &mut State, key: usize, index: usize, v: f64) -> bool 
 
 /// "Create automation clip" for parameter `index` of instance `key`: target, clip name, current value.
 pub fn automation(s: &State, key: usize, index: usize) -> Option<(u32, String, f64)> {
-    Some((target_of(&s.session, key, index)?, clip_name(s, key, index), value_of(s, key, index).unwrap_or(0.5)))
+    Some((target_of(&s.session, key, index)?, clip_name(s, key, index), param_value(s, key, index).unwrap_or(0.5)))
 }
 
 /// The plugin's text for normalized `v` on a plugin-parameter target ("6.0dB"), when the instance is hosted.
@@ -116,7 +143,11 @@ fn parameter_items(s: &State, param: Option<(usize, usize)>, create: Option<(u32
         None => PItem::new("Edit automation clip...", Cmd::Nothing).off(),
     };
     // spec: ui/event-editor.md §1
-    let range = param.and_then(|(key, index)| s.session.params.plugin(key).and_then(|p| p.lock().ok()?.param_info(index))).map(|i| (i.min, i.max));
+    let range = param.and_then(|(key, index)| s.session.params.plugin(key).and_then(|p| p.lock().ok()?.param_info(index)))
+        .map(|i| (i.min, i.max)).or_else(|| match link {
+        Some(crate::typein::Target::Param(key, index)) => surface_point_range(s, key, index),
+        _ => None,
+    });
     let events = crate::events::menu_item(create.as_ref(), range);
     let window = crate::events::window_item(create.as_ref(), range);
     let target = create.as_ref().map(|c| c.0);
@@ -221,6 +252,10 @@ impl App {
     /// A plugin parameter set from outside its window (a remote control) to `level`, for automation recording.
     pub fn record_plugin_param(&mut self, key: usize, index: usize, level: f64) {
         let Some(target) = target_of(&self.state.session, key, index) else { return };
+        if let Some((_, _, saved)) = surface_input(&self.state, key, index) {
+            self.record_param(target, (0.0, 1.0), f64::from(saved) / 10_000.0);
+            return;
+        }
         let range = self.state.session.params.plugin(key).and_then(|p| p.lock().ok()?.param_info(index)).map(|i| (i.min, i.max));
         if let Some(range) = range {
             self.record_param(target, range, level);

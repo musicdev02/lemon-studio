@@ -129,7 +129,7 @@ impl Engine {
                 value
             };
             let n = link.value(f64::from(v));
-            if param_auto::is_param(link.target) {
+            if param_auto::is_param(link.target) && !self.is_surface_target(link.target) {
                 // Per-tick plugins take it as a clip's value; the others as an event at the tick's start.
                 let queued = self.params.tick_value(link.target, n);
                 // A busy plugin invalidates its tick values. In that case retry the momentary edge for sample-offset

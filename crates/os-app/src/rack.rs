@@ -379,6 +379,7 @@ pub enum RBox {
     /// Set swing mix for selected ▸ Custom...: percent.
     SwingMix,
     LayerFade(u32),
+    LayerRoot(u32),
     /// Color selected ▸ All...: the palette, a swatch colours every selected channel.
     ColorSel,
     /// Channel button width ▸ Custom: the width in percent (Lemon Studio's design).
@@ -1268,6 +1269,9 @@ pub fn sort(app: &mut App, by: SortBy) -> Option<String> {
 pub enum LayerHit {
     SetChildren,
     ShowChildren,
+    SplitChildren,
+    ResetChildren,
+    SplitRoot,
     Mode(u32),
     Fade,
 }
@@ -1293,6 +1297,36 @@ pub fn layer_hit(s: &mut State, row: usize, hit: LayerHit, mouse: (f32, f32)) {
             s.rack.sel = children;
             s.raise(Win::ChannelRack);
         }
+        LayerHit::SplitChildren | LayerHit::ResetChildren => {
+            let split = hit == LayerHit::SplitChildren;
+            let mut seen = BTreeSet::new();
+            let children: Vec<_> = layer.layer_children.iter().copied().filter(|&index| seen.insert(index))
+                .filter_map(|index| s.session.project.channels.iter().find(|ch| ch.index == index
+                    && (ch.kind.is_sampler() || ch.kind == os_model::ChannelKind::Plugin)))
+                .collect();
+            let root = usize::from(layer.misc.root);
+            if split && root + children.len() > 128 {
+                s.message = Some("Choose a lower split start key for these children".into());
+                return;
+            }
+            let defaults = os_model::ChannelMisc::default();
+            let commands = children.into_iter().enumerate().map(|(i, child)| {
+                let mut child = child.clone();
+                if split {
+                    child.misc.root = (root + i) as u8;
+                    child.misc.key_range = [i32::from(child.misc.root); 2];
+                } else {
+                    child.misc.root = defaults.root;
+                    child.misc.key_range = defaults.key_range;
+                }
+                put_channel(child)
+            }).collect();
+            let name = if split { "Split layer children" } else { "Reset layer children" };
+            if let Some(error) = apply(s, name, commands) {
+                s.message = Some(error);
+            }
+        }
+        LayerHit::SplitRoot => open_box(s, RBox::LayerRoot(channel), crate::patterns::box_at_mouse(mouse)),
         LayerHit::Mode(flags) => {
             if let Some(e) = apply(s, "Set layer mode", vec![Command::SetLayer { channel, children: None, flags: Some(flags), crossfade: None }]) {
                 s.message = Some(e);
@@ -1302,6 +1336,10 @@ pub fn layer_hit(s: &mut State, row: usize, hit: LayerHit, mouse: (f32, f32)) {
     }
 }
 
+fn put_channel(channel: os_model::Channel) -> Command {
+    Command::Put(Box::new(crate::control::command::Taken::Channel(Box::new(channel))))
+}
+
 pub fn box_text(s: &State, b: RBox) -> String {
     match b {
         RBox::Channel(r) => channel_name(&s.session, r),
@@ -1309,6 +1347,8 @@ pub fn box_text(s: &State, b: RBox) -> String {
         RBox::RenameGroup(g) => groups(&s.session.project).get(g).map(|g| g.name.clone()).unwrap_or_default(),
         RBox::Transpose | RBox::ColorSel => String::new(),
         RBox::NameWidth => s.rack.name_pct.to_string(),
+        RBox::LayerRoot(channel) => s.session.project.channels.iter().find(|ch| ch.id.0 == channel)
+            .map_or(String::new(), |ch| ch.misc.root.to_string()),
         RBox::LayerFade(channel) => s.session.project.channels.iter().find(|ch| ch.id.0 == channel)
             .map_or(String::new(), |ch| format!("{:.1}", f32::from(ch.misc.layer.crossfade as i16) * 100.0 / 256.0)),
         RBox::SwingMix => {
@@ -1325,6 +1365,7 @@ pub fn box_caption(s: &State, b: RBox) -> String {
         RBox::Transpose => "Semitones".into(),
         RBox::SwingMix => "Swing mix (%)".into(),
         RBox::LayerFade(_) => "Layer crossfade (%)".into(),
+        RBox::LayerRoot(_) => "Layer split start key (0–127)".into(),
         RBox::NameWidth => "Channel button width (%)".into(),
         RBox::ColorSel => format!("Color of {} channel(s)", s.rack.sel.len()),
     }
@@ -1356,6 +1397,18 @@ pub fn box_accept(s: &mut State, b: RBox, text: &str) {
         RBox::SwingMix => {
             if let Ok(v) = text.trim_end_matches('%').trim().parse::<f32>() {
                 s.message = swing_selected(s, v / 100.0).or(s.message.take());
+            }
+        }
+        RBox::LayerRoot(channel) => {
+            if let Ok(root @ 0..=127) = text.parse::<u8>() {
+                if let Some(mut layer) = s.session.project.channels.iter().find(|ch| ch.id.0 == channel && ch.kind == os_model::ChannelKind::Layer).cloned() {
+                    layer.misc.root = root;
+                    if let Some(error) = apply(s, "Set layer split start key", vec![put_channel(layer)]) {
+                        s.message = Some(error);
+                    }
+                }
+            } else {
+                s.message = Some("Enter a MIDI key from 0 to 127".into());
             }
         }
         RBox::LayerFade(channel) => {
@@ -2996,6 +3049,92 @@ fn auto_map_outputs(app: &mut App, r: usize) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn splitting_layer_children_is_one_edit_and_reopened_notes_play_the_original_sample_pitch() {
+        use os_engine::{Engine, PlayMode, SampleLibrary};
+        use os_model::Note;
+
+        let dir = std::env::temp_dir().join(format!("lemon-rack-layer-split-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let waves = [dir.join("A.wav"), dir.join("B.wav")];
+        for (file, hz) in waves.iter().zip([440.0f32, 660.0]) {
+            let audio: Vec<_> = (0..6000).flat_map(|frame| {
+                let v = (std::f32::consts::TAU * hz * frame as f32 / 48000.0).sin() * 0.5;
+                [v, v]
+            }).collect();
+            os_engine::wav::write_f32_stereo(&mut std::fs::File::create(file).unwrap(), 48000, &audio).unwrap();
+        }
+        let mut app = App::new(None);
+        app.state.session.project = crate::locked::Locked::new(crate::projects::test_project());
+        app.state.rack.sel = [0, 1].into();
+        let row = crate::playlist::add_layer_channel(&mut app.state);
+        app.state.session.project.write_if(|p| {
+            p.tempo = Some(120.0);
+            p.ppq = 96;
+            p.patterns[0].notes = [54, 55, 56].into_iter().enumerate().map(|(i, key)| Note {
+                key, length: 24, ..Note::step(row as u16, i as u32 * 96)
+            }).collect();
+            for (i, pan) in [-1.0, 1.0].into_iter().enumerate() {
+                let ch = &mut p.channels[i];
+                ch.sample_path = Some(waves[i].to_str().unwrap().to_owned());
+                ch.pan = pan;
+                ch.misc.root = 45 + i as u8;
+                ch.misc.key_range = [44, 59];
+            }
+            true
+        });
+        app.open_channel_window(row);
+        app.act(crate::app::Action::Layer(row, LayerHit::SplitRoot));
+        let edit = app.state.pat_ui.name_box.take().expect("split start entry");
+        let crate::patterns::BoxTarget::Rack(target @ RBox::LayerRoot(_)) = edit.target else { panic!("layer split start entry") };
+        box_accept(&mut app.state, target, "54");
+
+        let keys = |app: &App| app.state.session.project.channels[..2].iter()
+            .map(|ch| (ch.misc.root, ch.misc.key_range)).collect::<Vec<_>>();
+        let original = [(45, [44, 59]), (46, [44, 59])];
+        let split = [(54, [54, 54]), (55, [55, 55])];
+        let before_split = app.state.session.history.done;
+        app.act(crate::app::Action::Layer(row, LayerHit::SplitChildren));
+        assert_eq!(keys(&app), split);
+        assert_eq!(app.state.session.history.done, before_split + 1);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Split layer children"));
+        assert_eq!(keys(&app), original);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some("Split layer children"));
+        assert_eq!(keys(&app), split);
+
+        let path = dir.join("Split kit.lemon");
+        app.save_to(path.clone());
+        let mut loaded = App::new(None);
+        loaded.open(path);
+        assert_eq!(loaded.state.session.project.channels[row].misc.root, 54);
+        assert_eq!(keys(&loaded), split);
+
+        let project = &loaded.state.session.project;
+        let pattern = project.patterns[0].number;
+        let mut engine = Engine::new(project, &mut SampleLibrary::default(), 48000, PlayMode::Pattern(pattern));
+        let output = engine.render_all(512);
+        for (beat, side, hz) in [(0, 0, 440.0f32), (1, 1, 660.0)] {
+            let start = 24_000 * beat + 512;
+            let frames = &output[start * 2..(start + 4096) * 2];
+            let signal: Vec<_> = frames.chunks_exact(2).map(|stereo| stereo[side]).collect();
+            let crossings = signal.windows(2).filter(|v| v[0] <= 0.0 && v[1] > 0.0).count();
+            let played = crossings as f32 * 48_000.0 / signal.len() as f32;
+            assert!((played - hz).abs() < 15.0, "expected key to preserve sample pitch {hz}, got {played}");
+            assert!(signal.iter().any(|sample| sample.abs() > 0.04));
+            assert!(frames.chunks_exact(2).all(|stereo| stereo[1 - side].abs() < 1e-6));
+        }
+        assert!(output[48_000 * 2..].iter().all(|sample| sample.abs() < 1e-6));
+
+        loaded.act(crate::app::Action::Layer(row, LayerHit::ResetChildren));
+        assert_eq!(keys(&loaded), [(60, [0, 256]), (60, [0, 256])]);
+        assert_eq!(crate::history_ui::undo(&mut loaded.state).as_deref(), Some("Reset layer children"));
+        assert_eq!(keys(&loaded), split);
+        drop(loaded);
+        drop(app);
+        crate::plugins::sweep_retired();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     /// Loop edits are undo steps with FL's names but no unsaved change (ui/undo-steps.md): the loop icon is "Set
     /// pattern loop mode", and its undo turns loop mode off again.

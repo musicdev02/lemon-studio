@@ -522,6 +522,8 @@ pub struct Plugin {
     from_processor: Vec<(u32, f64)>,
     /// Host / editor edits have waited for a `process` call since then (a flush is due without a stream).
     pending_since: Option<Instant>,
+    /// A parameter-only flush that still needs a block with audio frames to apply DSP changes.
+    needs_effect_block: bool,
     /// (id, step count) of each parameter in list order: the position is the automation index. A parameter whose
     /// info could not be read keeps its place with id `u32::MAX` (VST 3's "no parameter").
     param_ids: Vec<(u32, i32)>,
@@ -637,6 +639,7 @@ impl Plugin {
                 fx_in: (Vec::new(), Vec::new()),
                 from_processor: Vec::with_capacity(256),
                 pending_since: None,
+                needs_effect_block: false,
                 param_ids: Vec::new(),
                 known_ids: Vec::new(),
                 midi_map: Vec::new(),
@@ -938,6 +941,7 @@ impl Plugin {
                 None => self.pending_since = Some(Instant::now()),
                 Some(t) if t.elapsed().as_millis() >= 50 => {
                     self.flush();
+                    self.needs_effect_block = true;
                     self.pending_since = None;
                 }
                 _ => {}
@@ -1306,6 +1310,14 @@ impl Plugin {
             }
             self.bus_out.push(AudioBusBuffers { num_channels: ch as i32, silence_flags: 0, buffers: unsafe { self.ptrs.as_mut_ptr().add(start) } });
         }
+        // Give processors a sink whenever they can emit events. Some retain pending notes if given a null list,
+        // which would replay ordinary playback when capture starts.
+        let output_events = if self.note_outputs || self.capture {
+            self.events_out.get().set_discard(!self.capture);
+            self.events_out.static_ptr()
+        } else {
+            null_static()
+        };
         let mut data = ProcessData {
             process_mode: 0,
             symbolic_sample_size: 0,
@@ -1317,13 +1329,14 @@ impl Plugin {
             input_param_changes: self.params_in.static_ptr(),
             output_param_changes: self.params_out.static_ptr(),
             input_events: if self.takes_notes { self.events.static_ptr() } else { null_static() },
-            output_events: if self.capture { self.events_out.static_ptr() } else { null_static() },
+            output_events,
             context: &mut self.context,
         };
         unsafe { self.processor.process(&mut data) };
         if self.capture {
             let room = MAX_NOTES_OUT.saturating_sub(self.notes_out.len());
-            self.notes_out.extend(notes_of(&self.events_out.get().take()).take(room));
+            let notes = &mut self.notes_out;
+            self.events_out.get().drain(|events| notes.extend(notes_of(events).take(room)));
         }
         if self.outs.first() == Some(&1) {
             right.copy_from_slice(left);
@@ -1431,18 +1444,26 @@ fn notes_of(events: &[Event]) -> impl Iterator<Item = os_host::NoteOut> + '_ {
     events.iter().filter_map(|e| {
         let offset = e.sample_offset.max(0) as u32;
         // SAFETY: the union member read is the one the event's type names.
-        let (on, key, channel, velocity) = match e.type_ {
+        let (on, key, channel, velocity, voice) = match e.type_ {
             NOTE_ON_EVENT => {
                 let n = unsafe { e.event.note_on };
-                (n.velocity > 0.0, n.pitch, n.channel, n.velocity)
+                (n.velocity > 0.0, n.pitch, n.channel, n.velocity, n.note_id)
             }
             NOTE_OFF_EVENT => {
                 let n = unsafe { e.event.note_off };
-                (false, n.pitch, n.channel, n.velocity)
+                (false, n.pitch, n.channel, n.velocity, n.note_id)
             }
             _ => return None,
         };
-        Some(os_host::NoteOut { offset, key: key.clamp(0, 127) as u8, channel: channel.clamp(0, 15) as u8, velocity, on })
+        Some(os_host::NoteOut {
+            offset,
+            key: key.clamp(0, 127) as u8,
+            channel: channel.clamp(0, 15) as u8,
+            velocity,
+            on,
+            port: e.bus_index.max(0) as u32,
+            voice: (voice != -1).then_some(voice),
+        })
     })
 }
 
@@ -1454,7 +1475,11 @@ impl os_host::Plugin for Plugin {
     fn capture_notes(&mut self, on: bool) {
         self.capture = on;
         self.notes_out.clear();
-        self.events_out.get().take();
+        if on {
+            self.events_out.get().reserve(MAX_NOTES_OUT);
+            self.notes_out.reserve(MAX_NOTES_OUT);
+        }
+        self.events_out.get().clear();
     }
 
     fn take_notes_out(&mut self) -> Vec<os_host::NoteOut> {
@@ -1630,6 +1655,10 @@ impl Plugin {
 }
 
 impl os_engine::Instrument for Plugin {
+    fn note_only(&self) -> bool {
+        self.note_outputs && self.ins.iter().chain(&self.outs).all(|&width| width == 0)
+    }
+
     fn active(&self) -> bool {
         self.sounding
     }
@@ -1718,6 +1747,16 @@ impl os_engine::Instrument for Plugin {
         }
         self.auto.push((offset, id, v));
         self.shared.attention.raise();
+    }
+
+    fn capture_note_output(&mut self, enabled: bool) -> bool {
+        os_host::Plugin::capture_notes(self, enabled && self.note_outputs);
+        self.note_outputs
+    }
+
+    fn drain_note_output(&mut self, events: &mut Vec<os_host::NoteOut>) -> bool {
+        events.append(&mut self.notes_out);
+        self.capture
     }
 
     /// Portamento glides (spec: audio/channel-voices.md): the tuning note expression of the key's sounding note, or
@@ -1832,6 +1871,10 @@ impl Plugin {
 // spec: ui/mixer.md §7 (effect slots): until the UI thread has activated the effect at the stream's rate, the sound
 // passes through unchanged.
 impl os_engine::HostedEffect for Plugin {
+    fn process_requested_fx(&self) -> bool {
+        self.needs_effect_block || !self.auto.is_empty() || self.shared.to_processor.try_lock().is_ok_and(|queue| !queue.is_empty())
+    }
+
     fn process_fx(&mut self, rate: u32, left: &mut [f32], right: &mut [f32]) {
         self.effect(rate, left, right, &[], &mut []);
     }
@@ -1880,6 +1923,9 @@ impl Plugin {
         let song = self.song.take();
         let max = self.max_frames as usize;
         let mut at = 0;
+        if !left.is_empty() {
+            self.needs_effect_block = false;
+        }
         while at < left.len() {
             let n = (left.len() - at).min(max);
             self.set_context(song.map(|s| s.advanced(at as u64, rate)));

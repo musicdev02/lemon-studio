@@ -38,10 +38,10 @@ pub fn member_count(s: &crate::session::Session, t: u16, k: u8) -> Option<usize>
 /// Writes `list` as the state of the container at place (`t`, `k`).
 pub fn set_members(s: &mut crate::session::Session, t: u16, k: u8, list: &[Member]) {
     if let Some(b) = state_in_mut(s.project.get_mut(), t, k) {
-        let mut wiring = if has_note_inputs(b) || has_audio_routes(b) {
-            decode_routed(b).map(|(_, wiring)| wiring).unwrap_or_default()
+        let (before, mut wiring) = if version(b).is_some_and(|v| v >= 5) {
+            decode_routed(b).unwrap_or_default()
         } else {
-            Wiring::default()
+            (Vec::new(), Wiring::default())
         };
         if let Some(routes) = wiring.audio.as_mut() {
             let present = |end| match end {
@@ -53,7 +53,24 @@ pub fn set_members(s: &mut crate::session::Session, t: u16, k: u8, list: &[Membe
         if let Some(notes) = wiring.notes.as_mut() {
             notes.retain(|&id| list.iter().any(|m| m.instrument && m.id == id));
         }
-        *b = encode_wired(list, wiring.audio.as_deref(), wiring.notes.as_deref());
+        let same_member = |id| {
+            let at = |m: &&Member| m.id == id;
+            before.iter().find(at).zip(list.iter().find(at))
+                .is_some_and(|(old, new)| (old.uid.as_str(), old.instrument) == (new.uid.as_str(), new.instrument))
+        };
+        for control in &mut wiring.macros {
+            control.links.retain(|link| same_member(link.member));
+        }
+        wiring.note_routes.retain(|route| same_member(route.from) && same_member(route.to));
+        if wiring.audio.is_none() && !wiring.note_routes.is_empty() && validate_wiring(list, &wiring).is_err() {
+            let mut routes = chain::serial_audio_routes(before.iter().map(|m| m.id));
+            routes.retain(|r| [r.from, r.to].into_iter().all(|end| match end {
+                AudioEndpoint::Member(id) => list.iter().any(|m| m.id == id),
+                _ => true,
+            }));
+            wiring.audio = Some(routes);
+        }
+        *b = encode_with_wiring(list, &wiring);
     }
 }
 
@@ -66,14 +83,14 @@ pub fn audio_routes(s: &crate::session::Session, t: u16, k: u8) -> Option<Vec<Au
 /// Replaces the routing only after it has been validated against the current members.
 pub fn set_audio_routes(s: &mut crate::session::Session, t: u16, k: u8, routes: Option<&[AudioRoute]>) -> Result<(), String> {
     let b = state_in(&s.project, t, k).ok_or("Container not found")?;
-    let (list, wiring) = decode_routed(b).ok_or("Unable to read this container")?;
-    if let Some(routes) = routes {
-        let ids = list.iter().map(|m| m.id).collect::<Vec<_>>();
-        chain::validate_audio_routes(&ids, routes).map_err(str::to_owned)?;
-    }
-    if wiring.audio.as_deref() != routes {
+    let (list, mut wiring) = decode_routed(b).ok_or("Unable to read this container")?;
+    let routes = routes.map(<[AudioRoute]>::to_vec)
+        .or_else(|| (!wiring.note_routes.is_empty()).then(|| serial_without_note_processors(s, t, &list)));
+    if wiring.audio != routes {
+        wiring.audio = routes;
+        validate_wiring(&list, &wiring)?;
         let b = state_in_mut(s.project.get_mut(), t, k).ok_or("Container not found")?;
-        *b = encode_wired(&list, routes, wiring.notes.as_deref());
+        *b = encode_with_wiring(&list, &wiring);
     }
     Ok(())
 }
@@ -81,15 +98,12 @@ pub fn set_audio_routes(s: &mut crate::session::Session, t: u16, k: u8, routes: 
 /// Instrument IDs receiving the channel's notes, or none for the default fan-out.
 pub fn note_inputs(s: &crate::session::Session, row: u16) -> Option<Vec<u32>> {
     let bytes = state_in(&s.project, row, CHANNEL)?;
-    if !has_note_inputs(bytes) {
-        return None;
-    }
     decode_routed(bytes)?.1.notes
 }
 
 pub fn set_note_inputs(s: &mut crate::session::Session, row: u16, mut ids: Option<Vec<u32>>) -> Result<(), String> {
     let bytes = state_in(&s.project, row, CHANNEL).ok_or("Channel container not found")?;
-    let (list, wiring) = if bytes.is_empty() {
+    let (list, mut wiring) = if bytes.is_empty() {
         (Vec::new(), Wiring::default())
     } else {
         decode_routed(bytes).ok_or("Unable to read this container")?
@@ -101,9 +115,42 @@ pub fn set_note_inputs(s: &mut crate::session::Session, row: u16, mut ids: Optio
         ids.sort_unstable();
     }
     if wiring.notes != ids {
+        wiring.notes = ids;
         let bytes = state_in_mut(s.project.get_mut(), row, CHANNEL).ok_or("Channel container not found")?;
-        *bytes = encode_wired(&list, wiring.audio.as_deref(), ids.as_deref());
+        *bytes = encode_with_wiring(&list, &wiring);
     }
+    Ok(())
+}
+
+fn serial_without_note_processors(s: &crate::session::Session, row: u16, list: &[Member]) -> Vec<AudioRoute> {
+    chain::serial_audio_routes(list.iter().filter(|m| !is_note_only(s, row, m.id)).map(|m| m.id))
+}
+
+/// The saved connections between members' MIDI note ports.
+pub fn note_routes(s: &crate::session::Session, row: u16) -> Vec<NoteRoute> {
+    state_in(&s.project, row, CHANNEL).filter(|b| has_note_routes(b))
+        .and_then(decode_routed).map(|(_, w)| w.note_routes).unwrap_or_default()
+}
+
+pub fn set_note_route(s: &mut crate::session::Session, row: u16, route: NoteRoute, connected: bool) -> Result<(), String> {
+    let bytes = state_in(&s.project, row, CHANNEL).ok_or("Channel container not found")?;
+    let (list, mut wiring) = decode_routed(bytes).ok_or("Unable to read this container")?;
+    match (wiring.note_routes.iter().position(|r| *r == route), connected) {
+        (None, true) => {
+            if !sends_notes(s, row, route.from) {
+                return Err("This member has no available note output".into());
+            }
+            if wiring.audio.is_none() {
+                wiring.audio = Some(serial_without_note_processors(s, row, &list));
+            }
+            wiring.note_routes.push(route);
+        }
+        (Some(index), false) => { wiring.note_routes.remove(index); }
+        _ => return Ok(()),
+    }
+    validate_wiring(&list, &wiring)?;
+    let bytes = state_in_mut(s.project.get_mut(), row, CHANNEL).ok_or("Channel container not found")?;
+    *bytes = encode_with_wiring(&list, &wiring);
     Ok(())
 }
 
@@ -149,6 +196,133 @@ pub fn item_target(s: &crate::session::Session, t: u16, k: u8, item: u16) -> Opt
         return Some(target::channel_param(s.project.channels.get(usize::from(t))?.index, item));
     }
     Some(target::slot_param(t, k, item))
+}
+
+/// The editable controls saved with this patch.
+pub fn macros(s: &crate::session::Session, t: u16, k: u8) -> Vec<MacroControl> {
+    state_in(&s.project, t, k).filter(|b| has_macros(b))
+        .and_then(decode_routed).map(|(_, w)| w.macros).unwrap_or_default()
+}
+
+/// The value while a macro is playing, when the live chain can be read without holding up audio.
+pub fn live_macro_value(s: &crate::session::Session, t: u16, k: u8, id: u8) -> Option<f32> {
+    let live = s.plugins.containers.get(&place_key(t, k))?;
+    live.fx.try_lock().ok()?.macro_level(id)
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum MacroEdit {
+    Add { name: String },
+    Delete { id: u8 },
+    Rename { id: u8, name: String },
+    Set { id: u8, value: f32 },
+    Connect { id: u8, member: u32, item: u16, low: f32, high: f32 },
+    SetRange { id: u8, member: u32, item: u16, low: f32, high: f32 },
+    Disconnect { id: u8, member: u32, item: u16 },
+}
+
+impl MacroEdit {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Add { .. } => "Add container macro",
+            Self::Delete { .. } => "Delete container macro",
+            Self::Rename { .. } => "Rename container macro",
+            Self::Set { .. } => "Turn container macro",
+            Self::Connect { .. } => "Connect container macro",
+            Self::SetRange { .. } => "Set container macro range",
+            Self::Disconnect { .. } => "Disconnect container macro",
+        }
+    }
+}
+
+pub fn edit_macros(s: &mut crate::session::Session, t: u16, k: u8, edit: MacroEdit) -> Result<Option<u8>, String> {
+    let b = state_in(&s.project, t, k).ok_or("Container not found")?;
+    let (list, mut wiring) = if b.is_empty() && k == CHANNEL {
+        (Vec::new(), Wiring::default())
+    } else {
+        decode_routed(b).ok_or("Unable to read this container")?
+    };
+    let before = wiring.macros.clone();
+    let mut added = None;
+    let mut removed = None;
+    let find = |macros: &[MacroControl], id: u8| {
+        macros.iter().position(|m| m.id == id).ok_or("Container macro not found")
+    };
+    match edit {
+        MacroEdit::Add { name } => {
+            let id = (0..MACRO_COUNT as u8).find(|&id| {
+                !wiring.macros.iter().any(|m| m.id == id)
+                    && item_target(s, t, k, u16::from(id)).is_none_or(|tg| !driven(s, tg))
+            }).ok_or("The container has no free macro controls")?;
+            wiring.macros.push(MacroControl { id, name: name.trim().to_owned(), value: 0.0, links: Vec::new() });
+            added = Some(id);
+        }
+        MacroEdit::Delete { id } => {
+            let i = find(&wiring.macros, id)?;
+            wiring.macros.remove(i);
+            removed = item_target(s, t, k, u16::from(id));
+        }
+        MacroEdit::Rename { id, name } => {
+            let i = find(&wiring.macros, id)?;
+            wiring.macros[i].name = name.trim().to_owned();
+        }
+        MacroEdit::Set { id, value } => {
+            let i = find(&wiring.macros, id)?;
+            wiring.macros[i].value = value;
+        }
+        MacroEdit::Connect { id, member, item, low, high } => {
+            let i = find(&wiring.macros, id)?;
+            let links = &mut wiring.macros[i].links;
+            if let Some(link) = links.iter_mut().find(|l| (l.member, l.item) == (member, item)) {
+                link.low = low;
+                link.high = high;
+            } else {
+                let m = list.iter().find(|m| m.id == member).ok_or("Container member not found")?;
+                let restore = match item {
+                    MEMBER_WET => m.wet,
+                    MEMBER_DRY => m.dry,
+                    i => {
+                        let key = member_key(s, place_key(t, k), member).ok_or("Load the member before connecting a parameter")?;
+                        let p = s.plugins.hosted.get(&key).and_then(|h| h.plugin.lock().ok()).ok_or("The member is unavailable")?;
+                        let info = p.param_info(usize::from(i)).filter(|p| p.automatable && !p.read_only && !p.hidden)
+                            .ok_or("Choose an automatable member parameter")?;
+                        p.param_value(info.id).ok_or("The member parameter has no value")? as f32
+                    }
+                };
+                links.push(MacroLink { member, item, low, high, restore });
+            }
+        }
+        MacroEdit::SetRange { id, member, item, low, high } => {
+            let i = find(&wiring.macros, id)?;
+            let link = wiring.macros[i].links.iter_mut().find(|l| (l.member, l.item) == (member, item))
+                .ok_or("The macro connection is gone")?;
+            link.low = low;
+            link.high = high;
+        }
+        MacroEdit::Disconnect { id, member, item } => {
+            let i = find(&wiring.macros, id)?;
+            wiring.macros[i].links.retain(|l| (l.member, l.item) != (member, item));
+        }
+    }
+    chain::validate_macros(&list.iter().map(|m| m.id).collect::<Vec<_>>(), &wiring.macros)?;
+    if before != wiring.macros {
+        let project = s.project.get_mut();
+        let b = state_in_mut(project, t, k).ok_or("Container not found")?;
+        *b = encode_with_wiring(&list, &wiring);
+        if let Some(removed) = removed {
+            let keeps = |id| !target::same(id, removed);
+            for clip in &mut project.automations {
+                clip.targets.retain(|&id| keeps(id));
+            }
+            for pattern in &mut project.patterns {
+                pattern.controls.retain(|point| keeps(point.kind));
+            }
+            project.controller_links.retain(|link| keeps(link.target()));
+            project.init_controls.retain(|init| keeps(init.target));
+        }
+    }
+    Ok(added)
 }
 
 /// The container at place (`t`, `k`) and the item an automation target on its slot's or channel's parameters names.
@@ -323,6 +497,11 @@ pub fn wrap_slot_in(s: &mut crate::session::Session, t: u16, slot: u8, all: bool
     for k in slots {
         let (mix, on) = (track.slot_mix[usize::from(k)], track.slot_on[usize::from(k)]);
         if let Some(inner) = members(s, t, k) {
+            if state_in(&s.project, t, k).is_some_and(|state|
+                has_audio_routes(state) || has_note_inputs(state) || has_macros(state) || has_note_routes(state))
+            {
+                return Err("Wrap all requires a serial chain without custom Container routing or macros".into());
+            }
             let first = list.len() as u32 + 1;
             moves.push(Move { from: (t, k), ids: Ids::Members(inner.iter().zip(first..).map(|(m, new)| (m.id, new)).collect()) });
             list.extend(inner);

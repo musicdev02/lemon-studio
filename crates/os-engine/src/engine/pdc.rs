@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 
 use os_model::target::Target;
 
-use super::{lock_busy, Engine, Fx};
+use super::{lock_busy, Engine, Fx, OutputJump, SongJump};
 
 /// A plain delay line of whole stereo frames, empty at the start; one of length 0 is none (spec: "Pads").
 #[derive(Debug, Default, Clone)]
@@ -194,6 +194,7 @@ pub(super) struct Pdc {
     /// Frames of the stream rendered in this pass, and where the ticks still to be heard were in the song.
     stream: u64,
     marks: VecDeque<Mark>,
+    jumps: VecDeque<(u64, SongJump)>,
     /// Automation values waiting for late audio: the tick they take effect on, the target, the value.
     pub waiting: Vec<(u64, Target, i64)>,
     /// Split mixer tracks: per track, frames of its output still to skip; frames handed out, and handed over with
@@ -250,6 +251,7 @@ impl Pdc {
         }
         self.waiting.clear();
         self.marks.clear();
+        self.jumps.clear();
         (self.first, self.fresh, self.due, self.follows) = (true, true, false, false);
         (self.lag, self.head, self.flush, self.stream) = (0, 0, None, 0);
     }
@@ -267,6 +269,7 @@ impl Pdc {
         }
         (self.lag, self.head, self.flush, self.stream, self.drain) = (old.lag, old.head, old.flush, old.stream, old.drain);
         self.marks = std::mem::take(&mut old.marks);
+        self.jumps = std::mem::take(&mut old.jumps);
         (self.handed, self.taken) = (old.handed, old.taken);
         (self.first, self.fresh) = (true, false);
     }
@@ -487,7 +490,7 @@ impl Engine {
     /// Hands the tick just rendered into `self.out` out: the head of the stream is skipped, after the song's end only
     /// what is left of the skipped frames follows (`flushing`), and the position handed out with it is where the song
     /// was when what is heard first was made: `lag` frames earlier in the stream (spec: "Lemon Studio").
-    pub(super) fn hand_out(&mut self, tick: u64, frame: u64, held: bool, flushing: bool) {
+    pub(super) fn hand_out(&mut self, tick: u64, frame: u64, held: bool, flushing: bool, jump: Option<SongJump>) {
         let w = self.width();
         let n = (self.out.len() / w) as u64;
         let at = self.pdc.stream;
@@ -503,7 +506,17 @@ impl Engine {
             self.out.truncate(w * keep as usize);
             *f -= keep;
         }
-        self.pdc.handed += (self.out.len() / w) as u64;
+        let frames = (self.out.len() / w) as u64;
+        self.out_jumps.clear();
+        if let Some(jump) = jump {
+            self.pdc.jumps.push_back((at + self.pdc.lag, jump));
+        }
+        let first = at + skip;
+        while let Some(&(frame, jump)) = self.pdc.jumps.front().filter(|(frame, _)| *frame < first + frames) {
+            self.pdc.jumps.pop_front();
+            self.out_jumps.push(OutputJump { offset: frame.saturating_sub(first), jump });
+        }
+        self.pdc.handed += frames;
         // A live engine plays on while a sound is still on its way through the pads.
         if !self.voices.is_empty() || self.inst_tail > 0 || self.tap_clicks.sounding() {
             self.pdc.drain = self.pdc.reach;
@@ -532,6 +545,27 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tagged_song_jump_leaves_on_the_delayed_output_frame() {
+        let mut engine = Engine::new(&os_model::Project::default(), &mut crate::SampleLibrary::default(), 48_000, crate::PlayMode::Song);
+        engine.pdc.lag = 5;
+        engine.pdc.head = 5;
+        engine.out = vec![0.0; 8];
+        engine.hand_out(9, 0, false, false, None);
+        assert!(engine.out_jumps.is_empty());
+        engine.out = vec![0.0; 8];
+        let jump = SongJump { id: 7, from: 10, to: 20 };
+        engine.hand_out(20, 4, false, false, Some(jump));
+        assert!(engine.out_jumps.is_empty(), "the buffered audio before the jump is still playing");
+        engine.out = vec![0.0; 8];
+        engine.hand_out(21, 8, false, false, None);
+        let [mark] = engine.out_jumps.as_slice() else { panic!("expected one audible jump") };
+        assert_eq!((mark.offset, mark.jump.id, mark.jump.from, mark.jump.to), (1, 7, 10, 20));
+        engine.out = vec![0.0; 8];
+        engine.hand_out(22, 12, false, false, None);
+        assert!(engine.out_jumps.is_empty());
+    }
 
     #[test]
     fn milliseconds_take_the_single_nearest_to_a_thousandth() {
@@ -1013,6 +1047,53 @@ mod tests {
                 assert_eq!(e.tracks[2].routes[0].pad.len(), delay);
                 render(&mut e, following_silence);
             }
+        }
+    }
+
+    #[test]
+    fn a_silent_effect_processes_one_requested_block_when_its_lock_is_available() {
+        #[derive(Default)]
+        struct Effect {
+            requested: bool,
+            calls: usize,
+        }
+        impl crate::HostedEffect for Effect {
+            fn process_requested_fx(&self) -> bool { self.requested }
+            fn process_fx(&mut self, _: u32, _: &mut [f32], _: &mut [f32]) {
+                self.requested = false;
+                self.calls += 1;
+            }
+        }
+        let mut p = project(&[1], 2);
+        p.mixer[1].slot_cpu[0].smart_disable = true;
+        p.patterns[0].notes[0].position = 900;
+        for offline in [false, true] {
+            let effect = Arc::new(Mutex::new(Effect::default()));
+            let mut e = engine(&p, Vec::new(), false);
+            e.set_effect(1, 0, effect.clone());
+            let render = |e: &mut Engine, ticks| {
+                if offline {
+                    e.render_ticks(ticks, &mut Vec::new());
+                } else {
+                    for _ in 0..ticks {
+                        e.next_tick().unwrap();
+                    }
+                }
+            };
+            render(&mut e, 810);
+            assert!(e.slot_bypassed(1, 0));
+            let mut held = effect.lock().unwrap();
+            let before = held.calls;
+            held.requested = true;
+            render(&mut e, 1);
+            assert!(e.slot_bypassed(1, 0));
+            assert_eq!(held.calls, before);
+            drop(held);
+            render(&mut e, 1);
+            assert!(!e.slot_bypassed(1, 0));
+            render(&mut e, 4);
+            assert!(e.slot_bypassed(1, 0));
+            assert_eq!(effect.lock().unwrap().calls, before + 1);
         }
     }
 }

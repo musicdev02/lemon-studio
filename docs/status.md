@@ -59,8 +59,12 @@ limits. Disabled controls show their availability in the hint panel. [Project ro
   key and velocity before publishing the bank. Both workflows open the bank in a new Lemon SoundFont Player channel
   in one Undo step.
 - Edit a Lemon-authored SoundFont bank from the rack. Set the exact boundaries of a sustain loop or organize matching
-  zones into independent cycle groups. Lemon plays each group in list order. Standard SoundFont players can choose
-  the fixed takes as alternate programs.
+  zones into independent cycle groups. Set per-zone attenuation, pan and tuning. Lemon plays each group in list
+  order. Standard SoundFont players can choose the fixed takes as alternate programs. Opening a bank and previewing
+  its zones run in the background. Cancelling an export keeps the mapping available for another attempt.
+- **Split children** assigns Layer children successive keys beginning at the split start key. Each child plays at its
+  original pitch on the assigned key. **Reset children** restores the normal root and keyboard range. Both operations
+  are saved with the project and each takes one Undo step.
 - Select unused channels and Purge unused audio clips (TOOLS menu and the rack's menu; purge asks first)
 - Deleting channels or a pattern asks first, unless the box's Remember my choice was ticked or the question
   is turned off in General settings ▸ Hints and warnings ▸ Manage messages
@@ -87,19 +91,27 @@ limits. Disabled controls show their availability in the hint panel. [Project ro
   arpeggiate, flam, claw machine (trash, stretch, time distribution), flip, scale levels, limit (key / scale, range,
   transpose), LFO (sine, triangle or square into any event lane, Start to End ramps, a channel lane's control points)
   and randomize (a new melody from a key or scale, or random levels, each with its own seed)
-- Vertical zoom and ghost channels; a double right-click on a ghost note opens its channel. Notes of one key that lie
-  over each other show a stack of edges above the top one (Lemon Studio's own)
+- Vertical zoom and ghost channels. Options ▸ Editable ghost notes (Ctrl+Alt+V) lets Draw move or resize a visible
+  ghost note on its channel in the current pattern. Double right-click opens the ghost note's channel. Stacked
+  notes show edges above the top one.
+- Slice uses the drawn cut line and previews the notes it crosses. Glue joins touching notes and preserves
+  overlapping voices.
 - Resizable event panel: drag the splitter, double-click it to hide or show the panel (remembered)
 - Pattern time markers, saved with the project
 - Step edit (toolbar, OPTIONS menu, Ctrl+E): with the transport stopped, typing-keyboard and MIDI notes are
   written at the song position a chord at a time, one main-snap step long, and the position moves on a step; in
-  SONG mode they go where the current pattern plays at the song position
+  SONG mode they go where the current pattern plays at the song position. Keypad `/` steps back. Keypad `*` skips
+  a step or extends the held chord by one step. A sustain-pedal press performs the same advance while Step edit
+  is active and the transport is stopped.
 
 ## ✅ Song arrangement
 
 - Audio clip properties set pitch, pan and reverse. Fade and gain values can be typed from the clip menu.
   Reverse mirrors the source window for trimmed samples with compatible processing. Track height can be set per row.
 - Chop follows the grid. Merge joins compatible adjacent clips. Make unique copies an automation clip and its curve.
+- **Slice and insert space** (Ctrl+Alt+Insert) splits clips that cross the time selection start and moves their
+  right sections and later material. Recorded clips keep their measured source positions. Ctrl+Insert moves later
+  material and keeps crossing clips whole.
 - Consolidate renders the full source clips that intersect the selection, including hosted instruments and inserts.
   It mutes the originals after reading back the WAV. The new clip passes through the live master processing.
   Export all arranger tracks writes individual WAVs with matching start and end positions through the hosted mix graph.
@@ -231,6 +243,10 @@ limits. Disabled controls show their availability in the hint panel. [Project ro
   saved with the container. **Audio routing** opens a stereo graph where cables connect member outputs to inputs.
   Parallel paths mix at each destination with aligned latency. Right-click a destination to adjust cable gain or
   disconnect a cable. The graph is saved in `.lemon` and each change has an Undo step.
+- In a Container's **Macros** panel, one named knob can control several member parameters. Choose **Connect to**
+  and pick each destination. Edit the percentages at the two ends of the knob's travel to narrow or reverse the
+  range. Macros can drive member wet and dry levels, record pattern events, or follow automation clips. Native
+  projects keep the controls and their connections. Removing a connection restores its previous value.
 - Imported Patcher slots open as containers when their linked effects form a serial chain or a supported
   single-bus stereo graph. Patches with sidechains, event links or multiple audio buses retain their original state.
 - Instrument containers: the channel rack menu's Wrap in container (the original's Patcherize) moves a plugin
@@ -241,9 +257,11 @@ limits. Disabled controls show their availability in the hint panel. [Project ro
   both. Members are automated, linked, typed in and undone as a slot container's are, named by the channel, listed in
   the browser's Generators after their channel, and saved in Lemon projects. Wrapping moves the instrument's clips
   and links onto its member. **Note inputs** chooses which instrument members receive new channel notes. A held note
-  can still be released after its input is disconnected in the panel.
+  can still be released after its input is disconnected in the panel. Use **Note out** on a CLAP or VST3 member
+  that produces notes to send them to other instrument members. The destination receives their channel, velocity
+  and sample timing. Disconnecting a cable releases its held notes. Both routing types are saved with the patch.
 - Save a complete Container as a preset and insert it into a fresh rack channel or empty mixer slot. Its member
-  settings, stereo routes and note inputs travel with the patch.
+  settings, stereo and note routes, and macros travel with the patch.
 
 ## ✅ Plugin hosting
 
@@ -467,8 +485,13 @@ and Touch controller. Kept with the program's settings, not the project. Which w
   with the knob's value there (one undo step). Mixer and toolbar knobs have a shorter menu without them
 - Edit clip destinations in the clip's panel. Start with a control's menu or create a free clip from ADD and assign
   one or more targets. Internal controller links to Peak and Formula outputs can be edited and persist in native saves.
+- Automation point entry accepts normalized values and percentages, BPM for tempo, and cents or semitones for
+  compatible pitch destinations. Right-click a tension handle to reset the segment. Ctrl+drag adjusts it more finely.
+  Internal controller links also support editable mapping formulas and smoothing.
 - **Control Surface** hosts named faders, knobs, latching or momentary switches, and X/Y pads with two separately
-  linkable outputs. A layout supports up to 32 output IDs.
+  linkable outputs. A layout supports up to 32 controls. Link clips, events, MIDI or internal controllers to the
+  inputs. The open surface shows both axes and other controls at their audible positions during song and pattern
+  playback. Stopping displays the saved positions.
   Save and apply reusable layout presets from the editor or mixer slot. A preset keeps the output IDs of unique
   controls with matching names and types. Undo restores the previous controls and their routes together.
 - Single-control **MIDI Learn** pins a device input to a control in the project. **Override global mapping** stores

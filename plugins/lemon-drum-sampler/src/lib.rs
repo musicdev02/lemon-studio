@@ -109,17 +109,20 @@ impl Shared {
         self.rebuild(params);
     }
 
-    /// Puts sample file `path` on pad `i` (the editor's load, a file dropped on a pad).
-    pub fn load(&self, params: &DrumParams, i: usize, path: &str) -> Result<(), String> {
-        os_engine::sample::load_shared(Path::new(path)).map_err(|e| format!("{path}: {e}"))?;
-        if let Ok(mut c) = self.cache.lock() {
-            c.remove(path);
-        }
+    /// Loads a selected layer, or adds a new one. An unreadable file does not edit the pad.
+    pub fn load(&self, params: &DrumParams, pad: usize, layer: usize, path: &str) -> Result<(), String> {
         let mut st = params.state();
-        st.set_sample(i, path);
+        if !st.load_layer(pad, layer, path) {
+            return Err("This pad cannot add or replace that sample layer".into());
+        }
+        let sample = os_engine::sample::load_shared(Path::new(path)).map_err(|e| format!("{path}: {e}"))?;
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.insert(path.to_owned(), Some(sample));
+        }
         self.set_state(params, &st);
         Ok(())
     }
+
 }
 
 pub struct LemonDrumSampler {
@@ -211,11 +214,9 @@ impl Plugin for LemonDrumSampler {
         }
         if let Ok(mut q) = self.shared.previews.try_lock() {
             for (key, vel) in q.drain(..) {
-                self.engine.note_on(key, vel, None);
+                self.engine.preview(key, vel);
             }
         }
-        // The editor's previews end unreported.
-        self.engine.take_ended();
         let len = buffer.samples();
         let out = buffer.as_slice();
         for ch in out.iter_mut() {
@@ -238,9 +239,10 @@ impl Plugin for LemonDrumSampler {
                 at = t;
             }
             match ev {
-                NoteEvent::NoteOn { note, velocity, voice_id, .. } => self.engine.note_on(note, velocity, voice_id),
-                NoteEvent::NoteOff { note, voice_id, .. } => self.engine.note_off(note, voice_id),
-                NoteEvent::Choke { .. } | NoteEvent::MidiCC { cc: 120 | 123, .. } => self.engine.all_off(),
+                NoteEvent::NoteOn { channel, note, velocity, voice_id, .. } => self.engine.note_on(channel, note, velocity, voice_id),
+                NoteEvent::NoteOff { channel, note, voice_id, .. } => self.engine.note_off(channel, note, voice_id),
+                NoteEvent::Choke { channel, note, voice_id, .. } => self.engine.choke(channel, note, voice_id),
+                NoteEvent::MidiCC { cc: 120 | 123, .. } => self.engine.all_off(),
                 _ => {}
             }
             ended.extend(self.engine.take_ended());
@@ -251,8 +253,8 @@ impl Plugin for LemonDrumSampler {
         ended.extend(self.engine.take_ended());
         // Voice ends go back to the host, at the end of the block (spec: audio/voices.md §4).
         let last = (len as u32).saturating_sub(1);
-        for (note, voice_id) in ended {
-            ctx.send_event(NoteEvent::VoiceTerminated { timing: last, voice_id, channel: 0, note });
+        for (channel, note, voice_id) in ended {
+            ctx.send_event(NoteEvent::VoiceTerminated { timing: last, voice_id, channel, note });
         }
         if self.engine.has_voices() { ProcessStatus::KeepAlive } else { ProcessStatus::Normal }
     }
@@ -319,7 +321,7 @@ pub(crate) mod tests {
         let p = wav("kick", 0.5);
         let params = DrumParams::default();
         let sh = Shared::default();
-        sh.load(&params, 1, &p.to_string_lossy()).unwrap();
+        sh.load(&params, 1, 0, &p.to_string_lossy()).unwrap();
         let st = params.state();
         assert_eq!(st.pad(1).unwrap().layers[0].path, p.to_string_lossy());
         assert!(sh.loaded(1, 0));
@@ -328,11 +330,11 @@ pub(crate) mod tests {
         assert!(kit.pads_on(37).is_empty());
         let mut e = dsp::Engine::new(44100.0);
         e.set_kit(Some(kit));
-        e.note_on(36, 100.0 / 127.0, None);
+        e.note_on(0, 36, 100.0 / 127.0, None);
         let (mut l, mut r) = (vec![0.0; 256], vec![0.0; 256]);
         e.render(&mut l, &mut r);
         assert!(l.iter().any(|v| v.abs() > 0.2));
-        assert!(sh.load(&params, 2, "Z:\\nowhere.wav").is_err());
+        assert!(sh.load(&params, 2, 0, "Z:\\nowhere.wav").is_err());
         let _ = std::fs::remove_file(p);
     }
 

@@ -16,6 +16,28 @@ use std::sync::{Arc, Mutex};
 /// an audio clip's voice its gain every this many frames of a tick, each time the gain due this many frames later.
 pub const VOICE_GAIN_FRAMES: u32 = 32;
 
+/// A note emitted by a plugin after processing a block, with a frame offset and normalized velocity.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct NoteOutput {
+    pub offset: u32,
+    pub key: u8,
+    pub channel: u8,
+    pub velocity: f32,
+    pub on: bool,
+    pub port: u32,
+    /// A plugin's own note ID. MIDI 1 note messages only identify a key and channel.
+    pub voice: Option<i32>,
+}
+
+impl NoteOutput {
+    pub fn releases(&self, start: &NoteOutput) -> bool {
+        self.port == start.port && match self.voice {
+            Some(voice) => start.voice == Some(voice),
+            None => (self.channel, self.key) == (start.channel, start.key),
+        }
+    }
+}
+
 /// A note-driven stereo generator.
 pub trait Instrument: Send {
     /// Starts a note `offset` frames into the next `process` call. Velocity 0..=1 (FL velocity / 128).
@@ -148,6 +170,10 @@ pub trait Instrument: Send {
         extra.fill(0.0);
         self.process(rate, left, right);
     }
+    /// A processor with note output and no audio ports. Valid after activation.
+    fn note_only(&self) -> bool {
+        false
+    }
     /// True while the instrument still has sound to deliver (ringing voices, a long sample): the engine keeps
     /// processing it instead of stopping after its idle tail. Valid after `process`.
     fn active(&self) -> bool {
@@ -216,6 +242,15 @@ pub trait Instrument: Send {
     /// frames into the next `process` call (spec: ui/midi-settings.md §4). Default: ignored.
     fn midi(&mut self, offset: u32, bytes: [u8; 3]) {
         let _ = (offset, bytes);
+    }
+    /// Prepare the output collector on the control thread. Returns whether this instrument has note outputs.
+    fn capture_note_output(&mut self, _enabled: bool) -> bool {
+        false
+    }
+    /// Append this block's generated notes, keeping the plugin's allocation for the next block.
+    /// False means the source has stopped supplying events.
+    fn drain_note_output(&mut self, _events: &mut Vec<NoteOutput>) -> bool {
+        false
     }
     /// The delay the instrument puts its output out late by, in samples, as it reports it (a hosted plugin's latency).
     /// The engine reads it right after `process` and delays the channel's other paths to match (spec:
@@ -453,6 +488,10 @@ pub type EffectInput<'a> = (&'a [f32], &'a [f32]);
 /// sound through unchanged).
 // spec: ui/mixer.md §7 (effect slots)
 pub trait HostedEffect: Send {
+    /// Whether a silent slot owes the host a processing block. This check must never wait or call plug-in code.
+    fn process_requested_fx(&self) -> bool {
+        false
+    }
     /// Processes `left.len()` frames at `rate` in place.
     fn process_fx(&mut self, rate: u32, left: &mut [f32], right: &mut [f32]);
     /// `process_fx` with the slot's sidechain input `key` (left, right; as long as `left`) for the plugin's first

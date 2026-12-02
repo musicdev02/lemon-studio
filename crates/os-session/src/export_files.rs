@@ -115,6 +115,14 @@ impl Batch {
         self.created_dir = None;
         Ok(self.outputs.iter().map(|output| output.name.clone()).collect())
     }
+
+    /// A worker already staged and synced this WAV in the batch's temporary directory.
+    fn adopt(&mut self, source: &Path, target: PathBuf) -> io::Result<()> {
+        let identity = file_identity(source)?;
+        let staged = TempPath::try_from_path(source)?;
+        self.outputs.push(Output { name: target.clone(), target, staged: Some(staged), identity, previous: None });
+        Ok(())
+    }
 }
 
 impl Drop for Batch {
@@ -173,6 +181,66 @@ fn keep_previous(path: TempPath, reason: &str) -> String {
             format!("{reason}. Previous output kept at {}", backup.display())
         }
     }
+}
+
+/// Playlist tracks each have their own render worker request. Keep their output together until the last worker ends.
+#[derive(Debug)]
+pub struct PlaylistStems {
+    root: PathBuf,
+    name: String,
+    staging: tempfile::TempDir,
+    files: Vec<PathBuf>,
+}
+
+impl PlaylistStems {
+    pub fn new(root: &Path, name: &str) -> io::Result<Self> {
+        fs::create_dir_all(root)?;
+        let staging = tempfile::Builder::new().prefix(".lemon-tracks.").tempdir_in(root)?;
+        Ok(Self { root: root.to_owned(), name: name.to_owned(), staging, files: Vec::new() })
+    }
+
+    pub fn staging_dir(&self) -> &Path {
+        self.staging.path()
+    }
+
+    pub fn track_done(&mut self, files: Vec<PathBuf>) -> Result<(), &'static str> {
+        let [file]: [PathBuf; 1] = files.try_into().map_err(|_| "The track did not produce one WAV")?;
+        if file.parent() != Some(self.staging_dir()) {
+            return Err("The track was rendered outside the staging folder");
+        }
+        self.files.push(file);
+        Ok(())
+    }
+
+    pub fn publish(self) -> Result<(usize, PathBuf), String> {
+        if self.files.is_empty() {
+            return Err("No playlist tracks were rendered".into());
+        }
+        let dir = reserve_stem_dir(&self.root, &self.name).map_err(|e| e.to_string())?;
+        let mut batch = Batch::default();
+        batch.created_dir = Some(dir.clone());
+        for source in &self.files {
+            let name = source.file_name().ok_or("The rendered track has no filename")?;
+            batch.adopt(source, dir.join(name)).map_err(|e| format!("{}: {e}", source.display()))?;
+        }
+        let count = batch.publish()?.len();
+        Ok((count, dir))
+    }
+}
+
+fn reserve_stem_dir(root: &Path, stem: &str) -> io::Result<PathBuf> {
+    use crate::pattern_render::{FILE_NAME_BYTES, filename_prefix};
+    for n in 1.. {
+        let suffix = if n == 1 { " tracks".into() } else { format!(" tracks #{n}") };
+        let prefix = filename_prefix(stem, FILE_NAME_BYTES - suffix.len());
+        let dir = root.join(format!("{prefix}{suffix}"));
+        match fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::other("No available track export folder"))
 }
 
 #[cfg(test)]

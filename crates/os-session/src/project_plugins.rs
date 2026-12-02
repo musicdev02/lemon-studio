@@ -820,6 +820,107 @@ mod tests {
         r.name = "Something else".into();
         assert_eq!(find(&list, &r), None);
     }
+
+    #[test]
+    #[ignore = "requires an installed Lemon Sampler CLAP module"]
+    fn installed_sampler_plays_recorded_root_note_and_automation_clip_after_reopen() {
+        use crate::control::{Command, command::{ControlIn, PointIn}, run_in, settle_in};
+        use crate::plugins::Available;
+        use crate::{project_io, session::Session, settings_file::SettingsStore, transport::Transport};
+        use os_engine::{Engine, PlayMode, SampleLibrary};
+        use os_model::{Note, target};
+
+        const RATE: u32 = 44_100;
+        let path = std::path::PathBuf::from(std::env::var_os("OS_SAMPLER_AUTOMATION_FIXTURE").expect("set OS_SAMPLER_AUTOMATION_FIXTURE to Lemon Sampler.clap"));
+        let lib = crate::plugins::load_file(&path, os_host::Format::Clap).unwrap();
+        let desc = lib.plugins().iter().find(|d| d.is_instrument()).unwrap().clone();
+        let make_session = |project| {
+            let mut ses = Session::new(project, Transport::new(None), SettingsStore::memory());
+            ses.plugins.available = vec![Available { lib: lib.clone(), desc: desc.clone() }];
+            ses.plugins.set_rate(RATE);
+            ses
+        };
+        let dir = std::env::temp_dir().join(format!("lemon-sampler-automation-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sample = dir.join("Tone.wav");
+        let wave: Vec<_> = (0..RATE * 2 / 5).flat_map(|n| {
+            let v = (std::f64::consts::TAU * 440.0 * f64::from(n) / f64::from(RATE)).sin() as f32 * 0.2;
+            [v, v]
+        }).collect();
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&sample).unwrap(), RATE, &wave).unwrap();
+        let mut project = crate::projects::test_project();
+        project.tempo = Some(120.0);
+        project.channels.truncate(1);
+        let channel = &mut project.channels[0];
+        channel.sample_path = Some(sample.to_string_lossy().into_owned());
+        let state = crate::plugins::sampler_state(&SettingsStore::memory(), channel);
+        channel.kind = ChannelKind::Plugin;
+        channel.plugin = Some(WRAPPER.into());
+        channel.plugin_state = Some(wrapper::encode(None, &plugin_ref(&desc, state)));
+        channel.sample_path = None;
+        project.patterns[0].notes = [0, 96, 192].into_iter().map(|tick| Note { length: 60, ..Note::step(0, tick) }).collect();
+        let mut ses = make_session(project);
+        settle_in(&mut ses);
+        sync_wrapped(&mut ses);
+        let (index, info) = {
+            let plugin = ses.plugins.hosted[&0].plugin.lock().unwrap();
+            (0..plugin.param_count()).find_map(|k| Some((k, plugin.param_info(k).filter(|p| p.name == "Root note")?))).unwrap()
+        };
+        assert_eq!((info.min, info.max), (0.0, 131.0));
+        let target = target::channel_param(0, index as u16);
+        let pattern = ses.project.patterns[0].id.0;
+        let point = ControlIn { position: 72, value: 48, channel: None, param: None, kind: Some(target), id: None };
+        let level = 72.0 / info.max;
+        let points = [0.0, 1.0].into_iter().map(|beat| PointIn {
+            beat, value: level, tension: None, mode: None, flag: None, id: None,
+        }).collect();
+        let (added, _) = run_in(&mut ses, vec![
+            Command::SetControls { pattern, controls: vec![point] },
+            Command::AddChannel { name: Some("Root note".into()), plugin: None, sample: None, track: None,
+                kind: Some("automation".into()), color: None, target: Some(target), points, children: Vec::new() },
+        ]).unwrap();
+        let automation = added[1]["channel"].as_u64().unwrap() as u32;
+        run_in(&mut ses, vec![
+            Command::AddClip { track: 1, position: 0, length: Some(288), pattern: Some(pattern), channel: None },
+            Command::AddClip { track: 2, position: 168, length: Some(96), pattern: None, channel: Some(automation) },
+        ]).unwrap();
+        let file = dir.join("Pitch.lemon");
+        let (saved, notice) = project_io::save(&mut ses, &file);
+        assert!(saved.is_ok(), "{notice}");
+        let mut opened = make_session(Project::default());
+        project_io::open_headless(&mut opened, &file).unwrap();
+        let raw = &opened.project.patterns[0].controls[0];
+        assert_eq!((raw.kind, raw.value), (target, 48));
+        assert_eq!(opened.project.automations[0].target(), Some(target));
+        sync_wrapped(&mut opened);
+        // Match WAV export so the hosted sampler waits for its restored media.
+        opened.plugins.set_offline(true);
+        let mut engine = Engine::new(&opened.project, &mut SampleLibrary::new(None), RATE, PlayMode::Song);
+        let (row, instrument) = opened.plugins.instruments().pop().unwrap();
+        engine.set_instrument(row, instrument);
+        let mut out = Vec::new();
+        engine.render_ticks(96, &mut out);
+        let actual = opened.plugins.hosted[&0].plugin.lock().unwrap().param_value(info.id).unwrap();
+        assert!((actual - 48.0 / info.max).abs() < 1e-6,
+            "normalized root after recorded point {actual}");
+        engine.render_ticks(usize::MAX, &mut out);
+        let pitch_magnitude = |beat, hz: f64| {
+            let from = beat * RATE as usize / 2 + 2000;
+            let (r, i) = out[from * 2..(from + 4096) * 2].iter().step_by(2).enumerate()
+                .fold((0.0, 0.0), |(r, i), (n, &s)| {
+                    let (a, b) = (std::f64::consts::TAU * hz * n as f64 / f64::from(RATE)).sin_cos();
+                    (r + a * f64::from(s), i + b * f64::from(s))
+                });
+            r.hypot(i)
+        };
+        for (beat, expected) in [(0, 440.0), (1, 880.0), (2, 220.0)] {
+            let measured = [220.0, 440.0, 880.0].map(|hz| (hz, pitch_magnitude(beat, hz)));
+            let wanted = pitch_magnitude(beat, expected);
+            assert!(wanted > 10.0 && measured.iter().all(|&(hz, magnitude)| hz == expected || wanted > 5.0 * magnitude),
+                "beat {beat} should play {expected} Hz, got {measured:?}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 /// Whether the native instance under `key`, just started from `file_state`, gives those bytes back as its own

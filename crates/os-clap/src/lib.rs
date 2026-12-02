@@ -54,12 +54,14 @@ mod params;
 /// A plugin a library offers (the hosting layer's descriptor, format `Clap`).
 pub use os_host::{set_waker, wake, Descriptor};
 
-/// What CLAP features say a plugin is: "instrument" makes an instrument, else "audio-effect" an insert effect.
+/// Instruments and note effects belong in the rack. Audio effects keep their mixer role.
 fn kind_of(features: &[String]) -> os_host::Kind {
     if features.iter().any(|f| f == "instrument") {
         os_host::Kind::Instrument
     } else if features.iter().any(|f| f == "audio-effect") {
         os_host::Kind::Effect
+    } else if features.iter().any(|f| f == "note-effect") {
+        os_host::Kind::Instrument
     } else {
         os_host::Kind::Other
     }
@@ -685,6 +687,8 @@ pub struct Plugin {
     /// The delay it reports, read on the UI thread after each activation and when it says it changed (the extension
     /// is main-thread only): the engine reads this copy after each block.
     latency_now: u32,
+    /// A parameter-only flush that still needs an audio block to apply DSP changes in an effect.
+    needs_effect_block: bool,
     /// The render extension (offline or realtime), if the plugin has one.
     render: *const clap_plugin_render,
     offline: bool,
@@ -821,8 +825,8 @@ enum OutEv {
     /// A controller output as MIDI (channel = output): a pitch bend's 14 bits, or the 7 bits below them as CC 63.
     Bend(u8, u16),
     Fine(u8, u8),
-    /// A note the plugin put out (CLAP note on / off, or MIDI): on, key, MIDI channel, velocity, frame in the call.
-    Note(bool, u8, u8, f32, u32),
+    /// A note the plugin put out in the CLAP or MIDI dialect.
+    Note(os_host::NoteOut),
 }
 
 /// The CC number that carries a controller output's 7 bits below its pitch bend (spec: plugins/lemon-peak-controller.md
@@ -871,21 +875,37 @@ unsafe extern "C" fn push_out(l: *const clap_output_events, e: *const clap_event
         if (*e).type_ == CLAP_EVENT_NOTE_ON || (*e).type_ == CLAP_EVENT_NOTE_OFF {
             if v.len() < MAX_OUT + MAX_ENDS {
                 let n = &*(e as *const clap_event_note);
-                let on = (*e).type_ == CLAP_EVENT_NOTE_ON;
-                v.push(OutEv::Note(on, n.key.clamp(0, 127) as u8, n.channel.clamp(0, 15) as u8, n.velocity as f32, (*e).time));
+                v.push(OutEv::Note(os_host::NoteOut {
+                    on: (*e).type_ == CLAP_EVENT_NOTE_ON,
+                    key: n.key.clamp(0, 127) as u8,
+                    channel: n.channel.clamp(0, 15) as u8,
+                    velocity: n.velocity as f32,
+                    offset: (*e).time,
+                    port: n.port_index.max(0) as u32,
+                    voice: (n.note_id >= 0).then_some(n.note_id),
+                }));
             }
             return true;
         }
         // Controller outputs (taken right after the call, as voice ends).
         if (*e).type_ == CLAP_EVENT_MIDI {
-            let d = (*(e as *const clap_event_midi)).data;
+            let midi = &*(e as *const clap_event_midi);
+            let d = midi.data;
             if v.len() < MAX_OUT + MAX_ENDS {
                 match d[0] & 0xF0 {
                     0xE0 => v.push(OutEv::Bend(d[0] & 0x0F, u16::from(d[1] & 0x7F) | u16::from(d[2] & 0x7F) << 7)),
                     0xB0 if d[1] == CONTROL_FINE_CC => v.push(OutEv::Fine(d[0] & 0x0F, d[2] & 0x7F)),
                     s @ (0x80 | 0x90) => {
                         let on = s == 0x90 && d[2] & 0x7F > 0;
-                        v.push(OutEv::Note(on, d[1] & 0x7F, d[0] & 0x0F, f32::from(d[2] & 0x7F) / 127.0, (*e).time));
+                        v.push(OutEv::Note(os_host::NoteOut {
+                            on,
+                            key: d[1] & 0x7F,
+                            channel: d[0] & 0x0F,
+                            velocity: f32::from(d[2] & 0x7F) / 127.0,
+                            offset: (*e).time,
+                            port: u32::from(midi.port_index),
+                            voice: None,
+                        }));
                     }
                     _ => {}
                 }
@@ -1097,6 +1117,7 @@ impl Plugin {
                 out_bufs: Vec::new(),
                 latency,
                 latency_now: 0,
+                needs_effect_block: false,
                 render,
                 offline: false,
                 voice_info,
@@ -1268,6 +1289,11 @@ impl Plugin {
             if let Some(f) = (*self.params).flush {
                 let _audio = (self.rate != 0).then(AudioCallback::enter);
                 f(self.plugin, &ins, &outs);
+                // A flush carries values, but never audio. A sleeping effect can need one block to apply its new DSP
+                // settings (including a latency change).
+                if self.rate != 0 && (!self.pvals.is_empty() || self.param_out[before..].iter().any(|e| matches!(e, OutEv::Value(..)))) {
+                    self.needs_effect_block = true;
+                }
             }
         }
         self.take_note_ends(before);
@@ -1297,9 +1323,9 @@ impl Plugin {
                         c.1 = Some(bits);
                     }
                 }
-                OutEv::Note(on, key, channel, velocity, offset) => {
+                OutEv::Note(note) => {
                     if self.capture && self.notes_out.len() < MAX_OUT {
-                        self.notes_out.push(os_host::NoteOut { offset, key, channel, velocity, on });
+                        self.notes_out.push(note);
                     }
                 }
                 e => {
@@ -2263,6 +2289,11 @@ impl os_host::Plugin for Plugin {
 }
 
 impl os_engine::Instrument for Plugin {
+    fn note_only(&self) -> bool {
+        self.note_outputs && self.ins == 0 && self.outs == 0
+            && self.aux_ins.iter().chain(&self.aux_outs).all(|&width| width == 0)
+    }
+
     fn active(&self) -> bool {
         self.sounding
     }
@@ -2322,6 +2353,19 @@ impl os_engine::Instrument for Plugin {
 
     fn midi(&mut self, offset: u32, bytes: [u8; 3]) {
         self.midi_queue.push((offset, bytes));
+    }
+
+    fn capture_note_output(&mut self, enabled: bool) -> bool {
+        if self.note_outputs && enabled {
+            self.notes_out.reserve(MAX_OUT);
+        }
+        os_host::Plugin::capture_notes(self, enabled && self.note_outputs);
+        self.note_outputs
+    }
+
+    fn drain_note_output(&mut self, events: &mut Vec<os_host::NoteOut>) -> bool {
+        events.append(&mut self.notes_out);
+        self.capture
     }
 
     fn note_on_from(&mut self, offset: u32, key: u8, velocity: f32, start: f32) {
@@ -2513,6 +2557,10 @@ impl Plugin {
 // spec: ui/mixer.md §7 (effect slots): a CLAP effect processes a mixer track in place. Until the UI thread has
 // activated it at the stream's rate the sound passes through unchanged.
 impl os_engine::HostedEffect for Plugin {
+    fn process_requested_fx(&self) -> bool {
+        self.needs_effect_block || self.host_data.process.load(Ordering::Acquire) || !self.param_queue.is_empty() || !self.auto.is_empty()
+    }
+
     fn process_fx(&mut self, rate: u32, left: &mut [f32], right: &mut [f32]) {
         self.effect(rate, left, right, &[], &mut []);
     }
@@ -2581,7 +2629,7 @@ impl Plugin {
         }
         // Quiet input (and a quiet sidechain) to a sleeping effect passes through as it is.
         let quiet = |s: &[f32]| s.iter().all(|v| v.abs() <= QUIET);
-        if self.asleep() && quiet(left) && quiet(right)
+        if !self.needs_effect_block && self.asleep() && quiet(left) && quiet(right)
             && aux.iter().zip(&self.aux_in_names).all(|(input, name)| name.is_none() || input.is_none_or(|(a, b)| quiet(a) && quiet(b)))
         {
             self.song = None;
@@ -2592,6 +2640,9 @@ impl Plugin {
         let song = self.song.take();
         let max = self.max_frames as usize;
         let mut at = 0;
+        if !left.is_empty() {
+            self.needs_effect_block = false;
+        }
         while at < left.len() {
             let n = (left.len() - at).min(max);
             self.chunk_song = song.map(|s| s.advanced(at as u64, rate));

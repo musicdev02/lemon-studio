@@ -49,6 +49,14 @@ pub enum Src {
 pub struct Chord {
     held: Vec<Src>,
     keys: Vec<(u16, u8)>,
+    extra_ticks: u32,
+}
+
+/// A chord released by step entry, including duration added while it was held.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub keys: Vec<(u16, u8)>,
+    pub extra_ticks: u32,
 }
 
 impl Chord {
@@ -65,16 +73,24 @@ impl Chord {
 
     /// A note went up: when it was the last one held, the chord to write, in the order pressed. A note not collected
     /// (pressed while step editing was off or playing) gives nothing.
-    pub fn up(&mut self, src: Src) -> Option<Vec<(u16, u8)>> {
+    pub fn up(&mut self, src: Src) -> Option<Entry> {
         let i = self.held.iter().position(|&h| h == src)?;
         self.held.remove(i);
-        self.held.is_empty().then(|| std::mem::take(&mut self.keys))
+        self.held.is_empty().then(|| Entry { keys: std::mem::take(&mut self.keys), extra_ticks: std::mem::take(&mut self.extra_ticks) })
+    }
+
+    pub fn is_held(&self) -> bool {
+        !self.held.is_empty()
+    }
+
+    pub fn extend(&mut self, ticks: u32) -> u32 {
+        self.extra_ticks = self.extra_ticks.saturating_add(ticks);
+        self.extra_ticks
     }
 
     /// Forgets the held notes and the chord: nothing is written.
     pub fn clear(&mut self) {
-        self.held.clear();
-        self.keys.clear();
+        *self = Self::default();
     }
 }
 

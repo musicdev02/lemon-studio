@@ -191,6 +191,10 @@ impl ControllerLink {
         self.bytes[12] & 0x02 != 0
     }
 
+    pub fn set_smoothing(&mut self, enabled: bool) {
+        self.bytes[12] = (self.bytes[12] & !0x02) | (u8::from(enabled) << 1);
+    }
+
     /// The controller's output (the first field without its flag bit).
     pub fn output(&self) -> u16 {
         u16::from_le_bytes([self.bytes[0], self.bytes[1]]) & 0x7FFF

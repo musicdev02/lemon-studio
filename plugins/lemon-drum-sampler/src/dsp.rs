@@ -179,8 +179,19 @@ pub fn layers_for(pad: &PadKit, v: i32) -> Vec<usize> {
 struct Live {
     id: i32,
     key: u8,
+    /// Editor previews do not have a MIDI channel or a host address.
+    channel: Option<u8>,
     host: Option<i32>,
     left: u32,
+}
+
+impl Live {
+    fn matches(&self, channel: u8, key: u8, host: Option<i32>) -> bool {
+        // NIH-plug exposes CLAP's wildcard (-1) as u8::MAX for channel and key.
+        self.channel.is_some_and(|n| channel == u8::MAX || n == channel)
+            && (key == u8::MAX || self.key == key)
+            && (host.is_none() || self.host == host)
+    }
 }
 
 struct PadEnvelopeVoice {
@@ -268,7 +279,7 @@ pub struct Engine {
     turn: Vec<usize>,
     live: Vec<Live>,
     next_id: i32,
-    ended: Vec<(u8, Option<i32>)>,
+    ended: Vec<(u8, u8, Option<i32>)>,
 }
 
 impl Engine {
@@ -321,26 +332,35 @@ impl Engine {
             v.active.clear();
         }
         self.live.clear();
+        self.ended.clear();
     }
 
     pub fn has_voices(&self) -> bool {
         self.voices.iter().flatten().any(|v| v.sampler.has_voices())
     }
 
-    /// Host voices that ended since the last call (key, host voice id).
-    pub fn take_ended(&mut self) -> Vec<(u8, Option<i32>)> {
+    /// Host voices that ended since the last call (channel, key, host voice id).
+    pub fn take_ended(&mut self) -> Vec<(u8, u8, Option<i32>)> {
         std::mem::take(&mut self.ended)
     }
 
-    /// A note: every pad on `key` plays; keys without a pad are silent (and their note ends at once).
-    pub fn note_on(&mut self, key: u8, velocity: f32, host: Option<i32>) {
+    /// A note starts every pad on its key. The incoming address is kept for release and choke.
+    pub fn note_on(&mut self, channel: u8, key: u8, velocity: f32, host: Option<i32>) {
+        self.start_note(Some(channel), key, velocity, host);
+    }
+
+    pub fn preview(&mut self, key: u8, velocity: f32) {
+        self.start_note(None, key, velocity, None);
+    }
+
+    fn start_note(&mut self, channel: Option<u8>, key: u8, velocity: f32, host: Option<i32>) {
         let Some(kit) = self.kit.clone() else {
-            self.ended.push((key, host));
+            self.ended.extend(channel.map(|channel| (channel, key, host)));
             return;
         };
         let pads = kit.pads_on(key);
         if pads.is_empty() {
-            self.ended.push((key, host));
+            self.ended.extend(channel.map(|channel| (channel, key, host)));
             return;
         }
         self.next_id = self.next_id.wrapping_add(1) & 0x3fff_ffff;
@@ -376,16 +396,27 @@ impl Engine {
             }
         }
         if left == 0 {
-            self.ended.push((key, host));
+            self.ended.extend(channel.map(|channel| (channel, key, host)));
         } else {
-            self.live.push(Live { id, key, host, left });
+            self.live.push(Live { id, key, channel, host, left });
         }
     }
 
-    pub fn note_off(&mut self, key: u8, host: Option<i32>) {
-        for note in self.live.iter().filter(|note| note.key == key && (host.is_none() || note.host == host)) {
+    pub fn note_off(&mut self, channel: u8, key: u8, host: Option<i32>) {
+        for note in self.live.iter().filter(|note| note.matches(channel, key, host)) {
             for layer in self.voices.iter_mut().flatten() {
                 layer.release(note.id);
+            }
+        }
+    }
+
+    /// Stop the requested host voice or matching notes across all their layers.
+    pub fn choke(&mut self, channel: u8, key: u8, host: Option<i32>) {
+        for note in self.live.iter().filter(|note| note.matches(channel, key, host)) {
+            for (voices, blocks) in self.voices.iter_mut().zip(&self.blocks) {
+                for (voice, block) in voices.iter_mut().zip(blocks) {
+                    voice.sampler.choke(Some(note.id), ROOT, block);
+                }
             }
         }
     }
@@ -425,7 +456,7 @@ impl Engine {
                         self.live[i].left -= 1;
                         if self.live[i].left == 0 {
                             let n = self.live.remove(i);
-                            self.ended.push((n.key, n.host));
+                            self.ended.extend(n.channel.map(|channel| (channel, n.key, n.host)));
                         }
                     }
                 }
@@ -460,10 +491,10 @@ mod tests {
     fn a_pads_key_plays_its_sample_and_other_keys_are_silent() {
         let mut e = Engine::new(44100.0);
         e.set_kit(Some(kit()));
-        e.note_on(60, 1.0, Some(7));
-        assert_eq!(e.take_ended(), [(60, Some(7))], "no pad on C5: the note ends at once");
+        e.note_on(0, 60, 1.0, Some(7));
+        assert_eq!(e.take_ended(), [(0, 60, Some(7))], "no pad on C5: the note ends at once");
         assert!(peak(&mut e, 512) == 0.0);
-        e.note_on(36, 100.0 / 127.0, Some(8));
+        e.note_on(0, 36, 100.0 / 127.0, Some(8));
         let p = peak(&mut e, 512);
         assert!(p > 0.3 && p < 0.7, "{p}");
         // The sample plays to its end, then the note's end is reported.
@@ -471,7 +502,32 @@ mod tests {
             peak(&mut e, 512);
         }
         assert!(!e.has_voices());
-        assert_eq!(e.take_ended(), [(36, Some(8))]);
+        assert_eq!(e.take_ended(), [(0, 36, Some(8))]);
+    }
+
+    #[test]
+    fn chokes_respect_midi_channels_and_report_only_hosted_voices() {
+        let mut e = Engine::new(44100.0);
+        e.set_kit(Some(kit()));
+        e.preview(36, 1.0);
+        e.note_on(4, 36, 1.0, Some(7));
+        e.note_on(9, 36, 1.0, Some(8));
+        assert!(peak(&mut e, 256) > 0.1);
+
+        e.choke(9, 36, Some(7)); // A matching key and ID on a different channel are insufficient.
+        peak(&mut e, 512);
+        assert!(e.take_ended().is_empty());
+        e.choke(9, 36, None);
+        peak(&mut e, 512);
+        assert_eq!(e.take_ended(), [(9, 36, Some(8))]);
+        e.choke(u8::MAX, u8::MAX, None);
+        peak(&mut e, 512);
+        assert_eq!(e.take_ended(), [(4, 36, Some(7))]);
+        assert!(peak(&mut e, 512) > 0.1, "the private preview is still playing");
+        e.all_off();
+        peak(&mut e, 512);
+        assert!(!e.has_voices());
+        assert!(e.take_ended().is_empty());
     }
 
     #[test]
@@ -481,7 +537,7 @@ mod tests {
         let make = |st: &State| Arc::new(Kit::new(st, &mut |_, _, _| Some(sample.clone())));
         let mut engine = Engine::new(44100.0);
         engine.set_kit(Some(make(&st)));
-        engine.note_on(36, 1.0, None);
+        engine.note_on(0, 36, 1.0, None);
         let untreated = peak(&mut engine, 1024);
         assert!(untreated > 0.4);
         engine.reset();
@@ -489,9 +545,9 @@ mod tests {
         let st = State::parse(&st.to_bytes()).unwrap();
         assert!(st.pad(1).unwrap().envelopes[0].as_ref().unwrap().enabled);
         engine.set_kit(Some(make(&st)));
-        engine.note_on(36, 1.0, Some(8));
+        engine.note_on(0, 36, 1.0, Some(8));
         assert!(peak(&mut engine, 1024) < untreated * 0.2);
-        engine.note_on(37, 1.0, None);
+        engine.note_on(0, 37, 1.0, None);
         assert!(peak(&mut engine, 1024) > untreated * 0.9);
     }
 
@@ -502,7 +558,7 @@ mod tests {
         let kit = Arc::new(Kit::new(&st, &mut |_, _, _| Some(tone(44100, 4410, 0.5))));
         let mut e = Engine::new(44100.0);
         e.set_kit(Some(kit));
-        e.note_on(36, 1.0, Some(7));
+        e.note_on(0, 36, 1.0, Some(7));
         let mut outputs = [[[0.0; 512]; 2]; 3];
         e.render_outputs(|port, voice, block| {
             let [l, r] = &mut outputs[port];
@@ -517,10 +573,10 @@ mod tests {
     fn velocity_picks_the_layer() {
         let mut e = Engine::new(44100.0);
         e.set_kit(Some(kit()));
-        e.note_on(37, 40.0 / 128.0, None);
+        e.note_on(0, 37, 40.0 / 128.0, None);
         let soft = peak(&mut e, 512);
         e.reset();
-        e.note_on(37, 1.0, None);
+        e.note_on(0, 37, 1.0, None);
         let hard = peak(&mut e, 512);
         assert!(soft > 0.0 && hard > 4.0 * soft, "{soft} {hard}");
         // Soft 0–63, hard 64–127: 63 is in neither (the high end is not held), 127 and 128 in the hard one.
@@ -542,15 +598,15 @@ mod tests {
         let kit = Arc::new(Kit::new(&st, &mut |_, _, _| Some(tone(44100, 44100, 0.5))));
         let mut e = Engine::new(44100.0);
         e.set_kit(Some(kit));
-        e.note_on(46, 1.0, Some(1));
-        e.note_on(36, 1.0, Some(2));
+        e.note_on(0, 46, 1.0, Some(1));
+        e.note_on(0, 36, 1.0, Some(2));
         peak(&mut e, 256);
-        e.note_on(42, 1.0, Some(3));
+        e.note_on(0, 42, 1.0, Some(3));
         for _ in 0..8 {
             peak(&mut e, 256);
         }
         // The open hat ended (cut); the kick and the closed hat play on.
-        assert_eq!(e.take_ended(), [(46, Some(1))]);
+        assert_eq!(e.take_ended(), [(0, 46, Some(1))]);
     }
 
     #[test]
@@ -567,7 +623,7 @@ mod tests {
         e.set_kit(Some(kit));
         let mut peaks = Vec::new();
         for _ in 0..3 {
-            e.note_on(36, 100.0 / 127.0, None);
+            e.note_on(0, 36, 100.0 / 127.0, None);
             peaks.push(peak(&mut e, 256));
             e.reset();
         }

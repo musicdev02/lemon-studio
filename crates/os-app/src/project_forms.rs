@@ -31,6 +31,8 @@ pub enum Form {
     #[cfg(feature = "stock-soundfont")]
     SampleMap(crate::sample_map_ui::Draft),
     #[cfg(feature = "stock-soundfont")]
+    SampleMapLoading,
+    #[cfg(feature = "stock-soundfont")]
     CaptureProgress { done: usize, total: usize },
     /// The rack's local Loop Starter draft.
     LoopStarter(crate::loop_starter_ui::Draft),
@@ -426,6 +428,8 @@ impl App {
             }
             #[cfg(feature = "stock-soundfont")]
             Form::SampleMap(mut draft) => {
+                crate::sample_map_ui::cancel_work(self);
+                draft.preparing_preview = false;
                 if draft.auditioning.take().is_some() {
                     self.state.session.transport.stop_preview();
                 }
@@ -433,6 +437,8 @@ impl App {
                     crate::sample_map_ui::choose_bank(self, draft);
                 }
             }
+            #[cfg(feature = "stock-soundfont")]
+            Form::SampleMapLoading => crate::sample_map_ui::cancel_work(self),
             #[cfg(feature = "stock-soundfont")]
             Form::CaptureProgress { .. } => crate::instrument_capture_ui::cancel(self, true),
             Form::Clip(f) => {

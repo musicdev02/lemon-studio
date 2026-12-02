@@ -1244,18 +1244,30 @@ pub fn lfo_shape(s: &mut State, w: lfo::Shape) {
 /// A pick from Quantize's menus or its folder button's file dialog: it previews at once. Returns a message for a
 /// template file that could not be read.
 pub fn quant_cmd(s: &mut State, c: quantize::QCmd) -> Option<String> {
-    let mut msg = None;
     match c {
         quantize::QCmd::Template(None) => s.piano_dlg.quant_tpl = quantize::Template::default(),
-        quantize::QCmd::Template(Some(p)) => match crate::arpeggiate::load(&p) {
-            Ok(pat) => s.piano_dlg.quant_tpl = quantize::Template::Score(pat),
-            Err(e) => msg = Some(format!("Quantizer: {e}")),
+        quantize::QCmd::Template(Some(p)) => match quantize::load_template(&p) {
+            Ok(tpl) => s.piano_dlg.quant_tpl = tpl,
+            Err(e) => return Some(format!("Quantizer: {e}")),
         },
         quantize::QCmd::Snap(i) => s.piano_dlg.quant_tpl = quantize::Template::Snap(usize::from(i)),
         quantize::QCmd::Mode(m) => s.piano_dlg.quant.mode = m,
+        quantize::QCmd::SaveGroove => return None,
     }
     preview(s);
-    msg
+    None
+}
+
+/// Capture the committed notes and original ruler range while the Quantize changes remain audible.
+pub(crate) fn capture_groove(s: &State) -> Result<quantize::Groove, String> {
+    let se = s.piano_dlg.session.as_ref().filter(|se| {
+        s.piano_dlg.tool == Tool::Quantize && s.shown(Win::PianoDlg) && se.shown && se.pattern == s.pattern()
+            && Some(se.channel) == piano::channel(s) && se.last == piano::notes(&s.session)
+            && se.last_ctl == piano::controls(&s.session)
+    }).ok_or("Open Quantize with the Piano roll selection first")?;
+    let range = se.selection.range.ok_or("Select a time range in the Piano roll ruler first")?;
+    let notes = se.selection.notes.iter().filter_map(|&i| se.base.get(i).copied()).filter(|n| n.channel == se.channel);
+    quantize::Groove::capture(&s.session, notes, range)
 }
 
 /// A pattern picked from Chop's ▸ menu or its folder button's file dialog (None: the built-in Default): it previews at
