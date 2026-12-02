@@ -89,44 +89,44 @@ in other DAWs. The [catalogue](https://getlemonstudio.app/instruments-and-effect
 
 ### Project files
 
-Lemon Studio saves projects as `.lemon` files, its own format. It can also open `.flp` projects saved by FL Studio 10 and
-later and convert them to `.lemon`. Saving never touches the original file, and anything Lemon Studio doesn't understand
-yet is kept, not thrown away. This support is still young, so work on copies. See
-[Project files](https://getlemonstudio.app/wiki/reference/project-files/).
+Lemon Studio saves projects as `.lemon` files and can convert `.flp` projects saved by FL Studio 10 and later.
+It saves the conversion to a separate file, preserves unrecognized project data, and reports missing media,
+unsupported FL plugins and files it cannot open. Keep the source project and its samples alongside the conversion.
+[Project files](https://getlemonstudio.app/wiki/reference/project-files/)
 
 ## Status
 
 ✅ works · 🚧 partly works
 
-| Area | Status | Still missing |
+| Area | Status | Coverage |
 |---|:---:|---|
-| Instrument rack | 🚧 | Arpeggiator, echo delay, gate, time shift and tracking |
-| Piano roll | 🚧 | Note colours, scale and chord helpers, sound for release velocity |
-| Arranger | 🚧 | Per-clip pitch, pan and reverse. Bars are always 4 beats. Consolidate and exporting all tracks leave plugins out |
-| Mixer and routing | ✅ | Other mixer layouts |
-| Plugin hosting | ✅ | Audio Units, outputs past a plugin's main stereo pair |
-| Built-in plugins | 🚧 | Some settings of the larger plugins aren't played yet |
-| Automation | 🚧 | Editing a clip's targets, making controller links in the app |
-| Recording | 🚧 | Loop recording and take lanes for audio |
+| Instrument rack | ✅ | Step sequencing, channel loops, arpeggio, echo, gate, time shift, tracking, layers and pattern groups |
+| Piano roll | ✅ | Note colors and properties, scales, chords, note tools and release velocity on compatible instruments |
+| Arranger | ✅ | Variable meter, per-clip pitch, pan and reverse, track heights and plugin-aware consolidation and stems |
+| Mixer and routing | ✅ | Sends, inserts and sidechains in the main mixer layout |
+| Plugin hosting | ✅ | CLAP, VST3 and VST2 with multi-output instruments |
+| Built-in plugins | ✅ | Slicer stretching, drum pad buses and envelopes, Vocoder controls, EQ audition and SoundFont sends |
+| Automation | ✅ | Editable clip targets, internal controller links, recorded gestures and an event editor |
+| Recording | ✅ | Mixer and Quick Record audio, loop take lanes and playlist punch markers |
 | Audio editing (Tesla) | ✅ | |
 | Time stretching | ✅ | |
 | Audio and MIDI export | ✅ | |
-| MIDI controllers and sync | ✅ | Device scripts, typed mapping formulas |
-| Project files | 🚧 | Stable `.flp` support |
-| Undo | 🚧 | Step parameters |
-| Settings and themes | 🚧 | A few settings are greyed out or have no effect yet |
+| MIDI controllers and sync | ✅ | |
+| Project files | ✅ | Native saves and FLP conversion with import diagnostics |
+| Undo | ✅ | Project-wide history, grouped step graph edits and recording file restoration |
+| Settings and themes | ✅ | Live theme controls, sampler quality, display and browser settings and external audio editor integration |
 
-The area-by-area details are in [docs/status.md](docs/status.md).
+See the supported formats, plugin capabilities and platform limits in [docs/status.md](docs/status.md).
 
 ## Get Lemon Studio
 
 | System | You need | Audio |
 |---|---|---|
 | Windows | Windows 10 or 11, x64 | WASAPI, ASIO |
-| Linux | x64, on X11, or on Wayland through XWayland | PulseAudio or PipeWire, ALSA, JACK (not yet tried against a running server) |
+| Linux | x64, on X11, or on Wayland through XWayland | PulseAudio or PipeWire, ALSA, JACK |
 | macOS | macOS 11 or newer. Downloads are for Apple silicon | Core Audio |
 
-Every change is built and tested on all three.
+The CI workflow covers Windows, Linux and macOS.
 
 ### Download
 
@@ -169,7 +169,7 @@ Start with the [getting started guide](https://getlemonstudio.app/wiki/getting-s
 | Self-updating builds, and nightly builds with their own name and icon | ✅ |
 | HELP menu that opens the website and wiki | ✅ |
 | Stop plugin crashes from closing Lemon Studio on macOS and Linux (done on Windows) | 🚧 |
-| Decide which gaps found by the recent audit hold up the alpha, such as the arranger's fixed 4-beat bars | ⏳ |
+| Review remaining compatibility gaps for the first alpha | 🚧 |
 | Publish the first nightly builds | ⏳ |
 | Tag `v0.1.0`, the first alpha | ⏳ |
 
@@ -178,7 +178,6 @@ Nightly builds come first. Tagged releases follow once the [alpha checklist](doc
 
 ### After the alpha
 
-- The arpeggiator, echo delay, gate, time shift and tracking.
 - Glides for plugin instruments, and more automation targets.
 - Free routing between the plugins inside a Lemon Container.
 

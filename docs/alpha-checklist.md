@@ -16,13 +16,13 @@ Systems a fully functional DAW can't ship without.
   it: Open audio editor and record, One-click recording and the Record question into it, Remove all instances.
   TOOLS ▸ Audio logger and Tesla's later tools are listed under Gaps and polish
 - [x] **Audio recording into mixer tracks.** With Audio in Record's filter, armed tracks record at their record source
-  while the song plays; each take becomes a WAV and an audio clip where it started, the input's delay taken out. The
-  mixer menu's Arm and Disarm selected track(s) and Disk recording ▸ Auto-create audio clips work
+  while the song plays; takes become WAVs and optional audio clips at their recorded positions, with input latency compensation. Loop
+  passes have alternate lanes, and punch markers delimit recorded audio in the arranger.
 - [x] **Input monitoring.** A track's input plays through it while it is armed, or always, per its Monitor external
   input setting (Off / When armed / On), also while stopped (#182)
 - [x] **Automation recording.** Channel, mixer, tempo and plugin controls record into the pattern, as in the original,
   which records nothing into clips either, and patterns play those points; the event editor's Turn into automation clip
-  makes a clip of them. Not recorded yet: send levels, the swing knob, the rack's mixer box and LED, the pitch knobs
+  makes a clip of them. Sends, swing, rack routing and mute, and pitch can all be recorded.
 - [x] **Automation clip LFO and min / range.** The clip channel's MIN / MAX knobs set its range and its LFO
   (switch, mode, amount, speed, tension, skew, pulse width, its own envelope) plays as the original's, in the clip's
   channel window; files keep every LFO field
@@ -62,7 +62,7 @@ sixteen effects and the Tesla audio editor; these are the gaps a project made in
 - [x] **Visualizer (Wave Candy).** Lemon Drop shows projects' Wave Candy slots (oscilloscope, spectrum, meter,
   vectorscope) with their colours and saves them back unchanged
 - [x] **Vocoder (Vocodex).** Lemon Vocoder plays projects' Vocodex slots, with the carrier or the voice from another
-  track through its sidechain input; the original's built-in synth carrier isn't played yet
+  track through its sidechain input or the internal carrier. Unison, pitch shift and band curves affect the sound
 - [x] **Peak Controller.** Common for sidechain pumping in projects. Lemon Peak Controller plays projects' Fruity Peak
   Controller slots and the engine plays their controller links (mixer and plugin targets, formulas)
 - [x] **Formula Controller.** Lemon Formula Controller plays projects' Fruity Formula Controller slots, with the
@@ -193,8 +193,7 @@ Greyed-out controls and partial features. These can land alongside the blockers.
   files in closed folders through a folder index (Enable indexing, Re-index, Expand folders). Tags and the "New"
   folder come later
 - [x] **JACK on Linux.** Settings > Audio ▸ Mode ▸ JACK plays as a client of the JACK server (cpal's JACK host, libjack
-  loaded at run time; building needs the JACK development files). Not yet tried against a running JACK server
-  (2026-10-30)
+  loaded at run time). A local JACK dummy server exercised mixer and stereo external-input take recording
 - [x] **ASIO output pairs.** Every track has an output menu with the pairs of the driver's first 16 outputs, and the
   master plays on the pair chosen for it (#182)
 
@@ -203,29 +202,24 @@ Greyed-out controls and partial features. These can land alongside the blockers.
 Found on 2026-11-08 by an audit of the code against FL Studio 26.1.7. They wait on a decision about whether they hold up
 the alpha; the larger gaps it found are on the roadmap.
 
-- [ ] **Consolidate and Export all playlist tracks leave out plugins.** Both render without hosted instruments and
-  effects, so plugin channels come out silent; Consolidate still mutes the source clips
-  ([playlist.rs](../crates/os-app/src/playlist.rs))
-- [ ] **The playlist's bars are always 4 beats.** Its bars, ruler and Bar snap ignore the project's time signature and
-  time signature markers
+- [x] **Consolidate and Export all playlist tracks include hosted plugins.** Both use the hosted mix graph.
+  Consolidate reads back the new WAV before it mutes the source clips.
+- [x] **Playlist meter and bar snapping.** The ruler and Bar snap follow the project meter and time signature markers.
 - [ ] **Menus show keys that do something else.** The playlist's ▸ Select menu (Ctrl+Enter, Shift+C), the mixer track
   menu (Ctrl+E, Shift+E) and PATTERNS Clone (Shift+Ctrl+C, which has no handler)
-- [ ] **New or cloned channels vanish under a group filter.** They join no group, so they stay hidden until the filter
-  changes
-- [ ] **ADD ▸ Automation clip can't be linked.** Nothing in the app can give the new clip a target, so it drives nothing
-- [ ] **FL plugins with no Lemon version aren't reported.** Their channels play silent and their slots pass dry, but the
-  missing-files box doesn't list them
-- [ ] **Export's Resampling choice doesn't reach Lemon Sampler channels.** Only the engine's own voices and the
-  converter after the mix use it
+- [x] **New and cloned rack channels join the active editable filter group.**
+- [x] **Standalone automation clips can assign and edit their target controls.**
+- [x] **Import diagnostics report unavailable native and wrapped plugins.**
+- [x] **Export resampling reaches Lemon Sampler channels.**
 
 ## After the alpha
 
 Left out of the alpha on 2026-11-02; each stays open here until it is done.
 
-- [ ] **The other engine pages.** The arpeggiator with the chords file, echo delay, tracking, gate time, time shift
-  and the time law (`audio/channel-misc.md` in the specs), glides on all five levels for hosted instruments
-  (`audio/note-rules.md`), control points on sends (their unit not measured yet), tempo by control point, the
-  mixer's "current" track and summing order, Full porta, and the rest of the specs' engine roadmap sections 2 and 3
+- [x] **Rack note processors and extended event playback.** Arpeggiation, echo, tracking, gate, time shift, Full porta
+  and send events play in the engine.
+- [ ] **Remaining engine roadmap.** Expand glide support across hosted instrument formats, arpeggiator chord templates,
+  and the remaining mixer summing and engine roadmap cases.
 - [ ] **Patcher's graph editor.** Free routing between a container's members
 - [ ] **Greyed channel rack entries.** Loop starter and its 3 playlist-track options (the original's is built on its
   online loop library), Auto fill (what it does is unknown), Create instrument (no multi-sample instrument yet),
@@ -233,9 +227,8 @@ Left out of the alpha on 2026-11-02; each stays open here until it is done.
   described), and Edit automation in piano roll on the swing knob, the mixer box and the LED (no piano roll lane for
   them; greyed in the original too)
 - [ ] **TOOLS > Control builder and VIEW > Script output.** Lemon Studio has neither a control builder nor scripting
-- [ ] **Lemon Parametric EQ 2's greyed options.** Band solo on Shift's Adaptive and Bandpass listening (and Inherit
-  bandwidth), Minimum phase mod speed, Phase rotation, and the heatmap's Enhanced frequency and High precision. They
-  show and keep their stored values, but nothing reads them yet; Shift+click solos the band alone (2026-11-05 audit)
+- [x] **Lemon Parametric EQ audition and analysis options.** Adaptive and bandpass listening, inherited bandwidth,
+  minimum-phase smoothing, phase rotation and heatmap precision controls apply in the plugin.
 
 ## Shipping a build
 

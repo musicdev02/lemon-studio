@@ -1,20 +1,18 @@
 # Feature status
 
-The details behind the [Status](../README.md#status) table, area by area. Controls for anything
-that is not implemented yet are greyed out in the application: hovering one says "not available yet", and
-clicking it does nothing. Not everything missing has a control: many features of FL Studio are simply absent from the
-menus, and a few controls look live but change nothing heard (the Release lanes of the piano roll and the graph
-editor, the rack's Loop step channels / Loop all channels). The full, item-by-item roadmap lives on the
-[Discord server](https://discord.gg/yC2uCuGs3M).
+The [README](../README.md#status) lists everyday workflows. This page describes the controls, formats and compatibility
+limits. Disabled controls show their availability in the hint panel. [Project roadmap](https://discord.gg/yC2uCuGs3M)
 
 ✅ usable · 🚧 partial · ❌ not available yet
 
-## 🚧 Step sequencing and patterns
+## ✅ Step sequencing and patterns
 
-- Not yet: a layer channel's settings beyond volume and pan (Set and Show children, Random, Crossfade, Sequential); the
-  Misc tab's arpeggiator, echo delay, gate, time shift, tracking and Full porta (greyed); the graph editor's Ctrl, right
-  and Alt gestures and its undo step; filter groups for patterns. A new or cloned channel joins no group, so it is hidden
-  while a group filter is on
+- Arpeggio, echo, gate, time shift, tracking and Full porta apply to playback. Keyboard and MIDI input use the rack's
+  processors too. Arpeggiator slide requires instrument pitch support.
+- The graph editor groups each stroke into an undo step. Named pattern picker groups are saved with the project.
+  New and cloned channels join the active editable rack group.
+- Layer channels support choosing and showing children, random and sequential selection, and velocity crossfade.
+  Layer gain on a hosted child applies to its channel output when the child also receives direct notes.
 - Channel rack with steps and mini piano rolls
 - Swing and per-channel loops
 - ADD ▸ Layer: a layer channel whose children are the channels selected in the rack; the rack's Create layer with
@@ -35,8 +33,7 @@ editor, the rack's Loop step channels / Loop all channels). The full, item-by-it
   channel they came on, and a recorded note takes that channel as its colour. The two checks are saved in `.lemon`
   projects
 - A channel's Burn MIDI to ▸ Current pattern / New pattern writes the notes the channel generates from its notes in
-  the current pattern: its Misc tab's arpeggiator and echo delay (worked out as the original plays them; switched off
-  afterwards, since the engine does not play them yet), or the notes its CLAP or VST 3 instrument puts out (an
+  the current pattern: its Misc tab's arpeggiator and echo delay or the notes its CLAP or VST 3 instrument puts out (an
   arpeggiator or sequencer plugin, played the pattern offline). New pattern puts them into the next empty pattern.
   One undo step
 - The rack's Restretch all (Ctrl+Alt+R) fits every stretched sample and audio clip to the project tempo at once
@@ -63,11 +60,14 @@ editor, the rack's Loop step channels / Loop all channels). The full, item-by-it
   pattern clips. One undo step each. Render as audio clip... opens the Export form on the pattern first (folder,
   name, format and the other choices), then makes the channel the same way
 
-## 🚧 Piano roll
+## ✅ Piano roll
 
-- Not yet: the ▸ options menu, Note properties, Scale and chord helpers and Paint drum (greyed on the toolbar); note
-  colours (the tab is greyed); toggles for slide and portamento notes (an opt-in hold gesture makes them); Riff machine,
-  Articulate and scripts; selecting by note group; a sound for the Release lane (the engine reads no release velocity)
+- The options menu provides note groups, scale highlighting and snapping, chord stamps, and slide and portamento tools.
+  Paint drum enters short hits across rows.
+- Note properties edits pitch, length, levels and articulation. The Release lane sends release velocity to compatible
+  instruments. Slide markers act on sounding notes in their color group.
+- Riff machine previews seed-based phrases. Articulate edits note lengths. The Scripts menu applies local JSON batches
+  to the current pattern and channel. [Note batches](control-plane.md#applying-a-batch-in-the-piano-roll)
 - All eight tools, with velocity and event lanes
 - Quantize (FL's templates and Snap grids, sensitivity, four duration modes, levels), chop (FL's patterns, tied rows, levels, groups), glue, legato, strum,
   arpeggiate, flam, claw machine (trash, stretch, time distribution), flip, scale levels, limit (key / scale, range,
@@ -81,11 +81,14 @@ editor, the rack's Loop step channels / Loop all channels). The full, item-by-it
   written at the song position a chord at a time, one main-snap step long, and the position moves on a step; in
   SONG mode they go where the current pattern plays at the song position
 
-## 🚧 Song arrangement
+## ✅ Song arrangement
 
-- Not yet: a clip properties window, per-clip pitch, pan and reverse, chop and merge, Make unique for automation
-  clips, fade and gain right-click menus, per-track height. Consolidate and Export all playlist tracks render without
-  hosted instruments and effects, so plugin channels come out silent (Consolidate still mutes the source clips)
+- Audio clip properties set pitch, pan and reverse. Fade and gain values can be typed from the clip menu.
+  Reverse mirrors the source window for trimmed samples with compatible processing. Track height can be set per row.
+- Chop follows the grid. Merge joins compatible adjacent clips. Make unique copies an automation clip and its curve.
+- Consolidate renders the full source clips that intersect the selection, including hosted instruments and inserts.
+  It mutes the originals after reading back the WAV. The new clip passes through the live master processing.
+  Export all arranger tracks writes individual WAVs with matching start and end positions through the hosted mix graph.
 - Playlist with pattern, audio and automation clips
 - The playlist's bars, ruler and Bar snap follow the project's time signature; a time signature marker starts bars of
   its own length from where it sits
@@ -324,7 +327,7 @@ editor, the rack's Loop step channels / Loop all channels). The full, item-by-it
 - The sampler's voices change at tick starts, as the original's do: the channel's envelopes and LFOs step once per
   tick (the global LFO counts the song's ticks), and each voice's pitch, filter and gains are worked out there, the
   gains ramping over the tick by at most the original's step
-- A fast resampler while playing, and the exact one for export
+- Separate playback and export quality settings reach the engine's sampler and the built-in Lemon Sampler
 - Idle plugins are skipped; Stop ends every voice, also in hosted plugins
 - Multi-core mixing: the mixer's tracks, the generator channels and chunks of the sampler's voices render on a
   pool of worker threads (the physical cores less one), along the routing's order, bit for bit as on one thread.
@@ -387,7 +390,7 @@ window (its place and size, and whether it was maximized; brought back onto a sc
 Playlist, Mixer, Piano roll (floating, maximized or collapsed), Channel rack, Plugin performance monitor, Tempo tapper
 and Touch controller. Kept with the program's settings, not the project. Which windows are open is not kept.
 
-## 🚧 Automation
+## ✅ Automation
 
 - Automation clips for channel, mixer and plugin parameters. Create automation clip selects the clip's channel and
   shows the channel rack's "Automation" group, as the original does; its undo takes the channel away again
@@ -397,7 +400,7 @@ and Touch controller. Kept with the program's settings, not the project. Which w
   that tick; a channel switched off ends its sounding notes and starts no new ones until it is on again
 - A pattern's control points drive mixer volumes, pans, separation, equalisers, slot switches and mix levels, the
   tempo, the main swing and plugin parameters, besides the channel's own settings, its mixer track and switch
-  included (sends not yet)
+  included, along with sends, main volume and pitch
 - All thirteen curve shapes are walked exactly; values are taken one tick ahead and passed on only when
   they change
 - A clip's range (its channel's MIN and MAX knobs, minimum above maximum turning the curve upside down) and its
@@ -405,8 +408,7 @@ and Touch controller. Kept with the program's settings, not the project. Which w
   hands on, in the original's arithmetic; the clip's channel window sets them, each change an undo step, and
   projects keep every LFO field
 - The event editor (Edit automation on a control's menu: channel volume and pan, the rack's swing knob, mixer box
-  and LED, a mixer track's fader, pan and equaliser, the tempo, plugin parameters; not stereo separation, slot mix, sends
-  or the main knobs) shows the control's events in the selected pattern as its level over time, in the setting's own unit: left
+  and LED, a mixer track's fader, pan and equaliser, the tempo, plugin parameters, stereo separation, slot mix, sends and the main knobs) shows the control's events in the selected pattern as its level over time, in the setting's own unit: left
   drag draws freehand on the global snap, right drag a straight line, Paint (drawing off the snap), Erase,
   Interpolate (a drag lays the events under it on a straight line, right drag a smooth one), Select and Zoom (Z:
   a click zooms in about it, a drag on the stretch dragged over, a right click out) tools, the wheel scrolls and Ctrl+wheel zooms; its Edit menu has Cut, Copy, Paste, Select all, Select previous / next
@@ -423,12 +425,12 @@ and Touch controller. Kept with the program's settings, not the project. Which w
 - The channel rack's knob menus: Edit automation clip... shows the clip that drives it,
   as on a plugin parameter, and Set... puts it at its default, the minimum, 25, 50 or 75% or the maximum, each listed
   with the knob's value there (one undo step). Mixer and toolbar knobs have a shorter menu without them
-- Not yet in the event editor: Auto smoothing, Center, its File, View, Helpers, Snap, Target and Time markers menus,
-  Trim selection, Turn into automation clip's Sensitivity box, a detached window
-- Not yet for clips: editing an automation clip's targets (ADD ▸ Automation clip makes a clip that can't be linked to
-  anything), and an automation entry on stereo separation, slot mix, sends, main volume and main pitch
+- Edit clip destinations in the clip's panel. Start with a control's menu or create a free clip from ADD and assign
+  one or more targets. Internal controller links to Peak and Formula outputs can be edited and persist in native saves.
+- The event editor can detach, save and load events, change its target, edit time markers, trim, center and smooth
+  values. Turning events into a clip supports a sensitivity setting.
 
-## 🚧 Project files
+## ✅ Project files
 
 - Saves projects as `.lemon` files: Lemon Studio's own format, laid out like an FLP with room for Lemon Studio's own
   data (the channel, mixer track and slot icons, the slots' names and colours, Performance mode's ▸ menu checks, the
@@ -447,7 +449,10 @@ and Touch controller. Kept with the program's settings, not the project. Which w
   markers, a 105-track mixer grown to 127) and are saved in that layout, as the original does with an older file.
   Fruity effects that an old project hosts through the plugin wrapper stay wrapped, and a 3x Osc saved before FL
   Studio 21 opens with its envelope and filter settings at their defaults
-- Anything in a file that Lemon Studio does not understand yet is kept and written back unchanged
+- Native saves keep stable note and clip IDs, take lanes, track heights, pattern groups and plugin settings. FLP
+  conversion preserves opaque source data and writes a separate `.lemon` project.
+- The load report lists missing media and unavailable native or wrapped plugins. Malformed project data and unsupported
+  FLP containers report a load error and leave the active project open.
 - An opened project's samples load behind a progress panel, one file at a time or on up to 4 threads
   (General settings ▸ Advanced ▸ Threaded project sample loading)
 - A save that writes a file over General settings ▸ Hints and warnings ▸ Project data size warning (100 MB
@@ -465,9 +470,9 @@ and Touch controller. Kept with the program's settings, not the project. Which w
   untitled project from one (or Empty); Save to new project folder... saves into a folder named after the project,
   which becomes its data folder; Delete unused files and save project (FILE and TOOLS) asks, then deletes the data
   folder's unused samples, recordings and renders and saves
-- Still early: always work on copies and keep backups
+- Playback after conversion depends on the media, plugins and supported FL features. Keep the original project and media.
 
-## 🚧 Built-in instruments and effects
+## ✅ Built-in instruments and effects
 
 - Lemon Sampler, Lemon Trio (a three-oscillator synth) and Lemon Parametric EQ, also available as VST3
   and CLAP bundles for other hosts
@@ -479,8 +484,7 @@ and Touch controller. Kept with the program's settings, not the project. Which w
 - Lemon Slicer (Fruity Slicer) as a VST3 and CLAP plugin with a Pith editor: it loads a loop and slices it by the
   file's markers, by beats or by transients, plays slice n on C5 + n (pitch, attack, decay, declick, reverse, play to
   end), and dumps the slices to the piano roll as notes. A project's Fruity Slicer channels play and open in it and
-  are saved back byte for byte; a loop newly loaded and sliced in it opens in the original too. The time stretch and
-  the original's other dump modes aren't played or offered yet, and Slicex channels aren't supported
+  are saved back byte for byte; a loop newly loaded and sliced in it opens in the original too. The editor supports loop stretch, alternate dump sequences and Auto dump on sample load or timing edits. Slicex channels remain opaque on import.
 - Lemon Limiter (Fruity Limiter: limiter, compressor and noise gate), Lemon Reverb (Fruity Reeverb 2) and Lemon
   Delay (Fruity Delay 3), also VST3 and CLAP plugins. A project's Fruity Reeverb 2, Fruity Delay 3 and Fruity Limiter
   slots play through the same sound (the Limiter's compressor, gate, look-ahead and sidechain included)
@@ -512,28 +516,26 @@ and Touch controller. Kept with the program's settings, not the project. Which w
 - Vocoder: Lemon Vocoder (VST3 and CLAP, Pith editor) is a band vocoder with a sidechain input: the voice on the
   track and the synth from another track, or the other way round. A project's Vocodex slots open as it and save back
   unchanged. It plays the wet level, the pass-throughs, added noise, hold, attack and release (peak or RMS), band
-  count, width and order; the original's built-in synth carrier, unison, pitch shift, contour and the band curves
-  (other than where the bands start and end) are kept but not played. Its sound is Lemon Studio's own, not compared
-  with FL Studio's exports. Changing its input selectors reroutes the track only after the project is saved and
-  opened again
+  count, width and order with the built-in carrier, unison, pitch shift and mapped band curves. Mixer input selectors
+  respond during playback. Native Contour controls shape the dry modulator and carrier noise paths. Imported contour
+  bytes are preserved and the native choices are stored separately.
 - Peak Controller: a project's Fruity Peak Controller slots open as Lemon Peak Controller (VST3 and CLAP, Pith editor)
   and save back unchanged; their controller links (kept byte for byte, formulas included) drive mixer volumes, pans,
   sends and plugin parameters one tick late, as in the original, within the fader's resolution of FL Studio 2026's
-  exports (93 cases). The link's smoothing is approximated; links can't be made or edited in the app yet, and the
-  links of rack controllers (Envelope and Keyboard Controllers, Control Surface) are kept but not played
+  exports (93 cases). Links can be made and edited in the app. Smoothing is approximated. Imported links from rack controllers such as
+  Envelope Controller and Control Surface are preserved for future support.
 - Drum sampler: a project's FPC channels open as Lemon Drum Sampler (VST3 and CLAP, Pith editor with the 4×4 pad
   grid, banks A and B, the chosen pad's and layer's key, cut groups, volume, pan and tune) with their pads and
   samples, and save back unchanged. It is in the generator list too. Pads play their layers by velocity through
   Lemon Sampler's voices with the original's level, pan and tune laws, cut groups, mute, solo and layers taking
-  turns, measured from FL Studio 2026's renders; a sample is loaded with LOAD or dropped on a pad. The pads'
-  envelopes and the multi-output offsets are kept but not played, and the original's FPC presets aren't listed
+  turns, measured from FL Studio 2026's renders; a sample is loaded with LOAD or dropped on a pad. Pad volume and pan envelopes apply per voice, and pad output offsets route to mixer buses.
 - SoundFont player: a project's Fruity Soundfont Player channels (FL 12's and FL 2026's) open as Lemon SoundFont
   Player (VST3 and CLAP, Pith editor laid out after the original: font, patch, bank and preset, reverb and chorus,
   the envelope sliders, LFO, cutoff and modulation) and save back unchanged. It plays SoundFont 2 files in two modes,
   measured from renders: Classic, the 32-bit player's sound (linear interpolation, its level laws and filter), and
   Modern, the 64-bit player's (its sinc interpolation, level laws, filter, default vibrato and built-in reverb and
-  chorus). A project's mode follows the player that saved it. HQ rendering and the effects' send-to tracks are kept
-  but not played
+  chorus). A project's mode follows the player that saved it. Effects can feed mixer sends, with separate resampling quality
+  choices for playback and rendering.
 - Formula Controller: a project's Fruity Formula Controller slots open as Lemon Formula Controller (VST3 and CLAP,
   Pith editor with a formula field and its compile status) and save back with their knobs, formula and comments; the
   formula is worked out once per tick and its controller links drive their targets, matching FL Studio 2026's
@@ -545,14 +547,16 @@ and Touch controller. Kept with the program's settings, not the project. Which w
   delay compensation); Lemon Stereo Shaper as a plugin keeps the setting but has no output for it
 - Lemon Parametric EQ plays FL's Parametric EQ 2 in every quality mode, in a project's mixer slots and as a plugin:
   plain, HQ Legacy, HQ+, HQ Enhanced and linear phase (LIN) with its sizes and crossfade speeds. The plugin tells the
-  host LIN's and HQ Enhanced's delay, and Lemon Studio compensates it in a project's mixer slots as for any plugin
+  host LIN's and HQ Enhanced's delay, and Lemon Studio compensates it in a project's mixer slots. Band audition, phase rotation, parameter
+  smoothing and spectrum precision controls are available.
 - The sampler plays a project's sample settings (start and length, the sample file's loop, the sample
   effects, the channel filter, declicking) and each note's own pan and filter offsets
 - A file of 30 s or more loaded into a sampler channel turns its Keep on disk on (General settings ▸
   Advanced ▸ Auto keep long audio on disk)
 - Lemon Trio's custom shape plays a sample as one period of the oscillator: choosing it opens a file dialog, and
   its sample page shows the wave and loads another. The sample is the channel's (saved with the project, and the
-  channel is named after it while Auto name channels is on). Not yet: dropping a file on the sample page
+  channel is named after it while Auto name channels is on). The page accepts file drops when the host provides them. Trio's pan
+  LFO modulates the stereo position.
 - Keep on disk streams the sample from its file while it plays: only the first moments after each start point and a
   small buffer per voice stay in memory. It applies to uncompressed WAV and AIFF files played as they are; compressed
   files, the sample tools and effects, reverse and the Stretch / Stretch Pro methods keep the sample in memory, and
@@ -660,7 +664,7 @@ and Touch controller. Kept with the program's settings, not the project. Which w
 - The piano roll's Tools menu: Import MIDI file... into its channel (replacing or blending), Export as MIDI file...
 - Not yet: FL's FLEX mapping of the mod wheel and sustain pedal
 
-## 🚧 Note input
+## ✅ Recording and note input
 
 - Mouse, computer keyboard and MIDI controllers; notes play the selected channel
 - Touch controller (VIEW, Alt+F7 or the toolbar's touch button): 4 x 4 pads or a two-octave keyboard, played
@@ -675,19 +679,21 @@ and Touch controller. Kept with the program's settings, not the project. Which w
 - Score logger (TOOLS): every note played is kept for 30 minutes; Dump score log writes the last 2 to 30 minutes into
   the pattern at their real timing (Merge / Replace when it has notes); Clear log
 - Automation recording: moves of a channel's volume and pan, a mixer track's fader, pan, stereo separation, equaliser
-  and slot mix knobs, the tempo and any plugin parameter (in its own window) become the current pattern's control
+  and slot mix knobs, sends, swing, rack routing and switches, main volume, channel and master pitch, tempo and plugin parameters become the current pattern's control
   points while recording, each in its setting's own unit, as in the original
 - Record options (toolbar, OPTIONS, Ctrl+I / Ctrl+P / Ctrl+B): Start on input (Play waits for the first note, which
   is recorded at the start), Recording precount (1 or 2 bars of metronome count-in, "REC IN n" on the clock; also
   set from the metronome's right-click menu) and Blend (a take keeps the notes it overlaps)
-- Loop record (toolbar, OPTIONS): off, recording runs on past the pattern's or song's end and the pattern grows;
-  on, playback loops and each pass is a take (one undo step) that replaces what the pass before recorded
+- With Loop record enabled, each note pass replaces earlier notes in the range unless Blend is on. Mixer and Quick
+  Record audio passes become separate WAVs. The arranger initially plays the longest pass, favoring the most recent
+  on a tie. Use a clip's Recording takes menu to choose a different lane.
+- Start and Stop Recording markers bound the audio recorded into the arranger. Punched-in sections have independent
+  groups of alternate passes.
 - One-click audio recording (the toolbar's microphone, TOOLS): pick an input (an ASIO driver's inputs, else the
   system's input devices), the song plays with Record armed and precount, and on stop the take becomes a 32-bit WAV
   in the data folder's `Recorded` folder plus a new audio clip channel and clip where playback started; or, picked
   through Into the audio editor, the take goes into Tesla on the master track instead (see Audio editing)
-- TOOLS ▸ Cancel recording: while recording, playback stops and the takes of that playback are undone (Redo brings
-  them back)
+- TOOLS ▸ Cancel recording stops playback and undoes eligible note takes. Captured audio stays in the Recorded folder.
 - Recording into mixer tracks: arm tracks with their disk-record button or the track menu's Arm selected track(s)
   (arming turns Audio on in Record's filter); with Record armed, every armed track records while the song plays,
   taken at its record source (the input alone, with the mixer input, after the effects, after the EQ, after the
@@ -696,10 +702,10 @@ and Touch controller. Kept with the program's settings, not the project. Which w
   the input's delay taken out (one undo step)
 - Input monitoring: a track's input plays through it while armed, or always, per its Monitor external input setting
 
-## 🚧 Undo
+## ✅ Undo
 
 - One history for the whole project, with redo: Ctrl+Z, Ctrl+Alt+Z and the EDIT menu, which names the step
-- Covers the piano roll, the playlist, step-sequencer edits and knob turns (channel, main, mixer panning and
+- Covers the piano roll, the playlist, step parameters and graph strokes, and knob turns (channel, main, mixer panning and
   stereo separation, effect mix, send levels, swing), sample loads, the project's initial values, PATTERNS ▸ Split
   by channel and ADD's audio and automation clip channels
 - The mixer: faders (a drag is one step, a typed value too), polarity and swap buttons, the equaliser graph,
@@ -727,9 +733,10 @@ and Touch controller. Kept with the program's settings, not the project. Which w
   on one goes back or forward to it
 - General settings ▸ Undo history: Maximum undo levels, Undo knob tweaks, Alternate undo mode, and showing the
   history in the browser, newest first if wanted
-- Not yet: "Put undone recordings in the recycle bin", which waits for recording. A plugin's own undo inside its
-  window is the plugin's, apart from the app's history; a state a plugin changes by itself without parameter edits
-  (its own preset browser) makes no step, as the host is not told
+- Move undone recordings to the trash puts unreferenced WAVs in `Recorded/.Trash`. Redo restores the files with
+  their clips. Saved projects and backups keep access to their recordings.
+- Plugin editors can maintain their own history. The host can undo changes it receives through parameters and the
+  host's preset controls.
 
 ## 🚧 Scripting and assistants
 
@@ -752,7 +759,7 @@ and Touch controller. Kept with the program's settings, not the project. Which w
   the driver's own settings
 - On Linux: the sound server (PulseAudio, or PipeWire through pipewire-pulse), ALSA directly, or JACK (Settings > Audio
   ▸ Mode ▸ JACK: a JACK client at the server's rate and buffer length, its ports connected to the system's; with no
-  JACK server running it plays as in shared mode; one stereo pair, not yet tried against a running server)
+  JACK server running it plays as in shared mode; one stereo pair). Mixer and Quick Record audio were verified against a local JACK server with its dummy backend.
 - Core Audio on macOS
 - Output device, sample rate and buffer length in Settings > Audio
 - Auto close (Settings > Audio): the output closes while another program is in front, and a playing song pauses
@@ -771,24 +778,28 @@ ASIO is a registered trademark of Steinberg Media Technologies GmbH.
 - Linux: X11, and Wayland through XWayland (see [Troubleshooting](https://getlemonstudio.app/wiki/reference/troubleshooting/))
 - macOS 11 or newer, supported at the same level as Linux (see [Troubleshooting](https://getlemonstudio.app/wiki/reference/troubleshooting/))
 
-## 🚧 Look and themes
+## ✅ Look and themes
 
 - Two skins, picked in Settings ▸ Theme: Lemon (lemon on neutral greys, rounded-square controls) and Citrus (the
   look formerly called Classic)
 - 25 built-in themes, your own themes and `.flstheme` files colour either skin; Settings ▸ Theme ▸ Adjustments edits
   the applied theme live with five knobs and eight colour circles, each with a colour picker
-- A theme file's workspace picture (PNG or JPEG, on either design) and its playlist and piano roll grid line
-  strength; not yet the HTML background, the event editor grid and the Option colour
+- Theme files apply a workspace picture (PNG or JPEG), playlist and piano roll grid strength, the event editor grid
+  and Option color in either skin. HTML backgrounds require a future renderer.
 - Lemon Studio's own plugin editors are drawn in the Lemon design only, whatever design the app shows
 - Smooth scrolling: the wheel and the scroll bars' arrows ease the editors' views (General settings ▸ Display ▸
   Smoothing, and Animation refresh rate for how often animations redraw)
 
-## 🚧 Settings
+## ✅ Settings
 
-- Every page is there: MIDI, Audio, Recording, General, File, Plugins, Theme, Project and Info. About 14 controls are
-  still greyed (Mix in buffer switch, Triple buffer, Priority, Safe overloads, Playback tracking, Language, External
-  tools, Troubleshooting and others), and 11 are only kept for now, with nothing reading them (Resampling quality, Align
-  tick lengths and others); the program's choices are kept in `settings.txt` in the user folder
+- Settings are stored in the user folder. Audio resampling applies to playback, and the mixer priority preference
+  applies at audio stream startup. The operating system determines whether high priority is available.
+- Display settings apply force refreshes, thick grid lines and the plugin window strip preference. Pencil input can
+  map native touch gestures to primary and secondary drawing.
+- File settings support short browser previews, clearing the browser cache and a configured external audio editor.
+  Open an audio file in that editor from its browser or arranger menu.
+- Device-specific buffer modes, adaptive overload priority and tick alignment remain unavailable with the current
+  audio engine. Availability hints describe platform and backend dependencies.
 - General ▸ Input ▸ Manage shortcuts: the F8 keys (browser, plugin picker, plugin database) and the audio clip
   double-click can be swapped
 - File ▸ Browser extra search folders: the folders added to the browser, renamed or replaced from here
