@@ -168,12 +168,19 @@ impl App {
                 FHit::Tile(i) if usize::from(i) < draft.sources.len() => {
                     draft.selected = Some(usize::from(i));
                     draft.focus = false;
+                    crate::loop_starter_ui::stop(self);
                 }
                 FHit::Field(0) => {
                     draft.focus = true;
                     draft.fallback.select_all();
+                    crate::loop_starter_ui::stop(self);
                 }
-                FHit::Check(0) => draft.remove(),
+                FHit::Check(0) => {
+                    draft.remove();
+                    crate::loop_starter_ui::stop(self);
+                }
+                FHit::Check(1) => crate::loop_starter_ui::audition(self),
+                FHit::Check(2) => crate::loop_starter_ui::stop(self),
                 FHit::Seg(0, i) if let Some(&layout) = Layout::ALL.get(usize::from(i)) => draft.layout = layout,
                 FHit::Main => return self.form_accept(),
                 _ => {}
@@ -289,9 +296,14 @@ impl App {
                 draft.focus = true;
                 draft.fallback.select_all();
             } else if draft.focus {
-                draft.fallback.key(key, ctrl, alt);
+                if draft.fallback.key(key, ctrl, alt) {
+                    crate::loop_starter_ui::stop(self);
+                }
             } else if *key == Key::Named(NamedKey::Delete) {
                 draft.remove();
+                crate::loop_starter_ui::stop(self);
+            } else if *key == Key::Named(NamedKey::Space) {
+                if draft.auditioning { crate::loop_starter_ui::stop(self) } else { crate::loop_starter_ui::audition(self) }
             }
             self.invalidate();
             return None;
@@ -339,7 +351,10 @@ impl App {
             Form::Save(f) => self.save_form_closed(*f, reply),
             Form::Export(f) => self.export_form_closed(*f, reply),
             Form::Midi(f) => self.midi_form_closed(*f, reply),
-            Form::LoopStarter(draft) => {
+            Form::LoopStarter(mut draft) => {
+                if std::mem::take(&mut draft.auditioning) {
+                    self.state.session.transport.stop_preview();
+                }
                 if reply == Reply::Button(Answer::Ok) {
                     crate::loop_starter_ui::send(self, draft);
                 }

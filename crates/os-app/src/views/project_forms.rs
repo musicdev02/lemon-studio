@@ -154,6 +154,8 @@ fn loop_starter(ui: &mut Ui, s: &State, m: &Modal, draft: &crate::loop_starter_u
     for (x, text, action, enabled) in [
         (list.x, "Add audio…", FHit::Folder, draft.sources.len() < os_session::loop_starter::MAX_LOOPS),
         (list.x + 100.0, "Remove", FHit::Check(0), draft.selected.is_some()),
+        (list.right() - 192.0, "Audition", FHit::Check(1), draft.selected.is_some()),
+        (list.right() - 92.0, "Stop", FHit::Check(2), draft.auditioning),
     ] {
         let b = Rect::new(x, y, 92.0, BTN_H);
         let act = Action::Dlg(DHit::Form(action));

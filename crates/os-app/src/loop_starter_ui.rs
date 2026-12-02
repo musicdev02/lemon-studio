@@ -20,6 +20,7 @@ pub struct Draft {
     pub(crate) focus: bool,
     pub(crate) layout: Layout,
     pub(crate) status: Option<String>,
+    pub(crate) auditioning: bool,
 }
 
 impl Draft {
@@ -60,7 +61,10 @@ pub fn open(app: &mut App) {
     let s = &app.state;
     let mut fallback = Field::default();
     fallback.set(&loops::default_quarters(&s.session).to_string());
-    let mut draft = Draft { sources: Vec::new(), selected: None, fallback, focus: false, layout: s.rack.loop_starter_layout, status: None };
+    let mut draft = Draft {
+        sources: Vec::new(), selected: None, fallback, focus: false, layout: s.rack.loop_starter_layout,
+        status: None, auditioning: false,
+    };
     for path in s.rack.sel.iter().filter_map(|&i| s.session.project.channels.get(i).and_then(|c| c.sample_path.as_deref())) {
         draft.add(Source::open(&s.session, path));
     }
@@ -71,7 +75,44 @@ pub fn draft_top(app: &App) -> bool {
     matches!(app.state.dialogs.last().map(|modal| &modal.body), Some(Body::Project(project_forms::Form::LoopStarter(_))))
 }
 
+fn draft_mut(app: &mut App) -> Option<&mut Draft> {
+    match &mut app.state.dialogs.last_mut()?.body {
+        Body::Project(project_forms::Form::LoopStarter(draft)) => Some(draft),
+        _ => None,
+    }
+}
+
+pub fn stop(app: &mut App) {
+    if draft_mut(app).is_some_and(|draft| std::mem::take(&mut draft.auditioning)) {
+        app.state.session.transport.stop_preview();
+    }
+}
+
+pub fn audition(app: &mut App) {
+    let Some((source, quarters)) = draft_mut(app).and_then(|draft| {
+        let source = draft.sources.get(draft.selected?)?.clone();
+        Some((source, draft.fallback.text.trim().parse::<f64>().unwrap_or(f64::NAN)))
+    }) else { return };
+    stop(app);
+    match loops::audition(&app.state.session, &source, quarters) {
+        Ok(project) => {
+            app.state.browser_play = None;
+            app.state.session.transport.preview_song(project);
+            if let Some(draft) = draft_mut(app) {
+                draft.auditioning = true;
+                draft.status = None;
+            }
+        }
+        Err(problem) => {
+            if let Some(draft) = draft_mut(app) {
+                draft.status = Some(problem);
+            }
+        }
+    }
+}
+
 pub fn choose_audio(app: &mut App) {
+    stop(app);
     let dir = app.state.session.path.as_deref().and_then(Path::parent);
     let dlg = crate::filedlg::FileDlg::new(crate::filedlg::Mode::Open, "Add local audio loop", "audio", Then::LoopStarterSample)
         .filter("Audio", &["wav", "flac", "mp3", "ogg", "aif", "aiff", "m4a", "wv"])
@@ -83,9 +124,10 @@ pub fn add_path(app: &mut App, path: &Path) {
     if !draft_top(app) {
         return;
     }
+    stop(app);
     let source = path.to_str().ok_or_else(|| "The audio path needs to be valid Unicode".to_string())
         .and_then(|path| Source::open(&app.state.session, path));
-    if let Some(Body::Project(project_forms::Form::LoopStarter(draft))) = app.state.dialogs.last_mut().map(|modal| &mut modal.body) {
+    if let Some(draft) = draft_mut(app) {
         draft.add(source);
     }
     app.invalidate();
@@ -142,6 +184,11 @@ mod tests {
             panic!("expected a local loop draft");
         };
         assert_eq!(draft.sources.iter().map(|source| source.name.as_str()).collect::<Vec<_>>(), ["First", "Second"]);
+        key(&mut app, NamedKey::Space);
+        assert!(draft_mut(&mut app).unwrap().auditioning);
+        app.form_click(crate::project_forms::FHit::Tile(0));
+        assert!(!draft_mut(&mut app).unwrap().auditioning);
+        key(&mut app, NamedKey::Space);
         key(&mut app, NamedKey::Escape);
         assert!(!app.modal_open());
         assert_eq!(app.state.session.project, before);

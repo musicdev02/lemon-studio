@@ -8,7 +8,7 @@
 
 use std::path::Path;
 
-use os_model::{ClipSource, PlaylistTrack, TrackLink};
+use os_model::{Arrangement, ChannelSound, Clip, ClipSource, PlaylistTrack, Project, TrackLink};
 
 use crate::{edit::{patterns, playlist as pl}, session::Session};
 
@@ -40,6 +40,10 @@ pub struct Source {
     path: String,
     pub name: String,
     pub quarters: Option<u32>,
+    frames: usize,
+    rate: u32,
+    /// The first valid `smpl` loop, expressed as a half-open frame range.
+    region: Option<(usize, usize)>,
 }
 
 impl Source {
@@ -47,16 +51,63 @@ impl Source {
         let path = crate::plugins::resolve_sample(&s.settings, path);
         let disk = Path::new(&path);
         let name = disk.file_stem().map_or_else(|| "Audio loop".into(), |n| n.to_string_lossy().into_owned());
-        if !disk.is_file() || !s.samples.wave(&s.settings, &path).is_some_and(|wave| wave.frames > 0) {
+        let Some(wave) = disk.is_file().then(|| s.samples.wave(&s.settings, &path)).flatten().filter(|wave| wave.frames > 0) else {
             return Err(format!("Could not read {name} as audio"));
-        }
+        };
         let quarters = os_engine::sample::wav_tags(disk).beats;
-        Ok(Self { path, name, quarters })
+        let region = lemon_sampler::source_info(disk).1.file_loop.and_then(|(start, last)| {
+            let (start, last) = (start as usize, last as usize);
+            (start < last && last < wave.frames).then(|| (start, last + 1))
+        }).filter(|&(start, end)| start != 0 || end != wave.frames);
+        Ok(Self { path, name, quarters, frames: wave.frames, rate: wave.rate, region })
     }
 
     pub fn same_file(&self, other: &Self) -> bool {
         self.path == other.path
     }
+}
+
+struct Fit {
+    length: u32,
+    whole_quarters: f64,
+    window: Option<(f64, f64)>,
+}
+
+impl Fit {
+    fn for_loop(source: &Source, fallback_quarters: f64, ppq: u32) -> Result<Self, String> {
+        let quarters = source.quarters.map_or(fallback_quarters, f64::from);
+        if !(0.25..=128.0).contains(&quarters) {
+            return Err(format!("Use a loop length of 0.25–128 quarter notes for {}", source.name));
+        }
+        let length = (quarters * f64::from(ppq)).round() as u32;
+        let (start, end) = source.region.unwrap_or((0, source.frames));
+        let whole_quarters = f64::from(length) / f64::from(ppq) * source.frames as f64 / (end - start) as f64;
+        let ms = |frame| frame as f64 * 1000.0 / f64::from(source.rate.max(1));
+        let window = source.region.map(|(start, end)| (ms(start), ms(end)));
+        Ok(Self { length, whole_quarters, window })
+    }
+
+    fn stretch(&self, sound: &mut ChannelSound) {
+        sound.stretch[3] = os_model::stretch_mode::STRETCH as u32;
+        sound.set_stretch_time(self.whole_quarters);
+    }
+}
+
+/// The same fitted source window as Send uses, in a temporary song on the preview stream.
+pub fn audition(s: &Session, source: &Source, fallback_quarters: f64) -> Result<Project, String> {
+    let source = Source::open(s, &source.path)?;
+    let fit = Fit::for_loop(&source, fallback_quarters, pl::ppq(s))?;
+    let mut ch = pl::audio_clip_channel();
+    ch.sample_path = Some(source.path);
+    fit.stretch(&mut ch.sound);
+    let mut clip = Clip::new(0, fit.length, 0, ClipSource::Channel(ch.index));
+    clip.window = fit.window;
+    clip.set_gain(1.0);
+    Ok(Project {
+        ppq: s.project.ppq, bar: s.project.bar, tempo: Some(s.tempo()), main_pitch: s.project.main_pitch,
+        channels: vec![ch], arrangements: vec![Arrangement { clips: vec![clip], ..Default::default() }],
+        ..Default::default()
+    })
 }
 
 /// Placement starts at zero in an empty arrangement and at the song playhead otherwise.
@@ -73,7 +124,7 @@ pub fn default_quarters(s: &Session) -> f64 {
 struct Place {
     source: Source,
     track: u16,
-    length: u32,
+    fit: Fit,
 }
 
 pub struct Plan {
@@ -104,26 +155,22 @@ impl Plan {
             return Err("There are not enough free channel indices for these loops".into());
         }
         let position = position(s);
-        let ppq = f64::from(pl::ppq(s));
+        let ppq = pl::ppq(s);
         let mut places = Vec::with_capacity(sources.len());
         for (source, &track) in sources.iter().zip(tracks) {
             // Check again in case the selected file disappeared while the dialog was open.
             let source = Source::open(s, &source.path)?;
-            let quarters = source.quarters.map_or(fallback_quarters, f64::from);
-            if !(0.25..=128.0).contains(&quarters) {
-                return Err(format!("Use a loop length of 0.25–128 quarter notes for {}", source.name));
-            }
-            let length = (quarters * ppq).round() as u32;
-            if position.saturating_add(length) > 1 << 30 {
+            let fit = Fit::for_loop(&source, fallback_quarters, ppq)?;
+            if position.saturating_add(fit.length) > 1 << 30 {
                 return Err("Move the playhead earlier to make room for these loops".into());
             }
-            places.push(Place { source, track, length });
+            places.push(Place { source, track, fit });
         }
         let companion = if layout == Layout::Pattern {
             let pattern = (1..=patterns::MAX).find(|&n| s.project.pattern(n).is_none()
                 && !s.project.arrangements.iter().flat_map(|arr| &arr.clips).any(|clip| clip.source == ClipSource::Pattern(n)))
                 .ok_or("There is no free pattern number for the companion clip")?;
-            let length = places.iter().map(|p| p.length).max().unwrap_or(1);
+            let length = places.iter().map(|p| p.fit.length).max().unwrap_or(1);
             Some((pattern, tracks[needed - 1], length))
         } else {
             None
@@ -134,16 +181,15 @@ impl Plan {
     /// Commit immediately after `prepare`. Every path is cached and every destination is free.
     pub fn apply(self, s: &mut Session) -> usize {
         let count = self.sources.len();
-        let ppq = f64::from(pl::ppq(s));
-        for (n, Place { source, track, length }) in self.sources.into_iter().enumerate() {
+        for (n, Place { source, track, fit }) in self.sources.into_iter().enumerate() {
             let clip = pl::add_audio_clip_on(s, &source.path, track, self.position, None, None).expect("prepared loop");
             let channel = s.project.get_mut().channels.last_mut().expect("new audio channel");
-            channel.sound.stretch[3] = os_model::stretch_mode::STRETCH as u32;
-            channel.sound.set_stretch_time(f64::from(length) / ppq);
+            fit.stretch(&mut channel.sound);
             let mixer = channel.mixer_track;
 
             let arr = pl::arr_mut(s);
-            arr.clips[clip].length = length;
+            arr.clips[clip].length = fit.length;
+            arr.clips[clip].window = fit.window;
             let lane = &mut arr.tracks[usize::from(track)];
             lane.name = Some(source.name);
             lane.grouped = self.layout != Layout::Separate && n > 0;
@@ -262,6 +308,57 @@ mod tests {
         assert!(s.history.steps.is_empty());
         Plan::prepare(&s, &sources[..1], 3.5, Layout::Separate).unwrap().apply(&mut s);
         assert_eq!(pl::clips(&s)[0].length, 384);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn embedded_loop_bounds_match_in_audition_and_saved_arrangement() {
+        let (dir, mut s, _) = fixture("region");
+        s.set_tempo(120.0);
+        let path = dir.join("Region.wav");
+        let pcm: Vec<f32> = (0..RATE).flat_map(|i| {
+            let hz = if i < RATE / 4 { 220.0 } else if i < RATE * 3 / 4 { 440.0 } else { 880.0 };
+            let sample = (std::f32::consts::TAU * hz * i as f32 / RATE as f32).sin() * 0.4;
+            [sample; 2]
+        }).collect();
+        let mut wav = Vec::new();
+        os_engine::wav::write_f32_stereo(&mut wav, RATE, &pcm).unwrap();
+        let mut smpl = [0u8; 60];
+        smpl[28..32].copy_from_slice(&1u32.to_le_bytes());
+        smpl[44..48].copy_from_slice(&(RATE / 4).to_le_bytes());
+        smpl[48..52].copy_from_slice(&(RATE * 3 / 4 - 1).to_le_bytes());
+        wav.extend_from_slice(b"smpl");
+        wav.extend_from_slice(&(smpl.len() as u32).to_le_bytes());
+        wav.extend(smpl);
+        let riff_len = (wav.len() - 8) as u32;
+        wav[4..8].copy_from_slice(&riff_len.to_le_bytes());
+        std::fs::write(&path, wav).unwrap();
+
+        let source = Source::open(&s, path.to_str().unwrap()).unwrap();
+        let original = s.project.clone();
+        let preview = audition(&s, &source, 4.0).unwrap();
+        assert_eq!(s.project, original);
+        assert_eq!(preview.arrangement().unwrap().clips[0].window, Some((250.0, 750.0)));
+        assert_eq!(preview.arrangement().unwrap().clips[0].length, 384);
+
+        Plan::prepare(&s, &[source], 4.0, Layout::Separate).unwrap().apply(&mut s);
+        assert!(!pl::fit_audio(&mut s), "native clip fitting agrees with the loop span");
+        let saved = dir.join("Trimmed.lemon");
+        let before = s.project.clone();
+        crate::project_io::write_in(&mut s, &saved, before, Vec::new(), &mut |_| {}).0.unwrap();
+        let (_, song, _) = crate::project_io::read(&saved).unwrap();
+        let clip = &song.arrangement().unwrap().clips[0];
+        assert_eq!((clip.length, clip.window), (384, Some((250.0, 750.0))));
+        for p in [&preview, &song] {
+            let audio = Engine::new(p, &mut SampleLibrary::default(), RATE, PlayMode::Song).render_all(1024);
+            for start in [RATE / 6, RATE * 7 / 5] {
+                let interval = (start as usize * 2)..((start + RATE / 5) as usize * 2);
+                let left: Vec<f32> = audio[interval].iter().copied().step_by(2).collect();
+                let crossings = left.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count() as u32;
+                assert!(left.iter().any(|v| v.abs() > 0.04));
+                assert!((crossings * 5).abs_diff(440) < 18, "heard {} Hz from the middle of the sample", crossings * 5);
+            }
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
