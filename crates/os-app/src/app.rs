@@ -1022,6 +1022,7 @@ pub enum Drag {
     /// Piano roll: move notes (originals by index), resize their ends, erase, draw velocities.
     NoteMove { x0: f32, y0: f32, orig: Vec<(usize, Note)> },
     NoteResize { x0: f32, orig: Vec<(usize, Note)>, edge: NoteEdge },
+    NoteDrawLength { pattern: u16, history: usize, index: usize, id: u32 },
     NoteStretch { pattern: u16, history: usize, x0: f32, span: (u32, u32), orig: Vec<(usize, Note)> },
     GhostNote { pattern: u16, history: usize, x0: f32, y0: f32, index: usize, original: Note, resize: Option<NoteEdge> },
     NoteErase,
@@ -6294,6 +6295,17 @@ impl App {
                     self.drag_notes(x0, 0.0, &orig, Some(edge));
                     self.state.session.dirty = true;
                 }
+                Drag::NoteDrawLength { pattern, history, index, id } => {
+                    let note = piano::notes(&self.state.session).get(index).copied();
+                    if self.state.pattern() == pattern && self.state.session.history.done == history
+                        && let Some(n) = note.filter(|n| n.id.0 == id)
+                    {
+                        self.draw_note_length(index, n.position);
+                    } else {
+                        self.finish_piano_pattern_gesture(pattern, history);
+                        self.hold_key(None, false);
+                    }
+                }
                 Drag::NoteStretch { pattern, history, x0, span, orig } => {
                     let notes = piano::notes(&self.state.session);
                     if self.state.pattern() == pattern && self.state.session.history.done == history
@@ -6301,7 +6313,7 @@ impl App {
                     {
                         self.stretch_notes(x0, span, &orig);
                     } else {
-                        self.finish_note_stretch(pattern, history);
+                        self.finish_piano_pattern_gesture(pattern, history);
                     }
                 }
                 Drag::GhostNote { pattern, history, x0, y0, index, original, resize } => {
@@ -7645,8 +7657,8 @@ impl App {
             }
             return self.damage_piano();
         }
-        if let Some(Drag::NoteStretch { pattern, history, .. }) = self.drag {
-            return self.finish_note_stretch(pattern, history);
+        if let Some(Drag::NoteStretch { pattern, history, .. } | Drag::NoteDrawLength { pattern, history, .. }) = self.drag {
+            return self.finish_piano_pattern_gesture(pattern, history);
         }
         if matches!(self.drag, Some(Drag::NoteMove { .. } | Drag::NoteResize { .. } | Drag::NoteErase | Drag::NoteMute { .. } | Drag::NotePaint { .. } | Drag::NotePaintDrums { .. })) {
             piano::finish_edit(&mut self.state);
@@ -7687,11 +7699,28 @@ impl App {
         self.damage_piano();
     }
 
-    fn finish_note_stretch(&mut self, pattern: u16, history: usize) {
+    fn finish_piano_pattern_gesture(&mut self, pattern: u16, history: usize) {
         self.drag = None;
         if self.state.session.history.done == history {
             piano::finish_edit_in(&mut self.state, pattern);
         }
+        self.damage_piano();
+    }
+
+    fn draw_note_length(&mut self, index: usize, start: u32) {
+        let Some(g) = self.piano_geom() else { return };
+        let s = &mut self.state;
+        let minimum = if self.alt {
+            1
+        } else {
+            crate::piano_snap::Grid::new(s, &g.bars).map_or(1, |grid| grid.cell(start).1.saturating_sub(start).max(1))
+        };
+        let delta = crate::piano_snap::delta(s, &g, start, g.tick_at(self.mouse.0) - start as f32, self.alt, &[index]);
+        let length = (delta.max(i64::from(minimum)) as u64).min(u64::from(u32::MAX - start)) as u32;
+        piano::pattern_mut(&mut s.session).notes[index].length = length;
+        s.piano.last_len = length;
+        s.session.dirty = true;
+        self.resize_cursor = true;
         self.damage_piano();
     }
 
@@ -9300,19 +9329,36 @@ impl App {
                 self.damage_piano();
             }
             Action::PianoGrid => {
+                let draw_length = self.shift && tool == Tool::Draw;
+                if draw_length {
+                    crate::piano_dlg::cancel_note_tool(s);
+                }
                 piano::snapshot_as(&mut s.session, "Piano roll add note");
                 s.piano.clear_selection();
                 let key = Self::piano_draw_key(s, &g, y, self.alt);
                 let i = piano::add_note(s, ch, crate::piano_snap::place(s, &g, g.tick_at(x), self.alt), key);
-                let i = piano::paint_mono(s, i);
+                let i = if draw_length {
+                    // Shift also bypasses monophonic painting for this gesture.
+                    crate::control_ui::settle_ids(s);
+                    i
+                } else {
+                    piano::paint_mono(s, i)
+                };
                 let n = piano::notes(&s.session)[i];
                 s.piano.last_len = n.length;
-                self.drag = Some(Drag::NoteMove { x0: x, y0: y, orig: vec![(i, n)] });
+                self.drag = Some(if draw_length {
+                    self.resize_cursor = true;
+                    Drag::NoteDrawLength { pattern: s.pattern(), history: s.session.history.done, index: i, id: n.id.0 }
+                } else {
+                    Drag::NoteMove { x0: x, y0: y, orig: vec![(i, n)] }
+                });
                 self.key_velocity = n.velocity;
                 let play = self.audition_note(&n);
                 self.hold_key(Some(i32::from(n.key)), play);
                 // Held without a move, the new note's type cycles (Click-and-hold & special gesture functions).
-                self.hold_start(crate::hold::Kind::NewNote);
+                if !draw_length {
+                    self.hold_start(crate::hold::Kind::NewNote);
+                }
             }
             Action::PianoNote(i) => {
                 let Some(&n) = piano::notes(&s.session).get(i) else { return };
@@ -28492,6 +28538,89 @@ mod tests {
         let four = TimeMarker { kind: TimeMarker::SIGNATURE, ..TimeMarker::new(0, "4/4") };
         assert_eq!(app.state.session.project.pattern(2).unwrap().markers, [four]);
         assert!(start(&app).is_none(), "pattern 1 keeps none");
+    }
+
+    #[test]
+    fn piano_shift_draw_keeps_the_onset_and_draws_the_note_length() {
+        use crate::playlist::Snap;
+        use crate::prefs::{MONO_PAINTING, check, set_check};
+        use crate::snap::EditorSnap;
+        use os_engine::{PlayMode, scheduled_notes};
+        use os_model::{Clip, ClipSource, TimeMarker};
+
+        struct RestoreMono(bool);
+        impl Drop for RestoreMono {
+            fn drop(&mut self) {
+                set_check(&MONO_PAINTING, self.0);
+            }
+        }
+        let _restore = RestoreMono(check(&MONO_PAINTING));
+        set_check(&MONO_PAINTING, true);
+        let (mut app, mut canvas) = piano_with_note(64);
+        let pattern = app.state.pattern();
+        let channel = piano::channel(&app.state).unwrap();
+        let voice = Note { key: 60, length: 160, velocity: 67, ..Note::step(channel, 132) };
+        let marker = |position, numerator, denominator| TimeMarker {
+            kind: TimeMarker::SIGNATURE, numerator, denominator, ..TimeMarker::new(position, "Meter")
+        };
+        let p = piano::pattern_mut(&mut app.state.session);
+        p.notes = vec![voice];
+        p.markers = vec![marker(0, 7, 8), marker(192, 5, 4)];
+        crate::edit::playlist::arr_mut(&mut app.state.session).clips = vec![Clip::new(500, 672, 0, ClipSource::Pattern(pattern))];
+        let style = Note { length: 77, fine_pitch: 127, pan: 45, velocity: 88, release: 39, mod_x: 163, mod_y: 94, ..voice };
+        app.state.piano.last_controls = Some(style);
+        app.state.piano.last_len = style.length;
+        app.state.piano.colour = 3;
+        app.state.piano.snap = EditorSnap::Grid(Snap::Beat);
+        app.mark_saved();
+
+        let rows = |app: &App| app.state.session.project.pattern(pattern).unwrap().notes.iter().map(|n| (*n, n.id.0)).collect::<Vec<_>>();
+        let schedule = |app: &App| scheduled_notes(&app.state.session.project, PlayMode::Song);
+        let original = rows(&app);
+        let initial_audio = schedule(&app);
+        let history = app.state.session.history.done;
+        let draw = |app: &mut App, canvas: &mut Canvas, key, from, end, alt| {
+            frame(app, canvas, None);
+            let g = app.piano_geom().unwrap();
+            let r = g.note_rect(&Note { key, ..voice }).unwrap();
+            app.shift = true;
+            app.alt = alt;
+            app.mouse_move(g.x_of(from), r.cy());
+            assert_eq!(app.hover, Some(Action::PianoGrid));
+            app.mouse_down();
+            app.shift = false;
+            app.mouse_move(g.x_of(end), r.cy() + 2.0 * g.row);
+            app.mouse_up();
+            app.alt = false;
+        };
+        draw(&mut app, &mut canvas, 64, 145.0, 253.0, false);
+        let snapped = rows(&app);
+        assert_eq!(snapped.len(), 2);
+        assert_eq!(snapped[0], original[0], "Shift keeps the overlapping note that monophonic painting would remove");
+        let expect = Note { key: 64, position: 144, length: 144, group: 3, ..style };
+        assert_eq!(snapped[1].0, expect);
+        assert_eq!(app.state.piano.last_len, 144);
+        assert_eq!(app.state.session.history.done, history + 1);
+        let snapped_audio = schedule(&app);
+        assert_eq!(snapped_audio, [(632, 160, usize::from(channel), 60, 67), (644, 144, usize::from(channel), 64, 88)]);
+
+        draw(&mut app, &mut canvas, 68, 312.0, 341.0, true);
+        let with_free = rows(&app);
+        assert_eq!(with_free[..2], snapped);
+        assert_eq!(with_free[2].0, Note { key: 68, position: 312, length: 29, ..expect });
+        assert_eq!(app.state.session.history.done, history + 2);
+        let audio = schedule(&app);
+        assert_eq!(audio[2], (812, 29, usize::from(channel), 68, 88));
+        let path = std::env::temp_dir().join(format!("lemon-piano-shift-draw-{}.lemon", std::process::id()));
+        app.save_to(path.clone());
+        let mut reopened = App::new(None);
+        crate::project_io::open_headless(&mut reopened.state.session, &path).unwrap();
+        assert_eq!((rows(&reopened), schedule(&reopened)), (with_free, audio));
+        std::fs::remove_file(path).unwrap();
+        app.undo_key(false);
+        assert_eq!((rows(&app), schedule(&app), app.state.session.history.done), (snapped, snapped_audio, history + 1));
+        app.undo_key(false);
+        assert_eq!((rows(&app), schedule(&app), app.state.session.history.done), (original, initial_audio, history));
     }
 
     #[test]
