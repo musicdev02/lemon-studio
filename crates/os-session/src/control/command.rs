@@ -2052,7 +2052,7 @@ impl Command {
                     sample_path: sample.clone().filter(|p| !p.is_empty()),
                     layer_children,
                     envelopes: Default::default(),
-                    rack: Default::default(),
+                    rack: os_model::ChannelRack { group: crate::edit::rack::group_for_new_channel(&s.project, None), ..Default::default() },
                     misc: Default::default(),
                     sound: if kind == ChannelKind::AudioClip && sample.as_deref().is_some_and(|p| !p.is_empty()) { os_model::ChannelSound { sampler_flags: Some(os_model::ChannelSound::AUDIO_CLIP_FLAGS), ..Default::default() } } else { Default::default() },
                     lemon_icon: None,

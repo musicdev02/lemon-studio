@@ -306,7 +306,7 @@ impl Tab {
             Tab::Pan => f(n.pan, 128.0),
             Tab::X => f(n.mod_x, 255.0),
             Tab::Y => f(n.mod_y, 255.0),
-            Tab::Shift => (n.position % per_step.max(1)) as f32 / per_step.max(1) as f32,
+            Tab::Shift => (n.position % per_step.max(1)) as f32 / per_step.saturating_sub(1).max(1) as f32,
             Tab::Rep => f(n.repeat, f32::from(Note::MAX_REPEAT)),
         }
         .clamp(0.0, 1.0)
@@ -2628,54 +2628,108 @@ pub fn fill_hit(s: &mut State, h: FillHit) {
 pub const LOOP_MODE_STEP: &str = "Set pattern loop mode";
 pub const LOOP_POINT_STEP: &str = "Set advanced looping settings";
 
-/// The points crossed by a graph editor gesture take the interpolated value between consecutive cursor positions.
-pub fn graph_set(s: &mut State, (first, a): (u32, f32), (last, b): (u32, f32)) -> Option<String> {
-    let row = s.selected_channel;
-    let tab = s.rack.graph_tab;
-    let ps = per_step(&s.session);
-    crate::mixer::track_ids(s);
-    let channel = ch_id(s, row)?;
-    let notes = row_notes(&s.session, row);
-    let mut edited = notes.clone();
-    let mut text = None;
-    let mut seen = None;
-    for note in edited.iter_mut() {
-        let step = note.position / ps;
-        if step < first.min(last) || step > first.max(last) || seen == Some(step) {
-            continue;
-        }
-        seen = Some(step);
-        let value = if first == last { b } else {
-            let part = (f64::from(step) - f64::from(first)) / (f64::from(last) - f64::from(first));
-            a + part as f32 * (b - a)
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum GraphMode {
+    Draw,
+    Ramp,
+    Scale,
+    Reset,
+}
+
+/// One press and drag in the graph editor. A ramp or scale is recalculated from the notes before the press.
+#[derive(Clone, Debug)]
+pub struct GraphStroke {
+    target: (usize, u16, Tab),
+    mode: GraphMode,
+    first: Option<(u32, f32)>,
+    last: Option<(u32, f32)>,
+    before: std::sync::Arc<[Note]>,
+}
+
+impl GraphStroke {
+    pub fn start(s: &mut State, right: bool, ctrl: bool, alt: bool) -> Self {
+        crate::control_ui::settle_ids(s);
+        s.session.history.end_run_of(crate::history::Run::Graph);
+        let mode = if alt { GraphMode::Reset } else if ctrl { GraphMode::Scale } else if right { GraphMode::Ramp } else { GraphMode::Draw };
+        let row = s.selected_channel;
+        let before = if matches!(mode, GraphMode::Ramp | GraphMode::Scale) { row_notes(&s.session, row).into() } else { Default::default() };
+        Self { target: (row, s.pattern(), s.rack.graph_tab), mode, first: None, last: None, before }
+    }
+
+    pub fn applies_to(&self, s: &State) -> bool {
+        self.target == (s.selected_channel, s.pattern(), s.rack.graph_tab)
+    }
+
+    /// Apply this cursor position as part of the stroke. Right draws a ramp, Ctrl scales and Alt restores defaults
+    /// (Image-Line's public Channel Rack manual, Graph Editor).
+    pub fn set(&mut self, s: &mut State, (step, value): (u32, f32)) -> Option<String> {
+        let point = (step, value);
+        let first = *self.first.get_or_insert(point);
+        let previous = self.last.replace(point).unwrap_or(point);
+        let (row, _, tab) = self.target;
+        let ps = per_step(&s.session);
+        let channel = ch_id(s, row)?;
+        let notes = row_notes(&s.session, row);
+        let mut edited = if matches!(self.mode, GraphMode::Ramp | GraphMode::Scale) { self.before.to_vec() } else { notes.clone() };
+        let text = if self.mode == GraphMode::Scale {
+            let reference = edited.iter().find(|n| n.position / ps == first.0)?;
+            let reference = tab.get(reference, ps);
+            for note in &mut edited {
+                let old = tab.get(note, ps);
+                let scaled = if reference > 0.0 { old * value / reference } else { old + value };
+                if scaled != old {
+                    tab.set(note, scaled, ps);
+                }
+            }
+            edited.iter().find(|n| n.position / ps == first.0).map(|n| tab.text(n, ps))
+        } else {
+            let (a, b) = if self.mode == GraphMode::Ramp { first } else { previous };
+            let mut seen = std::collections::BTreeSet::new();
+            let mut text = None;
+            for note in &mut edited {
+                let at = note.position / ps;
+                if at < a.min(step) || at > a.max(step) || !seen.insert(at) {
+                    continue;
+                }
+                let v = match self.mode {
+                    GraphMode::Reset => tab.get(&Note::step(note.channel, 0), ps),
+                    _ if a == step => value,
+                    _ => {
+                        let part = (f64::from(at) - f64::from(a)) / (f64::from(step) - f64::from(a));
+                        b + part as f32 * (value - b)
+                    }
+                };
+                tab.set(note, v, ps);
+                text = Some(tab.text(note, ps));
+            }
+            // An ordinary press over an empty column adjusts the preceding note.
+            if text.is_none() && a == step && self.mode == GraphMode::Draw {
+                if let Some(note) = edited.iter_mut().filter(|n| n.position / ps <= step).max_by_key(|n| n.position) {
+                    tab.set(note, value, ps);
+                    text = Some(tab.text(note, ps));
+                }
+            }
+            text
         };
-        tab.set(note, value, ps);
-        text = Some(tab.text(note, ps));
-    }
-    // A press over an empty column adjusts the preceding note, as before.
-    if text.is_none() && first == last {
-        let note = edited.iter_mut().filter(|n| n.position / ps <= last).max_by_key(|n| n.position)?;
-        tab.set(note, b, ps);
-        text = Some(tab.text(note, ps));
-    }
-    if edited != notes {
-        let name = match tab {
-            Tab::Note => "Graph editor change note",
-            Tab::Vel => "Graph editor change velocity",
-            Tab::Rel => "Graph editor change release",
-            Tab::Fine => "Graph editor change fine pitch",
-            Tab::Pan => "Graph editor change pan",
-            Tab::X => "Graph editor change mod X",
-            Tab::Y => "Graph editor change mod Y",
-            Tab::Shift => "Graph editor change time shift",
-            Tab::Rep => "Graph editor change repeat",
-        };
-        let set = move |_: &State, pattern| vec![Command::SetNotes { pattern, channel: Some(channel), notes: edited.iter().map(|n| crate::control::command::NoteIn::of(n, channel)).collect() }];
-        if let Some(e) = on_pattern(s, name, Some(crate::history::Run::Graph), false, set) {
-            s.message = Some(e);
+        if edited != notes {
+            let name = match tab {
+                Tab::Note => "Graph editor change note",
+                Tab::Vel => "Graph editor change velocity",
+                Tab::Rel => "Graph editor change release",
+                Tab::Fine => "Graph editor change fine pitch",
+                Tab::Pan => "Graph editor change pan",
+                Tab::X => "Graph editor change mod X",
+                Tab::Y => "Graph editor change mod Y",
+                Tab::Shift => "Graph editor change time shift",
+                Tab::Rep => "Graph editor change repeat",
+            };
+            let set = move |_: &State, pattern| vec![Command::SetNotes { pattern, channel: Some(channel), notes: edited.iter().map(|n| crate::control::command::NoteIn::of(n, channel)).collect() }];
+            if let Some(e) = on_pattern(s, name, Some(crate::history::Run::Graph), false, set) {
+                s.message = Some(e);
+            }
         }
+        text
     }
-    text
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -3771,6 +3825,64 @@ mod tests {
         let e = euclid(8, 3);
         assert_eq!(e.iter().filter(|&&b| b).count(), 3);
         assert!(e[0]);
+    }
+
+    #[test]
+    fn new_and_cloned_channels_remain_visible_in_a_named_group() {
+        let mut app = App::new(None);
+        let s = &mut app.state;
+        let group = Group { name: "Drums".into(), members: [1].into() };
+        set_groups(&mut s.session, &[group], Some(0));
+        show_filter(s, Filter::Group(0));
+        crate::mixer::track_ids(s);
+        let old = s.session.project.channels[0].id.0;
+        let first = s.session.project.channels.len();
+        let add = Command::AddChannel { name: None, plugin: None, sample: None, track: None, kind: None, color: None, target: None, points: Vec::new(), children: Vec::new() };
+        crate::control_ui::command(s, "Add", None, vec![add]).unwrap();
+        assert_eq!(shown(&s.session), [1, first]);
+        crate::control_ui::command(s, "Clone", None, vec![Command::CloneChannel { channel: old, at_end: false }]).unwrap();
+        assert_eq!(shown(&s.session), [1, 2, first + 1]);
+        assert!(crate::history_ui::undo(s).is_some());
+        assert_eq!(shown(&s.session), [1, first]);
+        assert!(crate::history_ui::redo(s).is_some());
+        assert_eq!(shown(&s.session), [1, 2, first + 1]);
+    }
+
+    #[test]
+    fn step_graph_ramp_scale_and_reset_are_separate_undo_steps() {
+        let mut app = App::new(None);
+        app.state.selected_channel = 0;
+        app.state.rack.graph_tab = Tab::Vel;
+        let n = app.state.pattern().max(1);
+        let ch = app.state.session.project.channels[0].index;
+        let step = per_step(&app.state.session);
+        crate::edit::patterns::pat_mut(&mut app.state.session, n).notes = (0..4).map(|i| Note { velocity: 80, ..Note::step(ch, i * step) }).collect();
+        let s = &mut app.state;
+        let values = |s: &State| row_notes(&s.session, 0).iter().map(|n| n.velocity).collect::<Vec<_>>();
+        let count = s.session.history.done();
+        let mut ramp = GraphStroke::start(s, true, false, false);
+        ramp.set(s, (0, 0.25));
+        ramp.set(s, (3, 1.0));
+        assert_eq!(values(s), [32, 64, 96, 128]);
+        ramp.set(s, (2, 0.75));
+        assert_eq!(values(s), [32, 64, 96, 80], "shortening the ramp restores columns that leave its range");
+        crate::history::settle(&mut s.session);
+
+        let mut scale = GraphStroke::start(s, false, true, false);
+        scale.set(s, (1, 0.25));
+        assert_eq!(values(s), [16, 32, 48, 40]);
+        crate::history::settle(&mut s.session);
+
+        let mut reset = GraphStroke::start(s, false, false, true);
+        reset.set(s, (1, 0.0));
+        reset.set(s, (2, 1.0));
+        assert_eq!(values(s), [16, 100, 100, 40]);
+        crate::history::settle(&mut s.session);
+        assert_eq!(s.session.history.done(), count + 3);
+        for expected in [[16, 32, 48, 40], [32, 64, 96, 80], [80; 4]] {
+            assert!(crate::history_ui::undo(s).is_some());
+            assert_eq!(values(s), expected);
+        }
     }
 
     #[test]

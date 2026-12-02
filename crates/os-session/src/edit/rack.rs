@@ -1,5 +1,6 @@
 // Copyright (C) 2026 ItsAlphaNeon
 // Copyright (C) 2026 thacer13
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -32,6 +33,15 @@ pub fn set_filter(s: &mut crate::session::Session, f: Filter) {
         };
         std::mem::replace(&mut p.current_group, now) != now
     });
+}
+
+/// Where a new row belongs so it is visible in the current channel filter. All keeps a clone's existing group.
+pub fn group_for_new_channel(p: &Project, existing: Option<u32>) -> Option<u32> {
+    match filter(p) {
+        Filter::All => existing,
+        Filter::Group(g) => file_group(p, g),
+        Filter::Unsorted => None,
+    }
 }
 
 /// Tests: the groups `groups` in this order, "Unsorted" after them (or at `unsorted_at`), each channel in its first.
@@ -354,6 +364,7 @@ pub fn clone_channel_in(s: &mut crate::session::Session, row: usize, at_end: boo
     c.id = os_model::Id::NONE;
     c.name = Some(clone_name(s, row));
     (c.rack.locked, c.rack.zipped) = (false, false);
+    c.rack.group = group_for_new_channel(&s.project, c.rack.group);
     let auto = s.project.automation(from).cloned();
     let at = if at_end { s.project.channels.len() } else { row + 1 };
     crate::control::command::put_channel_back(s, at, c);
@@ -491,6 +502,7 @@ pub fn read_channel_state(path: &std::path::Path) -> Result<os_model::Channel, S
 
 pub fn push_channel_in(s: &mut crate::session::Session, mut ch: os_model::Channel) {
     ch.index = s.project.channels.len() as u16;
+    ch.rack.group = group_for_new_channel(&s.project, None);
     s.project.get_mut().channels.push(ch);
     s.touched.views.push(crate::session::View::RackAutosize);
 }
@@ -680,6 +692,7 @@ pub fn play_project_in(s: &crate::session::Session) -> Project {
     // Playback reads nothing of the rack's locks and zips: without them, locking or zipping builds no new engine.
     for c in &mut p.channels {
         (c.rack.locked, c.rack.zipped) = (false, false);
+    c.rack.group = group_for_new_channel(&s.project, c.rack.group);
     }
     p.tempo = Some(s.tempo());
     // The pattern shown: a song with no clips plays it (os-engine), not the one the project was opened or saved on.

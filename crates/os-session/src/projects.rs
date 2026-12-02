@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -70,7 +71,9 @@ pub fn add_plugin_channel(p: &mut Project, name: &str) -> usize {
 pub fn add_channel(p: &mut Project) -> usize {
     let index = p.channels.iter().map(|c| c.index + 1).max().unwrap_or(0);
     let track = (p.channels.iter().map(|c| c.mixer_track).max().unwrap_or(0) + 1).min(crate::edit::mixer::max_insert(p));
-    p.channels.push(sampler_channel(index, crate::plugins::LEMON_SAMPLER, track));
+    let mut channel = sampler_channel(index, crate::plugins::LEMON_SAMPLER, track);
+    channel.rack.group = crate::edit::rack::group_for_new_channel(p, None);
+    p.channels.push(channel);
     p.channels.len() - 1
 }
 

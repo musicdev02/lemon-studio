@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -762,7 +763,7 @@ fn graph_editor(ui: &mut Ui, s: &State, sx: f32, first: u32, shown: u32) {
     }
     ui.c.pop_clip();
     let hint = match ch {
-        Some(_) => format!("Step parameters: {} - click / drag to set (left or right button)", tab.label()),
+        Some(_) => format!("Step parameters: {} - drag to edit, right-drag to ramp, Ctrl to scale, Alt to reset", tab.label()),
         None => "Step parameters".into(),
     };
     ui.hit(bars, Action::RackGraphArea, hint);

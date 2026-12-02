@@ -1039,7 +1039,7 @@ pub enum Drag {
     RackDots { x0: f32, p0: u32 },
     RackLen { y0: f32, v0: u32 },
     RackLoopLen { row: usize, y0: f32, v0: i32 },
-    RackGraph { row: usize, pattern: u16, tab: crate::rack::Tab, last: Option<(u32, f32)> },
+    RackGraph(crate::rack::GraphStroke),
     /// A dialog's caption (offset of the mouse from its top-left), the file list's scroll bar (`ratio` = list pixels
     /// per pixel moved), spec: ui/dialogs.md.
     Dialog { dx: f32, dy: f32 },
@@ -5964,7 +5964,7 @@ impl App {
                     self.hint = Cow::Owned(hint);
                     self.invalidate();
                 }
-                Drag::RackGraph { .. } => self.rack_graph_at((x, y)),
+                Drag::RackGraph(_) => self.rack_graph_at((x, y)),
                 Drag::Dialog { dx, dy } => self.dialog_drag(x - dx, y - dy),
                 Drag::DialogBar { y0, s0, ratio } => self.dialog_scroll(s0 + (y - y0) * ratio),
                 Drag::PatternBox { y0, p0 } => {
@@ -9251,22 +9251,15 @@ impl App {
         }
     }
 
-    fn rack_graph_press(&mut self) {
-        crate::control_ui::settle_ids(&mut self.state);
-        self.state.session.history.end_run_of(crate::history::Run::Graph);
-        self.drag = Some(Drag::RackGraph {
-            row: self.state.selected_channel,
-            pattern: self.state.pattern(),
-            tab: self.state.rack.graph_tab,
-            last: None,
-        });
+    fn rack_graph_press(&mut self, right: bool) {
+        self.drag = Some(Drag::RackGraph(crate::rack::GraphStroke::start(&mut self.state, right, self.ctrl, self.alt)));
         self.rack_graph_at(self.mouse);
     }
 
     /// A graph stroke belongs to the channel, pattern and tab that were showing on its press.
     fn rack_graph_at(&mut self, (x, y): (f32, f32)) {
-        let Some(Drag::RackGraph { row, pattern, tab, last }) = self.drag else { return };
-        if (row, pattern, tab) != (self.state.selected_channel, self.state.pattern(), self.state.rack.graph_tab) {
+        let Some(Drag::RackGraph(stroke)) = self.drag.as_mut() else { return };
+        if !stroke.applies_to(&self.state) {
             self.state.session.history.end_run_of(crate::history::Run::Graph);
             self.drag = None;
             return;
@@ -9275,11 +9268,9 @@ impl App {
         let x = x.clamp(bars.x + 2.0, bars.right() - 2.0);
         let Some(step) = views::rack::step_at(&self.state, x) else { return };
         let value = ((bars.bottom() - y) / bars.h).clamp(0.0, 1.0);
-        let point = (step, value);
-        if let Some(text) = crate::rack::graph_set(&mut self.state, last.unwrap_or(point), point) {
+        if let Some(text) = stroke.set(&mut self.state, (step, value)) {
             self.hint = Cow::Owned(text);
         }
-        self.drag = Some(Drag::RackGraph { row, pattern, tab, last: Some(point) });
         self.invalidate();
     }
 
@@ -9358,7 +9349,7 @@ impl App {
                 self.state.session.history.end_run_of(crate::history::Run::Loop(i));
                 self.drag = Some(Drag::RackLoopLen { row: i, y0: mouse.1, v0: rk::loop_box_value(&self.state.session, i) });
             }
-            Action::RackGraphArea => self.rack_graph_press(),
+            Action::RackGraphArea => self.rack_graph_press(false),
             Action::RackGraphTab(i) => self.state.rack.graph_tab = rk::Tab::ALL[i.min(rk::Tab::ALL.len() - 1)],
             Action::RackFill(h) => rk::fill_hit(&mut self.state, h),
             _ => return false,
@@ -9393,7 +9384,7 @@ impl App {
                 return true;
             }
             Action::RackGraphArea => {
-                self.rack_graph_press();
+                self.rack_graph_press(true);
                 return true;
             }
             _ => return false,
