@@ -126,6 +126,7 @@ pub mod citrus_ui;
 pub use os_session::smith;
 pub mod smith_ui;
 pub mod chord_tool;
+pub mod note_properties;
 pub use os_session::slicer;
 pub mod slicer_ui;
 pub use os_session::drums;

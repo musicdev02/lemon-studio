@@ -69,6 +69,15 @@ pub enum Overlay {
     Scrub(f32),
 }
 
+#[derive(Debug, Clone, Copy)]
+struct NoteClick {
+    pattern: u16,
+    index: usize,
+    note: Note,
+    at: std::time::Instant,
+    point: (f32, f32),
+}
+
 #[derive(Debug, Clone)]
 pub struct PianoState {
     /// Time scroll in ticks (left edge of the grid).
@@ -92,6 +101,7 @@ pub struct PianoState {
     pub scale: usize,
     /// Chord entry stamped by Draw on the grid, or 0 for a single note.
     pub stamp: usize,
+    note_click: Option<NoteClick>,
     /// Key held with the mouse (keyboard press or a dragged note), lit on the keyboard (§4).
     pub held: Option<i32>,
     /// Keys held on the typing keyboard as (channel index, key), lit too (ui/typing-keyboard.md).
@@ -143,6 +153,7 @@ impl Default for PianoState {
             scale_root: 0,
             scale: 0,
             stamp: 0,
+            note_click: None,
             held: None,
             typed: Vec::new(),
             tool: Tool::Draw,
@@ -167,6 +178,18 @@ impl Default for PianoState {
 }
 
 impl PianoState {
+    pub fn note_double_click(&mut self, pattern: u16, index: usize, note: Note, point: (f32, f32)) -> bool {
+        let at = std::time::Instant::now();
+        let double = self.note_click.is_some_and(|p| p.pattern == pattern && p.index == index && p.note == note
+            && at.duration_since(p.at).as_millis() < 400 && (p.point.0 - point.0).hypot(p.point.1 - point.1) <= 4.0);
+        self.note_click = (!double).then_some(NoteClick { pattern, index, note, at, point });
+        double
+    }
+
+    pub fn clear_note_click(&mut self) {
+        self.note_click = None;
+    }
+
     /// Selected note indices (into the pattern's notes) for this pattern and channel.
     pub fn selection(&self, pattern: u16, channel: Option<u16>) -> Vec<usize> {
         match channel {

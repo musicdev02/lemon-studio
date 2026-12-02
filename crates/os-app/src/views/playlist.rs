@@ -1647,6 +1647,7 @@ pub fn paint_overlays(ui: &mut Ui, s: &State) {
             pl::EditTarget::MixerInsert(_) => "How many mixer tracks to insert: type a number, Enter inserts, Esc cancels",
             pl::EditTarget::MixerGroup(_) => "Group name: type, Enter creates the group, Esc cancels",
             pl::EditTarget::Chords => "Chords, one a bar (C G Am F, or I V vi IV; \"Am:\" first sets the key): Enter writes them into the piano roll, Esc cancels",
+            pl::EditTarget::NoteProperty(_) => "Enter a whole number. Enter accepts the value, Esc cancels.",
             _ => "Type, Enter accepts, Esc cancels",
         };
         ui.hit(r, Action::Swallow, hint);

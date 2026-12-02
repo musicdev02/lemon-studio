@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -23,7 +24,7 @@ use crate::piano_dlg::{self as dlg, Act, KB_W, KEY_W, Knob, Tool};
 use crate::views::piano::{TOP_KEY, is_black, key_name};
 
 /// Each dialog's size, by `Tool::index`; Limit's with both sections open.
-const SIZES: [(f32, f32); Tool::COUNT] = [(198.0, 241.0), (162.0, 160.0), (172.0, 277.0), (432.0, 295.0), (172.0, 245.0), (212.0, 323.0), (281.0, 309.0), (281.0, 296.0), (281.0, 439.0)];
+const SIZES: [(f32, f32); Tool::COUNT] = [(198.0, 241.0), (162.0, 160.0), (172.0, 277.0), (432.0, 295.0), (172.0, 245.0), (212.0, 323.0), (281.0, 309.0), (281.0, 296.0), (281.0, 439.0), (382.0, 266.0)];
 
 /// The panel heights under Limit's two section headers (piano-limit.md §1): a collapsed section's comes off the window.
 const PANELS: [f32; 2] = [67.0, 110.0];
@@ -94,6 +95,7 @@ pub fn paint(ui: &mut Ui, s: &State, _f: &FrameInfo) {
         Tool::Quantize => quant(ui, s, x0, y0),
         Tool::Chop => chop(ui, s, x0, y0),
         Tool::Randomize => rand(ui, s, x0, y0),
+        Tool::Properties => properties(ui, s, x0, y0),
     }
 
     // Reset, Accept.
@@ -102,6 +104,36 @@ pub fn paint(ui: &mut Ui, s: &State, _f: &FrameInfo) {
         let hov = ui.hit(r, Action::PianoDlg(act), hint);
         super::button_face(ui, r, if hov { Look::Hover } else { Look::Off });
         label(ui, lf, r.cx(), r.cy(), 0, if hov { t.tx(0xffffff) } else { t.text }, name);
+    }
+}
+
+fn properties(ui: &mut Ui, s: &State, x: f32, y: f32) {
+    use crate::note_properties::{Field, Flag};
+    let Some(draft) = &s.piano_dlg.properties else { return };
+    let note = &draft.note;
+    let t = ui.t;
+    let f = Font::new(14);
+    for (i, field) in Field::ALL.into_iter().enumerate() {
+        let x = x + 16.0 + (i / 6) as f32 * 180.0;
+        let y = y + 35.0 + (i % 6) as f32 * 25.0;
+        label(ui, f, x, y + 10.0, -1, t.text, field.name());
+        let r = Rect::new(x + 88.0, y, 75.0, 20.0);
+        let hover = ui.hit(r, Action::PianoDlg(Act::PropertyField(field)), field.name());
+        super::button_face(ui, r, if hover { Look::Hover } else { Look::Off });
+        let value = if field == Field::Key {
+            format!("{} ({})", field.value(note), key_name(i32::from(note.key)))
+        } else {
+            field.value(note).to_string()
+        };
+        label(ui, f, r.cx(), r.cy(), 0, t.text, &value);
+    }
+    for (i, flag) in Flag::ALL.into_iter().enumerate() {
+        let cx = x + 20.0 + i as f32 * 120.0;
+        let cy = y + 186.0;
+        let r = Rect::new(cx - 8.0, cy - 9.0, 112.0, 19.0);
+        let hover = ui.hit(r, Action::PianoDlg(Act::PropertyFlag(flag)), flag.name());
+        led(ui, cx, cy, flag.is_on(note), hover, false);
+        label(ui, f, cx + 11.0, cy, -1, t.text, flag.name());
     }
 }
 

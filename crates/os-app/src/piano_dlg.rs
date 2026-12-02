@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -30,11 +31,12 @@ pub enum Tool {
     Quantize,
     Chop,
     Randomize,
+    Properties,
 }
 
 impl Tool {
     /// How many there are (`Ui::pos`).
-    pub const COUNT: usize = 9;
+    pub const COUNT: usize = 10;
 
     pub fn title(self) -> &'static str {
         match self {
@@ -47,6 +49,7 @@ impl Tool {
             Tool::Quantize => "Piano roll - quantizer",
             Tool::Chop => "Piano roll - chopper",
             Tool::Randomize => "Piano roll - randomizer",
+            Tool::Properties => "Note properties",
         }
     }
 
@@ -72,6 +75,7 @@ impl Tool {
             Tool::Quantize => "Piano roll quantize",
             Tool::Chop => "Piano roll chop",
             Tool::Randomize => "Piano roll randomize",
+            Tool::Properties => "Piano roll note properties",
         }
     }
 
@@ -86,6 +90,7 @@ impl Tool {
             Tool::Quantize => "quantized",
             Tool::Chop => "chopped",
             Tool::Randomize => "randomized",
+            Tool::Properties => "updated note properties",
         }
     }
 
@@ -192,6 +197,8 @@ pub enum Act {
     Keys,
     Ruler,
     Scroll,
+    PropertyField(crate::note_properties::Field),
+    PropertyFlag(crate::note_properties::Flag),
     Reset,
     Accept,
 }
@@ -230,6 +237,7 @@ pub struct Ui {
     pub chop: chop::Settings,
     pub chop_pat: chop::ChopPattern,
     pub rand: randomize::Settings,
+    pub properties: Option<crate::note_properties::Draft>,
     /// Limit's collapsed sections (`Act::Collapse`); a view setting, kept as it is.
     pub collapsed: [bool; 2],
     /// Limit's keyboard view: px from C0's left edge to the view's.
@@ -442,6 +450,7 @@ pub fn open(s: &mut State, tool: Tool) {
         Tool::Chop => (d.chop, d.chop_pat) = (d.kept_chop, d.kept_chop_pat.clone()),
         // The seeds go on from where they are (piano-randomize.md §2).
         Tool::Randomize => d.rand = randomize::Settings { pattern_seed: d.rand.pattern_seed, levels_seed: d.rand.levels_seed, ..d.kept_rand },
+        Tool::Properties => return,
     }
     preview(s);
 }
@@ -553,6 +562,7 @@ fn run(s: &mut State, step: Option<&'static str>) -> bool {
     }
     let d = &s.piano_dlg;
     match d.tool {
+        Tool::Properties => false,
         Tool::Flam => {
             let set = d.flam;
             let off = set.offset(u32::from(s.session.project.ppq.max(4)), s.tempo());
@@ -728,6 +738,9 @@ fn restore(s: &mut State) -> bool {
 /// Accept: the result becomes one undo step, the settings are kept for the next opening. Returns the status text.
 pub fn accept(s: &mut State) -> String {
     let (tool, on_events) = (s.piano_dlg.tool, s.piano_dlg.on_events);
+    if tool == Tool::Properties {
+        return s.piano_dlg.properties.take().map_or("Note properties unchanged", |draft| draft.apply(s)).into();
+    }
     let who = if on_events { "Event editor" } else { "Piano roll" };
     // Accept applies what was previewed: after a switch to another pattern, the previewed one only gets its notes back.
     let here = s.piano_dlg.session.as_ref().is_some_and(|se| se.pattern == s.pattern());
@@ -748,6 +761,7 @@ pub fn accept(s: &mut State) -> String {
         Tool::Quantize => (d.kept_quant, d.kept_quant_tpl) = (d.quant, d.quant_tpl.clone()),
         Tool::Chop => (d.kept_chop, d.kept_chop_pat) = (d.chop, d.chop_pat.clone()),
         Tool::Randomize => d.kept_rand = d.rand,
+        Tool::Properties => {}
     }
     let step = if on_events { crate::events::EDIT } else { tool.step() };
     if run(s, Some(step)) {
@@ -769,11 +783,20 @@ impl Ui {
 pub fn cancel(s: &mut State) {
     restore(s);
     s.piano_dlg.session = None;
+    s.piano_dlg.properties = None;
 }
 
 /// A dialog control: a switch flips (Preserve start times only while Flip horizontally is on), Reset puts the open
 /// dialog's controls back to their defaults; the notes follow.
 pub fn act(s: &mut State, a: Act) {
+    if let Some(draft) = s.piano_dlg.properties.as_mut() {
+        match a {
+            Act::Reset => draft.note = draft.original,
+            Act::PropertyFlag(flag) => flag.toggle(&mut draft.note),
+            _ => {}
+        }
+        return;
+    }
     let span = limit::span(&base_targets(s));
     let (d, lane) = (&mut s.piano_dlg, s.piano.lane);
     match a {
@@ -791,6 +814,7 @@ pub fn act(s: &mut State, a: Act) {
             Tool::Quantize => (d.quant, d.quant_tpl) = (quantize::Settings::default(), quantize::Template::default()),
             Tool::Chop => (d.chop, d.chop_pat) = (chop::Settings::default(), chop::ChopPattern::default()),
             Tool::Randomize => d.rand = d.rand.reset(),
+            Tool::Properties => return,
         },
         Act::RandPattern => d.rand.pattern = !d.rand.pattern,
         Act::RandLevels => d.rand.levels = !d.rand.levels,

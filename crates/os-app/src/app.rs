@@ -295,6 +295,7 @@ pub enum Action {
     PianoLaneMenu,
     PianoColourMenu,
     PianoHelpersMenu,
+    PianoProperties,
     /// Toolbar "Piano roll tools" button: the Tools menu (spec: ui/piano-roll.md §11).
     PianoToolsMenu,
     /// Toolbar magnet: the Snap menu; right-click: Stock note lengths (spec: ui/piano-snap.md §1).
@@ -3639,6 +3640,24 @@ impl App {
         self.invalidate();
     }
 
+    pub fn open_note_properties(&mut self, note: Option<usize>) {
+        let tool = crate::piano_dlg::Tool::Properties;
+        if self.state.shown(Win::PianoDlg) {
+            if self.state.piano_dlg.tool == tool && note.is_none() {
+                self.state.raise(Win::PianoDlg);
+                self.invalidate();
+                return;
+            }
+            self.act(Action::CloseWin(Win::PianoDlg));
+        }
+        let Some(draft) = crate::note_properties::Draft::open(&self.state, note) else {
+            self.say("Select a note to edit its properties".into());
+            return;
+        };
+        self.open_piano_tool(tool);
+        self.state.piano_dlg.properties = Some(draft);
+    }
+
     fn piano_dlg_act(&mut self, a: crate::piano_dlg::Act) {
         use crate::piano_dlg::{self as dlg, Act};
         let s = &mut self.state;
@@ -3646,6 +3665,14 @@ impl App {
             Act::Accept => {
                 s.message = Some(dlg::accept(s));
                 s.hide(Win::PianoDlg);
+            }
+            Act::PropertyField(field) => {
+                let hit = self.hits.iter().rev().find(|h| h.action == Action::PianoDlg(a));
+                let at = hit.map_or(self.mouse, |h| (h.rect.x, h.rect.y));
+                crate::playlist::start_edit(s, crate::playlist::EditTarget::NoteProperty(field), at);
+                if let Some(edit) = s.playlist.edit.as_mut() {
+                    edit.sel = true;
+                }
             }
             Act::Options | Act::KeyMenu | Act::ScaleMenu | Act::SnapMenu | Act::PeriodMenu | Act::TrashMenu | Act::ShapeMenu | Act::TemplateMenu | Act::DurMenu => {
                 let (x, y) = self.mouse;
@@ -7991,6 +8018,13 @@ impl App {
         if self.pl_focus() && crate::playlist::key(self, key, ctrl, alt) {
             return;
         }
+        if self.state.z.last() == Some(&Win::PianoDlg) && self.state.piano_dlg.tool == crate::piano_dlg::Tool::Properties {
+            match key {
+                Key::Named(NamedKey::Enter) => return self.piano_dlg_act(crate::piano_dlg::Act::Accept),
+                Key::Named(NamedKey::Escape) => return self.act(Action::CloseWin(Win::PianoDlg)),
+                _ => {}
+            }
+        }
         if let Some(cmd) = pattern_shortcut(key, ctrl, self.shift) {
             if let Some(m) = self.pattern_cmd(cmd) {
                 self.state.message = Some(m);
@@ -8379,6 +8413,20 @@ impl App {
             return;
         };
         let tool = self.state.piano.tool;
+        if let Action::PianoNote(i) = *a
+            && tool == Tool::Draw && !self.ctrl && !self.alt && !self.shift
+            && let Some(&note) = piano::notes(&self.state.session).get(i)
+            && let Some(rect) = g.note_rect(&note)
+            && x < rect.right() - resize_zone(rect.w)
+        {
+            let pattern = self.state.pattern();
+            if self.state.piano.note_double_click(pattern, i, note, self.mouse) {
+                self.open_note_properties(Some(i));
+                return;
+            }
+        } else {
+            self.state.piano.clear_note_click();
+        }
         // Ctrl in the Draw and Paint tools selects without switching tools (issue #315): a Ctrl+drag draws the Select
         // tool's marquee, and a Ctrl+click on a note selects that note only (spec: ui/piano-keys.md "Selecting").
         if self.ctrl && matches!(tool, Tool::Draw | Tool::Paint) && matches!(a, Action::PianoGrid | Action::PianoNote(_)) {
@@ -8997,6 +9045,7 @@ impl App {
                 let (x, y) = self.mouse;
                 s.playlist.popup = Some(crate::piano_tools::helpers_menu(s, x, y + 10.0));
             }
+            Action::PianoProperties => self.open_note_properties(None),
             Action::PianoToolsMenu => {
                 let (x, y) = self.mouse;
                 s.playlist.popup = Some(crate::piano_tools::tools_menu(s, x - 6.0, y + 10.0));
@@ -16362,6 +16411,37 @@ mod tests {
         assert_eq!(chord, [(expected_start, root), (expected_start, root + 4), (expected_start, root + 7)]);
         app.undo_key(false);
         assert_eq!(piano::notes(&app.state.session).len(), 1);
+    }
+
+    #[test]
+    fn piano_note_properties_draft_cancel_and_apply() {
+        use crate::note_properties::{Field, Flag};
+        use crate::piano_dlg::Act;
+        use crate::keys::{Key, NamedKey};
+        let (mut app, mut c) = piano_with_note(100);
+        let button = hit_rect(&app, &Action::PianoProperties);
+        click(&mut app, &mut c, button);
+        let field = hit_rect(&app, &Action::PianoDlg(Act::PropertyField(Field::Level(piano::Lane::Release))));
+        click(&mut app, &mut c, field);
+        app.key(&Key::Character("25".into()), false, false);
+        app.key(&Key::Named(NamedKey::Enter), false, false);
+        assert_eq!(app.state.piano_dlg.properties.as_ref().unwrap().note.release, 25);
+        assert_eq!(piano::notes(&app.state.session)[0].release, 64);
+        app.key(&Key::Named(NamedKey::Escape), false, false);
+        assert!(!app.state.shown(Win::PianoDlg));
+        assert_eq!(piano::notes(&app.state.session)[0].release, 64);
+
+        frame(&mut app, &mut c, None);
+        let note = hit_rect(&app, &Action::PianoNote(0));
+        let note_body = Rect::new(note.x + 3.0, note.y, 2.0, note.h);
+        click(&mut app, &mut c, note_body);
+        click(&mut app, &mut c, note_body);
+        let slide = hit_rect(&app, &Action::PianoDlg(Act::PropertyFlag(Flag::Slide)));
+        click(&mut app, &mut c, slide);
+        app.key(&Key::Named(NamedKey::Enter), false, false);
+        assert!(piano::notes(&app.state.session)[0].slide());
+        app.undo_key(false);
+        assert!(!piano::notes(&app.state.session)[0].slide());
     }
 
     /// A clicked note sounds at its own velocity, and keeps it when dragged to other keys (issue #384).

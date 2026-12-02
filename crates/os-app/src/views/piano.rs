@@ -390,7 +390,7 @@ fn toolbar(ui: &mut Ui, s: &State, r: Rect, shift: f32) {
         (222.0, Icon::ArrowRight, "Piano roll options", None),
         (242.0, Icon::MidiControl, "Piano roll tools: quantize, chop, glue, strum, arpeggiate, randomize...", Some(Action::PianoToolsMenu)),
         (263.0, Icon::Magnet, "", Some(Action::PianoSnapMenu)),
-        (283.0, Icon::Note, "Note properties", None),
+        (283.0, Icon::Note, "Note properties", Some(Action::PianoProperties)),
         (305.0, Icon::Blend, "Scale and chord helpers", Some(Action::PianoHelpersMenu)),
         (327.0, Icon::Undo, "Undo (Ctrl+Z)", Some(Action::PianoUndo)),
         (360.0, Icon::Pencil, "Draw (P)", Some(Action::PianoTool(Tool::Draw))),
