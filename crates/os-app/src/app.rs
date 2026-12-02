@@ -2194,7 +2194,7 @@ impl App {
         self.write_copy(target, edit, WriteKind::Archive)
     }
 
-    fn write_copy(&mut self, target: PathBuf, edit: &mut dyn FnMut(&mut os_model::Project), kind: WriteKind<'_>) -> Option<Result<(), String>> {
+    pub(crate) fn write_copy(&mut self, target: PathBuf, edit: &mut dyn FnMut(&mut os_model::Project), kind: WriteKind<'_>) -> Option<Result<(), String>> {
         if self.state.session.loading.is_some() || self.state.session.export.is_some() {
             return None;
         }

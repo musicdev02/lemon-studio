@@ -75,6 +75,7 @@ pub enum WriteKind<'a> {
     NewProject,
     FolderRename(&'a crate::project_files::FolderMedia),
     Copy,
+    Backup,
     Archive,
 }
 
@@ -129,7 +130,7 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut
     let relocated = match kind {
         WriteKind::Archive => Ok(Vec::new()),
         WriteKind::FolderRename(media) => media.apply(&mut proj),
-        WriteKind::Project | WriteKind::NewProject | WriteKind::Copy => rebase_package_media(
+        WriteKind::Project | WriteKind::NewProject | WriteKind::Copy | WriteKind::Backup => rebase_package_media(
             &mut proj, &ses.settings, ses.path.as_deref().or(ses.template_source.as_deref()), target,
         ),
     };
@@ -171,7 +172,7 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut
         })
         .and_then(|()| file.to_bytes().map_err(|e| e.to_string()))
         .and_then(|b| {
-            if matches!(kind, WriteKind::NewProject) {
+            if matches!(kind, WriteKind::NewProject | WriteKind::Backup) {
                 return crate::replace_file::create_new(target, &b)
                     .map(|()| b.len() as u64).map_err(|e| format!("{}: {e}", target.display()));
             }
@@ -475,7 +476,7 @@ pub fn copy(ses: &mut Session, target: &Path) -> Result<(), String> {
     store_samplers(ses);
     let before = ses.project.clone();
     let extra = crate::lemon_state::events_in(ses, &ses.plugins, &crate::lemon_state::Looks::none());
-    let (result, message) = write_in(ses, target, before, extra, WriteKind::Copy, &mut |_| {});
+    let (result, message) = write_in(ses, target, before, extra, WriteKind::Backup, &mut |_| {});
     kept.put(ses);
     result.map(|_| ()).map_err(|_| message.trim_start_matches("Save failed: ").to_string())
 }
