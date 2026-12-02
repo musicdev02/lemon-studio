@@ -804,6 +804,20 @@ pub fn add_point(s: &mut crate::session::Session, ch: u16, beat: f64, value: f64
     Some(i)
 }
 
+/// Insert at the sampled envelope level. A Single curve remains the same exponential on both sides:
+/// its exponent is proportional to the tension, so each part takes its fraction of the original tension.
+pub fn split_point(s: &mut crate::session::Session, ch: u16, beat: f64, value: f64) {
+    let Some(i) = add_point(s, ch, beat, value) else { return };
+    let Some(a) = s.project.get_mut().automation_mut(ch) else { return };
+    if i > 0 && let Some(end) = a.points.get(i + 1).copied() && end.mode == AutoMode::Single {
+        let start = a.points[i - 1].beat;
+        let fraction = (beat - start) / (end.beat - start);
+        let tension = f64::from(end.tension);
+        a.points[i].tension = (tension * fraction) as f32;
+        a.points[i + 1].tension = (tension * (1.0 - fraction)) as f32;
+    }
+}
+
 /// Move point `i` to (beat, value), kept between its neighbours; the first point stays at beat 0.
 pub fn move_point(s: &mut crate::session::Session, ch: u16, i: usize, beat: f64, value: f64) {
     let Some(a) = s.project.get_mut().automation_mut(ch) else { return };

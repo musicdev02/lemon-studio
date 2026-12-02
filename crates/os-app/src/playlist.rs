@@ -3093,9 +3093,7 @@ pub fn press_grid(app: &mut App, grid: Rect, right: bool) {
                     && !a.points.iter().any(|point| point.beat == beat)
                     && let Some(value) = a.value_at(beat)
                 {
-                    auto_edit(s, ch, |s| {
-                        add_point(&mut s.session, ch, beat, value);
-                    });
+                    auto_edit(s, ch, |s| split_point(&mut s.session, ch, beat, value));
                     app.hint = Cow::Owned(value_text(s, ch, value));
                 }
                 return app.invalidate();
@@ -7255,6 +7253,59 @@ mod tests {
         assert_eq!(reopened.targets, after.targets);
         assert_eq!(render(&app.state), before);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn splitting_a_nonlinear_single_curve_keeps_the_rendered_tempo() {
+        for tension in [-0.5, 0.5] {
+            let mut app = app();
+            let end = AutoPoint { tension, ..AutoPoint::new(2.0, 0.75) };
+            let row = automation_channel(&mut app.state, target::TEMPO, "Curved tempo", vec![AutoPoint::new(0.0, 0.25), end]);
+            let ch = app.state.session.project.channels[row].index;
+            let mut clip = Clip::new(96, 192, 0, ClipSource::Channel(ch));
+            clip.window = Some((0.5, 2.5));
+            arr_mut(&mut app.state.session).clips.push(clip);
+            let original = app.state.session.project.automation(ch).unwrap().points.clone();
+
+            let render = |s: &State| {
+                let mut engine = os_engine::Engine::new(&s.session.project, &mut os_engine::SampleLibrary::default(), 48_000, os_engine::PlayMode::Song);
+                engine.set_span(0, 288);
+                (0..288).map(|_| {
+                    let (_, _, start, _, length) = engine.next_tick().unwrap();
+                    (start, length, engine.tempo())
+                }).collect::<Vec<_>>()
+            };
+            let before = render(&app.state);
+            assert_ne!(before[120].2, before[210].2, "tempo must vary across the curve");
+
+            app.state.z = vec![crate::app::Win::Playlist];
+            app.state.playlist_bar_w = 192.0;
+            app.state.playlist.snap = EditorSnap::Grid(Snap::Beat);
+            let mut canvas = os_ui::Canvas::new(1920, 1080, 1.0).unwrap();
+            app.paint(&mut canvas, None);
+            let g = PGeom::new(&app.state, app.pl_grid().unwrap());
+            app.shift = true;
+            app.mouse_move(g.x_of(198.0), value_y(g.body(&clip), 0.65));
+            app.mouse_down_right();
+            app.right_down = false;
+            app.mouse_up();
+
+            let after = render(&app.state);
+            assert_eq!(after[120], before[120], "tempo and clock after splitting {tension:+}");
+            assert_eq!(after, before);
+            let points = app.state.session.project.automation(ch).unwrap().points.clone();
+            assert_eq!((points[1].beat, points[1].mode), (1.5, AutoMode::Single));
+            assert_eq!((points[1].tension, points[2].tension), (tension * 0.75, tension * 0.25));
+            assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(ARRANGER_EDIT));
+            assert_eq!(app.state.session.project.automation(ch).unwrap().points, original);
+            assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(ARRANGER_EDIT));
+            let path = std::env::temp_dir().join(format!("lemon-split-single-{}-{tension}.lemon", std::process::id()));
+            assert!(app.save_to_result(path.clone()));
+            app.open(path.clone());
+            std::fs::remove_file(path).unwrap();
+            assert_eq!(app.state.session.project.automation(ch).unwrap().points, points);
+            assert_eq!(render(&app.state), before);
+        }
     }
 
     #[test]
