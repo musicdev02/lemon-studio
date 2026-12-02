@@ -96,8 +96,14 @@ pub fn plugin_ref(d: &Descriptor, state: Vec<u8>) -> PluginRef {
 /// plugin keeps the wrapper records Lemon Studio does not edit. A copy in another format that stands in for the plugin
 /// the file names, and that the user has not edited, leaves the file's wrapper as it is ([`untouched_stand_in`]).
 pub fn store_hosted(proj: &mut Project, plugins: &Plugins) {
+    let _ = store_hosted_for_save(proj, plugins);
+}
+
+/// As [`store_hosted`], with the names of plugins whose previous state had to be kept.
+pub(crate) fn store_hosted_for_save(proj: &mut Project, plugins: &Plugins) -> Option<String> {
     // Containers keep their effects' states in their own slot state.
     crate::container::store_members(proj, plugins);
+    let mut unavailable = Vec::new();
     for key in plugins.hosted.range(..crate::plugins::MEMBER_KEY).map(|(&k, _)| k).collect::<Vec<_>>() {
         let Some(d) = plugins.descriptor(key) else { continue };
         if d.format == Format::Native {
@@ -117,22 +123,37 @@ pub fn store_hosted(proj: &mut Project, plugins: &Plugins) {
         if untouched_stand_in(proj, plugins, key, &d) {
             continue;
         }
-        let r = plugin_ref(&d, plugins.state(key).unwrap_or_default());
+        let current = plugins.state(key);
+        let encode = |base: Option<&[u8]>| {
+            if let (None, Some(raw)) = (&current, base) {
+                // Keep the whole wrapper, including the identity the preserved state belongs to.
+                if wrapper::Records::parse(raw).is_some_and(|r| r.get(wrapper::rec::STATE).is_some_and(|s| !s.is_empty())) {
+                    unavailable.push(d.name);
+                }
+                return None;
+            }
+            Some(wrapper::encode(base, &plugin_ref(&d, current.unwrap_or_default())))
+        };
         match fx_of(key) {
             None => {
                 let Some(ch) = proj.channels.get_mut(key).filter(|c| c.kind == ChannelKind::Plugin) else { continue };
                 let base = ch.plugin_state.as_deref().filter(|_| ch.plugin.as_deref() == Some(WRAPPER));
-                ch.plugin_state = Some(wrapper::encode(base, &r));
-                ch.plugin = Some(WRAPPER.into());
+                if let Some(state) = encode(base) {
+                    ch.plugin_state = Some(state);
+                    ch.plugin = Some(WRAPPER.into());
+                }
             }
             Some((t, k)) => {
                 let Some(slot) = proj.mixer.iter_mut().find(|m| m.index == t).and_then(|m| m.slots[usize::from(k)].as_mut()) else { continue };
                 let base = (slot.name == WRAPPER).then_some(slot.state.as_slice());
-                slot.state = wrapper::encode(base, &r);
-                slot.name = WRAPPER.into();
+                if let Some(state) = encode(base) {
+                    slot.state = state;
+                    slot.name = WRAPPER.into();
+                }
             }
         }
     }
+    (!unavailable.is_empty()).then(|| name_list(unavailable, 6))
 }
 
 /// Whether the built-in effect `d` hosted under `key` plays a slot that `proj` stores as the FL effect it recreates

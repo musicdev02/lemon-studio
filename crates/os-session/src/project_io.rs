@@ -122,7 +122,7 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut
     ses.project.write_if(|p| control.settle(p));
     let mut proj = ses.project.clone();
     crate::edit::rack::as_saved(&mut proj);
-    crate::project_plugins::store_hosted(&mut proj, &ses.plugins);
+    let previous_plugin_states = crate::project_plugins::store_hosted_for_save(&mut proj, &ses.plugins);
     let relocated = match kind {
         WriteKind::Archive => Ok(Vec::new()),
         WriteKind::FolderRename(media) => media.apply(&mut proj),
@@ -179,6 +179,9 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut
         Err(e) => format!("Save failed: {e}"),
     };
     if result.is_ok() {
+        if let Some(names) = previous_plugin_states {
+            message.push_str(&format!(". Kept previous settings for {names} because the current plugin state was unavailable"));
+        }
         if let Some(error) = backup_error {
             message.push_str(&format!(". Could not keep the previous version ({error})"));
         }

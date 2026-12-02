@@ -269,7 +269,8 @@ mod tests {
         project.mixer[1].send_levels.push((4, 0.0));
         const EXTRA_RECORD: u32 = 128;
         let opaque = vec![9, 32, 77, 121];
-        let base = wrapper::encode(None, &crate::project_plugins::plugin_ref(&desc, Vec::new()));
+        let previous = vec![1, 3, 5, 7];
+        let base = wrapper::encode(None, &crate::project_plugins::plugin_ref(&desc, previous.clone()));
         let mut records = wrapper::Records::parse(&base).unwrap();
         records.set(EXTRA_RECORD, opaque.clone());
         let state = wrapper::set_input_port(&records.to_bytes(), 1, 1).unwrap();
@@ -279,6 +280,7 @@ mod tests {
         let track = saved.project.mixer[1].id.0;
         crate::project_plugins::sync_wrapped(&mut saved);
         assert_eq!(saved.plugins.descriptor(fx_key(1, 0)).unwrap().name, desc.name);
+        assert!(saved.plugins.state(fx_key(1, 0)).is_none(), "this fixture does not expose current state");
         let choose = |bus, port| Command::SetSlotAuxInput { track, slot: 0, bus, port };
         assert!(run_in(&mut saved, vec![choose(2, 2)]).is_err(), "the middle input is disabled");
         assert!(run_in(&mut saved, vec![choose(3, 3)]).is_err(), "the cable does not exist");
@@ -297,15 +299,19 @@ mod tests {
         };
         let [own, key, room] = amplitudes(render(&saved));
         assert!(own > 0.05 && key > 0.02 && room > 1.7 * key, "own {own}, key {key}, room {room}");
+        let before_save = saved.project.mixer[1].slots[0].as_ref().unwrap().state.clone();
         let file = dir.join("Inputs.lemon");
         let (result, message) = crate::project_io::save(&mut saved, &file);
         assert!(result.is_ok(), "{message}");
+        assert!(message.contains(&format!("Kept previous settings for {}", desc.name)), "{message}");
         let mut opened = session(Project::default());
         crate::project_io::open_headless(&mut opened, &file).unwrap();
         crate::project_plugins::sync_wrapped(&mut opened);
         assert_eq!(opened.plugins.descriptor(fx_key(1, 0)).unwrap().name, desc.name);
         assert_eq!(slot_input_ports(&opened.project, 1, 0), (0, 1, vec![0, 2]));
         let slot = opened.project.mixer[1].slots[0].as_ref().unwrap();
+        assert_eq!(slot.state, before_save);
+        assert_eq!(wrapper::decode(&slot.state).unwrap().state, previous);
         assert_eq!(wrapper::Records::parse(&slot.state).unwrap().get(EXTRA_RECORD), Some(opaque.as_slice()));
         let after = amplitudes(render(&opened));
         assert!(after.iter().zip([own, key, room]).all(|(a, b)| (a - b).abs() < 1e-5));
@@ -357,7 +363,7 @@ mod tests {
     #[test]
     #[cfg(feature = "stock-vocoder")]
     fn wrapped_vocoder_main_and_sidechain_choices_survive_save_and_reopen() {
-        use crate::control::{Command, host::host_commands, run_in, settle_in};
+        use crate::control::{By, Command, apply_in, host::host_commands, run_in, settle_in};
         use crate::plugins::{LEMON_VOCODER, Plugins, fx_key};
         use crate::{project_io, project_plugins, session::Session, settings_file::SettingsStore, transport::Transport};
 
@@ -374,8 +380,13 @@ mod tests {
         run_in(&mut s, vec![Command::AddEffect { track, slot: Some(0), plugin: LEMON_VOCODER.into() }]).unwrap();
         host_commands(&mut s);
         let key = fx_key(1, 0);
+        let owner = s.project.mixer[1].slots[0].as_ref().unwrap().id.0;
+        let before = s.plugins.state(key).unwrap();
         let blob = crate::plugins::recreation_state_from_fl(LEMON_VOCODER, &vocoder_state(0, 1)).unwrap();
-        assert!(s.plugins.set_state(key, &blob));
+        apply_in(&mut s, &By::User, None, vec![Command::SetPluginState { owner, state: blob }]).unwrap();
+        host_commands(&mut s);
+        let edited = s.plugins.state(key).unwrap();
+        assert_ne!(edited, before);
 
         let main = |port| Command::SetSlotMainInput { track, slot: 0, port };
         let sidechain = |port| Command::SetSlot { track, slot: 0, enabled: None, mix: None, name: None, color: None,
@@ -393,15 +404,26 @@ mod tests {
         let path = dir.join("vocoding.lemon");
         let (saved, message) = project_io::save(&mut s, &path);
         assert!(saved.is_ok(), "{message}");
+        assert!(!message.contains("Kept previous settings"), "{message}");
         let mut reopened = new_session(Project::default());
         project_io::open_headless(&mut reopened, &path).unwrap();
         project_plugins::sync_wrapped(&mut reopened);
         assert_eq!(slot_ports(&reopened.project, 1, 0), (1, 2));
         assert_eq!(reopened.plugins.descriptor(key).unwrap().name, LEMON_VOCODER);
+        assert_eq!(reopened.plugins.state(key).as_deref(), Some(edited.as_slice()));
         let mut engine = Engine::new(&reopened.project, &mut SampleLibrary::new(None), RATE, PlayMode::Pattern(1));
         attach_effects(&mut engine, &reopened.project, reopened.plugins.effects());
         let [own, voice, carrier] = amplitudes(engine);
         assert!(own < 1e-4 && carrier > 0.02 && voice > 2.0 * carrier, "own {own}, voice {voice}, carrier {carrier}");
+        crate::history::undo_in(&mut s).unwrap();
+        host_commands(&mut s);
+        assert_eq!(s.plugins.state(key).as_deref(), Some(before.as_slice()));
+        let undo_path = dir.join("Undone.lemon");
+        let (saved, message) = project_io::save(&mut s, &undo_path);
+        assert!(saved.is_ok(), "{message}");
+        let (_, undo_project, _) = project_io::read(&undo_path).unwrap();
+        let restored = project_plugins::wrapped_slot(undo_project.mixer[1].slots[0].as_ref().unwrap()).unwrap();
+        assert_eq!(restored.state, before);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
@@ -416,7 +438,7 @@ mod output_tests {
     use os_model::{Id, SlotPlugin};
     use std::sync::{Arc, Mutex};
 
-    struct AuxEffect(Descriptor);
+    struct AuxEffect(Descriptor, Option<Vec<u8>>);
 
     impl os_engine::Instrument for AuxEffect {
         fn note_on(&mut self, _: u32, _: u8, _: f32) {}
@@ -437,9 +459,49 @@ mod output_tests {
         fn open_editor(&mut self, _: *mut std::ffi::c_void, _: f32) -> Result<(u32, u32), String> { Err("Test effect has no editor".into()) }
         fn editor_size(&self) -> Option<(u32, u32)> { None }
         fn close_editor(&mut self) {}
-        fn save_state(&self) -> Option<Vec<u8>> { None }
+        fn save_state(&self) -> Option<Vec<u8>> { self.1.clone() }
         fn load_state(&mut self, _: &[u8]) -> bool { false }
         fn extra_output_names(&self) -> Vec<String> { vec!["First".into(), "Second".into()] }
+    }
+
+    #[test]
+    fn unavailable_state_keeps_the_wrapper_and_a_valid_empty_state_replaces_it() {
+        use crate::project_plugins::{plugin_ref, store_hosted_for_save};
+
+        let original = Descriptor {
+            format: Format::Vst3, id: "00112233445566778899AABBCCDDEEFF".into(), name: "Aux Effect".into(), vendor: String::new(),
+            version: String::new(), kind: Kind::Effect, features: Vec::new(), path: "Original.vst3".into(),
+        };
+        let mut current = original.clone();
+        current.format = Format::Clap;
+        current.path = "Current.clap".into();
+        let mut project = crate::projects::test_project();
+        let previous = wrapper::encode(None, &plugin_ref(&original, vec![8, 13, 21]));
+        let mut saved = wrapper::Records::parse(&previous).unwrap();
+        saved.set(127, vec![6, 11, 4]);
+        let previous = saved.to_bytes();
+        project.channels[0].kind = os_model::ChannelKind::Plugin;
+        project.channels[0].plugin = Some(WRAPPER.into());
+        project.channels[0].plugin_state = Some(previous.clone());
+        project.mixer[1].slots[0] = Some(SlotPlugin { id: Id::NONE, name: WRAPPER.into(), state: previous.clone() });
+        let mut plugins = crate::plugins::Plugins::builtins();
+        for key in [0, fx_key(1, 0)] {
+            plugins.hosted.insert(key, Hosted::new(Arc::new(Mutex::new(AuxEffect(current.clone(), None)))));
+        }
+        assert_eq!(store_hosted_for_save(&mut project, &plugins).as_deref(), Some("Aux Effect"));
+        assert_eq!(project.channels[0].plugin_state.as_deref(), Some(previous.as_slice()));
+        assert_eq!(project.mixer[1].slots[0].as_ref().unwrap().state, previous);
+
+        for key in [0, fx_key(1, 0)] {
+            plugins.hosted.insert(key, Hosted::new(Arc::new(Mutex::new(AuxEffect(current.clone(), Some(Vec::new()))))));
+        }
+        assert_eq!(store_hosted_for_save(&mut project, &plugins), None);
+        for raw in [project.channels[0].plugin_state.as_deref().unwrap(), &project.mixer[1].slots[0].as_ref().unwrap().state] {
+            let file = wrapper::decode(raw).unwrap();
+            assert_eq!(file.format, "clap");
+            assert!(file.state.is_empty());
+            assert_eq!(wrapper::Records::parse(raw).unwrap().get(127), Some(&[6, 11, 4][..]));
+        }
     }
 
     #[test]
@@ -459,7 +521,7 @@ mod output_tests {
         s.plugins.hosted.insert(fx_key(1, 0), Hosted::new(Arc::new(Mutex::new(AuxEffect(Descriptor {
             format: Format::Clap, id: "aux-effect".into(), name: "Aux Effect".into(), vendor: String::new(),
             version: String::new(), kind: Kind::Effect, features: Vec::new(), path: Default::default(),
-        })))));
+        }, None)))));
         for d in [1, 3, 4] {
             assert!(run_in(&mut s, vec![cmd(0, Some(tracks[d]))]).is_err());
         }
