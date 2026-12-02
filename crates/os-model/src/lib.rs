@@ -1486,9 +1486,18 @@ impl Note {
         }
     }
 
-    /// The note at timebase `to` instead of `from` ([`Project::set_ppq`]): position and length.
+    /// The note at timebase `to` instead of `from` ([`Project::set_ppq`]). A step rounds within its column on
+    /// the rack's sixteenth-note grid.
     pub fn rescale(&mut self, from: u16, to: u16) {
-        self.position = rescale_tick(self.position, from, to);
+        let mut position = rescale_tick(self.position, from, to);
+        if self.length == 0 && from > to && to >= 4 && from % 4 == 0 && to % 4 == 0 {
+            let old_step = u32::from(from / 4);
+            let new_step = u32::from(to / 4);
+            let column = self.position / old_step;
+            let last_tick = column * new_step + new_step - 1;
+            position = position.min(last_tick);
+        }
+        self.position = position;
         self.length = rescale_length(self.length, from, to);
     }
 

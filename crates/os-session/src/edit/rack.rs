@@ -705,7 +705,12 @@ pub fn expand_loops(project: &mut Project, rows: Option<&[usize]>) {
             pattern.notes.retain(|n| n.channel != channel);
             let mut offset = 0u32;
             while offset < end {
-                pattern.notes.extend(src.iter().filter(|n| n.position < end - offset).map(|n| Note { position: n.position + offset, ..*n }));
+                pattern.notes.extend(src.iter().filter(|n| n.position < end - offset).map(|n| {
+                    let position = n.position + offset;
+                    // End the final repeat at the pattern boundary, including when the copies are burned into it.
+                    let length = if offset == 0 { n.length } else { n.length.min(end - position) };
+                    Note { position, length, ..*n }
+                }));
                 offset = offset.saturating_add(span);
             }
             pattern.notes.sort_by_key(|n| (n.position, n.channel));
@@ -1012,8 +1017,36 @@ fn sync_project(ses: &mut crate::session::Session) -> bool {
     false
 }
 
+#[cfg(test)]
+mod loop_tests {
+    use super::*;
 
+    #[test]
+    fn changing_timebase_keeps_shifted_steps_in_their_column() {
+        let mut p = crate::projects::test_project();
+        p.patterns[0].notes = vec![Note::step(0, 23)];
+        p.patterns[0].loop_mode = Some(1);
+        assert_eq!(os_model::pattern_loops::span(&p, &p.patterns[0], 0), Some(24));
 
+        p.set_ppq(24);
+        assert_eq!(p.patterns[0].notes[0].position, 5);
+        assert_eq!(os_model::pattern_loops::span(&p, &p.patterns[0], 0), Some(6));
+        expand_loops(&mut p, Some(&[0]));
+        assert_eq!(p.patterns[0].notes.iter().map(|n| n.position).collect::<Vec<_>>(), (0..16).map(|i| i * 6 + 5).collect::<Vec<_>>());
+    }
 
+    #[test]
+    fn a_held_loop_copy_cannot_extend_the_automatic_pattern_length() {
+        let mut p = crate::projects::test_project();
+        p.patterns[0].notes = vec![Note { length: 256, ..Note::step(0, 0) }];
+        p.patterns[0].loop_mode = Some(2);
+        p.set_ppq(192);
+        let end = p.pattern_length(1);
+        assert_eq!(end, 768);
+        assert_eq!(os_model::pattern_loops::span(&p, &p.patterns[0], 0), Some(576));
 
-
+        expand_loops(&mut p, Some(&[0]));
+        assert_eq!(p.pattern_length(1), end);
+        assert_eq!(p.patterns[0].notes.iter().map(|n| (n.position, n.length)).collect::<Vec<_>>(), [(0, 512), (576, 192)]);
+    }
+}
