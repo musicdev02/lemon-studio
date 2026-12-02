@@ -11,9 +11,13 @@ use std::ffi::{c_char, c_void, CStr};
 use std::ptr;
 
 use clap_sys::entry::clap_plugin_entry;
-use clap_sys::events::{clap_event_header, clap_event_midi, clap_event_param_value, clap_input_events, clap_output_events, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, CLAP_EVENT_PARAM_VALUE};
+use clap_sys::events::{
+    clap_event_header, clap_event_midi, clap_event_param_gesture, clap_event_param_value, clap_input_events, clap_output_events,
+    CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, CLAP_EVENT_PARAM_GESTURE_BEGIN, CLAP_EVENT_PARAM_GESTURE_END, CLAP_EVENT_PARAM_VALUE,
+};
 use clap_sys::ext::audio_ports::{clap_audio_port_info, clap_plugin_audio_ports, CLAP_AUDIO_PORT_IS_MAIN, CLAP_EXT_AUDIO_PORTS, CLAP_PORT_MONO, CLAP_PORT_STEREO};
-use clap_sys::ext::params::{clap_param_info, clap_plugin_params, CLAP_EXT_PARAMS, CLAP_PARAM_IS_AUTOMATABLE};
+use clap_sys::ext::gui::{clap_plugin_gui, clap_window, CLAP_EXT_GUI};
+use clap_sys::ext::params::{clap_host_params, clap_param_info, clap_plugin_params, CLAP_EXT_PARAMS, CLAP_PARAM_IS_AUTOMATABLE};
 use clap_sys::ext::state::{clap_plugin_state, CLAP_EXT_STATE};
 use clap_sys::factory::plugin_factory::{clap_plugin_factory, CLAP_PLUGIN_FACTORY_ID};
 use clap_sys::host::clap_host;
@@ -106,9 +110,19 @@ unsafe extern "C" fn port_get(p: *const clap_plugin, index: u32, is_input: bool,
 
 static PORTS: clap_plugin_audio_ports = clap_plugin_audio_ports { count: Some(port_count), get: Some(port_get) };
 
-unsafe fn gain<'a>(plugin: *const clap_plugin) -> &'a mut f64 {
+struct GainState {
+    value: f64,
+    pending_editor: Option<f64>,
+    host: *const clap_host,
+}
+
+unsafe fn gain_state<'a>(plugin: *const clap_plugin) -> &'a mut GainState {
     // SAFETY: the caller is handling ERROR_ID, whose serialized callbacks own this allocation.
-    unsafe { &mut *(*plugin).plugin_data.cast::<f64>() }
+    unsafe { &mut *(*plugin).plugin_data.cast::<GainState>() }
+}
+
+unsafe fn gain<'a>(plugin: *const clap_plugin) -> &'a mut f64 {
+    &mut unsafe { gain_state(plugin) }.value
 }
 
 unsafe fn apply_gain(plugin: *const clap_plugin, input: *const clap_input_events) {
@@ -145,8 +159,23 @@ unsafe extern "C" fn param_value(plugin: *const clap_plugin, id: u32, value: *mu
     true
 }
 
-unsafe extern "C" fn param_flush(plugin: *const clap_plugin, input: *const clap_input_events, _: *const clap_output_events) {
+unsafe extern "C" fn param_flush(plugin: *const clap_plugin, input: *const clap_input_events, output: *const clap_output_events) {
     unsafe { apply_gain(plugin, input) };
+    let state = unsafe { gain_state(plugin) };
+    let Some(value) = state.pending_editor.take() else { return };
+    state.value = value;
+    let header = |size, type_| clap_event_header { size, time: 0, space_id: CLAP_CORE_EVENT_SPACE_ID, type_, flags: 0 };
+    let gesture = |type_| clap_event_param_gesture { header: header(std::mem::size_of::<clap_event_param_gesture>() as u32, type_), param_id: GAIN };
+    let value = clap_event_param_value {
+        header: header(std::mem::size_of::<clap_event_param_value>() as u32, CLAP_EVENT_PARAM_VALUE),
+        param_id: GAIN, cookie: ptr::null_mut(), note_id: -1, port_index: -1, channel: -1, key: -1, value,
+    };
+    let push = unsafe { (*output).try_push.unwrap() };
+    unsafe {
+        push(output, &gesture(CLAP_EVENT_PARAM_GESTURE_BEGIN).header);
+        push(output, &value.header);
+        push(output, &gesture(CLAP_EVENT_PARAM_GESTURE_END).header);
+    }
 }
 
 static PARAMS: clap_plugin_params = clap_plugin_params {
@@ -183,6 +212,36 @@ unsafe extern "C" fn load(plugin: *const clap_plugin, stream: *const clap_istrea
 
 static STATE: clap_plugin_state = clap_plugin_state { save: Some(save), load: Some(load) };
 
+unsafe fn editor_edit(plugin: *const clap_plugin, value: f64) -> bool {
+    let state = unsafe { gain_state(plugin) };
+    state.pending_editor = Some(value);
+    let host = state.host;
+    let params = unsafe { (*host).get_extension.unwrap()(host, CLAP_EXT_PARAMS.as_ptr()) }.cast::<clap_host_params>();
+    unsafe { (*params).request_flush.unwrap()(host) };
+    true
+}
+
+unsafe extern "C" fn gui_show(plugin: *const clap_plugin) -> bool {
+    unsafe { editor_edit(plugin, 1.5) }
+}
+
+unsafe extern "C" fn gui_hide(plugin: *const clap_plugin) -> bool {
+    unsafe { editor_edit(plugin, 0.5) }
+}
+
+unsafe extern "C" fn gui_supported(_: *const clap_plugin, _: *const c_char, floating: bool) -> bool { !floating }
+unsafe extern "C" fn gui_parent(_: *const clap_plugin, _: *const clap_window) -> bool { true }
+unsafe extern "C" fn gui_size(_: *const clap_plugin, w: *mut u32, h: *mut u32) -> bool {
+    unsafe { *w = 200; *h = 100; }
+    true
+}
+
+static GUI: clap_plugin_gui = clap_plugin_gui {
+    is_api_supported: Some(gui_supported), get_preferred_api: None, create: Some(gui_supported), destroy: Some(nothing),
+    set_scale: None, get_size: Some(gui_size), can_resize: None, get_resize_hints: None, adjust_size: None, set_size: None,
+    set_parent: Some(gui_parent), set_transient: None, suggest_title: None, show: Some(gui_show), hide: Some(gui_hide),
+};
+
 unsafe extern "C" fn yes(_: *const clap_plugin) -> bool {
     true
 }
@@ -192,7 +251,7 @@ unsafe extern "C" fn nothing(_: *const clap_plugin) {}
 unsafe extern "C" fn destroy(p: *const clap_plugin) {
     let plugin = unsafe { Box::from_raw(p as *mut clap_plugin) };
     if !plugin.plugin_data.is_null() {
-        drop(unsafe { Box::from_raw(plugin.plugin_data.cast::<f64>()) });
+        drop(unsafe { Box::from_raw(plugin.plugin_data.cast::<GainState>()) });
     }
 }
 
@@ -207,7 +266,7 @@ unsafe extern "C" fn process(plugin: *const clap_plugin, p: *const clap_process)
     let rejects = has_gain && n == 17;
     let multiplier = if has_gain {
         if !rejects {
-            unsafe { apply_gain(plugin, p.in_events) };
+            unsafe { param_flush(plugin, p.in_events, p.out_events) };
         }
         *unsafe { gain(plugin) } as f32
     } else {
@@ -272,6 +331,7 @@ unsafe extern "C" fn get_extension(plugin: *const clap_plugin, id: *const c_char
         name if name == CLAP_EXT_AUDIO_PORTS => std::ptr::from_ref(&PORTS).cast(),
         name if has_gain && name == CLAP_EXT_PARAMS => std::ptr::from_ref(&PARAMS).cast(),
         name if has_gain && name == CLAP_EXT_STATE => std::ptr::from_ref(&STATE).cast(),
+        name if has_gain && name == CLAP_EXT_GUI => std::ptr::from_ref(&GUI).cast(),
         _ => ptr::null(),
     }
 }
@@ -290,7 +350,7 @@ unsafe extern "C" fn descriptor(_: *const clap_plugin_factory, i: u32) -> *const
     }
 }
 
-unsafe extern "C" fn create(_: *const clap_plugin_factory, _host: *const clap_host, id: *const c_char) -> *const clap_plugin {
+unsafe extern "C" fn create(_: *const clap_plugin_factory, host: *const clap_host, id: *const c_char) -> *const clap_plugin {
     let desc = match unsafe { CStr::from_ptr(id) } {
         id if id == ID => &DESC.0,
         id if id == EFFECT_ID => &EFFECT_DESC.0,
@@ -300,7 +360,11 @@ unsafe extern "C" fn create(_: *const clap_plugin_factory, _host: *const clap_ho
     };
     Box::into_raw(Box::new(clap_plugin {
         desc,
-        plugin_data: if std::ptr::eq(desc, &ERROR_DESC.0) { Box::into_raw(Box::new(2.0f64)).cast() } else { ptr::null_mut() },
+        plugin_data: if std::ptr::eq(desc, &ERROR_DESC.0) {
+            Box::into_raw(Box::new(GainState { value: 2.0, pending_editor: None, host })).cast()
+        } else {
+            ptr::null_mut()
+        },
         init: Some(yes),
         destroy: Some(destroy),
         activate: Some(activate),

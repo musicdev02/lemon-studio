@@ -2150,11 +2150,17 @@ impl os_host::Plugin for Plugin {
     }
 
     fn save_state_now(&mut self) -> Option<Vec<u8>> {
-        if !self.param_queue.is_empty() {
+        if self.host_data.flush.load(Ordering::Acquire) || !self.param_queue.is_empty() {
             if self.params.is_null() || unsafe { (*self.params).flush.is_none() } {
                 return None;
             }
+            // A plug-in editor can defer its own edit until flush, even if the host has no values to send.
+            self.host_data.flush.swap(false, Ordering::AcqRel);
             self.flush_params();
+            if self.host_data.flush.load(Ordering::Acquire) {
+                // A fresh request during flush belongs to the next callback. Preserve the last committed state.
+                return None;
+            }
         }
         self.save_state()
     }
@@ -3071,6 +3077,50 @@ mod tests {
         assert_eq!(render(&mut *plugin, 17), (0.25, -0.125));
         assert!(plugin.load_state(&state));
         assert_eq!(render(&mut *plugin, 64), (0.125, -0.0625));
+    }
+
+    #[test]
+    fn a_clap_save_includes_edits_requested_by_its_native_editor() {
+        use os_engine::HostedEffect as _;
+        use os_host::{ParamEvent, Plugin as _};
+        let lib = if let Some(path) = std::env::var_os("OS_CLAP_EDITOR_FLUSH_FIXTURE") {
+            Library::load(Path::new(&path)).unwrap()
+        } else {
+            let entry = (&multi_mock::ENTRY as *const clap_plugin_entry).cast();
+            unsafe { Library::from_entry(entry, Path::new("Editor Flush Test.clap")) }.unwrap()
+        };
+        let id = multi_mock::ERROR_ID.to_str().unwrap();
+        let mut plugin = Plugin::new(&lib, id).unwrap();
+        assert!(plugin.activate(48_000));
+        let gain = multi_mock::GAIN;
+        let reopen = |state: &[u8]| {
+            let mut reopened = Plugin::new(&lib, id).unwrap();
+            assert!(reopened.load_state(state) && reopened.activate(48_000));
+            let (mut left, mut right) = ([0.25; 64], [-0.125; 64]);
+            reopened.process_fx(48_000, &mut left, &mut right);
+            (left[0], right[63])
+        };
+        let expected = |value| [ParamEvent::Begin(gain), ParamEvent::Value(gain, value), ParamEvent::End(gain)];
+
+        // This editor queues a knob value during show, then asks for a CLAP flush. No audio or idle precedes Save.
+        assert_eq!(plugin.open_editor(std::ptr::dangling_mut::<u8>().cast(), 1.0).unwrap(), (200, 100));
+        assert!(plugin.host_data.flush.load(Ordering::Acquire) && plugin.param_queue.is_empty());
+        let state = plugin.save_state_now().unwrap();
+        let audible = reopen(&state);
+        let events = plugin.take_param_events();
+        eprintln!("CLAP state saved before idle reopens at {audible:?}, editor gesture {events:?}");
+        assert_eq!(audible, (0.375, -0.1875));
+        assert_eq!(events, expected(0.75));
+        assert!(!plugin.host_data.flush.load(Ordering::Acquire));
+
+        // Hide queues a final value as a native editor could on teardown.
+        plugin.close_editor();
+        assert!(plugin.host_data.flush.load(Ordering::Acquire) && plugin.param_queue.is_empty());
+        let state = plugin.save_state_now().unwrap();
+        assert_eq!(reopen(&state), (0.125, -0.0625));
+        assert_eq!(plugin.take_param_events(), expected(0.25));
+        plugin.idle();
+        assert!(plugin.take_param_events().is_empty());
     }
 
     #[test]
