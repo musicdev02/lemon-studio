@@ -144,6 +144,12 @@ pub enum Command {
         #[serde(default)]
         name: Option<String>,
     },
+    /// Add a fresh Container from a preset's complete native graph.
+    InsertContainerPreset {
+        target: crate::container_preset::Target,
+        name: String,
+        state: Vec<u8>,
+    },
     /// Automatic crossfades on or off: on, the audio clips that overlap on a track crossfade there; off, the crossfades
     /// they made go (spec: audio/audio-clips.md "Automatic crossfades").
     SetAutoCrossfades { on: bool },
@@ -1596,6 +1602,7 @@ impl Command {
             Command::SetSampleReverse { .. } => "Reverse sample",
             Command::LoadSample { .. } => crate::history::LOAD_SAMPLE,
             Command::LoadChannelState { .. } => "Load channel state",
+            Command::InsertContainerPreset { .. } => "Add Container preset",
             Command::SetMisc { .. } => "Channel settings",
             Command::SetLayer { .. } => "Layer settings",
             Command::SetStartValue { .. } => crate::init::INITIALIZED,
@@ -1753,7 +1760,9 @@ impl Command {
 
     /// A command that adds a thing: its undo takes it away, so applying it always changes the project.
     pub fn adds(&self) -> bool {
-        matches!(self, Command::AddChannel { .. } | Command::CloneChannel { .. } | Command::LoadChannelState { .. } | Command::AddTrack { .. } | Command::AddPattern { .. } | Command::CopyPattern { .. } | Command::AddClip { .. })
+        matches!(self, Command::AddChannel { .. } | Command::CloneChannel { .. } | Command::LoadChannelState { .. }
+            | Command::InsertContainerPreset { target: crate::container_preset::Target::Rack, .. }
+            | Command::AddTrack { .. } | Command::AddPattern { .. } | Command::CopyPattern { .. } | Command::AddClip { .. })
     }
 
     /// The command that would put back what this one is about to change, as it is now: the undo of a change made in
@@ -1788,7 +1797,8 @@ impl Command {
             | Command::SetSlotAuxInput { track, .. } => {
                 Taken::Track(Box::new(p.mixer[track_place(p, *track)?].clone()))
             }
-            Command::AddEffect { track, .. } | Command::RemoveEffect { track, .. } => {
+            Command::AddEffect { track, .. } | Command::RemoveEffect { track, .. }
+            | Command::InsertContainerPreset { target: crate::container_preset::Target::Effect { track, .. }, .. } => {
                 Taken::EffectTrack(Box::new(p.mixer[track_place_including_current(p, *track)?].clone()), p.controller_links.clone())
             }
             Command::LoadTrackState { track, .. } => {
@@ -1863,7 +1873,9 @@ impl Command {
             Command::ReplaceInstrument { channel, .. } => Taken::Swap(Box::new(p.channels[channel_row(p, *channel)?].clone()), *channel),
             Command::SetGroups { .. } => groups(p),
             // What an add made is known once it is made (`apply`); this is not used.
-            Command::AddChannel { .. } | Command::CloneChannel { .. } | Command::LoadChannelState { .. } | Command::AddTrack { .. } | Command::AddPattern { .. } | Command::CopyPattern { .. } => Taken::Gone(Thing::Channel(0)),
+            Command::AddChannel { .. } | Command::CloneChannel { .. } | Command::LoadChannelState { .. }
+            | Command::InsertContainerPreset { target: crate::container_preset::Target::Rack, .. }
+            | Command::AddTrack { .. } | Command::AddPattern { .. } | Command::CopyPattern { .. } => Taken::Gone(Thing::Channel(0)),
             Command::DeleteChannel { channel } => Taken::Removed(Box::new(super::removal::Removed::of(s, Thing::Channel(*channel))?)),
             Command::DeletePattern { pattern } => Taken::Removed(Box::new(super::removal::Removed::of(s, Thing::Pattern(*pattern))?)),
             Command::DeleteTrack { track } => Taken::Removed(Box::new(super::removal::Removed::of(s, Thing::Track(*track))?)),
@@ -2024,7 +2036,8 @@ impl Command {
         };
         // What an add makes, and the key of its id in the result.
         let added = match &self {
-            Command::AddChannel { .. } | Command::CloneChannel { .. } | Command::LoadChannelState { .. } => Some((Thing::Channel as fn(u32) -> Thing, "channel")),
+            Command::AddChannel { .. } | Command::CloneChannel { .. } | Command::LoadChannelState { .. }
+            | Command::InsertContainerPreset { target: crate::container_preset::Target::Rack, .. } => Some((Thing::Channel as fn(u32) -> Thing, "channel")),
             Command::AddTrack { .. } => Some((Thing::Track as fn(u32) -> Thing, "track")),
             Command::AddPattern { .. } | Command::CopyPattern { .. } => Some((Thing::Pattern as fn(u32) -> Thing, "pattern")),
             _ => None,
@@ -2700,6 +2713,37 @@ impl Command {
                 crate::edit::rack::push_channel_in(s, ch);
                 s.control.settle(s.project.get_mut());
                 Ok(id_result("channel", s.project.channels[row].id))
+            }
+            Command::InsertContainerPreset { target, name, state } => {
+                use crate::container_preset::Target;
+                crate::container_preset::validate(target.kind(), &state)?;
+                match target {
+                    Target::Rack => {
+                        let name = text(&name).unwrap_or_else(|| crate::container::CONTAINER.into());
+                        let row = crate::projects::add_plugin_channel_in(s, crate::container::CONTAINER, name, state);
+                        s.touched.views.push(crate::session::View::RackAutosize);
+                        s.control.settle(s.project.get_mut());
+                        Ok(id_result("channel", s.project.channels[row].id))
+                    }
+                    Target::Effect { track, slot } => {
+                        let place = track_place_including_current(&s.project, track)?;
+                        let slots = &s.project.mixer[place].slots;
+                        let k = match slot {
+                            Some(slot) if usize::from(slot) >= slots.len() => return Err(format!("No mixer slot {slot}")),
+                            Some(slot) if slots[usize::from(slot)].is_some() => return Err("Choose an empty mixer slot for this Container preset".into()),
+                            Some(slot) => usize::from(slot),
+                            None => slots.iter().position(Option::is_none).ok_or("The track has no empty mixer slot")?,
+                        };
+                        let m = &mut s.project.get_mut().mixer[place];
+                        m.slots[k] = Some(os_model::SlotPlugin { id: Id::NONE, name: crate::container::CONTAINER.into(), state });
+                        crate::edit::mixer::reset_slot(m, k);
+                        m.slot_names[k] = text(&name);
+                        s.control.settle(s.project.get_mut());
+                        let m = &s.project.mixer[place];
+                        let id = m.slots[k].as_ref().unwrap().id.0;
+                        Ok(serde_json::json!({ "slot": id, "track": m.index, "index": k }))
+                    }
+                }
             }
             Command::LoadTrackState { track, path, named } => {
                 let n = track_number(&s.project, track)?;

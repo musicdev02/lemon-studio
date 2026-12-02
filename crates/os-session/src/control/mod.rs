@@ -274,6 +274,7 @@ fn op_name(c: &Command) -> &'static str {
         Command::LoadSample { .. } => "load_sample",
         Command::SetSampleReverse { .. } => "set_sample_reverse",
         Command::LoadChannelState { .. } => "load_channel_state",
+        Command::InsertContainerPreset { .. } => "insert_container_preset",
         Command::SetMisc { .. } => "set_misc",
         Command::SetLayer { .. } => "set_layer",
         Command::SetStartValue { .. } => "set_start_value",
@@ -822,6 +823,7 @@ pub const COMMAND_OPS: &[(&str, &str)] = &[
     ("delete_playlist_track", "playlist"),
     ("reset_playlist_track", "playlist"),
     // Containers
+    ("insert_container_preset", "container"),
     ("set_member", "container"),
     ("wrap_effects", "container"),
     ("wrap_instrument", "container"),

@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -157,6 +158,15 @@ pub fn run(app: &mut App, c: PCmd) -> Option<String> {
             app.state.session.plugins.show_preset_name(key, show);
             None
         }
+        PCmd::SaveContainer(owner) => {
+            crate::container_presets::save_dialog(app, owner);
+            None
+        }
+        PCmd::OpenContainer(target) => {
+            crate::container_presets::open_dialog(app, target);
+            None
+        }
+        PCmd::AddContainer(path) => crate::container_presets::drop_preset(app, &path, None, None),
     };
     app.invalidate();
     msg
@@ -285,10 +295,6 @@ pub fn dropped(app: &mut App, path: &Path) -> Option<String> {
     if crate::channel_states::is_state_file(path) {
         return crate::channel_states::add(app, path);
     }
-    #[cfg(any(windows, target_os = "macos"))]
-    if let Some(row) = app.plugin_window_under_cursor() {
-        return load_into(app, row, path);
-    }
     let (x, y) = app.mouse;
     let (win, mix) = match app.top_hit(x, y) {
         Some(h) => (h.win, match h.action {
@@ -297,6 +303,13 @@ pub fn dropped(app: &mut App, path: &Path) -> Option<String> {
         }),
         None => (None, None),
     };
+    if let Some(message) = crate::container_presets::drop_preset(app, path, win, mix) {
+        return Some(message);
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    if let Some(row) = app.plugin_window_under_cursor() {
+        return load_into(app, row, path);
+    }
     if let Some(message) = crate::control_surface_ui::drop_preset(&mut app.state, path, win, mix) {
         return Some(message);
     }

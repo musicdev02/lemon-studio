@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -412,6 +413,7 @@ pub enum CAct {
     Menu(usize),
     /// Add effect: the effect list of an empty slot (a channel's container: the instruments too).
     Add,
+    Presets,
     Panel(Panel),
     ToggleNoteInput(u32),
     RestoreNoteInputs,
@@ -487,23 +489,38 @@ pub fn store_members_in(s: &mut crate::session::Session) {
 }
 
 pub fn store_members(proj: &mut Project, plugins: &Plugins) {
-    for (&key, live) in &plugins.containers {
+    for &key in plugins.containers.keys() {
         let Some((t, k)) = key_place(key) else { continue };
         let Some(p) = state_in_mut(proj, t, k) else { continue };
-        let Some((mut list, wiring)) = decode_routed(p) else { continue };
-        let mut changed = false;
-        for m in &mut list {
-            let Some(at) = live.shape.iter().position(|s| (s.0, s.1.as_str()) == (m.id, m.uid.as_str())) else { continue };
-            let Some(h) = live.keys[at].and_then(|k| plugins.hosted.get(&k)) else { continue };
-            if let Some(state) = h.plugin.lock().ok().and_then(|p| p.save_state()).filter(|st| *st != m.state) {
-                m.state = state;
-                changed = true;
-            }
-        }
-        if changed {
-            *p = encode_wired(&list, wiring.audio.as_deref(), wiring.notes.as_deref());
+        if let Some(state) = capture_live_members(p, plugins, key) {
+            *p = state;
         }
     }
+}
+
+/// Captures the Container without editing the project or resetting its saved point.
+pub fn snapshot_state(s: &crate::session::Session, t: u16, k: u8) -> Option<Vec<u8>> {
+    let bytes = state_in(&s.project, t, k)?;
+    Some(capture_live_members(bytes, &s.plugins, place_key(t, k)).unwrap_or_else(|| bytes.to_vec()))
+}
+
+fn capture_live_members(bytes: &[u8], plugins: &Plugins, key: usize) -> Option<Vec<u8>> {
+    let live = plugins.containers.get(&key)?;
+    let (mut list, wiring) = decode_routed(bytes)?;
+    let mut changed = false;
+    for m in &mut list {
+        let Some(at) = live.shape.iter().position(|s| (s.0, s.1.as_str()) == (m.id, m.uid.as_str())) else { continue };
+        let Some(h) = live.keys[at].and_then(|k| plugins.hosted.get(&k)) else { continue };
+        if let Some(state) = h.plugin.lock().ok().and_then(|p| p.save_state()).filter(|st| *st != m.state) {
+            m.state = state;
+            changed = true;
+        }
+    }
+    changed.then(|| encode_with_wiring(&list, &wiring))
+}
+
+fn encode_with_wiring(list: &[Member], wiring: &Wiring) -> Vec<u8> {
+    encode_wired(list, wiring.audio.as_deref(), wiring.notes.as_deref())
 }
 
 /// A plugin a wrap moved into a container (Lemon Studio's design, spec: plugins/patcher/README.md §4.5): where it was,

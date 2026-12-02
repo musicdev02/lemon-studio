@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -392,6 +393,7 @@ impl App {
         let (x, y) = self.mouse;
         let s = &self.state;
         let mut items = match a {
+            CAct::Presets => return crate::container_presets::menu(self, t, k),
             CAct::Panel(panel) => {
                 self.state.container.panel = panel;
                 self.state.container.route_from = None;

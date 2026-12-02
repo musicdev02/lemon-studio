@@ -439,6 +439,9 @@ pub enum PCmd {
     FlipSpare(usize),
     /// Display preset name in preset selector: tick (true) or untick it.
     ShowName(usize, bool),
+    SaveContainer(u32),
+    OpenContainer(crate::container_preset::Target),
+    AddContainer(PathBuf),
 }
 
 /// The undo step of Swap A / B.

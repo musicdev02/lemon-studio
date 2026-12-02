@@ -1159,9 +1159,18 @@ pub fn row_menu(s: &crate::app::State, row: &view::Row) -> Vec<PItem> {
             items.push(PItem::new("Add to channel rack", Cmd::ChannelState(crate::channel_states::CsCmd::Add(p.into()))));
         }
         Item::Preset(ref p) => {
-            let key = s.selected_channel;
-            let it = PItem::new("Load into selected channel", Cmd::Preset(crate::presets::PCmd::Load(key, p.into())));
-            items.push(if s.session.hosted_rows.contains(&key) { it } else { it.off() });
+            use os_session::container_preset::{self, Kind};
+            if let Some(kind) = container_preset::kind_of(std::path::Path::new(p)) {
+                let label = match kind {
+                    Kind::Effect => "Add to an empty mixer slot",
+                    Kind::Rack => "Add to channel rack",
+                };
+                items.push(PItem::new(label, Cmd::Preset(crate::presets::PCmd::AddContainer(p.into()))));
+            } else {
+                let key = s.selected_channel;
+                let it = PItem::new("Load into selected channel", Cmd::Preset(crate::presets::PCmd::Load(key, p.into())));
+                items.push(if s.session.hosted_rows.contains(&key) { it } else { it.off() });
+            }
         }
         Item::None | Item::File(_) | Item::Param(..) | Item::Container => {}
     }

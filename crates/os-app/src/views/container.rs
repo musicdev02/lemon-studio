@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -64,8 +65,11 @@ pub fn paint(ui: &mut Ui, s: &State, _f: &FrameInfo) {
     ui.hit(win, Action::Swallow, "");
     let (track, slot) = s.container.at;
     let title = crate::container::title(&s.session, track, slot).unwrap_or_else(|| "Container".into());
-    ui.hit(Rect::new(x0 + 1.0, y0 + 1.0, win.w - 30.0, TITLE_H - 4.0), Action::WinDrag(Win::Container), "");
-    super::strum::label(ui, Font::new(17), x0 + 9.0, y0 + 15.0, -1, t.text, &title);
+    ui.hit(Rect::new(x0 + 1.0, y0 + 1.0, win.w - 108.0, TITLE_H - 4.0), Action::WinDrag(Win::Container), "");
+    let title_font = Font::new(17);
+    let title_y = (y0 + TITLE_H / 2.0 - ui.c.line_height(title_font) / 2.0).round();
+    ui.c.text_clip(title_font, x0 + 9.0, title_y, win.w - 120.0, t.text, &title);
+    routing_button(ui, Rect::new(win.right() - 105.0, y0 + 4.0, 72.0, 22.0), CAct::Presets, "Presets", true);
     let close = Rect::new(win.right() - 20.0, y0 + 10.0, 10.0, 10.0);
     let hov = super::close_button(ui, close.outset(4.0), close.outset(3.0), Action::CloseWin(Win::Container), "Close");
     icons::draw(ui.c, Icon::Close, close.outset(1.0), if hov { t.tx(0xffffff) } else { t.glyph });

@@ -120,6 +120,7 @@ pub mod track_links_ui;
 pub mod midi_play;
 pub use os_session::container;
 pub mod container_ui;
+pub mod container_presets;
 pub mod mixer;
 pub use os_session::mixer_state;
 pub use os_session::osc3;

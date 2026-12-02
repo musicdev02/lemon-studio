@@ -2388,6 +2388,16 @@ impl App {
                     self.state.message = Some(crate::control_surface_ui::load_preset(&mut self.state, owner, &path));
                 }
             }
+            Then::SaveContainerPreset(owner) => {
+                if let Some(path) = file {
+                    self.state.message = Some(crate::container_presets::save(&self.state, owner, path));
+                }
+            }
+            Then::OpenContainerPreset(target) => {
+                if let Some(path) = file {
+                    self.state.message = Some(crate::container_presets::insert(self, target, &path));
+                }
+            }
             Then::SaveChannelState(row) => {
                 if let Some(p) = file {
                     self.state.message = crate::channel_states::save_chosen(self, row, p);

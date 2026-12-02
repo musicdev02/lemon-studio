@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -19,6 +20,7 @@ pub mod citrus;
 pub mod claw;
 pub mod clip_colors;
 pub mod container;
+pub mod container_preset;
 pub mod control;
 pub mod data_folder;
 pub mod device;
