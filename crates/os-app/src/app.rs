@@ -1389,7 +1389,11 @@ impl State {
     }
 
     pub fn hide(&mut self, w: Win) {
-        self.z.retain(|&o| o != w);
+        let closes_tool = w == Win::PianoRoll && self.shown(Win::PianoDlg) && !self.piano_dlg.on_events;
+        if closes_tool {
+            crate::piano_dlg::cancel(self);
+        }
+        self.z.retain(|&o| o != w && !(closes_tool && o == Win::PianoDlg));
     }
 
     /// Whether `w` is in front of everything that could cover it: the top window for floating
@@ -17175,6 +17179,64 @@ mod tests {
         }
         crate::backup::TEST_DIR.with(|d| *d.borrow_mut() = None);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn piano_phrasing_disposes_preview_on_editor_close_and_keeps_patterns_after_failed_save() {
+        use crate::piano_dlg::{Act, Tool as Dialog};
+        use crate::piano_tools::NCmd;
+        use crate::playlist::{self as pl, Cmd};
+
+        let (mut app, mut canvas) = piano_with_note(100);
+        let first = app.state.pattern();
+        let next = first + 1;
+        let note = piano::notes(&app.state.session)[0];
+        crate::edit::patterns::pat_mut(&mut app.state.session, next).notes = vec![Note { key: note.key + 2, ..Note::step(note.channel, 0) }];
+        app.mark_saved();
+        let notes = |app: &App, n| app.state.session.project.pattern(n).unwrap().notes.iter().map(|note| (*note, note.id.0)).collect::<Vec<_>>();
+        let baseline = [notes(&app, first), notes(&app, next)];
+        let history = app.state.session.history.done;
+        let dir = std::env::temp_dir().join(format!("lemon-phrasing-blocked-{}", std::process::id()));
+        std::fs::write(&dir, b"kept").unwrap();
+        let blocked = dir.join("project.lemon");
+        let open = |app: &mut App, tool| {
+            app.state.piano.select(first, note.channel, vec![0]);
+            pl::run(app, Cmd::Piano(NCmd::Dialog(tool)));
+        };
+        for (tool, close) in [(Dialog::Riff, Action::PianoDlg(Act::Accept)), (Dialog::Articulate, Action::CloseWin(Win::PianoDlg))] {
+            open(&mut app, tool);
+            frame(&mut app, &mut canvas, None);
+            let preview = notes(&app, first);
+            assert_ne!(preview, baseline[0]);
+            let selector = hit_rect(&app, &Action::PatternNext);
+            app.mouse_move(selector.cx(), selector.cy());
+            app.wheel(0.0, 1.0, false, false);
+            assert_eq!(app.state.pattern(), next);
+            app.state.piano.select(next, note.channel, vec![0]);
+            app.save_to(blocked.clone());
+            assert!(app.state.message.as_ref().is_some_and(|s| s.starts_with("Save failed")));
+            assert_eq!(notes(&app, first), preview);
+            assert_eq!(notes(&app, next), baseline[1]);
+            app.state.session.export = Some(("Test export".into(), 0.0));
+            assert_eq!(app.save_copy(blocked.clone()), None);
+            app.state.session.export = None;
+            assert_eq!(notes(&app, first), preview);
+            app.act(close);
+            assert_eq!([notes(&app, first), notes(&app, next)], baseline);
+            assert_eq!(app.state.piano.selection(next, Some(note.channel)), [0]);
+            assert_eq!(app.state.session.history.done, history);
+            crate::patterns::select(&mut app.state, first);
+        }
+        assert_eq!(std::fs::read(&dir).unwrap(), b"kept");
+        std::fs::remove_file(dir).unwrap();
+
+        open(&mut app, Dialog::Riff);
+        app.act(Action::CloseWin(Win::PianoRoll));
+        assert_eq!([notes(&app, first), notes(&app, next)], baseline, "closing the editor discards its audition");
+        assert!(!app.state.shown(Win::PianoRoll));
+        assert!(!app.state.shown(Win::PianoDlg));
+        assert!(!app.state.piano_dlg.session_open());
+        assert_eq!(app.state.session.history.done, history);
     }
 
     /// A clicked note sounds at its own velocity, and keeps it when dragged to other keys (issue #384).
