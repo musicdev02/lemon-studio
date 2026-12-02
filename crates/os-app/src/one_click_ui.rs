@@ -301,6 +301,40 @@ mod tests {
     }
 
     #[test]
+    fn closing_finishes_quick_record_before_asking_to_save() {
+        let _one = RECORDING.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = app();
+        let channels = app.state.session.project.channels.len();
+        app.state.set_song_mode(true);
+        app.mark_saved();
+        let input = Input { device: "Test ASIO".into(), asio: true, first: 0, stereo: true };
+        app.one_click_begin(input, None, false).unwrap();
+        app.state.session.transport.pretend_at(0.0, true);
+        app.state.session.rec.armed = true;
+        app.one_click_tick();
+        capture().push(4800, |_, _| 0.25);
+        assert!(!app.unsaved());
+
+        crate::dialog::fake::live(true);
+        app.close_requested();
+        assert!(!app.want_exit && !app.modal_open());
+        assert!(!app.state.session.transport.playing());
+        for _ in 0..500 {
+            app.tick();
+            if app.modal_open() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        crate::dialog::fake::live(false);
+
+        assert!(!app.want_exit && app.unsaved());
+        assert!(app.top_message().is_some_and(|(_, body)| body.contains("before closing")));
+        assert_eq!(app.state.session.project.channels.len(), channels + 1);
+        let sample = app.state.session.project.channels[channels].sample_path.as_ref().unwrap();
+        assert_eq!(std::fs::metadata(sample).unwrap().len(), 44 + 4800 * 8);
+        std::fs::remove_file(sample).unwrap();
+    }
+
+    #[test]
     fn one_click_loop_passes_trim_preplay_audio_and_share_a_mixer_track() {
         let _one = RECORDING.lock().unwrap_or_else(|e| e.into_inner());
         let mut app = app();

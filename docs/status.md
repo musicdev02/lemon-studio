@@ -711,6 +711,7 @@ and Touch controller. Kept with the program's settings, not the project. Which w
   in the data folder's `Recorded` folder plus a new audio clip channel and clip where playback started; or, picked
   through Into the audio editor, the take goes into Tesla on the master track instead (see Audio editing)
 - TOOLS ▸ Cancel recording stops playback and undoes eligible note takes. Captured audio stays in the Recorded folder.
+- Closing during recording finishes the take before asking whether to save the project.
 - Recording into mixer tracks: arm tracks with their disk-record button or the track menu's Arm selected track(s)
   (arming turns Audio on in Record's filter); with Record armed, every armed track records while the song plays,
   taken at its record source (the input alone, with the mixer input, after the effects, after the EQ, after the

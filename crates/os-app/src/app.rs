@@ -1494,6 +1494,8 @@ pub struct App {
     pub want_minimize: bool,
     pub want_maximize: bool,
     pub want_close: bool,
+    /// Closing waits for active recordings to be placed before asking about unsaved changes.
+    exit_after_recording: Option<(String, crate::dialog::Next)>,
     /// The window may close now (unsaved changes were answered): the shell ends the program.
     pub want_exit: bool,
     /// macOS: the answer to a Quit, for AppKit (`macos::answer_quit`).
@@ -1753,6 +1755,7 @@ impl App {
             want_minimize: false,
             want_maximize: false,
             want_close: false,
+            exit_after_recording: None,
             want_exit: false,
             quit_answer: None,
             #[cfg(all(plugin_windows, target_os = "linux"))]
@@ -2133,7 +2136,16 @@ impl App {
     /// Before the project is replaced or the app closes (`doing`: "closing", ...): with unsaved changes, asks to save
     /// them (spec: ui/dialogs.md §1f), and `next` follows once they are saved or not wanted; otherwise right away.
     pub fn ask_discard(&mut self, doing: &str, next: crate::dialog::Next) {
-        use crate::dialog::{spans, Answer, Kind, Msg, Then};
+        use crate::dialog::{spans, Answer, Kind, Msg, Next, Then};
+        if matches!(next, Next::Close | Next::Quit) && self.recording_unfinished() {
+            // An AppKit Quit needs an answer even if a window close already waited for the same recordings.
+            if self.exit_after_recording.is_none() || next == Next::Quit {
+                self.exit_after_recording = Some((doing.to_owned(), next));
+            }
+            self.act(Action::Stop);
+            self.state.message = Some("Finishing recording…".into());
+            return;
+        }
         #[cfg(test)]
         let quiet = !crate::dialog::fake::is_live();
         #[cfg(not(test))]
@@ -2147,6 +2159,11 @@ impl App {
             None => spans(&[&format!("Save the changes to the new project before {doing}?")]),
         };
         self.show_msg(Msg::new(Kind::Question, "Confirm", text, &[Answer::Yes, Answer::No, Answer::Cancel], Then::Discard(next)));
+    }
+
+    fn recording_unfinished(&self) -> bool {
+        let session = &self.state.session;
+        session.rec.recording() || crate::one_click::busy(session) || crate::track_rec::busy(session)
     }
 
     /// The work that waited for unsaved changes goes on.
@@ -4230,6 +4247,11 @@ impl App {
             self.invalidate();
         }
         self.record_tick();
+        if self.exit_after_recording.is_some() && !self.modal_open() && !self.recording_unfinished()
+            && let Some((doing, next)) = self.exit_after_recording.take()
+        {
+            self.ask_discard(&doing, next);
+        }
         self.audio_log.tick(&self.state.session.settings);
         self.update_tick();
         // CPU panel (spec: ui/main-window.md §13) and the Plugin performance monitor: a reading at the panel's refresh
