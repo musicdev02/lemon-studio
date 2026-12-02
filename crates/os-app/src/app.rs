@@ -1,6 +1,7 @@
 // Copyright (C) 2026 ItsAlphaNeon
 // Copyright (C) 2026 thacer13
 // Copyright (C) 2026 Samrat Dutta
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -19983,6 +19984,53 @@ mod tests {
         let r = os_engine::sample::load(std::path::Path::new(&path)).expect("render file");
         assert!(loud(&r), "the consolidated file is not silent");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn playlist_renders_apply_hosted_inserts_and_leave_the_master_on_consolidated_playback() {
+        use crate::playlist as pl;
+        use std::sync::{Arc, Mutex};
+
+        struct SilenceLeft;
+        impl os_engine::HostedEffect for SilenceLeft {
+            fn process_fx(&mut self, _: u32, left: &mut [f32], _: &mut [f32]) {
+                left.fill(0.0);
+            }
+        }
+        struct DoubleRight;
+        impl os_engine::HostedEffect for DoubleRight {
+            fn process_fx(&mut self, _: u32, _: &mut [f32], right: &mut [f32]) {
+                for sample in right {
+                    *sample *= 2.0;
+                }
+            }
+        }
+
+        let (mut app, _) = plugin_clip_app();
+        let dir = std::env::temp_dir().join(format!("lemon-playlist-effects-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let session = &mut app.state.session;
+        session.path = Some(dir.join("Effects.lemon"));
+        session.project.get_mut().channels.last_mut().unwrap().mixer_track = 1;
+        session.transport.set_effects(vec![
+            (0, 0, Arc::new(Mutex::new(SilenceLeft))),
+            (1, 0, Arc::new(Mutex::new(DoubleRight))),
+        ]);
+        let peak = |samples: &[f32]| samples.iter().fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+
+        pl::run(&mut app, pl::Cmd::ExportTracks).unwrap();
+        assert!(finish_playlist_render(&mut app).starts_with("Exported 1 track"));
+        let stem = os_engine::sample::load(&dir.join("Rendered/Effects tracks/01 Track 1.wav")).unwrap();
+        assert!(peak(&stem.left) < 1e-6 && peak(&stem.right) > 0.02, "master effect applies to stems");
+
+        app.state.playlist.sel = vec![0];
+        pl::run(&mut app, pl::Cmd::Consolidate).unwrap();
+        let message = finish_playlist_render(&mut app);
+        let output = message.strip_prefix("Consolidated to ").expect(&message);
+        let clip = os_engine::sample::load(std::path::Path::new(output)).unwrap();
+        assert!(peak(&clip.left) > 0.01, "the master effect was left live");
+        assert!((peak(&clip.right) / peak(&clip.left) - 2.0).abs() < 0.1, "hosted insert was rendered");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Tools menu (spec: ui/playlist.md §10): quick quantize moves clip starts onto the snap grid (one undo step);

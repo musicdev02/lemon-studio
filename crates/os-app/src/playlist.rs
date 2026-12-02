@@ -1212,6 +1212,9 @@ fn snap_down(s: &State, g: &PGeom, tick: f32, alt: bool) -> u32 {
         return c;
     }
     let o = Bars::new(&s.session).floor(t);
+    if grid_snap(s) == Snap::Bar {
+        return o;
+    }
     let u = snap_unit(s, g.bar_w);
     t - (t - o) % u
 }
@@ -1221,6 +1224,7 @@ fn snap_down(s: &State, g: &PGeom, tick: f32, alt: bool) -> u32 {
 fn snap_edge(s: &State, g: &PGeom, from: u32, dt: f32, alt: bool, skip: &[usize]) -> i64 {
     match catch(s, g, from as f32 + dt, skip) {
         Some(c) if !alt => i64::from(c) - i64::from(from),
+        _ if !alt && grid_snap(s) == Snap::Bar => i64::from(Bars::new(&s.session).nearest(from as f32 + dt)) - i64::from(from),
         _ => snap_delta(s, g, dt, alt),
     }
 }
@@ -3018,7 +3022,7 @@ pub fn drag_move(app: &mut App, d: PlDrag, grid: Rect) {
         PlDrag::ResizeR { x0, orig } => {
             let skip: Vec<usize> = orig.iter().map(|&(i, _)| i).collect();
             let dt = orig.first().map_or(0, |(_, c)| snap_edge(s, &g, c.end(), (x - x0) / g.ppt, alt, &skip));
-            let min = if alt { 1 } else { snap_unit(s, g.bar_w) } as i64;
+            let min = if alt || grid_snap(s) == Snap::Bar { 1 } else { snap_unit(s, g.bar_w) } as i64;
             for &(i, o) in &orig {
                 let len = (i64::from(o.length) + dt).max(min) as u32;
                 if !stretch_clip(s, i, &o, o.position, len) {
@@ -4652,52 +4656,53 @@ pub fn hsl_rgb(h: f32, s: f32, l: f32) -> Rgb {
     Rgb::new(k(r), k(g), k(b))
 }
 
-/// Ctrl+Alt+C: render the selection (or the time selection) to a WAV file and put it on a new track as an audio
-/// clip; the rendered clips are muted so the song sounds the same (OS choice, §5).
 /// Tools > Quick quantize start times (§10, OS): every selected clip (every clip when none is selected) starts on the
 /// nearest snap step (on the nearest beat when snapping is off); lengths stay. One undo step.
 pub fn quantize_starts(s: &mut State) -> String {
-    let p = ppq(&s.session);
+    let bars = Bars::new(&s.session);
+    let snap = grid_snap(s);
     let unit = match snap_unit(s, s.playlist_bar_w) {
-        0 | 1 => p,
-        u => u,
+        0 | 1 => ppq(&s.session),
+        unit => unit,
     };
-    let idx: Vec<usize> = if s.playlist.sel.is_empty() { (0..clips(&s.session).len()).collect() } else { s.playlist.sel.clone() };
-    let moved = idx.iter().filter(|&&i| clips(&s.session).get(i).is_some_and(|c| c.position % unit != 0)).count();
+    let indices: Vec<usize> = if s.playlist.sel.is_empty() { (0..clips(&s.session).len()).collect() } else { s.playlist.sel.clone() };
+    let changes: Vec<(usize, u32)> = indices.into_iter().filter_map(|i| {
+        let c = clips(&s.session).get(i)?;
+        let position = if snap == Snap::Bar {
+            bars.nearest(c.position as f32)
+        } else {
+            let origin = bars.floor(c.position);
+            origin + (c.position - origin + unit / 2) / unit * unit
+        };
+        (c.position != position).then_some((i, position))
+    }).collect();
+    let moved = changes.len();
     if moved == 0 {
         return "Quick quantize: every clip already starts on the grid".into();
     }
     arr_edit(s, ARRANGER_EDIT, |s| {
         let a = arr_mut(&mut s.session);
-        for &i in &idx {
-            if let Some(c) = a.clips.get_mut(i) {
-                c.position = (c.position + unit / 2) / unit * unit;
-            }
+        for (i, position) in changes {
+            a.clips[i].position = position;
         }
     });
     format!("Quick quantize: moved {moved} clip start{}", if moved == 1 { "" } else { "s" })
 }
 
-/// A playlist render under way on the audio thread (`App::playlist_render`): what to do with the file(s) once written.
-/// Both go through the export's path (`App::start_export_of`), so hosted instruments and effects play.
-#[derive(Debug, Clone)]
+/// Pending placement or the rest of a batch; both use the regular export's hosted mixer.
+#[derive(Debug)]
 pub enum Render {
-    /// Consolidate: the clips `used` (arranger indices) over `a..b` render to a file; they are muted and a clip of it
-    /// goes on `track` at `a`.
-    Consolidate { a: u32, b: u32, used: Vec<usize>, track: u16 },
-    /// Export all playlist tracks: `todo` tracks are still to render, one at a time, from `audible` clips, each file
-    /// `end` ticks long, into `dir`.
-    Tracks { todo: Vec<u16>, audible: Vec<Clip>, end: u32, dir: PathBuf, written: usize },
+    Consolidate { a: u32, b: u32, used: Vec<u32>, before: Box<os_model::Project>, path: Option<PathBuf> },
+    Tracks { todo: Vec<(u16, String)>, project: Box<os_model::Project>, end: u32, dir: PathBuf, written: usize },
 }
 
-/// A render's job: one 32-bit float WAV, `name` in `dir`, ticks `0..ticks` exactly (the span fixes the length, so
-/// the files of a track export line up), insert and master effects as the engine plays them.
-fn render_job(s: &State, dir: &Path, name: &str, ticks: u32) -> crate::export::Job {
+/// A float WAV over an absolute song span. Each stem starts at tick zero and shares the same endpoint.
+fn render_job(s: &State, dir: &Path, name: &str, a: u32, b: u32, master_fx: bool) -> crate::export::Job {
     let mut j = crate::pattern_render_ui::job(s, dir, name);
     j.options.tail = crate::export::Tail::Cut;
-    j.options.master_fx = true;
-    j.span = Some((0, u64::from(ticks.max(1))));
-    j.tempo = (s.session.project.tick_tempo(s.tempo()), f64::from(ticks) / f64::from(s.session.project.ppq.max(1)));
+    j.options.master_fx = master_fx;
+    j.span = Some((u64::from(a), u64::from(b)));
+    j.tempo = (s.session.project.tick_tempo(s.tempo()), f64::from(b - a) / f64::from(s.session.project.ppq.max(1)));
     j
 }
 
@@ -4705,168 +4710,206 @@ fn render_dir(s: &State) -> PathBuf {
     s.session.path.as_ref().and_then(|p| p.parent()).map(|d| d.join("Rendered")).unwrap_or_else(|| std::env::temp_dir().join("Lemon Studio").join("Rendered"))
 }
 
-/// Tools > Export all playlist tracks (§10, OS): every track with unmuted clips on a playing track is rendered alone,
-/// from the song's start, into `Rendered/<project> tracks` next to the project file (the temp folder for a new
-/// project): "<NN> <track name>.wav", float, at least as long as the song so the files line up. Hosted instruments and
-/// effects play (the render runs on the audio thread as an export does), one track after another.
+fn automation_source(project: &os_model::Project, source: ClipSource) -> bool {
+    matches!(source, ClipSource::Channel(ch) if project.automation(ch).is_some())
+}
+
+/// Tools > Export all playlist tracks. Keep the arrangement and track names from the start of the batch.
 pub fn export_tracks(app: &mut App) -> String {
     if app.state.session.export.is_some() {
         return "Export tracks: another render is running".into();
     }
     let s = &app.state;
-    let audible: Vec<Clip> = clips(&s.session).iter().filter(|c| !c.muted && track_on(&s.session, c.track)).copied().collect();
-    let Some(end) = audible.iter().map(|c| c.end()).max() else { return "Export tracks: the arranger has no clips to play".into() };
-    let mut todo: Vec<u16> = audible.iter().map(|c| c.track).collect();
-    todo.sort_unstable();
-    todo.dedup();
-    todo.reverse(); // popped from the end: the first track first
+    let mut project = crate::rack::play_project(s);
+    let Some(arr) = project.arrangement_mut() else { return "Export tracks: the arranger has no clips to play".into() };
+    arr.clips = clips(&s.session).iter().copied().filter(|c| !c.muted && track_on(&s.session, c.track)).collect();
+    let Some(end) = arr.clips.iter().map(Clip::end).max().filter(|&end| end > 0) else {
+        return "Export tracks: the arranger has no clips to play".into();
+    };
+    let mut tracks: Vec<u16> = arr.clips.iter().map(|c| c.track).collect();
+    tracks.sort_unstable();
+    tracks.dedup();
+    let todo = tracks.into_iter().rev().map(|t| (t, track_name(&s.session, t))).collect();
     let stem = s.session.path.as_ref().and_then(|p| p.file_stem()).map_or_else(|| "Untitled".to_string(), |n| n.to_string_lossy().into_owned());
-    let dir = render_dir(s).join(format!("{stem} tracks"));
-    if let Err(e) = std::fs::create_dir_all(&dir) {
+    let root = render_dir(s);
+    if let Err(e) = std::fs::create_dir_all(&root) {
         return format!("Export tracks: {e}");
     }
-    app.playlist_render = Some(Render::Tracks { todo, audible, end, dir, written: 0 });
+    let stem = format!("{stem} tracks");
+    let dir = match (1..).find_map(|n| {
+        let dir = root.join(if n == 1 { stem.clone() } else { format!("{stem} #{n}") });
+        match std::fs::create_dir(&dir) {
+            Ok(()) => Some(Ok(dir)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+            Err(e) => Some(Err(e)),
+        }
+    }) {
+        Some(Ok(dir)) => dir,
+        Some(Err(e)) => return format!("Export tracks: {e}"),
+        None => return "Export tracks: no available output folder".into(),
+    };
+    app.playlist_render = Some(Render::Tracks { todo, project: Box::new(project), end, dir, written: 0 });
     next_track(app)
 }
 
-/// Starts the next track of an Export all playlist tracks, or ends it.
+/// Starts the next track. Automation lanes control the whole mix, including individual stems.
 fn next_track(app: &mut App) -> String {
-    let Some(Render::Tracks { todo, audible, end, dir, written }) = &mut app.playlist_render else { return String::new() };
-    let Some(t) = todo.pop() else {
+    let Some(Render::Tracks { todo, project, end, dir, written }) = &mut app.playlist_render else { return String::new() };
+    let Some((t, name)) = todo.pop() else {
         let m = format!("Exported {written} track{} to {}", if *written == 1 { "" } else { "s" }, dir.display());
         app.playlist_render = None;
         return m;
     };
-    let (end, dir, mine): (u32, PathBuf, Vec<Clip>) = (*end, dir.clone(), audible.iter().filter(|c| c.track == t).copied().collect());
-    let s = &app.state;
-    let name: String = track_name(&s.session, t).chars().map(|c| if r#"<>:"/\|?*"#.contains(c) { '_' } else { c }).collect();
-    let job = render_job(s, &dir, &format!("{:02} {name}", t + 1), end);
-    let mut p = crate::rack::play_project(s);
+    let mut p = (**project).clone();
+    let mut only = p.arrangement().map(|arr| arr.clips.clone()).unwrap_or_default();
+    only.retain(|c| c.track == t || automation_source(&p, c.source));
     if let Some(arr) = p.arrangement_mut() {
-        arr.clips = mine;
-        for tr in &mut arr.tracks {
-            tr.enabled = true;
-        }
+        arr.clips = only;
     }
+    let stem = crate::pattern_render::file_stem(dir, &format!("{:02} {name}", t + 1));
+    let job = render_job(&app.state, dir, &stem, 0, *end, true);
     app.start_export_of(job, p, true);
     format!("Exporting track {}...", t + 1)
 }
 
-/// Tools > Consolidate (§10): the selected clips (or the range's) rendered to one audio clip, with hosted instruments
-/// and effects; the source clips are muted and the new clip goes on the first free track. The render runs as an
-/// export; `App::playlist_render_done` places the clip.
+/// Neutralize the master in a render whose result will return to the project's master input.
+fn master_input(p: &mut os_model::Project) {
+    use target::Target::*;
+    if let Some(master) = p.mixer.iter_mut().find(|t| t.index == 0) {
+        let dry = os_model::MixerTrack::new(0);
+        master.enabled = true;
+        master.slots = dry.slots;
+        master.slots_enabled = false;
+        master.volume = dry.volume;
+        master.pan = dry.pan;
+        master.stereo_separation = dry.stereo_separation;
+        master.polarity = false;
+        master.swap = false;
+        master.eq = dry.eq;
+        master.latency_in = 0.0;
+        master.latency_out = 0.0;
+    }
+    let keep = |t| !matches!(target::decode(t), MixerVolume(0) | MixerPan(0) | MixerSeparation(0) | MixerEq(0, ..) | SlotOn(0, _) | SlotMix(0, _) | SlotParam(0, ..));
+    for pattern in &mut p.patterns {
+        pattern.controls.retain(|c| keep(c.kind));
+    }
+    for automation in &mut p.automations {
+        automation.targets.retain(|&t| keep(t));
+    }
+    p.init_controls.retain(|c| keep(c.target));
+}
+
+fn consolidate_track(s: &State, a: u32, b: u32) -> Option<u16> {
+    let start = track_after_used(s);
+    (start..TRACKS).chain(0..start).find(|&t| {
+        track_on(&s.session, t)
+            && track_info(&s.session, t).is_none_or(|track| track.clip_lock.is_none() && track.link.is_none())
+            && !clips(&s.session).iter().any(|c| c.track == t && c.position < b && c.end() > a)
+    })
+}
+
+/// Tools > Consolidate. A time selection chooses overlapping clips; render them in full so replacing them preserves
+/// their sound on either side of the selection.
 pub fn consolidate(app: &mut App) -> String {
     if app.state.session.export.is_some() {
         return "Consolidate: another render is running".into();
     }
     let s = &mut app.state;
-    let sel = s.playlist.sel.clone();
-    let (a, b) = match (s.playlist.range, sel.is_empty()) {
-        (Some((r0, r1)), _) if r1 > r0 => (r0, r1),
-        (_, false) => {
-            let cs: Vec<&Clip> = sel.iter().filter_map(|&i| clips(&s.session).get(i)).collect();
-            (cs.iter().map(|c| c.position).min().unwrap_or(0), cs.iter().map(|c| c.end()).max().unwrap_or(0))
-        }
-        _ => return "Consolidate: select clips or a time range first".into(),
-    };
-    if b <= a {
-        return "Consolidate: nothing to render".into();
+    clip_ids(s);
+    let range = s.playlist.range.filter(|(a, b)| b > a);
+    if range.is_none() && s.playlist.sel.is_empty() {
+        return "Consolidate: select clips or a time range first".into();
     }
-    let use_idx: Vec<usize> = if sel.is_empty() {
-        clips(&s.session).iter().enumerate().filter(|(_, c)| c.position < b && c.end() > a).map(|(i, _)| i).collect()
-    } else {
-        sel.clone()
-    };
-    // A project with just those clips, shifted to start at 0 (clips crossing the start are cut there).
+    let mut used = Vec::new();
+    let (mut a, mut b) = range.unwrap_or((u32::MAX, 0));
+    for (i, c) in clips(&s.session).iter().enumerate() {
+        if c.muted || !track_on(&s.session, c.track) || c.length == 0 || automation_source(&s.session.project, c.source) {
+            continue;
+        }
+        if (!s.playlist.sel.is_empty() && !s.playlist.sel.contains(&i)) || range.is_some_and(|(a, b)| c.position >= b || c.end() <= a) {
+            continue;
+        }
+        a = a.min(c.position);
+        b = b.max(c.end());
+        used.push(c.id.0);
+    }
+    if used.is_empty() {
+        return "Consolidate: no audible clips in the selection".into();
+    }
+    if consolidate_track(s, a, b).is_none() {
+        return "Consolidate: no available playlist track".into();
+    }
+    let before = Box::new((*s.session.project).clone());
+    let path = s.session.path.clone();
     let mut p = crate::rack::play_project(s);
-    let mut parts = Vec::new();
-    for &i in &use_idx {
-        let Some(mut c) = clips(&s.session).get(i).copied() else { continue };
-        if c.position < a {
-            let w = window(&s.session, &c);
-            let d = a - c.position;
-            c.window = Some((w.0 + to_src(&s.session, c.source, f64::from(d)), w.1));
-            c.length -= d.min(c.length);
-            c.position = a;
-        }
-        c.position -= a;
-        c.length = c.length.min(b - a - c.position.min(b - a));
-        parts.push(c);
-    }
+    let mut only = clips(&s.session).to_vec();
+    only.retain(|c| used.contains(&c.id.0) || automation_source(&p, c.source));
     if let Some(arr) = p.arrangement_mut() {
-        arr.clips = parts;
-        for t in &mut arr.tracks {
-            t.enabled = true;
-        }
+        arr.clips = only;
     }
+    master_input(&mut p);
     let dir = render_dir(s);
     if let Err(e) = std::fs::create_dir_all(&dir) {
         return format!("Consolidate: {e}");
     }
-    let n = std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0) + 1;
-    let job = render_job(s, &dir, &format!("Consolidated {n}"), b - a);
-    let track = free_track(s, track_after_used(s), a, b);
-    app.playlist_render = Some(Render::Consolidate { a, b, used: use_idx, track });
+    let stem = crate::pattern_render::file_stem(&dir, "Consolidated");
+    let job = render_job(s, &dir, &stem, a, b, false);
+    app.playlist_render = Some(Render::Consolidate { a, b, used, before, path });
     app.start_export_of(job, p, true);
     "Consolidating...".into()
 }
 
-/// Places a finished Consolidate's file: the source clips muted and a clip of the render on `track`, one undo step.
-fn consolidate_place(s: &mut State, a: u32, b: u32, used: &[usize], track: u16, file: &Path) -> String {
+/// Place the decoded WAV and mute its sources in the same undo step.
+fn consolidate_place(s: &mut State, a: u32, b: u32, used: &[u32], file: &Path) -> String {
     let path = file.to_string_lossy().into_owned();
     if s.session.samples.wave(&s.session.settings, &path).is_none() {
         return format!("Consolidate: could not read back {}", file.display());
     }
+    let Some(track) = consolidate_track(s, a, b) else { return "Consolidate: no available playlist track".into() };
     crate::mixer::track_ids(s);
-    clip_ids(s);
     let p = &s.session.project;
-    let muted = clips(&s.session)
-        .iter()
-        .enumerate()
-        .map(|(k, x)| {
-            let mut c = crate::control::command::ClipIn::of(x, p);
-            if used.contains(&k) {
-                c.muted = Some(true);
-            }
-            c
-        })
-        .collect();
-    let add = Command::AddAudioClip { path, track: track + 1, position: a, mixer: None };
-    // The render's own length, exactly.
+    let master = p.mixer.iter().find(|t| t.index == 0).map(|t| t.id.0);
+    let mut muted: Vec<_> = clips(&s.session).iter().map(|x| {
+        let mut c = crate::control::command::ClipIn::of(x, p);
+        if used.contains(&x.id.0) {
+            c.muted = Some(true);
+        }
+        c
+    }).collect();
+    let add = Command::AddAudioClip { path, track: track + 1, position: a, mixer: master };
     let then = move |s: &State, r: &[serde_json::Value]| -> Vec<Command> {
-        let clip = r.get(1).and_then(|v| v["clip"].as_u64()).unwrap_or(0) as u32;
+        let clip = r[0]["clip"].as_u64().unwrap_or_default() as u32;
+        let channel = r[0]["channel"].as_u64().unwrap_or_default() as u32;
         let p = &s.session.project;
-        let list = clips(&s.session)
-            .iter()
-            .map(|x| {
-                let mut c = crate::control::command::ClipIn::of(x, p);
-                if x.id.0 == clip {
-                    c.length = b - a;
-                }
-                c
-            })
-            .collect();
-        vec![Command::SetClips { clips: list }]
+        if let Some(x) = clips(&s.session).iter().find(|x| x.id.0 == clip) {
+            let mut c = crate::control::command::ClipIn::of(x, p);
+            c.length = b - a;
+            muted.push(c);
+        }
+        let values = std::collections::BTreeMap::from([("main_pitch".to_string(), 0.0)]);
+        vec![Command::SetMisc { channel, values }, Command::SetClips { clips: muted }]
     };
-    match crate::control_ui::command_then(s, "Arranger edit", vec![Command::SetClips { clips: muted }, add], then) {
+    match crate::control_ui::command_then(s, "Consolidate", vec![add], then) {
         Ok(_) => format!("Consolidated to {}", file.display()),
         Err(e) => format!("Consolidate: {e}"),
     }
 }
 
 impl App {
-    /// A playlist render's export has finished (`App::export_tick`): Consolidate places its clip; Export all playlist
-    /// tracks goes on to the next track.
     pub(crate) fn playlist_render_done(&mut self, r: Render, result: Result<(f64, Vec<PathBuf>), String>) {
         let msg = match (r, result) {
             (Render::Consolidate { .. }, Err(e)) => format!("Consolidate: {e}"),
-            (Render::Tracks { .. }, Err(e)) => format!("Export tracks: {e}"),
-            (Render::Consolidate { a, b, used, track }, Ok((_, files))) => match files.first() {
-                Some(f) => consolidate_place(&mut self.state, a, b, &used, track, f),
+            (Render::Tracks { dir, written, .. }, Err(e)) => {
+                format!("Export tracks: {e} ({written} completed in {})", dir.display())
+            }
+            (Render::Consolidate { a, b, used, before, path }, Ok((_, files))) => match files.first() {
+                Some(f) if *self.state.session.project == *before && self.state.session.path == path =>
+                    consolidate_place(&mut self.state, a, b, &used, f),
+                Some(f) => format!("Project changed during consolidation. Kept the render at {}", f.display()),
                 None => "Consolidate: no file was written".into(),
             },
-            (Render::Tracks { todo, audible, end, dir, written }, Ok(_)) => {
-                self.playlist_render = Some(Render::Tracks { todo, audible, end, dir, written: written + 1 });
+            (Render::Tracks { todo, project, end, dir, written }, Ok(_)) => {
+                self.playlist_render = Some(Render::Tracks { todo, project, end, dir, written: written + 1 });
                 next_track(self)
             }
         };
@@ -5514,6 +5557,56 @@ mod tests {
         s.session.project.get_mut().arrangement_mut().unwrap().markers.clear();
         add_marker(&mut s.session, sig(0, 5, 8));
         assert_eq!(lens(s, 500)[0], (0, 0, 240));
+    }
+
+    #[test]
+    fn bar_snap_uses_both_sides_of_a_signature_change() {
+        let mut app = app();
+        let s = &mut app.state;
+        add_marker(&mut s.session, sig(1000, 7, 4));
+        s.playlist.snap = EditorSnap::Grid(Snap::Bar);
+        let g = PGeom::new(s, Rect::new(0.0, 0.0, 1000.0, 500.0));
+        assert_eq!(snap_down(s, &g, 1500.0, false), 1000);
+        assert_eq!(snap_edge(s, &g, 768, 260.0, false, &[]), 232);
+        arr_mut(&mut s.session).clips = vec![
+            Clip::new(960, 24, 0, ClipSource::Pattern(1)),
+            Clip::new(1610, 24, 0, ClipSource::Pattern(1)),
+        ];
+        assert_eq!(quantize_starts(s), "Quick quantize: moved 2 clip starts");
+        assert_eq!(clips(&s.session).iter().map(|c| c.position).collect::<Vec<_>>(), [1000, 1672]);
+    }
+
+    #[test]
+    fn consolidate_checks_sources_and_commits_as_one_edit() {
+        let mut app = app();
+        let root = std::env::temp_dir().join(format!("lemon-consolidate-placement-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("sample.wav");
+        let s = &mut app.state;
+        let a = arr_mut(&mut s.session);
+        a.clips = vec![
+            Clip::new(0, 96, 0, ClipSource::Pattern(1)),
+            Clip::new(0, 96, 1, ClipSource::Pattern(1)),
+        ];
+        a.tracks[2].link = os_model::TrackLink::audio(1);
+        clip_ids(s);
+        let used = [clips(&s.session)[0].id.0];
+        assert!(consolidate_place(s, 0, 96, &used, &root.join("missing.wav")).contains("could not read back"));
+        assert!(clips(&s.session).iter().all(|c| !c.muted));
+        let mut writer = std::fs::File::create(&file).unwrap();
+        os_engine::wav::write_f32_stereo(&mut writer, 44100, &vec![0.125; 2 * 22_050]).unwrap();
+        drop(writer);
+        assert!(consolidate_place(s, 0, 96, &used, &file).starts_with("Consolidated to"));
+        let result = clips(&s.session);
+        assert_eq!(result.len(), 3);
+        assert!(result[0].muted && !result[1].muted && !result[2].muted);
+        assert_eq!(result[2].track, 3);
+        assert_eq!(s.session.project.channels.last().unwrap().mixer_track, 0);
+        assert!(!s.session.project.channels.last().unwrap().misc.main_pitch);
+        crate::history_ui::undo(s);
+        assert_eq!(clips(&s.session).len(), 2);
+        assert!(clips(&s.session).iter().all(|c| !c.muted));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// The clip brush (issue #381, as FL draws): a clicked clip is the template of the next clips of its source, its
