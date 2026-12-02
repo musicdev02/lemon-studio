@@ -44,6 +44,11 @@ impl<T: Copy + Default> Ring<T> {
         self.head.load(Ordering::Relaxed)
     }
 
+    /// The total items drained. Consumer only.
+    pub(crate) fn consumed(&self) -> usize {
+        self.tail.load(Ordering::Relaxed)
+    }
+
     /// Pushes `n` items, the `k`-th being `at(k)`, as far as there is room; returns how many went in. Producer only.
     pub(crate) fn push_with(&self, n: usize, mut at: impl FnMut(usize) -> T) -> usize {
         let head = self.head.load(Ordering::Relaxed);
@@ -415,6 +420,13 @@ impl Default for TakeStart {
     }
 }
 
+/// Missing PCM before an accepted frame number in one recorder's stream.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CaptureGap {
+    pub before: u64,
+    pub frames: u64,
+}
+
 pub(crate) struct RecordedTake {
     pub path: PathBuf,
     pub frames: u64,
@@ -450,7 +462,7 @@ impl Recorder {
 
     pub(crate) fn start_input(file: PathBuf, rate: u32, ppq: u16, timing: Option<Arc<Ring<TakeTick>>>) -> Result<Recorder, String> {
         let generation = capture().generation.load(Ordering::SeqCst);
-        Recorder::start_from(file, rate, ppq, move |out, _, points, _| {
+        Recorder::start_from(file, rate, ppq, move |out, _, points, _, _| {
             capture().drain(generation, out);
             if let Some(timing) = &timing {
                 timing.pop_into(points);
@@ -465,7 +477,7 @@ impl Recorder {
         file: PathBuf,
         rate: u32,
         ppq: u16,
-        mut drain: impl FnMut(&mut Vec<f32>, &mut Vec<TakeStart>, &mut Vec<TakeTick>, bool) -> Option<u64> + Send + 'static,
+        mut drain: impl FnMut(&mut Vec<f32>, &mut Vec<TakeStart>, &mut Vec<TakeTick>, &mut Vec<CaptureGap>, bool) -> Option<u64> + Send + 'static,
     ) -> Result<Recorder, String> {
         if let Some(d) = file.parent() {
             std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
@@ -485,11 +497,14 @@ impl Recorder {
                 let mut buf = Vec::with_capacity(1 << 16);
                 let mut starts = Vec::new();
                 let mut points = Vec::new();
+                let mut gaps = Vec::new();
                 let mut samples = 0u64;
+                let mut missing_frames = 0u64;
                 let timeline_end = loop {
                     let last = s.load(Ordering::Acquire);
                     buf.clear();
-                    let mut until = drain(&mut buf, &mut starts, &mut points, last);
+                    gaps.clear();
+                    let mut until = drain(&mut buf, &mut starts, &mut points, &mut gaps, last);
                     if last {
                         let mut end = input.lock().unwrap_or_else(|e| e.into_inner());
                         buf.append(&mut end.tail);
@@ -498,19 +513,24 @@ impl Recorder {
                         }
                         until = end.timeline_end.or(until);
                     }
-                    for x in &buf {
-                        w.write_all(&x.to_le_bytes()).map_err(|e| format!("{}: {e}", raw_path.display()))?;
-                    }
+                    write_capture(&mut w, &buf, samples / 2, &gaps)
+                        .map_err(|e| format!("{}: {e}", raw_path.display()))?;
                     samples += buf.len() as u64;
+                    missing_frames += gaps.iter().map(|gap| gap.frames).sum::<u64>();
                     if last {
                         break until;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 };
                 let raw = w.into_inner().map_err(|e| format!("{}: {e}", raw_path.display()))?;
+                let frames = samples / 2 + missing_frames;
+                if missing_frames != 0 {
+                    // Seeking over a gap leaves it zero-filled, including a gap just before Stop.
+                    raw.set_len(frames * 8).map_err(|e| format!("{}: {e}", raw_path.display()))?;
+                }
                 drop(raw);
                 let timing = CaptureTiming { ppq, points: &points };
-                let takes = finish_takes(&raw_path, &file, r.load(Ordering::Acquire), h.load(Ordering::Acquire), samples / 2, &starts, timeline_end, timing)
+                let takes = finish_takes(&raw_path, &file, r.load(Ordering::Acquire), h.load(Ordering::Acquire), frames, &starts, timeline_end, timing)
                     .map_err(|e| format!("{}: {e}. Captured audio remains in {}", file.display(), raw_path.display()))?;
                 let _ = std::fs::remove_file(raw_path);
                 Ok(takes)
@@ -586,6 +606,22 @@ pub(crate) fn suffixed(path: &Path, suffix: &str) -> PathBuf {
         name.push(extension);
     }
     path.with_file_name(name)
+}
+
+fn write_capture(w: &mut BufWriter<File>, pcm: &[f32], first: u64, gaps: &[CaptureGap]) -> io::Result<()> {
+    let mut offset = 0;
+    for gap in gaps {
+        let end = (gap.before.saturating_sub(first).min((pcm.len() / 2) as u64) as usize * 2).max(offset);
+        for sample in &pcm[offset..end] {
+            w.write_all(&sample.to_le_bytes())?;
+        }
+        w.seek(SeekFrom::Current((gap.frames * 8) as i64))?;
+        offset = end;
+    }
+    for sample in &pcm[offset..] {
+        w.write_all(&sample.to_le_bytes())?;
+    }
+    Ok(())
 }
 
 #[derive(Default)]

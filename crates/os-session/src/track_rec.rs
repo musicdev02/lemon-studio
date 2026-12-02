@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use os_model::{Clip, ClipSource, Id};
 
-use crate::capture::{PunchRanges, RecordedTake, Recorder, Ring, TakeStart, TakeTick, TakeTiming, TICK_RING};
+use crate::capture::{CaptureGap, PunchRanges, RecordedTake, Recorder, Ring, TakeStart, TakeTick, TakeTiming, TICK_RING};
 use crate::edit::playlist::{self, Brush, TRACKS};
 use crate::record::Opt;
 use crate::session::{Session, View};
@@ -39,6 +39,9 @@ struct TrackRing {
     ring: Ring,
     starts: Ring<TakeStart>,
     timing: Ring<TakeTick>,
+    gaps: Ring<CaptureGap>,
+    /// Consecutive lost frames since the last accepted audio or published gap.
+    pending_gap: AtomicU64,
     /// The last tick accepted by the tap (`u64::MAX`: none yet).
     last_tick: AtomicU64,
     /// A producer in flight when Stop closes the tap.
@@ -80,6 +83,8 @@ impl TrackRing {
             ring: Ring::new(capacity),
             starts: Ring::new(1024),
             timing: Ring::new(TICK_RING),
+            gaps: Ring::new(1024),
+            pending_gap: AtomicU64::new(0),
             last_tick: AtomicU64::new(u64::MAX),
             writing: AtomicBool::new(false),
             dropped: AtomicU64::new(0),
@@ -90,7 +95,8 @@ impl TrackRing {
         let last_tick = self.last_tick.load(Ordering::Relaxed);
         let last = (last_tick != u64::MAX).then_some(last_tick);
         let region = punches.at(tick);
-        let frame = (self.ring.written() / 2) as u64;
+        let accepted = (self.ring.written() / 2) as u64;
+        let frame = accepted + self.dropped.load(Ordering::Relaxed);
         if punches.starts_take(last, tick, region, looping) {
             let start = TakeStart {
                 frame,
@@ -99,16 +105,49 @@ impl TrackRing {
                 region,
             };
             if self.starts.push_with(1, |_| start) == 0 {
-                self.dropped.fetch_add((frames.len() / 2) as u64, Ordering::Relaxed);
+                self.note_loss((frames.len() / 2) as u64);
                 return;
             }
         }
         self.last_tick.store(tick, Ordering::Relaxed);
-        let went = self.ring.push_with(frames.len(), |k| frames[k]);
-        if went == frames.len() {
-            self.timing.push_with(1, |_| TakeTick { frame, tick });
+        self.timing.push_with(1, |_| TakeTick { frame, tick });
+        let pending = self.pending_gap.load(Ordering::Relaxed);
+        if pending != 0 {
+            // Publish a gap before publishing the audio after it. If the marker ring is full, extend the gap.
+            if self.gaps.push_with(1, |_| CaptureGap { before: accepted, frames: pending }) == 0 {
+                self.note_loss((frames.len() / 2) as u64);
+                return;
+            }
+            self.pending_gap.store(0, Ordering::Relaxed);
         }
-        self.dropped.fetch_add(((frames.len() - went) / 2) as u64, Ordering::Relaxed);
+        let went = self.ring.push_with(frames.len(), |k| frames[k]);
+        if went < frames.len() {
+            self.note_loss(((frames.len() - went) / 2) as u64);
+        }
+    }
+
+    fn note_loss(&self, frames: u64) {
+        self.dropped.fetch_add(frames, Ordering::Relaxed);
+        self.pending_gap.fetch_add(frames, Ordering::Relaxed);
+    }
+
+    fn drain(&self, out: &mut Vec<f32>, starts: &mut Vec<TakeStart>, points: &mut Vec<TakeTick>, gaps: &mut Vec<CaptureGap>, last: bool) -> Option<u64> {
+        self.ring.pop_into(out);
+        let accepted = (self.ring.consumed() / 2) as u64;
+        while let Some(gap) = self.gaps.pop_if(|gap| gap.before <= accepted) {
+            gaps.push(gap);
+        }
+        self.starts.pop_into(starts);
+        self.timing.pop_into(points);
+        if last {
+            let pending = self.pending_gap.load(Ordering::Relaxed);
+            if pending != 0 {
+                gaps.push(CaptureGap { before: accepted, frames: pending });
+            }
+            self.last_tick.load(Ordering::Relaxed).checked_add(1)
+        } else {
+            None
+        }
     }
 }
 
@@ -226,17 +265,14 @@ fn begin(s: &mut Session, pos: u32) {
     let mut recs = Vec::new();
     for (i, (&t, name)) in armed.iter().zip(&names).enumerate() {
         let takes = takes.clone();
-        match Recorder::start_from(dir.join(file_name(&project, now, name)), rate, ppq, move |out, starts, points, last| {
+        match Recorder::start_from(dir.join(file_name(&project, now, name)), rate, ppq, move |out, starts, points, gaps, last| {
             let ring = &takes.tracks[i];
             if !takes.on.load(Ordering::SeqCst) {
                 while ring.writing.load(Ordering::SeqCst) {
                     std::thread::yield_now();
                 }
             }
-            ring.ring.pop_into(out);
-            ring.starts.pop_into(starts);
-            ring.timing.pop_into(points);
-            if last { ring.last_tick.load(Ordering::Relaxed).checked_add(1) } else { None }
+            ring.drain(out, starts, points, gaps, last)
         }) {
             Ok(w) => recs.push((t, Some(w))),
             Err(e) => {
@@ -613,6 +649,72 @@ pub(crate) fn take_piece(s: &Session, original: Clip, start: u32, end: u32, timi
 mod tests {
     use super::*;
     use os_engine::RecordTap;
+
+    #[test]
+    fn mixer_recording_keeps_the_time_of_audio_after_a_ring_overflow() {
+        use os_engine::{Engine, PlayMode, SampleLibrary};
+
+        const RATE: u32 = 48000;
+        let dir = std::env::temp_dir().join(format!("lemon-mixer-overflow-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut buffered = Vec::new();
+        let track = TrackRing::new(1, 500);
+        track.push(0, &[0.2; 500], false, &PunchRanges::default());
+        track.push(1, &[0.3; 500], false, &PunchRanges::default());
+        track.ring.pop_into(&mut buffered);
+        track.push(2, &[0.6; 500], false, &PunchRanges::default());
+        track.push(3, &[0.9; 500], false, &PunchRanges::default());
+        assert_eq!(track.dropped.load(Ordering::Relaxed), 500);
+        let writer = Recorder::start_from(dir.join("Overloaded.wav"), RATE, 96, move |out, starts, timing, gaps, last| {
+            out.append(&mut buffered);
+            track.drain(out, starts, timing, gaps, last)
+        }).unwrap();
+        writer.finish();
+        let mut takes = writer.join_takes().unwrap();
+        assert_eq!(takes.len(), 1);
+        let take = takes.pop().unwrap();
+        assert_eq!((take.tick, take.timeline_ticks), (Some(0), Some(4)));
+        let samples = os_engine::sample::load(&take.path).unwrap();
+        assert_eq!(samples.frames(), 1000, "surviving PCM stays aligned with the captured clock");
+        assert!(samples.left[..250].iter().all(|&v| v == 0.2));
+        assert!(samples.left[250..500].iter().all(|&v| v == 0.0));
+        assert!(samples.left[500..750].iter().all(|&v| v == 0.6));
+
+        assert!(samples.left[750..].iter().all(|&v| v == 0.0));
+
+        let settings = crate::settings_file::SettingsStore::memory();
+        let mut project = crate::projects::default_project(&settings);
+        project.ppq = 96;
+        project.tempo = Some(120.0);
+        let mut s = Session::new(project, crate::transport::Transport::new(None), settings);
+        let placement = Placement::from_take(take, 0, 96, 96);
+        assert_eq!(place_recording(&mut s, [(Some(1), std::slice::from_ref(&placement))], RATE, None), 1);
+        let clip = playlist::clips(&s)[0];
+        assert_eq!((clip.position, clip.length, clip.timeline_length), (0, 4, Some(4)));
+        let mut engine = Engine::new(&s.project, &mut SampleLibrary::default(), RATE, PlayMode::Song);
+        engine.set_span(0, 4);
+        let heard = engine.render_all(512);
+        assert!((heard[0] - 0.2).abs() < 1e-5);
+        assert_eq!(heard[250 * 2], 0.0);
+        assert!((heard[500 * 2] - 0.6).abs() < 1e-5);
+        assert_eq!(heard[750 * 2], 0.0);
+        let path = dir.join("Overflow.lemon");
+        crate::project_io::save(&mut s, &path).0.unwrap();
+        let settings = crate::settings_file::SettingsStore::memory();
+        let project = crate::projects::default_project(&settings);
+        let mut reopened = Session::new(project, crate::transport::Transport::new(None), settings);
+        crate::project_io::open_headless(&mut reopened, &path).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while reopened.loading.is_some() && std::time::Instant::now() < deadline {
+            crate::project_io::host_tick(&mut reopened);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(reopened.loading.is_none());
+        let mut engine = Engine::new(&reopened.project, &mut SampleLibrary::default(), RATE, PlayMode::Song);
+        engine.set_span(0, 4);
+        assert_eq!(engine.render_all(512), heard);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn a_forward_song_skip_places_mixer_audio_at_its_destination() {
