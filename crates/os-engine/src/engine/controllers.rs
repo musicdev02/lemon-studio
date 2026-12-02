@@ -164,6 +164,22 @@ mod tests {
         assert_eq!(vol(&e, 0), master, "slot 5 holds no controller");
     }
 
+    #[test]
+    fn controller_links_between_high_inserts_apply_on_playback() {
+        let settings = Settings { base: 32768, amount: 0, ..Settings::default() };
+        let link = ControllerLink::new(0x7000 + 499 * 64 + 8, 1, mixer(500, MIXER_VOLUME));
+        assert_eq!(link.source_slot(), Some((499, 8)));
+        let mut p = project(settings, vec![link]);
+        let controller = p.mixer[1].slots[0].take().unwrap();
+        p.mixer = (0..=501).map(MixerTrack::new).collect();
+        p.mixer[499].slots[8] = Some(controller);
+        let mut e = Engine::new(&p, &mut SampleLibrary::new(None), 44100, PlayMode::Song);
+        e.set_looping(true);
+        assert_eq!(e.ctl_links.len(), 1);
+        e.process(&mut [0.0; 424]);
+        assert_eq!(vol(&e, 500), 8000);
+    }
+
     /// A stand-in hosted controller (0.25 more per tick, up to 0.75 on its output 2), and a stand-in effect that records
     /// the parameter values it gets.
     #[derive(Default)]

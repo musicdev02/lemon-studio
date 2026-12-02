@@ -203,8 +203,9 @@ impl ControllerLink {
 
     /// The controller's mixer track and slot, when it sits in a mixer slot (FL 24.2 places).
     pub fn source_slot(&self) -> Option<(u16, u8)> {
-        let s = self.source();
-        (0x7000..0x7000 + 128 * 64).contains(&s).then(|| ((s - 0x7000) / 64, ((s - 0x7000) % 64) as u8)).filter(|&(_, k)| k < 10)
+        let place = self.source().checked_sub(0x7000)?;
+        let (track, slot) = (place / 64, (place % 64) as u8);
+        (track <= MAX_MIXER_INSERTS && slot < 10).then_some((track, slot))
     }
 
     /// The driven target, as an automation target id ([`target`]).

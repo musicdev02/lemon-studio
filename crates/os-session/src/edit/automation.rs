@@ -69,7 +69,7 @@ pub fn slot_outputs(plugin: &SlotPlugin) -> Vec<(u16, Cow<'static, str>)> {
 }
 
 pub fn controller_output(p: &Project, source: ControllerSource) -> Option<Cow<'static, str>> {
-    if source.track >= 128 {
+    if source.track > os_model::MAX_MIXER_INSERTS {
         return None;
     }
     let plugin = p.mixer.iter().find(|m| m.index == source.track)?.slots.get(usize::from(source.slot))?.as_ref()?;
