@@ -680,6 +680,27 @@ mod tests {
         assert_eq!(app.selection_loop(), None);
     }
 
+    #[test]
+    fn changing_timebase_finishes_held_notes_in_the_old_grid() {
+        let mut app = app();
+        assert_eq!(app.state.session.project.ppq, 96);
+        app.toggle_record();
+        key(&mut app, KeyCode::KeyZ, true, 48.0, false);
+        app.state.session.transport.pretend_at(144.0, false);
+        app.record_tick();
+        assert!(app.state.session.rec.holding() && notes(&app).is_empty());
+
+        app.set_timebase(192);
+        app.record_tick();
+        assert!(!app.state.session.rec.holding());
+        assert_eq!(notes(&app), [(96, 192, 0)]);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(crate::history::PROJECT_SETTINGS));
+        assert_eq!(app.state.session.project.ppq, 96);
+        assert_eq!(notes(&app), [(48, 96, 0)]);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(crate::history::PROJECT_SETTINGS));
+        assert_eq!(notes(&app), [(96, 192, 0)]);
+    }
+
     /// Pattern 1's control points as (position, channel, param, value).
     fn controls(app: &App) -> Vec<(u32, u16, u16, i32)> {
         app.state.session.project.pattern(1).map_or(vec![], |p| p.controls.iter().map(|c| (c.position, c.channel(), c.param(), c.value)).collect())

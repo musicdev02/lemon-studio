@@ -5535,6 +5535,9 @@ impl App {
         if from != to {
             self.finish_rack_graph();
             crate::piano_dlg::cancel_tool(&mut self.state);
+            if self.state.session.rec.recording() {
+                self.end_take();
+            }
             self.state.session.transport.stop();
             // One step, "Project settings", that brings the ticks back exactly (spec: ui/settings-choices.md "Undo
             // history: the four checks").
