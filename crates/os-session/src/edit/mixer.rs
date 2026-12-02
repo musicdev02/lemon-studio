@@ -21,7 +21,8 @@ pub fn inserts(s: &crate::session::Session) -> u16 {
 }
 
 pub fn track(s: &crate::session::Session, n: u16) -> Option<&MixerTrack> {
-    s.project.mixer.iter().find(|m| m.index == n)
+    let tracks = &s.project.mixer;
+    tracks.get(usize::from(n)).filter(|m| m.index == n).or_else(|| tracks.iter().find(|m| m.index == n))
 }
 
 pub fn track_mut(s: &mut crate::session::Session, n: u16) -> Option<&mut MixerTrack> {

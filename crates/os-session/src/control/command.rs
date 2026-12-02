@@ -2482,6 +2482,9 @@ impl Command {
 
             Command::AddTrack { at } => {
                 let last = crate::edit::mixer::inserts(s) + 1;
+                if last > os_model::MAX_MIXER_INSERTS {
+                    return Err(format!("the mixer already has {} inserts", os_model::MAX_MIXER_INSERTS));
+                }
                 if at.is_some_and(|a| a == 0 || a > last) {
                     return Err(format!("a new track goes at 1..={last}"));
                 }

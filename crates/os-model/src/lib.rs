@@ -1696,6 +1696,9 @@ pub const DOCK_LEFT: u8 = 0;
 pub const DOCK_MIDDLE: u8 = 1;
 pub const DOCK_RIGHT: u8 = 2;
 
+/// Visible mixer inserts. The master and the current-track effects are separate.
+pub const MAX_MIXER_INSERTS: u16 = 500;
+
 /// A new track's equaliser: flat, at the default frequencies and widths.
 pub const EQ_DEFAULT: [[i32; 3]; 3] = [[0, 5777, 17500], [0, 33145, 17500], [0, 55825, 17500]];
 
@@ -2509,6 +2512,24 @@ pub mod target {
     pub const SLOT_MIX: u8 = 1;
     /// Send levels from FL 24.2 on: `0x2000 + destination` at the sending track's place.
     pub const SEND: u16 = 0x2000;
+    const LAST_SEND: u16 = SEND + super::MAX_MIXER_INSERTS;
+    const LAST_MIXER_PLACE: u16 = 0x7000 + super::MAX_MIXER_INSERTS * 64 + 9;
+    const LEGACY_SEND: u16 = 0x1F40;
+    const LAST_LEGACY_SEND: u16 = 0x1FBE;
+
+    /// The destination encoded in a mixer send-level parameter, in either file layout.
+    pub fn send_destination(id: u16) -> Option<u16> {
+        match id {
+            SEND..=LAST_SEND => Some(id - SEND),
+            LEGACY_SEND..=LAST_LEGACY_SEND => Some(id - LEGACY_SEND),
+            _ => None,
+        }
+    }
+
+    /// Keep the legacy layout when its field can address the destination.
+    pub fn send_parameter(dest: u16, legacy: bool) -> u16 {
+        if legacy && dest <= LAST_LEGACY_SEND - LEGACY_SEND { LEGACY_SEND + dest } else { SEND + dest }
+    }
 
     pub fn channel(ch: u16, param: u16) -> u32 {
         u32::from(ch) << 16 | u32::from(param)
@@ -2688,7 +2709,7 @@ pub mod target {
         }
         let hi = (t >> 16) as u16;
         let lo = t as u16;
-        if (0x7000..0x7000 + 128 * 64).contains(&hi) && lo >= PLUGIN_PARAM {
+        if (0x7000..=LAST_MIXER_PLACE).contains(&hi) && lo >= PLUGIN_PARAM {
             let loc = hi - 0x7000;
             if loc % 64 < 10 {
                 return Target::SlotParam(loc / 64, (loc % 64) as u8, lo - PLUGIN_PARAM);
@@ -2698,17 +2719,17 @@ pub mod target {
             return Target::ChannelParam(hi, lo - PLUGIN_PARAM);
         }
         // Mixer places from FL 24.2 on (spec: flp/layouts.md "Mixer places", "Parameter ids in an automation link").
-        if (0x7000..0x7000 + 127 * 64).contains(&hi) && (hi - 0x7000) % 64 < 10 {
+        if (0x7000..=LAST_MIXER_PLACE).contains(&hi) && (hi - 0x7000) % 64 < 10 {
             let (track, slot) = ((hi - 0x7000) / 64, ((hi - 0x7000) % 64) as u8);
             let id = lo as u8;
+            if slot == 0 && let Some(dest) = send_destination(lo) {
+                return Target::MixerSend(track, dest);
+            }
             return match lo >> 8 {
                 0x1F if id == SLOT_ON => Target::SlotOn(track, slot),
                 0x1F if id == SLOT_MIX => Target::SlotMix(track, slot),
                 _ if slot != 0 => Target::Other(t),
-                // Send levels: 0x2000 + d, and 0x1F00 + 64 + d as in the mixer's records.
-                0x20 if lo - SEND < 127 => Target::MixerSend(track, lo - SEND),
                 0x1F => match id {
-                    64..=190 => Target::MixerSend(track, u16::from(id - 64)),
                     MIXER_VOLUME => Target::MixerVolume(track),
                     MIXER_PAN => Target::MixerPan(track),
                     MIXER_SEPARATION => Target::MixerSeparation(track),
@@ -2755,10 +2776,8 @@ pub mod target {
             Target::SlotOn(tr, k) => slot(tr, k).map(|(tr, k)| self::slot(tr, k, SLOT_ON))?,
             Target::SlotMix(tr, k) => slot(tr, k).map(|(tr, k)| self::slot(tr, k, SLOT_MIX))?,
             Target::MixerVolume(tr) | Target::MixerPan(tr) | Target::MixerSeparation(tr) | Target::MixerEq(tr, ..) => place(track(tr)?) | (t & 0xFFFF),
-            // Both forms of a send keep theirs: 0x2000 + d, or 0x1F00 + 64 + d.
             Target::MixerSend(tr, d) => {
-                let d = track(d)?;
-                place(track(tr)?) | u32::from(if (t >> 8) as u8 == 0x20 { SEND + d } else { 0x1F00 | (64 + d) })
+                place(track(tr)?) | u32::from(send_parameter(track(d)?, (t as u16) < SEND))
             }
             _ => t,
         })
@@ -2821,6 +2840,21 @@ pub mod target {
             for t in [channel(3, CHANNEL_VOLUME), channel_param(5, 2), TEMPO, mixer(1, MIXER_VOLUME)] {
                 assert_eq!(m(t), Some(t));
             }
+        }
+
+        #[test]
+        fn high_insert_targets_and_legacy_sends_follow_mixer_moves() {
+            assert_eq!(decode(mixer(500, MIXER_VOLUME)), Target::MixerVolume(500));
+            assert_eq!(decode(slot(499, 9, SLOT_MIX)), Target::SlotMix(499, 9));
+            assert_eq!(decode(slot_param(500, 9, 25)), Target::SlotParam(500, 9, 25));
+            assert_eq!(decode(send(499, 500)), Target::MixerSend(499, 500));
+            assert_eq!(send_destination(0x21F4), Some(500));
+            assert_eq!(decode(send(499, 501)), Target::Other(send(499, 501)));
+            let old = u32::from(send_parameter(7, true)) | u32::from(0x7040u16) << 16;
+            let move_track = |t| Some(if t == 1 { 499 } else if t == 7 { 500 } else { t });
+            assert_eq!(moved(old, &move_track, &|t, k| Some((t, k))), Some(send(499, 500)));
+            let swap = |t| Some(if t == 500 { 255 } else if t == 499 { 500 } else { t });
+            assert_eq!(moved(send(499, 500), &swap, &|t, k| Some((t, k))), Some(send(500, 255)));
         }
 
         // spec: plugins/plugin-parameters.md §3

@@ -2022,16 +2022,11 @@ fn main_volume(params: &[u8]) -> Option<u16> {
 }
 
 /// Send records of files up to FL 24.1: kind 0x1F, id 64 + destination (destinations 0..=126) at the source's place
-/// (spec: flp/layouts.md "Parameter ids"); later files use kind 0x20 with the destination as the id.
+/// (spec: flp/layouts.md "Parameter ids"); later files store 0x2000 + destination across both bytes.
 const MX_SEND_OLD: std::ops::RangeInclusive<u8> = 64..=190;
 
-fn is_send(kind: u8, pid: u8) -> bool {
-    kind == MX_KIND_ROUTE || (kind == MX_KIND_PARAM && MX_SEND_OLD.contains(&pid))
-}
-
-/// A send record's destination track.
-fn send_dest(kind: u8, pid: u8) -> u16 {
-    if kind == MX_KIND_ROUTE { u16::from(pid) } else { u16::from(pid - 64) }
+fn send_dest(kind: u8, pid: u8) -> Option<u16> {
+    os_model::target::send_destination(u16::from_le_bytes([pid, kind]))
 }
 
 /// Event 236 flags (spec: flp/layouts.md "A mixer track's record (event 236)"): reverse polarity, swap left / right,
@@ -2424,8 +2419,8 @@ fn load_mixer(events: &[Event], l: &Layout, enc: TextEnc) -> Vec<MixerTrack> {
             slots,
             routes,
             send_levels: mixer_param_records(params)
-                .filter(|&(_, pid, k, loc, _)| is_send(k, pid) && loc == base)
-                .map(|(_, pid, k, _, v)| (send_dest(k, pid), f64::from(v) / 16000.0))
+                .filter(|&(_, _, _, loc, _)| loc == base)
+                .filter_map(|(_, pid, k, _, v)| Some((send_dest(k, pid)?, f64::from(v) / 16000.0)))
                 .collect(),
             volume: param(MX_VOLUME).map(|v| f64::from(v) / 16000.0),
             pan: param(MX_PAN).map(|v| f64::from(v) / 6400.0),
@@ -3600,7 +3595,7 @@ pub fn apply(project: &Project, file: &mut FlpFile) -> Result<(), ProjectError> 
                 let mut recs: Vec<[u8; MIXER_REC_LEN]> = data.chunks_exact(MIXER_REC_LEN).map(|r| r.try_into().unwrap()).collect();
                 // Files with sends in the old form (kind 0x1F, id 64 + destination) keep that form.
                 let old_form = recs.iter().any(|r| r[5] == MX_KIND_PARAM && MX_SEND_OLD.contains(&r[4]));
-                recs.retain(|r| !(is_send(r[5], r[4]) && u16::from_le_bytes([r[6], r[7]]) == loc));
+                recs.retain(|r| !(u16::from_le_bytes([r[6], r[7]]) == loc && send_dest(r[5], r[4]).is_some()));
                 let at = recs.iter().rposition(|r| u16::from_le_bytes([r[6], r[7]]) == loc).map_or_else(
                     || recs.iter().position(|r| u16::from_le_bytes([r[6], r[7]]) > loc).unwrap_or(recs.len()),
                     |p| p + 1,
@@ -3608,11 +3603,8 @@ pub fn apply(project: &Project, file: &mut FlpFile) -> Result<(), ProjectError> 
                 let mut levels = m.send_levels.clone();
                 levels.sort_by_key(|&(d, _)| d);
                 for (k, &(dest, level)) in levels.iter().enumerate() {
-                    let mut r = [0u8; MIXER_REC_LEN];
-                    (r[4], r[5]) = if old_form { (64 + dest.min(126) as u8, MX_KIND_PARAM) } else { (dest.min(255) as u8, MX_KIND_ROUTE) };
-                    r[6..8].copy_from_slice(&loc.to_le_bytes());
-                    r[8..12].copy_from_slice(&((level * 16000.0).round() as i32).to_le_bytes());
-                    recs.insert(at + k, r);
+                    let [pid, kind] = os_model::target::send_parameter(dest, old_form).to_le_bytes();
+                    recs.insert(at + k, param_rec(pid, kind, loc, (level * 16000.0).round() as i32));
                 }
                 let mut packed = recs.concat();
                 packed.extend_from_slice(data.chunks_exact(MIXER_REC_LEN).remainder());
@@ -4352,7 +4344,8 @@ fn track_records(t: u16, m: Option<&MixerTrack>) -> Vec<u8> {
     let mut levels = m.send_levels.clone();
     levels.sort_by_key(|&(d, _)| d);
     for (dest, level) in levels {
-        out.extend(param_rec(dest.min(255) as u8, MX_KIND_ROUTE, mixer_location(t, 0), (level * 16000.0).round() as i32));
+        let [pid, kind] = os_model::target::send_parameter(dest, false).to_le_bytes();
+        out.extend(param_rec(pid, kind, mixer_location(t, 0), (level * 16000.0).round() as i32));
     }
     out
 }
@@ -5952,6 +5945,55 @@ mod tests {
         let ev = events_of(&file).unwrap();
         let d = ev.iter().rfind(|e| e.id == id::MX_PARAMS).unwrap().data().unwrap();
         assert!(mixer_param_records(d).all(|(_, _, k, _, _)| k != MX_KIND_ROUTE), "still in the old form");
+    }
+
+    #[test]
+    fn all_500_mixer_inserts_keep_their_send_levels() {
+        use os_model::{MixerTrack, target};
+
+        let mut p = new_project();
+        p.arrangements.push(default_arrangement());
+        p.mixer = (0..=MX_SPECIAL_TRACK).map(MixerTrack::new).collect();
+        p.mixer[usize::from(MX_SPECIAL_TRACK)].routes.clear();
+        p.mixer[1].routes = vec![7, 255, 256, 500];
+        p.mixer[1].send_levels = vec![(7, 0.5), (255, 0.125), (256, 0.25), (500, 0.75)];
+        p.mixer[499].routes = vec![500];
+        p.mixer[499].send_levels = vec![(500, 0.0)];
+        p.mixer[500].volume = Some(0.625);
+        let mut file = create(&p).unwrap();
+        let loaded = load(&file).unwrap();
+        assert_eq!(loaded.mixer.len(), 502);
+        for n in [1, 499] {
+            assert_eq!(loaded.mixer[n].routes, p.mixer[n].routes);
+            assert_eq!(loaded.mixer[n].send_levels, p.mixer[n].send_levels);
+        }
+        assert_eq!(loaded.mixer[500].volume, Some(0.625));
+
+        // A retained lower send uses its historic ID, and an unclaimed record past the public range stays opaque.
+        let opaque = param_rec(0xF5, 0x21, mixer_location(1, 0), 887);
+        let send_type = |file: &FlpFile, destination| {
+            let d = events_of(file).unwrap().iter().rfind(|e| e.id == id::MX_PARAMS).unwrap().data().unwrap();
+            assert!(d.chunks_exact(MIXER_REC_LEN).any(|record| record == opaque));
+            mixer_param_records(d).find_map(|(_, pid, kind, loc, _)| {
+                (loc == mixer_location(1, 0) && send_dest(kind, pid) == Some(destination)).then_some((pid, kind))
+            })
+        };
+        {
+            let ev = events_of_mut(&mut file).unwrap();
+            let e = ev.iter_mut().rfind(|e| e.id == id::MX_PARAMS).unwrap();
+            let mut d = e.data().unwrap().to_vec();
+            let record = d.chunks_exact_mut(MIXER_REC_LEN)
+                .find(|r| r[4..6] == [7, MX_KIND_ROUTE] && r[6..8] == mixer_location(1, 0).to_le_bytes()).unwrap();
+            record[4..6].copy_from_slice(&target::send_parameter(7, true).to_le_bytes());
+            d.extend(opaque);
+            *e = Event::new(id::MX_PARAMS, Value::var(d));
+        }
+        let mut edited = load(&file).unwrap();
+        edited.mixer[1].send_levels = vec![(7, 0.25), (255, 0.5), (256, 0.125), (500, 0.0)];
+        apply(&edited, &mut file).unwrap();
+        assert_eq!(load(&file).unwrap().mixer[1].send_levels, edited.mixer[1].send_levels);
+        assert_eq!(send_type(&file, 7), Some((71, 0x1F)));
+        assert_eq!(send_type(&file, 500), Some((0xF4, 0x21)));
     }
 
     /// A plugin channel made in Lemon Studio (spec: flp/events/plugins.md §2-3): its block holds the plugin name, a
