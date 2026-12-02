@@ -17,7 +17,7 @@
 
 <p>
   <a href="https://getlemonstudio.app/"><b>Website</b></a> ·
-  <a href="https://github.com/tomasedisonn80/LM-STUDIO/actions/runs/46918825369#artifacts"><b>Download</b></a> ·
+  <a href="https://github.com/tomasedisonn80/LM-STUDIO/releases/tag/codex-dex-preview-c6deb089"><b>Download</b></a> ·
   <a href="https://getlemonstudio.app/wiki/"><b>Wiki</b></a> ·
   <a href="https://discord.gg/yC2uCuGs3M"><b>Discord</b></a>
 </p>
@@ -130,13 +130,13 @@ The CI workflow covers Windows, Linux and macOS.
 
 ### Download
 
-These `codex-dex` previews are for manual installation. Downloading a build requires a GitHub account. The build artifacts expire on March 2, 2027.
+These `codex-dex` preview builds are available for manual installation. Automatic updates are disabled.
 
 | Platform | Download |
 |---|---|
-| Windows x64 | [Download ZIP](https://github.com/tomasedisonn80/LM-STUDIO/actions/runs/46918825369/artifacts/15627857817) |
-| macOS Apple silicon | [Build status](https://github.com/tomasedisonn80/LM-STUDIO/actions/runs/46918825369) |
-| Linux x64 | [Download ZIP](https://github.com/tomasedisonn80/LM-STUDIO/actions/runs/46918825369/artifacts/15628425285) |
+| Windows x64 | [Build status](https://github.com/tomasedisonn80/LM-STUDIO/actions/runs/46928355454) |
+| macOS Apple silicon | [Build status](https://github.com/tomasedisonn80/LM-STUDIO/actions/runs/46927794530) |
+| Linux x64 | [LemonStudio.AppImage](https://github.com/tomasedisonn80/LM-STUDIO/releases/download/codex-dex-preview-c6deb089/LemonStudio.AppImage) |
 
 ### Build from source
 
