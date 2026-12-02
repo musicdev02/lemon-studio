@@ -121,6 +121,7 @@ pub fn events_in(s: &crate::session::Session, plugins: &Plugins, looks: &Looks) 
     #[cfg(any(windows, target_os = "macos"))]
     v.push(Event::new(lemon::KEY_FOCUS, Value::var([LAYOUT, u8::from(looks.editor_keys)])));
     v.push(track_locks(s));
+    v.push(playlist_heights(s));
     v.push(note_locks(looks));
     v.push(features(s));
     v.push(recording_takes(s));
@@ -168,6 +169,20 @@ pub fn apply_session(s: &mut crate::session::Session, file: &FlpFile) {
             };
             if pct > 0 {
                 s.plugins.editor_scales.insert(key, f32::from(pct) / 100.0);
+            }
+        }
+    }
+    if let Some(d) = read(lemon::PLAYLIST_HEIGHTS) {
+        let mut r = Reader(&d[1..]);
+        for _ in 0..r.u32().unwrap_or(0) {
+            let (Some(a), Some(t), Some(height)) = (r.u16(), r.u16(), r.u16()) else { break };
+            if let Some(track) = s.project.get_mut().arrangements.iter_mut()
+                .find(|arr| arr.number == a).and_then(|arr| arr.tracks.get_mut(usize::from(t)))
+            {
+                use os_model::PlaylistTrack;
+                if (PlaylistTrack::HEIGHT_MIN..=PlaylistTrack::HEIGHT_MAX).contains(&height) {
+                    track.height = Some(height);
+                }
             }
         }
     }
@@ -242,6 +257,20 @@ fn read_recording_takes(s: &mut crate::session::Session, data: &[u8]) {
             clip.recording = Some(os_model::RecordingTake { group, lane });
         }
     }
+}
+
+/// The arrangement number, track index and pixel height of each explicit override.
+fn playlist_heights(s: &crate::session::Session) -> Event {
+    let tracks = s.project.arrangements.iter().flat_map(|a| {
+        a.tracks.iter().enumerate().filter_map(move |(i, t)| t.height.map(|h| (a.number, i as u16, h)))
+    });
+    let mut bytes = start(tracks.clone().count());
+    for (arrangement, track, height) in tracks {
+        bytes.extend_from_slice(&arrangement.to_le_bytes());
+        bytes.extend_from_slice(&track.to_le_bytes());
+        bytes.extend_from_slice(&height.to_le_bytes());
+    }
+    Event::new(lemon::PLAYLIST_HEIGHTS, Value::var(bytes))
 }
 
 /// The icons of an opened FLP: each channel's and mixer track's icon number (events 155 and 95) that has a picture in

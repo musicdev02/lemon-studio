@@ -2116,6 +2116,8 @@ pub struct PlaylistTrack {
     pub name: Option<String>,
     pub color: Option<Rgb>,
     pub enabled: bool,
+    /// Row height in logical pixels. `None` follows the playlist's vertical zoom.
+    pub height: Option<u16>,
     /// Grouped with the track above: a member of the group led by the nearest ungrouped track above it (event 238
     /// byte 46; spec: flp/events/playlist.md, ui/playlist.md §6a).
     pub grouped: bool,
@@ -2137,6 +2139,9 @@ pub struct PlaylistTrack {
 }
 
 impl PlaylistTrack {
+    pub const HEIGHT_MIN: u16 = 24;
+    pub const HEIGHT_MAX: u16 = 192;
+
     /// Track `number` as a new project has it: unnamed, default colour, on, not grouped, not linked.
     pub fn new(number: u32) -> Self {
         PlaylistTrack { id: Id::NONE,
@@ -2144,6 +2149,7 @@ impl PlaylistTrack {
             name: None,
             color: None,
             enabled: true,
+            height: None,
             grouped: false,
             collapsed: false,
             locked: false,

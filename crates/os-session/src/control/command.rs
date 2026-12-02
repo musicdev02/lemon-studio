@@ -9,7 +9,7 @@
 //! that gives the redo. Positions and lengths are ticks of the project's timebase (`ppq`).
 
 #![allow(deprecated)] // writes the project directly (`crate::locked`; control-plane step 14 removes this)
-use os_model::{ChannelKind, Clip, ClipSource, Id, MixerTrack, Note, Pattern, Project, Rgb, TrackLink};
+use os_model::{ChannelKind, Clip, ClipSource, Id, MixerTrack, Note, Pattern, PlaylistTrack, Project, Rgb, TrackLink};
 use serde::{Deserialize, Serialize};
 
 
@@ -485,6 +485,9 @@ pub enum Command {
         enabled: Option<bool>,
         #[serde(default)]
         grouped: Option<bool>,
+        /// Row height in logical pixels, or 0 to follow vertical zoom.
+        #[serde(default)]
+        height: Option<u16>,
         /// Performance settings (spec: ui/performance-mode.md §4), as `os_model::PerfSettings` numbers them.
         #[serde(default)]
         motion: Option<u8>,
@@ -1561,6 +1564,7 @@ impl Command {
             color: None,
             enabled: None,
             grouped: None,
+            height: None,
             motion: None,
             press: None,
             trigger_sync: None,
@@ -2963,7 +2967,10 @@ impl Command {
                 s.touched.clips = true;
                 none
             }
-            Command::SetPlaylistTrack { track, name, color, enabled, grouped, motion, press, trigger_sync, position_sync, queue, tolerant, clip_lock, link } => {
+            Command::SetPlaylistTrack { track, name, color, enabled, grouped, height, motion, press, trigger_sync, position_sync, queue, tolerant, clip_lock, link } => {
+                if height.is_some_and(|h| h != 0 && !(PlaylistTrack::HEIGHT_MIN..=PlaylistTrack::HEIGHT_MAX).contains(&h)) {
+                    return Err(format!("track height is 0 or {}..={}", PlaylistTrack::HEIGHT_MIN, PlaylistTrack::HEIGHT_MAX));
+                }
                 let color = color.map(|c| parse_color(&c)).transpose()?;
                 let link = match link {
                     Some(LinkIn { mixer: Some(m), channel: None }) => match track_number(&s.project, m)? {
@@ -3003,6 +3010,9 @@ impl Command {
                 }
                 if let Some(v) = grouped {
                     t.grouped = v && track > 1;
+                }
+                if let Some(height) = height {
+                    t.height = (height > 0).then_some(height);
                 }
                 let p = &mut t.perf;
                 for (v, f) in [(motion, &mut p.motion), (press, &mut p.press), (trigger_sync, &mut p.trigger_sync), (position_sync, &mut p.position_sync)] {

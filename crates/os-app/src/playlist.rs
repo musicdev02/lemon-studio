@@ -463,6 +463,8 @@ pub enum Cmd {
     PointMode(u16, usize, AutoMode),
     PointValue(u16, usize),
     TrackRename(u16),
+    TrackHeight(u16, u16),
+    TrackHeightValue(u16),
     TrackMute(u16),
     TrackSolo(u16),
     /// Group the track with the one above it, or take it out of its group (§6a).
@@ -719,6 +721,7 @@ pub enum ThemeCmd {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum EditTarget {
     TrackName(u16),
+    TrackHeight(u16),
     MarkerName(usize),
     NewMarker(u32),
     /// Add one every n bars: the base name of "<base> #1", "<base> #2" … (§7a).
@@ -972,7 +975,8 @@ impl Rows {
             if !grouped {
                 collapsed = tr.is_some_and(|x| x.collapsed);
             }
-            y += if grouped && collapsed { STRIP_H } else { row_h };
+            let height = tr.and_then(|track| track.height).map_or(row_h, f32::from);
+            y += if grouped && collapsed { STRIP_H } else { height };
         }
         top.push(y);
         Rows { top, row_h }
@@ -994,7 +998,7 @@ impl Rows {
 
     /// A collapsed group's member: drawn as a strip.
     pub fn strip(&self, t: u16) -> bool {
-        self.height(t) < self.row_h - 0.5
+        self.height(t) == STRIP_H
     }
 
     /// The track at content height `y`.
@@ -1078,7 +1082,7 @@ impl PGeom {
         if self.rows.strip(c.track) {
             return Rect::new(x, self.y_of(c.track) + 1.0, w, STRIP_H - 2.0);
         }
-        Rect::new(x, self.y_of(c.track), w, self.rows.clip_h())
+        Rect::new(x, self.y_of(c.track), w, self.rows.height(c.track) - 3.0)
     }
 
     /// `clip_rect` for drawing: an edge further than 2048 px outside the grid is pulled in to that distance, so every
@@ -1096,7 +1100,7 @@ impl PGeom {
     /// The body of a clip below its title strip (automation curves, notes, waveforms).
     pub fn body(&self, c: &Clip) -> Rect {
         let r = self.clip_rect(c);
-        Rect::new(r.x, r.y + TITLE_H, r.w, (self.rows.clip_h() - TITLE_H - 1.0).max(1.0))
+        Rect::new(r.x, r.y + TITLE_H, r.w, (r.h - TITLE_H - 1.0).max(1.0))
     }
 }
 
@@ -2454,9 +2458,17 @@ pub fn track_menu(s: &State, t: u16, x: f32, y: f32) -> Popup {
     .into_iter()
     .map(|(n, c)| PItem::new(n, Cmd::TrackColor(t, c)))
     .collect();
+    let height = track_info(&s.session, t).and_then(|track| track.height).unwrap_or_default();
+    let mut sizes = [("Follow vertical zoom", 0), ("Compact", 28), ("Medium", 56), ("Large", 96), ("Extra large", 144)]
+        .into_iter()
+        .map(|(label, pixels)| PItem::new(label, Cmd::TrackHeight(t, pixels)).mark(Mark::Radio(height == pixels)))
+        .collect::<Vec<_>>();
+    sizes.push(PItem::sep());
+    sizes.push(PItem::new("Custom height...", Cmd::TrackHeightValue(t)));
     let items = vec![
         PItem::head("Track"),
         PItem::new("Rename...", Cmd::TrackRename(t)),
+        PItem::sub("Height", sizes),
         PItem::sub("Color", colors),
         PItem::sub("Track mode", crate::track_links_ui::mode_items(s, t, |m| Cmd::TrackMode(t, m))),
         PItem::sep(),
@@ -3814,6 +3826,8 @@ fn toggle_group_solo(s: &mut State, (a, b): (u16, u16)) {
 pub fn start_edit(s: &mut State, target: EditTarget, at: (f32, f32)) {
     let text = match target {
         EditTarget::TrackName(t) => track_name(&s.session, t),
+        EditTarget::TrackHeight(t) => track_info(&s.session, t).and_then(|track| track.height)
+            .unwrap_or(s.playlist.row_h.round() as u16).to_string(),
         EditTarget::ArrangementName => arrangement_name(&s.session),
         EditTarget::MarkerName(i) => markers(&s.session).get(i).map(|m| m.name.clone()).unwrap_or_default(),
         EditTarget::NewMarker(_) | EditTarget::MarkerBase(_) | EditTarget::MarkerTwo(..) => String::new(),
@@ -3836,6 +3850,14 @@ pub fn start_edit(s: &mut State, target: EditTarget, at: (f32, f32)) {
         EditTarget::TypeIn(t, norm) => crate::typein_ui::text(s, t, norm),
     };
     s.playlist.edit = Some(TextEdit { target, text, at, sel: false });
+}
+
+fn set_track_height(s: &mut State, track: u16, pixels: u16) -> Option<String> {
+    let mut command = Command::set_playlist_track(track + 1);
+    if let Command::SetPlaylistTrack { height, .. } = &mut command {
+        *height = Some(pixels);
+    }
+    arr_apply(s, "Playlist track height", vec![command])
 }
 
 /// Enter in the text box.
@@ -3867,6 +3889,12 @@ pub fn commit_edit(s: &mut State) {
                     s.message = Some(err);
                 }
             }
+        }
+        EditTarget::TrackHeight(t) => {
+            s.message = match text.parse() {
+                Ok(pixels) => set_track_height(s, t, pixels),
+                Err(_) => Some("Enter the row height in pixels".into()),
+            };
         }
         EditTarget::TrackName(t) => {
             let def = format!("Track {}", t + 1);
@@ -4637,6 +4665,14 @@ pub fn run(app: &mut App, cmd: Cmd) -> Option<String> {
         }
         Cmd::PointMode(ch, i, m) => {
             auto_edit(s, ch, |s| crate::edit::playlist::set_point_mode(&mut s.session, ch, i, m));
+            None
+        }
+        Cmd::TrackHeight(t, pixels) => set_track_height(s, t, pixels),
+        Cmd::TrackHeightValue(t) => {
+            start_edit(s, EditTarget::TrackHeight(t), app.mouse);
+            if let Some(edit) = &mut s.playlist.edit {
+                edit.sel = true;
+            }
             None
         }
         Cmd::TrackRename(t) => {
@@ -5846,6 +5882,35 @@ mod tests {
         crate::history_ui::undo(s);
         assert_eq!(clips(&s.session).len(), 2);
         assert!(clips(&s.session).iter().all(|c| !c.muted));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn playlist_track_height_affects_geometry_undo_and_reopen() {
+        let mut studio = app();
+        let s = &mut studio.state;
+        arr_mut(&mut s.session);
+        assert_eq!(set_track_height(s, 0, 90), None);
+        assert_eq!(set_track_height(s, 1, 28), None);
+        let rows = Rows::new(s);
+        assert_eq!((rows.height(0), rows.height(1), rows.top(2)), (90.0, 28.0, 118.0));
+        assert!(!rows.strip(1), "a compact row is still a regular row");
+        assert_eq!(rows.at(110.0), 1);
+        let g = PGeom::new(s, Rect::new(0.0, 0.0, 800.0, 400.0));
+        assert_eq!(g.clip_rect(&Clip::new(0, 96, 1, ClipSource::Pattern(1))).h, 25.0);
+        assert!(crate::history_ui::undo(s).is_some());
+        assert_eq!(Rows::new(s).height(1), ROW_H);
+        assert!(crate::history_ui::redo(s).is_some());
+        assert_eq!(Rows::new(s).height(1), 28.0);
+
+        let root = std::env::temp_dir().join(format!("lemon-track-heights-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("Heights.lemon");
+        crate::project_io::save(&mut s.session, &file).0.expect("save");
+        let mut reopened = app();
+        crate::project_io::open_headless(&mut reopened.state.session, &file).expect("reopen");
+        assert_eq!(Rows::new(&reopened.state).height(0), 90.0);
+        assert_eq!(Rows::new(&reopened.state).height(1), 28.0);
         let _ = std::fs::remove_dir_all(root);
     }
 

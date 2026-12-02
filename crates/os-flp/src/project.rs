@@ -1843,6 +1843,7 @@ fn load_pl_track(events: &[Event], t: &PlTrackLoc, enc: TextEnc) -> PlaylistTrac
             .filter(|_| custom)
             .map(|b| rgb_from_bgr(u32::from_le_bytes(b.try_into().unwrap()))),
         enabled: r.get(12).is_none_or(|&b| b != 0),
+        height: None,
         grouped: r.get(46).is_some_and(|&b| b != 0),
         collapsed: r.get(61).is_some_and(|&b| b == 0),
         locked: r.get(47).is_some_and(|&b| b != 0),

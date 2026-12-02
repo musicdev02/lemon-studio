@@ -51,6 +51,9 @@ pub const RECORDING_TAKES: u8 = 205;
 /// `LMex` event: channel rows with Full portamento turned off.
 pub const FULL_PORTA_OFF: u8 = 206;
 
+/// `LMex` event: playlist track height overrides.
+pub const PLAYLIST_HEIGHTS: u8 = 207;
+
 /// The Full portamento override, as a version byte, u32 count and a u16 row per disabled channel.
 pub fn full_porta_event(project: &os_model::Project) -> Event {
     let rows: Vec<u16> = project.channels.iter().enumerate().filter(|(_, c)| !c.misc.full_porta).map(|(i, _)| i as u16).collect();
