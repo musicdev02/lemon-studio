@@ -160,6 +160,9 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut
     if crate::project_files::is_flp(target) && programs.has_programs() {
         lost.push("active programs of VST2 parameter-only plugins");
     }
+    if crate::project_files::is_flp(target) && proj.channels.iter().any(|c| c.misc.pitch_range != 2) {
+        lost.push("channel pitch ranges");
+    }
     let mut backup_error = None;
     // Added mixer tracks are written before the hidden last track (spec: flp/events/mixer.md "Adding tracks").
     let result = os_flp::project::apply(&proj, &mut file)
@@ -177,6 +180,7 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut
                 extra.extend(crate::lemon_state::project_midi_links(ses));
                 extra.push(os_flp::lemon::automation_tempo_ranges_event(&proj));
                 extra.extend(programs.event());
+                extra.push(os_flp::lemon::channel_pitch_ranges_event(&proj));
             }
             crate::project_io::lemon_or_flp(&mut file, target, extra)
         })

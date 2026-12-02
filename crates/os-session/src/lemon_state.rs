@@ -70,11 +70,12 @@ const PROJECT_MIDI: &str = "Project MIDI links";
 const PROJECT_EXPRESSIVE_MIDI: &str = "Project expressive MIDI links";
 const PROJECT_NRPN: &str = "Project NRPN links";
 const AUTOMATION_TEMPO_RANGE: &str = "Automation clip Tempo ranges";
+const CHANNEL_PITCH_RANGE: &str = "Channel pitch ranges";
 pub const FEATURES: &[&str] = &[
     CONTROL_SURFACE, CONTROL_SURFACE_LAYOUT, CONTROL_SURFACE_TYPES, CONTROL_SURFACE_MOMENTARY, CONTROL_SURFACE_EXPANDED, CONTROL_SURFACE_XY,
     CONTROL_SURFACE_AUTOMATION, CONTAINER_AUDIO_ROUTING, CONTAINER_AUXILIARY_AUDIO, CONTAINER_AUXILIARY_OUTPUTS,
     CONTAINER_NOTE_INPUTS, CONTAINER_MACROS, CONTAINER_NOTE_ROUTES, CONTAINER_OUTPUT_TRACKS, CONTAINER_INPUT_PORTS,
-    PROJECT_MIDI, PROJECT_EXPRESSIVE_MIDI, PROJECT_NRPN, AUTOMATION_TEMPO_RANGE,
+    PROJECT_MIDI, PROJECT_EXPRESSIVE_MIDI, PROJECT_NRPN, AUTOMATION_TEMPO_RANGE, CHANNEL_PITCH_RANGE,
 ];
 
 /// The features of [`FEATURES`] that `s` uses.
@@ -106,6 +107,9 @@ fn used(s: &crate::session::Session) -> Vec<&'static str> {
     let p = &s.project;
     if p.automations.iter().any(|a| a.tempo_range != os_model::TempoRange::LEGACY) {
         features.push(AUTOMATION_TEMPO_RANGE);
+    }
+    if p.channels.iter().any(|c| c.misc.pitch_range != 2) {
+        features.push(CHANNEL_PITCH_RANGE);
     }
     let surface_target = |target| {
         if let os_model::target::Target::SlotParam(track, slot, output) = os_model::target::decode(target) {
