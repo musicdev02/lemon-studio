@@ -917,7 +917,6 @@ impl Engine {
         });
     }
 
-    #[cfg(test)]
     pub fn note_off(&mut self, key: u8, b: &Block) {
         self.note_release(key, 0.5, b);
     }
