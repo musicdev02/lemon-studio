@@ -111,6 +111,8 @@ mod tests {
         let first = crate::projects::add_plugin_channel(app.state.session.project.get_mut(), LEMON_TRIO);
         let second = crate::projects::add_plugin_channel(app.state.session.project.get_mut(), LEMON_TRIO);
         app.sync_osc3();
+        let initial_first = app.state.session.plugins.osc3_sample(first, true);
+        let initial_second = app.state.session.plugins.osc3_sample(second, true);
         app.state.selected_channel = first;
         let record = Recording(Default::default());
         for (i, row) in [first, second].into_iter().enumerate() {
@@ -132,13 +134,13 @@ mod tests {
         let path_text = path.to_string_lossy().into_owned();
         app.browser_drop(crate::views::browser::Item::Sample(path_text.clone()), true);
         app.host_commands();
-        assert_eq!(app.state.session.plugins.osc3_sample(first, true), None);
+        assert_eq!(app.state.session.plugins.osc3_sample(first, true), initial_first);
         assert_eq!(app.state.session.plugins.osc3_sample(second, true).as_deref(), Some(path_text.as_str()));
         assert_eq!(app.state.session.history.newest_done(), Some(crate::control::command::PLUGIN_STATE));
 
         crate::history_ui::undo(&mut app.state);
         app.host_commands();
-        assert_eq!(app.state.session.plugins.osc3_sample(second, true), None);
+        assert_eq!(app.state.session.plugins.osc3_sample(second, true), initial_second);
         std::fs::remove_file(path).unwrap();
     }
 
