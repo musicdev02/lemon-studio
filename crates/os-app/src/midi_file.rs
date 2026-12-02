@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::cell::RefCell;
 
 use os_model::{ControlPoint, Note, Project, TimeMarker};
+use os_session::lemon_midi_out::{self, Live as MidiOut, Settings as MidiOutSettings};
 use os_smf::{Event, Kind as Ev, Smf, Track};
 use crate::keys::{Key, NamedKey};
 
@@ -405,22 +406,36 @@ pub fn show_for(alt: bool, shift: bool) -> Show {
 // ---------------------------------------------------------------------------------------------------------------
 // Export
 
-/// A note's MIDI channel: its colour group (spec §9).
-fn midi_channel(n: &Note) -> u8 {
-    n.group & 15
+/// MIDI Out follows its saved channel mode. Other instruments and copied notes use their color groups.
+fn midi_channel(n: &Note, out: Option<MidiOutSettings>) -> u8 {
+    out.map_or(n.group & 15, |settings| settings.note_channel(Some(n.group)))
 }
 
 /// Note-on and note-off events for notes at (start, end); note-offs first at one tick (spec §9). A step (length 0)
 /// lasts one step; muted notes are left out.
-fn note_events<'a>(notes: impl Iterator<Item = (u32, u32, &'a Note)>) -> Vec<Event> {
+fn note_events<'a>(notes: impl Iterator<Item = (u32, u32, &'a Note)>, out: Option<MidiOutSettings>) -> Vec<Event> {
     let mut v = Vec::new();
     for (s, e, n) in notes.filter(|(_, _, n)| !n.muted()) {
-        let (channel, key) = (midi_channel(n), n.key.min(127) as u8);
+        let (channel, key) = (midi_channel(n, out), n.key.min(127) as u8);
         v.push(Event { tick: s, kind: Ev::NoteOn { channel, key, velocity: n.velocity.clamp(1, 127) } });
         v.push(Event { tick: e.max(s + 1), kind: Ev::NoteOff { channel, key, velocity: n.release.min(127) } });
     }
     v.sort_by_key(|e| (e.tick, matches!(e.kind, Ev::NoteOn { .. })));
     v
+}
+
+/// The channel setup MIDI Out would send when playback starts, before this track's first note.
+fn midi_out_initialization(out: &MidiOut) -> impl Iterator<Item = Event> {
+    lemon_midi_out::reset_messages(out).into_iter().filter_map(|([status, a, b], _)| {
+        let channel = status & 15;
+        let kind = match status & 0xf0 {
+            0xb0 => Ev::Controller { channel, number: a, value: b },
+            0xc0 => Ev::Program { channel, program: a },
+            0xe0 => Ev::PitchBend { channel, value: ((i16::from(b) << 7) | i16::from(a)) - 8192 },
+            _ => return None,
+        };
+        Some(Event { tick: 0, kind })
+    })
 }
 
 /// A note's end tick: its length, one step for a step.
@@ -449,10 +464,12 @@ pub fn pattern_file(p: &Project, n: u16, ch: u16, tempo: f64) -> Smf {
     }
     conductor.extend(sigs.iter().map(|m| signature_event(m, m.position)));
     let notes: Vec<&Note> = pat.map(|q| q.notes.iter().filter(|x| x.channel == ch).collect()).unwrap_or_default();
-    let name = p.channel(ch).and_then(|c| c.name.clone()).unwrap_or_else(|| format!("Channel {}", ch + 1));
-    let midi = notes.iter().find(|x| !x.muted()).map_or(0, |x| midi_channel(x));
+    let channel = p.channel(ch);
+    let name = channel.and_then(|c| c.name.clone()).unwrap_or_else(|| format!("Channel {}", ch + 1));
+    let out = channel.filter(|c| lemon_midi_out::is_midi_out(c)).map(|c| MidiOut::of(c).settings);
+    let midi = notes.iter().find(|x| !x.muted()).map_or(0, |x| midi_channel(x, out));
     let mut events = vec![Event { tick: 0, kind: Ev::TrackName(format!("{name} {}", midi + 1)) }];
-    events.extend(note_events(notes.iter().map(|x| (x.position, end_of(x, p.ppq), *x))));
+    events.extend(note_events(notes.iter().map(|x| (x.position, end_of(x, p.ppq), *x)), out));
     Smf { format: 1, ppq: p.ppq, tracks: vec![Track { events: conductor }, Track { events }] }
 }
 
@@ -471,7 +488,7 @@ pub fn clipboard_dir() -> Option<PathBuf> {
 pub fn clipboard_file(notes: &[Note], ppq: u16, tempo: f64) -> Smf {
     let first = notes.iter().map(|n| n.position).min().unwrap_or(0);
     let conductor = vec![Event { tick: 0, kind: Ev::Tempo(os_smf::tempo_of_bpm(tempo)) }];
-    let events = note_events(notes.iter().map(|n| (n.position - first, end_of(n, ppq) - first, n)));
+    let events = note_events(notes.iter().map(|n| (n.position - first, end_of(n, ppq) - first, n)), None);
     Smf { format: 1, ppq, tracks: vec![Track { events: conductor }, Track { events }] }
 }
 
@@ -529,7 +546,11 @@ pub fn project_file(p: &Project, song: bool, n: u16, tempo: f64) -> Smf {
         let Some(notes) = by_ch.get(&c.index).filter(|v| v.iter().any(|(_, _, x)| !x.muted())) else { continue };
         let name = c.name.clone().unwrap_or_else(|| format!("Channel {}", c.index + 1));
         let mut events = vec![Event { tick: 0, kind: Ev::TrackName(name) }];
-        events.extend(note_events(notes.iter().map(|(s, e, x)| (*s, *e, x))));
+        let out = lemon_midi_out::is_midi_out(c).then(|| MidiOut::of(c));
+        if let Some(out) = &out {
+            events.extend(midi_out_initialization(out));
+        }
+        events.extend(note_events(notes.iter().map(|(s, e, x)| (*s, *e, x)), out.map(|out| out.settings)));
         tracks.push(Track { events });
     }
     Smf { format: 1, ppq: p.ppq, tracks }
@@ -1310,6 +1331,73 @@ mod tests {
         assert!(m.plain().contains("has no notes"), "{}", m.plain());
         assert_eq!(app.state.session.project, before);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn midi_out_channel_modes_and_program_survive_save_and_midi_export() {
+        use lemon_midi_out::{make_midi_out, RESET_PITCH, RESET_PROGRAM, RESET_RANGE};
+
+        let dir = std::env::temp_dir().join(format!("os_midi_out_export_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let native = dir.join("External instruments.lemon");
+        let mut app = test_app();
+        let p = app.state.session.project.get_mut();
+        let first = &mut p.channels[0];
+        first.name = Some("Fixed channel".into());
+        first.volume = 0.5;
+        first.pan = -0.25;
+        first.misc.pitch_range = 12;
+        make_midi_out(first, &MidiOutSettings {
+            channel: 12, port: 7, patch: 41, bank: [4, 9], unticked: RESET_PITCH, ..MidiOutSettings::default()
+        });
+        let second = &mut p.channels[1];
+        second.name = Some("Color channels".into());
+        make_midi_out(second, &MidiOutSettings {
+            channel: 4, map_color: true, send_levels: false, unticked: RESET_RANGE | RESET_PROGRAM,
+            ..MidiOutSettings::default()
+        });
+        p.channels[2].name = Some("Ordinary notes".into());
+        p.patterns[0].notes = [
+            (0, 0, 24, 60, 7),
+            (0, 24, 12, 63, 9),
+            (1, 0, 24, 64, 2),
+            (1, 12, 24, 64, 10),
+            (2, 0, 12, 35, 9),
+        ].into_iter().map(|(channel, position, length, key, group)| Note {
+            key, length, group, velocity: 100, release: 36, ..Note::step(channel, position)
+        }).collect();
+        assert!(app.save_to_result(native.clone()), "{:?}", app.state.message);
+
+        let mut opened = test_app();
+        opened.open(native.clone());
+        assert_eq!(opened.state.session.path.as_deref(), Some(native.as_path()));
+        opened.state.set_song_mode(false);
+        let song_path = dir.join("All channels.mid");
+        crate::dialog::fake::answer(Some(song_path.clone()));
+        opened.export_midi_dialog(false);
+        let file = os_smf::read(&std::fs::read(&song_path).unwrap()).unwrap();
+
+        let cc = |number, value| ev(0, Ev::Controller { channel: 12, number, value });
+        let fixed = [on(0, 12, 60, 100), off(24, 12, 60, 36), on(24, 12, 63, 100), off(36, 12, 63, 36)];
+        let colored = [on(0, 2, 64, 100), on(12, 10, 64, 100), off(24, 2, 64, 36), off(36, 10, 64, 36)];
+        let mut expected = vec![name("Fixed channel"), cc(10, 48), cc(7, 64), cc(101, 0), cc(100, 0), cc(6, 12),
+            cc(0, 4), cc(32, 9), ev(0, Ev::Program { channel: 12, program: 40 })];
+        expected.extend_from_slice(&fixed);
+        assert_eq!(file.tracks[1].events, expected);
+        let mut expected = vec![name("Color channels")];
+        expected.extend_from_slice(&colored);
+        assert_eq!(file.tracks[2].events, expected);
+        assert_eq!(file.tracks[3].events, [name("Ordinary notes"), on(0, 9, 35, 100), off(12, 9, 35, 36)]);
+
+        opened.state.selected_channel = 0;
+        let pattern_path = dir.join("Fixed notes.mid");
+        crate::dialog::fake::answer(Some(pattern_path.clone()));
+        opened.export_midi_dialog(true);
+        let pattern = os_smf::read(&std::fs::read(&pattern_path).unwrap()).unwrap();
+        let mut expected = vec![name("Fixed channel 13")];
+        expected.extend_from_slice(&fixed);
+        assert_eq!(pattern.tracks[1].events, expected);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Export: the piano roll's file follows §9; FILE's export brings back what an import made.
