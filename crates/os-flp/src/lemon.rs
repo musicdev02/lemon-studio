@@ -143,6 +143,43 @@ pub const EFFECT_OUTPUTS: u8 = 213;
 pub const PROJECT_MIDI_LINKS: u8 = 214;
 /// Project-owned high-resolution MIDI CC and pitch-bend mappings.
 pub const PROJECT_EXPRESSIVE_MIDI_LINKS: u8 = 215;
+/// Native Tempo ranges for automation sources, keyed by the same channel number as their links.
+pub const AUTOMATION_TEMPO_RANGES: u8 = 216;
+
+/// Version 1 followed by channel (u16), minimum and maximum thousandths of a BPM (i32).
+pub fn automation_tempo_ranges_event(project: &os_model::Project) -> Event {
+    let mut payload = vec![1];
+    for automation in &project.automations {
+        if automation.tempo_range == os_model::TempoRange::LEGACY {
+            continue;
+        }
+        let (min, max) = automation.tempo_range.bounds();
+        payload.extend_from_slice(&automation.channel.to_le_bytes());
+        payload.extend_from_slice(&min.to_le_bytes());
+        payload.extend_from_slice(&max.to_le_bytes());
+    }
+    Event::new(AUTOMATION_TEMPO_RANGES, Value::var(payload))
+}
+
+pub(crate) fn load_automation_tempo_ranges(file: &FlpFile, automations: &mut [os_model::Automation]) {
+    if !is_lemon(file) {
+        return;
+    }
+    let Some(bytes) = data(file, AUTOMATION_TEMPO_RANGES) else { return };
+    let Some((&1, rows)) = bytes.split_first() else { return };
+    for row in rows.chunks_exact(10) {
+        let channel = u16::from_le_bytes(row[..2].try_into().unwrap());
+        let min = i32::from_le_bytes(row[2..6].try_into().unwrap());
+        let max = i32::from_le_bytes(row[6..].try_into().unwrap());
+        if let (Some(automation), Some(range)) = (
+            automations.iter_mut().find(|automation| automation.channel == channel),
+            os_model::TempoRange::new(min, max),
+        ) {
+            automation.tempo_range = range;
+        }
+    }
+}
+
 
 /// A version byte, u32 count, and then one u16 channel row plus one template ID per entry.
 pub fn arp_templates_event(project: &os_model::Project) -> Event {

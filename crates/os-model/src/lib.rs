@@ -2354,6 +2354,43 @@ pub struct Automation {
     /// The clip's LFO (spec: audio/automation.md "The LFO"). Its range is its channel's pan and volume
     /// (`clip_lfo::range`).
     pub lfo: clip_lfo::ClipLfo,
+    /// A native range used only when handing this curve on to Tempo. Other destinations remain normalized.
+    pub tempo_range: TempoRange,
+}
+
+/// The natural Tempo range of an automation source, in thousandths of a BPM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TempoRange {
+    min: i32,
+    max: i32,
+}
+
+impl TempoRange {
+    pub const LEGACY: Self = Self { min: 10_000, max: 522_000 };
+
+    pub fn new(min: i32, max: i32) -> Option<Self> {
+        (min > 0 && max > min).then_some(Self { min, max })
+    }
+
+    pub fn bounds(self) -> (i32, i32) {
+        (self.min, self.max)
+    }
+
+    /// Quantize thousandths of a BPM after handing the normalized level on at clip precision.
+    pub fn value_at(self, level: f64) -> i32 {
+        let level = level.clamp(0.0, 1.0) as f32;
+        self.min + (f64::from(level) * f64::from(self.max - self.min)).round_ties_even() as i32
+    }
+
+    pub fn level_of(self, value: f64) -> f64 {
+        ((value - f64::from(self.min)) / f64::from(self.max - self.min)).clamp(0.0, 1.0)
+    }
+}
+
+impl Default for TempoRange {
+    fn default() -> Self {
+        Self::LEGACY
+    }
 }
 
 /// One automation point. `mode` shapes the segment that ends at this point.

@@ -152,6 +152,9 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut
     if crate::project_files::is_flp(target) && crate::remote::project_links(ses).next().is_some() {
         lost.push("project MIDI links");
     }
+    if crate::project_files::is_flp(target) && proj.automations.iter().any(|a| a.tempo_range != os_model::TempoRange::LEGACY) {
+        lost.push("automation clip Tempo ranges");
+    }
     let mut backup_error = None;
     // Added mixer tracks are written before the hidden last track (spec: flp/events/mixer.md "Adding tracks").
     let result = os_flp::project::apply(&proj, &mut file)
@@ -167,6 +170,7 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut
                 extra.push(os_flp::lemon::arp_templates_event(&proj));
                 extra.push(crate::lemon_state::effect_outputs(&proj));
                 extra.extend(crate::lemon_state::project_midi_links(ses));
+                extra.push(os_flp::lemon::automation_tempo_ranges_event(&proj));
             }
             crate::project_io::lemon_or_flp(&mut file, target, extra)
         })

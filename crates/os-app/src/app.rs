@@ -24505,7 +24505,7 @@ mod tests {
         let channel = p.channels.len() as u16;
         p.channels.push(os_model::Channel { index: channel, kind: ChannelKind::Automation, pan: -1.0, volume: 1.0, ..p.channels[0].clone() });
         let value = (240_000.0 - 10_000.0) / 512_000.0;
-        p.automations.push(Automation { channel, targets: vec![os_model::target::TEMPO], points: vec![AutoPoint::new(0.0, value), AutoPoint::new(2.0, value)], header: vec![0; 21], tail: vec![], lfo: Default::default() });
+        p.automations.push(Automation { channel, targets: vec![os_model::target::TEMPO], points: vec![AutoPoint::new(0.0, value), AutoPoint::new(2.0, value)], header: vec![0; 21], tail: vec![], lfo: Default::default(), tempo_range: Default::default() });
         let a = p.arrangement_mut().unwrap();
         a.markers.push(TimeMarker { kind: TimeMarker::SIGNATURE, numerator: 7, denominator: 8, ..TimeMarker::new(0, "7/8") });
         a.clips.push(Clip::new(96, 192, 1, ClipSource::Channel(channel)));

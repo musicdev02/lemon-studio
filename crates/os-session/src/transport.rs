@@ -3987,7 +3987,7 @@ mod tests {
         let index = project.channels.iter().map(|c| c.index + 1).max().unwrap_or(0);
         project.channels.push(Channel { index, kind: ChannelKind::Automation, pan: -1.0, volume: 1.0, ..project.channels[0].clone() });
         // 0.25: (10000 + Round(0.25 * 512000)) / 1000 = 138 BPM.
-        project.automations.push(Automation { channel: index, targets: vec![target::TEMPO], points: vec![AutoPoint::new(0.0, 0.25), AutoPoint::new(16.0, 0.25)], header: vec![0; 21], tail: vec![], lfo: Default::default() });
+        project.automations.push(Automation { channel: index, targets: vec![target::TEMPO], points: vec![AutoPoint::new(0.0, 0.25), AutoPoint::new(16.0, 0.25)], header: vec![0; 21], tail: vec![], lfo: Default::default(), tempo_range: Default::default() });
         project.arrangements = vec![os_model::Arrangement { clips: vec![Clip::new(0, 384 * 4, 0, ClipSource::Channel(index))], ..Default::default() }];
         let e = Engine::new(&project, &mut SampleLibrary::default(), 48000, PlayMode::Song);
         let (mut r, _, shared) = renderer(e);
@@ -4026,7 +4026,7 @@ mod tests {
         // Tick 96 still plays at 120 BPM, the other 191 ticks at the automated tempo.
         for (bpm, expected_frames) in [(72.0, 79_833), (240.0, 24_125)] {
             let value = (bpm * 1000.0 - 10_000.0) / 512_000.0;
-            project.automations = vec![Automation { channel: 1, targets: vec![target::TEMPO], points: vec![AutoPoint::new(0.0, value), AutoPoint::new(2.0, value)], header: vec![0; 21], tail: vec![], lfo: Default::default() }];
+            project.automations = vec![Automation { channel: 1, targets: vec![target::TEMPO], points: vec![AutoPoint::new(0.0, value), AutoPoint::new(2.0, value)], header: vec![0; 21], tail: vec![], lfo: Default::default(), tempo_range: Default::default() }];
             let mut live = Engine::new(&project, &mut SampleLibrary::default(), rate, PlayMode::Song);
             let mut left = Vec::new();
             while live.tick_position() < f64::from(b) {

@@ -581,6 +581,8 @@ pub enum Command {
     SetPoints { channel: u32, points: Vec<PointIn> },
     /// Replace the ordered targets of an automation clip. An empty list unlinks it from every control.
     SetAutomationTargets { channel: u32, targets: Vec<u32> },
+    /// Set the natural Tempo interval of an automation source, in thousandths of a BPM.
+    SetAutomationTempoRange { channel: u32, min: i32, max: i32 },
     /// Link a mixer-slot controller output to a target, or remove the target's link if the source is omitted.
     SetControllerLink {
         target: u32,
@@ -1229,6 +1231,7 @@ pub enum Taken {
     Points(u32, Vec<os_model::AutoPoint>),
     /// An automation clip's targets, by its channel's id.
     AutomationTargets(u32, Vec<u32>),
+    AutomationTempoRange(u32, os_model::TempoRange),
     /// The ordered internal link records, including imported formulas and opaque fields.
     ControllerLinks(Vec<os_model::ControllerLink>),
     EffectOutputs(Vec<os_model::EffectOutput>),
@@ -1418,6 +1421,7 @@ impl Taken {
                 | Taken::Locks(_)
                 | Taken::Points(..)
                 | Taken::AutomationTargets(..)
+                | Taken::AutomationTempoRange(..)
                 | Taken::ControllerLinks(_)
                 | Taken::EffectOutputs(_)
                 | Taken::Zips(_)
@@ -1677,6 +1681,7 @@ impl Command {
             Command::AddArrangement { .. } => "Add arrangement",
             Command::SetPoints { .. } => crate::edit::playlist::ARRANGER_EDIT,
             Command::SetAutomationTargets { .. } => "Automation clip targets",
+            Command::SetAutomationTempoRange { .. } => "Automation clip Tempo range",
             Command::SetControllerLink { .. } => "Internal controller link",
             Command::SetControllerMapping { .. } => "Internal controller mapping",
             Command::SetSurfaceControl { .. } => "Edit surface control",
@@ -1874,6 +1879,7 @@ impl Command {
             Command::SetArrangement { arrangement, .. } => Taken::Arrangement(Box::new(arrangement_of(p, *arrangement)?.clone())),
             Command::SetPoints { channel, .. } => Taken::Points(*channel, auto_of(p, *channel)?.points.clone()),
             Command::SetAutomationTargets { channel, .. } => Taken::AutomationTargets(*channel, auto_of(p, *channel)?.targets.clone()),
+            Command::SetAutomationTempoRange { channel, .. } => Taken::AutomationTempoRange(*channel, auto_of(p, *channel)?.tempo_range),
             Command::SetControllerLink { .. } | Command::SetControllerMapping { .. } => Taken::ControllerLinks(p.controller_links.clone()),
             Command::SetSurfaceControl { owner, .. } => {
                 let (track, _) = crate::edit::automation::surface_slot(p, *owner).ok_or("the Control Surface slot is gone")?;
@@ -1973,6 +1979,7 @@ impl Command {
                 Taken::Swap(c, now) => Taken::Swap(Box::new(p.channels[channel_row(p, *now)?].clone()), c.id.0),
                 Taken::Points(ch, _) => Taken::Points(*ch, auto_of(p, *ch)?.points.clone()),
                 Taken::AutomationTargets(ch, _) => Taken::AutomationTargets(*ch, auto_of(p, *ch)?.targets.clone()),
+                Taken::AutomationTempoRange(ch, _) => Taken::AutomationTempoRange(*ch, auto_of(p, *ch)?.tempo_range),
                 Taken::ControllerLinks(_) => Taken::ControllerLinks(p.controller_links.clone()),
                 Taken::EffectOutputs(_) => Taken::EffectOutputs(p.effect_outputs.clone()),
                 Taken::Removed(r) => Taken::Deleted(r.thing(), r.made(p)),
@@ -2028,6 +2035,7 @@ impl Command {
             | Taken::Row(..)
             | Taken::Points(..)
             | Taken::AutomationTargets(..)
+            | Taken::AutomationTempoRange(..)
             | Taken::ControllerLinks(_)
             | Taken::EffectOutputs(_)
             | Taken::Swap(..) => {}
@@ -3383,6 +3391,15 @@ impl Command {
                 s.control.settle(s.project.get_mut());
                 none
             }
+            Command::SetAutomationTempoRange { channel, min, max } => {
+                let range = os_model::TempoRange::new(min, max).ok_or("Tempo range must be positive and ascending")?;
+                let row = channel_row(&s.project, channel)?;
+                let index = s.project.channels[row].index;
+                let auto = s.project.get_mut().automation_mut(index).ok_or("No automation clip on that channel")?;
+                auto.tempo_range = range;
+                s.touched.repaint = true;
+                none
+            }
             Command::SetAutomationTargets { channel, targets } => {
                 let row = channel_row(&s.project, channel)?;
                 let index = s.project.channels[row].index;
@@ -3961,6 +3978,15 @@ fn put(s: &mut crate::session::Session, t: Taken) {
                     a.points = points;
                 }
                 s.touched.repaint = true;
+            }
+        }
+        Taken::AutomationTempoRange(ch, range) => {
+            if let Ok(row) = channel_row(&s.project, ch) {
+                let index = s.project.channels[row].index;
+                if let Some(a) = s.project.get_mut().automation_mut(index) {
+                    a.tempo_range = range;
+                    s.touched.repaint = true;
+                }
             }
         }
         Taken::AutomationTargets(ch, targets) => {

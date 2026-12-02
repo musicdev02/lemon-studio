@@ -271,7 +271,7 @@ mod tests {
         p.patterns.push(Pattern { number: 1, notes: vec![Note::step(0, 96), Note::step(0, 0)], controls: vec![ControlPoint::new(0, 0, 0, 100)], ..Pattern::default() });
         let marker = TimeMarker { position: 0, kind: 0, name: "Verse".into(), numerator: 4, denominator: 4, scale: 0, root: 0, flag: 0, scale_index: 0, id: Id::NONE };
         p.arrangements.push(Arrangement { markers: vec![marker], tracks: vec![PlaylistTrack::new(1), PlaylistTrack::new(2)], ..Arrangement::default() });
-        p.automations.push(Automation { channel: 0, targets: Vec::new(), points: vec![AutoPoint::new(0.0, 0.5), AutoPoint::new(1.0, 1.0)], header: vec![0; 21], tail: Vec::new(), lfo: Default::default() });
+        p.automations.push(Automation { channel: 0, targets: Vec::new(), points: vec![AutoPoint::new(0.0, 0.5), AutoPoint::new(1.0, 1.0)], header: vec![0; 21], tail: Vec::new(), lfo: Default::default(), tempo_range: Default::default() });
         assert!(settle(&mut ids, &mut p));
         let q = &p.patterns[0];
         let all = [q.notes[0].id, q.notes[1].id, q.controls[0].id, p.arrangements[0].markers[0].id, p.arrangements[0].tracks[0].id, p.arrangements[0].tracks[1].id, p.automations[0].points[0].id, p.automations[0].points[1].id];

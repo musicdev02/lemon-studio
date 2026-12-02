@@ -745,7 +745,7 @@ impl PointValueEdit {
 
     fn text(self) -> String {
         match self.unit {
-            PointUnit::Bpm => format!("{:.3} BPM", auto_tempo(self.shown)),
+            PointUnit::Bpm(range) => format!("{:.3} BPM", f64::from(range.value_at(self.shown)) / 1000.0),
             PointUnit::Pitch { min, max } => format!("{:+.0} cents", min + ((max - min) * self.shown).round_ties_even()),
             PointUnit::Normalized => format!("{:.1}%", self.shown * 100.0),
         }
@@ -764,7 +764,7 @@ impl PointValueEdit {
         }
         let value = parse_point_value(self.unit, text).ok_or(match self.unit {
             PointUnit::Normalized => "Enter a percentage or a normalized value",
-            PointUnit::Bpm => "Enter BPM or a percentage",
+            PointUnit::Bpm(_) => "Enter BPM or a percentage",
             PointUnit::Pitch { .. } => "Enter cents, semitones, or a percentage",
         })?;
         if value != auto.points[i].value {
@@ -2185,6 +2185,18 @@ pub fn create_automation(s: &mut State, tgt: u32, name: &str, value: f64) -> u16
 /// source, as ADD > Automation clip makes one; the control's events leave the selected pattern. One undo step.
 /// Returns its rack row.
 pub fn automation_channel(s: &mut State, target: u32, name: &str, points: Vec<os_model::AutoPoint>) -> usize {
+    match converted_automation_channel(s, target, name, points, os_model::TempoRange::LEGACY) {
+        Ok(row) => row,
+        Err(error) => {
+            s.message = Some(error);
+            0
+        }
+    }
+}
+
+pub(crate) fn converted_automation_channel(
+    s: &mut State, target: u32, name: &str, points: Vec<os_model::AutoPoint>, range: os_model::TempoRange,
+) -> Result<usize, String> {
     crate::control_ui::settle_ids(s);
     crate::follow::keep_rack_view(s);
     let name = unique_channel_name(&s.session, name);
@@ -2193,10 +2205,14 @@ pub fn automation_channel(s: &mut State, target: u32, name: &str, points: Vec<os
     let points = points.iter().map(crate::control::command::PointIn::of).collect();
     let first = vec![Command::AddChannel { name: Some(name), plugin: None, sample: None, track: None, kind: Some("automation".into()), color, target: Some(target), points, children: Vec::new() }];
     let n = s.pattern();
-    let made = crate::control_ui::command_then(s, crate::events::TURN_INTO_CLIP, first, |s, r| {
-        let id = r.first().and_then(|v| v["channel"].as_u64()).map(|id| id as u32);
-        let Some(row) = s.session.project.channels.iter().position(|c| Some(c.id.0) == id) else { return Vec::new() };
+    crate::control_ui::command_then(s, crate::events::TURN_INTO_CLIP, first, |s, r| {
+        let Some(id) = r.first().and_then(|v| v["channel"].as_u64()).map(|id| id as u32) else { return Vec::new() };
+        let Some(row) = s.session.project.channels.iter().position(|c| c.id.0 == id) else { return Vec::new() };
         let mut v: Vec<Command> = crate::rack::join_group_cmd(s, row, "Automation").into_iter().collect();
+        if range != os_model::TempoRange::LEGACY {
+            let (min, max) = range.bounds();
+            v.push(Command::SetAutomationTempoRange { channel: id, min, max });
+        }
         // The control's events leave the pattern: the clip drives it now.
         if let Some(p) = s.session.project.pattern(n).filter(|p| p.controls.iter().any(|c| os_model::target::same(c.kind, target))) {
             let kept = p.controls.iter().filter(|c| !os_model::target::same(c.kind, target));
@@ -2204,13 +2220,10 @@ pub fn automation_channel(s: &mut State, target: u32, name: &str, points: Vec<os
             v.push(Command::SetControls { pattern: p.id.0, controls });
         }
         v
-    });
-    if let Err(e) = made {
-        s.message = Some(e);
-    }
+    })?;
     s.playlist.source = Some(ClipSource::Channel(index));
     s.playlist.picker = PickKind::Automation;
-    s.session.project.channels.iter().position(|c| c.index == index).unwrap_or(0)
+    s.session.project.channels.iter().position(|c| c.index == index).ok_or_else(|| "Could not find the new automation clip".into())
 }
 
 /// Where a new automation clip goes without a time selection (spec: ui/settings-choices.md "Miscellaneous: seven
@@ -2326,22 +2339,16 @@ pub fn value_at_y(body: Rect, y: f32) -> f64 {
     f64::from(((body.bottom() - 2.0 - y) / (body.h - 4.0).max(1.0)).clamp(0.0, 1.0))
 }
 
-/// The tempo an automation value stands for: `(10000 + Round(single(v) * 512000)) / 1000` BPM, 10 to 522 (spec:
-/// audio/timing.md "Tempo that changes").
-pub fn auto_tempo(v: f64) -> f64 {
-    (10000.0 + (f64::from(v as f32) * 512000.0).round_ties_even()) / 1000.0
-}
-
 /// The text shown for an automation value: the target's own unit where known (spec: audio/voice-levels.md "Values
 /// from automation").
 pub fn value_text(s: &State, ch: u16, v: f64) -> String {
-    let auto = s.session.project.automation(ch);
-    if auto.is_some_and(|a| a.targets.len() > 1 && point_unit(a) == PointUnit::Normalized) {
+    let Some(auto) = s.session.project.automation(ch) else { return format!("{:.0}%", v * 100.0) };
+    if auto.targets.len() > 1 && point_unit(auto) == PointUnit::Normalized {
         return format!("{:.0}%", v * 100.0);
     }
-    let tgt = auto.and_then(|a| a.target()).map(target::decode);
+    let tgt = auto.target().map(target::decode);
     match tgt {
-        Some(target::Target::Tempo) => format!("{:.3} BPM", auto_tempo(v)),
+        Some(target::Target::Tempo) => format!("{:.3} BPM", f64::from(auto.tempo_range.value_at(v)) / 1000.0),
         Some(target::Target::ChannelPan(_) | target::Target::MixerPan(_)) => crate::knobs::pan_text(((v - 0.5) * 2.0) as f32),
         Some(target::Target::ChannelPitch(_)) => format!("{:+} cents", os_engine::laws::auto_pitch_cents(v)),
         Some(target::Target::MainVolume | target::Target::MixerVolume(_) | target::Target::MixerSend(..)) => crate::views::mixer::fader_db_text(v),

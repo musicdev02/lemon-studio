@@ -1395,22 +1395,69 @@ pub fn turn_into_clip(s: &mut State) -> Option<String> {
     let decoded = os_model::target::decode(target);
     let range = os_model::target::point_range(decoded).unwrap_or(s.events.range);
     let (min, max) = range;
-    // The clip output is normalized. Imported pattern values can exceed that domain, especially raw BPM events.
-    if let Some(&(tick, value)) = points.iter().find(|point| !(min..=max).contains(&f64::from(point.1))) {
-        if decoded == os_model::target::Target::Tempo {
-            return Some(format!("Tempo event at tick {tick} is {:.3} BPM. Tempo automation clips support {}–{} BPM.",
-                f64::from(value) / 1000.0, min / 1000.0, max / 1000.0));
-        }
-        return Some(format!("Event at tick {tick} has value {value}. Automation clips for this control support {min}–{max}."));
-    }
     let ppq = u32::from(s.session.project.ppq.max(4));
     let tolerance = f64::from(s.events.conversion_sensitivity) / 100.0;
-    let clip = clip_points(&points, range, ppq, s.events.value, tolerance);
+    let (clip, tempo_range) = if let Some(&(tick, value)) =
+        points.iter().find(|point| !(min..=max).contains(&f64::from(point.1)))
+    {
+        if decoded != os_model::target::Target::Tempo {
+            return Some(format!("Event at tick {tick} has value {value}. Automation clips for this control support {min}–{max}."));
+        }
+        let start = (s.session.tempo() * 1000.0).round() as i32;
+        match natural_tempo_clip(&points, ppq, start) {
+            Ok(converted) => converted,
+            Err(message) => return Some(message),
+        }
+    } else {
+        (clip_points(&points, range, ppq, s.events.value, tolerance), os_model::TempoRange::LEGACY)
+    };
     let name = s.events.name.clone();
-    let row = crate::playlist::automation_channel(s, target, &name, clip);
+    let row = match crate::playlist::converted_automation_channel(s, target, &name, clip, tempo_range) {
+        Ok(row) => row,
+        Err(message) => return Some(message),
+    };
     close(s);
     let name = s.session.project.channels.get(row).and_then(|c| c.name.clone()).unwrap_or(name);
     Some(format!("Created automation clip \"{name}\""))
+}
+
+/// Keep raw Tempo events as held levels when the legacy range cannot encode them. The automation
+/// walk reads one tick ahead, so each transition sits between the last old sample and the first new one.
+fn natural_tempo_clip(
+    points: &[(u32, i32)], ppq: u32, start: i32,
+) -> Result<(Vec<AutoPoint>, os_model::TempoRange), String> {
+    use os_model::TempoRange;
+
+    let mut min = TempoRange::LEGACY.bounds().0;
+    let mut max = TempoRange::LEGACY.bounds().1;
+    let baseline = (points[0].0 > 0).then_some((0, start));
+    let values = || baseline.into_iter().chain(points.iter().copied());
+    let unrepresentable = |tick, value| format!(
+        "Tempo event at tick {tick} is {:.3} BPM. The clip cannot preserve this value.", f64::from(value) / 1000.0,
+    );
+    for (tick, value) in values() {
+        if value <= 0 {
+            return Err(unrepresentable(tick, value));
+        }
+        min = min.min(value);
+        max = max.max(value);
+    }
+    let range = TempoRange::new(min, max).unwrap();
+    let mut clip = Vec::new();
+    for (tick, value) in values() {
+        let level = range.level_of(f64::from(value));
+        let handed = os_model::clip_lfo::handed_on(level as f32);
+        if range.value_at(handed as f64 / 1_073_741_824.0) != value {
+            return Err(unrepresentable(tick, value));
+        }
+        let beat = if tick == 0 { 0.0 } else { (f64::from(tick) + 0.5) / f64::from(ppq) };
+        clip.push(AutoPoint { mode: AutoMode::Hold, ..AutoPoint::new(beat, level) });
+    }
+    clip[0].flag = 0;
+    let &(tick, _) = points.last().unwrap();
+    let final_level = clip.last().unwrap().value;
+    clip.push(AutoPoint::new((f64::from(tick) + 1.0) / f64::from(ppq), final_level));
+    Ok((clip, range))
 }
 
 /// A control point of the control at `tick`, for tests.
@@ -2392,60 +2439,99 @@ mod tests {
     }
 
     #[test]
-    fn converting_tempo_checks_the_native_clip_range_before_removing_events() {
+    fn converting_tempo_above_the_legacy_range_preserves_frames_undo_and_reopen() {
         use crate::control::Command;
         use os_model::target::{MAIN_VOLUME, TEMPO};
-        use os_model::{Clip, ClipSource};
+        use os_model::{Clip, ClipSource, TempoRange};
 
         let mut app = App::new(None);
         app.state.session.project = crate::locked::Locked::new(test_project());
         crate::playlist::arr_mut(&mut app.state.session).clips.push(Clip::new(0, 96, 0, ClipSource::Pattern(1)));
         app.edit_events(TEMPO, "Tempo", 0.5, None);
-        set_value(&mut app.state, 0, 600_000);
-        piano::set_control(&mut app.state.session, (MAIN_VOLUME >> 16) as u16, MAIN_VOLUME as u16, 12, 8000);
-        let measure = |project: &os_model::Project| {
-            let mut engine = os_engine::Engine::new(project, &mut os_engine::SampleLibrary::default(), 48_000, os_engine::PlayMode::Song);
-            let _ = engine.next_tick().unwrap();
-            let tempo = engine.tempo();
-            (tempo, engine.next_tick().unwrap().4)
-        };
-        assert_eq!(measure(&app.state.session.project), (600.0, 50));
-        choose(&mut app, Some("Conversion sensitivity"), "Exact");
-        let steps = app.state.session.history.at();
-        let sources = app.state.session.project.automations.len();
-        choose(&mut app, None, "Turn into automation clip");
-        if let Some(clip) = app.state.session.project.automations.get(sources) {
-            let mut converted = (*app.state.session.project).clone();
-            converted.arrangements[0].clips.push(Clip::new(0, 96, 1, ClipSource::Channel(clip.channel)));
-            assert_eq!(measure(&converted), (600.0, 50), "placing the converted source must preserve tempo");
+        let original = [(12, 600_000), (24, 547_321), (36, 400_000)];
+        for (tick, value) in original {
+            set_value(&mut app.state, tick, value);
         }
-        assert_eq!(app.state.session.project.automations.len(), sources);
-        assert_eq!(app.state.session.history.at(), steps);
-        assert!(app.state.shown(Win::Events));
-        assert!(app.state.message.as_deref().is_some_and(|m| m.contains("10–522 BPM")));
-        assert_eq!(points_of(&app.state, TEMPO), [(0, 600_000)]);
-        assert_eq!(measure(&app.state.session.project), (600.0, 50));
+        piano::set_control(&mut app.state.session, (MAIN_VOLUME >> 16) as u16, MAIN_VOLUME as u16, 12, 8000);
+        let measure = |project: &os_model::Project, from| {
+            let mut engine = os_engine::Engine::new(project, &mut os_engine::SampleLibrary::default(), 48_000, os_engine::PlayMode::Song);
+            engine.seek_tick(from);
+            (from..48).map(|_| {
+                let frames = engine.next_tick().unwrap().4;
+                (engine.tempo(), frames)
+            }).collect::<Vec<_>>()
+        };
+        let reference = measure(&app.state.session.project, 0);
+        assert_eq!(reference[13], (600.0, 50));
+        assert_eq!(reference[26].0, 547.321);
+        assert_eq!(reference[37], (400.0, 75));
 
-        set_value(&mut app.state, 0, 400_000);
-        assert_eq!(measure(&app.state.session.project), (400.0, 75));
         choose(&mut app, None, "Turn into automation clip");
         assert!(!app.state.shown(Win::Events));
         assert!(points_of(&app.state, TEMPO).is_empty());
         assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(TURN_INTO_CLIP));
-        assert_eq!(points_of(&app.state, TEMPO), [(0, 400_000)]);
+        assert_eq!(points_of(&app.state, TEMPO), original);
+        assert!(app.state.session.project.automations.is_empty());
         assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(TURN_INTO_CLIP));
-        let channel = app.state.session.project.automations[sources].channel;
-        let id = app.state.session.project.channel(channel).unwrap().id.0;
+        let source = &app.state.session.project.automations[0];
+        let range = TempoRange::new(10_000, 600_000).unwrap();
+        assert_eq!(source.tempo_range, range);
+        assert_eq!(crate::playlist::value_text(&app.state, source.channel, 1.0), "600.000 BPM");
+        let unit = crate::edit::playlist::PointUnit::Bpm(range);
+        assert_eq!(crate::edit::playlist::parse_point_value(unit, "600 BPM"), Some(1.0));
+        assert_eq!(crate::edit::playlist::parse_point_value(unit, "60%"), Some(0.6));
+        let id = app.state.session.project.channel(source.channel).unwrap().id.0;
         let add = Command::AddClip { track: 2, position: 0, length: Some(96), pattern: None, channel: Some(id) };
         crate::control_ui::command(&mut app.state, add.name(), None, vec![add]).unwrap();
-        assert_eq!(measure(&app.state.session.project), (400.0, 75));
+        assert_eq!(measure(&app.state.session.project, 0), reference);
+        for from in [12, 21, 36] {
+            assert_eq!(measure(&app.state.session.project, from), reference[from as usize..]);
+        }
+
+        crate::playlist::automation_channel(&mut app.state, TEMPO, "Legacy test", Vec::new());
+        let mv = Command::MoveChannel { channel: id, row: 0 };
+        crate::control_ui::command(&mut app.state, mv.name(), None, vec![mv]).unwrap();
+        let source_range = |app: &App, name: &str| {
+            let project = &app.state.session.project;
+            let index = project.channels.iter().find(|c| c.name.as_deref() == Some(name)).unwrap().index;
+            project.automation(index).unwrap().tempo_range
+        };
+        let converted_name = app.state.session.project.channels.iter().find(|c| c.id.0 == id).unwrap().name.clone().unwrap();
+        assert_eq!(source_range(&app, &converted_name), range);
+        assert_eq!(source_range(&app, "Legacy test"), TempoRange::LEGACY);
 
         let path = std::env::temp_dir().join(format!("lemon-tempo-conversion-range-{}.lemon", std::process::id()));
         assert!(app.save_to_result(path.clone()));
         app.open(path.clone());
-        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(source_range(&app, &converted_name), range);
+        assert_eq!(source_range(&app, "Legacy test"), TempoRange::LEGACY);
         assert_eq!(points_of(&app.state, MAIN_VOLUME), [(12, 8000)]);
-        assert_eq!(measure(&app.state.session.project), (400.0, 75));
+        assert_eq!(measure(&app.state.session.project, 0), reference);
+
+        let flp = path.with_extension("flp");
+        assert!(app.save_to_result(flp.clone()));
+        assert!(app.state.message.as_deref().is_some_and(|m| m.contains("automation clip Tempo ranges")));
+        app.open(flp.clone());
+        std::fs::remove_file(flp).unwrap();
+        assert_eq!(source_range(&app, &converted_name), TempoRange::LEGACY);
+    }
+
+    #[test]
+    fn converting_an_unsupported_tempo_leaves_its_pattern_event_in_place() {
+        use os_model::target::TEMPO;
+
+        let mut app = App::new(None);
+        app.state.session.project = crate::locked::Locked::new(test_project());
+        app.edit_events(TEMPO, "Tempo", 0.5, None);
+        set_value(&mut app.state, 0, 0);
+        let steps = app.state.session.history.at();
+        choose(&mut app, None, "Turn into automation clip");
+        assert!(app.state.session.project.automations.is_empty());
+        assert_eq!(app.state.session.history.at(), steps);
+        assert!(app.state.shown(Win::Events));
+        assert!(app.state.message.as_deref().is_some_and(|m| m.contains("0.000 BPM")));
+        assert_eq!(points_of(&app.state, TEMPO), [(0, 0)]);
     }
 
     /// Edit automation on a channel knob's menu opens the editor on that control; a drag draws; Turn into automation clip

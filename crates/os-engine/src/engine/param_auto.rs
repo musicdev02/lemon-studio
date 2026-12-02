@@ -441,6 +441,7 @@ mod tests {
             header: vec![0; 21],
             tail: vec![],
             lfo: Default::default(),
+            tempo_range: Default::default(),
         };
         Project {
             ppq: 96,
