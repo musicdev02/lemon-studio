@@ -4875,7 +4875,7 @@ fn mix_track(lane: Lane, cx: &multicore::MixCx, s: &mut multicore::MixScratch) {
             let feed = |s: Option<usize>| s.and_then(|s| unsafe { cx.keys.get(s) }).filter(|k| k.len() == buf.len());
             let key = feed(fx.key).map(|k| (k, &mut *key_buf));
             let main = feed(fx.main).map(|k| (k, &mut *main_buf));
-            let extra = (t, &track.routes[..], &mut *out);
+            let extra = (t, &track.routes[..], &mut *out, track.on);
             fx.skipped = run_slot(fx, buf, cx.rate, limit, (cx.song, cx.tick), dry, l, r, (&mut *until, cx.wait, cx.export, &mut *missed), &mut *moved, extra, (key, main), cx.auto_bypass);
         }
     } else {
@@ -5236,10 +5236,9 @@ fn instrument_job(cx: &InstCx, lane: InstLane, sc: &mut multicore::MixScratch) {
 /// dry level, which glides to its mix level by at most `limit` a sample (spec: audio/mixer.md "An effect slot", "A
 /// slot's mix level while it moves"). A slot at mix 0 still runs its effect.
 ///
-/// `(t, routes, out)`: the slot's track, its routes and its outbox, for an own effect's extra output, which is
-/// added to the input of one of the track's outputs (spec: audio/sidechain.md "Extra output"). It is not padded for
-/// delay compensation (audio/delay-compensation.md); it is connected from the first tick (the cleaner choice of
-/// audio/quirks.md for FL's late connection).
+/// `(t, routes, out, on)`: the slot's track, its routes, its outbox and mute switch. An own effect's extra output
+/// follows its native cable rules from the first tick (spec: audio/sidechain.md "Extra output"). A hosted effect
+/// uses its assigned cable and an independent delay-compensation pad.
 ///
 /// `key`: the output of the track the slot listens to as its sidechain input, and a buffer for it after the slot's
 /// pad, which runs also while the slot is off (spec: audio/sidechain.md "While the slot is off"). It is connected from
@@ -5256,7 +5255,7 @@ fn run_slot(
     r: &mut Vec<f32>,
     (until, wait, export, missed): (&mut Option<Instant>, Duration, bool, &mut u64),
     moved: &mut bool,
-    (t, routes, out): (usize, &[Route], &mut multicore::Outbox),
+    (t, routes, out, on): (usize, &[Route], &mut multicore::Outbox, bool),
     (key, main): (Option<(&[f32], &mut Vec<f32>)>, Option<(&[f32], &mut Vec<f32>)>),
     auto: bool,
 ) -> bool {
@@ -5373,7 +5372,7 @@ fn run_slot(
                     r.extend_from_within(..n);
                 }
             }
-            let route = fx.aux_output.as_mut().filter(|_| h.extra_outputs_fx() > 0);
+            let route = fx.aux_output.as_mut().filter(|_| on && h.extra_outputs_fx() > 0);
             if route.is_some() {
                 l.resize(4 * n, 0.0);
             }
@@ -11103,6 +11102,12 @@ mod tests {
         engine.apply_edit(LiveEdit::SlotOn(1, 0, false));
         engine.render_ticks(12, &mut Vec::new());
         assert!(engine.take_track_audio()[2].iter().all(|&v| v == 0.0), "bypass clears the delayed auxiliary tail");
+        engine.apply_edit(LiveEdit::SlotOn(1, 0, true));
+        engine.render_ticks(12, &mut Vec::new());
+        assert!(engine.take_track_audio()[2].iter().any(|&v| v != 0.0));
+        engine.apply_edit(LiveEdit::MixerEnabled(1, false));
+        engine.render_ticks(12, &mut Vec::new());
+        assert!(engine.take_track_audio()[2].iter().all(|&v| v == 0.0), "muting the effect track cuts its auxiliary route");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
