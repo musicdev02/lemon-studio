@@ -480,7 +480,7 @@ pub fn window_edit_in(ses: &mut crate::session::Session, key: usize, edit: Windo
         return;
     }
     ses.plugins.mark_edited(key);
-    ses.plugin_edited = true;
+    ses.mark_plugin_edited();
     crate::effect_ports::refresh_port_state(ses, key);
     if let (WindowEdit::From(state), true) = (edit, ses.settings.check(&crate::prefs::UNDO_KNOB_TWEAKS)) {
         let Some(mut before) = side(ses, key) else { return };

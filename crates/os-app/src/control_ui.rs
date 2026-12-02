@@ -1,4 +1,5 @@
 // Copyright (C) 2026 thacer13
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -143,7 +144,7 @@ pub fn param_set(s: &mut State, key: usize, index: usize, before: Option<f64>, t
     // Known for the undo's other side (`Command::apply`).
     s.session.control.saw_param(owner, param, to);
     let Some(from) = before.filter(|&v| v != to) else { return };
-    s.session.plugin_edited = true;
+    s.session.mark_plugin_edited();
     // The instance has the value already; the command records it as a client's `set_param` would (one step while
     // Undo knob tweaks is on).
     let c = Command::SetParam { owner, param, value: to, from: Some(from) };

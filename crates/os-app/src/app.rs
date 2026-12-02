@@ -5394,7 +5394,7 @@ impl App {
                 let owner = self.state.session.project.channels[row].id.0;
                 match crate::slicer_ui::apply_dropped_loop(&mut self.state, owner, state, &notes) {
                     Ok(_) => {
-                        self.state.session.plugin_edited = true;
+                        self.state.session.mark_plugin_edited();
                         format!("{stem} loaded in {} ({slices} slices)", crate::slicer::LEMON_SLICER)
                     }
                     Err(e) => e,
