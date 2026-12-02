@@ -58,6 +58,9 @@ limits. Disabled controls show their availability in the hint panel. [Project ro
   **Create instrument from samples** maps local samples to root notes, key ranges and velocity zones. Audition a
   key and velocity before publishing the bank. Both workflows open the bank in a new Lemon SoundFont Player channel
   in one Undo step.
+- Edit a Lemon-authored SoundFont bank from the rack. Set the exact boundaries of a sustain loop or organize matching
+  zones into independent cycle groups. Lemon plays each group in list order. Standard SoundFont players can choose
+  the fixed takes as alternate programs.
 - Select unused channels and Purge unused audio clips (TOOLS menu and the rack's menu; purge asks first)
 - Deleting channels or a pattern asks first, unless the box's Remember my choice was ticked or the question
   is turned off in General settings ▸ Hints and warnings ▸ Manage messages
@@ -239,6 +242,8 @@ limits. Disabled controls show their availability in the hint panel. [Project ro
   the browser's Generators after their channel, and saved in Lemon projects. Wrapping moves the instrument's clips
   and links onto its member. **Note inputs** chooses which instrument members receive new channel notes. A held note
   can still be released after its input is disconnected in the panel.
+- Save a complete Container as a preset and insert it into a fresh rack channel or empty mixer slot. Its member
+  settings, stereo routes and note inputs travel with the patch.
 
 ## ✅ Plugin hosting
 
@@ -256,6 +261,8 @@ limits. Disabled controls show their availability in the hint panel. [Project ro
 - A supported CLAP or VST3 effect can route each named auxiliary stereo pair independently from the slot menu.
   Choose an existing forward mixer cable, including one at zero send level. Each auxiliary path has its own delay
   compensation. Native projects keep the assignments.
+- Supported CLAP and VST3 effects also expose additional named auxiliary inputs. Choose an existing mixer cable for
+  each input. The inputs and outputs can be used together with independent delay compensation.
 - A plugin that crashes is stopped (its slot passes the sound through) instead of closing Lemon Studio. On macOS
   and Linux this is new, and on macOS a crash in a plugin's editor still closes Lemon Studio
 - The optional **Isolate installed CLAP parameter editors** and **Isolate installed VST3 parameter editors** settings
@@ -460,11 +467,13 @@ and Touch controller. Kept with the program's settings, not the project. Which w
   with the knob's value there (one undo step). Mixer and toolbar knobs have a shorter menu without them
 - Edit clip destinations in the clip's panel. Start with a control's menu or create a free clip from ADD and assign
   one or more targets. Internal controller links to Peak and Formula outputs can be edited and persist in native saves.
-- **Control Surface** hosts up to 32 named faders, knobs and latching or momentary switches with stable controller routes.
+- **Control Surface** hosts named faders, knobs, latching or momentary switches, and X/Y pads with two separately
+  linkable outputs. A layout supports up to 32 output IDs.
   Save and apply reusable layout presets from the editor or mixer slot. A preset keeps the output IDs of unique
   controls with matching names and types. Undo restores the previous controls and their routes together.
 - Single-control **MIDI Learn** pins a device input to a control in the project. **Override global mapping** stores
-  a focus-following mapping in application settings. Matching project links take precedence.
+  a focus-following mapping in application settings. Matching project links take precedence. Learn accepts 7-bit CC,
+  paired 14-bit CC, pitch bend and absolute NRPN Data Entry.
 - The event editor can detach, save and load events, change its target, edit time markers, trim, center and smooth
   values. Turning events into a clip supports a sensitivity setting.
 
@@ -495,6 +504,8 @@ and Touch controller. Kept with the program's settings, not the project. Which w
   recognized Fruity Slicer states, FPC pad layers and SoundFont player fonts. Archive references point to the
   extracted copies. Same-name files stay distinct and export lists missing recognized sources. Extraction publishes
   the project after its media and can resume from verified files after a failed attempt.
+- Renaming a project folder updates links to its SoundFont, FPC, Slicer and Trio media. If a rename or save fails,
+  the existing paths and project remain available. Mixer stem exports stage the entire set before publication.
 - Opaque plugin media references stay in their plugin state. A failed save keeps the open project and existing files
   available for retry.
 - An opened project's samples load behind a progress panel, one file at a time or on up to 4 threads
