@@ -3416,16 +3416,29 @@ fn erase_at(app: &mut App, grid: Rect) {
 fn mute_at(app: &mut App, grid: Rect, on: bool) {
     let (x, y) = app.mouse;
     let g = PGeom::new(&app.state, grid);
-    if let Some(i) = clip_at(&app.state.session, &g, x, y) {
-        let s = &mut app.state;
-        if let Some(c) = arr_mut(&mut s.session).clips.get_mut(i) {
-            if c.muted != on {
-                c.muted = on;
-                s.session.dirty = true;
+    let Some(i) = clip_at(&app.state.session, &g, x, y) else { return };
+    let s = &mut app.state;
+    let clip = clips(&s.session)[i];
+    if clip.muted == on {
+        return;
+    }
+    if !on && clip.recording.is_some() {
+        // Promote just the fragment under the pointer. The gesture's arrangement edit commits every crossed
+        // fragment together when released.
+        match crate::track_rec::comp_take(&s.session, i, (clip.position, clip.end())) {
+            Ok(Some(comp)) => arr_mut(&mut s.session).clips = comp,
+            Ok(None) => return,
+            Err(message) => {
+                s.message = Some(message.into());
                 app.invalidate();
+                return;
             }
         }
+    } else {
+        arr_mut(&mut s.session).clips[i].muted = on;
     }
+    s.session.dirty = true;
+    app.invalidate();
 }
 
 /// Mouse moved during a playlist drag.
@@ -6591,6 +6604,78 @@ mod tests {
         }
         assert!(reopened.state.session.loading.is_none());
         assert_eq!(play(&reopened), alternate);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn mute_tool_promotes_recording_take_fragments_as_one_edit() {
+        const RATE: u32 = 48_000;
+        let dir = std::env::temp_dir().join(format!("lemon-mute-tool-take-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = app();
+        app.state.set_tempo(120.0);
+        app.state.playlist_bar_w = 384.0;
+        app.state.session.project.get_mut().ppq = 96;
+        app.state.session.project.get_mut().auto_crossfades = Some(false);
+        for (n, (row, position, length, pcm)) in [(0, 0, 192, 0.2), (1, 48, 48, 0.6), (1, 120, 24, 0.4)].into_iter().enumerate() {
+            let path = dir.join(format!("Take {n}.wav"));
+            let frames = length as usize * 250;
+            os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&path).unwrap(), RATE, &vec![pcm; 2 * frames]).unwrap();
+            let i = add_audio_clip(&mut app.state, path.to_str().unwrap(), row, position).unwrap();
+            assert!(preserve_timeline_length(&mut app.state.session, i, length));
+            let clip = &mut arr_mut(&mut app.state.session).clips[i];
+            clip.recording = Some(os_model::RecordingTake { group: 1, lane: u32::from(row) + 1 });
+            clip.muted = row == 1;
+        }
+        crate::control_ui::settle_ids(&mut app.state);
+        let play = |app: &App| {
+            let mut engine = os_engine::Engine::new(&crate::rack::play_project(&app.state),
+                &mut os_engine::SampleLibrary::default(), RATE, os_engine::PlayMode::Song);
+            engine.set_span(0, 192);
+            engine.render_all(512)
+        };
+        let before_audio = play(&app);
+        let before = clips(&app.state.session).to_vec();
+        let undo_steps = app.state.session.history.done();
+        run(&mut app, Cmd::Tool(PlTool::Mute));
+        let grid = Rect::new(150.0, 100.0, 850.0, 360.0);
+        let geom = PGeom::new(&app.state, grid);
+        let center = |clip| {
+            let r = geom.clip_rect(clip);
+            (r.x + r.w * 0.5, r.y + r.h * 0.68)
+        };
+        let (first, second) = (center(&before[1]), center(&before[2]));
+        app.mouse = first;
+        press_grid(&mut app, grid, false);
+        let Drag::Pl(drag @ PlDrag::Mute { on: false }) = app.drag.take().unwrap() else { panic!("an unmute gesture") };
+        app.mouse = second;
+        drag_move(&mut app, drag.clone(), grid);
+        drag_end(&mut app, drag, grid);
+
+        let promoted = play(&app);
+        for (tick, expected) in [(24, 0.2), (72, 0.6), (108, 0.2), (132, 0.4), (168, 0.2)] {
+            let actual = promoted[2 * 250 * tick];
+            assert!((actual - expected).abs() < 1e-5, "tick {tick}: expected {expected}, heard {actual}");
+        }
+        assert_eq!(app.state.session.history.done(), undo_steps + 1);
+        let comp = clips(&app.state.session).to_vec();
+        assert!(comp.iter().all(|clip| clip.timeline_length == Some(clip.length)));
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(ARRANGER_EDIT));
+        assert_eq!(clips(&app.state.session), before);
+        assert_eq!(play(&app), before_audio);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(ARRANGER_EDIT));
+        assert_eq!(clips(&app.state.session), comp);
+        let project = dir.join("Promoted takes.lemon");
+        crate::project_io::save(&mut app.state.session, &project).0.unwrap();
+        let mut reopened = self::app();
+        crate::project_io::open_headless(&mut reopened.state.session, &project).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while reopened.state.session.loading.is_some() && std::time::Instant::now() < deadline {
+            crate::project_io::host_tick(&mut reopened.state.session);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(reopened.state.session.loading.is_none());
+        assert_eq!(play(&reopened), promoted);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
