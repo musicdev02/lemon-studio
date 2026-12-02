@@ -1185,8 +1185,10 @@ fn pattern_notes(ui: &mut Ui, s: &State, g: &PGeom, c: &Clip, n: u16, body: Body
 /// setting, and how the clip dims its colours) each column takes the colour of the frames behind it.
 #[allow(clippy::too_many_arguments)]
 fn waveform(ui: &mut Ui, s: &State, g: &PGeom, c: &Clip, ch: u16, body: Body, col: Color, colours: Option<(&Waves, &dyn Fn(Color) -> Color)>) {
-    let Some(path) = s.session.project.channel(ch).and_then(|chan| chan.sample_path.clone()) else { return };
-    let Some(w) = s.session.samples.wave(&s.session.settings, &path) else { return };
+    let Some(channel) = s.session.project.channel(ch) else { return };
+    let Some(path) = channel.sample_path.as_deref() else { return };
+    let Some(w) = s.session.samples.wave(&s.session.settings, path) else { return };
+    let reversed = channel.sound.fx.flags & os_model::SampleFx::REVERSE != 0;
     let Some(area) = ui.c.paint_bounds() else { return };
     let (w0, _) = pl::window(&s.session, c);
     let ms_per_tick = pl::to_src(&s.session, c.source, 1.0);
@@ -1224,12 +1226,20 @@ fn waveform(ui: &mut Ui, s: &State, g: &PGeom, c: &Clip, ch: u16, body: Body, co
         }
         k
     };
+    let frame_range = |da: f64, db: f64| {
+        let frame = |d: f64| (w0 + d / ppt * ms_per_tick) * frames_per_ms;
+        let (a, b) = (frame(da), frame(db));
+        if reversed {
+            (w.frames as f64 - b, w.frames as f64 - a)
+        } else {
+            (a, b)
+        }
+    };
     // Peaks from `da` to `db` px into the body.
     let range = |da: f64, db: f64| -> Option<(f32, f32)> {
-        let ms_a = w0 + da / ppt * ms_per_tick;
-        let ms_b = w0 + db / ppt * ms_per_tick;
-        let fa = (ms_a * frames_per_ms).max(0.0) as usize / w.per;
-        let fb = ((ms_b * frames_per_ms).max(0.0) as usize / w.per).max(fa + 1);
+        let (a, b) = frame_range(da, db);
+        let fa = a.max(0.0) as usize / w.per;
+        let fb = (b.max(0.0) as usize / w.per).max(fa + 1);
         if fa >= w.peaks.len() {
             return None;
         }
@@ -1272,13 +1282,13 @@ fn waveform(ui: &mut Ui, s: &State, g: &PGeom, c: &Clip, ch: u16, body: Body, co
     outline.extend(bottom.into_iter().rev());
     // Colorful waveforms (spec: ui/settings-choices.md "Display: Colorful waveforms (2026-10-16)"): the same shape,
     // each device-pixel column in the colour of the frames it shows; silence keeps the plain colour.
-    let tones = colours.filter(|(w, _)| w.on()).and_then(|_| s.session.samples.tones(&s.session.settings, &path));
+    let tones = colours.filter(|(w, _)| w.on()).and_then(|_| s.session.samples.tones(&s.session.settings, path));
     match (colours, tones) {
         (Some((waves, dim)), Some(tones)) => {
-            let frames = |d: f64| (w0 + d / ppt * ms_per_tick) * frames_per_ms;
             ui.c.fill_polygon_columns(&outline, &mut |x| {
                 let d = ((f64::from(x) - body.x) / px).floor() * px;
-                let t = tones.span(frames(d), frames(d + px));
+                let (a, b) = frame_range(d, d + px);
+                let t = tones.span(a.max(0.0), b.max(0.0));
                 waves.colour(t.centroid(), t.band_powers()).map_or(col, dim)
             });
         }

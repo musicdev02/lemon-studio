@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -17,6 +18,7 @@ use crate::dialog::{spans, Answer, Body, Field, Kind, Msg, Reply, Then};
 #[derive(Debug, Clone, PartialEq)]
 pub enum Form {
     Rename(Rename),
+    Clip(ClipProperties),
     /// Save as or New project.
     Save(Box<crate::save_form::SaveForm>),
     /// FILE > Export audio (`crate::export_form`).
@@ -96,6 +98,34 @@ impl Rename {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClipProperties {
+    clip: u32,
+    pub(crate) fields: [Field; 2],
+    pub(crate) reversed: bool,
+    pub(crate) focus: usize,
+}
+
+impl ClipProperties {
+    pub const TITLE: &'static str = "Audio clip properties";
+
+    pub fn new(clip: u32, playback: crate::playlist::AudioClipPlayback) -> Self {
+        let mut fields = [Field::default(), Field::default()];
+        fields[0].set(&playback.pitch.to_string());
+        fields[0].select_all();
+        fields[1].set(&(playback.pan * 100.0).to_string());
+        Self { clip, fields, reversed: playback.reversed, focus: 0 }
+    }
+
+    fn playback(&self) -> Result<crate::playlist::AudioClipPlayback, &'static str> {
+        let pitch = self.fields[0].text.trim().parse::<i32>().ok().filter(|p| (-4800..=4800).contains(p))
+            .ok_or("Enter a pitch between −4800 and 4800 cents.")?;
+        let pan = self.fields[1].text.trim().trim_end_matches('%').trim().parse::<f64>().ok()
+            .filter(|p| (-100.0..=100.0).contains(p)).ok_or("Enter a pan between −100% and 100%.")?;
+        Ok(crate::playlist::AudioClipPlayback { pitch, pan: pan / 100.0, reversed: self.reversed })
+    }
+}
+
 /// The top dialog's form.
 fn top(app: &mut App) -> Option<&mut Form> {
     match &mut app.state.dialogs.last_mut()?.body {
@@ -126,6 +156,19 @@ impl App {
         if matches!(top(self), Some(Form::Midi(_))) {
             return self.midi_form_click(h);
         }
+        if let Some(Form::Clip(f)) = top(self) {
+            match h {
+                FHit::Field(i) if usize::from(i) < f.fields.len() => {
+                    f.focus = usize::from(i);
+                    f.fields[f.focus].select_all();
+                }
+                FHit::Check(0) => f.reversed = !f.reversed,
+                FHit::Main => return self.form_accept(),
+                _ => {}
+            }
+            self.invalidate();
+            return None;
+        }
         let Some(Form::Rename(f)) = top(self) else { return None };
         match h {
             FHit::Field(0) => f.focus = 0,
@@ -152,6 +195,15 @@ impl App {
 
     /// The form's main button (or Enter): its answer once its fields are right, else a message over it.
     fn form_accept(&mut self) -> Option<Reply> {
+        if let Some(Form::Clip(f)) = top(self) {
+            return match f.playback() {
+                Ok(_) => Some(Reply::Button(Answer::Ok)),
+                Err(problem) => {
+                    self.tell(Kind::Warning, ClipProperties::TITLE, spans(&[problem]));
+                    None
+                }
+            };
+        }
         let Some(Form::Rename(f)) = top(self) else { return None };
         match f.problem() {
             None => Some(Reply::Button(Answer::Ok)),
@@ -178,6 +230,16 @@ impl App {
             Key::Named(NamedKey::Enter) => return self.form_accept(),
             _ => {}
         }
+        if let Some(Form::Clip(f)) = top(self) {
+            if *key == Key::Named(NamedKey::Tab) {
+                f.focus = (f.focus + 1) % f.fields.len();
+                f.fields[f.focus].select_all();
+            } else {
+                f.fields[f.focus].key(key, ctrl, alt);
+            }
+            self.invalidate();
+            return None;
+        }
         let Some(Form::Rename(f)) = top(self) else { return None };
         match key {
             Key::Named(NamedKey::Tab) => {
@@ -201,6 +263,13 @@ impl App {
             Form::Save(f) => self.save_form_closed(*f, reply),
             Form::Export(f) => self.export_form_closed(*f, reply),
             Form::Midi(f) => self.midi_form_closed(*f, reply),
+            Form::Clip(f) => {
+                if reply == Reply::Button(Answer::Ok) && let Ok(playback) = f.playback() {
+                    if let Err(e) = crate::playlist::edit_clip_playback(&mut self.state, f.clip, playback) {
+                        self.state.message = Some(e);
+                    }
+                }
+            }
             Form::Rename(f) => {
                 if reply != Reply::Button(Answer::Ok) {
                     return;

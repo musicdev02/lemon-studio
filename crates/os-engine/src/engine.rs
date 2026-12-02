@@ -1394,11 +1394,15 @@ impl Engine {
                 let sample = if plays_sample && length.is_none() {
                     match ch.sample_path.as_deref() {
                         Some(p) => {
-                            let s = library.get(p);
-                            if s.is_none() {
+                            let sample = library.get(p);
+                            if sample.is_none() {
                                 report.missing_samples.push(p.to_string());
                             }
-                            s
+                            if ch.sound.fx.flags & os_model::SampleFx::REVERSE != 0 {
+                                sample.map(|s| library.reversed(&s))
+                            } else {
+                                sample
+                            }
                         }
                         // Lemon Studio choice: an empty sampler channel plays a built-in tone so new
                         // projects make sound (FL's empty sampler is silent).

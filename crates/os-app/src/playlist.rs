@@ -446,6 +446,9 @@ pub enum Cmd {
     ClipUnique(usize),
     /// An audio clip as heard (trims, fades, gain, the channel's settings) rendered to a new sample, which it then plays.
     ClipUniqueSample(usize),
+    ClipProperties(usize),
+    ClipHandleValue(usize, Handle),
+    SetClipHandle(usize, Handle, f32),
     ClipEditSource(usize),
     ClipSelectSimilar(usize),
     ClipRename(usize),
@@ -723,6 +726,7 @@ pub enum EditTarget {
     /// Add two...: the base name of the markers at the time selection's start and end (§7a).
     MarkerTwo(u32, u32),
     PointValue(u16, usize),
+    ClipHandleValue(u32, Handle),
     PatternName(u16),
     /// Mixer track name (spec: ui/mixer.md §2) and a mixer slot's plugin name (§7).
     MixerName(u16),
@@ -1692,38 +1696,142 @@ pub fn make_unique(s: &mut State, idx: &[usize]) -> Vec<u16> {
     made
 }
 
-/// Make unique on an audio clip: the clip gets a copy of its channel (sample and settings), named as a clone, so a
-/// change to one channel no longer reaches the other's clips. One undo step.
-pub fn make_unique_audio(s: &mut State, i: usize) -> Option<String> {
-    let ClipSource::Channel(ch) = clips(&s.session).get(i)?.source else { return None };
-    crate::mixer::track_ids(s);
-    clip_ids(s);
-    let channel = s.session.project.channels.iter().find(|c| c.index == ch)?.id.0;
-    let clip = clips(&s.session).get(i)?.id.0;
-    // The copy, last in the rack, then the clip on it: one step.
-    let then = move |s: &State, r: &[serde_json::Value]| -> Vec<Command> {
-        let id = r.first().and_then(|v| v["channel"].as_u64()).unwrap_or(0) as u32;
-        let p = &s.session.project;
-        let list = clips(&s.session)
-            .iter()
-            .map(|x| {
-                let mut c = crate::control::command::ClipIn::of(x, p);
-                if x.id.0 == clip {
-                    (c.pattern, c.channel) = (None, Some(id));
-                }
-                c
-            })
-            .collect();
-        vec![Command::SetClips { clips: list }]
+fn change_clip_source(s: &State, clip: u32, channel: Option<u32>, window: Option<(f64, f64)>) -> Command {
+    let p = &s.session.project;
+    let list = clips(&s.session).iter().map(|x| {
+        let mut c = crate::control::command::ClipIn::of(x, p);
+        if x.id.0 == clip {
+            if let Some(channel) = channel {
+                c.channel = Some(channel);
+            }
+            if let Some((a, b)) = window {
+                c.window = Some(vec![a, b]);
+            }
+        }
+        c
+    }).collect();
+    Command::SetClips { clips: list }
+}
+
+/// Copy a channel and reassign the one clip to it, applying any new settings in the same undo step.
+fn clone_clip_source(
+    s: &mut State,
+    channel: u32,
+    clip: u32,
+    name: &'static str,
+    window: Option<(f64, f64)>,
+    change: impl FnOnce(&State, u32) -> Vec<Command>,
+) -> Result<u32, String> {
+    let then = move |s: &State, r: &[serde_json::Value]| {
+        let new = r[0]["channel"].as_u64().unwrap_or_default() as u32;
+        let mut commands = change(s, new);
+        commands.push(change_clip_source(s, clip, Some(new), window));
+        commands
     };
-    let r = crate::control_ui::command_then(s, "Make unique", vec![Command::CloneChannel { channel, at_end: true }], then);
-    if let Err(e) = r {
-        return Some(e);
+    let r = crate::control_ui::command_then(s, name, vec![Command::CloneChannel { channel, at_end: true }], then)?;
+    Ok(r[0]["channel"].as_u64().unwrap_or_default() as u32)
+}
+
+/// Make unique on an audio or automation clip: copy its source channel and attach this clip to the copy.
+pub fn make_unique_audio(s: &mut State, i: usize) -> Option<String> {
+    clip_ids(s);
+    let c = clips(&s.session).get(i)?;
+    let ClipSource::Channel(ch) = c.source else { return None };
+    let (channel, clip) = (s.session.project.channel(ch)?.id.0, c.id.0);
+    let id = match clone_clip_source(s, channel, clip, "Make unique", None, |_, _| Vec::new()) {
+        Ok(id) => id,
+        Err(e) => return Some(e),
+    };
+    let made = s.session.project.channels.iter().find(|c| c.id.0 == id)?;
+    s.playlist.source = Some(ClipSource::Channel(made.index));
+    Some(format!("Made unique: {}", made.name.as_deref().unwrap_or_default()))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AudioClipPlayback {
+    pub pitch: i32,
+    pub pan: f64,
+    pub reversed: bool,
+}
+
+impl AudioClipPlayback {
+    fn of(channel: &os_model::Channel) -> Self {
+        Self { pitch: channel.pitch_cents, pan: channel.pan, reversed: channel.sound.fx.flags & os_model::SampleFx::REVERSE != 0 }
     }
-    let made = s.session.project.channels.last()?;
-    let (index, name) = (made.index, made.name.clone().unwrap_or_default());
-    s.playlist.source = Some(ClipSource::Channel(index));
-    Some(format!("Made unique: {name}"))
+}
+
+pub fn clip_playback(s: &State, i: usize) -> Option<(u32, AudioClipPlayback)> {
+    let clip = clips(&s.session).get(i)?;
+    let row = audio_clip_row(&s.session, clip)?;
+    Some((clip.id.0, AudioClipPlayback::of(&s.session.project.channels[row])))
+}
+
+/// Audio clip treatments use an ordinary sampler channel for playback. Fork it only when there is another user of
+/// the channel, so a clip edit never changes the sound of another clip, pattern or layer.
+pub fn edit_clip_playback(s: &mut State, id: u32, playback: AudioClipPlayback) -> Result<(), String> {
+    let arrangement = s.session.project.arrangement().ok_or("Clip properties: the arrangement was removed")?;
+    let clip = arrangement.clips.iter().find(|c| c.id.0 == id).ok_or("Clip properties: the clip was removed")?;
+    let row = audio_clip_row(&s.session, clip).ok_or("Clip properties: the clip no longer plays audio")?;
+    let p = &s.session.project;
+    let ch = &p.channels[row];
+    let was = AudioClipPlayback::of(ch);
+    let pan_changed = (was.pan - playback.pan).abs() > 1e-9;
+    if was.pitch == playback.pitch && !pan_changed && was.reversed == playback.reversed {
+        return Ok(());
+    }
+    let window = if was.reversed != playback.reversed {
+        clip.window.and_then(|(a, b)| {
+            let ms = sample_secs(&s.session, ch) * 1000.0;
+            (ms > 0.0 && b > a && a >= 0.0 && b <= ms + 0.01).then(|| ((ms - b).max(0.0), ms - a))
+        })
+    } else {
+        None
+    };
+    let src = clip.source;
+    let row_id = ch.id.0;
+    let index = ch.index;
+    let shared = p.arrangements.iter().any(|a| {
+        a.clips.iter().any(|c| c.id.0 != id && c.source == src)
+            || a.tracks.iter().any(|t| t.clip_lock == Some(src) || t.link.channel == Some(index))
+    }) || p.patterns.iter().any(|p| p.notes.iter().any(|n| n.channel == index))
+        || p.channels.iter().any(|c| c.layer_children.contains(&index));
+    let changes = move |s: &State, channel| {
+        let mut commands = Vec::new();
+        let mut set = Command::set_channel(channel);
+        if let Command::SetChannel { pitch, pan, pitch_range, stretch, .. } = &mut set {
+            if was.pitch != playback.pitch {
+                *pitch = Some(playback.pitch);
+                let c = s.session.project.channels.iter().find(|c| c.id.0 == channel).expect("clip channel exists");
+                let need = playback.pitch.unsigned_abs().div_ceil(100) as u8;
+                if need > c.misc.pitch_range {
+                    *pitch_range = Some(need.min(48));
+                }
+                if !c.sound.channel_pitch_applies() {
+                    *stretch = Some(os_model::stretch_mode::STRETCH as u32);
+                }
+            }
+            if pan_changed {
+                *pan = Some(playback.pan);
+            }
+        }
+        if was.pitch != playback.pitch || pan_changed {
+            commands.push(set);
+        }
+        if was.reversed != playback.reversed {
+            commands.push(Command::SetSampleReverse { channel, reversed: playback.reversed });
+        }
+        commands
+    };
+    if shared {
+        clone_clip_source(s, row_id, id, "Clip properties", window, changes)?;
+    } else {
+        let mut commands = changes(s, row_id);
+        if window.is_some() {
+            commands.push(change_clip_source(s, id, None, window));
+        }
+        crate::control_ui::command(s, "Clip properties", None, commands)?;
+    }
+    Ok(())
 }
 
 /// Make unique as sample on an audio clip: the clip as it sounds alone (its part of the sample, fades, gain and the
@@ -2589,6 +2697,83 @@ fn edge(r: Rect, x: f32) -> i32 {
     }
 }
 
+fn handle_value(c: &Clip, h: Handle) -> f32 {
+    match h {
+        Handle::FadeIn => c.stored_fade_in().map_or(0.0, |f| f.0),
+        Handle::FadeOut => c.stored_fade_out().map_or(0.0, |f| f.0),
+        Handle::TensionIn | Handle::Crossfade => c.fade_in_tension(),
+        Handle::TensionOut => c.fade_out_tension(),
+        Handle::Gain => 20.0 * c.gain().log10(),
+    }
+}
+
+fn handle_menu(i: usize, h: Handle, x: f32, y: f32) -> Popup {
+    let (title, enter, reset) = match h {
+        Handle::FadeIn => ("Fade in", "Enter duration (ms)...", "Reset fade in"),
+        Handle::FadeOut => ("Fade out", "Enter duration (ms)...", "Reset fade out"),
+        Handle::TensionIn => ("Fade in curve", "Enter tension...", "Reset curve"),
+        Handle::TensionOut => ("Fade out curve", "Enter tension...", "Reset curve"),
+        Handle::Crossfade => ("Crossfade curve", "Enter tension...", "Reset curve"),
+        Handle::Gain => ("Clip gain", "Enter gain (dB)...", "Reset gain"),
+    };
+    let mut items = vec![
+        PItem::head(title),
+        PItem::new(enter, Cmd::ClipHandleValue(i, h)),
+        PItem::new(reset, Cmd::SetClipHandle(i, h, 0.0)),
+    ];
+    let tension = match h {
+        Handle::FadeIn => Some(Handle::TensionIn),
+        Handle::FadeOut => Some(Handle::TensionOut),
+        Handle::Gain => None,
+        _ => Some(h),
+    };
+    if let Some(tension) = tension {
+        items.push(PItem::sub("Curve", [
+            ("Slow rise", -4.0),
+            ("Default", 0.0),
+            ("Fast rise", 4.0),
+        ].into_iter().map(|(label, v)| PItem::new(label, Cmd::SetClipHandle(i, tension, v))).collect()));
+    }
+    Popup { x, y, items, sub: None, scroll: [0; 2] }
+}
+
+fn set_handle(s: &mut State, id: u32, h: Handle, value: f32) -> Option<String> {
+    if !value.is_finite() {
+        return Some("Enter a finite number".into());
+    }
+    let i = clips(&s.session).iter().position(|c| c.id.0 == id)?;
+    let mut c = clips(&s.session)[i];
+    let other = match h {
+        Handle::FadeIn => c.stored_fade_out().map_or(0.0, |f| f.0),
+        Handle::FadeOut => c.stored_fade_in().map_or(0.0, |f| f.0),
+        _ => 0.0,
+    };
+    let ms = (f64::from(c.length) * fade_ms_per_tick(&s.session)) as f32;
+    let length = value.clamp(0.0, (ms - other).max(0.0));
+    let tension = value.clamp(-40.0, 40.0);
+    let crossfade = (h == Handle::Crossfade).then(|| {
+        os_model::crossfade::partner_before(&s.session.project, clips(&s.session), i)
+    }).flatten();
+    match h {
+        Handle::FadeIn => c.set_fade_in((length > 0.0).then(|| (length, c.fade_in_tension()))),
+        Handle::FadeOut => c.set_fade_out((length > 0.0).then(|| (length, c.fade_out_tension()))),
+        Handle::TensionIn | Handle::Crossfade => c.set_fade_in_tension(tension),
+        Handle::TensionOut => c.set_fade_out_tension(tension),
+        Handle::Gain => c.set_gain(10f32.powf(value.clamp(-60.0, 24.0) / 20.0)),
+    }
+    let mut list = clips(&s.session).to_vec();
+    list[i] = c;
+    if let Some(other) = crossfade {
+        list[other].set_fade_out_tension(os_model::crossfade::opposite(tension));
+    }
+    if list == clips(&s.session) {
+        return None;
+    }
+    let p = &s.session.project;
+    let list = list.iter().map(|c| crate::control::command::ClipIn::of(c, p)).collect();
+    arr_apply(s, ARRANGER_EDIT, vec![Command::SetClips { clips: list }])
+}
+
 /// Mouse press on the grid. `right` = the right button.
 pub fn press_grid(app: &mut App, grid: Rect, right: bool) {
     let (x, y) = app.mouse;
@@ -2622,9 +2807,13 @@ pub fn press_grid(app: &mut App, grid: Rect, right: bool) {
         return app.invalidate();
     }
 
-    // Audio clip handles: fades, fade tensions, gain (§9a).
-    if let (Some(ci), false) = (hit, right) {
+    // Audio clip handles: fades, fade tensions and gain.
+    if let Some(ci) = hit {
         if let Some(h) = handle_at(s, &g, ci, x, y) {
+            if right {
+                s.playlist.popup = Some(handle_menu(ci, h, x, y));
+                return app.invalidate();
+            }
             arr_begin(s, ARRANGER_EDIT);
             let c = clips(&s.session)[ci];
             app.drag = Some(Drag::Pl(match h {
@@ -2650,8 +2839,7 @@ pub fn press_grid(app: &mut App, grid: Rect, right: bool) {
         // Double-clicking an audio clip opens its channel's sampler and selects that channel in the rack (§9); a
         // pattern clip makes its pattern the current one and opens the piano roll (§2b, as FL does). Which modifier
         // opens what on an audio clip is General ▸ Input ▸ Manage shortcuts' (`crate::shortcuts::clip_double_click`):
-        // Show clip properties does nothing yet (no clip properties window); with neither row's modifier (a row set to
-        // "(disabled)"), the second click is a plain one.
+        // with neither row's modifier (a row set to "(disabled)"), the second click is a plain one.
         if !right && matches!(tool, PlTool::Draw | PlTool::Paint | PlTool::Select) {
             let audio = audio_clip_row(&s.session, &c);
             if audio.is_some() || matches!(c.source, ClipSource::Pattern(_)) {
@@ -2663,10 +2851,16 @@ pub fn press_grid(app: &mut App, grid: Rect, right: bool) {
                     // The clips sharing its source flash (spec: ui/animations.md §4.7).
                     s.motion.get_mut().flash(source_key(c.source));
                     if let Some(row) = audio {
-                        if opens == Some(Some(crate::shortcuts::ClipOpen::Channel)) {
-                            s.rack.select_only(row);
-                            s.session.pending_open = Some(row);
-                            app.focus_channel(row);
+                        match opens.flatten() {
+                            Some(crate::shortcuts::ClipOpen::Channel) => {
+                                s.rack.select_only(row);
+                                s.session.pending_open = Some(row);
+                                app.focus_channel(row);
+                            }
+                            Some(crate::shortcuts::ClipOpen::Properties) => {
+                                run(app, Cmd::ClipProperties(ci));
+                            }
+                            None => {}
                         }
                     } else {
                         run(app, Cmd::ClipEditSource(ci));
@@ -3637,6 +3831,8 @@ pub fn start_edit(s: &mut State, target: EditTarget, at: (f32, f32)) {
         EditTarget::MixerInsert(_) => "2".into(),
         EditTarget::MixerGroup(_) => String::new(),
         EditTarget::Chords => crate::chord_tool::last(),
+        EditTarget::ClipHandleValue(id, h) => clips(&s.session).iter().find(|c| c.id.0 == id)
+            .map(|c| format!("{:.2}", handle_value(c, h))).unwrap_or_default(),
         EditTarget::TypeIn(t, norm) => crate::typein_ui::text(s, t, norm),
     };
     s.playlist.edit = Some(TextEdit { target, text, at, sel: false });
@@ -3730,6 +3926,12 @@ pub fn commit_edit(s: &mut State) {
             }
         }
         EditTarget::MemberName(t, k, id) => crate::container_ui::rename(s, t, k, id, &text),
+        EditTarget::ClipHandleValue(id, h) => {
+            s.message = match text.trim_end_matches("ms").trim_end_matches("dB").trim().parse::<f32>() {
+                Ok(value) => set_handle(s, id, h, value),
+                Err(_) => Some("Enter a number".into()),
+            };
+        }
         EditTarget::TypeIn(t, norm) => crate::typein_ui::accept(s, t, norm, &text),
         // Their own steps too. Settled first: they renumber mixer tracks, which moves channels' mixer tracks, part of
         // the playlist's step since audio tracks (`capture`), so the step above would no longer be empty.
@@ -4026,6 +4228,13 @@ pub fn run(app: &mut App, cmd: Cmd) -> Option<String> {
             app.invalidate();
             return None;
         }
+        Cmd::ClipProperties(i) => {
+            clip_ids(&mut app.state);
+            if let Some((id, playback)) = clip_playback(&app.state, i) {
+                app.show_form(crate::dialog::Body::Project(crate::project_forms::Form::Clip(crate::project_forms::ClipProperties::new(id, playback))));
+            }
+            return None;
+        }
         Cmd::Consolidate => {
             let m = consolidate(app);
             app.invalidate();
@@ -4161,7 +4370,7 @@ pub fn run(app: &mut App, cmd: Cmd) -> Option<String> {
             Some(format!("Snap: {}", s.playlist.snap.label()))
         }
         Cmd::DeleteSpace => (!arr_edit(s, ARRANGER_EDIT, delete_space)).then(|| "Delete space: make a time selection first (right-drag the ruler)".into()),
-        Cmd::Consolidate | Cmd::ExportTracks | Cmd::QuantizeStarts | Cmd::PointValue(..) | Cmd::ClipPreview(_) | Cmd::TypeIn(_) | Cmd::Reset(_) | Cmd::Remote(_) | Cmd::MidiExt(_) => None,
+        Cmd::ClipProperties(_) | Cmd::Consolidate | Cmd::ExportTracks | Cmd::QuantizeStarts | Cmd::PointValue(..) | Cmd::ClipPreview(_) | Cmd::TypeIn(_) | Cmd::Reset(_) | Cmd::Remote(_) | Cmd::MidiExt(_) => None,
         Cmd::StretchMode => {
             s.playlist.stretch = !s.playlist.stretch;
             Some(if s.playlist.stretch { "Stretch mode on: resizing an audio clip stretches it".into() } else { "Stretch mode off".into() })
@@ -4309,6 +4518,20 @@ pub fn run(app: &mut App, cmd: Cmd) -> Option<String> {
             start_edit(s, EditTarget::MarkerName(i), at);
             None
         }
+        Cmd::ClipHandleValue(i, h) => {
+            clip_ids(s);
+            if let Some(id) = clips(&s.session).get(i).map(|c| c.id.0) {
+                start_edit(s, EditTarget::ClipHandleValue(id, h), app.mouse);
+                if let Some(edit) = &mut s.playlist.edit {
+                    edit.sel = true;
+                }
+            }
+            None
+        }
+        Cmd::SetClipHandle(i, h, value) => {
+            clip_ids(s);
+            clips(&s.session).get(i).map(|c| c.id.0).and_then(|id| set_handle(s, id, h, value))
+        }
         Cmd::ClipMute(i) => {
             if let Some(take) = clips(&s.session).get(i).filter(|c| c.muted).and_then(|c| c.recording) {
                 crate::track_rec::activate_take(&mut s.session, take);
@@ -4328,7 +4551,7 @@ pub fn run(app: &mut App, cmd: Cmd) -> Option<String> {
             arr_edit(s, ARRANGER_EDIT, |s| delete(s, vec![i]));
             None
         }
-        Cmd::ClipUnique(i) if clips(&s.session).get(i).is_some_and(|c| source_kind(&s.session, c.source) == PickKind::Audio) => make_unique_audio(s, i),
+        Cmd::ClipUnique(i) if clips(&s.session).get(i).is_some_and(|c| source_kind(&s.session, c.source) != PickKind::Pattern) => make_unique_audio(s, i),
         Cmd::ClipUnique(i) => {
             make_unique(s, &[i]).first().map(|n| format!("Made unique: pattern {n}"))
         }
@@ -5358,10 +5581,16 @@ pub fn clip_menu(s: &crate::session::Session, i: usize, x: f32, y: f32) -> Popup
                 }).collect();
                 items.push(PItem::sub("Recording takes", choices));
             }
+            items.push(PItem::new("Properties...", Cmd::ClipProperties(i)));
+            items.push(PItem::sub("Fades and gain", [
+                ("Fade in (ms)...", Handle::FadeIn),
+                ("Fade out (ms)...", Handle::FadeOut),
+                ("Clip gain (dB)...", Handle::Gain),
+            ].into_iter().map(|(label, handle)| PItem::new(label, Cmd::ClipHandleValue(i, handle))).collect()));
             items.push(PItem::new("Make unique", Cmd::ClipUnique(i)));
             items.push(PItem::new("Make unique as sample", Cmd::ClipUniqueSample(i)));
         }
-        PickKind::Automation => {}
+        PickKind::Automation => items.push(PItem::new("Make unique", Cmd::ClipUnique(i))),
     }
     items.push(PItem::new("Select all similar clips", Cmd::ClipSelectSimilar(i)));
     items.push(PItem::new("Delete", Cmd::ClipDelete(i)));
@@ -5617,6 +5846,74 @@ mod tests {
         crate::history_ui::undo(s);
         assert_eq!(clips(&s.session).len(), 2);
         assert!(clips(&s.session).iter().all(|c| !c.muted));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn playlist_fade_and_gain_commands_edit_clip_record_fields() {
+        let mut app = app();
+        let s = &mut app.state;
+        let ch = s.session.project.channels[0].index;
+        arr_mut(&mut s.session).clips = vec![Clip::new(0, 192, 0, ClipSource::Channel(ch))];
+        run(&mut app, Cmd::SetClipHandle(0, Handle::FadeIn, 120.0));
+        run(&mut app, Cmd::SetClipHandle(0, Handle::TensionIn, 2.0));
+        run(&mut app, Cmd::SetClipHandle(0, Handle::Gain, -6.0));
+        let clip = clips(&app.state.session)[0];
+        assert_eq!(clip.fade_in(), Some((120.0, 2.0)));
+        assert!((clip.gain() - 0.501187).abs() < 1e-5);
+        crate::history_ui::undo(&mut app.state);
+        assert_eq!(clips(&app.state.session)[0].gain(), 1.0);
+        assert_eq!(clips(&app.state.session)[0].fade_in(), Some((120.0, 2.0)));
+    }
+
+    #[test]
+    fn playlist_clip_properties_edit_only_one_instance_and_reopen() {
+        use crate::dialog::DHit;
+        use crate::keys::{Key, NamedKey};
+        use crate::project_forms::FHit;
+
+        let mut app = app();
+        let root = std::env::temp_dir().join(format!("lemon-clip-properties-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let sample = root.join("sample.wav");
+        let mut bytes = std::fs::File::create(&sample).unwrap();
+        os_engine::wav::write_f32_stereo(&mut bytes, 44100, &vec![0.25; 2 * 44100]).unwrap();
+        drop(bytes);
+        let ch = add_audio_clip(&mut app.state, &sample.to_string_lossy(), 0, 0).expect("audio");
+        let s = &mut app.state;
+        let source = clips(&s.session)[ch].source;
+        let a = arr_mut(&mut s.session);
+        a.clips[0].window = Some((100.0, 400.0));
+        a.clips.push(Clip::new(192, 192, 0, source));
+
+        run(&mut app, Cmd::ClipProperties(0));
+        app.dialog_key(&Key::Character("700".into()), false, false);
+        app.dialog_key(&Key::Named(NamedKey::Tab), false, false);
+        app.dialog_key(&Key::Character("-75".into()), false, false);
+        app.dialog_click(DHit::Form(FHit::Check(0)));
+        app.dialog_click(DHit::Form(FHit::Main));
+        assert!(app.state.dialogs.is_empty());
+
+        let expected = AudioClipPlayback { pitch: 700, pan: -0.75, reversed: true };
+        let s = &mut app.state;
+        assert_eq!(clip_playback(s, 0).unwrap().1, expected);
+        assert_eq!(clip_playback(s, 1).unwrap().1, AudioClipPlayback { pitch: 0, pan: 0.0, reversed: false });
+        assert_ne!(clips(&s.session)[0].source, source);
+        assert_eq!(clips(&s.session)[0].window, Some((600.0, 900.0)));
+        crate::history_ui::undo(s);
+        assert_eq!(clips(&s.session)[0].source, source);
+        assert_eq!(clips(&s.session)[0].window, Some((100.0, 400.0)));
+        crate::history_ui::redo(s);
+        assert_eq!(clip_playback(s, 0).unwrap().1, expected);
+
+        let project = root.join("Properties.lemon");
+        crate::project_io::save(&mut s.session, &project).0.expect("save");
+        let reopened = os_flp::FlpFile::parse(&std::fs::read(&project).unwrap()).unwrap();
+        let p = os_flp::project::load(&reopened).unwrap();
+        let c = &p.arrangement().unwrap().clips[0];
+        let ClipSource::Channel(ch) = c.source else { panic!("audio clip") };
+        assert_eq!(AudioClipPlayback::of(p.channel(ch).unwrap()), expected);
+        assert_eq!(c.window, Some((600.0, 900.0)));
         let _ = std::fs::remove_dir_all(root);
     }
 

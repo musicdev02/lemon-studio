@@ -1,5 +1,6 @@
 // Copyright (C) 2026 ItsAlphaNeon
 // Copyright (C) 2026 thacer13
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -650,6 +651,8 @@ pub struct SampleLibrary {
     pub(crate) tones: HashMap<u32, Arc<Sample>>,
     /// Paths that couldn't be resolved or decoded, with the reason.
     pub failures: Vec<(String, String)>,
+    /// Source samples and their reversed copies for native sampler playback.
+    reversed: Vec<(Arc<Sample>, Arc<Sample>)>,
     /// Stretched copies made so far: (source, length in frames, pitch factor bits, copy).
     stretched: Vec<(Arc<Sample>, usize, u64, Arc<Sample>)>,
     /// Engines built from this library play every stretch method by resampling, at the stretched length: for a host
@@ -837,6 +840,20 @@ impl SampleLibrary {
                 l
             }
         }
+    }
+
+    /// `raw` with its samples in reverse order, shared across the native voices playing it.
+    pub(crate) fn reversed(&mut self, raw: &Arc<Sample>) -> Arc<Sample> {
+        if let Some((_, copy)) = self.reversed.iter().find(|(source, _)| Arc::ptr_eq(source, raw)) {
+            return copy.clone();
+        }
+        let copy = Arc::new(Sample {
+            rate: raw.rate,
+            left: raw.left.iter().copied().rev().collect(),
+            right: raw.right.iter().copied().rev().collect(),
+        });
+        self.reversed.push((raw.clone(), copy.clone()));
+        copy
     }
 
     /// `raw` stretched to `frames` frames with its pitch multiplied by `transpose` (spec: audio/time-stretch.md), made

@@ -207,6 +207,8 @@ pub enum Command {
     },
     /// A sample file into a sampler channel (empty: none).
     LoadSample { channel: u32, path: String },
+    /// The sampler channel's playback direction.
+    SetSampleReverse { channel: u32, reversed: bool },
     /// Control `target`'s song start value (an automation target, as `add_channel` takes one) at `value` (0..=1, as the
     /// control's knob), or (no value) none. A control whose stored units aren't known (a plugin parameter) has none.
     SetStartValue {
@@ -1487,6 +1489,7 @@ impl Command {
             Command::DeleteChannel { .. } => "Delete channel",
             Command::MoveChannel { .. } => "Move channel",
             Command::SetChannel { .. } => "Channel settings",
+            Command::SetSampleReverse { .. } => "Reverse sample",
             Command::LoadSample { .. } => crate::history::LOAD_SAMPLE,
             Command::LoadChannelState { .. } => "Load channel state",
             Command::SetMisc { .. } => "Channel settings",
@@ -1649,7 +1652,11 @@ impl Command {
             | Command::SetTimeSignature { .. }
             | Command::SetInfo { .. }
             | Command::SetProject { .. } => Taken::Settings(Box::new(Settings::of(s))),
-            Command::SetChannel { channel, .. } | Command::LoadSample { channel, .. } | Command::SetMisc { channel, .. } | Command::SetLayer { channel, .. } => Taken::Channel(Box::new(p.channels[channel_row(p, *channel)?].clone())),
+            Command::SetChannel { channel, .. }
+            | Command::LoadSample { channel, .. }
+            | Command::SetSampleReverse { channel, .. }
+            | Command::SetMisc { channel, .. }
+            | Command::SetLayer { channel, .. } => Taken::Channel(Box::new(p.channels[channel_row(p, *channel)?].clone())),
             Command::SetStartValue { target, .. } => Taken::Start(*target, crate::init::placed(s, *target)),
             Command::SetTrack { track, name: None, color: None, volume: None, pan: None, stereo: None, enabled: Some(_), polarity: None, swap: None, effects_enabled: None, separator: None, dock: None, threaded: None, latency_in: None, latency_out: None, audio_in: None, audio_out: None, rec_source: None, monitor: None, armed: None } => {
                 Taken::Track(Box::new(p.mixer[track_place_muted(p, *track)?].clone()))
@@ -2310,6 +2317,17 @@ impl Command {
                 if sampler && (swing.is_some() || truncate_swing.is_some() || cut.is_some() || cut_by.is_some()) {
                     s.control.misc.push(row);
                 }
+                none
+            }
+            Command::SetSampleReverse { channel, reversed } => {
+                let row = channel_row(&s.project, channel)?;
+                let ch = &mut s.project.get_mut().channels[row];
+                if !ch.kind.is_sampler() {
+                    return Err("Only sampler channels can reverse a sample".into());
+                }
+                let flag = os_model::SampleFx::REVERSE;
+                ch.sound.fx.flags = if reversed { ch.sound.fx.flags | flag } else { ch.sound.fx.flags & !flag };
+                sync_sample_reverse(s, row, reversed);
                 none
             }
             Command::LoadSample { channel, path } => {
@@ -3379,6 +3397,11 @@ impl Taken {
     }
 }
 
+fn sync_sample_reverse(s: &mut crate::session::Session, row: usize, reversed: bool) {
+    s.plugins.set_sampler(row, None, &[("fx_reverse", serde_json::json!({ "bool": reversed }))]);
+    s.params.reread(row);
+}
+
 /// Puts back what a command took.
 fn put(s: &mut crate::session::Session, t: Taken) {
     match t {
@@ -3394,6 +3417,9 @@ fn put(s: &mut crate::session::Session, t: Taken) {
                 if ch.misc != c.misc && c.kind.is_sampler() {
                     s.control.misc.push(row);
                 }
+                let flag = os_model::SampleFx::REVERSE;
+                let reversed = c.sound.fx.flags & flag != 0;
+                let reverse_changed = c.kind.is_sampler() && ((ch.sound.fx.flags & flag != 0) != reversed);
                 let declick = ch.sound.declick != c.sound.declick && c.kind.is_sampler();
                 let stretch = ch.sound.stretch != c.sound.stretch && c.kind.is_sampler();
                 // Muting is a step of its own, a lock, a zip and a filter group none: the channel stays as it is in
@@ -3401,6 +3427,9 @@ fn put(s: &mut crate::session::Session, t: Taken) {
                 let (on, locked, zipped, group) = (ch.enabled, ch.rack.locked, ch.rack.zipped, ch.rack.group);
                 *ch = *c;
                 (ch.enabled, ch.rack.locked, ch.rack.zipped, ch.rack.group) = (on, locked, zipped, group);
+                if reverse_changed {
+                    sync_sample_reverse(s, row, reversed);
+                }
                 if declick {
                     crate::edit::rack::sync_declick(s, row);
                 }

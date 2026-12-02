@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -11,12 +12,13 @@ use os_ui::{kit, Font, Rect};
 use super::dialog::{button, field, frame, hit, panel, place, BTN_H, BTN_W};
 use crate::app::{Action, State, Ui};
 use crate::dialog::{DHit, Field, Modal};
-use crate::project_forms::{FHit, Form, Rename};
+use crate::project_forms::{ClipProperties, FHit, Form, Rename};
 
 /// Paints form `f` of dialog `m`.
 pub fn paint(ui: &mut Ui, s: &State, m: &Modal, f: &Form) {
     match f {
         Form::Rename(f) => rename(ui, s, m, f),
+        Form::Clip(f) => clip(ui, s, m, f),
         Form::Save(f) => super::save_form::paint(ui, s, m, f),
         Form::Export(f) => super::export_form::paint(ui, s, m, f),
         Form::Midi(f) => super::midi_form::paint(ui, s, m, f),
@@ -68,7 +70,7 @@ fn buttons(ui: &mut Ui, r: Rect, main: &str, main_hint: &'static str) {
     let c = Rect::new(b.right() + 6.0, by, cw, BTN_H);
     let act = Action::Dlg(DHit::Cancel);
     let down = ui.down(c, &act);
-    let hov = ui.hit(c, act, "Close without renaming (Esc)");
+    let hov = ui.hit(c, act, "Cancel (Esc)");
     button(ui, c, "Cancel", false, hov, down, false);
 }
 
@@ -89,4 +91,20 @@ fn rename(ui: &mut Ui, s: &State, m: &Modal, f: &Rename) {
     }
     check(ui, x + 20.0, r.y + 152.0, Rename::CHECKS[1], f.use_name, f.rename_folder, FHit::Check(1), "Name the data folder as the project");
     buttons(ui, r, Rename::MAIN, "Rename the project (Enter)");
+}
+
+fn clip(ui: &mut Ui, s: &State, m: &Modal, f: &ClipProperties) {
+    let r = place(s, m, 332.0, 166.0);
+    frame(ui, r, ClipProperties::TITLE);
+    panel(ui, Rect::new(r.x + 5.0, r.y + 29.0, r.w - 10.0, 94.0));
+    for (i, (name, hint)) in [
+        ("Pitch (cents)", "Shift pitch in cents (100 cents per semitone)"),
+        ("Pan (%)", "Negative pans left, positive pans right"),
+    ].into_iter().enumerate() {
+        let y = r.y + 39.0 + i as f32 * 26.0;
+        label(ui, r.x + 16.0, y + 3.0, name, true);
+        field(ui, Rect::new(r.x + 119.0, y, r.w - 135.0, 22.0), &f.fields[i], i == f.focus, DHit::Form(FHit::Field(i as u8)), hint);
+    }
+    check(ui, r.x + 16.0, r.y + 105.0, "Reverse", f.reversed, true, FHit::Check(0), "Play this clip backward");
+    buttons(ui, r, "Apply", "Apply clip properties (Enter)");
 }
