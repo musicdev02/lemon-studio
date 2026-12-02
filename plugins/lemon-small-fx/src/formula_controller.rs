@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -44,25 +45,34 @@ const FIELD_X1: f32 = FORMULA_X1 - 12.0;
 const FIELD_Y0: f32 = KNOB_Y - 12.0;
 const FIELD_Y1: f32 = FIELD_Y0 + 24.0 - 1.0;
 const WIDTH: f32 = FORMULA_X1 + 1.0 + GAP;
+const COMMENTS_TOP: f32 = 153.0;
+const COMMENTS_FOOT: f32 = COMMENTS_TOP + 95.0;
 /// The hint well and wordmark row under the cards.
-const HINT_Y: f32 = FOOT + 1.0 + GAP;
+const HINT_Y: f32 = COMMENTS_FOOT + 1.0 + GAP;
 const HINT_H: f32 = 22.0;
 const HEIGHT: f32 = HINT_Y + HINT_H + GAP;
 
-const CARDS: [Card; 2] = [
+const CARDS: [Card; 3] = [
     Card { x0: INPUT_X0, x1: INPUT_X1, y0: TOP, y1: FOOT, heading: "INPUT" },
     Card { x0: FORMULA_X0, x1: FORMULA_X1, y0: TOP, y1: FOOT, heading: "FORMULA" },
+    Card { x0: INPUT_X0, x1: FORMULA_X1, y0: COMMENTS_TOP, y1: COMMENTS_FOOT, heading: "COMMENTS" },
 ];
 
 const fn knob(id: &'static str, k: f32, caption: &'static str) -> Control {
     Control::Knob { id, cx: INPUT_X0 + SIDE + k * PITCH, cy: KNOB_Y, r: KNOB_R, caption, bipolar: false }
 }
 
-const CONTROLS: [Control; 4] = [
+const CONTROLS: [Control; 5] = [
     knob("a", 0.0, "A"),
     knob("b", 1.0, "B"),
     knob("c", 2.0, "C"),
     Control::Text { id: "formula", x0: FIELD_X0, y0: FIELD_Y0, x1: FIELD_X1, y1: FIELD_Y1, show, edit },
+    Control::TextLines {
+        id: "comments",
+        rect: os_ui::Rect::span(INPUT_X0 + 8.0, FORMULA_X1 - 8.0, COMMENTS_TOP + 8.0, COMMENTS_FOOT - 8.0),
+        show: show_comments,
+        edit: edit_comments,
+    },
 ];
 
 pub const SPEC: &Spec = &Spec {
@@ -113,6 +123,24 @@ fn show(raw: &[u8]) -> (String, String) {
 fn edit(raw: &[u8], text: &str) -> Vec<u8> {
     let mut s = Settings::from_state(raw).unwrap_or_default();
     s.formula = text.trim().to_string();
+    let mut out = s.to_state();
+    if let Some(v) = raw.get(..4) {
+        out[..4].copy_from_slice(v);
+    }
+    out
+}
+
+fn show_comments(raw: &[u8]) -> String {
+    let comments = Settings::from_state(raw).unwrap_or_default().comments();
+    os_ui::plain_rtf(&comments).replace("\r\n", "\n").replace('\r', "\n")
+}
+
+fn edit_comments(raw: &[u8], text: &str) -> Vec<u8> {
+    if show_comments(raw) == text {
+        return raw.to_vec();
+    }
+    let mut s = Settings::from_state(raw).unwrap_or_default();
+    s.set_comments(&text.replace('\n', "\r"));
     let mut out = s.to_state();
     if let Some(v) = raw.get(..4) {
         out[..4].copy_from_slice(v);
@@ -180,6 +208,27 @@ mod tests {
         let moved = to_fl(SPEC, &[0, 65536, 32768], &typed);
         assert_eq!(Settings::from_state(&moved).unwrap(), Settings { knobs: [0, 65536, 32768], ..s.clone() });
         assert_eq!(settings(&moved, &[1, 2, 3]).knobs, [1, 2, 3]);
+    }
+
+    #[test]
+    fn imported_comment_bytes_are_kept_until_the_comment_changes() {
+        let rtf = "{\\rtf1{\\fonttbl{\\f0 Arial;}}First\\par Second}";
+        let mut state = Settings { formula: "a+b".into(), ..Settings::default() };
+        state.set_comments(rtf);
+        state.tail.extend_from_slice(&[0x31, 0xe7]);
+        let mut original = state.to_state();
+        original[0] = 2;
+
+        assert_eq!(show_comments(&original), "First\nSecond");
+        assert_eq!(edit_comments(&original, "First\nSecond"), original);
+        let changed_formula = edit(&original, "a+c");
+        assert_eq!(Settings::from_state(&changed_formula).unwrap().comments(), rtf);
+        let edited = edit_comments(&original, "First\nΩ 🎵");
+        assert_eq!(&edited[..20], &original[..20]);
+        assert!(edited.ends_with(&[0, 0x31, 0xe7]));
+        assert_eq!(show_comments(&edited), "First\nΩ 🎵");
+        let capped = edit_comments(&original, &format!("{}🎵", "x".repeat(254)));
+        assert_eq!(show_comments(&capped), "x".repeat(254));
     }
 
     #[test]

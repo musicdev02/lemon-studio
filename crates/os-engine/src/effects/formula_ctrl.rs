@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -77,6 +78,31 @@ impl Settings {
         let n = usize::from(self.tail.first().copied().unwrap_or(0));
         let units: Vec<u16> = self.tail.get(1..1 + 2 * n).unwrap_or(&[]).chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         String::from_utf16_lossy(&units)
+    }
+
+    /// Replaces the comment while keeping every byte that followed its original UTF-16 text.
+    pub fn set_comments(&mut self, text: &str) {
+        let previous = usize::from(self.tail.first().copied().unwrap_or(0));
+        let suffix = self.tail.get(1 + 2 * previous..).unwrap_or(&self.tail);
+        let mut new = vec![0];
+        let mut count = 0;
+        let mut buffer = [0; 2];
+        for ch in text.chars() {
+            if count + ch.len_utf16() > usize::from(u8::MAX) {
+                break;
+            }
+            for unit in ch.encode_utf16(&mut buffer) {
+                new.extend_from_slice(&unit.to_le_bytes());
+                count += 1;
+            }
+        }
+        new[0] = count as u8;
+        if suffix.is_empty() {
+            new.push(0);
+        } else {
+            new.extend_from_slice(suffix);
+        }
+        self.tail = new;
     }
 
     /// The knob `k` as 0..1.

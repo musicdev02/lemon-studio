@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -61,6 +62,9 @@ pub enum Target {
     Choice(String, i32),
     /// A text field (a click types in its text).
     Text(String),
+    /// A line of a multi-line field or its scrollbar.
+    TextLine(String, usize),
+    TextScroll(String),
     /// The wordmark (the About menu).
     Logo,
 }
@@ -69,7 +73,7 @@ impl Target {
     /// The setting's id ("" for the wordmark).
     pub fn id(&self) -> &str {
         match self {
-            Target::Knob(id) | Target::Fader(id, _) | Target::Choice(id, _) | Target::Text(id) => id,
+            Target::Knob(id) | Target::Fader(id, _) | Target::Choice(id, _) | Target::Text(id) | Target::TextLine(id, _) | Target::TextScroll(id) => id,
             Target::Logo => "",
         }
     }
@@ -88,6 +92,7 @@ pub struct ViewState {
     pub pressed: Option<Target>,
     /// The saved state the text fields show ([`Control::Text`]).
     pub raw: Vec<u8>,
+    pub text_scroll: usize,
     /// The settings as the sound plays them, stored values outside the ranges included: the display pictures these
     /// (spec §2 Display). Empty: the parameters' values.
     pub settings: Vec<i32>,
@@ -145,6 +150,10 @@ pub fn paint(spec: &Spec, c: &mut Canvas, t: &Palette, m: &dyn Model, st: &ViewS
             Control::Text { id, x0, y0, x1, y1, show, .. } => {
                 let (text, status) = show(&st.raw);
                 text_field(&mut ui, id, Rect::span(x0, x1, y0, y1), &text, &status);
+            }
+            Control::TextLines { id, rect, show, .. } => {
+                let text = show(&st.raw);
+                text_lines(&mut ui, id, rect, &text);
             }
         }
     }
@@ -319,6 +328,49 @@ fn text_field(ui: &mut Ui, id: &str, r: Rect, text: &str, status: &str) {
     let status = fitted(ui.c, LABEL, status, r.w - 4.0);
     ui.c.text_clip(LABEL, r.x + 2.0, r.bottom() + 7.0, r.w - 4.0, plug::DIM, &status);
     ui.hit(r, target);
+}
+
+const LINE_HEIGHT: f32 = 19.0;
+
+pub(crate) fn visible_lines(r: Rect) -> usize {
+    ((r.h - 4.0) / LINE_HEIGHT).floor().max(1.0) as usize
+}
+
+/// Preserves empty lines in the middle or at the end. Entirely empty text shows an Add line row.
+pub(crate) fn lines(text: &str) -> Vec<&str> {
+    if text.is_empty() { Vec::new() } else { text.split('\n').collect() }
+}
+
+fn text_lines(ui: &mut Ui, id: &str, rect: Rect, text: &str) {
+    lemon::field(ui.c, rect, State::NORMAL);
+    let lines = lines(text);
+    let total = lines.len() + 1;
+    let visible = visible_lines(rect);
+    let first = ui.st.text_scroll.min(total.saturating_sub(visible));
+    let scrollbar = total > visible;
+    let width = rect.w - if scrollbar { 14.0 } else { 4.0 };
+    let lh = ui.c.line_height(HINT);
+    for index in first..(first + visible).min(total) {
+        let r = Rect::new(rect.x + 2.0, rect.y + 2.0 + (index - first) as f32 * LINE_HEIGHT, width, LINE_HEIGHT);
+        let target = Target::TextLine(id.into(), index);
+        let st = ui.state(r, &target);
+        if st.hover {
+            ui.c.fill_rrect(r, 2.0, plug::BG);
+        }
+        let (line, ink) = match lines.get(index) {
+            Some(line) => (fitted(ui.c, HINT, line, width - 12.0), brand::TEXT),
+            None => ("Add line".into(), if st.hover { brand::MAIN } else { plug::DIM }),
+        };
+        ui.c.text_clip(HINT, r.x + 6.0, (r.cy() - lh / 2.0).round(), width - 12.0, ink, &line);
+        ui.hit(r, target);
+    }
+    if scrollbar {
+        let track = Rect::new(rect.right() - 12.0, rect.y + 2.0, 9.0, LINE_HEIGHT * visible as f32);
+        let target = Target::TextScroll(id.into());
+        let st = ui.state(track, &target);
+        lemon::scrollbar(ui.c, ui.t, track, true, first as f32, visible as f32, total as f32, st);
+        ui.hit(track, target);
+    }
 }
 
 /// `s` as it fits in `max_w` px of `f`: when it is wider, cut after a whole character and ended with "…" (never cut

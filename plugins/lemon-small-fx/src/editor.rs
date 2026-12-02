@@ -109,6 +109,7 @@ impl Editor for FxEditor {
 type TextShow = fn(&[u8]) -> (String, String);
 /// A text field's writer: the saved state with a typed text.
 type TextEdit = fn(&[u8], &str) -> Vec<u8>;
+type LinesShow = fn(&[u8]) -> String;
 
 // ---------------------------------------------------------------------------------------------------------------
 // Laws (spec §4, as Lemon Delay's)
@@ -129,6 +130,7 @@ pub enum Cmd {
     CopyValue(String),
     PasteValue(String),
     TypeIn(String),
+    DeleteLine(String, usize),
     Automate(String),
     About,
 }
@@ -136,6 +138,7 @@ pub enum Cmd {
 #[derive(Clone, Debug, PartialEq)]
 pub enum MenuReq {
     Param(String),
+    TextLine(String, usize),
     About,
 }
 
@@ -234,6 +237,8 @@ impl Logic {
                 }
                 None => String::new(),
             },
+            Some(Target::TextLine(..)) => "Click to edit a comment line".into(),
+            Some(Target::TextScroll(_)) => "Scroll comments".into(),
             Some(t) => view::hint(self.spec, t, &self.vals),
             None => String::new(),
         }
@@ -245,6 +250,43 @@ impl Logic {
             crate::Control::Text { id: i, show, edit, .. } if i == id => Some((show, edit)),
             _ => None,
         })
+    }
+
+    fn line_control(&self, id: &str) -> Option<(LinesShow, TextEdit, usize)> {
+        self.spec.controls.iter().find_map(|c| match *c {
+            crate::Control::TextLines { id: i, rect, show, edit } if i == id => Some((show, edit, view::visible_lines(rect))),
+            _ => None,
+        })
+    }
+
+    fn line_field<'a>(&self, field: &'a str) -> Option<(&'a str, usize)> {
+        let (id, index) = field.rsplit_once('/')?;
+        self.line_control(id)?;
+        Some((id, index.parse().ok()?))
+    }
+
+    fn last_scroll(&self, id: &str) -> usize {
+        self.line_control(id).map_or(0, |(show, _, rows)| {
+            (view::lines(&show(&self.params.raw_copy())).len() + 1).saturating_sub(rows)
+        })
+    }
+
+    fn edit_line(&mut self, id: &str, index: usize, replacement: Option<&str>) {
+        let Some((show, edit, _)) = self.line_control(id) else { return };
+        let raw = self.params.raw_copy();
+        let text = show(&raw);
+        let mut lines = view::lines(&text);
+        match replacement {
+            Some(value) if index == lines.len() => lines.push(value),
+            Some(value) if index < lines.len() => lines[index] = value,
+            None if index < lines.len() => { lines.remove(index); }
+            _ => return,
+        }
+        let edited = edit(&raw, &lines.join("\n"));
+        if edited != raw {
+            self.raw().set_raw(edited);
+            self.view.text_scroll = self.view.text_scroll.min(self.last_scroll(id));
+        }
     }
 
     fn range(&self, id: &str) -> (i32, i32) {
@@ -280,7 +322,7 @@ impl Logic {
 
     pub fn down(&mut self, x: f32, y: f32, btn: Btn, m: Mods, _dbl: bool) -> Vec<Act> {
         self.view.mouse = Some((x, y));
-        let Some((t, _)) = self.hit(x, y) else { return vec![] };
+        let Some((t, rect)) = self.hit(x, y) else { return vec![] };
         let id = t.id().to_string();
         let mut acts = vec![Act::Repaint];
         match (&t, btn) {
@@ -289,6 +331,13 @@ impl Logic {
             // A text field types its text in (it has no value to reset or automate).
             (Target::Text(_), Btn::Left | Btn::Right) => acts.push(Act::TypeIn(id, x, y)),
             (Target::Text(_), _) => {}
+            (Target::TextLine(_, index), Btn::Left) => acts.push(Act::TypeIn(format!("{id}/{index}"), x, y)),
+            (Target::TextLine(_, index), Btn::Right) => acts.push(Act::Menu(MenuReq::TextLine(id, *index), x, y)),
+            (Target::TextScroll(_), Btn::Left) => {
+                let pos = ((y - rect.y) / rect.h).clamp(0.0, 1.0);
+                self.view.text_scroll = (pos * self.last_scroll(&id) as f32).round() as usize;
+            }
+            (Target::TextLine(..) | Target::TextScroll(_), _) => {}
             (_, Btn::Left) if m.alt => self.reset(&id),
             (_, Btn::Middle) => self.reset(&id),
             (_, Btn::Right) => acts.push(Act::Menu(MenuReq::Param(id), x, y)),
@@ -342,6 +391,11 @@ impl Logic {
     /// Wheel: one step per notch (1/128 of the range for the settings with many steps).
     pub fn wheel(&mut self, x: f32, y: f32, notches: f32, m: Mods) -> Vec<Act> {
         let Some((t, _)) = self.hit(x, y).filter(|(t, _)| !matches!(t, Target::Logo | Target::Text(_))) else { return vec![] };
+        if let Target::TextLine(id, _) | Target::TextScroll(id) = &t {
+            let end = self.last_scroll(id);
+            self.view.text_scroll = self.view.text_scroll.min(end).saturating_add_signed(-notches.signum() as isize).min(end);
+            return vec![Act::Repaint];
+        }
         let id = t.id().to_string();
         let (lo, hi) = self.range(&id);
         let steps = (hi - lo) as f32;
@@ -373,6 +427,16 @@ impl Logic {
                 m.add(MenuItem::item(&format!("About {}...", self.spec.name)), Cmd::About);
                 m
             }
+            MenuReq::TextLine(id, index) => {
+                let mut m = MenuDef::new(MenuStyle::Context);
+                let exists = self.line_control(id).is_some_and(|(show, _, _)| *index < view::lines(&show(&self.params.raw_copy())).len());
+                let title = if exists { "Edit line..." } else { "Add line..." };
+                m.add(MenuItem::item(title), Cmd::TypeIn(format!("{id}/{index}")));
+                if exists {
+                    m.add(MenuItem::item("Delete line"), Cmd::DeleteLine(id.clone(), *index));
+                }
+                m
+            }
             MenuReq::About => {
                 let mut m = MenuDef::new(MenuStyle::Context);
                 m.head(self.spec.name, Cmd::None);
@@ -394,6 +458,7 @@ impl Logic {
                 }
             }
             Cmd::TypeIn(id) => return vec![Act::TypeIn(id, x, y)],
+            Cmd::DeleteLine(id, index) => self.edit_line(&id, index, None),
             Cmd::Automate(id) => return self.spec.index(&id).map(Act::Automate).into_iter().collect(),
             Cmd::About => return vec![Act::Menu(MenuReq::About, x, y)],
         }
@@ -402,6 +467,11 @@ impl Logic {
 
     /// The value text a type-in box starts with.
     pub fn value_text(&self, id: &str) -> String {
+        if let Some((control, index)) = self.line_field(id)
+            && let Some((show, _, _)) = self.line_control(control)
+        {
+            return view::lines(&show(&self.params.raw_copy())).get(index).copied().unwrap_or("").to_string();
+        }
         match self.text_control(id) {
             Some((show, _)) => show(&self.params.raw_copy()).0,
             None => self.vals.text(id),
@@ -419,6 +489,10 @@ impl Logic {
     /// Applies a typed value (a text field's text goes into the saved state). Where several values show the text of
     /// the one picked, the current value stays if it is one of them, else the default if it is.
     pub fn typed(&mut self, id: &str, text: &str) {
+        if let Some((control, index)) = self.line_field(id) {
+            self.edit_line(control, index, Some(text));
+            return;
+        }
         if let Some((_, edit)) = self.text_control(id) {
             let raw = edit(&self.params.raw_copy(), text);
             self.raw().set_raw(raw);
@@ -439,7 +513,7 @@ impl Logic {
     /// Paints the editor; `hint` is drawn when the host does not show it.
     pub fn paint(&mut self, c: &mut os_ui::Canvas, palette: &os_theme::Palette) {
         let hint = if self.hosted { String::new() } else { self.hint.clone() };
-        if self.spec.controls.iter().any(|c| matches!(c, crate::Control::Text { .. })) {
+        if self.spec.controls.iter().any(|c| matches!(c, crate::Control::Text { .. } | crate::Control::TextLines { .. })) {
             self.view.raw = self.params.raw_copy();
         }
         // The display pictures the settings as they play, stored values outside the ranges included (spec §2 Display).
@@ -1184,6 +1258,41 @@ mod tests {
         assert_eq!(l.view.raw, l.params.raw_copy());
         l.typed("formula", "a*");
         assert_eq!(l.hint, "Formula: Syntax error: function or operand has too few arguments");
+    }
+
+    #[test]
+    fn formula_comments_scroll_and_edit_one_line_at_a_time() {
+        use os_engine::effects::formula_ctrl::Settings;
+
+        let mut l = logic(formula_controller::SPEC);
+        let mut st = Settings { formula: "a+b".into(), ..Settings::default() };
+        let rtf = "{\\rtf1First\\par Second\\par Third\\par Fourth\\par Fifth}";
+        st.set_comments(rtf);
+        let raw = st.to_state();
+        l.params.set_raw(raw.clone());
+        paint(&mut l);
+        let id = "comments".to_string();
+        let first = Target::TextLine(id.clone(), 0);
+        let (x, y) = centre(&l, &first);
+        assert_eq!(l.down(x, y, Btn::Left, Mods::default(), false).last(), Some(&Act::TypeIn("comments/0".into(), x, y)));
+        assert_eq!(l.value_text("comments/0"), "First");
+        l.entered("comments/0", "First", "First");
+        assert_eq!(l.params.raw_copy(), raw);
+        assert!(!l.take_edit());
+
+        l.wheel(x, y, -1.0, Mods::default());
+        paint(&mut l);
+        assert!(!l.hits.iter().any(|hit| hit.t == first));
+        assert!(l.hits.iter().any(|hit| hit.t == Target::TextLine(id.clone(), 4)));
+        l.entered("comments/4", "Fifth", "Fifth line");
+        let req = MenuReq::TextLine(id.clone(), 1);
+        let cmd = l.menu(&req).find("Delete line").unwrap();
+        l.pick(&req, cmd, x, y);
+        l.typed("comments/4", "Added");
+        let saved = Settings::from_state(&l.params.raw_copy()).unwrap();
+        assert_eq!(saved.comments(), "First\rThird\rFourth\rFifth line\rAdded");
+        assert_eq!(saved.formula, "a+b");
+        assert!(l.take_edit());
     }
 
     /// The editor painted at `scale`: its pixels (`0xRRGGBB`) and their row length.

@@ -1,5 +1,6 @@
 // Copyright (C) 2026 ItsAlphaNeon
 // Copyright (C) 2026 thacer13
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -955,4 +956,83 @@ mod portable {
             }
         }
     }
+}
+
+/// A preset's plain text: RTF (`{\rtf1 ...}`) without its control words and its font, colour and style tables,
+/// `\par` and `\line` as line breaks, `\'hh` as Windows-1252 (Latin-1 here); other text unchanged.
+pub fn plain_rtf(s: &str) -> String {
+    if !s.starts_with("{\\rtf") {
+        return s.to_string();
+    }
+    const SKIP: [&str; 6] = ["fonttbl", "colortbl", "stylesheet", "info", "pict", "generator"];
+    let ch: Vec<char> = s.chars().collect();
+    let mut out = String::new();
+    // Per group: whether its text is skipped.
+    let mut stack = vec![false];
+    let mut i = 0;
+    while i < ch.len() {
+        let skip = *stack.last().unwrap_or(&false);
+        match ch[i] {
+            '{' => {
+                stack.push(skip);
+                i += 1;
+            }
+            '}' => {
+                stack.pop();
+                i += 1;
+            }
+            '\\' if i + 1 < ch.len() => {
+                let n = ch[i + 1];
+                if n == '\\' || n == '{' || n == '}' {
+                    if !skip {
+                        out.push(n);
+                    }
+                    i += 2;
+                } else if n == '\'' {
+                    let hex: String = ch.iter().skip(i + 2).take(2).collect();
+                    if let (false, Ok(v)) = (skip, u8::from_str_radix(&hex, 16)) {
+                        out.push(v as char);
+                    }
+                    i += 4;
+                } else if n == '*' {
+                    if let Some(top) = stack.last_mut() {
+                        *top = true;
+                    }
+                    i += 2;
+                } else if n.is_ascii_alphabetic() {
+                    let mut j = i + 1;
+                    while j < ch.len() && ch[j].is_ascii_alphabetic() {
+                        j += 1;
+                    }
+                    let word: String = ch[i + 1..j].iter().collect();
+                    while j < ch.len() && (ch[j] == '-' || ch[j].is_ascii_digit()) {
+                        j += 1;
+                    }
+                    if j < ch.len() && ch[j] == ' ' {
+                        j += 1;
+                    }
+                    if SKIP.contains(&word.as_str()) {
+                        if let Some(top) = stack.last_mut() {
+                            *top = true;
+                        }
+                    } else if !skip && (word == "par" || word == "line") {
+                        out.push('\n');
+                    } else if !skip && word == "tab" {
+                        out.push(' ');
+                    }
+                    i = j;
+                } else {
+                    i += 2;
+                }
+            }
+            '\r' | '\n' => i += 1,
+            c => {
+                if !skip {
+                    out.push(c);
+                }
+                i += 1;
+            }
+        }
+    }
+    out
 }

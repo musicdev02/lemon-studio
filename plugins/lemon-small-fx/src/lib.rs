@@ -86,6 +86,8 @@ pub enum Control {
     /// `x0..x1`, `y0..y1` showing the text, a status line under it. `show` reads the text and the status from the saved
     /// state, `edit` gives the saved state with a typed text. A click opens the type-in box on it.
     Text { id: &'static str, x0: f32, y0: f32, x1: f32, y1: f32, show: fn(&[u8]) -> (String, String), edit: fn(&[u8], &str) -> Vec<u8> },
+    /// A scrollable field for stored text with line editing. Its reader returns newline-separated plain text.
+    TextLines { id: &'static str, rect: Rect, show: fn(&[u8]) -> String, edit: fn(&[u8], &str) -> Vec<u8> },
 }
 
 impl Control {
@@ -96,7 +98,8 @@ impl Control {
             | Control::Fader { id, .. }
             | Control::Shape { id, .. }
             | Control::Tile { id, .. }
-            | Control::Text { id, .. } => id,
+            | Control::Text { id, .. }
+            | Control::TextLines { id, .. } => id,
         }
     }
 }
