@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -17,8 +18,8 @@ static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
 pub fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let target = if path.is_symlink() { std::fs::canonicalize(path)? } else { path.to_path_buf() };
     let tmp = beside(&target);
+    let mut f = std::fs::File::create_new(&tmp)?;
     let written = (|| {
-        let mut f = std::fs::File::create(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);

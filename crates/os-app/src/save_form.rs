@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -207,7 +208,11 @@ impl SaveForm {
             return Some("Choose a folder for the project (the folder button).".into());
         }
         let file = self.file();
-        file.exists().then(|| format!("{} already exists.", file.display()))
+        match std::fs::symlink_metadata(&file) {
+            Ok(_) => Some(format!("{} already exists.", file.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => Some(format!("{} could not be checked: {e}", file.display())),
+        }
     }
 
     /// Combo `k`'s list: its entries and the chosen one.
@@ -554,6 +559,35 @@ mod tests {
         assert_eq!(app.state.session.path, Some(root.join("Song.lemon")), "into the root");
         let info = &app.state.session.project.info;
         assert_eq!((info.title.as_deref(), info.author.as_deref(), info.url.as_deref(), info.genre.as_deref()), (Some("My song"), Some("Me"), None, Some("Lo-fi")));
+        done(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_form_refuses_a_dangling_destination_link_before_copying_media() {
+        let dir = scratch("dangling");
+        let folder = dir.join("Projects/Song");
+        std::fs::create_dir_all(&folder).unwrap();
+        let target = folder.join("Song.lemon");
+        let absent = folder.join("absent.lemon");
+        std::os::unix::fs::symlink(&absent, &target).unwrap();
+        let mut app = App::new(None);
+        let source = dir.join("Take.wav");
+        std::fs::write(&source, [1, 2, 3]).unwrap();
+        app.state.session.project.get_mut().channels[0].sample_path = Some(source.to_string_lossy().into_owned());
+        let before = app.state.session.project.clone();
+        app.open_save_form(None);
+        type_text(&mut app, "Song");
+        click(&mut app, FHit::Check(1));
+        click(&mut app, FHit::Main);
+        assert!(app.top_message().is_some_and(|m| m.1.contains("already exists")));
+        assert_eq!(app.state.session.project, before);
+        assert!(app.state.session.path.is_none());
+        assert!(!folder.join(df::SAMPLES_DIR).exists());
+        assert_eq!(std::fs::read(&source).unwrap(), [1, 2, 3]);
+        assert_eq!(std::fs::read_link(&target).unwrap(), absent);
+        app.dialog_click(DHit::Button(0));
+        assert_eq!(form(&app).unwrap().name.text, "Song");
         done(&dir);
     }
 

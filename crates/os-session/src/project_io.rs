@@ -271,6 +271,7 @@ pub fn host_tick(ses: &mut Session) {
 /// interface's choices is what a new interface starts with (`lemon_state::Looks::none`), and the time spent is the
 /// project's. On success the project counts as saved. Returns the size written, or why not, and what was said.
 pub fn save(ses: &mut Session, target: &Path) -> (Result<u64, String>, String) {
+    let kept = Kept::of(ses);
     store_samplers(ses);
     let before = ses.project.clone();
     let looks = crate::lemon_state::Looks::none();
@@ -278,6 +279,8 @@ pub fn save(ses: &mut Session, target: &Path) -> (Result<u64, String>, String) {
     let (result, message) = write_in(ses, target, before, extra, &mut |_| {});
     if result.is_ok() {
         mark_saved(ses, &looks);
+    } else {
+        kept.put(ses);
     }
     (result, message)
 }
@@ -322,8 +325,8 @@ pub fn last_scan() -> crate::plugins::Plugins {
     p
 }
 
-/// What a copy of the project (`App::save_copy`, a backup) leaves as it was: the project, its file and name, its saved
-/// point and its unsaved plugin edits.
+/// What a failed save or a copy leaves as it was: the live model, file association, saved point and pending playback
+/// synchronization.
 pub struct Kept {
     project: os_model::Project,
     written: Option<&'static std::panic::Location<'static>>,
@@ -331,6 +334,7 @@ pub struct Kept {
     file: Option<os_flp::FlpFile>,
     saved: (os_model::Project, f64, Vec<u8>),
     plugin_edited: bool,
+    dirty: bool,
 }
 
 impl Kept {
@@ -342,12 +346,14 @@ impl Kept {
             file: ses.file.clone(),
             saved: ses.saved.clone(),
             plugin_edited: ses.plugin_edited,
+            dirty: ses.dirty,
         }
     }
 
     pub fn put(self, ses: &mut Session) {
         (ses.path, ses.file, ses.saved, ses.plugin_edited) = (self.path, self.file, self.saved, self.plugin_edited);
         ses.project = crate::locked::Locked::restored(self.project, self.written);
+        ses.dirty = self.dirty;
     }
 }
 
@@ -398,6 +404,39 @@ pub fn settle_origins(p: &mut Project) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_headless_save_restores_the_model_and_dirty_flag() {
+        let dir = std::env::temp_dir().join(format!("lemon-headless-save-recovery-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = crate::settings_file::SettingsStore::memory();
+        let mut ses = Session::new(crate::projects::default_project(&st), crate::transport::Transport::new(None), st);
+        let target = dir.join("Saved.lemon");
+        assert!(save(&mut ses, &target).0.is_ok());
+        let bytes = std::fs::read(&target).unwrap();
+        let original = ses.file.clone();
+        ses.project.get_mut().song_mode = None;
+        ses.project.get_mut().info.title = Some("Still edited".into());
+        ses.dirty = false;
+        let before = ses.project.clone();
+        let written = ses.project.written_at();
+        let saved = ses.saved.clone();
+        let conflict = dir.join("Conflict.lemon");
+        std::fs::create_dir(&conflict).unwrap();
+        assert!(save(&mut ses, &conflict).0.is_err());
+        assert_eq!((ses.path.as_ref(), &ses.file, &ses.saved), (Some(&target), &original, &saved));
+        assert_eq!(ses.project, before);
+        assert_eq!(ses.project.written_at(), written);
+        assert!(!ses.dirty);
+        assert!(unsaved(&ses, &crate::lemon_state::Looks::none()));
+        assert_eq!(std::fs::read(&target).unwrap(), bytes);
+        assert!(save(&mut ses, &target).0.is_ok());
+        assert!(!unsaved(&ses, &crate::lemon_state::Looks::none()));
+        let (_, reopened, _) = read(&target).unwrap();
+        assert_eq!(reopened.info.title.as_deref(), Some("Still edited"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     use os_flp::{Chunk, ChunkBody, Event, Tag, Value, lemon};
 
     #[cfg(feature = "stock-formula-controller")]

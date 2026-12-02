@@ -1902,9 +1902,9 @@ impl App {
     /// saved over: spec flp/lemon-format.md "Opening and saving"); then `next`, once it is saved.
     fn save_then(&mut self, next: Option<crate::dialog::Next>) {
         let Some(path) = self.state.session.path.clone().filter(|p| !crate::project_files::is_flp(p)) else { return self.save_dialog(next) };
-        self.save_to(path);
+        let saved = self.save_to_result(path);
         if let Some(n) = next {
-            self.go_on_if_saved(n);
+            self.go_on_if_saved(n, saved);
         }
     }
 
@@ -1930,8 +1930,8 @@ impl App {
         self.file_dialog(dlg);
     }
 
-    fn go_on_if_saved(&mut self, n: crate::dialog::Next) {
-        if self.unsaved() { self.held_back(n) } else { self.go_on(n) }
+    fn go_on_if_saved(&mut self, n: crate::dialog::Next, saved: bool) {
+        if saved && !self.unsaved() { self.go_on(n) } else { self.held_back(n) }
     }
 
     /// The Export form's job starts (spec: audio/export.md §4): what plays (`song`, else the current pattern) renders on
@@ -1993,9 +1993,15 @@ impl App {
 
     /// Saves the project to `target`; a file over the Project data size warning is said (`App::size_notice`).
     pub fn save_to(&mut self, target: PathBuf) {
+        self.save_to_result(target);
+    }
+
+    fn save_to_result(&mut self, target: PathBuf) -> bool {
         if let Some(bytes) = self.write_project(target, &mut |_| {}) {
             self.size_notice(bytes);
+            return true;
         }
+        false
     }
 
     /// Writes the project to `target`: the size of the file written, None when the save failed. `edit` changes what is
@@ -2018,7 +2024,7 @@ impl App {
         if let Some(pattern) = &mut preview {
             s.session.project.write_if(|p| { pattern.swap(p); false });
         }
-        let kept = copy.then(|| crate::project_io::Kept::of(&self.state.session));
+        let kept = crate::project_io::Kept::of(&s.session);
         // A file saved over is kept as an "overwritten on" backup (spec: ui/settings-choices.md "Backup files").
         crate::backup::keep_overwritten(target, crate::data_folder::backup_folder(&self.state.session, Some(target)));
         crate::project_io::store_samplers(&mut self.state.session);
@@ -2041,9 +2047,9 @@ impl App {
             edit(p);
         };
         let out = crate::project_io::write_in(&mut s.session, target, before, extra, &mut stamp);
-        if let Some(k) = kept {
-            k.put(&mut s.session);
-        } else if out.0.is_ok() {
+        if copy || out.0.is_err() {
+            kept.put(&mut s.session);
+        } else {
             self.mark_saved();
         }
         if let Some(pattern) = &mut preview {
@@ -2179,9 +2185,9 @@ impl App {
             },
             Then::SaveProject(next) => match (file, next) {
                 (Some(p), next) => {
-                    self.save_to(p);
+                    let saved = self.save_to_result(p);
                     if let Some(n) = next {
-                        self.go_on_if_saved(n);
+                        self.go_on_if_saved(n, saved);
                     }
                 }
                 (None, Some(n)) => self.held_back(n),
@@ -17825,6 +17831,83 @@ mod tests {
         assert!(!app.hits.iter().any(|h| h.action == Action::BrowserWave));
         crate::time::set_clock(false);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_save_as_and_serialization_preserve_the_session_and_allow_retry() {
+        use crate::dialog::{Next, Reply, Then};
+        use os_flp::ChunkBody;
+
+        let dir = std::env::temp_dir().join(format!("lemon-save-recovery-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let original = dir.join("Original.lemon");
+        let media = dir.join("Take.wav");
+        let sample = crate::missing_ui::tests::wav(441);
+        std::fs::write(&media, &sample).unwrap();
+        let conflict = dir.join("Conflict.lemon");
+        std::fs::create_dir(&conflict).unwrap();
+        let marker = conflict.join("Keep.wav");
+        std::fs::write(&marker, b"unrelated media").unwrap();
+
+        let mut app = App::new(None);
+        crate::control::command::Command::AddAudioClip {
+            path: media.to_string_lossy().into_owned(), track: 1, position: 0, mixer: None,
+        }.apply(&mut app.state.session).unwrap();
+        app.save_to(original.clone());
+        let previous = std::fs::read(&original).unwrap();
+        let valid = app.state.session.file.clone().unwrap();
+        assert!(!app.unsaved());
+
+        // A clean project can still fail to save to a new destination. Its pending Close must stay pending.
+        app.dialog_done(Then::SaveProject(Some(Next::Close)), Reply::File(Some(conflict.clone())));
+        assert!(!app.want_exit && !app.unsaved());
+        assert_eq!(std::fs::read(&marker).unwrap(), b"unrelated media");
+        assert_eq!(app.state.session.path.as_deref(), Some(original.as_path()));
+        assert!(app.state.message.as_deref().is_some_and(|m| m.starts_with("Save failed:")));
+
+        app.state.session.project.get_mut().info.title = Some("Unsaved title".into());
+        app.state.playlist_scroll.0 = 123.0;
+        app.state.session.dirty = false;
+        let edited = app.state.session.project.clone();
+        let written = app.state.session.project.written_at();
+        let saved = app.state.session.saved.clone();
+        let assert_unchanged = |app: &App| {
+            assert!(app.unsaved() && !app.state.session.dirty);
+            assert!(app.state.message.as_deref().is_some_and(|m| m.starts_with("Save failed:")));
+            assert_eq!(app.state.session.path.as_deref(), Some(original.as_path()));
+            assert_eq!(app.state.session.project, edited);
+            assert_eq!(app.state.session.project.written_at(), written);
+            assert_eq!(app.state.session.saved, saved);
+            assert_eq!(std::fs::read(&original).unwrap(), previous);
+            assert_eq!(std::fs::read(&media).unwrap(), sample);
+            assert_eq!(std::fs::read(&marker).unwrap(), b"unrelated media");
+            assert!(!std::fs::read_dir(&dir).unwrap().flatten().any(|e| e.path().extension().is_some_and(|s| s == "tmp")));
+        };
+        app.dialog_done(Then::SaveProject(None), Reply::File(Some(conflict)));
+        assert_unchanged(&app);
+        assert_eq!(app.state.session.file.as_ref(), Some(&valid));
+
+        // A malformed in-memory file layout fails before it can replace the existing native project.
+        let mut broken = valid.clone();
+        let extra_header = broken.chunks.iter().find(|c| matches!(c.body, ChunkBody::Header(_))).unwrap().clone();
+        broken.chunks.push(extra_header);
+        app.state.session.file = Some(broken.clone());
+        app.act(Action::MenuItem(0, crate::views::menus::FILE_SAVE));
+        assert_unchanged(&app);
+        assert_eq!(app.state.session.file.as_ref(), Some(&broken));
+
+        app.state.session.file = Some(valid);
+        let recovered = dir.join("Recovered.lemon");
+        app.dialog_done(Then::SaveProject(None), Reply::File(Some(recovered.clone())));
+        assert!(!app.unsaved());
+        assert_eq!(app.state.session.path.as_deref(), Some(recovered.as_path()));
+        let reopened = os_flp::project::load(&os_flp::FlpFile::parse(&std::fs::read(recovered).unwrap()).unwrap()).unwrap();
+        assert_eq!(reopened.info.title.as_deref(), Some("Unsaved title"));
+        assert_eq!(reopened.channels.last().and_then(|c| c.sample_path.as_deref()), media.to_str());
+        assert_eq!(std::fs::read(&original).unwrap(), previous);
+        assert_eq!(std::fs::read(&media).unwrap(), sample);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A hovered row whose label does not fit scrolls it (spec: ui/browser.md §9): still at first, then moving while the
