@@ -28,7 +28,10 @@ use clap_sys::events::{
     CLAP_TRANSPORT_HAS_TEMPO, CLAP_TRANSPORT_HAS_TIME_SIGNATURE, CLAP_TRANSPORT_IS_LOOP_ACTIVE, CLAP_TRANSPORT_IS_PLAYING,
 };
 use clap_sys::fixedpoint::{CLAP_BEATTIME_FACTOR, CLAP_SECTIME_FACTOR};
-use clap_sys::ext::audio_ports::{clap_audio_port_info, clap_plugin_audio_ports, CLAP_AUDIO_PORT_IS_MAIN, CLAP_EXT_AUDIO_PORTS};
+use clap_sys::ext::audio_ports::{
+    clap_audio_port_info, clap_host_audio_ports, clap_plugin_audio_ports, CLAP_AUDIO_PORT_IS_MAIN, CLAP_AUDIO_PORTS_RESCAN_CHANNEL_COUNT,
+    CLAP_AUDIO_PORTS_RESCAN_FLAGS, CLAP_AUDIO_PORTS_RESCAN_LIST, CLAP_EXT_AUDIO_PORTS,
+};
 use clap_sys::ext::gui::{clap_host_gui, clap_plugin_gui, clap_window, clap_window_handle, CLAP_EXT_GUI, CLAP_WINDOW_API_COCOA, CLAP_WINDOW_API_WIN32, CLAP_WINDOW_API_X11};
 use clap_sys::ext::latency::{clap_host_latency, clap_plugin_latency, CLAP_EXT_LATENCY};
 use clap_sys::ext::note_ports::{clap_note_port_info, clap_plugin_note_ports, CLAP_EXT_NOTE_PORTS, CLAP_NOTE_DIALECT_CLAP};
@@ -278,6 +281,8 @@ struct HostData {
     attention: Arc<os_host::Attention>,
     callback: AtomicBool,
     restart: AtomicBool,
+    /// Structural audio port changes to read while the instance is inactive.
+    audio_ports_changed: AtomicBool,
     /// The plugin asked for a parameter flush (`clap_host_params.request_flush`): an edit from its editor waits in its
     /// output queue and only takes effect when the host flushes (or processes). The host's waker
     /// (`os_host::set_waker`) makes `idle` run at once instead of on the next timer tick.
@@ -319,6 +324,9 @@ unsafe extern "C" fn host_get_extension(_host: *const clap_host, id: *const c_ch
     let id = unsafe { CStr::from_ptr(id) };
     if id == CLAP_EXT_PARAMS {
         return &HOST_PARAMS as *const clap_host_params as *const c_void;
+    }
+    if id == CLAP_EXT_AUDIO_PORTS {
+        return (&raw const HOST_AUDIO_PORTS).cast();
     }
     if id == CLAP_EXT_GUI {
         return &HOST_GUI as *const clap_host_gui as *const c_void;
@@ -510,6 +518,24 @@ unsafe extern "C" fn host_gui_show_hide(_host: *const clap_host) -> bool {
 unsafe extern "C" fn host_gui_closed(_host: *const clap_host, _was_destroyed: bool) {}
 static HOST_PARAMS: clap_host_params =
     clap_host_params { rescan: Some(host_params_rescan), clear: Some(host_params_clear), request_flush: Some(host_params_request_flush) };
+const PORT_LAYOUT_RESCAN: u32 = CLAP_AUDIO_PORTS_RESCAN_FLAGS | CLAP_AUDIO_PORTS_RESCAN_CHANNEL_COUNT | CLAP_AUDIO_PORTS_RESCAN_LIST;
+static HOST_AUDIO_PORTS: clap_host_audio_ports = clap_host_audio_ports {
+    is_rescan_flag_supported: Some(host_audio_ports_supports),
+    rescan: Some(host_audio_ports_rescan),
+};
+
+unsafe extern "C" fn host_audio_ports_supports(_: *const clap_host, flags: u32) -> bool {
+    flags != 0 && flags & !PORT_LAYOUT_RESCAN == 0
+}
+
+unsafe extern "C" fn host_audio_ports_rescan(host: *const clap_host, flags: u32) {
+    let Some(d) = (unsafe { host_data(host) }) else { return };
+    if flags & PORT_LAYOUT_RESCAN != 0 {
+        d.audio_ports_changed.store(true, Ordering::Release);
+        unsafe { attend(host) };
+    }
+}
+
 /// The plugin's voice count changed (a patch with another polyphony): the voice list's limit is read again on the UI
 /// tick (spec: audio/voices.md §2.7).
 static HOST_VOICE_INFO: clap_host_voice_info = clap_host_voice_info { changed: Some(host_voice_info_changed) };
@@ -979,6 +1005,7 @@ impl Plugin {
             attention: Arc::default(),
             callback: AtomicBool::new(false),
             restart: AtomicBool::new(false),
+            audio_ports_changed: AtomicBool::new(false),
             flush: AtomicBool::new(false),
             rescan: AtomicU32::new(0),
             automate: Mutex::new(Vec::new()),
@@ -1196,6 +1223,7 @@ impl Plugin {
     /// A CLAP main input is explicitly flagged at index 0. When no input is flagged, every input is auxiliary.
     /// Without the audio-ports extension the plugin is taken as stereo in and out.
     fn read_ports(&mut self) {
+        self.host_data.audio_ports_changed.store(false, Ordering::Relaxed);
         let ports = |is_input: bool| -> Option<Vec<(usize, Option<String>, bool)>> {
             let ports = unsafe { self.audio_ports.as_ref() }?;
             let count = unsafe { ports.count.map_or(0, |c| c(self.plugin, is_input)) }.min(MAX_PORTS);
@@ -1533,6 +1561,10 @@ impl Plugin {
             let r = self.rate;
             self.deactivate();
             self.activate(r);
+        }
+        // Active layouts stay valid until deactivation. Activation already scans after the plugin has changed them.
+        if self.rate == 0 && self.host_data.audio_ports_changed.load(Ordering::Acquire) {
+            self.read_ports();
         }
     }
 
@@ -3206,6 +3238,59 @@ mod tests {
         r.fill(0.0);
         effect.process_fx_keyed(48_000, &mut l, &mut r, (&key_l, &key_r));
         assert_eq!((l, r), (key_l, key_r));
+    }
+
+    fn dynamic_ports_effect() -> os_host::SharedPlugin {
+        use os_host::Library as _;
+        let lib = match std::env::var_os("OS_CLAP_DYNAMIC_PORTS_FIXTURE") {
+            Some(path) => Library::load(Path::new(&path)),
+            None => {
+                let entry = (&multi_mock::ENTRY as *const clap_plugin_entry).cast();
+                unsafe { Library::from_entry(entry, Path::new("Dynamic Layout Test.clap")) }
+            }
+        }.unwrap();
+        lib.create(multi_mock::LAYOUT_ID.to_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn dynamic_clap_audio_port_rescan_restores_wet_and_auxiliary_audio() {
+        let effect = dynamic_ports_effect();
+        let mut effect = effect.lock().unwrap();
+        assert!(effect.activate(48_000));
+        assert_eq!(effect.extra_outputs_fx(), 0);
+        let (mut l, mut r) = ([0.25; 64], [-0.125; 64]);
+        let mut aux = [9.0; 128];
+        assert!(effect.process_fx_buses(48_000, &mut l, &mut r, &[], &mut aux));
+        assert_eq!((l, r, aux), ([0.5; 64], [-0.25; 64], [0.0; 128]));
+
+        // The processor can keep using the old ports until its requested restart.
+        assert!(effect.set_param(multi_mock::GAIN, 0.25));
+        l.fill(0.25);
+        r.fill(-0.125);
+        assert!(effect.process_fx_buses(48_000, &mut l, &mut r, &[], &mut aux));
+        assert_eq!((l, r, aux), ([0.125; 64], [-0.0625; 64], [0.0; 128]));
+        assert_eq!(effect.extra_outputs_fx(), 0);
+
+        effect.param_fx(0, 0, 0.125);
+        effect.idle();
+        let output_names = effect.extra_output_names();
+        l.fill(0.25);
+        r.fill(-0.125);
+        assert!(effect.process_fx_buses(48_000, &mut l, &mut r, &[], &mut aux));
+        eprintln!("CLAP ports after requested restart {output_names:?}, main {:?}, aux {:?}", (l[0], r[0]), (aux[0], aux[64]));
+        assert_eq!(output_names, ["Snare"]);
+        assert_eq!((l, r), ([0.0625; 64], [-0.03125; 64]));
+        assert_eq!((&aux[..64], &aux[64..]), (&[0.5; 64][..], &[-0.5; 64][..]));
+    }
+
+    #[test]
+    fn dynamic_clap_audio_port_rescan_updates_an_inactive_instance() {
+        let effect = dynamic_ports_effect();
+        let mut effect = effect.lock().unwrap();
+        assert_eq!(effect.extra_outputs_fx(), 0);
+        assert!(effect.set_param(multi_mock::GAIN, 0.25));
+        effect.idle();
+        assert_eq!(effect.extra_output_names(), ["Snare"]);
     }
 
     #[test]
