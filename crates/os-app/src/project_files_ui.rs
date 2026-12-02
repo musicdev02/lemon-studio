@@ -84,7 +84,7 @@ impl App {
     /// over the project file); the project counts as changed. It is not a recent or last used project.
     pub fn revert_from(&mut self, b: PathBuf) {
         let Some(own) = self.state.session.path.clone() else { return };
-        if !self.open_project_file(&b, Some(own)) {
+        if !self.open_project_file(&b, crate::app::ProjectOrigin::Backup(Some(own))) {
             return;
         }
         // The project file still holds the last save: unsaved until saved again.

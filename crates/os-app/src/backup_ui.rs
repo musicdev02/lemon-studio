@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use chrono::{Datelike, NaiveDateTime, Timelike};
 use os_model::Project; // This code is a part of L e m o n S t u d i o.
 use crate::app::App;
+use crate::dialog::{Answer, Kind, Msg, Reply, Then, spans};
 use crate::prefs;
 #[allow(unused_imports)]
 use crate::backup::*;
@@ -57,9 +58,53 @@ impl App {
             if let Some(mut pattern) = self.state.piano_dlg.committed_pattern(&snap.0) {
                 pattern.swap(&mut snap.0);
             }
-            wrote(&mut self.state.session, &target, snap);
+            if let Err(error) = wrote(&mut self.state.session, &target, snap) {
+                self.state.message = Some(recovery_error(&error));
+            }
         }
         Some(done.map(|()| target))
+    }
+
+    /// Offers a readable autosave from an interrupted run when no project was supplied at launch.
+    pub fn offer_crash_recovery(&mut self) -> bool {
+        let Some(snapshot) = recovery::pending().into_iter().find(|s| crate::project_io::read(s.backup()).is_ok()) else {
+            return false;
+        };
+        let name = snapshot.project().and_then(Path::file_name)
+            .map_or_else(|| "an untitled project".into(), |n| n.to_string_lossy());
+        let filename = snapshot.backup().file_name().unwrap_or(snapshot.backup().as_os_str()).to_string_lossy();
+        let text = spans(&["Recover the autosave of ", &name, " from the interrupted session?\n\n", &filename]);
+        self.show_msg(Msg::new(Kind::Question, "Recover autosave", text, &[Answer::Yes, Answer::No], Then::CrashRecovery(snapshot))
+            .labelled(&["Recover autosave", "Dismiss"]));
+        true
+    }
+
+    pub(crate) fn finish_crash_recovery(&mut self, snapshot: recovery::Snapshot, reply: &Reply) {
+        match reply {
+            Reply::Button(Answer::Yes) => {
+                let lock = match snapshot.claim() {
+                    Ok(lock) => lock,
+                    Err(error) => {
+                        self.tell(Kind::Warning, "Recover autosave", spans(&[&format!("Could not claim the recovery record ({error})")]));
+                        return;
+                    }
+                };
+                let origin = crate::app::ProjectOrigin::Backup(snapshot.project().map(Path::to_path_buf));
+                if self.open_project_file(snapshot.backup(), origin) {
+                    self.state.session.saved.1 = f64::NAN;
+                    recovery::adopt(&mut self.state.session, lock);
+                    self.state.message = Some("Recovered the autosave".into());
+                }
+            }
+            Reply::Button(Answer::No) => {
+                if let Err(error) = recovery::dismiss(&snapshot) {
+                    self.tell(Kind::Warning, "Recover autosave", spans(&[&format!("Could not dismiss the recovery record ({error})")]));
+                } else {
+                    self.startup_form();
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -91,8 +136,9 @@ mod tests {
     /// save: the project keeps its name, its unsaved changes and the message.
     #[test]
     fn autosave_writes_changed_projects() {
-        let dir = scratch("timer");
+        let root = scratch("timer");
         let mut app = App::new(None);
+        let dir = snapshot_folder(&app.state.session).unwrap();
         prefs::set_choice(&prefs::AUTOSAVE, 5);
         let t0 = Instant::now();
         let minute = Duration::from_secs(61);
@@ -120,7 +166,66 @@ mod tests {
         app.backup_tick(t0 + 4 * minute);
         app.backup_tick(t0 + 9 * minute);
         assert_eq!(names(&dir).len(), 1);
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_interrupted_named_autosave_can_be_recovered_without_overwriting_the_project() {
+        let root = scratch("startup-recovery");
+        std::fs::create_dir_all(&root).unwrap();
+        let project = root.join("Song.lemon");
+        let mut running = App::new(None);
+        running.save_to(project.clone());
+        let saved = std::fs::read(&project).unwrap();
+        running.state.set_tempo(151.0);
+        let backup = running.write_backup(at(11, 5, 11, 0)).unwrap().unwrap();
+        let mut restarted = App::new(None);
+        assert!(!restarted.offer_crash_recovery(), "a live copy is not recoverable");
+        recovery::simulate_interruption(&mut running.state.session);
+        drop(running);
+
+        assert!(restarted.offer_crash_recovery());
+        assert!(restarted.modal_open());
+        restarted.dialog_click(crate::dialog::DHit::Button(0));
+        assert!(!restarted.modal_open());
+        assert_eq!(restarted.state.session.path.as_deref(), Some(project.as_path()));
+        assert_eq!(restarted.state.tempo(), 151.0);
+        assert!(restarted.unsaved());
+        assert_eq!(std::fs::read(&project).unwrap(), saved);
+        assert!(backup.is_file());
+        assert!(recovery::pending().is_empty(), "the restored copy is claimed");
+        restarted.save_to(project.clone());
+        assert!(!restarted.unsaved());
+        assert!(recovery::pending().is_empty(), "saving completes recovery");
+        assert!(backup.is_file());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn untitled_sessions_have_distinct_snapshots_and_clean_shutdown_dismisses_its_offer() {
+        let root = scratch("startup-untitled");
+        let mut left = App::new(None);
+        let mut right = App::new(None);
+        left.state.set_tempo(103.0);
+        right.state.set_tempo(186.0);
+        let minute = at(11, 5, 11, 0);
+        let first = left.write_backup(minute).unwrap().unwrap();
+        let second = right.write_backup(minute).unwrap().unwrap();
+        assert_ne!(first, second);
+        drop(right);
+        assert!(recovery::pending().is_empty());
+        recovery::simulate_interruption(&mut left.state.session);
+        drop(left);
+
+        let mut app = App::new(None);
+        assert!(app.offer_crash_recovery());
+        app.dialog_click(crate::dialog::DHit::Button(0));
+        assert_eq!(app.state.tempo(), 103.0);
+        assert!(app.state.session.path.is_none() && app.unsaved());
+        drop(app);
+        assert!(recovery::pending().is_empty());
+        assert!(first.is_file() && second.is_file());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Backups are named for their time; past Maximum the oldest go. Saving over a file keeps the old one.

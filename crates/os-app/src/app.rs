@@ -1410,6 +1410,11 @@ impl State {
     }
 }
 
+pub(crate) enum ProjectOrigin {
+    Open,
+    Backup(Option<PathBuf>),
+}
+
 pub struct App {
     pub state: State,
     pub theme: Theme,
@@ -1852,11 +1857,11 @@ impl App {
         if ext == "zip" {
             return crate::zipped_ui::import(self, path);
         }
-        self.open_project_file(&path, None);
+        self.open_project_file(&path, ProjectOrigin::Open);
     }
 
     /// A backup is read from `path` but keeps the original project path for media, Save, and the recent list.
-    pub(crate) fn open_project_file(&mut self, path: &std::path::Path, backup_of: Option<PathBuf>) -> bool {
+    pub(crate) fn open_project_file(&mut self, path: &std::path::Path, origin: ProjectOrigin) -> bool {
         // A project in the layout used before version 24.2 is converted to the current one as it opens, and is saved in
         // that layout (spec: flp/layouts.md "Converting to the newer layout"). One the conversion cannot handle gets a
         // dialog that says so, not just a line in the hint bar.
@@ -1875,9 +1880,14 @@ impl App {
         }
         match result {
             Ok((file, project)) => {
-                let remember = backup_of.is_none();
-                let associated = backup_of.unwrap_or_else(|| path.to_path_buf());
-                crate::project_io::open_in(&mut self.state.session, file, project, associated);
+                let remember = matches!(origin, ProjectOrigin::Open);
+                let associated = match origin {
+                    ProjectOrigin::Open => Some(path.to_path_buf()),
+                    ProjectOrigin::Backup(project) => project,
+                };
+                let path_for_open = associated.as_deref().unwrap_or(path).to_path_buf();
+                crate::project_io::open_in(&mut self.state.session, file, project, path_for_open);
+                self.state.session.path = associated;
                 self.forget_project_ui();
                 let s = &mut self.state;
                 crate::project_info_ui::opened(s);
@@ -2346,6 +2356,7 @@ impl App {
                 self.ask_discard("restoring a backup", crate::dialog::Next::Revert(path));
             }
             Then::RestoreBackup(_) => {}
+            Then::CrashRecovery(snapshot) => self.finish_crash_recovery(snapshot, &reply),
             Then::ExtInput(t) => {
                 if reply == Reply::Button(Answer::Yes) {
                     crate::mixer::external_only(&mut self.state, t);

@@ -22,6 +22,8 @@ use sha2::{Digest, Sha256};
 
 use crate::prefs;
 
+pub mod recovery;
+
 /// The Autosave timer and what the last backup wrote.
 #[derive(Debug, Default)]
 pub struct Backup {
@@ -30,6 +32,14 @@ pub struct Backup {
     due: Option<Instant>,
     /// The project and tempo of the last backup.
     last: Option<(Option<PathBuf>, Project, f64)>,
+    recovery: recovery::Journal,
+}
+
+impl Backup {
+    pub(crate) fn clear_recovery(&mut self) {
+        self.recovery.lease = None;
+        self.last = None;
+    }
 }
 
 /// The interval of Autosave entry `i`: Never none, Rarely 15, Occasionally 10, Regularly 5, Frequently 5, Very
@@ -172,8 +182,7 @@ pub enum Place {
 
 /// Where the backup named for local time `t` goes, its folder made.
 pub fn place(ses: &crate::session::Session, t: NaiveDateTime) -> Result<Place, String> {
-    let dir = crate::data_folder::backup_folder(ses, ses.path.as_deref()).ok_or_else(|| "no user folder".to_string())?;
-    let dir = if let Some(path) = ses.path.as_deref() { project_folder(&dir, path) } else { dir };
+    let dir = snapshot_folder(ses).ok_or_else(|| "no user folder".to_string())?;
     let name = project_name(ses.path.as_deref());
     let target = dir.join(file_name(&name, "autosaved", t));
     if target.exists() {
@@ -183,12 +192,28 @@ pub fn place(ses: &crate::session::Session, t: NaiveDateTime) -> Result<Place, S
     Ok(Place::Write(target, (ses.project.clone(), ses.tempo())))
 }
 
+/// The current project's backup namespace. Unsaved sessions use their own namespace.
+pub fn snapshot_folder(ses: &crate::session::Session) -> Option<PathBuf> {
+    let dir = crate::data_folder::backup_folder(ses, ses.path.as_deref())?;
+    Some(if let Some(path) = ses.path.as_deref() {
+        project_folder(&dir, path)
+    } else {
+        dir.join(format!("untitled-{}", ses.backup.recovery.id))
+    })
+}
+
 /// A backup of `snap` was written to `target`: it is the last one, and the oldest autosaves beyond Maximum go.
-pub fn wrote(ses: &mut crate::session::Session, target: &Path, snap: (Project, f64)) {
+pub fn wrote(ses: &mut crate::session::Session, target: &Path, snap: (Project, f64)) -> std::io::Result<()> {
     ses.backup.last = Some((ses.path.clone(), snap.0, snap.1));
-    if let Some(dir) = target.parent() {
+    let recovery = ses.backup.recovery.write(ses.path.as_deref(), target);
+    if recovery.is_ok() && let Some(dir) = target.parent() {
         prune(dir, &project_name(ses.path.as_deref()), usize::from(ses.settings.number(&prefs::BACKUP_MAXIMUM)));
     }
+    recovery
+}
+
+pub fn recovery_error(error: &std::io::Error) -> String {
+    format!("Backup saved, but its startup recovery record could not be kept ({error})")
 }
 
 /// The Autosave timer of a session without an interface (`--serve`): as `App::backup_tick`, the copy written by the
@@ -204,7 +229,11 @@ pub fn tick_headless(ses: &mut crate::session::Session, now: Instant) -> Option<
     if changed_since(ses, crate::project_io::unsaved(ses, &crate::lemon_state::Looks::none())) {
         match place(ses, chrono::Local::now().naive_local()) {
             Ok(Place::Write(target, snap)) => match crate::project_io::copy(ses, &target) {
-                Ok(()) => wrote(ses, &target, snap),
+                Ok(()) => {
+                    if let Err(e) = wrote(ses, &target, snap) {
+                        failed = Some(recovery_error(&e));
+                    }
+                }
                 Err(e) => failed = Some(format!("Backup failed: {e}")),
             },
             Ok(Place::Done(_)) => {}

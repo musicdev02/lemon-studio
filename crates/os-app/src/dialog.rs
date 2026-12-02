@@ -142,6 +142,8 @@ pub enum Then {
     DeleteUnused(Vec<PathBuf>),
     /// Offers an earlier readable or legacy backup for the current project.
     RestoreBackup(PathBuf),
+    /// A completed autosave from an interrupted session, offered when the app starts.
+    CrashRecovery(crate::backup::recovery::Snapshot),
     /// The External input question for this mixer track: Yes switches it to External input only (spec:
     /// audio/track-io.md §1.4).
     ExtInput(u16),

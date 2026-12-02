@@ -172,6 +172,9 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut
         if let Some(error) = backup_error {
             message.push_str(&format!(". Could not keep the previous version ({error})"));
         }
+        if kind == WriteKind::Project {
+            ses.backup.clear_recovery();
+        }
         crate::history::protect_recorded_files(ses);
         // The saved file now holds the channels and mixer tracks in model order, and the plugins as written.
         crate::project_io::settle_origins(ses.project.get_mut());
@@ -260,6 +263,7 @@ pub fn leave_in(ses: &mut Session) {
     ses.history.reset();
     ses.project_midi_links.clear();
     ses.control.reset();
+    ses.backup = Default::default();
     ses.soundfont_quality.clear();
     ses.vocoder_contour.clear();
 }

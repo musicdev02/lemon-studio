@@ -1890,8 +1890,10 @@ pub fn run() {
     if start {
         splash::step(&splash, splash::PROJECT, "Opening project");
         app.startup_project();
-        // Ask for data folder "On startup": the New project form over it (spec: ui/data-folder.md §7).
-        app.startup_form();
+        // Ask for data folder "On startup" once any recovery offer has been resolved.
+        if !app.offer_crash_recovery() {
+            app.startup_form();
+        }
     }
     if let Some(at) = &control.control {
         app.state.message = Some(match control::server::start(at, level, wake_ui) {
