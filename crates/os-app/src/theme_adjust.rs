@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -13,11 +14,12 @@
 // spec: ui/theme-presets.md §C
 
 use crate::app::{App, Drag, State};
-use crate::theme_library::Step;
+use crate::theme_library::{Snap, Step};
 use os_theme::Design;
 use os_theme::fl;
 use os_theme::{Color, FlTheme};
 use os_ui::Rect;
+use std::rc::Rc;
 
 /// The applied theme's text: with no theme, skin `d`'s own colours as a theme.
 pub fn applied_text(s: &State, d: Design) -> String {
@@ -46,6 +48,13 @@ pub const KNOBS: [Knob; 5] = [
 
 /// Knob travel per pixel of vertical drag: 300 px sweep the whole range.
 pub const KNOB_PER_PX: f32 = 1.0 / 300.0;
+
+/// The applied theme at the start of a knob drag, including any palette loaded from the legacy theme file.
+#[derive(Debug)]
+pub struct KnobPreview {
+    before: Snap,
+    theme: os_theme::Theme,
+}
 
 impl Knob {
     /// `v` (file units) as a 0..1 knob position.
@@ -277,16 +286,46 @@ impl App {
 
     /// Knob `i` was pressed: a drag from here turns it (`Drag::ThemeKnob`).
     pub fn theme_knob_press(&mut self, i: usize) {
-        self.theme_mark(crate::theme_library::Step::Other);
         let th = FlTheme::parse(&self.theme_text());
         let k = &KNOBS[i];
-        self.drag = Some(Drag::ThemeKnob { i, y0: self.mouse.1, p0: k.pos(knob_value(&th, i)) });
+        let preview = Rc::new(KnobPreview {
+            before: Snap { text: self.state.fl_text.clone(), base: self.state.theme_base.clone() },
+            theme: self.theme.clone(),
+        });
+        self.drag = Some(Drag::ThemeKnob { i, y0: self.mouse.1, p0: k.pos(knob_value(&th, i)), preview });
         self.hint = std::borrow::Cow::Owned(k.text(knob_value(&th, i)));
     }
 
     /// The knob drag moved to height `y`: up for more.
     pub fn theme_knob_drag(&mut self, i: usize, y0: f32, p0: f32, y: f32) {
         self.knob_set(i, KNOBS[i].at(p0 + (y0 - y) * KNOB_PER_PX), None);
+    }
+
+    /// Finishes the live preview. Only a saved gesture adds an Undo step.
+    pub(crate) fn finish_theme_knob(&mut self, preview: &KnobPreview, commit: bool) {
+        if self.state.fl_text == preview.before.text {
+            return;
+        }
+        if commit {
+            match crate::theme_library::persist_current(self.state.fl_text.as_deref()) {
+                Ok(()) => return self.theme_mark_from(preview.before.clone(), Step::Other),
+                Err(e) => self.state.message = Some(format!("Could not save theme: {e}")),
+            }
+        }
+        self.theme.clone_from(&preview.theme);
+        self.state.fl_text.clone_from(&preview.before.text);
+        self.state.theme_base.clone_from(&preview.before.base);
+        os_theme::set_current(&self.theme.colors);
+        self.sync_preset();
+        self.invalidate();
+    }
+
+    pub(crate) fn cancel_theme_knob(&mut self) -> bool {
+        let Some(Drag::ThemeKnob { preview, .. }) = &self.drag else { return false };
+        let preview = Rc::clone(preview);
+        self.drag = None;
+        self.finish_theme_knob(&preview, false);
+        true
     }
 
     /// Wheel notches over knob `i`: up for more. Neighboring notches share an Undo step.
@@ -453,6 +492,73 @@ mod tests {
         app.settings_act(SAct::Button(THEME_UNDO));
         assert_eq!(std::fs::read_to_string(current).unwrap(), fl::DARK_TEXT);
         crate::time::set_clock(false);
+        crate::user_dir::THEME_DIR.with(|d| *d.borrow_mut() = None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn theme_knob_preview_rolls_back_on_escape_or_failed_save() {
+        use crate::app::Action;
+        use crate::keys::{Key, NamedKey};
+        use crate::views::settings::{SAct, THEME, THEME_UNDO};
+
+        let dir = std::env::temp_dir().join(format!("lemon-theme-knob-preview-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::user_dir::THEME_DIR.with(|d| *d.borrow_mut() = Some(dir.clone()));
+        let current = dir.join("current.flstheme");
+        let saved = dir.join("prior.flstheme");
+        std::fs::write(&current, fl::DARK_TEXT).unwrap();
+        let mut app = App::new(None);
+        let mut canvas = os_ui::Canvas::new(1920, 1080, 1.0).unwrap();
+        app.open_settings(THEME);
+        app.paint(&mut canvas, None);
+        let knob = app.hits.iter().rev().find(|hit| hit.action == Action::Settings(SAct::ThemeKnob(0))).unwrap().rect;
+        app.mouse_move(knob.cx(), knob.cy());
+        app.wheel(0.0, 1.0, false, false);
+        app.settings_act(SAct::Button(THEME_UNDO));
+        let before = app.theme.clone();
+        let redo = app.state.settings.history.redo.clone();
+        assert_eq!(redo.len(), 1);
+        assert!(app.state.settings.history.undo.is_empty());
+        let preview = |app: &mut App| {
+            app.mouse_move(knob.cx(), knob.cy());
+            app.mouse_down();
+            app.mouse_move(knob.cx(), knob.cy() - 30.0);
+            assert_ne!(app.theme.colors, before.colors);
+        };
+        let check_rollback = |app: &App| {
+            assert_eq!(app.theme, before);
+            assert_eq!(app.state.fl_text.as_deref(), Some(fl::DARK_TEXT));
+            assert!(app.state.settings.history.undo.is_empty());
+            assert_eq!(app.state.settings.history.redo, redo);
+        };
+
+        std::fs::rename(&current, &saved).unwrap();
+        std::fs::create_dir(&current).unwrap();
+        preview(&mut app);
+        app.mouse_up();
+        check_rollback(&app);
+        assert!(app.state.message.as_deref().is_some_and(|msg| msg.starts_with("Could not save theme")));
+        assert_eq!(std::fs::read_to_string(&saved).unwrap(), fl::DARK_TEXT);
+        std::fs::remove_dir(&current).unwrap();
+        std::fs::rename(&saved, &current).unwrap();
+
+        preview(&mut app);
+        assert_eq!(std::fs::read_to_string(&current).unwrap(), fl::DARK_TEXT);
+        app.key(&Key::Named(NamedKey::Escape), false, false);
+        app.mouse_up();
+        check_rollback(&app);
+        assert_eq!(std::fs::read_to_string(&current).unwrap(), fl::DARK_TEXT);
+        assert!(app.state.settings.open);
+
+        preview(&mut app);
+        app.mouse_up();
+        assert_eq!(app.state.settings.history.undo.len(), 1);
+        assert!(app.state.settings.history.redo.is_empty());
+        assert_eq!(App::new(None).state.fl_text, app.state.fl_text);
+        app.settings_act(SAct::Button(THEME_UNDO));
+        assert_eq!(std::fs::read_to_string(current).unwrap(), fl::DARK_TEXT);
+        assert_eq!(App::new(None).theme.colors, before.colors);
         crate::user_dir::THEME_DIR.with(|d| *d.borrow_mut() = None);
         std::fs::remove_dir_all(dir).unwrap();
     }

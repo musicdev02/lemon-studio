@@ -211,8 +211,11 @@ impl App {
     /// Before a theme change: the state now goes on the undo list (one step for a run of wheel notches on one knob) and
     /// the redo list empties.
     pub fn theme_mark(&mut self, step: Step) {
+        self.theme_mark_from(self.snap(), step);
+    }
+
+    pub(crate) fn theme_mark_from(&mut self, snap: Snap, step: Step) {
         let now = crate::anim::now();
-        let snap = self.snap();
         let h = &mut self.state.settings.history;
         let run = matches!((h.last, step), (Some((Step::Wheel(a), t)), Step::Wheel(b)) if a == b && now.duration_since(t) < WHEEL_RUN);
         h.last = Some((step, now));

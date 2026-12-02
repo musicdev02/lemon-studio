@@ -1066,7 +1066,7 @@ pub enum Drag {
     /// General ▸ Display's PPI ruler, pressed at `x0` while it showed `n0` (`crate::ppi::dragged`).
     Ppi { x0: f32, n0: u16 },
     /// Theme ▸ Adjustments knob `i`, pressed at height `y0` at position `p0` (`crate::theme_adjust`).
-    ThemeKnob { i: usize, y0: f32, p0: f32 },
+    ThemeKnob { i: usize, y0: f32, p0: f32, preview: std::rc::Rc<crate::theme_adjust::KnobPreview> },
     /// The colour picker's saturation / brightness square and hue strip (their rects).
     PickSv(Rect),
     PickHue(Rect),
@@ -6579,7 +6579,7 @@ impl App {
                 Drag::SongPosHold { .. } => {}
                 Drag::PrefSlider { label, x: x0, w } => self.pref_slider_drag(label, x0, w),
                 Drag::Ppi { x0, n0 } => self.ppi_set(crate::ppi::dragged(n0, x - x0, self.px_scale)),
-                Drag::ThemeKnob { i, y0, p0 } => self.theme_knob_drag(i, y0, p0, y),
+                Drag::ThemeKnob { i, y0, p0, .. } => self.theme_knob_drag(i, y0, p0, y),
                 Drag::PickSv(r) => self.picker_sv(r, x, y),
                 Drag::PickHue(r) => self.picker_hue(r, y),
                 Drag::Tempo { y0, t0, step } => {
@@ -7573,7 +7573,8 @@ impl App {
             Some(Drag::Touch) => self.touch_hold(None),
             Some(Drag::Events(st)) => self.events_release(st),
             Some(Drag::BarEdge { .. }) => self.state.piano.bar_span = None,
-            Some(Drag::ThemeKnob { .. } | Drag::PickSv(_) | Drag::PickHue(_)) => self.theme_store(),
+            Some(Drag::ThemeKnob { preview, .. }) => self.finish_theme_knob(&preview, true),
+            Some(Drag::PickSv(_) | Drag::PickHue(_)) => self.theme_store(),
             _ => {}
         }
         if had_overlay {
@@ -8482,8 +8483,8 @@ impl App {
         if self.palette_key(key, ctrl, alt) {
             return;
         }
-        // Esc cancels a browser drag (spec: ui/browser.md §3).
-        if matches!(key, Key::Named(NamedKey::Escape)) && self.browser_cancel() {
+        // Esc cancels a theme preview or a browser drag (spec: ui/browser.md §3).
+        if matches!(key, Key::Named(NamedKey::Escape)) && (self.cancel_theme_knob() || self.browser_cancel()) {
             return;
         }
         // The Remote control settings box takes Esc (drops it) and Enter (accepts).
