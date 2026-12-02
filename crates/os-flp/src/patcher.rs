@@ -67,6 +67,27 @@ pub struct Link {
     pub level: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StereoPort {
+    Input,
+    Node(usize),
+    Output,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StereoRoute {
+    pub from: StereoPort,
+    pub to: StereoPort,
+    pub level: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StereoGraph {
+    /// Indices into `Patch::nodes`, in the original order.
+    pub members: Vec<usize>,
+    pub routes: Vec<StereoRoute>,
+}
+
 /// What Lemon Studio reads of a Patcher state.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Patch {
@@ -93,6 +114,8 @@ pub enum NotChain {
     Level,
     /// More links than a chain: a split or a sum (slice 2).
     Parallel,
+    /// Multiple audio buses on an effect, or ambiguous port IDs.
+    AudioBus,
     /// Audio input does not reach Audio output.
     NoPath,
 }
@@ -104,8 +127,9 @@ impl NotChain {
             NotChain::Instrument => "an instrument patch",
             NotChain::Controls => "controllers or a linked surface",
             NotChain::Sidechain => "a sidechain link",
-            NotChain::Level => "link levels other than 1.0",
+            NotChain::Level => "unsupported link levels",
             NotChain::Parallel => "parallel paths",
+            NotChain::AudioBus => "multiple or ambiguous audio buses",
             NotChain::NoPath => "no path from Audio input to Audio output",
         }
     }
@@ -220,6 +244,81 @@ impl Patch {
     /// The node owning port `port`, and the port's type.
     fn node_port(&self, port: u32) -> Option<(usize, u32)> {
         self.nodes.iter().enumerate().find_map(|(i, n)| n.ports.iter().find(|p| p.0 == port).map(|p| (i, p.1)))
+    }
+
+    /// Read a graph whose linked effects each occupy one stereo input and output. Audio ports
+    /// with sidechains or extra buses need a separate representation to preserve their signal.
+    pub fn stereo_graph(&self) -> Result<StereoGraph, NotChain> {
+        use std::collections::{HashMap, HashSet};
+        use StereoPort::{Input, Node, Output};
+
+        let input = self.fl_port(FL_AUDIO_IN).ok_or(NotChain::Instrument)?;
+        let output = self.fl_port(FL_AUDIO_OUT).ok_or(NotChain::NoPath)?;
+        if input == output {
+            return Err(NotChain::AudioBus);
+        }
+        let mut by_port = HashMap::new();
+        for (index, node) in self.nodes.iter().enumerate() {
+            for &(id, kind) in &node.ports {
+                if id == input || id == output || by_port.insert(id, (index, kind)).is_some() {
+                    return Err(NotChain::AudioBus);
+                }
+            }
+        }
+        let endpoint = |id, want, boundary| {
+            if let Some(&(i, kind)) = by_port.get(&id) {
+                let node = &self.nodes[i];
+                if node.kind == INSTRUMENT_NODE {
+                    return Err(NotChain::Instrument);
+                }
+                if kind == SIDECHAIN_IN {
+                    return Err(NotChain::Sidechain);
+                }
+                if kind != want {
+                    return Err(NotChain::Controls);
+                }
+                if node.ports.iter().filter(|&&(_, k)| k == kind).count() != 1 {
+                    return Err(NotChain::AudioBus);
+                }
+                Ok(Node(i))
+            } else if (id, want) == (input, AUDIO_OUT) || (id, want) == (output, AUDIO_IN) {
+                Ok(boundary)
+            } else if self.fl_ports.iter().any(|&(port, _)| port == id) {
+                Err(NotChain::Sidechain)
+            } else {
+                Err(NotChain::NoPath)
+            }
+        };
+        let mut routes = Vec::new();
+        let mut members = HashSet::new();
+        let mut outgoing: HashMap<StereoPort, Vec<StereoPort>> = HashMap::new();
+        for link in &self.links {
+            if !(0.0..=1.0).contains(&link.level) {
+                return Err(NotChain::Level);
+            }
+            let from = endpoint(link.from, AUDIO_OUT, Input)?;
+            let to = endpoint(link.to, AUDIO_IN, Output)?;
+            for port in [from, to] {
+                if let Node(index) = port {
+                    members.insert(index);
+                }
+            }
+            routes.push(StereoRoute { from, to, level: link.level });
+            outgoing.entry(from).or_default().push(to);
+        }
+        let mut visited = HashSet::new();
+        let mut scan = vec![Input];
+        while let Some(start) = scan.pop() {
+            if visited.insert(start) && let Some(next) = outgoing.get(&start) {
+                scan.extend(next);
+            }
+        }
+        if !visited.contains(&Output) {
+            return Err(NotChain::NoPath);
+        }
+        let mut members = members.into_iter().collect::<Vec<_>>();
+        members.sort_unstable();
+        Ok(StereoGraph { members, routes })
     }
 
     /// The nodes in the order the signal passes them, when the patch is one plain serial chain of effects: Audio input
@@ -369,6 +468,31 @@ mod tests {
         let mut links = vec![link(1005, 1000, levels[0]), link(1008, 1006, levels[1]), link(1001, 1009, levels[2])];
         links.extend_from_slice(extra);
         state(&nodes, &links)
+    }
+
+    #[test]
+    fn stereo_graph_reads_a_parallel_mix_and_identifies_other_buses() {
+        use StereoPort::{Input, Node, Output};
+
+        let a = node(1004, "Effect A", "A", &[1], &[(1005, AUDIO_IN), (1006, AUDIO_OUT)]);
+        let b = node(1007, "Effect B", "B", &[2], &[(1008, AUDIO_IN), (1009, AUDIO_OUT)]);
+        let links = [
+            link(1005, 1000, 1.0), link(1008, 1000, 0.5),
+            link(1001, 1006, 0.25), link(1001, 1009, 0.5),
+        ];
+        let patch = parse(&state(&[a.clone(), b], &links)).unwrap();
+        assert_eq!(patch.stereo_graph().unwrap(), StereoGraph {
+            members: vec![0, 1],
+            routes: vec![
+                StereoRoute { from: Input, to: Node(0), level: 1.0 },
+                StereoRoute { from: Input, to: Node(1), level: 0.5 },
+                StereoRoute { from: Node(0), to: Output, level: 0.25 },
+                StereoRoute { from: Node(1), to: Output, level: 0.5 },
+            ],
+        });
+        assert_eq!(parse(&state(&[a.clone()], &links[..1])).unwrap().stereo_graph(), Err(NotChain::NoPath));
+        let two_outs = node(1007, "Effect B", "B", &[], &[(1008, AUDIO_IN), (1009, AUDIO_OUT), (1010, AUDIO_OUT)]);
+        assert_eq!(parse(&state(&[a, two_outs], &links)).unwrap().stereo_graph(), Err(NotChain::AudioBus));
     }
 
     /// Every Patcher slot state in the corpus reads (spec §1: all 35 of the FL 26 re-saves walk), and those that are a

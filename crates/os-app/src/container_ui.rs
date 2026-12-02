@@ -375,7 +375,10 @@ impl App {
     pub(crate) fn connect_container_audio(&mut self, from: AudioEndpoint, to: AudioEndpoint) {
         self.state.container.route_from = None;
         let (t, k) = self.state.container.at;
-        if let Some(id) = container_id(&mut self.state, t, k) {
+        let existing = members(&self.state.session, t, k).is_none_or(|members| {
+            shown_audio_routes(&self.state, t, k, &members).iter().any(|r| (r.from, r.to) == (from, to))
+        });
+        if !existing && let Some(id) = container_id(&mut self.state, t, k) {
             self.state.message = edit_audio_route(&mut self.state, id, from, to, Some(100));
         }
         self.invalidate();
@@ -1398,16 +1401,16 @@ mod tests {
         let fl_lim = [7u8; 169];
         let nodes: [(&str, &str, &[u8]); 3] = [("Fruity Limiter", "Compressor", &fl_lim), ("Fruity Squeeze", "Fruity Squeeze", &[5, 5]), (os_flp::wrapper::WRAPPER, "Echo", &wrapped)];
         let serial = patcher_state(&nodes, &chain_links(3, 1.0));
-        let leveled = patcher_state(&nodes[..1], &chain_links(1, 0.5));
+        let unsupported = patcher_state(&nodes[..1], &chain_links(1, 1.5));
         let patcher = |state: &[u8]| Some(SlotPlugin { id: Id::NONE, name: os_flp::patcher::PATCHER.into(), state: state.to_vec() });
         let t = crate::mixer::track_mut(&mut a.state.session, 2).unwrap();
-        (t.slots[0], t.slots[1]) = (patcher(&serial), patcher(&leveled));
+        (t.slots[0], t.slots[1]) = (patcher(&serial), patcher(&unsupported));
         a.state.session.project.get_mut().channels[0].plugin = Some(os_flp::patcher::PATCHER.into());
         a.state.session.project.get_mut().channels[0].name = Some("Keys".into());
         let effects = a.state.session.plugins.effects.clone();
         let msg = open_patchers(&mut a.state.session, &effects).expect("a hint");
         let bus = crate::mixer::name(&a.state.session, 2);
-        assert_eq!(msg, format!("Patcher: {bus}, slot 1 opened as a container; left as they were: {bus}, slot 2 (link levels other than 1.0), Keys (an instrument patch)"));
+        assert_eq!(msg, format!("Patcher: {bus}, slot 1 opened as a container; left as they were: {bus}, slot 2 (unsupported link levels), Keys (an instrument patch)"));
         let list = members(&a.state.session, 2, 0).expect("a container");
         let uid = |i: usize| a.state.session.plugins.effects[i].desc.uid();
         let shown: Vec<_> = list.iter().map(|m| (m.id, m.uid.clone(), m.wet, m.dry, m.label.clone())).collect();
@@ -1419,7 +1422,7 @@ mod tests {
         assert_eq!((list[1].name.as_str(), list[1].state.as_slice()), ("Fruity Squeeze", &[5, 5][..]), "kept");
         assert_eq!(list[2].state, [9, 9], "the wrapped plugin's own state");
         let t = crate::mixer::track(&a.state.session, 2).unwrap();
-        assert_eq!(t.slots[1], patcher(&leveled), "left as it was");
+        assert_eq!(t.slots[1], patcher(&unsupported), "preserved original state");
         assert_eq!(a.state.session.project.channels[0].plugin.as_deref(), Some(os_flp::patcher::PATCHER));
         // The chain plays the two plugins found and passes the other by; the hint says so after the opening's.
         a.state.message = Some(msg);
@@ -1442,6 +1445,41 @@ mod tests {
         assert!(msg.ends_with(&format!("slot 2 (more than {MAX_MEMBERS} effects)")), "{msg}");
         assert_eq!(members(&a.state.session, 2, 0), Some(vec![]));
         crate::project_plugins::NATIVE_FIRST.with(|n| n.set(None));
+    }
+
+    #[test]
+    fn imported_parallel_patcher_plays_and_serializes_stereo_routes() {
+        use AudioEndpoint::{Input, Member as Port, Output};
+        use os_engine::HostedEffect;
+
+        let mut a = App::new(None);
+        a.state.session.project = crate::locked::Locked::new(crate::projects::test_project());
+        let nodes: [(&str, &str, &[u8]); 2] = [("First Effect", "A", &[15]), ("Second Effect", "B", &[27])];
+        let state = patcher_state(&nodes, &[
+            (1003, 1000, 1.0), (1006, 1000, 0.5),
+            (1001, 1004, 0.25), (1001, 1007, 0.5), (1001, 1000, 0.125),
+        ]);
+        let track = crate::mixer::track_mut(&mut a.state.session, 2).unwrap();
+        track.slots[0] = Some(SlotPlugin { id: Id::NONE, name: os_flp::patcher::PATCHER.into(), state });
+        track.slot_mix[0] = 0.75;
+        assert!(open_patchers(&mut a.state.session, &[]).unwrap().contains("opened as a container"));
+        assert_eq!(crate::mixer::track(&a.state.session, 2).unwrap().slot_mix[0], 0.75);
+        let routes = audio_routes(&a.state.session, 2, 0).unwrap();
+        assert_eq!(routes, [
+            AudioRoute { from: Input, to: Port(1), gain: 1.0 },
+            AudioRoute { from: Input, to: Port(2), gain: 0.5 },
+            AudioRoute { from: Port(1), to: Output, gain: 0.25 },
+            AudioRoute { from: Port(2), to: Output, gain: 0.5 },
+            AudioRoute { from: Input, to: Output, gain: 0.125 },
+        ]);
+        let list = members(&a.state.session, 2, 0).unwrap();
+        assert_eq!((list[0].state.as_slice(), list[1].state.as_slice()), (&[15][..], &[27][..]));
+        a.sync_containers();
+        let mut left = [0.5, -1.0];
+        let mut right = [0.25, 0.0];
+        a.state.session.plugins.containers[&fx_key(2, 0)].fx.lock().unwrap().process_fx(48_000, &mut left, &mut right);
+        assert_eq!(left, [0.3125, -0.625]);
+        assert_eq!(right, [0.15625, 0.0]);
     }
 
     // spec: plugins/patcher/README.md "3.3 Patcherize (slot menu, channel menu)" (Shift+drop), "2.8 Presets and Patcherize"

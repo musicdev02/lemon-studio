@@ -560,15 +560,12 @@ fn member_of(n: &os_flp::patcher::Node, effects: &[crate::plugins::Available]) -
     Member { uid, name, wet: 1.0, dry: 0.0, state, label, ..Member::default() }
 }
 
-/// Opening a project (README.md slice 5, serial part): each mixer slot holding the original's Patcher whose patch is
-/// one plain serial chain of effects (`os_flp::patcher::Patch::serial_chain`) becomes a container in the same slot,
-/// its nodes the members in chain order at wet 100 %, dry 0 % (every link level is 1.0), each with its plugin and state
-/// ([`member_of`]). The slot keeps its id, switch, mix, name, colour and icon. Any other Patcher slot, and every Patcher
-/// channel (an instrument patch, slice 3), stays as the project had it. What was opened and what was not, and why, is
-/// returned for the hint bar. The project is opened that way, not changed: a save writes the containers (decision #7).
+/// Open Patcher mixer slots as serial stacks or routed stereo containers when the port types can
+/// be represented. The original slot's controls remain attached to the converted container.
+/// Unsupported patches keep their bytes and are named in the import hint.
 // spec: plugins/patcher/state.md §1 to §7; plugins/patcher/README.md §3.1, §4 slice 5
 pub fn open_patchers(s: &mut crate::session::Session, effects: &[crate::plugins::Available]) -> Option<String> {
-    use os_flp::patcher::{self, NotChain, PATCHER};
+    use os_flp::patcher::{self, NotChain, StereoPort, PATCHER};
     let mut opened = Vec::new();
     let mut left = Vec::new();
     let places: Vec<(u16, u8)> = s
@@ -584,20 +581,38 @@ pub fn open_patchers(s: &mut crate::session::Session, effects: &[crate::plugins:
             left.push(format!("{place} (a state Lemon Studio does not read)"));
             continue;
         };
-        let order = match patch.serial_chain() {
-            Ok(order) if order.len() <= MAX_MEMBERS => order,
-            Ok(_) => {
-                left.push(format!("{place} (more than {MAX_MEMBERS} effects)"));
-                continue;
-            }
-            Err(why) => {
-                left.push(format!("{place} ({})", why.text()));
-                continue;
-            }
+        let (order, edges) = match patch.serial_chain() {
+            Ok(order) => (order, None),
+            Err(_) => match patch.stereo_graph() {
+                Ok(graph) => (graph.members, Some(graph.routes)),
+                Err(why) => {
+                    left.push(format!("{place} ({})", why.text()));
+                    continue;
+                }
+            },
         };
+        if order.len() > MAX_MEMBERS {
+            left.push(format!("{place} (more than {MAX_MEMBERS} effects)"));
+            continue;
+        }
         let list: Vec<Member> = order.iter().zip(1..).map(|(&i, id)| Member { id, ..member_of(&patch.nodes[i], effects) }).collect();
+        let routes = if let Some(edges) = edges {
+            let port = |endpoint| match endpoint {
+                StereoPort::Input => AudioEndpoint::Input,
+                StereoPort::Output => AudioEndpoint::Output,
+                StereoPort::Node(index) => AudioEndpoint::Member(1 + order.binary_search(&index).expect("the graph lists every linked effect") as u32),
+            };
+            let routes = edges.iter().map(|e| AudioRoute { from: port(e.from), to: port(e.to), gain: e.level }).collect::<Vec<_>>();
+            if chain::validate_audio_routes(&list.iter().map(|m| m.id).collect::<Vec<_>>(), &routes).is_err() {
+                left.push(format!("{place} (invalid stereo audio routes)"));
+                continue;
+            }
+            Some(routes)
+        } else {
+            None
+        };
         slot.name = CONTAINER.into();
-        slot.state = encode(&list);
+        slot.state = encode_routed(&list, routes.as_deref());
         opened.push(place);
     }
     for (r, ch) in s.project.channels.iter().enumerate() {
