@@ -18,6 +18,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 
 use os_model::target::Target;
@@ -926,6 +927,16 @@ struct MixTrack {
     rec: Option<rec::Arm>,
 }
 
+/// The utility track's processing for the selected output. It is taken out of the normal routing
+/// pass so its effects see the selected track's signal once per tick.
+struct CurrentMix {
+    index: usize,
+    effects: Vec<FxSlot>,
+    eq: os_dsp::mixer::TrackEq,
+    slots_enabled: bool,
+    peak: [f32; 2],
+}
+
 /// The audio device's inputs as they arrive, for the mixer tracks that monitor one (spec: audio/track-io.md §2.2).
 pub trait DeviceInput: Send {
     /// Inputs the device has open.
@@ -1224,6 +1235,9 @@ pub struct Engine {
     main_volume_start: u16,
     /// Set while rendering an export (`render_ticks`), cleared by live playback (`process`).
     exporting: bool,
+    /// Mixer track whose live output passes through the Current utility track.
+    current_source: Option<usize>,
+    current_selection: Option<Arc<AtomicU16>>,
     channels: Vec<ChannelState>,
     tracks: Vec<MixTrack>,
     /// Mixer tracks in processing order: every track before the tracks it sends to.
@@ -1853,6 +1867,8 @@ impl Engine {
             main_glide: os_dsp::glide::Glide::new(main_gain),
             main_volume_start: main_volume,
             exporting: false,
+            current_source: None,
+            current_selection: None,
             params: param_auto::ParamAuto::new(autos.iter().flat_map(|a| &a.targets).any(|&t| param_auto::is_param(t))),
             // Seeded, one output taken, at every start of playback or of a render (spec: audio/channel-misc.md "FL's
             // random generator"; whether FL's live playback draws as its render does is not covered, Lemon Studio
@@ -3697,6 +3713,10 @@ impl Engine {
     fn render_tick_now(&mut self) {
         // Plugins that ask are told they are on the audio thread (CLAP's thread-check), here as on the workers.
         let _audio = crate::parallel::AudioScope::enter();
+        if let Some(current) = &self.current_selection {
+            let track = usize::from(current.load(Ordering::Relaxed));
+            self.set_current_input(Some(track));
+        }
         self.advance_rack_live();
         if self.held {
             return self.render_held();
@@ -4444,6 +4464,27 @@ impl Engine {
         std::mem::swap(&mut self.out, &mut io.direct);
     }
 
+    /// Select a live output for the Current utility track by mixer number.
+    pub fn set_current_input(&mut self, source: Option<usize>) {
+        let selected = source.filter(|&track| track < self.tracks.len().saturating_sub(1));
+        if selected != self.current_source {
+            self.current_source = selected;
+            self.pdc.due = true;
+        }
+    }
+
+    pub fn follow_current_input(&mut self, selected: Arc<AtomicU16>) {
+        self.set_current_input(Some(usize::from(selected.load(Ordering::Relaxed))));
+        self.current_selection = Some(selected);
+    }
+
+    fn current_pair(&self) -> Option<(usize, usize)> {
+        let source = self.current_source.filter(|_| !self.exporting)?;
+        let index = self.tracks.len().checked_sub(1)?;
+        let utility = &self.tracks[index];
+        (source < index && (!utility.effects.is_empty() || !utility.eq.is_flat())).then_some((source, index))
+    }
+
     /// The mixer over this tick: each track's effects, then its gain / pan (ramped over the tick after an edit), then
     /// its output added into its destinations; the master's output is the song. The tracks run in processing order, or
     /// on several cores with the same result (`multicore`; spec: audio/multicore.md).
@@ -4465,6 +4506,23 @@ impl Engine {
                 self.params.deliver_slots(t, &self.tracks[t].effects);
             }
         }
+        let current_pair = self.current_pair();
+        let original_threading = current_pair.map(|(source, index)| {
+            let original = self.tracks[source].threaded;
+            let current_threads = self.tracks[index].threaded;
+            self.tracks[source].threaded = original && current_threads;
+            (source, original)
+        });
+        let current = current_pair.map(|(_, index)| {
+            let track = &mut self.tracks[index];
+            Mutex::new(CurrentMix {
+                index,
+                effects: std::mem::take(&mut track.effects),
+                eq: std::mem::take(&mut track.eq),
+                slots_enabled: track.slots_enabled,
+                peak: track.peak,
+            })
+        });
         let (io, direct) = match self.io.as_mut() {
             Some(DeviceIo { input, pairs, inputs, direct }) => (Some((&inputs[..], input.as_ref().map_or(0, |i| i.channels()), *pairs)), Some(direct)),
             None => (None, None),
@@ -4484,6 +4542,7 @@ impl Engine {
             // The tick being mixed is the one before `tick`.
             record: self.record.as_deref().filter(|_| song.playing).map(|r| (r, self.tick.saturating_sub(1))),
             tick: (self.tick.saturating_sub(1), self.ppq),
+            current: current_pair.zip(current.as_ref()).map(|((source, _), mix)| (source, mix)),
         };
         let parts = multicore::MixParts {
             order: &self.order,
@@ -4496,6 +4555,16 @@ impl Engine {
             missed: &mut self.missed,
         };
         let moved = self.multicore.mix(parts, &cx);
+        if let Some((source, threaded)) = original_threading {
+            self.tracks[source].threaded = threaded;
+        }
+        if let Some(current) = current {
+            let CurrentMix { index, effects, eq, peak, .. } = current.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let track = &mut self.tracks[index];
+            track.effects = effects;
+            track.eq = eq;
+            track.peak = peak;
+        }
         self.pdc.delivered = false;
         // A slot that reported another delay: the pads are worked out again with the next tick.
         if moved {
@@ -4918,6 +4987,23 @@ fn mix_track(lane: Lane, cx: &multicore::MixCx, s: &mut multicore::MixScratch) {
     }
     if let Some((r, at, rec::Arm { point: RecordPoint::PostLevel, .. })) = tap {
         r.push(t, at, buf);
+    }
+    if let Some((_, current)) = cx.current.filter(|(source, _)| *source == t && track.on) {
+        // This worker is the only consumer of the Current processor during this mix.
+        let mut current = current.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if current.slots_enabled && cx.insert_fx {
+            let index = current.index;
+            for fx in &mut current.effects {
+                fx.skipped = run_slot(fx, buf, cx.rate, limit, (cx.song, cx.tick), &mut s.dry, &mut s.l, &mut s.r,
+                    (&mut *until, cx.wait, cx.export, &mut *missed), &mut *moved,
+                    (index, &[], &mut *out, false), (None, None), cx.auto_bypass);
+            }
+        }
+        current.eq.process(buf);
+        for f in buf.chunks_exact(2) {
+            current.peak[0] = current.peak[0].max(f[0].abs());
+            current.peak[1] = current.peak[1].max(f[1].abs());
+        }
     }
     // What the track puts out, for the slots that listen to it (spec: audio/sidechain.md "Sidechain input").
     // SAFETY: no slot reads it meanwhile (`multicore`).
@@ -10341,6 +10427,54 @@ mod tests {
             e.set_effect(1, 0, std::sync::Arc::new(std::sync::Mutex::new(Halve)));
         }
         e.render_all(512)
+    }
+
+    #[test]
+    fn current_utility_effects_follow_the_selected_live_track() {
+        let mut p = insert_project();
+        p.mixer = (0..4).map(os_model::MixerTrack::new).collect();
+        p.mixer[3].routes.clear();
+        let render = |source, exporting| {
+            let mut e = Engine::new(&p, &mut SampleLibrary::new(None), 44100, PlayMode::Pattern(1));
+            e.set_effect(3, 0, Arc::new(Mutex::new(Halve)));
+            e.set_current_input(source);
+            let signal = if exporting {
+                let mut out = Vec::new();
+                e.render_ticks(8, &mut out);
+                out.truncate(2048);
+                out
+            } else {
+                let mut out = vec![0.0; 2048];
+                e.process(&mut out);
+                out
+            };
+            let mut meters = Vec::new();
+            e.take_track_peaks(&mut meters);
+            (signal, meters)
+        };
+        let (dry, _) = render(None, false);
+        let (same, quiet) = render(Some(2), false);
+        let (wet, meters) = render(Some(1), false);
+        assert_eq!(same, dry);
+        assert!(peak(&dry, 0) > 0.01);
+        assert!(wet.iter().zip(&dry).all(|(out, plain)| (*out - plain * 0.5).abs() < 1e-6));
+        assert_eq!(render(Some(0), false).0, wet);
+        assert_eq!(render(Some(1), true).0, render(None, true).0);
+        assert_eq!(quiet[3], [0.0; 2]);
+        assert_eq!(meters[3], meters[1]);
+        assert_eq!(render(Some(3), false).0, dry);
+
+        let mut e = Engine::new(&p, &mut SampleLibrary::new(None), 44100, PlayMode::Pattern(1));
+        let mut normal = Engine::new(&p, &mut SampleLibrary::new(None), 44100, PlayMode::Pattern(1));
+        let selection = Arc::new(AtomicU16::new(2));
+        e.set_effect(3, 0, Arc::new(Mutex::new(Halve)));
+        e.follow_current_input(selection.clone());
+        let first = e.next_tick().unwrap().0;
+        assert_eq!(first, normal.next_tick().unwrap().0);
+        selection.store(1, Ordering::Relaxed);
+        let second = e.next_tick().unwrap().0;
+        let plain = normal.next_tick().unwrap().0;
+        assert!(second.iter().zip(plain).all(|(out, dry)| (*out - *dry * 0.5).abs() < 1e-6));
     }
 
     /// spec: ui/mixer.md §7: a slot's plugin processes its track; the LED bypasses it, the mix knob blends it.

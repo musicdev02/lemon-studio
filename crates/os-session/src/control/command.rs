@@ -1445,9 +1445,8 @@ pub fn track_number(p: &Project, id: u32) -> Result<u16, Error> {
     track_place(p, id).map(|i| p.mixer[i].index)
 }
 
-/// `track_place`, the hidden last track too: its mute state, which a solo sets as it does every track's (the
-/// interface shows it no light), and the undo of that.
-fn track_place_muted(p: &Project, id: u32) -> Result<usize, Error> {
+/// Mixer placement for effect, EQ and mute edits, including the Current utility track.
+fn track_place_including_current(p: &Project, id: u32) -> Result<usize, Error> {
     p.mixer.iter().position(|m| m.id.0 == id).ok_or_else(|| format!("no mixer track {id}"))
 }
 
@@ -1776,14 +1775,18 @@ impl Command {
             | Command::SetMisc { channel, .. }
             | Command::SetLayer { channel, .. } => Taken::Channel(Box::new(p.channels[channel_row(p, *channel)?].clone())),
             Command::SetStartValue { target, .. } => Taken::Start(*target, crate::init::placed(s, *target)),
-            Command::SetTrack { track, name: None, color: None, volume: None, pan: None, stereo: None, enabled: Some(_), polarity: None, swap: None, effects_enabled: None, separator: None, dock: None, threaded: None, latency_in: None, latency_out: None, audio_in: None, audio_out: None, rec_source: None, monitor: None, armed: None } => {
-                Taken::Track(Box::new(p.mixer[track_place_muted(p, *track)?].clone()))
+            Command::SetTrack { track, name: None, color: None, volume: None, pan: None, stereo: None, enabled: Some(_), polarity: None, swap: None, effects_enabled: None, separator: None, dock: None, threaded: None, latency_in: None, latency_out: None, audio_in: None, audio_out: None, rec_source: None, monitor: None, armed: None }
+            | Command::SetEq { track, .. } | Command::SetSlot { track, .. } => {
+                Taken::Track(Box::new(p.mixer[track_place_including_current(p, *track)?].clone()))
             }
-            Command::SetTrack { track, .. } | Command::ResetTrack { track } | Command::SetEq { track, .. } | Command::SetSlot { track, .. }
+            Command::SetTrack { track, .. } | Command::ResetTrack { track }
             | Command::SetSlotMainInput { track, .. } => {
                 Taken::Track(Box::new(p.mixer[track_place(p, *track)?].clone()))
             }
-            Command::AddEffect { track, .. } | Command::RemoveEffect { track, .. } | Command::LoadTrackState { track, .. } => {
+            Command::AddEffect { track, .. } | Command::RemoveEffect { track, .. } => {
+                Taken::EffectTrack(Box::new(p.mixer[track_place_including_current(p, *track)?].clone()), p.controller_links.clone())
+            }
+            Command::LoadTrackState { track, .. } => {
                 Taken::EffectTrack(Box::new(p.mixer[track_place(p, *track)?].clone()), p.controller_links.clone())
             }
             Command::SetSend { from, .. } => Taken::Track(Box::new(p.mixer[track_place(p, *from)?].clone())),
@@ -1862,8 +1865,8 @@ impl Command {
             Command::Put(t) => match &**t {
                 Taken::Settings(_) => Taken::Settings(Box::new(Settings::of(s))),
                 Taken::Channel(c) => Taken::Channel(Box::new(p.channels[channel_row(p, c.id.0)?].clone())),
-                Taken::Track(m) => Taken::Track(Box::new(p.mixer[track_place_muted(p, m.id.0)?].clone())),
-                Taken::EffectTrack(m, _) => Taken::EffectTrack(Box::new(p.mixer[track_place_muted(p, m.id.0)?].clone()), p.controller_links.clone()),
+                Taken::Track(m) => Taken::Track(Box::new(p.mixer[track_place_including_current(p, m.id.0)?].clone())),
+                Taken::EffectTrack(m, _) => Taken::EffectTrack(Box::new(p.mixer[track_place_including_current(p, m.id.0)?].clone()), p.controller_links.clone()),
                 Taken::Pattern(q) => Taken::Pattern(Box::new(p.patterns[pattern_place(p, q.id.0)?].clone())),
                 Taken::Lfo(id, _) => Taken::Lfo(*id, Box::new(clip_lfo(p, *id)?.clone())),
                 Taken::Arrangement(a) => {
@@ -2537,7 +2540,7 @@ impl Command {
                 let latency_in = latency_in.map(|v| unit("latency_in", v, -max, max)).transpose()?;
                 let latency_out = latency_out.map(|v| unit("latency_out", v, -max, max)).transpose()?;
                 let mute_only = name.is_none() && color.is_none() && volume.is_none() && pan.is_none() && stereo.is_none() && polarity.is_none() && swap.is_none() && effects_enabled.is_none() && separator.is_none() && dock.is_none() && threaded.is_none() && latency_in.is_none() && latency_out.is_none() && audio_in.is_none() && audio_out.is_none() && rec_source.is_none() && monitor.is_none() && armed.is_none();
-                let place = if mute_only { track_place_muted(&s.project, track)? } else { track_place(&s.project, track)? };
+                let place = if mute_only { track_place_including_current(&s.project, track)? } else { track_place(&s.project, track)? };
                 let m = &mut s.project.get_mut().mixer[place];
                 if let Some(n) = name {
                     m.name = text(&n);
@@ -2750,7 +2753,7 @@ impl Command {
                         return Err(format!("{name} must be {lo}..={hi}"));
                     }
                 }
-                let place = track_place(&s.project, track)?;
+                let place = track_place_including_current(&s.project, track)?;
                 let b = &mut s.project.get_mut().mixer[place].eq[usize::from(band)];
                 for (k, v) in [gain, frequency, width].into_iter().enumerate() {
                     if let Some(v) = v {
@@ -2760,7 +2763,7 @@ impl Command {
                 none
             }
             Command::AddEffect { track, slot, plugin } => {
-                let place = track_place(&s.project, track)?;
+                let place = track_place_including_current(&s.project, track)?;
                 let m = &s.project.mixer[place];
                 let k = match slot {
                     Some(k) if k < 10 => usize::from(k),
@@ -2789,7 +2792,7 @@ impl Command {
                 Ok(id_result("slot", id))
             }
             Command::RemoveEffect { track, slot } => {
-                let place = track_place(&s.project, track)?;
+                let place = track_place_including_current(&s.project, track)?;
                 if s.project.mixer[place].slots.get(usize::from(slot)).is_none_or(Option::is_none) {
                     return Err(format!("slot {slot} is empty"));
                 }
@@ -2802,7 +2805,7 @@ impl Command {
                 if slot > 9 || to > 9 {
                     return Err(format!("slots are 0..=9, not {}", slot.max(to)));
                 }
-                let t = track_number(&s.project, track)?;
+                let t = s.project.mixer[track_place_including_current(&s.project, track)?].index;
                 crate::edit::mixer::swap_slots(s, t, slot, to);
                 none
             }
@@ -2812,7 +2815,7 @@ impl Command {
                 if slot > 9 {
                     return Err(format!("slots are 0..=9, not {slot}"));
                 }
-                let place = track_place(&s.project, track)?;
+                let place = track_place_including_current(&s.project, track)?;
                 let m = &mut s.project.get_mut().mixer[place];
                 if let Some(v) = enabled {
                     m.slot_on[usize::from(slot)] = v;
@@ -3581,7 +3584,7 @@ impl Command {
                 if slot > 9 {
                     return Err(format!("slots are 0..=9, not {slot}"));
                 }
-                let t = track_number(&s.project, track)?;
+                let t = s.project.mixer[track_place_including_current(&s.project, track)?].index;
                 let msg = crate::edit::container::wrap_slot_in(s, t, slot, all)?;
                 s.control.settle(s.project.get_mut());
                 Ok(serde_json::json!({ "message": msg }))
@@ -3727,7 +3730,7 @@ fn put(s: &mut crate::session::Session, t: Taken) {
             }
         }
         Taken::Track(m) => {
-            if let Ok(place) = track_place_muted(&s.project, m.id.0) {
+            if let Ok(place) = track_place_including_current(&s.project, m.id.0) {
                 // Undo leaves its light and its arming as they are (arming is no part of the track, track-io.md §2.3).
                 let (on, armed) = (s.project.mixer[place].enabled, s.project.mixer[place].armed);
                 s.project.get_mut().mixer[place] = *m;

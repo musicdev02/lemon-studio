@@ -144,6 +144,8 @@ pub struct Shared {
     pace: Mutex<Option<Pace>>,
     /// Peaks per mixer track (L, R) since the mixer meters last read them (`TrackPeaks`).
     tracks: Mutex<TrackPeaks>,
+    /// Visible mixer selection monitored by the Current track, for every live engine.
+    current_mixer: Arc<AtomicU16>,
     /// Device blocks the queue could not fill since the program started.
     underruns: AtomicU64,
     /// Those of them that cut into sound: the block before the gap, or the one rendered with it, was not silent
@@ -765,6 +767,10 @@ impl Transport {
     pub fn take_track_peaks(&self) -> Vec<[f32; 2]> {
         let heard = self.paced().map(|p| p.played(Instant::now()));
         self.shared.tracks.lock().map(|mut t| t.take(heard)).unwrap_or_default()
+    }
+
+    pub fn select_current_mixer(&self, track: u16) {
+        self.shared.current_mixer.store(track, Ordering::Relaxed);
     }
 
     /// The sample rate streams open at (the audio settings' device and rate; what hosted plugins are activated at):
@@ -2024,6 +2030,7 @@ impl Audio {
         let mut e = engine(project, &mut self.library, rate, mode, &self.inst, kind != Kind::Preview);
         if kind != Kind::Preview {
             e.set_surface_press(self.shared.surface_press.clone());
+            e.follow_current_input(self.shared.current_mixer.clone());
         }
         // The device's output pairs, and its inputs for the mixer tracks that hear them (a preview hears none; spec:
         // audio/track-io.md §2.2).

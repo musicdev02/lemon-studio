@@ -81,6 +81,7 @@ fn view(s: &mut State, v: crate::session::View) {
             let slot = |t: u16, k: u8| slots.get(&(t, k)).copied().unwrap_or(Some((t, k)));
             // The mixer's selection follows its tracks; a selected track that went leaves track 1 selected.
             s.selected_mixer = track(s.selected_mixer).unwrap_or(1);
+            s.mixer.current_source = track(s.mixer.current_source).unwrap_or(0);
             s.mixer.sel = s.mixer.sel.iter().filter_map(|&t| track(t)).collect();
             crate::events::follow_targets(s, |target| os_model::target::moved(target, &track, &slot));
             // "Most recent" parameters, and Multilink's controls waiting for their controller, follow what they drive.

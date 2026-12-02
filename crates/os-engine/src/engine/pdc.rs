@@ -348,6 +348,10 @@ impl Engine {
                 TrackIn { out: m.latency.0, inp: m.latency.1, sends: m.routes.iter().map(|r| r.dest).collect(), chan: 0, slots }
             })
             .collect();
+        if let Some((source, current)) = self.current_pair() {
+            let extra = ins[current].slots;
+            ins[source].slots += extra;
+        }
         // Engine voices report none; a plugin channel counts also while it is switched off.
         for (c, ch) in self.channels.iter().enumerate() {
             if ch.instrument.0.is_some() && !self.pdc.manual {
@@ -740,6 +744,22 @@ mod tests {
         off.mixer[1].slot_on[0] = false;
         let late = export(&off, vec![(1, 0, Late::new(100))]);
         assert!(late == export(&off, vec![(1, 0, Late::new(0))]));
+    }
+
+    #[test]
+    fn current_utility_latency_stays_aligned_with_other_inserts() {
+        let mut p = project(&[1, 2], 4);
+        p.mixer[3].routes.clear();
+        let mut reference = engine(&p, Vec::new(), false);
+        let mut late = engine(&p, vec![(3, 0, Late::new(100))], false);
+        late.set_current_input(Some(1));
+        let (mut expected, mut output) = (vec![0.0; TICK * 16], vec![0.0; TICK * 16]);
+        reference.process(&mut expected);
+        late.process(&mut output);
+        assert_eq!(onset(&expected), 0);
+        assert_eq!(late.tracks[2].routes[0].pad.len(), 100);
+        assert_eq!(late.pdc.lag, 100);
+        assert!(expected == output, "the parallel live paths are sample-aligned");
     }
 
     /// spec: "Automatic": with Plugin delay compensation ▸ Automatic unticked a late slot is heard late (its track is

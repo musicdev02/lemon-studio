@@ -104,6 +104,8 @@ pub enum MHit {
     SlotLed(u8),
     /// An effect slot in an Extra large strip, even if another track is selected.
     StripEffect(u16, u8),
+    /// The Current utility track at the top of the scale.
+    Current,
     /// The level scale column.
     Scale,
     /// The current track's equaliser graph: a press grabs the band nearest the cursor's frequency.
@@ -299,6 +301,7 @@ pub struct MixerUi {
     /// Selected tracks besides the current one (Ctrl+click, §2).
     pub sel: Vec<u16>,
     pub layout: u8,
+    pub current_source: u16,
     /// Meter state per track (`meters::Meter`), fed by `feed_meters`.
     pub meters: Vec<crate::meters::Meter>,
     /// Meter ballistics and look.
@@ -363,7 +366,7 @@ pub const WAVE_LEN: usize = 600;
 
 impl Default for MixerUi {
     fn default() -> Self {
-        MixerUi { sel: Vec::new(), layout: saved_layout(), meters: Vec::new(),
+        MixerUi { sel: Vec::new(), layout: saved_layout(), current_source: 0, meters: Vec::new(),
             meter_cfg: Default::default(), meter_at: None, solo: None, wheel_grab: None, waveforms: false, waves: Vec::new(), extra: true,
             faders: FaderGroup::default(), move_grab: None }
     }
@@ -518,6 +521,9 @@ pub fn select(s: &mut State, n: u16, ctrl: bool) {
         s.mixer.sel.clear();
     }
     s.selected_mixer = n;
+    if n <= inserts(&s.session) {
+        s.mixer.current_source = n;
+    }
 }
 
 /// Left click (or press) on a mixer control.
@@ -575,6 +581,17 @@ pub fn hit(app: &mut App, h: MHit) -> Option<String> {
         }
         MHit::Extra => {
             s.mixer.extra = !s.mixer.extra;
+            None
+        }
+        MHit::Current => {
+            let utility = current_track(&s.session)?;
+            if s.selected_mixer == utility {
+                let source = s.mixer.current_source.min(inserts(&s.session));
+                select(s, source, false);
+            } else {
+                s.mixer.current_source = s.selected_mixer.min(inserts(&s.session));
+                select(s, utility, false);
+            }
             None
         }
         MHit::SlotName(i) | MHit::StripEffect(_, i) => {
@@ -2105,6 +2122,12 @@ pub fn feed_meters(s: &mut State, peaks: &[[f32; 2]]) -> bool {
 impl App {
     /// Mixer slot work on the UI thread (`plugin_tick`): create / open / close / drop hosted effect instances.
     pub fn mixer_tick(&mut self) {
+        let s = &mut self.state;
+        let last = inserts(&s.session);
+        if s.selected_mixer <= last {
+            s.mixer.current_source = s.selected_mixer;
+        }
+        s.session.transport.select_current_mixer(s.mixer.current_source.min(last));
         self.mixer_requests();
         self.sync_containers();
     }
@@ -2645,6 +2668,50 @@ mod tests {
         assert_eq!(a.state.selected_mixer, 1);
         assert!(a.state.shown(Win::PluginPalette));
         assert_eq!(a.state.palette.target, crate::plugin_menu::Target::Fx(Some(4)));
+    }
+
+    #[test]
+    fn current_track_edits_use_its_own_saved_effects() {
+        use crate::app::{Action, Win};
+        use os_ui::Canvas;
+
+        let mut a = app();
+        a.state.z = vec![Win::Mixer];
+        select(&mut a.state, 2, false);
+        let utility = current_track(&a.state.session).unwrap();
+        let mut canvas = Canvas::new(1920, 1080, 1.0).unwrap();
+        let click = |a: &mut App, canvas: &mut Canvas, action| {
+            a.paint(canvas, None);
+            let r = a.hits.iter().rev().find(|h| h.action == Action::Mix(action)).unwrap().rect;
+            a.mouse_move(r.cx(), r.cy());
+            a.mouse_down();
+            a.mouse_up();
+        };
+        click(&mut a, &mut canvas, MHit::Current);
+        assert_eq!(a.state.selected_mixer, utility);
+        assert_eq!(a.state.mixer.current_source, 2);
+        assert_eq!(name(&a.state.session, utility), "Current");
+        a.paint(&mut canvas, None);
+        assert!(!a.hits.iter().any(|h| h.action == Action::Mix(MHit::Route(1))));
+
+        run(&mut a, MCmd::AddContainer(0));
+        assert_eq!(slot_name(&a.state.session, utility, 0).as_deref(), Some(crate::container::CONTAINER));
+        assert!(slot_name(&a.state.session, 2, 0).is_none());
+        assert!(crate::history_ui::undo(&mut a.state).is_some());
+        assert!(slot_name(&a.state.session, utility, 0).is_none());
+        assert!(crate::history_ui::redo(&mut a.state).is_some());
+        click(&mut a, &mut canvas, MHit::Current);
+        assert_eq!(a.state.selected_mixer, 2);
+
+        let directory = std::env::temp_dir().join(format!("lemon-current-track-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("Current.lemon");
+        a.save_to(path.clone());
+        let mut back = App::new(None);
+        back.open(path);
+        let restored = current_track(&back.state.session).unwrap();
+        assert_eq!(slot_name(&back.state.session, restored, 0).as_deref(), Some(crate::container::CONTAINER));
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     fn app() -> App {

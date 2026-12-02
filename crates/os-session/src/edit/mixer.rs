@@ -20,6 +20,11 @@ pub fn inserts(s: &crate::session::Session) -> u16 {
     s.project.mixer.len().saturating_sub(2) as u16
 }
 
+/// The stored utility track following the visible inserts.
+pub fn current_track(s: &crate::session::Session) -> Option<u16> {
+    s.project.mixer.last().filter(|_| s.project.mixer.len() > 1).map(|m| m.index)
+}
+
 pub fn track(s: &crate::session::Session, n: u16) -> Option<&MixerTrack> {
     let tracks = &s.project.mixer;
     tracks.get(usize::from(n)).filter(|m| m.index == n).or_else(|| tracks.iter().find(|m| m.index == n))
@@ -29,9 +34,11 @@ pub fn track_mut(s: &mut crate::session::Session, n: u16) -> Option<&mut MixerTr
     s.project.get_mut().mixer.iter_mut().find(|m| m.index == n)
 }
 
-/// "Master", "Bus 3", or the track's own name.
+/// The track's own name or its mixer label.
 pub fn name(s: &crate::session::Session, n: u16) -> String {
-    track(s, n).and_then(|m| m.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| if n == 0 { "Master".into() } else { format!("Bus {n}") })
+    track(s, n).and_then(|m| m.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| {
+        if n == 0 { "Master".into() } else if current_track(s) == Some(n) { "Current".into() } else { format!("Bus {n}") }
+    })
 }
 
 /// A fader's value (unity when the track has none stored).

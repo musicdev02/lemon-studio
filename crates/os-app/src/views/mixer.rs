@@ -202,7 +202,12 @@ pub fn paint(ui: &mut Ui, s: &State, r: Rect, f: &FrameInfo) {
     // Header row: "C" (scale) and "M" (master) on a lighter band.
     let master_width = mx::strip_layout(s.mixer.master_layout()).width;
     ui.c.fill_rect(Rect::new(r.x + 1.0, ly.y(HEAD_Y0), SCALE_W + master_width - 1.0, HEAD_Y1 - HEAD_Y0 + 1.0), ui.t.s(0x2b2e30));
-    ui.c.text_center(Font::new(17), Rect::new(r.x + 12.0, ly.y(HEAD_Y0), 20.0, 21.0), ui.t.s(0x6d7275), "C");
+    let c = Rect::new(r.x + 1.0, ly.y(HEAD_Y0), SCALE_W - 1.0, 21.0);
+    let current = mx::current_track(&s.session);
+    let current_open = current == Some(s.selected_mixer);
+    let hover = current.is_some() && ui.hit(c, Action::Mix(MHit::Current), "Current: process the selected track's output");
+    let ink = if current_open { ui.t.accent } else if hover { ui.t.text } else { ui.t.s(0x6d7275) };
+    ui.c.text_center(Font::new(17), c, ink, "C");
     ui.c.text_center(Font::new(17), Rect::new(r.x + SCALE_W, ly.y(HEAD_Y0), master_width, 21.0), ui.t.s(0x6d7275), "M");
 
     // "C" column: the level scale with the current track's meter (spec: ui/mixer.md §9).
@@ -330,6 +335,10 @@ pub fn paint(ui: &mut Ui, s: &State, r: Rect, f: &FrameInfo) {
 /// The routing cables (spec: ui/mixer.md §5): one from the current track's ⬇ into each of its send knobs, sagging
 /// and swinging (crate::cable). Sockets on strips scrolled out of view still hold their cable's end.
 fn cables(ui: &mut Ui, s: &State, strips: Rect, docks: &Docks, scroll: f32, bottom: f32) {
+    if mx::current_track(&s.session) == Some(s.selected_mixer) {
+        s.cables.borrow_mut().clear();
+        return;
+    }
     let area = docks.area(strips);
     let socket_x = |n: u16| {
         let half = if n == 0 { docks.master_end - SCALE_W } else { s.mixer.strip_width() } / 2.0;
@@ -738,6 +747,10 @@ fn strip(ui: &mut Ui, s: &State, n: u16, left: f32, bottom: f32, _: &FrameInfo, 
     // a send knob where the current track sends, else the ▲ "route to this track" button; an orange "^" marks tracks that receive a route.
     let ay = by - 38.0;
     let cur = s.selected_mixer;
+    if mx::current_track(&s.session) == Some(cur) {
+        ui.c.pop_clip();
+        return;
+    }
     let cur_name = mx::name(&s.session, cur);
     if selected {
         down_arrow(ui, kx, ay);
@@ -875,12 +888,9 @@ fn slot_panel(ui: &mut Ui, s: &State, r: Rect) {
     ui.c.fill_rect(Rect::new(r.x - 1.0, r.y, 1.0, r.h), ui.t.s(0x1b1e20));
     ui.hit(r, Action::Swallow, "");
     let n = s.selected_mixer;
-    let track = s.session.project.mixer.iter().find(|m| m.index == n);
-    let title = match track.and_then(|m| m.name.clone()) {
-        Some(nm) => format!("Mixer - {nm}"),
-        None if n == 0 => "Mixer - Master".into(),
-        None => format!("Mixer - Bus {n}"),
-    };
+    let track = mx::track(&s.session, n);
+    let current = mx::current_track(&s.session) == Some(n);
+    let title = format!("Mixer - {}", mx::name(&s.session, n));
     ui.c.fill_rect(Rect::new(r.x, r.y, r.w, 23.0), t.window_title);
     ui.c.text_clip(Font::new(17), r.x + 1.0, r.y + 2.0, r.w - 70.0, ui.t.tx(0xd4dade), &title);
     ui.hit(Rect::new(r.x, r.y, r.w, 23.0), Action::WinDrag(Win::Mixer), "Drag to move");
@@ -898,33 +908,38 @@ fn slot_panel(ui: &mut Ui, s: &State, r: Rect) {
     // greyed out). Spec: audio/track-io.md §1.1, §2.3.
     let input_bg = ui.t.s(0x2b2e30);
     ui.c.fill_rect(Rect::new(r.x, r.y + 23.0, r.w, 36.0), input_bg);
-    let io = track.map_or((-1, os_model::REC_POST_EQ), |m| (m.audio_in, m.rec_source));
-    let icon = Rect::new(r.x + 3.0, r.y + 28.0, 21.0, 23.0);
-    let hov = ui.hit(icon, Action::Mix(MHit::RecSource), "Select what is included when recording audio");
-    // Grey while no input is chosen, orange once one is.
-    let ink = ui.hover_ink(hov, icon, if io.0 >= 0 { ui.t.h(0xf09a28) } else { ui.t.s(0x5a6266) }, ui.t.tx(0xffffff));
-    let mut g = Glyph::new();
-    g.polygon(&[(r.x + 7.0, r.y + 32.0), (r.x + 13.0, r.y + 32.0), (r.x + 18.0, r.y + 37.5), (r.x + 13.0, r.y + 43.0), (r.x + 7.0, r.y + 43.0)]);
-    ui.c.glyph(ink, &g);
-    let label = mx::REC_SOURCES.get(usize::from(io.1)).map_or("", |s| s.1);
-    let lf = Font::new(9).bold();
-    let lw = ui.c.text_width(lf, label);
-    ui.c.text(lf, r.x + 12.5 - lw / 2.0, r.y + 43.0, ink, label);
-    let (text, any) = mx::input_label(&s.session, n);
-    let combo = Rect::new(r.x + 27.0, r.y + 28.0, 159.0, 23.0);
-    if any {
-        let hov = ui.hit(combo, Action::Mix(MHit::Input), "Audio input source");
-        os_ui::kit::combo(ui.c, ui.t, combo, &text, Font::new(17), os_ui::kit::State::hover(hov));
+    if current {
+        let source = mx::name(&s.session, s.mixer.current_source);
+        ui.c.text_clip(Font::new(15), r.x + 9.0, r.y + 33.0, r.w - 18.0, ui.t.text, &format!("Listening to {source}"));
     } else {
-        off_combo(ui, combo, "Audio input source", &text, input_bg);
+        let io = track.map_or((-1, os_model::REC_POST_EQ), |m| (m.audio_in, m.rec_source));
+        let icon = Rect::new(r.x + 3.0, r.y + 28.0, 21.0, 23.0);
+        let hov = ui.hit(icon, Action::Mix(MHit::RecSource), "Select what is included when recording audio");
+        // Grey while no input is chosen, orange once one is.
+        let ink = ui.hover_ink(hov, icon, if io.0 >= 0 { ui.t.h(0xf09a28) } else { ui.t.s(0x5a6266) }, ui.t.tx(0xffffff));
+        let mut g = Glyph::new();
+        g.polygon(&[(r.x + 7.0, r.y + 32.0), (r.x + 13.0, r.y + 32.0), (r.x + 18.0, r.y + 37.5), (r.x + 13.0, r.y + 43.0), (r.x + 7.0, r.y + 43.0)]);
+        ui.c.glyph(ink, &g);
+        let label = mx::REC_SOURCES.get(usize::from(io.1)).map_or("", |s| s.1);
+        let lf = Font::new(9).bold();
+        let lw = ui.c.text_width(lf, label);
+        ui.c.text(lf, r.x + 12.5 - lw / 2.0, r.y + 43.0, ink, label);
+        let (text, any) = mx::input_label(&s.session, n);
+        let combo = Rect::new(r.x + 27.0, r.y + 28.0, 159.0, 23.0);
+        if any {
+            let hov = ui.hit(combo, Action::Mix(MHit::Input), "Audio input source");
+            os_ui::kit::combo(ui.c, ui.t, combo, &text, Font::new(17), os_ui::kit::State::hover(hov));
+        } else {
+            off_combo(ui, combo, "Audio input source", &text, input_bg);
+        }
+        let clock = Rect::new(r.x + 192.0, r.y + 29.0, 21.0, 21.0);
+        let lat = mx::track(&s.session, n).map_or(0.0, |m| m.latency_in);
+        let hov = ui.hit(clock, Action::Mix(MHit::InLatency), format!("Input latency  {}", mx::latency_text(lat)));
+        let mut g = Glyph::new();
+        g.ring(r.x + 202.0, r.y + 39.5, 8.5, 1.8).rect(r.x + 201.2, r.y + 34.0, 1.6, 6.5).rect(r.x + 201.2, r.y + 38.9, 5.0, 1.6);
+        let ink = ui.hover_ink(hov, clock, if lat != 0.0 { ui.t.h(0xf09a28) } else { ui.t.tx(0xd4dade) }, ui.t.tx(0xffffff));
+        ui.c.glyph(ink, &g);
     }
-    let clock = Rect::new(r.x + 192.0, r.y + 29.0, 21.0, 21.0);
-    let lat = mx::track(&s.session, n).map_or(0.0, |m| m.latency_in);
-    let hov = ui.hit(clock, Action::Mix(MHit::InLatency), format!("Input latency  {}", mx::latency_text(lat)));
-    let mut g = Glyph::new();
-    g.ring(r.x + 202.0, r.y + 39.5, 8.5, 1.8).rect(r.x + 201.2, r.y + 34.0, 1.6, 6.5).rect(r.x + 201.2, r.y + 38.9, 5.0, 1.6);
-    let ink = ui.hover_ink(hov, clock, if lat != 0.0 { ui.t.h(0xf09a28) } else { ui.t.tx(0xd4dade) }, ui.t.tx(0xffffff));
-    ui.c.glyph(ink, &g);
 
     // Ten effect slots.
     for i in 0..10 {
@@ -1066,6 +1081,10 @@ fn slot_panel(ui: &mut Ui, s: &State, r: Rect) {
     // Output rows at the bottom: the track latency combo, then the output combo.
     ui.c.fill_rect(Rect::new(r.x, b - 66.0, r.w, 1.0), ui.t.s(0x1f2224));
     ui.c.fill_rect(Rect::new(r.x, b - 33.0, r.w, 1.0), ui.t.s(0x1f2224));
+    if current {
+        ui.c.text_clip(Font::new(15), r.x + 9.0, b - 26.0, r.w - 18.0, ui.t.text_dim, "Returns to selected track");
+        return;
+    }
     let lat = mx::track(&s.session, n).map_or(0.0, |m| m.latency_out);
     let hov = ui.hit(Rect::new(r.x + 3.0, b - 60.0, r.w - 6.0, 22.0), Action::Mix(MHit::OutLatency), format!("Track latency  {}", mx::latency_text(lat)));
     let mut g = Glyph::new();
