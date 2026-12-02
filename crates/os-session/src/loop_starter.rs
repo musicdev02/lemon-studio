@@ -509,7 +509,7 @@ mod tests {
         Plan::prepare(&s, &sources, settings).unwrap().apply(&mut s);
         let project = dir.join("Matched.lemon");
         let before = s.project.clone();
-        crate::project_io::write_in(&mut s, &project, before, Vec::new(), &mut |_| {}).0.unwrap();
+        crate::project_io::write_in(&mut s, &project, before, Vec::new(), crate::project_io::WriteKind::Project, &mut |_| {}).0.unwrap();
         let (_, mut song, _) = crate::project_io::read(&project).unwrap();
         assert_eq!(song.tempo, Some(240.0));
         let clips = &song.arrangement().unwrap().clips;

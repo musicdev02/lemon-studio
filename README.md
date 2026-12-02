@@ -47,8 +47,8 @@ loads your CLAP, VST3 and VST2 plugins.
   randomize them.
 - **Arranger.** Paint pattern, audio and automation clips, mark sections, keep several arrangements in one project, and
   launch clips live in performance mode.
-- **Mixer.** Route any track to any other, stack effects in slots and feed sidechains, with plugin delay compensation
-  keeping everything in time.
+- **Mixer.** Use up to 500 inserts, stack effects in slots, feed sidechains and build parallel stereo paths in a
+  Container. Plugin delay compensation keeps paths in time.
 - **Automation.** Automate instrument, mixer and plugin controls with clips, or record your moves into a pattern.
 - **Recording and audio editing.** Record notes and audio, and edit audio in Tesla, the built-in audio editor.
 - **Time stretching.** Fit samples and audio clips to the project's tempo.
@@ -77,14 +77,14 @@ loads your CLAP, VST3 and VST2 plugins.
 
 ### Built-in plugins
 
-Lemon Studio has 30 plugins built in. All but Lemon MIDI Out and Lemon Container also work as free VST3 and CLAP plugins
-in other DAWs. The [catalogue](https://getlemonstudio.app/instruments-and-effects/) says what each one does.
+Lemon Studio has 31 plugins built in. Its instruments and effects also ship as free VST3 and CLAP plugins for other
+DAWs. The [catalogue](https://getlemonstudio.app/instruments-and-effects/) describes the standalone plugins.
 
 | Kind | Plugins |
 |---|---|
 | Instruments | Lemon Sampler, Lemon Trio, Citrus, Smith, Lemon Slicer, Lemon Drum Sampler, Lemon SoundFont Player |
 | Effects | Lemon Parametric EQ, Lemon Limiter, Lemon Reverb, Lemon Delay, Lemon Chorus, Lemon Flanger, Lemon Phaser, Lemon Filter, Lemon Vocoder, Lemon Soft Clipper, Lemon Fast Distortion, Lemon Transient Processor, Lemon Balance, Lemon Stereo Enhancer, Lemon Stereo Shaper, Pulp Filter, Press, Lemon Drop |
-| Controllers | Lemon Peak Controller, Lemon Formula Controller |
+| Controllers | Lemon Peak Controller, Lemon Formula Controller, Lemon Control Surface |
 | Tools | Tesla, Lemon MIDI Out, Lemon Container |
 
 ### Project files
@@ -103,11 +103,11 @@ unsupported FL plugins and files it cannot open. Keep the source project and its
 | Instrument rack | ✅ | Step sequencing, channel loops, arpeggio, echo, gate, time shift, tracking, layers and pattern groups |
 | Piano roll | ✅ | Note colors and properties, scales, chords, note tools and release velocity on compatible instruments |
 | Arranger | ✅ | Variable meter, per-clip pitch, pan and reverse, track heights and plugin-aware consolidation and stems |
-| Mixer and routing | ✅ | Sends, inserts and sidechains in the main mixer layout |
+| Mixer and routing | ✅ | Up to 500 inserts, eight layouts, sends, sidechains and parallel stereo Containers |
 | Plugin hosting | ✅ | CLAP, VST3 and VST2 with multi-output instruments |
 | Built-in plugins | ✅ | Slicer stretching, drum pad buses and envelopes, Vocoder controls, EQ audition and SoundFont sends |
-| Automation | ✅ | Editable clip targets, internal controller links, recorded gestures and an event editor |
-| Recording | ✅ | Mixer and Quick Record audio, loop take lanes and playlist punch markers |
+| Automation | ✅ | Editable clip targets, Control Surface, controller links, recorded gestures and an event editor |
+| Recording | ✅ | Mixer and Quick Record audio, loop takes, range comping and playlist punch markers |
 | Audio editing (Tesla) | ✅ | |
 | Time stretching | ✅ | |
 | Audio and MIDI export | ✅ | |

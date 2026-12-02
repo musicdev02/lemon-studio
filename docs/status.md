@@ -51,6 +51,11 @@ limits. Disabled controls show their availability in the hint panel. [Project ro
   it; it stays above the main window on Windows, macOS and X11 (not under Wayland)
 - Advanced looping (the loop button's third loop type): each row's loop box takes a loop point, Step, Beat or Bar,
   and the row loops at the end of its last used step rounded up to it
+- **Loop Starter** builds an arrangement from local files. Audition tagged loops using their embedded source
+  bounds, pick a tempo or target note, and lock chosen sources before shuffling alternatives from their folders.
+  Send fitted loops to separate or grouped Playlist tracks and build editable step patterns from one-shots.
+- **Create instrument** captures a rack instrument to a stereo SoundFont across a chosen note range and opens the
+  bank in a new Lemon SoundFont Player channel. The rack insertion is one Undo step.
 - Select unused channels and Purge unused audio clips (TOOLS menu and the rack's menu; purge asks first)
 - Deleting channels or a pattern asks first, unless the box's Remember my choice was ticked or the question
   is turned off in General settings ▸ Hints and warnings ▸ Manage messages
@@ -159,7 +164,10 @@ limits. Disabled controls show their availability in the hint panel. [Project ro
 
 - Mixer tracks, sends, effect slots and meters
 - The mixer layout menu offers eight insert-strip layouts, from Compact to Extra large. Alternate layouts move
-  the fader and meter to the other side of each insert. The master stays fixed and the choice is saved in settings.
+  the fader and meter to the other side of each insert. Extra large shows the active and bypassed effects on
+  each track and the fixed master. Open an effect or its menu directly from its strip. The choice is saved in settings.
+- Projects support up to 500 mixer inserts. Send levels and automation targets retain their destinations on save,
+  reopen and track moves, including destinations above track 255.
 - Several tracks selected (Ctrl+click, or Ctrl+Shift+drag across strips, which adds to the selection) move their
   faders together, each by the same number of dB; Shift+wheel over a strip moves its track
 - Polarity and stereo swap, main volume and main pitch
@@ -210,8 +218,11 @@ limits. Disabled controls show their availability in the hint panel. [Project ro
   the slot's own switch and mix stay the slot's (a slot whose mix a clip drives keeps it, its effect starting at wet
   100 %). A member window's menu sets the effect's own name, colour, icon and CPU switches (Auto-bypass when silent
   passes a silent effect by), one undo step each, shown in the container's window and the effect's window title and
-  saved with the container. A project's Patcher slots open as containers when the patch is one plain serial chain of
-  effects; other patches are kept and pass dry
+  saved with the container. **Audio routing** opens a stereo graph where cables connect member outputs to inputs.
+  Parallel paths mix at each destination with aligned latency. Right-click a destination to adjust cable gain or
+  disconnect a cable. The graph is saved in `.lemon` and each change has an Undo step.
+- Imported Patcher slots open as containers when their linked effects form a serial chain or a supported
+  single-bus stereo graph. Patches with sidechains, event links or multiple audio buses retain their original state.
 - Instrument containers: the channel rack menu's Wrap in container (the original's Patcherize) moves a plugin
   channel's instrument, with its state, into a container on the channel, one undo step. The channel stays a channel
   (its name, steps, piano roll, mixer track, volume and pan); the container plays its notes through its plugins in
@@ -234,7 +245,10 @@ limits. Disabled controls show their availability in the hint panel. [Project ro
 - VST2 shells (one file offering several plugins); a VST2 plugin's state is saved in the layout FL Studio's projects use
 - Multi-output instruments (CLAP, VST3, VST2): each extra output plays into a mixer track after the channel's own,
   picked from the plugin window menu's Outputs ▸, or all at once with Auto map outputs. Saved where FL Studio keeps
-  output ports, and counted by delay compensation. Not yet: effects' extra outputs
+  output ports, and counted by delay compensation.
+- A supported CLAP or VST3 effect can send its first auxiliary stereo pair over an existing forward mixer cable
+  through the slot's Outputs menu. Its delay compensation is independent of the main send, including a cable
+  whose main level is zero. Native projects keep the assignment.
 - A plugin that crashes is stopped (its slot passes the sound through) instead of closing Lemon Studio. On macOS
   and Linux this is new, and on macOS a crash in a plugin's editor still closes Lemon Studio
 - 32-bit VST2 plugins on Windows, through a bridge: each runs in a 32-bit helper process of its own (carried inside
@@ -436,6 +450,10 @@ and Touch controller. Kept with the program's settings, not the project. Which w
   with the knob's value there (one undo step). Mixer and toolbar knobs have a shorter menu without them
 - Edit clip destinations in the clip's panel. Start with a control's menu or create a free clip from ADD and assign
   one or more targets. Internal controller links to Peak and Formula outputs can be edited and persist in native saves.
+- **Control Surface** hosts up to eight named faders, knobs and latching switches with stable controller routes.
+  Add, reorder or remove controls from the editor. Undo restores control state and removed links.
+- Single-control **MIDI Learn** pins a device input to a control in the project. **Override global mapping** stores
+  a focus-following mapping in application settings. Matching project links take precedence.
 - The event editor can detach, save and load events, change its target, edit time markers, trim, center and smooth
   values. Turning events into a clip supports a sensitivity setting.
 
@@ -479,6 +497,8 @@ and Touch controller. Kept with the program's settings, not the project. Which w
 - File settings ▸ Backup: Autosave backs a changed project up at its interval into the user folder's
   `Projects/Backup` (or the data folder's `Backup`), keeping the newest Maximum (100 unless changed) per project;
   saving over a file keeps a copy of the old one there
+- Backup histories are scoped to each named project's path. Revert offers the next readable backup for confirmation
+  when the newest copy is damaged. Media paths resolve from the original project's location during recovery.
 - FILE ▸ Revert to last backup opens the project's newest backup (asking about unsaved changes first, as Open
   does); Save as template... keeps a copy in the user folder's `Templates`, and New from template ▸ starts an
   untitled project from one (or Empty); Save to new project folder... saves into a folder named after the project,
@@ -648,7 +668,8 @@ and Touch controller. Kept with the program's settings, not the project. Which w
   selection (General or Vocal) at a reverb time it measures there; both preview, with undo
 - Tesla's Edit > Undo mix (envelope) ▸ mixes an earlier state of the sample back in by the all-purpose envelope (the
   top undoes, the bottom keeps the change)
-- Not yet: Edit > Undo mix (spectral)
+- Tesla's **Edit > Undo mix (spectral)** previews and restores selected frequency bands from an earlier aligned
+  sample state. Accept applies one Undo step.
 
 ## ✅ Exporting audio
 
@@ -706,6 +727,8 @@ and Touch controller. Kept with the program's settings, not the project. Which w
 - With Loop record enabled, each note pass replaces earlier notes in the range unless Blend is on. Mixer and Quick
   Record audio passes become separate WAVs. The arranger initially plays the longest pass, favoring the most recent
   on a tie. Use a clip's Recording takes menu to choose a different lane.
+- Select time on the Playlist ruler, then choose **Use take in time selection** from a recording clip's menu.
+  The edit keeps the existing take outside the replacement range and where a shorter take has no audio.
 - Start and Stop Recording markers bound the audio recorded into the arranger. Punched-in sections have independent
   groups of alternate passes. Captured clips keep their measured musical spans when the tempo changes.
 - One-click audio recording (the toolbar's microphone, TOOLS): pick an input (an ASIO driver's inputs, else the
