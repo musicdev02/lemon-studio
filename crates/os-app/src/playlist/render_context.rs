@@ -77,18 +77,19 @@ fn effect_inputs(project: &Project) -> (Vec<BTreeSet<usize>>, Vec<BTreeSet<usize
             } else {
                 key
             };
-            if main > 0 {
-                main_inputs[t].extend(incoming.get(main - 1));
-            }
-            if key > 0 {
-                let source = incoming.get(key - 1).or_else(|| (limiter || vocoder).then(|| incoming.last()).flatten());
+            let input = |port: usize| {
+                let index = port.checked_sub(1)?;
+                incoming.get(index).or_else(|| incoming.last().filter(|_| limiter || vocoder)).copied()
+            };
+            main_inputs[t].extend(input(main));
+            if let Some(source) = input(key) {
                 // Vocodex can mix the carrier or modulator directly into its output, including from a zero-level send.
                 let wrapped_vocoder = crate::project_plugins::wrapped_slot(effect)
                     .is_some_and(|plugin| plugin.name == crate::plugins::LEMON_VOCODER);
                 if vocoder || wrapped_vocoder {
-                    main_inputs[t].extend(source);
+                    main_inputs[t].insert(source);
                 } else {
-                    key_inputs[t].extend(source);
+                    key_inputs[t].insert(source);
                 }
             }
         }
@@ -327,6 +328,44 @@ mod tests {
         isolate(&mut project, |_| false);
 
         assert!(project.arrangement().unwrap().clips.is_empty());
+    }
+
+    #[test]
+    fn native_vocodex_main_fallback_cannot_leak_an_unselected_key_into_a_stem() {
+        use os_engine::effects::vocoder::{self, CAR, MOD, MOD_HP, MOD_INPUT, WET};
+
+        let mut project = keyed_project();
+        project.ppq = 96;
+        project.tempo = Some(120.0);
+        let key = project.mixer[1].slots[0].as_ref().unwrap();
+        let state = os_flp::wrapper::set_input_port(&key.state, 1, 2).unwrap();
+        project.mixer[1].slots[1] = Some(SlotPlugin { state, ..key.clone() });
+        let mut state = vocoder::default_state();
+        let at = vocoder::settings_at(&state).unwrap();
+        for (field, value) in [(MOD_INPUT, 3i32), (MOD, 12800), (MOD_HP, 0), (CAR, 0), (WET, 0)] {
+            state[at + 4 * field..at + 4 * field + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        project.mixer[1].slots[0] = Some(SlotPlugin { id: Id::NONE, name: crate::effect_ports::VOCODEX_FILE_NAME.into(), state });
+        project.mixer.push(os_model::MixerTrack { routes: vec![1], send_levels: vec![(1, 0.0)], ..MixerTrack::new(3) });
+        let path = std::env::temp_dir().join(format!("lemon-vocoder-stem-{}.wav", std::process::id()));
+        let mut file = std::fs::File::create(&path).unwrap();
+        os_engine::wav::write_f32_stereo(&mut file, 44_100, &vec![0.3; 88_200]).unwrap();
+        drop(file);
+        project.channels.push(os_model::Channel { index: 1, mixer_track: 3, sample_path: Some(path.to_string_lossy().into_owned()), ..crate::edit::playlist::audio_clip_channel() });
+        project.channels.push(os_model::Channel { index: 2, mixer_track: 1, ..crate::edit::playlist::audio_clip_channel() });
+        let clips = &mut project.arrangement_mut().unwrap().clips;
+        clips.push(Clip::new(0, 96, 2, ClipSource::Channel(1)));
+        clips.push(Clip::new(0, 96, 0, ClipSource::Channel(2)));
+
+        let render = |p: &Project| {
+            let mut engine = os_engine::Engine::new(p, &mut os_engine::SampleLibrary::default(), 44_100, os_engine::PlayMode::Song);
+            engine.render_all(512)
+        };
+        assert!(render(&project).iter().any(|s| s.abs() > 0.2), "native Vocodex plays the last cable as its main fallback");
+        isolate(&mut project, |clip| clip.track == 0);
+        let isolated = render(&project);
+        let _ = std::fs::remove_file(path);
+        assert!(isolated.iter().all(|s| s.abs() < 1e-5), "the stem played the unselected main input as a key source");
     }
 
     #[test]
