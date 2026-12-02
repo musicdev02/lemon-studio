@@ -819,7 +819,9 @@ impl Logic {
             }
             Some(Drag::Loop { which, both, x0, s0, e0 }) => {
                 let area = view::wave_area();
-                let d = (x - x0) / area.w * self.view.wave_len as f32;
+                let frames = self.params.frames.load(Ordering::Relaxed);
+                let (_, span) = view::wave_range(&self.view, frames as usize);
+                let d = (x - x0) / area.w * (span / f64::from(frames.saturating_sub(1).max(1))) as f32;
                 if both {
                     let d = d.clamp(-s0, 1.0 - e0);
                     self.set("loop_start", s0 + d);
@@ -1206,9 +1208,9 @@ impl Logic {
         if text.trim() == self.value_text(id).trim() {
             return;
         }
-        let frames = self.params.frames.load(Ordering::Relaxed) as f32;
         let typed = if matches!(id, "loop_start" | "loop_end") {
-            text.trim().split_whitespace().next().and_then(|n| n.parse::<f32>().ok()).map(|n| (n / frames.max(1.0)).clamp(0.0, 1.0))
+            let last = self.params.frames.load(Ordering::Relaxed).saturating_sub(1).max(1);
+            text.trim().split_whitespace().next().and_then(|n| n.parse::<f32>().ok()).map(|n| (n / last as f32).clamp(0.0, 1.0))
         } else {
             parse_value(&self.vals, id, text)
         };
@@ -3141,6 +3143,50 @@ mod tests {
     }
 
     #[test]
+    fn a_waveform_preview_and_a_host_note_release_independently() {
+        let mut editor = logic(0);
+        let (x, y) = centre(&editor, &Target::Wave(view::wave_area()));
+        let mut engine = crate::dsp::Engine::new(48000.0);
+        engine.sample = Some(Arc::new(os_engine::Sample { rate: 48000, left: vec![0.25; 512], right: vec![-0.125; 512] }));
+        engine.looped = Some((96, 127));
+        let block = crate::dsp::Block { loop_on: true, ..Default::default() };
+        let apply_preview = |engine: &mut crate::dsp::Engine, actions| {
+            for action in actions {
+                match action {
+                    Act::Note(key, velocity, true) => engine.note_on(key, f32::from(velocity) / 127.0, &block),
+                    Act::Note(key, _, false) => engine.note_off(key, &block),
+                    _ => {}
+                }
+            }
+        };
+        let render = |engine: &mut crate::dsp::Engine| {
+            let (mut left, mut right) = ([0.0; 4096], [0.0; 4096]);
+            engine.render(&mut left, &mut right, &block);
+            (left[4095], right[4095])
+        };
+
+        engine.note_on_id(60, 100.0 / 128.0, Some(42), &block);
+        let single = render(&mut engine);
+        apply_preview(&mut engine, editor.down(x, y, Btn::Left, Mods::default(), false));
+        let both = render(&mut engine);
+        apply_preview(&mut engine, editor.up(Btn::Left));
+        let after_preview = render(&mut engine);
+        eprintln!("Held host, both, after preview release: {single:?}, {both:?}, {after_preview:?}");
+        assert!(single.0 > 0.2 && both.0 > single.0 * 1.8);
+        assert_eq!(after_preview, single);
+        assert!(engine.take_ended().next().is_none());
+
+        apply_preview(&mut engine, editor.down(x, y, Btn::Left, Mods::default(), false));
+        assert_eq!(render(&mut engine), both);
+        engine.note_release(60, None, 0.5, &block);
+        assert!(render(&mut engine).0 > 0.2, "a key-only host note-off leaves the preview intact");
+        assert_eq!(engine.take_ended().collect::<Vec<_>>(), [(60, Some(42))]);
+        apply_preview(&mut engine, editor.up(Btn::Left));
+        assert_eq!(render(&mut engine), (0.0, 0.0));
+        assert!(engine.take_ended().next().is_none());
+    }
+
+    #[test]
     fn envelope_graph_follows_the_measured_law() {
         let l = logic(1);
         // Defaults: nodes at x 19, 47, 75, 100, 127 (measured, spec §3).
@@ -3165,6 +3211,40 @@ mod tests {
         assert!((l.vals.norm("fine") - 0.75).abs() < 0.01, "{}", l.vals.norm("fine"));
         l.down(x, r.cy(), Btn::Middle, Mods::default(), false);
         assert_eq!(l.vals.norm("fine"), l.vals.default_norm("fine"));
+    }
+
+    #[test]
+    fn typed_loop_bounds_name_inclusive_frames() {
+        let mut l = logic(0);
+        l.params.frames.store(33, Ordering::Relaxed);
+        assert_eq!(l.value_text("loop_end"), "32");
+        l.typed("loop_start", "10");
+        l.typed("loop_end", "11");
+        assert_eq!(l.vals.norm("loop_start"), 10.0 / 32.0);
+        assert_eq!(l.vals.norm("loop_end"), 11.0 / 32.0);
+        assert_eq!(l.value_text("loop_start"), "10");
+        assert_eq!(l.value_text("loop_end"), "11");
+    }
+
+    #[test]
+    fn use_loop_points_controls_unfolding_without_changing_the_ping_pong_setting() {
+        let mut l = logic(0);
+        let click = |l: &mut Logic, id: &str| {
+            let target = Target::Toggle(id.into());
+            let rect = l.hits.iter().find(|hit| hit.t == target).unwrap().r;
+            l.down(rect.cx(), rect.cy(), Btn::Left, Mods::default(), false);
+            l.up(Btn::Left);
+        };
+        click(&mut l, "fx_reverse");
+        click(&mut l, "loop_pingpong");
+        let settings = l.params.fx_key(120.0, 48000);
+        assert_ne!(settings.fx.flags & os_model::SampleFx::REVERSE, 0);
+        assert!(settings.fx.ping_pong);
+        click(&mut l, "loop_use");
+        assert!(l.params.sample_fx().ping_pong);
+        assert!(!l.params.fx_key(120.0, 48000).fx.ping_pong);
+        click(&mut l, "loop_use");
+        assert_eq!(l.params.fx_key(120.0, 48000), settings);
     }
 
     /// A typed text several values show keeps the current value, else the default; finer texts and plain numbers

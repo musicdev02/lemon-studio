@@ -112,8 +112,8 @@ pub fn with_lost(placed: String, dropped: u64) -> String {
     }
 }
 
-/// Close the device and let the writer finish the WAVs.
-fn finish(s: &mut Session) {
+/// Close the input now and let the writer finish its WAVs in the background.
+pub fn finish_in(s: &mut Session) {
     let Some(r) = s.audio_rec.as_mut().filter(|r| !r.ending) else { return };
     let t = &s.transport;
     let device = t.opened();
@@ -124,13 +124,13 @@ fn finish(s: &mut Session) {
         _ => 0,
     };
     let clock = t.end_input_recording();
+    capture().stop();
     let (head, passes) = clock.as_ref().and_then(|c| c.boundaries(rate)).unwrap_or_else(|| {
         let head = if r.est.1 > 0 { (r.est.0 / f64::from(r.est.1)).round() as i64 } else { capture().frames() as i64 };
         (head, Vec::new())
     });
     let timeline_end = clock.as_ref().and_then(crate::transport::InputRecordingClock::timeline_end);
     r.unmarked_passes = clock.map_or(0, |c| c.omitted);
-    capture().stop();
     r.stream = None;
     let tail = capture().finish();
     r.dropped = capture().dropped();
@@ -149,7 +149,7 @@ fn finish(s: &mut Session) {
 /// Close the old input if Stop was pressed before the next recording tick.
 pub fn finish_if_stopped(s: &mut Session) {
     if !s.transport.playing() || s.transport.paused() {
-        finish(s);
+        finish_in(s);
     }
 }
 
@@ -160,7 +160,7 @@ pub fn busy(s: &Session) -> bool {
 
 /// Finish the current input to disk without placing it.
 pub fn cancel_in(s: &mut Session) {
-    finish(s);
+    finish_in(s);
     s.audio_rec = None;
 }
 
@@ -189,7 +189,7 @@ pub fn tick_in(s: &mut Session, lock_len: Option<(os_model::ClipSource, u32)>) -
         if t.playing() && !t.paused() && s.rec.armed {
             return None;
         }
-        finish(s);
+        finish_in(s);
         return None;
     }
     // Adding a previous take during a new recording would feed it back into the live mixer.

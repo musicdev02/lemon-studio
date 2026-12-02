@@ -20,9 +20,10 @@ use crate::missing::*;
 pub fn search_folders(s: &State) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     let source = s.session.path.as_deref().or(s.session.template_source.as_deref());
-    let project = source.and_then(|p| p.parent())
+    let origin = source.map(crate::project_files::physical_project_path);
+    let project = origin.as_deref().and_then(Path::parent)
         .map(|d| if d.as_os_str().is_empty() { PathBuf::from(".") } else { d.to_path_buf() });
-    let data = crate::data_folder_ui::folder(s);
+    let data = crate::data_folder::resolve(&s.session.project, s.session.path.as_ref().and(origin.as_deref()));
     let samples = data.as_ref().map(|d| d.join(crate::data_folder::SAMPLES_DIR));
     for d in project.into_iter().chain(data).chain(samples) {
         if !dirs.contains(&d) {

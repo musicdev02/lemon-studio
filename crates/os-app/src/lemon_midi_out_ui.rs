@@ -212,6 +212,68 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn piano_roll_drum_labels_follow_midi_out_channel_and_color_after_reopen() {
+        use crate::app::{Action, Win};
+        use os_model::Note;
+
+        let dir = std::env::temp_dir().join(format!("lemon-midi-drum-labels-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Percussion.lemon");
+        let mut app = app();
+        assert!(app.add_midi_out().is_some());
+        let row = app.state.plugin_channel;
+        let channel = app.state.session.project.channels[row].index;
+        let settings = Settings { channel: 9, ..Settings::default() };
+        set_row_settings(app.state.session.project.get_mut(), row, &settings);
+        crate::piano::pattern_mut(&mut app.state.session).notes = vec![
+            Note { key: 36, length: 72, group: 2, ..Note::step(channel, 0) },
+            Note { key: 42, length: 72, group: 9, ..Note::step(channel, 96) },
+        ];
+        app.state.raise(Win::PianoRoll);
+        crate::piano::center_keys(&mut app.state, 400.0);
+        let mut canvas = os_ui::Canvas::new(1280, 720, 1.0).unwrap();
+        let labels = |app: &mut App, canvas: &mut os_ui::Canvas| {
+            app.paint(canvas, None);
+            (0..2).map(|i| {
+                app.hits.iter().find(|h| h.action == Action::PianoNote(i)).unwrap().hint.to_string()
+            }).collect::<Vec<_>>()
+        };
+        let keyboard_name = |app: &mut App, key| {
+            let keys = app.hits.iter().find(|h| h.action == Action::PianoKeys).unwrap().rect;
+            let grid = app.piano_geom().unwrap();
+            app.mouse_move(keys.cx(), grid.y_of(key) + grid.row / 2.0);
+            app.hint.to_string()
+        };
+        let fixed = labels(&mut app, &mut canvas);
+        assert!(fixed[0].starts_with("Bass Drum 1 ") && fixed[1].starts_with("Closed Hi-Hat "));
+        assert_eq!(keyboard_name(&mut app, 36), "Bass Drum 1 / 36");
+
+        let settings = Settings { channel: 4, map_color: true, ..settings };
+        set_row_settings(app.state.session.project.get_mut(), row, &settings);
+        app.state.piano.colour = 9;
+        let mapped = labels(&mut app, &mut canvas);
+        let note_name = crate::note_names::note_name(&app.state.session.settings, 36);
+        assert!(mapped[0].starts_with(&note_name));
+        assert!(mapped[1].starts_with("Closed Hi-Hat "));
+        assert_eq!(keyboard_name(&mut app, 42), "Closed Hi-Hat / 42");
+        assert!(app.save_to_result(path.clone()), "{:?}", app.state.message);
+
+        let mut reopened = App::new(None);
+        reopened.open(path.clone());
+        assert_eq!(row_settings(&reopened.state.session.project, row), Some(settings));
+        reopened.state.selected_channel = row;
+        reopened.state.piano.colour = 9;
+        reopened.state.raise(Win::PianoRoll);
+        crate::piano::center_keys(&mut reopened.state, 400.0);
+        assert_eq!(labels(&mut reopened, &mut canvas), mapped);
+        assert_eq!(keyboard_name(&mut reopened, 42), "Closed Hi-Hat / 42");
+        assert_eq!(drum_name(35), Some("Acoustic Bass Drum"));
+        assert_eq!(drum_name(81), Some("Open Triangle"));
+        assert_eq!(drum_name(82), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// ADD ▸ MIDI Out makes a channel holding the original's plugin and default state; the window's knobs edit the
     /// state in place; a save keeps it byte for byte and a reopened project plays it again (spec §6.1-6.3).
     #[test]

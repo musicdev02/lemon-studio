@@ -1839,6 +1839,8 @@ pub struct Clip {
     pub window: Option<(f64, f64)>,
     /// Musical span measured when this audio was captured or rendered. The source still plays at its own rate.
     pub timeline_length: Option<u32>,
+    /// How many ticks of the automation placement's LFO have already played at this piece's start.
+    pub automation_lfo_ticks: u32,
     /// Lemon Studio's take lane, independent of the FLP clip group used to move clips together.
     pub recording: Option<RecordingTake>,
     /// The stored record (fields not modeled are written back from here; a new clip gets FL's defaults).
@@ -1879,7 +1881,7 @@ impl Clip {
             raw[24..28].copy_from_slice(&(-1.0f32).to_le_bytes());
             raw[28..32].copy_from_slice(&(-1.0f32).to_le_bytes());
         }
-        Clip { id: Id::NONE, position, length, track, source, muted: false, window: None, timeline_length: None, recording: None, raw }
+        Clip { id: Id::NONE, position, length, track, source, muted: false, window: None, timeline_length: None, automation_lfo_ticks: 0, recording: None, raw }
     }
 
     pub fn end(&self) -> u32 {
@@ -1892,6 +1894,7 @@ impl Clip {
         self.position = rescale_tick(self.position, from, to);
         self.length = rescale_length(self.length, from, to);
         self.timeline_length = self.timeline_length.map(|len| rescale_length(len, from, to));
+        self.automation_lfo_ticks = rescale_tick(self.automation_lfo_ticks, from, to);
         if let (ClipSource::Pattern(_), Some((a, b))) = (self.source, self.window) {
             let k = f64::from(to.max(1)) / f64::from(from.max(1));
             self.window = Some(((a * k).round(), (b * k).round()));

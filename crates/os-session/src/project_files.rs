@@ -54,6 +54,15 @@ pub fn newest_backup(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
     backup_candidates(dirs, name).into_iter().next()
 }
 
+/// The file that anchors media paths, including when the project was opened through a symbolic link.
+pub fn physical_project_path(path: &Path) -> std::borrow::Cow<'_, Path> {
+    if path.is_symlink() && let Ok(target) = path.canonicalize() {
+        std::borrow::Cow::Owned(target)
+    } else {
+        std::borrow::Cow::Borrowed(path)
+    }
+}
+
 /// Two paths name the same file (Windows: whatever the case).
 fn same_file(a: &Path, b: &Path) -> bool {
     let norm = |p: &Path| {

@@ -183,7 +183,7 @@ pub fn prepare(s: &mut Session, song_position: u32) {
         return;
     }
     if !s.transport.playing() || s.transport.paused() {
-        end(s);
+        finish_in(s);
     }
     if s.track_rec.as_ref().is_some_and(|r| r.ending) {
         s.track_rec_finishing.push_back(s.track_rec.take().unwrap());
@@ -211,7 +211,7 @@ pub fn tick_in(s: &mut Session, pos: u32, brush: Option<Brush>) {
         }
         return;
     }
-    end(s);
+    finish_in(s);
     let finished = match s.track_rec_finishing.front() {
         Some(previous) if complete(previous) => s.track_rec_finishing.pop_front(),
         None if s.track_rec.as_ref().is_some_and(complete) => s.track_rec.take(),
@@ -267,17 +267,15 @@ fn begin(s: &mut Session, pos: u32) {
     s.touched.repaint = true;
 }
 
-/// The take ends: the engine stops handing over, and each writer makes its file, the input's delay left out of a
-/// track that records an input (spec: audio/track-io.md §2.5 "Where the take goes").
-fn end(s: &mut Session) {
-    if s.track_rec.as_ref().is_none_or(|r| r.ending) {
-        return;
-    }
+/// Close the mixer tap now while its writers finish their WAVs in the background. A track that records an
+/// input leaves out the input's delay (spec: audio/track-io.md §2.5 "Where the take goes").
+pub fn finish_in(s: &mut Session) {
+    let Some(active) = s.track_rec.as_ref().filter(|r| !r.ending) else { return };
+    active.takes.on.store(false, Ordering::SeqCst);
     s.transport.record_tracks(None);
     let p = &s.project;
     let tempo = p.tick_tempo(s.tempo().max(1.0));
     let Some(r) = s.track_rec.as_mut() else { return };
-    r.takes.on.store(false, Ordering::SeqCst);
     if let Some(device) = s.transport.opened() {
         r.rate = device.rate;
     }
@@ -298,7 +296,7 @@ fn end(s: &mut Session) {
 
 /// Finish the current recording to disk without placing it.
 pub fn cancel_in(s: &mut Session) {
-    end(s);
+    finish_in(s);
     s.track_rec = None;
 }
 
@@ -461,7 +459,10 @@ pub fn activate_take(s: &mut Session, take: os_model::RecordingTake) -> bool {
     let in_group = |c: &os_model::Clip| c.recording.is_some_and(|t| t.group == take.group);
     let muted = |c: &os_model::Clip| c.recording != Some(take);
     let clips = playlist::clips(s);
-    if !clips.iter().any(|c| c.recording == Some(take)) || !clips.iter().any(|c| in_group(c) && c.muted != muted(c)) {
+    if !clips.iter().any(|c| c.recording == Some(take))
+        || clips.iter().any(|c| c.recording == Some(take) && !playlist::track_on(s, c.track))
+        || !clips.iter().any(|c| in_group(c) && c.muted != muted(c))
+    {
         return false;
     }
     playlist::snapshot_as(s, "Choose recording take");

@@ -149,6 +149,8 @@ pub const AUTOMATION_TEMPO_RANGES: u8 = 216;
 pub const VST2_PROGRAMS: u8 = 217;
 /// Native pitch ranges for the channel pitch control, in semitones.
 pub const CHANNEL_PITCH_RANGES: u8 = 218;
+/// Native automation LFO continuation in project ticks, keyed by stable Playlist clip ID.
+pub const AUTOMATION_LFO_CONTINUATION: u8 = 220;
 
 /// Version 1 followed by pairs of channel index (u16) and pitch range (u8).
 pub fn channel_pitch_ranges_event(project: &os_model::Project) -> Event {

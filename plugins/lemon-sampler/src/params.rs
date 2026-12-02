@@ -521,8 +521,7 @@ impl Default for SamplerParams {
         let frames = Arc::new(AtomicU32::new(0));
         let samples = |f: Arc<AtomicU32>| -> Fmt {
             Arc::new(move |v| {
-                let n = f.load(Ordering::Relaxed);
-                format!("{}", (v * n as f32).round() as i64)
+                loop_frame(v, f.load(Ordering::Relaxed) as usize).to_string()
             })
         };
         SamplerParams {
@@ -814,6 +813,11 @@ pub fn fx_from_knobs(k: &FxKnobs, file: Option<&SampleFx>) -> SampleFx {
     }
 }
 
+/// The inclusive frame index of a loop knob, whose full range runs from the first frame to the last.
+pub(crate) fn loop_frame(position: f32, frames: usize) -> usize {
+    (f64::from(position.clamp(0.0, 1.0)) * frames.saturating_sub(1) as f64).round() as usize
+}
+
 /// What builds the played sample: it is rebuilt when this changes (spec: audio/precomputed-effects.md).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FxKey {
@@ -933,8 +937,11 @@ impl SamplerParams {
         let stretch = stretch_whole(self.ts_mode.live());
         let time = if stretch { self.ts_seconds(tempo).unwrap_or(0.0) as f32 } else { 0.0 };
         let (ls, le) = (self.loop_start.live(), self.loop_end.live());
+        let mut fx = self.sample_fx();
+        // Unfolding adds a reverse leg to the played sample. One-shot playback has no loop to unfold.
+        fx.ping_pong &= self.loop_use.live();
         FxKey {
-            fx: self.sample_fx(),
+            fx,
             knob_loop: (ls > 0.0 || le < 1.0).then_some((ls, le)),
             rate,
             stretch,

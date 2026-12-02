@@ -28,7 +28,10 @@ use clap_sys::events::{
     CLAP_TRANSPORT_HAS_TEMPO, CLAP_TRANSPORT_HAS_TIME_SIGNATURE, CLAP_TRANSPORT_IS_LOOP_ACTIVE, CLAP_TRANSPORT_IS_PLAYING,
 };
 use clap_sys::fixedpoint::{CLAP_BEATTIME_FACTOR, CLAP_SECTIME_FACTOR};
-use clap_sys::ext::audio_ports::{clap_audio_port_info, clap_plugin_audio_ports, CLAP_AUDIO_PORT_IS_MAIN, CLAP_EXT_AUDIO_PORTS};
+use clap_sys::ext::audio_ports::{
+    clap_audio_port_info, clap_host_audio_ports, clap_plugin_audio_ports, CLAP_AUDIO_PORT_IS_MAIN, CLAP_AUDIO_PORTS_RESCAN_CHANNEL_COUNT,
+    CLAP_AUDIO_PORTS_RESCAN_FLAGS, CLAP_AUDIO_PORTS_RESCAN_LIST, CLAP_EXT_AUDIO_PORTS,
+};
 use clap_sys::ext::gui::{clap_host_gui, clap_plugin_gui, clap_window, clap_window_handle, CLAP_EXT_GUI, CLAP_WINDOW_API_COCOA, CLAP_WINDOW_API_WIN32, CLAP_WINDOW_API_X11};
 use clap_sys::ext::latency::{clap_host_latency, clap_plugin_latency, CLAP_EXT_LATENCY};
 use clap_sys::ext::note_ports::{clap_note_port_info, clap_plugin_note_ports, CLAP_EXT_NOTE_PORTS, CLAP_NOTE_DIALECT_CLAP};
@@ -278,6 +281,8 @@ struct HostData {
     attention: Arc<os_host::Attention>,
     callback: AtomicBool,
     restart: AtomicBool,
+    /// Structural audio port changes to read while the instance is inactive.
+    audio_ports_changed: AtomicBool,
     /// The plugin asked for a parameter flush (`clap_host_params.request_flush`): an edit from its editor waits in its
     /// output queue and only takes effect when the host flushes (or processes). The host's waker
     /// (`os_host::set_waker`) makes `idle` run at once instead of on the next timer tick.
@@ -319,6 +324,9 @@ unsafe extern "C" fn host_get_extension(_host: *const clap_host, id: *const c_ch
     let id = unsafe { CStr::from_ptr(id) };
     if id == CLAP_EXT_PARAMS {
         return &HOST_PARAMS as *const clap_host_params as *const c_void;
+    }
+    if id == CLAP_EXT_AUDIO_PORTS {
+        return (&raw const HOST_AUDIO_PORTS).cast();
     }
     if id == CLAP_EXT_GUI {
         return &HOST_GUI as *const clap_host_gui as *const c_void;
@@ -510,6 +518,24 @@ unsafe extern "C" fn host_gui_show_hide(_host: *const clap_host) -> bool {
 unsafe extern "C" fn host_gui_closed(_host: *const clap_host, _was_destroyed: bool) {}
 static HOST_PARAMS: clap_host_params =
     clap_host_params { rescan: Some(host_params_rescan), clear: Some(host_params_clear), request_flush: Some(host_params_request_flush) };
+const PORT_LAYOUT_RESCAN: u32 = CLAP_AUDIO_PORTS_RESCAN_FLAGS | CLAP_AUDIO_PORTS_RESCAN_CHANNEL_COUNT | CLAP_AUDIO_PORTS_RESCAN_LIST;
+static HOST_AUDIO_PORTS: clap_host_audio_ports = clap_host_audio_ports {
+    is_rescan_flag_supported: Some(host_audio_ports_supports),
+    rescan: Some(host_audio_ports_rescan),
+};
+
+unsafe extern "C" fn host_audio_ports_supports(_: *const clap_host, flags: u32) -> bool {
+    flags != 0 && flags & !PORT_LAYOUT_RESCAN == 0
+}
+
+unsafe extern "C" fn host_audio_ports_rescan(host: *const clap_host, flags: u32) {
+    let Some(d) = (unsafe { host_data(host) }) else { return };
+    if flags & PORT_LAYOUT_RESCAN != 0 {
+        d.audio_ports_changed.store(true, Ordering::Release);
+        unsafe { attend(host) };
+    }
+}
+
 /// The plugin's voice count changed (a patch with another polyphony): the voice list's limit is read again on the UI
 /// tick (spec: audio/voices.md §2.7).
 static HOST_VOICE_INFO: clap_host_voice_info = clap_host_voice_info { changed: Some(host_voice_info_changed) };
@@ -775,12 +801,13 @@ pub struct Plugin {
     ins: usize,
     outs: usize,
     has_main_input: bool,
-    /// Channels of the auxiliary ports in physical order, including input port zero on an aux-only effect.
+    has_main_output: bool,
+    /// Channels of the auxiliary ports in physical order, including port zero when there is no main port.
     /// CLAP wants a buffer for every declared port, including an unassigned auxiliary input.
     aux_ins: Vec<usize>,
     aux_in_names: Vec<Option<String>>,
     aux_outs: Vec<usize>,
-    /// The names of the output ports after the main one (`extra_output_names`).
+    /// The names of the auxiliary output ports (`extra_output_names`).
     aux_out_names: Vec<String>,
     /// Buffers for channels the host has no audio for (a mono input's mix of both sides, channels beyond two, the
     /// other ports), the channel pointers and the port buffers of the current process call: sized at activation, so
@@ -979,6 +1006,7 @@ impl Plugin {
             attention: Arc::default(),
             callback: AtomicBool::new(false),
             restart: AtomicBool::new(false),
+            audio_ports_changed: AtomicBool::new(false),
             flush: AtomicBool::new(false),
             rescan: AtomicU32::new(0),
             automate: Mutex::new(Vec::new()),
@@ -1106,6 +1134,7 @@ impl Plugin {
                 audio_ports,
                 ins: 2,
                 outs: 2,
+                has_main_output: true,
                 has_main_input: true,
                 aux_ins: Vec::new(),
                 aux_in_names: Vec::new(),
@@ -1193,9 +1222,10 @@ impl Plugin {
     }
 
     /// The channels of the plugin's input and output ports, and buffers for them (main thread, inactive).
-    /// A CLAP main input is explicitly flagged at index 0. When no input is flagged, every input is auxiliary.
+    /// A CLAP main port is explicitly flagged at index 0. With no main flag, all ports in that direction are auxiliary.
     /// Without the audio-ports extension the plugin is taken as stereo in and out.
     fn read_ports(&mut self) {
+        self.host_data.audio_ports_changed.store(false, Ordering::Relaxed);
         let ports = |is_input: bool| -> Option<Vec<(usize, Option<String>, bool)>> {
             let ports = unsafe { self.audio_ports.as_ref() }?;
             let count = unsafe { ports.count.map_or(0, |c| c(self.plugin, is_input)) }.min(MAX_PORTS);
@@ -1217,7 +1247,8 @@ impl Plugin {
         let (ins, outs) = (ports(true).unwrap_or_else(stereo), ports(false).unwrap_or_else(stereo));
         self.has_main_input = ins.first().is_some_and(|p| p.2);
         self.ins = ins.first().filter(|p| p.2).map_or(0, |p| p.0);
-        self.outs = outs.first().map_or(0, |p| p.0);
+        self.has_main_output = outs.first().is_some_and(|p| p.2);
+        self.outs = outs.first().filter(|p| p.2).map_or(0, |p| p.0);
         let first_aux_input = usize::from(self.has_main_input);
         self.aux_ins = ins.iter().skip(first_aux_input).map(|p| p.0).collect();
         self.aux_in_names = ins.iter().enumerate().skip(first_aux_input).map(|(bus, (channels, name, _))| {
@@ -1226,8 +1257,9 @@ impl Plugin {
                 if name.is_empty() { format!("Input {}", bus + 1) } else { name.into() }
             })
         }).collect();
-        self.aux_outs = outs.iter().skip(1).map(|p| p.0).collect();
-        self.aux_out_names = outs.iter().enumerate().skip(1).map(|(i, p)| {
+        let first_aux_output = usize::from(self.has_main_output);
+        self.aux_outs = outs.iter().skip(first_aux_output).map(|p| p.0).collect();
+        self.aux_out_names = outs.iter().enumerate().skip(first_aux_output).map(|(i, p)| {
             let name = p.1.as_deref().unwrap_or_default().trim();
             if name.is_empty() { format!("Output {}", i + 1) } else { name.into() }
         }).collect();
@@ -1534,6 +1566,10 @@ impl Plugin {
             self.deactivate();
             self.activate(r);
         }
+        // Active layouts stay valid until deactivation. Activation already scans after the plugin has changed them.
+        if self.rate == 0 && self.host_data.audio_ports_changed.load(Ordering::Acquire) {
+            self.read_ports();
+        }
     }
 
     pub fn has_editor(&self) -> bool {
@@ -1633,8 +1669,13 @@ impl Plugin {
 
     /// Restores a saved state (UI thread).
     pub fn load_state(&mut self, data: &[u8]) -> bool {
-        if self.state.is_null() {
-            return false;
+        let Some(load) = unsafe { self.state.as_ref() }.and_then(|state| state.load) else { return false };
+        // Let the processor accept earlier editor edits before the newer preset replaces them. Requests made
+        // during load belong to the new state, so consume the pending request only before calling load.
+        if unsafe { self.params.as_ref() }.is_some_and(|params| params.flush.is_some())
+            && self.host_data.flush.swap(false, Ordering::AcqRel)
+        {
+            self.flush_params();
         }
         struct Reader<'a>(&'a [u8], usize);
         unsafe extern "C" fn read(s: *const clap_istream, buf: *mut c_void, size: u64) -> i64 {
@@ -1668,7 +1709,7 @@ impl Plugin {
         };
         let mut r = Reader(data, 0);
         let stream = clap_istream { ctx: &mut r as *mut Reader as *mut c_void, read: Some(read) };
-        let restored = unsafe { (*self.state).load.is_some_and(|f| f(self.plugin, &stream)) };
+        let restored = unsafe { load(self.plugin, &stream) };
         if restored {
             // The restored state supersedes pending edits and reports from before the load. Keep gesture boundaries
             // so the UI can close an open edit, and leave scheduled timeline automation in its own queue.
@@ -2034,13 +2075,11 @@ impl Plugin {
         // nothing for it (nih-plug reads one past a short list, and crashes on what it finds there).
         let port = |data32: *mut *mut f32, channels: usize| clap_audio_buffer { data32, data64: ptr::null_mut(), channel_count: channels as u32, latency: 0, constant_mask: 0 };
         self.out_bufs.clear();
-        if self.outs > 0 {
-            let mut at = 0;
-            for ch in std::iter::once(self.outs).chain(self.aux_outs.iter().copied()) {
-                // SAFETY: `out_ptrs` holds the main port's channels, then every other port's.
-                self.out_bufs.push(port(unsafe { self.out_ptrs.as_mut_ptr().add(at) }, ch));
-                at += ch;
-            }
+        let mut channel = 0;
+        for ch in self.has_main_output.then_some(self.outs).into_iter().chain(self.aux_outs.iter().copied()) {
+            // SAFETY: `out_ptrs` holds the channels of the declared ports in order.
+            self.out_bufs.push(port(unsafe { self.out_ptrs.as_mut_ptr().add(channel) }, ch));
+            channel += ch;
         }
         self.in_bufs.clear();
         if has_in {
@@ -2082,7 +2121,7 @@ impl Plugin {
             // Sound on an extra output port counts too (a drum's own output).
             let extra = (aux_out_at..aux_out_at + self.aux_outs.iter().sum::<usize>())
                 .any(|c| self.scratch[c * max..c * max + frames].iter().any(|v| v.abs() > QUIET));
-            let loud = extra || left.iter().chain(right.iter()).any(|v| v.abs() > QUIET);
+            let loud = extra || (self.outs != 0 && left.iter().chain(right.iter()).any(|v| v.abs() > QUIET));
             self.sounding = status == CLAP_PROCESS_CONTINUE || status == CLAP_PROCESS_TAIL
                 || (status == CLAP_PROCESS_CONTINUE_IF_NOT_QUIET && loud);
             self.take_note_ends(before, u32::try_from(at).unwrap_or(u32::MAX));
@@ -2150,11 +2189,17 @@ impl os_host::Plugin for Plugin {
     }
 
     fn save_state_now(&mut self) -> Option<Vec<u8>> {
-        if !self.param_queue.is_empty() {
+        if self.host_data.flush.load(Ordering::Acquire) || !self.param_queue.is_empty() {
             if self.params.is_null() || unsafe { (*self.params).flush.is_none() } {
                 return None;
             }
+            // A plug-in editor can defer its own edit until flush, even if the host has no values to send.
+            self.host_data.flush.swap(false, Ordering::AcqRel);
             self.flush_params();
+            if self.host_data.flush.load(Ordering::Acquire) {
+                // A fresh request during flush belongs to the next callback. Preserve the last committed state.
+                return None;
+            }
         }
         self.save_state()
     }
@@ -3073,6 +3118,100 @@ mod tests {
         assert_eq!(render(&mut *plugin, 64), (0.125, -0.0625));
     }
 
+    fn editor_flush_fixture() -> Arc<Library> {
+        if let Some(path) = std::env::var_os("OS_CLAP_EDITOR_FLUSH_FIXTURE") {
+            Library::load(Path::new(&path)).unwrap()
+        } else {
+            let entry = (&multi_mock::ENTRY as *const clap_plugin_entry).cast();
+            unsafe { Library::from_entry(entry, Path::new("Editor Flush Test.clap")) }.unwrap()
+        }
+    }
+
+    #[test]
+    fn a_clap_save_includes_edits_requested_by_its_native_editor() {
+        use os_engine::HostedEffect as _;
+        use os_host::{ParamEvent, Plugin as _};
+        let lib = editor_flush_fixture();
+        let id = multi_mock::ERROR_ID.to_str().unwrap();
+        let mut plugin = Plugin::new(&lib, id).unwrap();
+        assert!(plugin.activate(48_000));
+        let gain = multi_mock::GAIN;
+        let reopen = |state: &[u8]| {
+            let mut reopened = Plugin::new(&lib, id).unwrap();
+            assert!(reopened.load_state(state) && reopened.activate(48_000));
+            let (mut left, mut right) = ([0.25; 64], [-0.125; 64]);
+            reopened.process_fx(48_000, &mut left, &mut right);
+            (left[0], right[63])
+        };
+        let expected = |value| [ParamEvent::Begin(gain), ParamEvent::Value(gain, value), ParamEvent::End(gain)];
+
+        // This editor queues a knob value during show, then asks for a CLAP flush. No audio or idle precedes Save.
+        assert_eq!(plugin.open_editor(std::ptr::dangling_mut::<u8>().cast(), 1.0).unwrap(), (200, 100));
+        assert!(plugin.host_data.flush.load(Ordering::Acquire) && plugin.param_queue.is_empty());
+        let state = plugin.save_state_now().unwrap();
+        let audible = reopen(&state);
+        let events = plugin.take_param_events();
+        eprintln!("CLAP state saved before idle reopens at {audible:?}, editor gesture {events:?}");
+        assert_eq!(audible, (0.375, -0.1875));
+        assert_eq!(events, expected(0.75));
+        assert!(!plugin.host_data.flush.load(Ordering::Acquire));
+
+        // Hide queues a final value as a native editor could on teardown.
+        plugin.close_editor();
+        assert!(plugin.host_data.flush.load(Ordering::Acquire) && plugin.param_queue.is_empty());
+        let state = plugin.save_state_now().unwrap();
+        assert_eq!(reopen(&state), (0.125, -0.0625));
+        assert_eq!(plugin.take_param_events(), expected(0.25));
+        plugin.idle();
+        assert!(plugin.take_param_events().is_empty());
+    }
+
+    #[test]
+    fn a_clap_preset_takes_priority_over_an_earlier_pending_editor_flush() {
+        use os_engine::HostedEffect as _;
+        use os_host::{ParamEvent, Plugin as _};
+        let lib = editor_flush_fixture();
+        let id = multi_mock::ERROR_ID.to_str().unwrap();
+        let gain = multi_mock::GAIN;
+        let parent = std::ptr::dangling_mut::<u8>().cast();
+        let instance = || {
+            let mut p = Plugin::new(&lib, id).unwrap();
+            assert!(p.activate(48_000));
+            p
+        };
+        let mut preset = instance();
+        assert!(preset.set_param(gain, 0.375));
+        let state = preset.save_state_now().unwrap();
+        let render = |p: &mut Plugin| {
+            let (mut left, mut right) = ([0.25; 64], [-0.125; 64]);
+            p.process_fx(48_000, &mut left, &mut right);
+            (left[0], right[63])
+        };
+
+        let mut plugin = instance();
+        assert!(plugin.open_editor(parent, 1.0).is_ok());
+        assert!(plugin.host_data.flush.load(Ordering::Acquire) && plugin.param_queue.is_empty());
+        assert!(plugin.load_state(&state));
+        plugin.idle();
+        let audio = render(&mut plugin);
+        let edits = plugin.take_param_events();
+        eprintln!("CLAP audio after loading the newer preset, before user edits {audio:?}, native gestures {edits:?}");
+        assert_eq!(audio, (0.1875, -0.09375));
+        assert_eq!(edits, [ParamEvent::Begin(gain), ParamEvent::End(gain)]);
+
+        plugin.close_editor();
+        plugin.idle();
+        assert_eq!(render(&mut plugin), (0.125, -0.0625));
+        assert_eq!(plugin.take_param_events(), [ParamEvent::Begin(gain), ParamEvent::Value(gain, 0.25), ParamEvent::End(gain)]);
+
+        let mut refused = instance();
+        assert!(refused.open_editor(parent, 1.0).is_ok());
+        assert!(!refused.load_state(b"truncated"));
+        refused.idle();
+        assert_eq!(render(&mut refused), (0.375, -0.1875));
+        assert_eq!(refused.take_param_events(), [ParamEvent::Begin(gain), ParamEvent::Value(gain, 0.75), ParamEvent::End(gain)]);
+    }
+
     #[test]
     fn a_hosted_effect_reads_sparse_auxiliary_inputs_in_physical_order() {
         use os_host::Library as _;
@@ -3101,6 +3240,95 @@ mod tests {
         r.fill(0.0);
         effect.process_fx_keyed(48_000, &mut l, &mut r, (&key_l, &key_r));
         assert_eq!((l, r), (key_l, key_r));
+    }
+
+    fn dynamic_ports_effect() -> os_host::SharedPlugin {
+        use os_host::Library as _;
+        let lib = match std::env::var_os("OS_CLAP_DYNAMIC_PORTS_FIXTURE") {
+            Some(path) => Library::load(Path::new(&path)),
+            None => {
+                let entry = (&multi_mock::ENTRY as *const clap_plugin_entry).cast();
+                unsafe { Library::from_entry(entry, Path::new("Dynamic Layout Test.clap")) }
+            }
+        }.unwrap();
+        lib.create(multi_mock::LAYOUT_ID.to_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn dynamic_clap_audio_port_rescan_restores_wet_and_auxiliary_audio() {
+        let effect = dynamic_ports_effect();
+        let mut effect = effect.lock().unwrap();
+        assert!(effect.activate(48_000));
+        assert_eq!(effect.extra_outputs_fx(), 0);
+        let (mut l, mut r) = ([0.25; 64], [-0.125; 64]);
+        let mut aux = [9.0; 128];
+        assert!(effect.process_fx_buses(48_000, &mut l, &mut r, &[], &mut aux));
+        assert_eq!((l, r, aux), ([0.5; 64], [-0.25; 64], [0.0; 128]));
+
+        // The processor can keep using the old ports until its requested restart.
+        assert!(effect.set_param(multi_mock::GAIN, 0.25));
+        l.fill(0.25);
+        r.fill(-0.125);
+        assert!(effect.process_fx_buses(48_000, &mut l, &mut r, &[], &mut aux));
+        assert_eq!((l, r, aux), ([0.125; 64], [-0.0625; 64], [0.0; 128]));
+        assert_eq!(effect.extra_outputs_fx(), 0);
+
+        effect.param_fx(0, 0, 0.125);
+        effect.idle();
+        let output_names = effect.extra_output_names();
+        l.fill(0.25);
+        r.fill(-0.125);
+        assert!(effect.process_fx_buses(48_000, &mut l, &mut r, &[], &mut aux));
+        eprintln!("CLAP ports after requested restart {output_names:?}, main {:?}, aux {:?}", (l[0], r[0]), (aux[0], aux[64]));
+        assert_eq!(output_names, ["Snare"]);
+        assert_eq!((l, r), ([0.0625; 64], [-0.03125; 64]));
+        assert_eq!((&aux[..64], &aux[64..]), (&[0.5; 64][..], &[-0.5; 64][..]));
+    }
+
+    #[test]
+    fn dynamic_clap_audio_port_rescan_updates_an_inactive_instance() {
+        let effect = dynamic_ports_effect();
+        let mut effect = effect.lock().unwrap();
+        assert_eq!(effect.extra_outputs_fx(), 0);
+        assert!(effect.set_param(multi_mock::GAIN, 0.25));
+        effect.idle();
+        assert_eq!(effect.extra_output_names(), ["Snare"]);
+    }
+
+    #[test]
+    fn clap_auxiliary_output_zero_does_not_replace_main_audio() {
+        use os_host::Library as _;
+        let lib = match std::env::var_os("OS_CLAP_AUX_OUTPUT_ONLY_FIXTURE") {
+            Some(path) => Library::load(Path::new(&path)),
+            None => {
+                let entry = (&multi_mock::ENTRY as *const clap_plugin_entry).cast();
+                unsafe { Library::from_entry(entry, Path::new("Auxiliary Outputs Test.clap")) }
+            }
+        }.unwrap();
+        let effect = lib.create(multi_mock::AUX_OUTPUT_ONLY_ID.to_str().unwrap()).unwrap();
+        let mut effect = effect.lock().unwrap();
+        assert!(effect.activate(48_000));
+        let names = effect.extra_output_names();
+        let n = MAX_FRAMES as usize + 8;
+        let (mut left, mut right) = (vec![0.25; n], vec![-0.125; n]);
+        left[MAX_FRAMES as usize..].fill(-0.25);
+        right[MAX_FRAMES as usize..].fill(0.125);
+        let (dry_l, dry_r) = (left.clone(), right.clone());
+        let mut extra = vec![9.0; 4 * n];
+        assert!(effect.process_fx_buses(48_000, &mut left, &mut right, &[], &mut extra));
+        eprintln!(
+            "CLAP auxiliary-only names {names:?}, main {:?}, aux {:?}",
+            (left[0], right[0]),
+            (extra[0], extra[n], extra[2 * n], extra[3 * n]),
+        );
+        assert!(left == dry_l && right == dry_r, "the plugin's auxiliary audio changed the dry stream");
+        assert_eq!(names, ["Send", "Cue"]);
+        assert!(extra[..n].iter().zip(dry_l).all(|(&out, input)| out == 2.0 * input));
+        assert!(extra[n..2 * n].iter().zip(dry_r).all(|(&out, input)| out == 2.0 * input));
+        assert!(extra[2 * n..].iter().all(|&out| out == 0.5));
+
+        effect.process_fx(48_000, &mut left, &mut right);
+        assert_eq!((left[0], right[0]), (0.25, -0.125));
     }
 
     #[test]

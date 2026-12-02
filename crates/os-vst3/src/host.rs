@@ -13,7 +13,7 @@
 #![allow(semicolon_in_expressions_from_non_local_macros)]
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::CStr;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -106,7 +106,7 @@ pub fn from_utf16(s: &[i16]) -> String {
 #[derive(Default)]
 pub struct Shared {
     /// Edits of the plug-in's editor, for the app (`os_host::Plugin::take_param_events`).
-    pub events: Mutex<Vec<os_host::ParamEvent>>,
+    edits: Mutex<EditorEdits>,
     /// Values for the processor's next block (the plug-in's own edits and the host's).
     pub to_processor: Mutex<Vec<(u32, f64)>>,
     /// `restartComponent` flags not handled yet.
@@ -131,6 +131,12 @@ pub struct Shared {
 /// Most plug-in edits kept until the app takes them.
 const MAX_EVENTS: usize = 4096;
 
+#[derive(Default)]
+struct EditorEdits {
+    pending: Vec<os_host::ParamEvent>,
+    open: BTreeSet<u32>,
+}
+
 impl Shared {
     pub fn push_value(&self, id: u32, v: f64) {
         if let Ok(mut q) = self.to_processor.lock() {
@@ -143,12 +149,43 @@ impl Shared {
     }
 
     fn event(&self, e: os_host::ParamEvent) {
-        if let Ok(mut v) = self.events.lock() {
-            if v.len() < MAX_EVENTS {
-                v.push(e);
+        use os_host::ParamEvent;
+        if let Ok(mut edits) = self.edits.lock() {
+            if edits.pending.len() < MAX_EVENTS {
+                match e {
+                    ParamEvent::Begin(id) => {
+                        if edits.open.len() >= MAX_EVENTS && !edits.open.contains(&id) {
+                            return;
+                        }
+                        edits.open.insert(id);
+                    }
+                    ParamEvent::End(id) => {
+                        edits.open.remove(&id);
+                    }
+                    ParamEvent::Value(..) => {}
+                }
+                edits.pending.push(e);
             }
         }
         self.attention.raise();
+    }
+
+    pub fn take_param_events(&self) -> Vec<os_host::ParamEvent> {
+        self.edits.lock().map(|mut edits| std::mem::take(&mut edits.pending)).unwrap_or_default()
+    }
+
+    /// The view is gone. Close gestures whose begin may have reached the app in a previous tick.
+    pub fn finish_editor_edits(&self) {
+        let finished = self.edits.lock().is_ok_and(|mut edits| {
+            let open = std::mem::take(&mut edits.open);
+            let finished = !open.is_empty();
+            edits.pending.extend(open.into_iter().map(os_host::ParamEvent::End));
+            finished
+        });
+        if finished {
+            self.attention.raise();
+            os_host::wake();
+        }
     }
 }
 

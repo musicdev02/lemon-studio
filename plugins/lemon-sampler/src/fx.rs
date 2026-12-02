@@ -15,7 +15,7 @@ use os_dsp::resample::{self, Quality};
 use os_engine::Sample;
 use os_model::SampleFx;
 
-use crate::params::FxKey;
+use crate::params::{FxKey, loop_frame};
 
 /// What the steps need to know of the file beyond its frames.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -79,31 +79,21 @@ pub fn build(raw: &Sample, src: &Source, k: &FxKey) -> Built {
     }
     // (Lemon Studio) The loop knobs, off their defaults, give the loop in place of the file's: fractions of the sample
     // as it is here, ahead of the steps that move loop points.
-    if let Some((ks, ke)) = k.knob_loop {
-        let n = s[0].len() as f64;
-        let a = (f64::from(ks.clamp(0.0, 1.0)) * n).floor() as usize;
-        let e = (f64::from(ke.clamp(0.0, 1.0)) * n).floor() as usize;
-        lp = (e >= a + 2).then(|| (a, e - 1));
+    if let Some(knobs) = k.knob_loop {
+        lp = knob_loop(knobs, s[0].len());
     }
     // 4. A crossfade without a loop makes the whole sample the loop.
     if lp.is_none() && fx.crossfade > 0 && !s[0].is_empty() {
         lp = Some((0, s[0].len() - 1));
     }
-    // 5. Ping-pong.
-    if fx.ping_pong {
-        if let Some((a, b)) = lp.filter(|&(a, b)| a + 1 < b) {
-            for side in s.iter_mut() {
-                let mut v = Vec::with_capacity(side.len() + b - a - 1);
-                v.extend_from_slice(&side[..=b]);
-                v.extend(side[a + 1..b].iter().rev());
-                v.extend_from_slice(&side[b + 1..]);
-                *side = v;
-            }
-            lp = Some((a, b + (b - a - 1)));
-        }
+    // 5. Ping-pong. For a reversed sample, unfold after reversing so the loop starts on its first leg.
+    let reverse = fx.flags & SampleFx::REVERSE != 0;
+    if fx.ping_pong && !reverse {
+        unfold_ping_pong(&mut s, &mut lp);
     }
-    // 6. The effects, only on more than three frames.
-    if s[0].len() > 3 {
+    // 6. The effects, only when the played sample has more than three frames after unfolding.
+    let unfolds_after_reverse = fx.ping_pong && reverse && lp.is_some_and(|(a, b)| a + 1 < b);
+    if s[0].len() > 3 || unfolds_after_reverse {
         // rs = 44100 / (file rate * (1 / output rate) * output rate), left to right.
         let rs = 44100.0 / (rate * (1.0 / out_rate) * out_rate);
         effects(&mut s, &mut lp, fx, src, rs);
@@ -147,16 +137,33 @@ pub fn as_is(src: &Source, k: &FxKey, rate: u32, frames: usize) -> Option<Option
         return None;
     }
     let mut lp = limit(src.file_loop.map(|(a, b)| (a as usize, b as usize)), frames);
-    if let Some((ks, ke)) = k.knob_loop {
-        let n = frames as f64;
-        let a = (f64::from(ks.clamp(0.0, 1.0)) * n).floor() as usize;
-        let e = (f64::from(ke.clamp(0.0, 1.0)) * n).floor() as usize;
-        lp = (e >= a + 2).then(|| (a, e - 1));
+    if let Some(knobs) = k.knob_loop {
+        lp = knob_loop(knobs, frames);
     }
     if fx.ping_pong && lp.is_some_and(|(a, b)| a + 1 < b) {
         return None;
     }
     Some(lp)
+}
+
+fn knob_loop((start, end): (f32, f32), frames: usize) -> Option<(usize, usize)> {
+    let start = loop_frame(start, frames);
+    let end = loop_frame(end, frames);
+    (start < end).then_some((start, end))
+}
+
+/// Inserts the return leg of the loop without duplicating either turning point.
+fn unfold_ping_pong(s: &mut Sides, lp: &mut Option<(usize, usize)>) {
+    let Some((a, b)) = lp.filter(|&(a, b)| a + 1 < b) else { return };
+    let return_frames = b - a - 1;
+    for side in s {
+        let mut unfolded = Vec::with_capacity(side.len() + return_frames);
+        unfolded.extend_from_slice(&side[..=b]);
+        unfolded.extend(side[a + 1..b].iter().rev());
+        unfolded.extend_from_slice(&side[b + 1..]);
+        *side = unfolded;
+    }
+    *lp = Some((a, b + return_frames));
 }
 
 /// `end = min(end, N - 1)`, then `start = min(start, end)`; no loop in an empty sample.
@@ -320,15 +327,19 @@ fn effects(s: &mut Sides, lp: &mut Option<(usize, usize)>, fx: &SampleFx, src: &
             }
         }
     }
-    let n = s[0].len();
-    let m = n - 1;
     // Reverse.
     if fx.flags & SampleFx::REVERSE != 0 {
         s.iter_mut().for_each(|x| x.reverse());
         if fx.loop_follows_reverse {
+            let m = s[0].len() - 1;
             *lp = lp.map(|(a, b)| (m - b, m - a));
         }
+        if fx.ping_pong {
+            unfold_ping_pong(s, lp);
+        }
     }
+    let n = s[0].len();
+    let m = n - 1;
     // The pass over each side.
     let pogo = fx.pogo != 256;
     let ring = fx.ring_mix > 0;
@@ -533,7 +544,7 @@ const G7: f32 = 0.7;
 const G3: f32 = 0.3;
 
 /// The reverb: the sample becomes stereo, 22050 zero frames are appended, the wet signal is mixed in, and the quiet
-/// end is dropped again (not below the loop's end frame number, nor below 1 frame).
+/// end is dropped again while keeping the loop's inclusive end frame and at least one frame.
 fn reverb(s: &mut Sides, lp: Option<(usize, usize)>, amount: u16, kind: u16) {
     let n = s[0].len();
     for side in s.iter_mut() {
@@ -587,7 +598,7 @@ fn reverb(s: &mut Sides, lp: Option<(usize, usize)>, amount: u16, kind: u16) {
             }
         }
     }
-    let floor = lp.map_or(1, |(_, b)| b.max(1));
+    let floor = lp.map_or(1, |(_, end)| end + 1);
     let quiet = 1.0 / 512.0;
     let mut len = s[0].len();
     while len > floor && s[0][len - 1].abs() < quiet && s[1][len - 1].abs() < quiet {
@@ -798,6 +809,13 @@ mod tests {
         let b = build(&s, &src, &key(SampleFx { ping_pong: true, ..SampleFx::default() }));
         assert_eq!(&b.sample.left[..16], &[0., 1., 2., 3., 4., 5., 6., 7., 8., 9., 8., 7., 6., 10., 11., 12.]);
         assert_eq!(b.looped, Some((5, 12)));
+        // A three-frame loop still has four played frames once reversed and unfolded.
+        let tiny = Sample { rate: 44100, left: vec![0.0, 0.25, 0.5], right: vec![0.0, -0.125, -0.25] };
+        let src = Source { file_loop: Some((0, 2)), ..Source::default() };
+        let fx = SampleFx { flags: SampleFx::REVERSE, ping_pong: true, loop_follows_reverse: true, ..SampleFx::default() };
+        let b = build(&tiny, &src, &key(fx));
+        assert_eq!((b.sample.left.as_slice(), b.sample.right.as_slice(), b.looped),
+            (&[0.5, 0.25, 0.0, 0.25][..], &[-0.25, -0.125, 0.0, -0.125][..], Some((0, 3))));
         // Crossfade 1024 on a file without a loop: half the sample fades into its beginning, the loop starts there.
         let s = Sample { rate: 44100, left: vec![1.0; 100], right: vec![1.0; 100] };
         let mut s2 = s.clone();
@@ -838,11 +856,12 @@ mod tests {
             // Type 1's right side has its own last all-pass; type 0 treats both sides alike.
             assert_eq!(b.sample.left[2500] == b.sample.right[2500], kind == 0, "type {kind}");
         }
-        // Silence keeps one frame (not below 1), or the loop's end frame number.
+        // Silence keeps one frame, or enough frames to include the loop's last frame.
         let z = Sample { rate: 44100, left: vec![0.0; 2000], right: vec![0.0; 2000] };
         assert_eq!(build(&z, &Source::default(), &key(SampleFx { reverb: 128, ..SampleFx::default() })).sample.frames(), 1);
         let src = Source { file_loop: Some((10, 1500)), ..Source::default() };
-        assert_eq!(build(&z, &src, &key(SampleFx { reverb: 128, ..SampleFx::default() })).sample.frames(), 1500);
+        let b = build(&z, &src, &key(SampleFx { reverb: 128, ..SampleFx::default() }));
+        assert_eq!((b.sample.frames(), b.looped), (1501, Some((10, 1500))));
     }
 
     // spec "Files below 8000 Hz": converted to the output rate; the loop points move with the frames.

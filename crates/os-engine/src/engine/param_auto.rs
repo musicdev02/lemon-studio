@@ -261,7 +261,7 @@ impl Engine {
                             let ticks = g + 1.0 - a.start as f64;
                             let v = self.curves[a.curve]
                                 .value_at(a.from_beat + ticks / ppq)
-                                .map(|v| f64::from(a.out.out_between(v as f32, ticks, self.ppq)).clamp(0.0, 1.0));
+                                .map(|v| f64::from(a.out.out_between(v as f32, a.lfo_start as f64 + ticks, self.ppq)).clamp(0.0, 1.0));
                             value = Some((g, v));
                             v
                         }

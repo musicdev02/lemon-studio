@@ -8,13 +8,14 @@
 //! Piano roll window: toolbar, keyboard, note grid, ruler, overview and the velocity panel.
 // spec: ui/piano-roll.md
 
-use os_model::Note;
+use os_model::{Channel, Note};
 use os_ui::kit::lemon as lk;
 use os_ui::{Color, Font, Rect};
 
 use super::{resize_zones, window_body, FrameInfo};
 use crate::app::{Action, Live, Scroll, State, Ui, Win};
 use crate::icons::{self, Icon};
+use crate::lemon_midi_out::{self, Live as MidiOut, Settings as MidiSettings};
 use crate::piano::{self, Geom, Lane, Overlay, Tool};
 
 pub use crate::piano::{ROW, TOP_KEY};
@@ -22,6 +23,29 @@ pub use crate::piano::{ROW, TOP_KEY};
 /// Key name in FL's naming (key 60 = C5) (§3), as the settings choose it (`crate::note_names`).
 pub fn key_name(key: i32) -> String {
     crate::note_names::note_name(&crate::settings_file::store(), key)
+}
+
+fn midi_settings(channel: Option<&Channel>) -> Option<MidiSettings> {
+    channel.filter(|ch| lemon_midi_out::is_midi_out(ch)).map(|ch| MidiOut::of(ch).settings)
+}
+
+fn drum_channel(settings: Option<MidiSettings>, color: u8) -> bool {
+    settings.is_some_and(|m| m.note_channel(Some(color)) == 9)
+}
+
+fn key_label(settings: Option<MidiSettings>, color: u8, key: i32) -> std::borrow::Cow<'static, str> {
+    if drum_channel(settings, color) && let Some(name) = lemon_midi_out::drum_name(key) {
+        return name.into();
+    }
+    key_name(key).into()
+}
+
+pub(crate) fn key_hint(s: &State, key: i32) -> String {
+    let settings = midi_settings(s.session.project.channels.get(s.selected_channel));
+    if drum_channel(settings, s.piano.colour) && let Some(name) = lemon_midi_out::drum_name(key) {
+        return format!("{name} / {key}");
+    }
+    crate::note_names::key_hint(&s.session.settings, key)
 }
 
 pub fn is_black(key: i32) -> bool {
@@ -90,6 +114,7 @@ pub fn grid_rect(s: &State) -> Rect {
 pub fn paint(ui: &mut Ui, s: &State, r: Rect, f: &FrameInfo) {
     let t = ui.t;
     let channel = s.session.project.channels.get(s.selected_channel);
+    let midi = midi_settings(channel);
     let name = channel.and_then(|c| c.name.clone()).unwrap_or_else(|| "(none)".into());
     let title = "Piano roll - ";
     window_body(ui, r);
@@ -162,7 +187,7 @@ pub fn paint(ui: &mut Ui, s: &State, r: Rect, f: &FrameInfo) {
     lit.extend(s.piano.typed.iter().filter(|&&(c, _)| Some(c) == ch).map(|&(_, k)| k));
     lit.extend(f.sounding.iter().filter(|&&(c, _)| Some(c) == ch).map(|&(_, k)| i32::from(k)));
     ui.live(Live::Sounding, l.keys);
-    keyboard(ui, &l, &g, &lit);
+    keyboard(ui, &l, &g, &lit, drum_channel(midi, s.piano.colour));
     grid(ui, s, &l, &g, range);
 
     // Notes: ghosts of the other channels first (when shown, Alt+V), then this channel's (§5).
@@ -183,7 +208,8 @@ pub fn paint(ui: &mut Ui, s: &State, r: Rect, f: &FrameInfo) {
             continue;
         }
         let selected = sel.contains(&i);
-        let hint = format!("{}  -  velocity {}%", key_name(i32::from(n.key)), (u32::from(n.velocity) * 100 + 64) / 128);
+        let label = key_label(midi, n.colour(), i32::from(n.key));
+        let hint = format!("{label}  -  velocity {}%", (u32::from(n.velocity) * 100 + 64) / 128);
         ui.hit(vis, Action::PianoNote(i), hint);
         let (top, bottom, rim, text) = if selected {
             (t.note_sel_top, t.note_sel_bottom, t.note_sel_rim, t.note_sel_text)
@@ -249,9 +275,8 @@ pub fn paint(ui: &mut Ui, s: &State, r: Rect, f: &FrameInfo) {
             }
         }
         if room > 12.0 && g.row >= 13.0 {
-            let label = key_name(i32::from(n.key));
             let w = ui.c.text_width(label_font, &label);
-            let shown = if w <= room - 5.0 { label } else { format!("{}..", &label[..1]) };
+            let shown = if w <= room - 5.0 { label.into_owned() } else { format!("{}..", label.chars().next().unwrap_or(' ')) };
             ui.c.text_clip(label_font, nr.x + if lemon { 4.0 } else { 3.0 }, nr.y + 2.0, room - 4.0, text, &shown);
         }
     }
@@ -536,11 +561,28 @@ fn ruler(ui: &mut Ui, l: &Layout, g: &Geom, range: Option<(f32, f32)>, marker: u
     ui.c.pop_clip();
 }
 
-fn keyboard(ui: &mut Ui, l: &Layout, g: &Geom, lit: &[i32]) {
+fn keyboard(ui: &mut Ui, l: &Layout, g: &Geom, lit: &[i32], drums: bool) {
     let t = ui.t;
     let k = l.keys;
     ui.hit(k, Action::PianoKeys, "Keyboard");
+    // Divider between keyboard and grid.
+    ui.c.fill_rect(Rect::new(k.right(), l.grid.y, 1.0, k.h), t.s(0x131718));
     ui.c.push_clip(k);
+    if drums {
+        let (lo, hi) = g.visible_keys();
+        for key in lo..=hi {
+            let y = g.y_of(key);
+            let fill = if lit.contains(&key) { t.key_lit } else { t.key_white };
+            ui.c.fill_rect(Rect::new(k.x, y, k.w, g.row), fill);
+            ui.c.fill_rect(Rect::new(k.x, y + g.row - 1.0, k.w, 1.0), t.key_white_left.shade(-0.12));
+            if g.row >= 10.0 {
+                let label = lemon_midi_out::drum_name(key).map_or_else(|| key_name(key).into(), std::borrow::Cow::Borrowed);
+                ui.c.text_clip(Font::new(11), k.x + 4.0, y + 1.0, k.w - 8.0, t.key_label, &label);
+            }
+        }
+        ui.c.pop_clip();
+        return;
+    }
     // White keys: a stepped horizontal gradient (§4), with a dark right edge. Lemon: flat keys.
     let lemon = super::lemon(ui);
     let bands = if lemon { 1 } else { 6 };
@@ -606,8 +648,6 @@ fn keyboard(ui: &mut Ui, l: &Layout, g: &Geom, lit: &[i32]) {
         }
     }
     ui.c.pop_clip();
-    // Divider between keyboard and grid.
-    ui.c.fill_rect(Rect::new(k.right(), l.grid.y, 1.0, k.h), ui.t.s(0x131718));
     ui.c.fill_rect(Rect::new(k.right() + 1.0, l.grid.y, 1.0, k.h), ui.t.s(0x000000));
 }
 

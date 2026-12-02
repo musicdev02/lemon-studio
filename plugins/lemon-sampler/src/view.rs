@@ -701,9 +701,13 @@ fn waveform(ui: &mut Ui, sv: &SampleView) {
     let (v0, vl) = wave_range(ui.st, n);
     let fx = |f: f64| area.x + ((f - v0) / vl) as f32 * area.w;
     let looped = ui.on("loop_use") && (ui.m.norm("loop_start") > 0.0 || ui.m.norm("loop_end") < 1.0);
-    if looped {
+    let loop_span = looped.then(|| {
+        let start = params::loop_frame(ui.m.norm("loop_start"), n);
+        let end = params::loop_frame(ui.m.norm("loop_end"), n);
+        (fx(start as f64), fx((end + 1) as f64))
+    });
+    if let Some((a, b)) = loop_span {
         // The loop region behind the wave.
-        let (a, b) = (fx(f64::from(ui.m.norm("loop_start")) * n as f64), fx(f64::from(ui.m.norm("loop_end")) * n as f64));
         let r = Rect::new(a.max(area.x), area.y, (b.min(area.right()) - a.max(area.x)).max(0.0), area.h);
         ui.c.fill_rect(r, brand::MAIN.with_alpha(12));
     }
@@ -728,9 +732,8 @@ fn waveform(ui: &mut Ui, sv: &SampleView) {
             ui.c.fill_rect(Rect::new(x, area.y, 1.0, area.h), brand::HIGHLIGHT.with_alpha(170));
         }
     }
-    if looped {
-        for (i, id) in [(0u8, "loop_start"), (1, "loop_end")] {
-            let x = fx(f64::from(ui.m.norm(id)) * n as f64).round();
+    if let Some((start, end)) = loop_span {
+        for (i, x) in [(0u8, start.round()), (1, end.round())] {
             if x < area.x - 3.0 || x > area.right() + 3.0 {
                 continue;
             }

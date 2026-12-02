@@ -18,9 +18,10 @@ use std::sync::{Arc, Mutex};
 
 use vst3_sys as vst3_com;
 use vst3_sys::base::{
-    kInvalidArgument, kNoInterface, kNotImplemented, kResultFalse, kResultOk, tresult, FIDString, IBStream, IPluginBase, IPluginFactory,
+    char16, kInvalidArgument, kNoInterface, kNotImplemented, kResultFalse, kResultOk, tresult, FIDString, IBStream, IPluginBase, IPluginFactory,
     IPluginFactory2, IUnknown, PClassInfo, PClassInfo2, PFactoryInfo, TBool,
 };
+use vst3_sys::gui::{IPlugView, ViewRect};
 use vst3_sys::utils::SharedVstPtr;
 use vst3_sys::vst::{
     BusDirection, BusInfo, Event, IAttributeList, IAudioProcessor, IComponent, IComponentHandler, IConnectionPoint, IContextMenu, IContextMenuTarget, IEditController, IEventList, IMidiMapping,
@@ -64,6 +65,8 @@ pub struct Probe {
     pub midi_channel: AtomicU32,
     pub refuse_offline: AtomicBool,
     pub edit_during_restore: AtomicBool,
+    pub editor_gesture: AtomicBool,
+    editor_attachments: AtomicUsize,
     /// The processor received these process modes and frame counts (zero for a parameter flush).
     pub process_modes: Mutex<Vec<(i32, i32)>>,
     /// Gain points the processor received (offset, value), in order.
@@ -767,8 +770,54 @@ impl IEditController for Controller {
     }
 
     unsafe fn create_view(&self, _name: FIDString) -> *mut c_void {
-        std::ptr::null_mut()
+        if !self.probe.editor_gesture.load(Ordering::Acquire) {
+            return std::ptr::null_mut();
+        }
+        let Some(handler) = self.handler.borrow().clone() else { return std::ptr::null_mut() };
+        Box::into_raw(GestureView::allocate(self.probe.clone(), handler, Cell::new(false))).cast()
     }
+}
+
+/// A real VST3 view that starts a gesture on attachment. Only alternate removals close it in the plug-in.
+#[VST3(implements(IPlugView))]
+struct GestureView {
+    probe: Arc<Probe>,
+    handler: VstPtr<dyn IComponentHandler>,
+    end_on_remove: Cell<bool>,
+}
+
+impl IPlugView for GestureView {
+    unsafe fn is_platform_type_supported(&self, _: FIDString) -> tresult { kResultOk }
+
+    unsafe fn attached(&self, _: *mut c_void, _: FIDString) -> tresult {
+        let second = self.probe.editor_attachments.fetch_add(1, Ordering::AcqRel) % 2 != 0;
+        self.end_on_remove.set(second);
+        unsafe {
+            self.handler.begin_edit(GAIN);
+            self.handler.perform_edit(GAIN, if second { 0.25 } else { 0.75 });
+        }
+        kResultOk
+    }
+
+    unsafe fn removed(&self) -> tresult {
+        if self.end_on_remove.get() {
+            unsafe { self.handler.end_edit(GAIN) };
+        }
+        kResultOk
+    }
+
+    unsafe fn on_wheel(&self, _: f32) -> tresult { kResultFalse }
+    unsafe fn on_key_down(&self, _: char16, _: i16, _: i16) -> tresult { kResultFalse }
+    unsafe fn on_key_up(&self, _: char16, _: i16, _: i16) -> tresult { kResultFalse }
+    unsafe fn get_size(&self, size: *mut ViewRect) -> tresult {
+        unsafe { *size = ViewRect { left: 0, top: 0, right: 200, bottom: 100 } };
+        kResultOk
+    }
+    unsafe fn on_size(&self, _: *mut ViewRect) -> tresult { kResultOk }
+    unsafe fn on_focus(&self, _: TBool) -> tresult { kResultOk }
+    unsafe fn set_frame(&self, _: *mut c_void) -> tresult { kResultOk }
+    unsafe fn can_resize(&self) -> tresult { kResultFalse }
+    unsafe fn check_size_constraint(&self, _: *mut ViewRect) -> tresult { kResultOk }
 }
 
 impl IConnectionPoint for Controller {

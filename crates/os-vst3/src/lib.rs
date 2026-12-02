@@ -623,7 +623,11 @@ impl Plugin {
                 }
             };
             #[cfg(target_os = "linux")]
-            let shared = Arc::new(Shared { guard, ..Shared::default() });
+            let shared = Arc::new({
+                let mut shared = Shared::default();
+                shared.guard = guard;
+                shared
+            });
             #[cfg(not(target_os = "linux"))]
             let shared = {
                 drop(guard);
@@ -972,7 +976,7 @@ impl Plugin {
         if !self.processing {
             // Plug-ins without anything to do here answer kNotImplemented: processing starts all the same.
             let result = unsafe { self.processor.set_processing(1) };
-            self.processing = matches!(result, kResultOk | kNotImplemented);
+            self.processing = result == kResultOk || result == kNotImplemented;
             if !self.processing {
                 self.sounding = false;
             }
@@ -1253,7 +1257,9 @@ impl Plugin {
             }
         }
         self.frame.get().clear_run_loop();
-        self.editor = false;
+        if std::mem::take(&mut self.editor) {
+            self.shared.finish_editor_edits();
+        }
     }
 
     /// The instance's state in the layout FL Studio's plugin wrapper keeps ([`fl_state`], spec §8).
@@ -1788,7 +1794,7 @@ impl os_host::Plugin for Plugin {
     }
 
     fn take_param_events(&mut self) -> Vec<os_host::ParamEvent> {
-        self.shared.events.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default()
+        self.shared.take_param_events()
     }
 
     /// "Create automation clip" picked in a context menu, from the plug-in's own menu or the host's popup (spec §9).

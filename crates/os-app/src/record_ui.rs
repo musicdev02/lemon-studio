@@ -34,6 +34,7 @@ impl App {
         if self.state.session.rec.armed {
             self.end_take();
             self.state.session.rec.armed = false;
+            self.finish_audio_recordings();
             self.state.session.perform.capture = None;
         } else if Opt::Ask.on(&self.state.session.settings) {
             self.record_question();
@@ -193,10 +194,18 @@ impl App {
         self.start_playback_counted(bars);
     }
 
-    /// Stop ends a wait or a count-in.
+    /// Stop ends a wait or a count-in and closes the active audio recordings.
     pub fn record_stopped(&mut self) {
         self.state.session.rec.waiting = false;
         self.state.session.rec.count = None;
+        self.finish_audio_recordings();
+    }
+
+    fn finish_audio_recordings(&mut self) {
+        self.host(|session| {
+            crate::track_rec::finish_in(session);
+            crate::one_click::finish_in(session);
+        });
     }
 
     /// Start on input: the first input that counts starts playback from the start (spec §3). `what` is what the input

@@ -636,10 +636,17 @@ pub fn clone_clips(s: &mut crate::session::Session, orig: &[(usize, Clip)]) -> V
     clips(s).iter().enumerate().skip(first).map(|(i, c)| (i, *c)).collect()
 }
 
+/// An active automation LFO, or one whose continued phase must survive while switched off.
+fn continues_automation_lfo(s: &crate::session::Session, clip: &Clip) -> bool {
+    let ClipSource::Channel(channel) = clip.source else { return false };
+    s.project.automation(channel).is_some_and(|a| a.lfo.on() || clip.automation_lfo_ticks != 0)
+}
+
 /// The pieces between consecutive boundaries, which include the clip's start and end. Each piece uses the
 /// original source window so additional cuts cannot move the boundaries of a clocked recording.
 pub fn slice_pieces<'a>(s: &'a crate::session::Session, c: Clip, boundaries: &'a [u32]) -> impl Iterator<Item = Clip> + 'a {
     let audio = source_kind(s, c.source) == PickKind::Audio;
+    let continue_lfo = continues_automation_lfo(s, &c);
     let measured = audio && c.timeline_length == Some(c.length);
     let timing = match c.source {
         ClipSource::Channel(channel) if measured => crate::track_rec::take_timing(s, channel),
@@ -666,6 +673,9 @@ pub fn slice_pieces<'a>(s: &'a crate::session::Session, c: Clip, boundaries: &'a
             part
         };
         if start != c.position {
+            if continue_lfo {
+                piece.automation_lfo_ticks = c.automation_lfo_ticks.saturating_add(start - c.position);
+            }
             piece.id = os_model::Id::NONE;
             piece.set_id(0);
         }
@@ -794,9 +804,15 @@ pub fn resize_left(s: &mut crate::session::Session, i: usize, orig: &Clip, dt: i
         return;
     }
     let d = clip_to_src(s, orig, dt as f64);
+    let lfo_ticks = if continues_automation_lfo(s, orig) {
+        (i64::from(orig.automation_lfo_ticks) + dt).clamp(0, i64::from(u32::MAX)) as u32
+    } else {
+        orig.automation_lfo_ticks
+    };
     if let Some(c) = arr_mut(s).clips.get_mut(i) {
         c.position = (i64::from(orig.position) + dt) as u32;
         c.length = (i64::from(orig.length) - dt) as u32;
+        c.automation_lfo_ticks = lfo_ticks;
         c.timeline_length = orig.timeline_length.filter(|_| dt == 0);
         c.window = if c.timeline_length.is_some() { orig.window } else { Some(((w0 + d).max(0.0), w1)) };
     }

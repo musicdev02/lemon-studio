@@ -14,9 +14,8 @@ use crate::playlist::{Cmd, PItem};
 #[allow(unused_imports)]
 use crate::project_files::*;
 
-/// Where Save as template... writes the template picked in the save dialog as `chosen`:
-/// `<root>/<category>/<name>/<name>.flp`, the category being the folder picked when it is one directly in `root` (or the template's own folder in one),
-/// else `User`.
+/// Save as template writes `<root>/<category>/<name>/<name>.lemon`. A name picked outside a template category goes to
+/// `User`.
 pub fn template_target(root: &Path, chosen: &Path) -> PathBuf {
     let name = chosen.file_stem().map_or_else(|| "Template".to_string(), |n| n.to_string_lossy().into_owned());
     let parent = chosen.parent();
@@ -26,7 +25,7 @@ pub fn template_target(root: &Path, chosen: &Path) -> PathBuf {
         _ => None,
     };
     let cat = cat.map_or_else(|| USER_CATEGORY.to_string(), |c| c.to_string_lossy().into_owned());
-    crate::templates::file_in(root, &cat, &name)
+    crate::templates::native_file_in(root, &cat, &name)
 }
 
 /// FILE ▸ New from template ▸: a row per category of the Templates folder with its templates (each starts a new
@@ -273,6 +272,76 @@ mod tests {
         dir
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_project_file_link_uses_the_targets_media_on_open_and_save_as() {
+        let dir = scratch("linked-project-media");
+        let package = dir.join("Package");
+        let links = dir.join("Shortcuts");
+        std::fs::create_dir(&package).unwrap();
+        std::fs::create_dir(&links).unwrap();
+        let wave = package.join("Take.wav");
+        let decoy = links.join("Take.wav");
+        for (path, level) in [(&wave, 0.25), (&decoy, -0.25)] {
+            os_engine::wav::write_f32_stereo(&mut std::fs::File::create(path).unwrap(), 44_100, &[level; 512]).unwrap();
+        }
+        let wave_bytes = std::fs::read(&wave).unwrap();
+        let decoy_bytes = std::fs::read(&decoy).unwrap();
+        let original = package.join("Song.lemon");
+        let alias = links.join("Linked.lemon");
+        let mut seed = App::new(None);
+        seed.state.session.project.get_mut().channels[0].sample_path = Some("./Take.wav".into());
+        seed.set_data_folder_choice(DataFolder::RELATIVE);
+        assert!(seed.save_to_result(original.clone()));
+        let bytes = std::fs::read(&original).unwrap();
+        std::os::unix::fs::symlink(&original, &alias).unwrap();
+
+        let choose = |app: &mut App, path: &Path| {
+            let crate::dialog::Body::File(file) = &mut app.state.dialogs.last_mut().unwrap().body else { panic!("file picker") };
+            file.name.set(path.to_str().unwrap());
+            app.dialog_click(crate::dialog::DHit::Accept);
+        };
+        crate::dialog::fake::live(true);
+        let mut app = App::new(None);
+        app.act(crate::app::Action::MenuItem(0, crate::views::menus::FILE_OPEN));
+        choose(&mut app, &alias);
+        assert_eq!(app.state.session.path.as_deref(), Some(alias.as_path()));
+        let audio = |session: &crate::session::Session| {
+            let stored = session.project.channels[0].sample_path.as_deref().unwrap();
+            let path = crate::plugins::resolve_sample(&session.settings, stored);
+            os_engine::sample::load_shared(Path::new(&path)).unwrap().left[0]
+        };
+        assert_eq!(audio(&app.state.session), 0.25);
+        assert_eq!(crate::missing_ui::search_folders(&app.state), [package.clone(), package.join(crate::data_folder::SAMPLES_DIR)]);
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.loading() {
+            assert!(std::time::Instant::now() < limit, "the linked project should finish loading");
+            app.tick();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        app.state.set_tempo(148.0);
+        let saved_as = links.join("Copy.lemon");
+        app.act(crate::app::Action::MenuItem(0, crate::views::menus::FILE_SAVE_AS));
+        choose(&mut app, &saved_as);
+        let reopened = App::new(Some(saved_as));
+        assert_eq!(reopened.state.tempo(), 148.0);
+        assert_eq!(audio(&reopened.state.session), 0.25);
+
+        let settings = reopened.state.session.settings.clone();
+        let mut headless = crate::session::Session::new(crate::projects::empty_project(&settings),
+            crate::transport::Transport::new(None), settings);
+        crate::project_io::open_headless(&mut headless, &alias).unwrap();
+        assert_eq!(headless.path.as_deref(), Some(alias.as_path()));
+        assert_eq!(audio(&headless), 0.25);
+        assert_eq!(std::fs::read_link(&alias).unwrap(), original);
+        assert!(std::fs::read(&original).unwrap() == bytes);
+        assert_eq!(std::fs::read(&wave).unwrap(), wave_bytes);
+        assert_eq!(std::fs::read(&decoy).unwrap(), decoy_bytes);
+        crate::dialog::fake::live(false);
+        os_engine::sample::set_thread_search_folders(Vec::new());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Revert opens the newest backup under the project's own path, as a change; with no backup, a box and nothing else.
     #[test]
     fn revert_opens_the_newest_backup() {
@@ -418,6 +487,84 @@ mod tests {
         crate::templates::TEST_DIR.with(|d| *d.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn saving_a_native_template_preserves_a_legacy_template_of_the_same_name() {
+        let dir = scratch("legacy-template-save");
+        let root = dir.join("Templates");
+        let template = root.join("User/Old");
+        let legacy = template.join("Old.flp");
+        std::fs::create_dir_all(&template).unwrap();
+        crate::templates::TEST_DIR.with(|d| *d.borrow_mut() = Some(root));
+        let mut old = App::new(None);
+        old.state.set_tempo(95.0);
+        assert!(old.save_to_result(legacy.clone()));
+        let legacy_bytes = std::fs::read(&legacy).unwrap();
+
+        let work = dir.join("Work");
+        std::fs::create_dir(&work).unwrap();
+        let wave = work.join("Take.wav");
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&wave).unwrap(), 44_100, &[-0.25; 512]).unwrap();
+        let mut app = App::new(None);
+        app.state.session.project.get_mut().channels[0].sample_path = Some("./Take.wav".into());
+        let project = work.join("Old.lemon");
+        assert!(app.save_to_result(project.clone()));
+        let project_bytes = std::fs::read(&project).unwrap();
+        app.state.set_tempo(144.0);
+
+        crate::dialog::fake::live(true);
+        app.save_template_dialog();
+        app.dialog_click(crate::dialog::DHit::Accept);
+        assert!(std::fs::read(&legacy).unwrap() == legacy_bytes, "the old FLP is still the original template");
+        assert_eq!(std::fs::read(&project).unwrap(), project_bytes);
+        assert_eq!(app.state.session.path.as_deref(), Some(project.as_path()));
+        assert!(app.unsaved());
+        let native = template.join("Old.lemon");
+        let (file, _, _) = crate::project_io::read(&native).unwrap();
+        assert!(os_flp::lemon::is_lemon(&file));
+
+        app.pick_new_template("User/Old");
+        app.dialog_click(crate::dialog::DHit::Button(1));
+        assert_eq!(app.state.tempo(), 144.0);
+        assert!(app.state.session.path.is_none());
+        let stored = app.state.session.project.channels[0].sample_path.as_deref().unwrap();
+        let resolved = crate::plugins::resolve_sample(&app.state.session.settings, stored);
+        assert_eq!(Path::new(&resolved), wave);
+        assert_eq!(os_engine::sample::load_shared(Path::new(&resolved)).unwrap().left[0], -0.25);
+        crate::templates::TEST_DIR.with(|d| *d.borrow_mut() = None);
+        crate::dialog::fake::live(false);
+        os_engine::sample::set_thread_search_folders(Vec::new());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn saving_a_template_confirms_replacement_at_its_actual_destination() {
+        let dir = scratch("template-replace");
+        let root = dir.join("Templates");
+        let folder = root.join("User/Old");
+        std::fs::create_dir_all(&folder).unwrap();
+        crate::templates::TEST_DIR.with(|d| *d.borrow_mut() = Some(root));
+        let mut app = App::new(None);
+        let saved = folder.join("Old.lemon");
+        assert!(app.save_to_result(saved.clone()));
+        let original = std::fs::read(&saved).unwrap();
+        app.state.set_tempo(155.0);
+
+        crate::dialog::fake::live(true);
+        app.save_template_dialog();
+        app.dialog_click(crate::dialog::DHit::Accept);
+        assert!(app.state.dialogs.last().is_some_and(|d| matches!(&d.body, crate::dialog::Body::Msg(m)
+            if m.then == Then::Replace(saved.clone()))));
+        app.dialog_click(crate::dialog::DHit::Button(1));
+        assert!(std::fs::read(&saved).unwrap() == original);
+        app.dialog_click(crate::dialog::DHit::Accept);
+        app.dialog_click(crate::dialog::DHit::Button(0));
+        assert_eq!(crate::project_io::read(&saved).unwrap().1.tempo, Some(155.0));
+        assert!(app.unsaved());
+        crate::dialog::fake::live(false);
+        crate::templates::TEST_DIR.with(|d| *d.borrow_mut() = None);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Save to new project folder: `<name>/<name>.lemon` in the folder picked, the data folder there; one already there

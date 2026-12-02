@@ -867,6 +867,8 @@ struct AutoClip {
     walk: Option<(os_model::curve::Walk, u64)>,
     /// The clip's range (its channel's two level knobs) and its LFO (spec: audio/automation.md "Range", "The LFO").
     out: os_model::clip_lfo::ClipOut,
+    /// Elapsed ticks in the LFO when this placement begins.
+    lfo_start: u64,
     /// The walk along the LFO's own envelope.
     env: os_model::clip_lfo::EnvWalk,
 }
@@ -875,25 +877,35 @@ impl AutoClip {
     /// The value handed on for tick `now`: one tick ahead on the clipped curve, with the range and LFO applied.
     fn value_for_tick(&mut self, points: &[os_model::AutoPoint], now: u64, ppq: u16) -> Option<i64> {
         let steps = now + 1 - self.start;
+        let step = os_model::curve::tick_step(ppq);
         let (mut walk, mut taken) = match self.walk {
             Some(w) if w.1 <= steps => w,
             _ => {
                 let mut w = os_model::curve::Walk::new(points)?;
                 if self.from_beat > 0.0 {
-                    w.step(points, self.from_beat);
+                    // A sliced piece starting on a source tick must use the walk's own tick size.
+                    // Recognize the same offset after the file stores it as a single.
+                    let ppq = f64::from(ppq.max(1));
+                    let ticks = (self.from_beat * ppq).round();
+                    let on_grid = ticks / ppq;
+                    let from = if self.from_beat == on_grid || self.from_beat == f64::from(on_grid as f32) {
+                        ticks * step
+                    } else {
+                        self.from_beat
+                    };
+                    w.step(points, from);
                 }
                 (w, 0)
             }
         };
-        let step = os_model::curve::tick_step(ppq);
         while taken < steps {
             walk.step(points, step);
             taken += 1;
         }
         self.walk = Some((walk, taken));
-        // The LFO's phase starts with the clip, and its envelope is walked from the clip's start.
-        let env = self.out.envelope(&mut self.env, steps, ppq);
-        Some(os_model::clip_lfo::handed_on(self.out.out(walk.value(points), steps, env)))
+        let elapsed = self.lfo_start + steps;
+        let env = self.out.envelope(&mut self.env, elapsed, ppq);
+        Some(os_model::clip_lfo::handed_on(self.out.out(walk.value(points), elapsed, env)))
     }
 }
 
@@ -1884,6 +1896,7 @@ impl Engine {
                     targets,
                     walk: None,
                     out: os_model::clip_lfo::ClipOut::new(&a.lfo, pan, volume, ppq),
+                    lfo_start: u64::from(c.automation_lfo_ticks),
                     env: None,
                 });
             }
@@ -3002,8 +3015,9 @@ impl Engine {
             let a = &self.autos[i];
             let steps = a.end - a.start;
             let Some(level) = os_model::curve::value_at(&self.curves[a.curve].points, a.from_beat + steps as f64 * beat) else { continue };
-            let env = a.out.envelope(&mut None, steps, self.ppq);
-            let n = os_model::clip_lfo::handed_on(a.out.out(level as f32, steps, env));
+            let elapsed = a.lfo_start + steps;
+            let env = a.out.envelope(&mut None, elapsed, self.ppq);
+            let n = os_model::clip_lfo::handed_on(a.out.out(level as f32, elapsed, env));
             if t == Target::Tempo {
                 self.auto_tempo(self.curves[a.curve].tempo_range, n);
             } else if param_auto::is_param(t) && !self.is_surface_target(t) {

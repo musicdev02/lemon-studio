@@ -11,9 +11,14 @@ use std::ffi::{c_char, c_void, CStr};
 use std::ptr;
 
 use clap_sys::entry::clap_plugin_entry;
-use clap_sys::events::{clap_event_header, clap_event_midi, clap_event_param_value, clap_input_events, clap_output_events, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, CLAP_EVENT_PARAM_VALUE};
-use clap_sys::ext::audio_ports::{clap_audio_port_info, clap_plugin_audio_ports, CLAP_AUDIO_PORT_IS_MAIN, CLAP_EXT_AUDIO_PORTS, CLAP_PORT_MONO, CLAP_PORT_STEREO};
-use clap_sys::ext::params::{clap_param_info, clap_plugin_params, CLAP_EXT_PARAMS, CLAP_PARAM_IS_AUTOMATABLE};
+use clap_sys::events::{
+    clap_event_header, clap_event_midi, clap_event_param_gesture, clap_event_param_value, clap_input_events, clap_output_events,
+    CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, CLAP_EVENT_PARAM_GESTURE_BEGIN, CLAP_EVENT_PARAM_GESTURE_END, CLAP_EVENT_PARAM_VALUE,
+};
+use clap_sys::ext::audio_ports::{clap_audio_port_info, clap_host_audio_ports, clap_plugin_audio_ports, CLAP_AUDIO_PORT_IS_MAIN,
+    CLAP_AUDIO_PORTS_RESCAN_LIST, CLAP_EXT_AUDIO_PORTS, CLAP_PORT_MONO, CLAP_PORT_STEREO};
+use clap_sys::ext::gui::{clap_plugin_gui, clap_window, CLAP_EXT_GUI};
+use clap_sys::ext::params::{clap_host_params, clap_param_info, clap_plugin_params, CLAP_EXT_PARAMS, CLAP_PARAM_IS_AUTOMATABLE};
 use clap_sys::ext::state::{clap_plugin_state, CLAP_EXT_STATE};
 use clap_sys::factory::plugin_factory::{clap_plugin_factory, CLAP_PLUGIN_FACTORY_ID};
 use clap_sys::host::clap_host;
@@ -27,6 +32,8 @@ pub const ID: &CStr = c"org.lemonstudio.test.multi";
 pub const EFFECT_ID: &CStr = c"org.lemonstudio.test.multi-effect";
 pub const AUX_ONLY_ID: &CStr = c"org.lemonstudio.test.aux-only";
 pub const ERROR_ID: &CStr = c"org.lemonstudio.test.process-error";
+pub const LAYOUT_ID: &CStr = c"org.lemonstudio.test.dynamic-layout";
+pub const AUX_OUTPUT_ONLY_ID: &CStr = c"org.lemonstudio.test.auxiliary-outputs-only";
 pub const GAIN: u32 = 7;
 
 struct Shared<T>(T);
@@ -68,9 +75,23 @@ static ERROR_DESC: Shared<clap_plugin_descriptor> = Shared(clap_plugin_descripto
     ..EFFECT_DESC.0
 });
 
+static LAYOUT_DESC: Shared<clap_plugin_descriptor> = Shared(clap_plugin_descriptor {
+    id: LAYOUT_ID.as_ptr(),
+    name: c"Dynamic Layout Test".as_ptr(),
+    ..EFFECT_DESC.0
+});
+
+static AUX_OUTPUT_ONLY_DESC: Shared<clap_plugin_descriptor> = Shared(clap_plugin_descriptor {
+    id: AUX_OUTPUT_ONLY_ID.as_ptr(),
+    name: c"Auxiliary Outputs Test".as_ptr(),
+    ..EFFECT_DESC.0
+});
+
 unsafe extern "C" fn port_count(p: *const clap_plugin, is_input: bool) -> u32 {
     match (is_input, unsafe { (*p).desc }) {
+        (false, d) if ptr::eq(d, &LAYOUT_DESC.0) => 1 + u32::from(unsafe { gain_state(p) }.extra_output),
         (false, _) => 2,
+        (true, d) if ptr::eq(d, &LAYOUT_DESC.0) || ptr::eq(d, &AUX_OUTPUT_ONLY_DESC.0) => 1,
         (true, d) if std::ptr::eq(d, &EFFECT_DESC.0) || std::ptr::eq(d, &ERROR_DESC.0) => 4,
         (true, d) if std::ptr::eq(d, &AUX_ONLY_DESC.0) => 2,
         _ => 0,
@@ -85,9 +106,12 @@ unsafe extern "C" fn port_get(p: *const clap_plugin, index: u32, is_input: bool,
     i.id = index;
     i.name = [0; 256];
     let aux_only = is_input && std::ptr::eq(unsafe { (*p).desc }, &AUX_ONLY_DESC.0);
+    let aux_outputs_only = !is_input && ptr::eq(unsafe { (*p).desc }, &AUX_OUTPUT_ONLY_DESC.0);
     let name: &[u8] = match (is_input, index) {
         (true, 0) if aux_only => b"External",
         (true, 1) if aux_only => b"Ambience",
+        (false, 0) if aux_outputs_only => b"Send",
+        (false, 1) if aux_outputs_only => b"Cue",
         (_, 0) => b"Main",
         (true, 1) => b"Key",
         (true, 2) => b"Reserved",
@@ -97,8 +121,13 @@ unsafe extern "C" fn port_get(p: *const clap_plugin, index: u32, is_input: bool,
     for (d, &s) in i.name.iter_mut().zip(name) {
         *d = s as c_char;
     }
-    i.flags = if index == 0 && !aux_only { CLAP_AUDIO_PORT_IS_MAIN } else { 0 };
-    i.channel_count = match (is_input, index) { (true, 2) => 0, (true, 3) => 1, _ => 2 };
+    i.flags = if index == 0 && !aux_only && !aux_outputs_only { CLAP_AUDIO_PORT_IS_MAIN } else { 0 };
+    i.channel_count = match (is_input, index) {
+        (true, 2) => 0,
+        (true, 3) => 1,
+        (false, 1) if aux_outputs_only => 1,
+        _ => 2,
+    };
     i.port_type = match i.channel_count { 0 => ptr::null(), 1 => CLAP_PORT_MONO.as_ptr(), _ => CLAP_PORT_STEREO.as_ptr() };
     i.in_place_pair = CLAP_INVALID_ID;
     true
@@ -106,9 +135,22 @@ unsafe extern "C" fn port_get(p: *const clap_plugin, index: u32, is_input: bool,
 
 static PORTS: clap_plugin_audio_ports = clap_plugin_audio_ports { count: Some(port_count), get: Some(port_get) };
 
+struct GainState {
+    value: f64,
+    pending_editor: Option<f64>,
+    host: *const clap_host,
+    can_change_layout: bool,
+    extra_output: bool,
+    active: bool,
+}
+
+unsafe fn gain_state<'a>(plugin: *const clap_plugin) -> &'a mut GainState {
+    // SAFETY: the caller is handling a gain fixture, whose serialized callbacks own this allocation.
+    unsafe { &mut *(*plugin).plugin_data.cast::<GainState>() }
+}
+
 unsafe fn gain<'a>(plugin: *const clap_plugin) -> &'a mut f64 {
-    // SAFETY: the caller is handling ERROR_ID, whose serialized callbacks own this allocation.
-    unsafe { &mut *(*plugin).plugin_data.cast::<f64>() }
+    &mut unsafe { gain_state(plugin) }.value
 }
 
 unsafe fn apply_gain(plugin: *const clap_plugin, input: *const clap_input_events) {
@@ -118,7 +160,13 @@ unsafe fn apply_gain(plugin: *const clap_plugin, input: *const clap_input_events
             if header.space_id == CLAP_CORE_EVENT_SPACE_ID && header.type_ == CLAP_EVENT_PARAM_VALUE {
                 let event = &*std::ptr::from_ref(header).cast::<clap_event_param_value>();
                 if event.param_id == GAIN {
-                    *gain(plugin) = event.value;
+                    let state = gain_state(plugin);
+                    state.value = event.value;
+                    if state.active && state.can_change_layout && (state.value < 1.0) != state.extra_output {
+                        ((*state.host).request_restart.unwrap())(state.host);
+                    } else if !state.active {
+                        update_layout(state);
+                    }
                 }
             }
         }
@@ -145,8 +193,23 @@ unsafe extern "C" fn param_value(plugin: *const clap_plugin, id: u32, value: *mu
     true
 }
 
-unsafe extern "C" fn param_flush(plugin: *const clap_plugin, input: *const clap_input_events, _: *const clap_output_events) {
+unsafe extern "C" fn param_flush(plugin: *const clap_plugin, input: *const clap_input_events, output: *const clap_output_events) {
     unsafe { apply_gain(plugin, input) };
+    let state = unsafe { gain_state(plugin) };
+    let Some(value) = state.pending_editor.take() else { return };
+    state.value = value;
+    let header = |size, type_| clap_event_header { size, time: 0, space_id: CLAP_CORE_EVENT_SPACE_ID, type_, flags: 0 };
+    let gesture = |type_| clap_event_param_gesture { header: header(std::mem::size_of::<clap_event_param_gesture>() as u32, type_), param_id: GAIN };
+    let value = clap_event_param_value {
+        header: header(std::mem::size_of::<clap_event_param_value>() as u32, CLAP_EVENT_PARAM_VALUE),
+        param_id: GAIN, cookie: ptr::null_mut(), note_id: -1, port_index: -1, channel: -1, key: -1, value,
+    };
+    let push = unsafe { (*output).try_push.unwrap() };
+    unsafe {
+        push(output, &gesture(CLAP_EVENT_PARAM_GESTURE_BEGIN).header);
+        push(output, &value.header);
+        push(output, &gesture(CLAP_EVENT_PARAM_GESTURE_END).header);
+    }
 }
 
 static PARAMS: clap_plugin_params = clap_plugin_params {
@@ -183,20 +246,81 @@ unsafe extern "C" fn load(plugin: *const clap_plugin, stream: *const clap_istrea
 
 static STATE: clap_plugin_state = clap_plugin_state { save: Some(save), load: Some(load) };
 
+unsafe fn editor_edit(plugin: *const clap_plugin, value: f64) -> bool {
+    let state = unsafe { gain_state(plugin) };
+    state.pending_editor = Some(value);
+    let host = state.host;
+    let params = unsafe { (*host).get_extension.unwrap()(host, CLAP_EXT_PARAMS.as_ptr()) }.cast::<clap_host_params>();
+    unsafe { (*params).request_flush.unwrap()(host) };
+    true
+}
+
+unsafe extern "C" fn gui_show(plugin: *const clap_plugin) -> bool {
+    unsafe { editor_edit(plugin, 1.5) }
+}
+
+unsafe extern "C" fn gui_hide(plugin: *const clap_plugin) -> bool {
+    unsafe { editor_edit(plugin, 0.5) }
+}
+
+unsafe extern "C" fn gui_supported(_: *const clap_plugin, _: *const c_char, floating: bool) -> bool { !floating }
+unsafe extern "C" fn gui_parent(_: *const clap_plugin, _: *const clap_window) -> bool { true }
+unsafe extern "C" fn gui_size(_: *const clap_plugin, w: *mut u32, h: *mut u32) -> bool {
+    unsafe { *w = 200; *h = 100; }
+    true
+}
+
+static GUI: clap_plugin_gui = clap_plugin_gui {
+    is_api_supported: Some(gui_supported), get_preferred_api: None, create: Some(gui_supported), destroy: Some(nothing),
+    set_scale: None, get_size: Some(gui_size), can_resize: None, get_resize_hints: None, adjust_size: None, set_size: None,
+    set_parent: Some(gui_parent), set_transient: None, suggest_title: None, show: Some(gui_show), hide: Some(gui_hide),
+};
+
 unsafe extern "C" fn yes(_: *const clap_plugin) -> bool {
     true
 }
 
 unsafe extern "C" fn nothing(_: *const clap_plugin) {}
 
-unsafe extern "C" fn destroy(p: *const clap_plugin) {
-    let plugin = unsafe { Box::from_raw(p as *mut clap_plugin) };
-    if !plugin.plugin_data.is_null() {
-        drop(unsafe { Box::from_raw(plugin.plugin_data.cast::<f64>()) });
+unsafe fn host_ports(host: *const clap_host) -> Option<&'static clap_host_audio_ports> {
+    let ext = unsafe { (*host).get_extension.unwrap()(host, CLAP_EXT_AUDIO_PORTS.as_ptr()) };
+    unsafe { ext.cast::<clap_host_audio_ports>().as_ref() }
+}
+
+unsafe extern "C" fn init_layout(p: *const clap_plugin) -> bool {
+    let state = unsafe { gain_state(p) };
+    state.can_change_layout = unsafe { host_ports(state.host) }
+        .and_then(|ext| ext.is_rescan_flag_supported)
+        .is_some_and(|supports| unsafe { supports(state.host, CLAP_AUDIO_PORTS_RESCAN_LIST) });
+    true
+}
+
+unsafe extern "C" fn deactivate_layout(p: *const clap_plugin) {
+    let state = unsafe { gain_state(p) };
+    state.active = false;
+    update_layout(state);
+}
+
+fn update_layout(state: &mut GainState) {
+    let extra = state.value < 1.0;
+    if state.can_change_layout && state.extra_output != extra {
+        state.extra_output = extra;
+        let rescan = unsafe { host_ports(state.host) }.and_then(|ext| ext.rescan).unwrap();
+        unsafe { rescan(state.host, CLAP_AUDIO_PORTS_RESCAN_LIST) };
     }
 }
 
-unsafe extern "C" fn activate(_: *const clap_plugin, _rate: f64, _min: u32, _max: u32) -> bool {
+unsafe extern "C" fn destroy(p: *const clap_plugin) {
+    let plugin = unsafe { Box::from_raw(p as *mut clap_plugin) };
+    if !plugin.plugin_data.is_null() {
+        drop(unsafe { Box::from_raw(plugin.plugin_data.cast::<GainState>()) });
+    }
+}
+
+unsafe extern "C" fn activate(p: *const clap_plugin, _rate: f64, _min: u32, _max: u32) -> bool {
+    if ptr::eq(unsafe { (*p).desc }, &LAYOUT_DESC.0) {
+        unsafe { gain_state(p) }.active = true;
+    }
     true
 }
 
@@ -204,10 +328,10 @@ unsafe extern "C" fn process(plugin: *const clap_plugin, p: *const clap_process)
     let p = unsafe { &*p };
     let n = p.frames_count as usize;
     let has_gain = !unsafe { (*plugin).plugin_data }.is_null();
-    let rejects = has_gain && n == 17;
+    let rejects = ptr::eq(unsafe { (*plugin).desc }, &ERROR_DESC.0) && n == 17;
     let multiplier = if has_gain {
         if !rejects {
-            unsafe { apply_gain(plugin, p.in_events) };
+            unsafe { param_flush(plugin, p.in_events, p.out_events) };
         }
         *unsafe { gain(plugin) } as f32
     } else {
@@ -272,12 +396,13 @@ unsafe extern "C" fn get_extension(plugin: *const clap_plugin, id: *const c_char
         name if name == CLAP_EXT_AUDIO_PORTS => std::ptr::from_ref(&PORTS).cast(),
         name if has_gain && name == CLAP_EXT_PARAMS => std::ptr::from_ref(&PARAMS).cast(),
         name if has_gain && name == CLAP_EXT_STATE => std::ptr::from_ref(&STATE).cast(),
+        name if has_gain && name == CLAP_EXT_GUI => std::ptr::from_ref(&GUI).cast(),
         _ => ptr::null(),
     }
 }
 
 unsafe extern "C" fn count(_: *const clap_plugin_factory) -> u32 {
-    4
+    6
 }
 
 unsafe extern "C" fn descriptor(_: *const clap_plugin_factory, i: u32) -> *const clap_plugin_descriptor {
@@ -286,25 +411,36 @@ unsafe extern "C" fn descriptor(_: *const clap_plugin_factory, i: u32) -> *const
         1 => &EFFECT_DESC.0,
         2 => &AUX_ONLY_DESC.0,
         3 => &ERROR_DESC.0,
+        4 => &LAYOUT_DESC.0,
+        5 => &AUX_OUTPUT_ONLY_DESC.0,
         _ => ptr::null(),
     }
 }
 
-unsafe extern "C" fn create(_: *const clap_plugin_factory, _host: *const clap_host, id: *const c_char) -> *const clap_plugin {
+unsafe extern "C" fn create(_: *const clap_plugin_factory, host: *const clap_host, id: *const c_char) -> *const clap_plugin {
     let desc = match unsafe { CStr::from_ptr(id) } {
         id if id == ID => &DESC.0,
         id if id == EFFECT_ID => &EFFECT_DESC.0,
         id if id == AUX_ONLY_ID => &AUX_ONLY_DESC.0,
         id if id == ERROR_ID => &ERROR_DESC.0,
+        id if id == LAYOUT_ID => &LAYOUT_DESC.0,
+        id if id == AUX_OUTPUT_ONLY_ID => &AUX_OUTPUT_ONLY_DESC.0,
         _ => return ptr::null(),
     };
+    let dynamic_layout = ptr::eq(desc, &LAYOUT_DESC.0);
     Box::into_raw(Box::new(clap_plugin {
         desc,
-        plugin_data: if std::ptr::eq(desc, &ERROR_DESC.0) { Box::into_raw(Box::new(2.0f64)).cast() } else { ptr::null_mut() },
-        init: Some(yes),
+        plugin_data: if ptr::eq(desc, &ERROR_DESC.0) || dynamic_layout {
+            Box::into_raw(Box::new(GainState {
+                value: 2.0, pending_editor: None, host, can_change_layout: false, extra_output: false, active: false,
+            })).cast()
+        } else {
+            ptr::null_mut()
+        },
+        init: Some(if dynamic_layout { init_layout } else { yes }),
         destroy: Some(destroy),
         activate: Some(activate),
-        deactivate: Some(nothing),
+        deactivate: Some(if dynamic_layout { deactivate_layout } else { nothing }),
         start_processing: Some(yes),
         stop_processing: Some(nothing),
         reset: Some(nothing),

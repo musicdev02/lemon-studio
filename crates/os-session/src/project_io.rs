@@ -163,6 +163,9 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut
     if crate::project_files::is_flp(target) && proj.channels.iter().any(|c| c.misc.pitch_range != 2) {
         lost.push("channel pitch ranges");
     }
+    if crate::project_files::is_flp(target) && crate::lemon_state::uses_automation_lfo_continuation(&proj) {
+        lost.push("automation LFO continuation");
+    }
     let mut backup_error = None;
     // Added mixer tracks are written before the hidden last track (spec: flp/events/mixer.md "Adding tracks").
     let result = os_flp::project::apply(&proj, &mut file)
@@ -181,6 +184,7 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut
                 extra.push(os_flp::lemon::automation_tempo_ranges_event(&proj));
                 extra.extend(programs.event());
                 extra.push(os_flp::lemon::channel_pitch_ranges_event(&proj));
+                extra.push(crate::lemon_state::automation_lfo_continuation(&proj));
             }
             crate::project_io::lemon_or_flp(&mut file, target, extra)
         })
@@ -235,7 +239,8 @@ fn rebase_package_media(
     target: &Path,
 ) -> Result<Vec<(usize, String)>, &'static str> {
     let Some(old_project) = old_project else { return Ok(Vec::new()) };
-    let dir = |path: &Path| std::path::absolute(path).ok().and_then(|p| p.parent().map(Path::to_path_buf));
+    let dir = |path: &Path| std::path::absolute(crate::project_files::physical_project_path(path))
+        .ok().and_then(|p| p.parent().map(Path::to_path_buf));
     let Some(source) = dir(old_project).filter(|s| Some(s) != dir(target).as_ref()) else { return Ok(Vec::new()) };
     let mut relocated = Vec::new();
     for (row, channel) in project.channels.iter_mut().enumerate() {
@@ -431,8 +436,9 @@ pub fn mark_saved(ses: &mut Session, looks: &crate::lemon_state::Looks) {
 pub fn open_headless(ses: &mut Session, path: &Path) -> Result<String, String> {
     let (file, project, _) = read(path).map_err(|(e, _)| format!("Could not open {}: {e}", path.display()))?;
     open_in(ses, file, project, path.to_path_buf());
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    let data = crate::data_folder::resolve(&ses.project, Some(path));
+    let origin = crate::project_files::physical_project_path(path);
+    let parent = origin.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let data = crate::data_folder::resolve(&ses.project, Some(&origin));
     let samples = data.as_ref().map(|d| d.join(crate::data_folder::SAMPLES_DIR));
     os_engine::sample::set_search_folders(std::iter::once(parent.to_path_buf()).chain(data).chain(samples).collect());
     if let Some(f) = ses.file.take() {

@@ -71,11 +71,12 @@ const PROJECT_EXPRESSIVE_MIDI: &str = "Project expressive MIDI links";
 const PROJECT_NRPN: &str = "Project NRPN links";
 const AUTOMATION_TEMPO_RANGE: &str = "Automation clip Tempo ranges";
 const CHANNEL_PITCH_RANGE: &str = "Channel pitch ranges";
+const AUTOMATION_LFO_CONTINUATION: &str = "Automation LFO continuation";
 pub const FEATURES: &[&str] = &[
     CONTROL_SURFACE, CONTROL_SURFACE_LAYOUT, CONTROL_SURFACE_TYPES, CONTROL_SURFACE_MOMENTARY, CONTROL_SURFACE_EXPANDED, CONTROL_SURFACE_XY,
     CONTROL_SURFACE_AUTOMATION, CONTAINER_AUDIO_ROUTING, CONTAINER_AUXILIARY_AUDIO, CONTAINER_AUXILIARY_OUTPUTS,
     CONTAINER_NOTE_INPUTS, CONTAINER_MACROS, CONTAINER_NOTE_ROUTES, CONTAINER_OUTPUT_TRACKS, CONTAINER_INPUT_PORTS,
-    PROJECT_MIDI, PROJECT_EXPRESSIVE_MIDI, PROJECT_NRPN, AUTOMATION_TEMPO_RANGE, CHANNEL_PITCH_RANGE,
+    PROJECT_MIDI, PROJECT_EXPRESSIVE_MIDI, PROJECT_NRPN, AUTOMATION_TEMPO_RANGE, CHANNEL_PITCH_RANGE, AUTOMATION_LFO_CONTINUATION,
 ];
 
 /// The features of [`FEATURES`] that `s` uses.
@@ -107,6 +108,9 @@ fn used(s: &crate::session::Session) -> Vec<&'static str> {
     let p = &s.project;
     if p.automations.iter().any(|a| a.tempo_range != os_model::TempoRange::LEGACY) {
         features.push(AUTOMATION_TEMPO_RANGE);
+    }
+    if uses_automation_lfo_continuation(p) {
+        features.push(AUTOMATION_LFO_CONTINUATION);
     }
     if p.channels.iter().any(|c| c.misc.pitch_range != 2) {
         features.push(CHANNEL_PITCH_RANGE);
@@ -336,6 +340,9 @@ pub fn apply_session(s: &mut crate::session::Session, file: &FlpFile) {
     if let Some(d) = read(lemon::CLIP_TIMELINE_LENGTHS) {
         read_clip_timeline_lengths(s, &d[1..]);
     }
+    if let Some(d) = read(lemon::AUTOMATION_LFO_CONTINUATION) {
+        read_automation_lfo_continuation(s, &d[1..]);
+    }
     if let Some(data) = read(lemon::SOUNDFONT_QUALITY) {
         let mut input = Reader(&data[1..]);
         for _ in 0..input.u32().unwrap_or(0) {
@@ -475,6 +482,46 @@ fn read_clip_timeline_lengths(s: &mut crate::session::Session, data: &[u8]) {
             && channels.contains(&channel)
         {
             clip.timeline_length = lengths.get(&clip.id.0).copied();
+        }
+    }
+}
+
+pub(crate) fn uses_automation_lfo_continuation(project: &os_model::Project) -> bool {
+    project.arrangements.iter().flat_map(|a| &a.clips).any(|clip| clip.automation_lfo_ticks != 0)
+}
+
+pub(crate) fn automation_lfo_continuation(project: &os_model::Project) -> Event {
+    let records: Vec<_> = project.arrangements.iter().flat_map(|a| &a.clips).filter(|clip|
+        !clip.id.is_none() && clip.automation_lfo_ticks != 0
+    ).collect();
+    let mut data = start(records.len());
+    for clip in records {
+        data.extend_from_slice(&clip.id.0.to_le_bytes());
+        data.extend_from_slice(&clip.automation_lfo_ticks.to_le_bytes());
+    }
+    Event::new(lemon::AUTOMATION_LFO_CONTINUATION, Value::var(data))
+}
+
+fn read_automation_lfo_continuation(s: &mut crate::session::Session, data: &[u8]) {
+    let mut reader = Reader(data);
+    let mut ticks = std::collections::HashMap::new();
+    for _ in 0..reader.u32().unwrap_or(0) {
+        let (Some(id), Some(elapsed)) = (reader.u32(), reader.u32()) else { break };
+        if id != 0 && elapsed != 0 {
+            ticks.insert(id, elapsed);
+        }
+    }
+    if ticks.is_empty() {
+        return;
+    }
+    let project = s.project.get_mut();
+    let sources: BTreeSet<_> = project.automations.iter().map(|a| a.channel).collect();
+    for clip in project.arrangements.iter_mut().flat_map(|a| &mut a.clips) {
+        if let os_model::ClipSource::Channel(channel) = clip.source
+            && sources.contains(&channel)
+            && let Some(&elapsed) = ticks.get(&clip.id.0)
+        {
+            clip.automation_lfo_ticks = elapsed;
         }
     }
 }

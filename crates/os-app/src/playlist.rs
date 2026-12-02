@@ -3416,16 +3416,29 @@ fn erase_at(app: &mut App, grid: Rect) {
 fn mute_at(app: &mut App, grid: Rect, on: bool) {
     let (x, y) = app.mouse;
     let g = PGeom::new(&app.state, grid);
-    if let Some(i) = clip_at(&app.state.session, &g, x, y) {
-        let s = &mut app.state;
-        if let Some(c) = arr_mut(&mut s.session).clips.get_mut(i) {
-            if c.muted != on {
-                c.muted = on;
-                s.session.dirty = true;
+    let Some(i) = clip_at(&app.state.session, &g, x, y) else { return };
+    let s = &mut app.state;
+    let clip = clips(&s.session)[i];
+    if clip.muted == on {
+        return;
+    }
+    if !on && clip.recording.is_some() {
+        // Promote just the fragment under the pointer. The gesture's arrangement edit commits every crossed
+        // fragment together when released.
+        match crate::track_rec::comp_take(&s.session, i, (clip.position, clip.end())) {
+            Ok(Some(comp)) => arr_mut(&mut s.session).clips = comp,
+            Ok(None) => return,
+            Err(message) => {
+                s.message = Some(message.into());
                 app.invalidate();
+                return;
             }
         }
+    } else {
+        arr_mut(&mut s.session).clips[i].muted = on;
     }
+    s.session.dirty = true;
+    app.invalidate();
 }
 
 /// Mouse moved during a playlist drag.
@@ -5377,6 +5390,11 @@ fn merge_clips(app: &mut App) -> String {
             && p[0].gain() == p[1].gain() && p[0].stored_fade_out().is_none() && p[1].stored_fade_in().is_none()
             && (window(&s.session, &p[0]).1 - window(&s.session, &p[1]).0).abs() < 0.001
     });
+    // A merged clip can follow only one take choice. Otherwise a later lane switch could mute
+    // an independent slice or bring the wrong recording back into the mix.
+    if contiguous && parts.iter().any(|clip| clip.recording != first.recording) {
+        return "Merge: keep different recording takes and independent clips separate".into();
+    }
     let kind = source_kind(&s.session, first.source);
     if !contiguous && kind == PickKind::Audio && parts.iter().all(|c| source_kind(&s.session, c.source) == kind) {
         let range = app.state.playlist.range.take();
@@ -6270,14 +6288,17 @@ pub fn clip_menu(state: &State, i: usize, x: f32, y: f32) -> Popup {
                 let mut lanes = std::collections::BTreeMap::new();
                 for clip in clips(s) {
                     if let Some(take) = clip.recording.filter(|take| take.group == recording.group) {
-                        *lanes.entry(take.lane).or_insert(false) |= !clip.muted;
+                        let (active, available) = lanes.entry(take.lane).or_insert((false, true));
+                        *active |= !clip.muted;
+                        *available &= track_on(s, clip.track);
                     }
                 }
-                let comped = lanes.values().filter(|&&active| active).count() > 1;
-                let choices = lanes.into_iter().map(|(lane, active)| {
+                let comped = lanes.values().filter(|&&(active, _)| active).count() > 1;
+                let choices = lanes.into_iter().map(|(lane, (active, available))| {
                     let take = os_model::RecordingTake { group: recording.group, lane };
                     let mark = if comped { Mark::Check(active) } else { Mark::Radio(active) };
-                    PItem::new(format!("Take {lane}"), Cmd::ClipRecordingTake(take)).mark(mark)
+                    let choice = PItem::new(format!("Take {lane}"), Cmd::ClipRecordingTake(take)).mark(mark);
+                    if available { choice } else { choice.off() }
                 }).collect();
                 items.push(PItem::sub("Recording takes", choices));
                 let promote = PItem::new("Use take in time selection", Cmd::ClipCompTake(i));
@@ -6525,6 +6546,227 @@ mod tests {
         }
         assert!(reopened.state.session.loading.is_none());
         assert_eq!(render(&reopened), switched);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn choosing_a_recording_take_keeps_the_active_audio_when_its_row_is_muted() {
+        const RATE: u32 = 48_000;
+        let dir = std::env::temp_dir().join(format!("lemon-muted-choose-take-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = app();
+        app.state.set_tempo(120.0);
+        app.state.session.project.get_mut().ppq = 96;
+        for (row, pcm) in [(0, 0.2), (1, 0.6)] {
+            let path = dir.join(format!("Take {row}.wav"));
+            os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&path).unwrap(), RATE, &vec![pcm; 2 * RATE as usize]).unwrap();
+            let index = add_audio_clip(&mut app.state, path.to_str().unwrap(), row, 0).unwrap();
+            let clip = &mut arr_mut(&mut app.state.session).clips[index];
+            clip.recording = Some(os_model::RecordingTake { group: 1, lane: u32::from(row) + 1 });
+            clip.muted = row == 1;
+        }
+        crate::control_ui::settle_ids(&mut app.state);
+        let play = |app: &App| {
+            let mut engine = os_engine::Engine::new(&crate::rack::play_project(&app.state),
+                &mut os_engine::SampleLibrary::default(), RATE, os_engine::PlayMode::Song);
+            engine.set_span(0, 96);
+            engine.render_all(512)
+        };
+        let item = |app: &App| {
+            let menu = clip_menu(&app.state, 0, 0.0, 0.0);
+            menu.items.into_iter().find(|item| item.label == "Recording takes").unwrap().children
+                .into_iter().find(|item| item.label == "Take 2").unwrap()
+        };
+
+        run(&mut app, Cmd::TrackMute(1));
+        let before = play(&app);
+        assert!((before[24_000] - 0.2).abs() < 1e-5);
+        let before_steps = app.state.session.history.done();
+        let disabled = item(&app);
+        run(&mut app, disabled.cmd);
+        let after = play(&app);
+        assert!((after[24_000] - 0.2).abs() < 1e-5, "unavailable alternate replaced audio with {}", after[24_000]);
+        assert_eq!(app.state.session.history.done(), before_steps);
+        assert!(!disabled.enabled);
+
+        run(&mut app, Cmd::TrackMute(1));
+        let available = item(&app);
+        assert!(available.enabled);
+        run(&mut app, available.cmd);
+        let alternate = play(&app);
+        assert!((alternate[24_000] - 0.6).abs() < 1e-5);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Choose recording take"));
+        assert_eq!(play(&app), before);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some("Choose recording take"));
+        let project = dir.join("Takes.lemon");
+        crate::project_io::save(&mut app.state.session, &project).0.unwrap();
+        let mut reopened = self::app();
+        crate::project_io::open_headless(&mut reopened.state.session, &project).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while reopened.state.session.loading.is_some() && std::time::Instant::now() < deadline {
+            crate::project_io::host_tick(&mut reopened.state.session);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(reopened.state.session.loading.is_none());
+        assert_eq!(play(&reopened), alternate);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn mute_tool_promotes_recording_take_fragments_as_one_edit() {
+        const RATE: u32 = 48_000;
+        let dir = std::env::temp_dir().join(format!("lemon-mute-tool-take-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = app();
+        app.state.set_tempo(120.0);
+        app.state.playlist_bar_w = 384.0;
+        app.state.session.project.get_mut().ppq = 96;
+        app.state.session.project.get_mut().auto_crossfades = Some(false);
+        for (n, (row, position, length, pcm)) in [(0, 0, 192, 0.2), (1, 48, 48, 0.6), (1, 120, 24, 0.4)].into_iter().enumerate() {
+            let path = dir.join(format!("Take {n}.wav"));
+            let frames = length as usize * 250;
+            os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&path).unwrap(), RATE, &vec![pcm; 2 * frames]).unwrap();
+            let i = add_audio_clip(&mut app.state, path.to_str().unwrap(), row, position).unwrap();
+            assert!(preserve_timeline_length(&mut app.state.session, i, length));
+            let clip = &mut arr_mut(&mut app.state.session).clips[i];
+            clip.recording = Some(os_model::RecordingTake { group: 1, lane: u32::from(row) + 1 });
+            clip.muted = row == 1;
+        }
+        crate::control_ui::settle_ids(&mut app.state);
+        let play = |app: &App| {
+            let mut engine = os_engine::Engine::new(&crate::rack::play_project(&app.state),
+                &mut os_engine::SampleLibrary::default(), RATE, os_engine::PlayMode::Song);
+            engine.set_span(0, 192);
+            engine.render_all(512)
+        };
+        let before_audio = play(&app);
+        let before = clips(&app.state.session).to_vec();
+        let undo_steps = app.state.session.history.done();
+        run(&mut app, Cmd::Tool(PlTool::Mute));
+        let grid = Rect::new(150.0, 100.0, 850.0, 360.0);
+        let geom = PGeom::new(&app.state, grid);
+        let center = |clip| {
+            let r = geom.clip_rect(clip);
+            (r.x + r.w * 0.5, r.y + r.h * 0.68)
+        };
+        let (first, second) = (center(&before[1]), center(&before[2]));
+        app.mouse = first;
+        press_grid(&mut app, grid, false);
+        let Drag::Pl(drag @ PlDrag::Mute { on: false }) = app.drag.take().unwrap() else { panic!("an unmute gesture") };
+        app.mouse = second;
+        drag_move(&mut app, drag.clone(), grid);
+        drag_end(&mut app, drag, grid);
+
+        let promoted = play(&app);
+        for (tick, expected) in [(24, 0.2), (72, 0.6), (108, 0.2), (132, 0.4), (168, 0.2)] {
+            let actual = promoted[2 * 250 * tick];
+            assert!((actual - expected).abs() < 1e-5, "tick {tick}: expected {expected}, heard {actual}");
+        }
+        assert_eq!(app.state.session.history.done(), undo_steps + 1);
+        let comp = clips(&app.state.session).to_vec();
+        assert!(comp.iter().all(|clip| clip.timeline_length == Some(clip.length)));
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(ARRANGER_EDIT));
+        assert_eq!(clips(&app.state.session), before);
+        assert_eq!(play(&app), before_audio);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(ARRANGER_EDIT));
+        assert_eq!(clips(&app.state.session), comp);
+        let project = dir.join("Promoted takes.lemon");
+        crate::project_io::save(&mut app.state.session, &project).0.unwrap();
+        let mut reopened = self::app();
+        crate::project_io::open_headless(&mut reopened.state.session, &project).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while reopened.state.session.loading.is_some() && std::time::Instant::now() < deadline {
+            crate::project_io::host_tick(&mut reopened.state.session);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(reopened.state.session.loading.is_none());
+        assert_eq!(play(&reopened), promoted);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn merge_keeps_an_independent_slice_outside_the_recording_take() {
+        const RATE: u32 = 48_000;
+        let dir = std::env::temp_dir().join(format!("lemon-merge-independent-take-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = app();
+        app.state.set_tempo(120.0);
+        app.state.playlist_bar_w = 384.0;
+        app.state.session.project.get_mut().ppq = 96;
+        app.state.session.project.get_mut().auto_crossfades = Some(false);
+        let mut sources = Vec::new();
+        for (row, length, pcm) in [(0, 192, 0.2), (1, 96, 0.6)] {
+            let path = dir.join(format!("Take {row}.wav"));
+            os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&path).unwrap(), RATE, &vec![pcm; 2 * length as usize * 250]).unwrap();
+            let i = add_audio_clip(&mut app.state, path.to_str().unwrap(), row, 0).unwrap();
+            assert!(preserve_timeline_length(&mut app.state.session, i, length));
+            let clip = &mut arr_mut(&mut app.state.session).clips[i];
+            clip.recording = Some(os_model::RecordingTake { group: 1, lane: u32::from(row) + 1 });
+            clip.muted = row == 1;
+            sources.push(clip.source);
+        }
+        crate::control_ui::settle_ids(&mut app.state);
+        app.state.playlist.snap = EditorSnap::Grid(Snap::Beat);
+        app.state.playlist.sel = vec![0];
+        assert_eq!(run(&mut app, Cmd::ChopClips(Some(0))).as_deref(), Some("Chopped at 1 grid lines"));
+        let find = |app: &App, tick, source| clips(&app.state.session).iter()
+            .position(|clip| clip.source == source && clip.position == tick).unwrap();
+        let original_right = find(&app, 96, sources[0]);
+        app.state.playlist.sel = vec![original_right];
+        app.state.playlist.range = Some((96, 192));
+        run(&mut app, Cmd::Duplicate);
+        app.state.playlist.range = None;
+        run(&mut app, Cmd::ClipDelete(original_right));
+        let copy = find(&app, 192, sources[0]);
+        assert!(clips(&app.state.session)[copy].recording.is_none(), "the copied single lane is independent");
+
+        let grid = Rect::new(150.0, 100.0, 850.0, 360.0);
+        let geom = PGeom::new(&app.state, grid);
+        let body = geom.clip_rect(&clips(&app.state.session)[copy]);
+        app.alt = true;
+        app.mouse = (body.x + body.w * 0.5, body.y + body.h * 0.68);
+        press_grid(&mut app, grid, false);
+        let Drag::Pl(drag @ PlDrag::Move { .. }) = app.drag.take().unwrap() else { panic!("move independent clip") };
+        app.mouse.0 -= geom.x_of(96.0) - geom.x_of(0.0);
+        drag_move(&mut app, drag.clone(), grid);
+        drag_end(&mut app, drag, grid);
+        app.alt = false;
+        let copy = find(&app, 96, sources[0]);
+        let take = find(&app, 0, sources[0]);
+        let before = clips(&app.state.session).to_vec();
+        assert_eq!(before[take].window.unwrap().1, before[copy].window.unwrap().0);
+        let play = |app: &App| {
+            let mut engine = os_engine::Engine::new(&crate::rack::play_project(&app.state),
+                &mut os_engine::SampleLibrary::default(), RATE, os_engine::PlayMode::Song);
+            engine.set_span(0, 192);
+            engine.render_all(512)
+        };
+        let baseline = play(&app);
+        let steps = app.state.session.history.done();
+        app.state.playlist.sel = vec![take, copy];
+        let merge = run(&mut app, Cmd::MergeClips);
+        let lane = os_model::RecordingTake { group: 1, lane: 2 };
+        assert_eq!(run(&mut app, Cmd::ClipRecordingTake(lane)).as_deref(), Some("Active recording take 2"));
+        let alternate = play(&app);
+        assert!((alternate[24_000] - 0.6).abs() < 1e-5);
+        assert!((alternate[72_000] - 0.2).abs() < 1e-5, "the independent slice changed to {} after choosing a take", alternate[72_000]);
+        assert!(merge.unwrap().contains("different recording takes"));
+        assert_eq!(app.state.session.history.done(), steps + 1, "only the take choice edited the project");
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Choose recording take"));
+        assert_eq!(clips(&app.state.session), before);
+        assert_eq!(play(&app), baseline);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some("Choose recording take"));
+        let project = dir.join("Independent clip.lemon");
+        crate::project_io::save(&mut app.state.session, &project).0.unwrap();
+        let mut reopened = self::app();
+        crate::project_io::open_headless(&mut reopened.state.session, &project).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while reopened.state.session.loading.is_some() && std::time::Instant::now() < deadline {
+            crate::project_io::host_tick(&mut reopened.state.session);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(reopened.state.session.loading.is_none());
+        assert_eq!(play(&reopened), alternate);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -7554,6 +7796,187 @@ mod tests {
         assert_eq!(clips(&s.session), [existing]);
         assert!(output.is_file());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn slicing_an_automation_hold_preserves_the_transition_tick_and_frame_clock() {
+        use crate::app::{Action, Win};
+
+        let mut app = app();
+        let hold = AutoPoint { mode: AutoMode::Hold, ..AutoPoint::new(32.0 / 96.0, 0.75) };
+        let row = automation_channel(&mut app.state, target::TEMPO, "Hold over cut", vec![
+            AutoPoint::new(0.0, 0.25), hold, AutoPoint::new(1.0, 0.75),
+        ]);
+        let ch = app.state.session.project.channels[row].index;
+        let placed = Clip::new(0, 96, 0, ClipSource::Channel(ch));
+        arr_mut(&mut app.state.session).clips.extend([
+            placed, Clip::new(0, 192, 1, ClipSource::Pattern(1)),
+        ]);
+        let measure = |p: &os_model::Project, from| {
+            let mut e = os_engine::Engine::new(p, &mut os_engine::SampleLibrary::default(), 48_000, os_engine::PlayMode::Song);
+            if from != 0 {
+                e.seek_tick(from);
+            }
+            (from..110).map(|_| {
+                let (_, _, frame, _, length) = e.next_tick().unwrap();
+                (frame, length, e.tempo())
+            }).collect::<Vec<_>>()
+        };
+        let original = measure(&app.state.session.project, 0);
+        assert_eq!((original[30].2, original[31].2), (138.0, 394.0));
+
+        app.state.z = vec![Win::Playlist];
+        app.state.playlist_bar_w = 384.0;
+        app.state.playlist.snap = EditorSnap::Grid(Snap::None);
+        let mut canvas = os_ui::Canvas::new(1920, 1080, 1.0).unwrap();
+        app.paint(&mut canvas, None);
+        app.act(Action::PlTool(PlTool::Slice));
+        let g = PGeom::new(&app.state, app.pl_grid().unwrap());
+        app.mouse_move(g.x_of(23.0), g.body(&placed).cy());
+        app.mouse_down();
+        assert!(matches!(app.drag, Some(Drag::Pl(PlDrag::Slice { .. }))));
+        app.mouse_up();
+
+        let windows = |p: &os_model::Project| p.arrangements[0].clips.iter().filter(|c| c.source == ClipSource::Channel(ch))
+            .map(|c| (c.position, c.length, c.window)).collect::<Vec<_>>();
+        let pieces = |edge| [(0, 23, Some((0.0, edge))), (23, 73, Some((edge, 1.0)))];
+        assert_eq!(windows(&app.state.session.project), pieces(23.0 / 96.0));
+        let sliced = measure(&app.state.session.project, 0);
+        assert_eq!(sliced[31], original[31], "the right piece must reach Hold at the same tick");
+        assert_eq!(sliced, original);
+        assert_eq!(measure(&app.state.session.project, 28), original[28..]);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(ARRANGER_EDIT));
+        assert_eq!(windows(&app.state.session.project), [(0, 96, None)]);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(ARRANGER_EDIT));
+
+        let path = std::env::temp_dir().join(format!("lemon-sliced-hold-clock-{}.lemon", std::process::id()));
+        assert!(app.save_to_result(path.clone()));
+        app.open(path.clone());
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(windows(&app.state.session.project), pieces(f64::from(23.0_f32 / 96.0)));
+        assert_eq!(measure(&app.state.session.project, 0), original);
+    }
+
+    #[test]
+    fn slicing_an_automation_lfo_preserves_the_wave_and_envelope_clock() {
+        use crate::app::{Action, Win};
+
+        let mut app = app();
+        let row = automation_channel(&mut app.state, target::TEMPO, "Modulated tempo", vec![
+            AutoPoint::new(0.0, 0.5), AutoPoint::new(2.0, 0.5),
+        ]);
+        let ch = app.state.session.project.channels[row].index;
+        let lfo = &mut app.state.session.project.get_mut().automation_mut(ch).unwrap().lfo;
+        lfo.switch = -1;
+        lfo.mode = 1;
+        lfo.envelope = vec![
+            os_model::clip_lfo::envelope_point(0.0, 0.25),
+            os_model::clip_lfo::envelope_point(1.0, 0.75),
+            os_model::clip_lfo::envelope_point(2.0, 0.5),
+        ];
+        let placed = Clip::new(0, 192, 0, ClipSource::Channel(ch));
+        arr_mut(&mut app.state.session).clips.extend([
+            placed, Clip::new(0, 288, 1, ClipSource::Pattern(1)),
+        ]);
+        let measure = |p: &os_model::Project, from| {
+            let mut e = os_engine::Engine::new(p, &mut os_engine::SampleLibrary::default(), 48_000, os_engine::PlayMode::Song);
+            if from != 0 {
+                e.seek_tick(from);
+            }
+            (from..200).map(|_| {
+                let (_, _, frame, _, length) = e.next_tick().unwrap();
+                (frame, length, e.tempo())
+            }).collect::<Vec<_>>()
+        };
+        let before = measure(&app.state.session.project, 0);
+        assert_ne!(before[12].2, before[38].2);
+
+        app.state.z = vec![Win::Playlist];
+        app.state.playlist_bar_w = 384.0;
+        app.state.playlist.snap = EditorSnap::Grid(Snap::None);
+        let mut canvas = os_ui::Canvas::new(1920, 1080, 1.0).unwrap();
+        app.paint(&mut canvas, None);
+        app.act(Action::PlTool(PlTool::Slice));
+        let g = PGeom::new(&app.state, app.pl_grid().unwrap());
+        app.mouse_move(g.x_of(38.0), g.body(&placed).cy());
+        app.mouse_down();
+        assert!(matches!(app.drag, Some(Drag::Pl(PlDrag::Slice { .. }))));
+        app.mouse_up();
+
+        let after = measure(&app.state.session.project, 0);
+        assert_eq!(after[38], before[38], "the split point must keep the LFO phase and envelope");
+        assert_eq!(after, before);
+        let step = crate::history_ui::undo(&mut app.state);
+        assert_eq!(step.as_deref(), Some(ARRANGER_EDIT));
+        assert_eq!(clips(&app.state.session).len(), 2);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(ARRANGER_EDIT));
+        assert_eq!(clips(&app.state.session).len(), 3);
+        let continued = |project: &os_model::Project| {
+            project.arrangements[0].clips.iter().find(|clip| clip.automation_lfo_ticks != 0)
+                .map(|clip| (clip.id.0, clip.position, clip.automation_lfo_ticks))
+        };
+        let owner = continued(&app.state.session.project).unwrap();
+        assert_eq!((owner.1, owner.2), (38, 38));
+
+        let path = std::env::temp_dir().join(format!("lemon-sliced-lfo-clock-{}.lemon", std::process::id()));
+        assert!(app.save_to_result(path.clone()));
+        app.open(path.clone());
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(continued(&app.state.session.project), Some(owner));
+        assert_eq!(measure(&app.state.session.project, 0), before);
+        for from in [37, 38, 85, 194] {
+            assert_eq!(measure(&app.state.session.project, from), before[from as usize..]);
+        }
+        let mut retimed = app.state.session.project.clone();
+        retimed.set_ppq(192);
+        assert_eq!(continued(&retimed), Some((owner.0, 76, 76)));
+
+        // Move the split seam without removing any music. The first piece's right edge
+        // restores the hidden interval, then the second piece's left edge trims that overlap.
+        app.state.z = vec![Win::Playlist];
+        app.state.playlist_bar_w = 384.0;
+        app.state.playlist.snap = EditorSnap::Grid(Snap::None);
+        app.act(Action::PlTool(PlTool::Draw));
+        let drag_edge = |app: &mut App, canvas: &mut os_ui::Canvas, from, left| {
+            app.paint(canvas, None);
+            let g = PGeom::new(&app.state, app.pl_grid().unwrap());
+            let clip = clips(&app.state.session).iter().find(|c| c.source == ClipSource::Channel(ch) && c.position == from).unwrap();
+            let bounds = g.body(clip);
+            let x = if left { bounds.x + 1.0 } else { bounds.right() - 1.0 };
+            let y = bounds.bottom() - 3.0;
+            app.mouse_move(x, y);
+            app.mouse_down();
+            if left {
+                assert!(matches!(app.drag, Some(Drag::Pl(PlDrag::ResizeL { .. }))));
+            } else {
+                assert!(matches!(app.drag, Some(Drag::Pl(PlDrag::ResizeR { .. }))));
+            }
+            app.mouse_move(x + 24.0 * g.ppt, y);
+            app.mouse_up();
+        };
+        drag_edge(&mut app, &mut canvas, 0, false);
+        assert_eq!(measure(&app.state.session.project, 0), before);
+        drag_edge(&mut app, &mut canvas, 38, true);
+        let trimmed = measure(&app.state.session.project, 0);
+        assert_eq!(trimmed[62], before[62], "left trim must advance the continuing LFO");
+        assert_eq!(trimmed, before);
+        assert_eq!(continued(&app.state.session.project), Some((owner.0, 62, 62)));
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(ARRANGER_EDIT));
+        assert_eq!(continued(&app.state.session.project), Some(owner));
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(ARRANGER_EDIT));
+        assert!(app.save_to_result(path.clone()));
+        app.open(path.clone());
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(continued(&app.state.session.project), Some((owner.0, 62, 62)));
+        assert_eq!(measure(&app.state.session.project, 0), before);
+        assert_eq!(measure(&app.state.session.project, 62), before[62..]);
+
+        let flp = path.with_extension("flp");
+        assert!(app.save_to_result(flp.clone()));
+        assert!(app.state.message.as_deref().is_some_and(|m| m.contains("automation LFO continuation")));
+        app.open(flp.clone());
+        std::fs::remove_file(flp).unwrap();
+        assert!(continued(&app.state.session.project).is_none());
     }
 
     #[test]

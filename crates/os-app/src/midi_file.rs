@@ -561,6 +561,22 @@ pub fn clipboard_dir() -> Option<PathBuf> {
     os_paths::user_dir().map(|d| d.join("Clipboard files"))
 }
 
+fn write_numbered_clipboard(dir: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    for number in 1..=u64::MAX {
+        let path = dir.join(format!("MIDI clipboard {number}.mid"));
+        if std::fs::symlink_metadata(&path).is_ok() {
+            continue;
+        }
+        match os_session::replace_file::create_new(&path, bytes) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::other("No unused MIDI clipboard filename"))
+}
+
 /// TOOLS ▸ Save MIDI clipboard to browser: the piano roll's copied notes as a type 1 file, the tempo then one track,
 /// the first note at the start.
 pub fn clipboard_file(notes: &[Note], ppq: u16, tempo: f64) -> Smf {
@@ -954,7 +970,8 @@ impl App {
             return self.tell(Kind::Info, "Export MIDI file", spans(&[what]));
         }
         let name = if piano { "untitled.mid".to_string() } else { format!("{}.mid", s.session.path.as_deref().map_or_else(|| "Untitled".to_string(), stem)) };
-        let dlg = FileDlg::new(Mode::Save, "Export MIDI file", "midi", Then::MidiExport(piano))
+        let bytes = os_smf::write(&file).into();
+        let dlg = FileDlg::new(Mode::Save, "Export MIDI file", "midi", Then::MidiExport(bytes))
             .filter("MIDI file", &["mid"])
             .start(s.session.path.as_deref().and_then(Path::parent))
             .name(&name);
@@ -979,24 +996,22 @@ impl App {
         let s = &self.state;
         let Some(dir) = clipboard_dir() else { return };
         let file = clipboard_file(&s.piano.clipboard, s.session.project.ppq, s.tempo());
-        let path = (1..).map(|n| dir.join(format!("MIDI clipboard {n}.mid"))).find(|p| !p.exists()).expect("a free name");
-        match std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, os_smf::write(&file))) {
-            Ok(()) => {
+        match write_numbered_clipboard(&dir, &os_smf::write(&file)) {
+            Ok(path) => {
                 self.add_browser_folder(dir);
                 self.state.message = Some(format!("Saved {}", path.display()));
             }
-            Err(e) => self.state.message = Some(format!("Could not write {}: {e}", path.display())),
+            Err(e) => self.state.message = Some(format!("Could not save MIDI clipboard in {} ({e})", dir.display())),
         }
         self.invalidate();
     }
 
-    /// The save dialog's file: written.
-    pub fn midi_export_chosen(&mut self, path: PathBuf, piano: bool) {
+    /// Publish the MIDI data captured when the save dialog opened.
+    pub fn midi_export_chosen(&mut self, path: PathBuf, bytes: &[u8]) {
         let path = if path.extension().is_none() { path.with_extension("mid") } else { path };
-        let file = if piano { self.piano_midi() } else { self.project_midi() };
-        self.state.message = Some(match std::fs::write(&path, os_smf::write(&file)) {
+        self.state.message = Some(match os_session::replace_file::replace(&path, bytes) {
             Ok(()) => format!("Exported {}", path.display()),
-            Err(e) => format!("Could not write {}: {e}", path.display()),
+            Err(e) => format!("Could not write {} ({e})", path.display()),
         });
         self.invalidate();
     }
@@ -1030,6 +1045,39 @@ mod tests {
         assert_eq!(ons, [(0, 60), (96, 64)]);
         assert!(dir.join("MIDI clipboard 1.mid").exists() && app.state.browser_folders.contains(&dir));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_midi_clipboard_writes_keep_each_file() {
+        let dir = std::env::temp_dir().join(format!("os_midi_clipboard_concurrent_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("MIDI clipboard 1.mid");
+        let encoded = |key| {
+            let score = [Note { key, length: 24, ..Note::step(0, 0) }];
+            os_smf::write(&clipboard_file(&score, 96, 120.0))
+        };
+        let original = encoded(60);
+        let second = encoded(64);
+        let third = encoded(67);
+        std::fs::write(&first, &original).unwrap();
+        let start = std::sync::Barrier::new(2);
+        let (a, b) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| {
+                start.wait();
+                write_numbered_clipboard(&dir, &second).unwrap()
+            });
+            let b = scope.spawn(|| {
+                start.wait();
+                write_numbered_clipboard(&dir, &third).unwrap()
+            });
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        assert_ne!(a, b);
+        assert_eq!(std::fs::read(&first).unwrap(), original);
+        assert_eq!(std::fs::read(a).unwrap(), second);
+        assert_eq!(std::fs::read(b).unwrap(), third);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn on(tick: u32, channel: u8, key: u8, velocity: u8) -> Event {
@@ -1368,6 +1416,40 @@ mod tests {
         assert!(!app.modal_open());
         assert_eq!(app.state.session.project, before);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn midi_export_saves_the_score_that_opened_the_file_dialog() {
+        use crate::dialog::DHit;
+
+        let dir = std::env::temp_dir().join(format!("os_midi_export_snapshot_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("Snapshot.mid");
+        let previous = os_smf::write(&three(96));
+        std::fs::write(&target, &previous).unwrap();
+        let mut app = test_app();
+        crate::edit::patterns::pat_mut(&mut app.state.session, 1).notes = vec![
+            Note { key: 60, length: 48, ..Note::step(0, 0) }
+        ];
+        crate::dialog::fake::live(true);
+        app.shift = true;
+        app.key(&Key::Character("M".into()), true, false);
+        app.shift = false;
+        let Some(Body::File(file)) = app.state.dialogs.last_mut().map(|d| &mut d.body) else { panic!("a Save dialog") };
+        file.go(dir.clone());
+        file.name.text = "Snapshot.mid".into();
+        crate::edit::patterns::pat_mut(&mut app.state.session, 1).notes[0].key = 67;
+        app.dialog_click(DHit::Accept);
+        assert!(matches!(app.state.dialogs.last().map(|d| &d.body), Some(Body::Msg(m)) if m.then == Then::Replace(target.clone())));
+        assert_eq!(std::fs::read(&target).unwrap(), previous);
+        app.dialog_click(DHit::Button(0));
+        crate::dialog::fake::live(false);
+        assert!(!app.modal_open());
+        let file = os_smf::read(&std::fs::read(&target).unwrap()).unwrap();
+        assert!(file.tracks[1].events.iter().any(|e| matches!(e.kind, Ev::NoteOn { key: 60, .. })));
+        assert_eq!(app.state.session.project.patterns[0].notes[0].key, 67);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Issue #159: a dropped file with a leading silence shows the form with Realign on and lands at bar 1; that

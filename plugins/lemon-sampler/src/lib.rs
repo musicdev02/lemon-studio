@@ -1322,7 +1322,7 @@ mod tests {
                 for &(_, e) in events.iter().filter(|(at, _)| *at == b) {
                     match e {
                         Ev::On(key, id) => self.engine.note_on_id(key, 0.8, Some(id), &blk),
-                        Ev::Off(key) => self.engine.note_off(key, &blk),
+                        Ev::Off(key) => self.engine.note_release(key, None, 0.5, &blk),
                         Ev::Later(id, x) => self.engine.start_later(id, x, &blk),
                     }
                 }
