@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -9,7 +10,7 @@ use std::collections::BTreeMap;
 use os_model::{Clip, PerfSettings, Project, TimeMarker};
 use crate::app::State;
 use crate::app::App;
-use crate::playlist::{arr_mut, clips, markers, start_marker, to_src, track_info, window};
+use crate::playlist::{Bars, arr_mut, clips, markers, start_marker, to_src, track_info, window};
 #[allow(unused_imports)]
 use crate::perform::*;
 
@@ -26,13 +27,15 @@ fn ppq(s: &State) -> u32 {
     u32::from(s.session.project.ppq.max(4))
 }
 
-/// The zone's columns: where each starts (§2). The time markers before the Start marker start them; without any,
-/// every bar does. Lemon Studio: what lies before the first marker belongs to the first column.
+/// The zone's columns: where each starts (§2). Meter markers set the bar grid. Other markers before Start lay out
+/// explicit columns. With none, each bar starts a column. Tick zero starts the first column.
 pub fn columns(s: &State) -> Vec<u32> {
     let Some(z) = zone(s) else { return Vec::new() };
-    let mut at: Vec<u32> = markers(&s.session).iter().filter(|m| m.kind != TimeMarker::START && m.position < z).map(|m| m.position).collect();
+    let mut at: Vec<u32> = markers(&s.session).iter()
+        .filter(|m| m.position < z && !matches!(m.kind, TimeMarker::START | TimeMarker::SIGNATURE))
+        .map(|m| m.position).collect();
     if at.is_empty() {
-        at = (0..z).step_by(4 * ppq(s) as usize).collect();
+        return Bars::new(&s.session).lines(0, z).into_iter().map(|(_, tick, _)| tick).collect();
     }
     at.sort_unstable();
     at.dedup();
@@ -479,15 +482,17 @@ pub fn toggle(s: &mut State) -> String {
 }
 
 /// Prepare for performance mode (§1) with the Marker settings `f`, one undo step: `f.count` unnamed markers
-/// `f.spacing` bars apart from bar 1, a Start marker one bar after the last column, SONG, performance mode on.
+/// `f.spacing` bars apart from bar 1, then a bar of space after the last column and the Start marker.
 pub fn prepare_with(s: &mut State, f: MarkerForm) -> String {
-    let (count, spacing) = (u32::from(f.count.max(1)), u32::from(f.spacing.max(1)));
-    let bar = 4 * ppq(s);
-    let start = count * spacing * bar + bar;
+    let (count, spacing) = (usize::from(f.count.max(1)), usize::from(f.spacing.max(1)));
+    let start_bar = count * spacing + 1;
+    let bars = Bars::new(&s.session);
+    let lines: Vec<u32> = std::iter::successors(Some(0), |&tick| bars.next_grid(tick, None)).take(start_bar + 1).collect();
+    let Some(&start) = lines.get(start_bar) else { return "Performance markers exceed the timeline".into() };
     crate::control_ui::settle_ids(s);
     let held = s.session.project.arrangement().map(|a| a.markers.clone()).unwrap_or_default();
     let kept = held.iter().filter(|m| !(m.kind == TimeMarker::START || (m.kind == TimeMarker::PLAIN && m.position < start))).cloned();
-    let made = (0..count).map(|k| TimeMarker::new(k * spacing * bar, "")).chain([TimeMarker { kind: TimeMarker::START, ..TimeMarker::new(start, "Start") }]);
+    let made = (0..count).map(|k| TimeMarker::new(lines[k * spacing], "")).chain([TimeMarker { kind: TimeMarker::START, ..TimeMarker::new(start, "Start") }]);
     let markers = kept.chain(made).map(|m| crate::control::command::MarkerIn::of(&m)).collect();
     let mut on = crate::control::command::Command::set_project();
     if let crate::control::command::Command::SetProject { performance, .. } = &mut on {
@@ -500,7 +505,7 @@ pub fn prepare_with(s: &mut State, f: MarkerForm) -> String {
     s.set_song_mode(true);
     s.session.song_pos = start;
     s.session.dirty = true;
-    format!("Prepared for performance mode: {count} columns, Start marker at bar {}", start / bar + 1)
+    format!("Prepared for performance mode: {count} columns, Start marker at bar {}", start_bar + 1)
 }
 
 impl App {
@@ -968,6 +973,36 @@ mod tests {
         s.set_song_mode(false);
         assert_eq!(toggle(s), "Performance mode: on");
         assert!(s.song_mode());
+    }
+
+    #[test]
+    fn mixed_meter_performance_uses_bar_columns_to_launch_and_record() {
+        let mut app = app();
+        let s = &mut app.state;
+        s.session.project.get_mut().bar = Some((7, 2));
+        let change = TimeMarker { kind: TimeMarker::SIGNATURE, numerator: 5, denominator: 8, ..TimeMarker::new(760, "5/8") };
+        let start = TimeMarker { kind: TimeMarker::START, ..TimeMarker::new(1720, "Start") };
+        let a = arr_mut(&mut s.session);
+        a.markers = vec![change.clone(), start];
+        a.clips = vec![Clip::new(1000, 96, 0, ClipSource::Pattern(1))];
+        a.tracks[0].perf.motion = PerfSettings::ONE_SHOT;
+
+        assert_eq!(columns(s), [0, 336, 672, 760, 1000, 1240, 1480]);
+        assert_eq!(prepare_with(s, MarkerForm { count: 3, spacing: 2 }), "Prepared for performance mode: 3 columns, Start marker at bar 8");
+        assert_eq!(zone(s), Some(1720));
+        assert_eq!(columns(s), [0, 672, 1000]);
+        assert!(markers(&s.session).iter().any(|m| m == &change));
+
+        assert!(midi_note(s, 2, 100, true, Some(1720)).is_some());
+        let pass = s.session.perform.live[&0].passes[0];
+        assert_eq!((pass.position, pass.length, pass.source), (1720, 96, ClipSource::Pattern(1)));
+        let project = crate::rack::play_project(s);
+        let audible = project.arrangement().unwrap().clips.iter().filter(|c| !c.muted).collect::<Vec<_>>();
+        assert_eq!(audible, [&pass]);
+        assert_eq!(record(&mut s.session, 1816), 1);
+        assert_eq!((clips(&s.session)[1].position, clips(&s.session)[1].length), (1720, 96));
+        assert_eq!(crate::history_ui::undo(s).as_deref(), Some(crate::record::RECORDED));
+        assert_eq!(clips(&s.session).len(), 1);
     }
 
     /// §1: Prepare asks first, then Marker settings sets the count and spacing; Cancel leaves the project alone.
