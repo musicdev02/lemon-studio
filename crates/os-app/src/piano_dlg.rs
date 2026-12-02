@@ -795,7 +795,9 @@ fn restore(s: &mut State) -> bool {
     } else {
         s.piano.select(number, ch, sel);
     }
-    s.piano.range = range;
+    if s.pattern() == number && piano::channel(s) == Some(ch) {
+        s.piano.range = range;
+    }
     s.session.dirty = true;
     true
 }
