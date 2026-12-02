@@ -1794,7 +1794,22 @@ pub fn run() {
     name_audio_streams();
     #[cfg(windows)]
     attach_console();
-    if std::env::args_os().nth(1).is_some_and(|arg| arg == os_session::editor_process::ARG) {
+    let first = std::env::args_os().nth(1);
+    match first.as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some("--version" | "-V") => {
+            println!("{} {}", os_session::version::NAME, os_session::version::VERSION);
+            return;
+        }
+        Some("--help" | "-h") => {
+            println!("Usage: lemonstudio [PROJECT]\n       lemonstudio --render PROJECT OUTPUT [OPTIONS]");
+            #[cfg(feature = "rpc")]
+            println!("       lemonstudio --control ADDRESS [PROJECT]\n       lemonstudio --serve ADDRESS [PROJECT]");
+            println!("       lemonstudio --version\n\nRun lemonstudio --render --help for rendering options.");
+            return;
+        }
+        _ => {}
+    }
+    if first.is_some_and(|arg| arg == os_session::editor_process::ARG) {
         #[cfg(feature = "plugin-windows")]
         let code = isolated_editor::run(std::env::args_os().skip(2));
         #[cfg(not(feature = "plugin-windows"))]
@@ -1823,6 +1838,12 @@ pub fn run() {
     #[cfg(all(target_os = "macos", feature = "plugin-windows"))]
     if args.first().map(String::as_str) == Some("--plugin-window-check") {
         std::process::exit(window_check::run(&args[1..]));
+    }
+    if let [render, help] = args.as_slice()
+        && render == "--render" && matches!(help.as_str(), "--help" | "-h")
+    {
+        render::cli(&args[1..]);
+        return;
     }
     app::move_old_settings();
     // From here on a panic is kept in the user folder's Logs (`panic_log`).

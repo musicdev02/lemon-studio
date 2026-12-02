@@ -60,11 +60,16 @@ impl Opts {
 
 /// `lemonstudio --render ...`: renders and returns the process's exit code (0 done, 1 failed, 2 wrong arguments).
 pub fn cli(args: &[String]) -> i32 {
+    let usage = "Usage: lemonstudio --render PROJECT OUTPUT [--rate HZ] [--seconds S] [--from TICK] [--builtin-only]";
+    if matches!(args, [help] if matches!(help.as_str(), "--help" | "-h")) {
+        println!("{usage}");
+        return 0;
+    }
     let o = match parse(args) {
         Ok(o) => o,
         Err(e) => {
             eprintln!("lemonstudio --render: {e}");
-            eprintln!("usage: lemonstudio --render <project.flp> <out.wav> [--rate HZ] [--seconds S] [--from TICK] [--builtin-only]");
+            eprintln!("{usage}");
             return 2;
         }
     };
