@@ -1939,9 +1939,8 @@ pub fn edit_clip_playback(s: &mut State, id: u32, playback: AudioClipPlayback) -
     Ok(())
 }
 
-/// Make unique as sample on an audio clip: the clip as it sounds alone (its part of the sample, fades, gain and the
-/// channel's settings) is rendered to a new WAV file beside the project (`Rendered/`, as Consolidate), with a channel of
-/// its own; the clip plays all of it from then on, with no trims, fades or gain of its own. One undo step.
+/// Make unique as sample on an audio clip: render its source window, fades, gain and channel playback settings to a
+/// WAV beside the project. The replacement plays the whole file through the original live mixer path. One undo step.
 pub fn make_unique_sample(s: &mut State, i: usize) -> String {
     let Some(c) = clips(&s.session).get(i).copied() else { return "Make unique as sample: no clip".into() };
     let ClipSource::Channel(ch) = c.source else { return "Make unique as sample: not an audio clip".into() };
@@ -1950,6 +1949,10 @@ pub fn make_unique_sample(s: &mut State, i: usize) -> String {
     // (no handle bit) is theirs, not the clip's.
     let mut p = s.session.project.clone();
     p.tempo = Some(s.tempo());
+    // The replacement stays on the original insert, so render the clip through a neutral master first.
+    p.mixer = vec![os_model::MixerTrack::new(0)];
+    p.channels[row].mixer_track = 0;
+    master_input(&mut p);
     let mut alone = c;
     alone.position = 0;
     alone.track = 0;
@@ -2027,7 +2030,8 @@ pub fn make_unique_sample(s: &mut State, i: usize) -> String {
                 c
             })
             .collect();
-        vec![Command::SetClips { clips: list }]
+        let values = std::collections::BTreeMap::from([("main_pitch".to_string(), 0.0)]);
+        vec![Command::SetMisc { channel: id, values }, Command::SetClips { clips: list }]
     };
     if let Err(e) = crate::control_ui::command_then(s, "Make unique as sample", vec![add], then) {
         return format!("Make unique as sample: {e}");
@@ -6212,6 +6216,51 @@ mod tests {
         let mut app = App::new(None);
         app.state.session.project = crate::locked::Locked::new(crate::projects::test_project());
         app
+    }
+
+    #[test]
+    fn unique_sample_keeps_the_live_mixer_and_bakes_main_pitch_once() {
+        let mut app = app();
+        let dir = std::env::temp_dir().join(format!("lemon-unique-sample-mix-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("Tone.wav");
+        let rate = 44_100;
+        let audio: Vec<f32> = (0..2 * rate).flat_map(|i| {
+            let wave = (std::f64::consts::TAU * 440.0 * f64::from(i) / f64::from(rate)).sin() as f32;
+            [0.35 * wave; 2]
+        }).collect();
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&source).unwrap(), rate, &audio).unwrap();
+        app.state.session.path = Some(dir.join("Song.lemon"));
+        app.state.set_tempo(120.0);
+        let project = app.state.session.project.get_mut();
+        project.main_pitch = Some(1200);
+        project.mixer[0].volume = Some(0.65);
+        project.mixer[1].volume = Some(0.6);
+        let i = add_audio_clip_in(&mut app.state, &source.to_string_lossy(), 0, 0, Some(1)).unwrap();
+        clip_ids(&mut app.state);
+        let original = clips(&app.state.session)[i];
+        let play = |app: &App| {
+            let project = crate::rack::play_project(&app.state);
+            os_engine::Engine::new(&project, &mut os_engine::SampleLibrary::default(), rate, os_engine::PlayMode::Song).render_all(512)
+        };
+        let before = play(&app);
+        assert!(before.iter().any(|v| v.abs() > 0.02));
+
+        let message = run(&mut app, Cmd::ClipUniqueSample(i)).unwrap();
+        assert!(message.starts_with("Made unique as sample"), "{message}");
+        let changed = clips(&app.state.session)[i];
+        assert_eq!((changed.id.0, changed.position, changed.length), (original.id.0, original.position, original.length));
+        let ClipSource::Channel(channel) = changed.source else { panic!("new sample channel") };
+        assert_eq!(app.state.session.project.channel(channel).unwrap().mixer_track, 1);
+        let after = play(&app);
+        assert_eq!(after.len(), before.len());
+        let diff = after.iter().zip(&before).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(diff < 1e-4, "baking the source changed the live output by {diff}");
+
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Make unique as sample"));
+        assert_eq!(clips(&app.state.session), [original]);
+        assert_eq!(play(&app), before);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
