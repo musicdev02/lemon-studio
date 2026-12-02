@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -64,7 +65,8 @@ pub fn physical_cores() -> Option<usize> {
     (ok && n > 0).then_some(n as usize)
 }
 
-/// Linux: the distinct (package, core) pairs `/proc/cpuinfo` lists.
+/// Linux: the distinct (package, core) pairs `/proc/cpuinfo` lists, bounded by the CPUs
+/// available to the process. The system topology can include cores outside our CPU quota.
 #[cfg(not(any(windows, target_os = "macos")))]
 pub fn physical_cores() -> Option<usize> {
     let text = std::fs::read_to_string("/proc/cpuinfo").ok()?;
@@ -80,6 +82,7 @@ pub fn physical_cores() -> Option<usize> {
             _ => {}
         }
     }
-    (!cores.is_empty()).then_some(cores.len())
+    let available = std::thread::available_parallelism().map_or(1, |n| n.get());
+    (!cores.is_empty()).then_some(cores.len().min(available))
 }
 
