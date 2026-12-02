@@ -148,7 +148,7 @@ pub enum Then {
     SavePianoScore(os_flp::score::Score),
     PianoScript(crate::note_batch::Target),
     /// Where to export a MIDI file; true: the piano roll's channel.
-    MidiExport(bool),
+    MidiExport(std::sync::Arc<[u8]>),
     /// File ▸ FL Studio factory content folder: the folder picked (`App::set_factory_folder`).
     FactoryFolder,
     /// FILE ▸ Save as template...: the template's name, from the save dialog (`crate::project_files`).

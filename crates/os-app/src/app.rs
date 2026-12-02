@@ -2665,9 +2665,9 @@ impl App {
                     });
                 }
             }
-            Then::MidiExport(piano) => {
+            Then::MidiExport(bytes) => {
                 if let Some(p) = file {
-                    self.midi_export_chosen(p, piano);
+                    self.midi_export_chosen(p, &bytes);
                 }
             }
         }
