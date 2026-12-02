@@ -150,6 +150,7 @@ pub use os_session::params;
 pub mod params_ui;
 pub mod piano;
 pub mod piano_script;
+mod piano_score;
 pub mod piano_snap;
 pub use os_session::piano_split;
 pub mod piano_tools;

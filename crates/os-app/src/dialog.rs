@@ -141,6 +141,8 @@ pub enum Then {
     /// The MIDI file to import (`crate::midi_file`); true: from the piano roll.
     MidiImport(bool),
     NoteBatch(crate::note_batch::Target),
+    OpenPianoScore(crate::note_batch::Target),
+    SavePianoScore(os_flp::score::Score),
     PianoScript(crate::note_batch::Target),
     /// Where to export a MIDI file; true: the piano roll's channel.
     MidiExport(bool),

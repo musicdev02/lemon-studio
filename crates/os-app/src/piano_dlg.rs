@@ -343,6 +343,11 @@ fn pct(v: f32) -> i64 {
 }
 
 impl Ui {
+    pub(crate) fn notes_before_preview(&self, pattern: u16, notes: &[Note]) -> Option<&[Note]> {
+        let se = self.session.as_ref()?;
+        (se.pattern == pattern && se.shown && se.last == notes).then_some(&se.base)
+    }
+
     pub(crate) fn committed_pattern(&self, project: &os_model::Project) -> Option<CommittedPattern> {
         let se = self.session.as_ref()?;
         let pattern = project.pattern(se.pattern)?;

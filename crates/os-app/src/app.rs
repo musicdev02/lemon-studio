@@ -2578,6 +2578,23 @@ impl App {
                     });
                 }
             }
+            Then::OpenPianoScore(target) => {
+                if let Some(path) = file {
+                    let result = crate::piano_score::open(self, target, &path);
+                    self.say(match result {
+                        Ok(count) => format!("Opened score with {count} notes"),
+                        Err(error) => format!("Could not open the score ({error})"),
+                    });
+                }
+            }
+            Then::SavePianoScore(score) => {
+                if let Some(path) = file {
+                    self.say(match crate::piano_score::save(&score, &path) {
+                        Ok(()) => format!("Saved score {}", path.display()),
+                        Err(error) => format!("Could not save the score ({error})"),
+                    });
+                }
+            }
             Then::MidiExport(piano) => {
                 if let Some(p) = file {
                     self.midi_export_chosen(p, piano);
@@ -18695,6 +18712,154 @@ mod tests {
         app.undo_key(false);
         assert_eq!(rows(&app), before);
         assert_eq!(app.state.session.project.pattern(source).unwrap().notes, original);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn piano_score_file_menu_preserves_performance_and_imports_at_the_destination_ppq() {
+        use crate::dialog::fake;
+        use crate::keys::NamedKey;
+        use crate::piano_tools::NCmd;
+        use crate::playlist::Cmd;
+        use os_engine::{PlayMode, scheduled_notes};
+        use os_flp::{Chunk, ChunkBody, Event, FlpFile, Header, Tag, Value};
+
+        let (mut app, mut canvas) = piano_with_note(100);
+        let src = app.state.pattern();
+        let row = app.state.selected_channel;
+        let (dest_row, dest_ch) = app.state.session.project.channels.iter().enumerate().find(|(i, _)| *i != row)
+            .map(|(i, channel)| (i, channel.index)).unwrap();
+        let ch = piano::channel(&app.state).unwrap();
+        let mut voice = Note { length: 96, velocity: 83, pan: 32, release: 110, fine_pitch: 129, mod_x: 220, mod_y: 44,
+            unk14: 9, ..Note::step(ch, 12) };
+        voice.set_colour(7);
+        voice.set_porta(true);
+        let mut slide = Note { position: 48, length: 24, key: 72, ..voice };
+        slide.set_slide(true);
+        let mut silent = Note { position: 84, length: 12, key: 57, repeat: 5, ..voice };
+        silent.set_muted(true);
+        let step = Note::step(ch, 120);
+        let score = [voice, slide, silent, step];
+        let mut ghost = Note { channel: dest_ch, position: 33, ..voice };
+        ghost.set_muted(true);
+        piano::pattern_mut(&mut app.state.session).notes = vec![voice, ghost, slide, silent, step];
+        app.mark_saved();
+        let notes = |app: &App| piano::notes(&app.state.session).iter().map(|n| (*n, n.id.0)).collect::<Vec<_>>();
+        let baseline = notes(&app);
+        let history = app.state.session.history.done;
+
+        let menu = |app: &mut App, canvas: &mut Canvas, cmd| {
+            frame(app, canvas, None);
+            let button = hit_rect(app, &Action::PianoOptionsMenu);
+            click(app, canvas, button);
+            let popup = app.state.playlist.popup.as_ref().unwrap();
+            let index = popup.items.iter().position(|it| it.cmd == Cmd::Piano(cmd)).unwrap();
+            let item = hit_rect(app, &Action::PlPopup(index));
+            click(app, canvas, item);
+            assert!(app.modal_open());
+        };
+        let dir = std::env::temp_dir().join(format!("lemon-piano-score-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Expressive.fsc");
+        app.state.piano.select(src, ch, vec![0]);
+        app.open_piano_tool(crate::piano_dlg::Tool::Articulate);
+        let audition = notes(&app);
+        assert_ne!(audition, baseline);
+        fake::live(true);
+        menu(&mut app, &mut canvas, NCmd::SaveScore);
+        typed(&mut app, dir.join("Abandoned").to_str().unwrap());
+        named(&mut app, NamedKey::Escape);
+        assert!(!dir.join("Abandoned.fsc").exists());
+        assert_eq!(notes(&app), audition);
+        menu(&mut app, &mut canvas, NCmd::SaveScore);
+        typed(&mut app, dir.join("Expressive").to_str().unwrap());
+        named(&mut app, NamedKey::Enter);
+        let bytes = std::fs::read(&file).unwrap();
+        let exported = FlpFile::parse(&bytes).unwrap();
+        assert_eq!(exported.header().unwrap().format(), Some(16));
+        let data = exported.events().find(|e| e.id == 224).and_then(Event::data).unwrap();
+        assert_eq!(&data[16..24], &[129, 0, 110, 0x17, 32, 83, 220, 44]);
+        let readback = os_flp::score::Score::decode(&bytes).unwrap();
+        assert_eq!(readback.ppq, 96);
+        assert_eq!(readback.notes, score.map(|n| Note { channel: 0, ..n }));
+        let (template_ppq, template) = crate::arpeggiate::parse(&bytes).unwrap();
+        assert_eq!((template_ppq, template[0].pos, template[0].len, template[0].rel), (96, 12, 96, 110));
+        assert!(template[1].slide);
+        assert_eq!(notes(&app), audition);
+        assert_eq!(app.state.piano.selection(src, Some(ch)), [0]);
+        assert_eq!(app.state.session.history.done, history);
+        app.act(Action::CloseWin(Win::PianoDlg));
+        assert_eq!(notes(&app), baseline);
+
+        app.set_timebase(192);
+        let dest = src + 1;
+        app.state.set_pattern(dest);
+        app.state.selected_channel = dest_row;
+        let mut retained = Note { position: 6, channel: ch, ..ghost };
+        retained.set_colour(13);
+        piano::pattern_mut(&mut app.state.session).notes = vec![retained, Note::step(dest_ch, 19)];
+        app.mark_saved();
+        let previous = notes(&app);
+        let history = app.state.session.history.done;
+        let damaged = dir.join("Damaged.fsc");
+        std::fs::write(&damaged, &bytes[..bytes.len() - 1]).unwrap();
+        menu(&mut app, &mut canvas, NCmd::OpenScore);
+        typed(&mut app, damaged.to_str().unwrap());
+        named(&mut app, NamedKey::Enter);
+        assert_eq!(notes(&app), previous);
+        assert_eq!(app.state.session.history.done, history);
+        menu(&mut app, &mut canvas, NCmd::OpenScore);
+        typed(&mut app, file.to_str().unwrap());
+        named(&mut app, NamedKey::Enter);
+        let loaded = notes(&app);
+        assert_eq!(loaded[0], previous[0]);
+        let expected: Vec<_> = score.iter().map(|n| {
+            let mut imported = Note { channel: dest_ch, ..*n };
+            imported.rescale(96, 192);
+            imported
+        }).collect();
+        assert_eq!(loaded.iter().skip(1).map(|x| x.0).collect::<Vec<_>>(), expected);
+        assert!(loaded.iter().skip(1).all(|x| x.1 != 0 && x.1 != previous[1].1));
+        assert_eq!(app.state.piano.selection(dest, Some(dest_ch)), [1, 2, 3, 4]);
+        assert_eq!(app.state.session.history.done, history + 1);
+        let schedule = |app: &App| scheduled_notes(&app.state.session.project, PlayMode::Pattern(dest));
+        assert_eq!(schedule(&app), [(24, 192, usize::from(dest_ch), 60, 83), (96, 48, usize::from(dest_ch), 72, 83),
+            (240, 48, usize::from(dest_ch), step.key, step.velocity)]);
+        let native = dir.join("Reload.lemon");
+        app.save_to(native.clone());
+        let mut reopened = App::new(None);
+        crate::project_io::open_headless(&mut reopened.state.session, &native).unwrap();
+        reopened.state.set_pattern(dest);
+        assert_eq!(notes(&reopened), loaded);
+        assert_eq!(schedule(&reopened), schedule(&app));
+        app.undo_key(false);
+        assert_eq!(notes(&app), previous);
+
+        // An independently authored 20-byte legacy score uses the old color numbering.
+        let mut old = [0u8; 20];
+        old[0] = 60;
+        old[4..6].copy_from_slice(&0x4008u16.to_le_bytes());
+        old[8] = 16;
+        old[12..].copy_from_slice(&[63, 128, 0, 2, 23, 102, 166, 77]);
+        let legacy = FlpFile { chunks: vec![
+            Chunk { tag: Tag::HEADER, body: ChunkBody::Header(Header { raw: vec![0, 0, 1, 0, 48, 0] }) },
+            Chunk { tag: Tag::DATA, body: ChunkBody::Events(vec![Event::new(199, Value::var(b"4.5.2\0".to_vec())),
+                Event::new(65, Value::U16(0)), Event::new(224, Value::var(old.to_vec()))]) },
+        ], trailing: Vec::new() };
+        let legacy_path = dir.join("Original legacy.fsc");
+        std::fs::write(&legacy_path, legacy.to_bytes().unwrap()).unwrap();
+        menu(&mut app, &mut canvas, NCmd::OpenScore);
+        typed(&mut app, legacy_path.to_str().unwrap());
+        named(&mut app, NamedKey::Enter);
+        let legacy = notes(&app);
+        assert_eq!(legacy[0], previous[0]);
+        let old_note = legacy[1].0;
+        assert_eq!((old_note.channel, old_note.position, old_note.length, old_note.key, old_note.colour()), (dest_ch, 240, 64, 63, 8));
+        assert_eq!((old_note.fine_pitch, old_note.release, old_note.pan, old_note.velocity, old_note.mod_x, old_note.mod_y), (128, 64, 23, 102, 166, 77));
+        assert!(old_note.slide());
+        app.undo_key(false);
+        assert_eq!(notes(&app), previous);
+        fake::live(false);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

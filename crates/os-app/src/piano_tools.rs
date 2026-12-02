@@ -64,6 +64,8 @@ pub enum NCmd {
     ArticulateGate(u8),
     RiffChange(crate::piano_phrasing::RiffChange),
     ImportNoteBatch,
+    OpenScore,
+    SaveScore,
     RunScript,
 }
 
@@ -136,6 +138,8 @@ pub fn options_menu(s: &State, x: f32, y: f32) -> Popup {
     let on = |flag: Flag| s.piano.last_controls.is_some_and(|n| flag.is_on(&n));
     let items = vec![
         PItem::head("File"),
+        item("Open score...", OpenScore),
+        item("Save score as...", SaveScore),
         PItem::new("Import MIDI file...", Cmd::MidiImport(true)),
         PItem::new("Export as MIDI file...", Cmd::MidiExport(true)),
         item("Apply note commands (JSON)...", ImportNoteBatch),
@@ -417,7 +421,9 @@ pub fn target_menu(s: &State, x: f32, y: f32) -> Popup {
 /// Run a command; returns a status message.
 pub fn run(app: &mut App, cmd: NCmd) -> Option<String> {
     app.state.playlist.popup = None;
-    crate::piano_dlg::cancel_script_audition(&mut app.state);
+    if !matches!(cmd, NCmd::OpenScore | NCmd::SaveScore) {
+        crate::piano_dlg::cancel_script_audition(&mut app.state);
+    }
     let s = &mut app.state;
     // Quick quantize, Discard lengths and Quick chop use the piano roll's snap (spec: ui/piano-snap.md §6,
     // ui/global-snap.md §3).
@@ -589,6 +595,14 @@ pub fn run(app: &mut App, cmd: NCmd) -> Option<String> {
         }
         NCmd::ImportNoteBatch => {
             crate::note_batch::choose(app);
+            return None;
+        }
+        NCmd::OpenScore => {
+            crate::piano_score::choose_open(app);
+            return None;
+        }
+        NCmd::SaveScore => {
+            crate::piano_score::choose_save(app);
             return None;
         }
     };

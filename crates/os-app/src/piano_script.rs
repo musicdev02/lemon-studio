@@ -450,7 +450,7 @@ fn command(s: &State, target: Target, notes: Vec<WireNote>) -> Result<(Vec<NoteI
 fn commit(s: &mut State, context: &Context, notes: Vec<WireNote>) -> Result<(), String> {
     if notes == context.original { return Ok(()); }
     let (notes, selected) = command(s, context.target, notes)?;
-    let ids = note_batch::replace(s, context.target, notes)?;
+    let ids = note_batch::replace(s, context.target, notes, "Run piano roll script")?;
     select(s, context.target, ids, selected);
     Ok(())
 }
