@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -126,6 +127,9 @@ pub fn first(spec: &Spec) -> usize {
 /// read as 0 from a state without that byte (an earlier version).
 pub const BYTE: usize = byte(0);
 
+/// A hosted parameter without a corresponding field in the original format.
+pub const HOST_ONLY: usize = usize::MAX - 16;
+
 /// In [`Spec::fields`]: bit 0 of the `n`-th byte after the ints (Fruity Peak Controller's Mute and Ramp: `byte(0)`,
 /// `byte(1)`), read as 0 from a state without that byte.
 pub const fn byte(n: usize) -> usize {
@@ -145,8 +149,9 @@ pub fn int_of(spec: &Spec, k: usize) -> usize {
 /// The ints the saved state has for its settings (after the version field): one per setting but a [`BYTE`] one, and
 /// those the description leaves out.
 pub fn ints(spec: &Spec) -> usize {
-    let bytes = spec.fields.iter().filter(|&&i| byte_of(i).is_some()).count();
-    spec.fields.iter().filter(|&&i| byte_of(i).is_none()).map(|&i| i + 1).max().unwrap_or(0).max(spec.settings.len() - bytes)
+    let stored_int = |i| i != HOST_ONLY && byte_of(i).is_none();
+    let extra = spec.fields.iter().filter(|&&i| !stored_int(i)).count();
+    spec.fields.iter().copied().filter(|&i| stored_int(i)).map(|i| i + 1).max().unwrap_or(0).max(spec.settings.len() - extra)
 }
 
 /// Where the settings' ints start in `b`: after the version and the head, or where the description finds them
@@ -179,6 +184,9 @@ pub fn normalized(spec: &Spec, b: Vec<u8>) -> Vec<u8> {
 /// Setting `k`'s stored value.
 pub fn setting(spec: &Spec, b: &[u8], k: usize) -> i32 {
     let i = int_of(spec, k);
+    if i == HOST_ONLY {
+        return spec.settings[k].start;
+    }
     match byte_of(i) {
         Some(n) => b.get(byte_at(spec, b, n)).map_or(0, |x| i32::from(x & 1)),
         None => base(spec, b).map_or(0, |o| int_at(b, o + 4 * i)),
@@ -188,6 +196,9 @@ pub fn setting(spec: &Spec, b: &[u8], k: usize) -> i32 {
 /// Writes setting `k` (a [`BYTE`] setting only where the state has its byte; the other bits of it are kept).
 pub fn set_setting(spec: &Spec, b: &mut [u8], k: usize, v: i32) {
     let i = int_of(spec, k);
+    if i == HOST_ONLY {
+        return;
+    }
     match byte_of(i) {
         Some(n) => {
             let at = byte_at(spec, b, n);
@@ -353,9 +364,16 @@ pub fn parse_db_rising(range: (i32, i32), s: &str, gain: impl Fn(i32) -> f32) ->
 
 /// The plugin's own saved state (nih-plug JSON with the u64 length prefix of its CLAP state) for a slot's saved state.
 pub fn plugin_state_from_fl(spec: &Spec, fl: &[u8]) -> Vec<u8> {
+    plugin_state_with_values(spec, fl, &[])
+}
+
+pub(crate) fn plugin_state_with_values(spec: &Spec, fl: &[u8], values: &[(usize, i32)]) -> Vec<u8> {
     let b = normalized(spec, fl.to_vec());
-    let params: Vec<String> =
-        values_of(spec, &b).iter().zip(spec.settings).map(|(v, s)| format!("\"{}\":{{\"i32\":{v}}}", s.id)).collect();
+    let mut current = values_of(spec, &b);
+    for &(k, v) in values {
+        current[k] = decode(spec, k, v);
+    }
+    let params: Vec<String> = current.iter().zip(spec.settings).map(|(v, s)| format!("\"{}\":{{\"i32\":{v}}}", s.id)).collect();
     let state = format!(
         "{{\"version\":\"{}\",\"params\":{{{}}},\"fields\":{{\"{STATE_FIELD}\":\"\\\"{}\\\"\"}}}}",
         env!("CARGO_PKG_VERSION"),

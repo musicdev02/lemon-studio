@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // Copyright (C) 2026 thacer13
 // Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
@@ -621,7 +622,8 @@ pub fn sync_effects(ses: &mut crate::session::Session) {
         };
         let Some(index) = ses.plugins.effect_index(name) else { continue };
         let track = ses.project.mixer.iter().find(|m| m.index == t);
-        let Some(fl) = track.and_then(|m| m.slots.get(usize::from(k))?.as_ref()).map(|s| s.state.as_slice()) else { continue };
+        let Some(slot) = track.and_then(|m| m.slots.get(usize::from(k))?.as_ref()) else { continue };
+        let fl = slot.state.as_slice();
         let st = if file == EQ_FILE_NAME {
             crate::plugins::eq_state_from_fl(fl)
         } else if file == LOVE_PHILTER_FILE_NAME {
@@ -630,6 +632,10 @@ pub fn sync_effects(ses: &mut crate::session::Session) {
         } else if file == MAXIMUS_FILE_NAME {
             // Bytes that are not a Maximus state open Press's starting state.
             crate::plugins::press_state_from_fl(fl)
+        } else if recreation == Some(crate::plugins::LEMON_VOCODER) {
+            let contour = ses.vocoder_contour.get(&slot.id.0).copied()
+                .and_then(os_engine::effects::vocoder::Contour::from_packed).unwrap_or_default();
+            Some(lemon_small_fx::vocoder::plugin_state_with_contour(fl, contour))
         } else if let Some(lemon) = recreation {
             // A state shorter than the original's, or of a later version, opens the defaults (spec:
             // plugins/lemon-small-effects.md §5).

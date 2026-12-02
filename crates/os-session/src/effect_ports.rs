@@ -87,7 +87,19 @@ pub(crate) fn refresh_port_state(ses: &mut crate::session::Session, key: usize) 
         if !current.name.eq_ignore_ascii_case(VOCODEX_FILE_NAME) {
             return;
         }
-        let Some(now) = ses.plugins.recreation_file_state(key, VOCODEX_FILE_NAME) else { return };
+        let Some(desc) = ses.plugins.descriptor(key).filter(crate::project_plugins::is_builtin) else { return };
+        if desc.name != crate::plugins::LEMON_VOCODER {
+            return;
+        }
+        let Some(blob) = ses.plugins.state(key) else { return };
+        let Some(now) = crate::plugins::fl_from_recreation_state(crate::plugins::LEMON_VOCODER, &blob) else { return };
+        if let Some(contour) = lemon_small_fx::vocoder::contour_from_plugin_state(&blob) {
+            if contour.packed() == 0 {
+                ses.vocoder_contour.remove(&current.id.0);
+            } else {
+                ses.vocoder_contour.insert(current.id.0, contour.packed());
+            }
+        }
         let input = |raw: &[u8]| {
             os_engine::effects::vocoder::Routing::from_state(raw).map_or(1, |route| route.key_input())
         };

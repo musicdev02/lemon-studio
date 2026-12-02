@@ -14,7 +14,7 @@
 
 use os_engine::effects::vocoder::{self as dsp, Params, Routing, Vocoder};
 
-use crate::params::{byte, leading_number, nearest_rising, parse_db_rising};
+use crate::params::{byte, leading_number, nearest_rising, parse_db_rising, HOST_ONLY};
 use crate::{Card, Control, Mark, Setting, Sound, Spec};
 
 pub const WET: usize = 0;
@@ -41,12 +41,14 @@ pub const UNISON_SHIFT: usize = 20;
 pub const UNISON_PAN: usize = 21;
 pub const ATTACK_CURVE: usize = 22;
 pub const RELEASE_CURVE: usize = 23;
+pub const CONTOUR_FROM: usize = 24;
+pub const CONTOUR_TO: usize = 25;
 
 /// The highest input number the selectors offer (the original's offer the inputs the track has).
 pub const INPUTS: i32 = 16;
 
-/// The settings in the saved state's order (spec §5): their ints, then the L/R switch, the byte after the ints.
-pub const SETTINGS: [Setting; 24] = [
+/// The native parameters retain their existing order. Contour uses two independently selected host parameters.
+pub const SETTINGS: [Setting; 26] = [
     Setting { id: "wet", name: "Wet level", range: (0, 2000), start: 1000, magnet: Some(1000) },
     Setting { id: "mod", name: "Modulator pass-through level", range: (0, 16000), start: 12800, magnet: Some(12800) },
     Setting { id: "mod_hp", name: "Modulator pass-through high-pass", range: (0, 65536), start: 55000, magnet: None },
@@ -71,10 +73,12 @@ pub const SETTINGS: [Setting; 24] = [
     Setting { id: "unison_pan", name: "Modulator unison panning", range: (0, 256), start: 128, magnet: Some(128) },
     Setting { id: "attack_curve", name: "Attack curve", range: (-2000, 2000), start: 0, magnet: Some(0) },
     Setting { id: "release_curve", name: "Release curve", range: (-2000, 2000), start: 0, magnet: Some(0) },
+    Setting { id: "contour_from", name: "Contour source", range: (0, 3), start: 0, magnet: None },
+    Setting { id: "contour_to", name: "Contour destination", range: (0, 3), start: 0, magnet: None },
 ];
 
 /// The int of the original's state each setting is.
-const FIELDS: [usize; 24] = [
+const FIELDS: [usize; 26] = [
     dsp::WET,
     dsp::MOD,
     dsp::MOD_HP,
@@ -99,6 +103,8 @@ const FIELDS: [usize; 24] = [
     dsp::UNISON_PAN,
     dsp::ATTACK_CURVE,
     dsp::RELEASE_CURVE,
+    HOST_ONLY,
+    HOST_ONLY,
 ];
 
 // Editor layout (spec §2): two rows of cards on the 6 px grid (`Rect::span` takes the last pixel, so a card ending at
@@ -120,6 +126,7 @@ const MOD_X0: f32 = GAP;
 const MOD_X1: f32 = knobs_x1(MOD_X0, 5.0);
 const SHAPE_X0: f32 = next(MOD_X1);
 const SHAPE_X1: f32 = knobs_x1(SHAPE_X0, 2.0);
+const CONTOUR_X0: f32 = next(SHAPE_X1);
 const KNOB_DY: f32 = 42.0;
 
 /// The right edge of a card from `x0` holding `knobs` knobs.
@@ -157,7 +164,7 @@ const HEIGHT: f32 = HINT_Y + HINT_H + GAP;
 const MID2: f32 = (TOP2 + FOOT2 + 1.0) / 2.0;
 const MID1: f32 = (TOP1 + FOOT1 + 1.0) / 2.0;
 
-const CARDS: [Card; 8] = [
+const CARDS: [Card; 9] = [
     Card { x0: MIX_X0, x1: MIX_X1, y0: TOP1, y1: FOOT1, heading: "MIXER" },
     Card { x0: NOISE_X0, x1: NOISE_X1, y0: TOP1, y1: FOOT1, heading: "NOISE" },
     Card { x0: IN_X0, x1: IN_X1, y0: TOP1, y1: FOOT1, heading: "INPUTS" },
@@ -166,13 +173,17 @@ const CARDS: [Card; 8] = [
     Card { x0: BAND_X0, x1: BAND_X1, y0: TOP2, y1: FOOT2, heading: "BANDS" },
     Card { x0: MOD_X0, x1: MOD_X1, y0: TOP3, y1: FOOT3, heading: "MODULATION" },
     Card { x0: SHAPE_X0, x1: SHAPE_X1, y0: TOP3, y1: FOOT3, heading: "ENVELOPE SHAPE" },
+    Card { x0: CONTOUR_X0, x1: LR_X1, y0: TOP3, y1: FOOT3, heading: "CONTOUR" },
 ];
 
 const fn knob(id: &'static str, x0: f32, k: f32, top: f32, caption: &'static str) -> Control {
     Control::Knob { id, cx: x0 + SIDE + k * KNOB_SPACING, cy: top + KNOB_DY, r: KNOB_R, caption, bipolar: false }
 }
 
-const CONTROLS: [Control; 24] = [
+const CONTOUR_SOURCES: &[&str] = &["OFF", "CARRIER", "CONSONANTS", "BOTH"];
+const CONTOUR_TARGETS: &[&str] = &["OFF", "MODULATOR", "NOISE", "BOTH"];
+
+const CONTROLS: [Control; 26] = [
     knob("wet", MIX_X0, 0.0, TOP1, "WET"),
     knob("mod", MIX_X0, 1.0, TOP1, "MOD"),
     knob("mod_hp", MIX_X0, 2.0, TOP1, "MOD HP"),
@@ -197,6 +208,8 @@ const CONTROLS: [Control; 24] = [
     knob("unison_pan", MOD_X0, 4.0, TOP3, "PAN"),
     knob("attack_curve", SHAPE_X0, 0.0, TOP3, "ATTACK"),
     knob("release_curve", SHAPE_X0, 1.0, TOP3, "RELEASE"),
+    Control::Choice { id: "contour_from", x: CONTOUR_X0 + 12.0, top: TOP3 + 28.0, names: CONTOUR_SOURCES },
+    Control::Choice { id: "contour_to", x: CONTOUR_X0 + 100.0, top: TOP3 + 28.0, names: CONTOUR_TARGETS },
 ];
 
 pub const SPEC: &Spec = &Spec {
@@ -216,7 +229,7 @@ pub const SPEC: &Spec = &Spec {
     display: None,
     mark: Mark { x: WIDTH_PX - GAP, y: HINT_Y + HINT_H / 2.0, anchor: 1.0, stacked: false },
     hint: Some(os_ui::Rect::new(GAP, HINT_Y, WIDTH_PX - 2.0 * GAP, HINT_H)),
-    labels: &[],
+    labels: &[(CONTOUR_X0 + 35.0, TOP3 + 6.0, "FROM"), (CONTOUR_X0 + 126.0, TOP3 + 6.0, "TO")],
     text,
     parse,
     sound,
@@ -231,14 +244,29 @@ pub fn settings(raw: &[u8], v: &[i32]) -> dsp::Settings {
 
 pub fn apply_settings(mut s: dsp::Settings, v: &[i32]) -> dsp::Settings {
     for (k, &f) in FIELDS.iter().enumerate() {
-        if k != LR && let Some(&x) = v.get(k) {
+        if f < dsp::INTS && let Some(&x) = v.get(k) {
             s.v[f] = x;
         }
     }
     if let Some(&lr) = v.get(LR) {
         s.lr = lr == 1;
     }
+    s.contour = dsp::Contour {
+        from: v.get(CONTOUR_FROM).copied().unwrap_or(0).clamp(0, 3) as u8,
+        to: v.get(CONTOUR_TO).copied().unwrap_or(0).clamp(0, 3) as u8,
+    };
     s
+}
+
+pub fn plugin_state_with_contour(fl: &[u8], contour: dsp::Contour) -> Vec<u8> {
+    crate::params::plugin_state_with_values(SPEC, fl, &[(CONTOUR_FROM, i32::from(contour.from)), (CONTOUR_TO, i32::from(contour.to))])
+}
+
+pub fn contour_from_plugin_state(blob: &[u8]) -> Option<dsp::Contour> {
+    let (_, json) = os_hostlink::state::json(blob);
+    let root: serde_json::Value = serde_json::from_slice(json).ok()?;
+    let control = |k: usize| root.get("params")?.get(SETTINGS[k].id)?.get("i32")?.as_i64().map(|v| v.clamp(0, 3) as u8);
+    Some(dsp::Contour { from: control(CONTOUR_FROM).unwrap_or(0), to: control(CONTOUR_TO).unwrap_or(0) })
 }
 
 fn hz_text(v: i32, off: bool) -> String {
@@ -276,6 +304,8 @@ fn text(k: usize, v: i32) -> String {
         UNISON_ORDER if v == 0 => "Off".into(),
         UNISON_ORDER => v.to_string(),
         ATTACK_CURVE | RELEASE_CURVE => format!("{:.2}×", dsp::curve_power(v)),
+        CONTOUR_FROM => CONTOUR_SOURCES[v.clamp(0, 3) as usize].into(),
+        CONTOUR_TO => CONTOUR_TARGETS[v.clamp(0, 3) as usize].into(),
         MOD_INPUT | CAR_INPUT => match v {
             v if v < 0 => "Internal carrier".into(),
             0 => "Own track".into(),
@@ -311,6 +341,10 @@ fn parse(k: usize, s: &str) -> Option<i32> {
         ORDER | BANDS | PITCH | UNISON_SHIFT => Some((leading_number(&low)?.round() as i32).clamp(range.0, range.1)),
         MOUTH => Some(nearest_rising(range, leading_number(&low)?, dsp::mouth)),
         ATTACK_CURVE | RELEASE_CURVE => Some(nearest_rising(range, leading_number(&low)?, dsp::curve_power)),
+        CONTOUR_FROM | CONTOUR_TO => {
+            let names = if k == CONTOUR_FROM { CONTOUR_SOURCES } else { CONTOUR_TARGETS };
+            names.iter().position(|v| v.eq_ignore_ascii_case(&low)).map(|v| v as i32)
+        }
         UNISON_PAN => Some(((leading_number(&low)? * 1.28).round() as i32 + 128).clamp(range.0, range.1)),
         UNISON_ORDER if low == "off" => Some(0),
         UNISON_ORDER => Some((leading_number(&low)?.round() as i32).clamp(range.0, range.1)),
@@ -390,6 +424,22 @@ mod tests {
         assert!(FOOT3 < HINT_Y && SHAPE_X1 < WIDTH_PX - GAP);
         assert_eq!(WIDTH_PX - (LR_X1 + 1.0), GAP);
         assert_eq!(LR_X0 - (IN_X1 + 1.0), GAP);
+    }
+
+    #[test]
+    fn contour_uses_host_parameters_and_keeps_the_original_switches() {
+        let mut raw = dsp::default_state();
+        let switch = dsp::settings_at(&raw).unwrap() + dsp::INTS * 4 + 2;
+        raw[switch] = 0xe7;
+        let contour = dsp::Contour { from: 3, to: 2 };
+        let state = plugin_state_with_contour(&raw, contour);
+        assert_eq!(contour_from_plugin_state(&state), Some(contour));
+        assert_eq!(fl_from_plugin_state(SPEC, &state), Some(raw.clone()));
+        let mut values = values_of(SPEC, &raw);
+        assert_eq!(settings(&raw, &values).contour, dsp::Contour::default());
+        (values[CONTOUR_FROM], values[CONTOUR_TO]) = (3, 2);
+        assert_eq!(settings(&raw, &values).params().contour, contour);
+        assert_eq!(to_fl(SPEC, &values, &raw), raw);
     }
 
     /// The saved state is the original's whole state: a new instance's is FL 2026's default (with Lemon Studio's

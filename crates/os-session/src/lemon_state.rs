@@ -127,6 +127,7 @@ pub fn events_in(s: &crate::session::Session, plugins: &Plugins, looks: &Looks) 
     v.push(playlist_heights(s));
     v.push(lemon::pattern_groups_event(&s.project));
     v.push(soundfont_quality(s));
+    v.push(vocoder_contour(s));
     v
 }
 
@@ -154,6 +155,20 @@ fn soundfont_quality(s: &crate::session::Session) -> Event {
     Event::new(lemon::SOUNDFONT_QUALITY, Value::var(payload))
 }
 
+/// Stable slot ID (u32) and that Vocodex slot's packed native Contour choices.
+fn vocoder_contour(s: &crate::session::Session) -> Event {
+    let entries = s.project.mixer.iter().flat_map(|track| track.slots.iter().flatten()).filter_map(|slot| {
+        let value = s.vocoder_contour.get(&slot.id.0)?;
+        slot.name.eq_ignore_ascii_case(crate::effect_ports::VOCODEX_FILE_NAME).then_some((slot.id.0, *value))
+    }).collect::<Vec<_>>();
+    let mut payload = start(entries.len());
+    for (id, value) in entries {
+        payload.extend_from_slice(&id.to_le_bytes());
+        payload.push(value);
+    }
+    Event::new(lemon::VOCODER_CONTOUR, Value::var(payload))
+}
+
 /// `apply`, the session's half: what of a `.lemon` file's own state belongs to the project and its plugins (plugin
 /// delay compensation, the editors' scaling, the playlist tracks' locks, icons, slot names and colours), or for an FLP
 /// the icons its numbers stand for.
@@ -178,6 +193,18 @@ pub fn apply_session(s: &mut crate::session::Session, file: &FlpFile) {
                 && (value & 0x0f) < 4 && (value >> 4) < 4
             {
                 s.soundfont_quality.insert(channel.id.0, value);
+            }
+        }
+    }
+    if let Some(data) = read(lemon::VOCODER_CONTOUR) {
+        let mut input = Reader(&data[1..]);
+        let ids = s.project.mixer.iter().flat_map(|track| track.slots.iter().flatten())
+            .filter(|slot| slot.name.eq_ignore_ascii_case(crate::effect_ports::VOCODEX_FILE_NAME))
+            .map(|slot| slot.id.0).collect::<std::collections::BTreeSet<_>>();
+        for _ in 0..input.u32().unwrap_or(0) {
+            let (Some(id), Some(value)) = (input.u32(), input.u8()) else { break };
+            if ids.contains(&id) && os_engine::effects::vocoder::Contour::from_packed(value).is_some() {
+                s.vocoder_contour.insert(id, value);
             }
         }
     }
@@ -849,10 +876,47 @@ mod tests {
         let (file, project, _) = crate::project_io::read(&path).unwrap();
         let settings = crate::settings_file::SettingsStore::memory();
         let mut reopened = crate::session::Session::new(crate::projects::default_project(&settings), crate::transport::Transport::new(None), settings);
-        crate::project_io::open_in(&mut reopened, file.clone(), project, path);
+        crate::project_io::open_in(&mut reopened, file.clone(), project, path.clone());
         super::apply_session(&mut reopened, &file);
         assert_eq!(reopened.project.channels[0].plugin_state.as_deref(), Some(raw.as_slice()));
         assert_eq!(reopened.soundfont_quality.get(&77), Some(&0x32));
+        reopened.soundfont_quality.clear();
+        let (result, message) = crate::project_io::save(&mut reopened, &path);
+        assert!(result.is_ok(), "{message}");
+        let (file, _, _) = crate::project_io::read(&path).unwrap();
+        assert_eq!(os_flp::lemon::data(&file, os_flp::lemon::SOUNDFONT_QUALITY), Some(super::start(0)));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn vocoder_contour_survives_lemon_save_with_the_imported_slot_id_and_state() {
+        let d = dir("vocoder_contour");
+        let path = d.join("song.lemon");
+        let settings = crate::settings_file::SettingsStore::memory();
+        let mut s = crate::session::Session::new(crate::projects::default_project(&settings), crate::transport::Transport::new(None), settings);
+        let mut raw = os_engine::effects::vocoder::default_state();
+        let at = os_engine::effects::vocoder::settings_at(&raw).unwrap() + os_engine::effects::vocoder::INTS * 4 + 8;
+        raw[at] = 0xe7;
+        s.project.get_mut().mixer[1].slots[3] = Some(os_model::SlotPlugin {
+            id: os_model::Id(79), name: crate::effect_ports::VOCODEX_FILE_NAME.into(), state: raw.clone(),
+        });
+        s.vocoder_contour.insert(79, 0x0e);
+        let (result, message) = crate::project_io::save(&mut s, &path);
+        assert!(result.is_ok(), "{message}");
+
+        let (file, project, _) = crate::project_io::read(&path).unwrap();
+        let settings = crate::settings_file::SettingsStore::memory();
+        let mut reopened = crate::session::Session::new(crate::projects::default_project(&settings), crate::transport::Transport::new(None), settings);
+        crate::project_io::open_in(&mut reopened, file.clone(), project, path.clone());
+        super::apply_session(&mut reopened, &file);
+        let slot = reopened.project.mixer[1].slots[3].as_ref().unwrap();
+        assert_eq!(slot.state, raw);
+        assert_eq!(reopened.vocoder_contour.get(&slot.id.0), Some(&0x0e));
+        reopened.vocoder_contour.clear();
+        let (result, message) = crate::project_io::save(&mut reopened, &path);
+        assert!(result.is_ok(), "{message}");
+        let (file, _, _) = crate::project_io::read(&path).unwrap();
+        assert_eq!(os_flp::lemon::data(&file, os_flp::lemon::VOCODER_CONTOUR), Some(super::start(0)));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

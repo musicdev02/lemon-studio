@@ -34,6 +34,8 @@ pub struct Session {
     pub plugin_edited: bool,
     /// Lemon SoundFont Player's resampling choices by stable channel ID.
     pub soundfont_quality: std::collections::BTreeMap<u32, u8>,
+    /// Native Vocoder contour settings keyed by an imported Vocodex slot's stable ID.
+    pub vocoder_contour: std::collections::BTreeMap<u32, u8>,
     /// The loop type last chosen while loop mode was off, and the pattern it was chosen in (FL keeps it in memory, not
     /// in the file: `rack::loop_type`).
     pub loop_type: u8,
@@ -195,6 +197,7 @@ impl Session {
             retimed: false,
             plugin_edited: false,
             soundfont_quality: Default::default(),
+            vocoder_contour: Default::default(),
             loop_type: 0,
             loop_type_of: 0,
             touched: Touched::default(),

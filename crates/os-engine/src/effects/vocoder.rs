@@ -217,6 +217,23 @@ impl BandMappings {
     }
 }
 
+/// Sources to follow (carrier volume, consonants) and paths to shape (dry modulator, carrier noise).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Contour {
+    pub from: u8,
+    pub to: u8,
+}
+
+impl Contour {
+    pub fn from_packed(value: u8) -> Option<Self> {
+        (value < 16).then_some(Self { from: value & 3, to: value >> 2 })
+    }
+
+    pub fn packed(self) -> u8 {
+        self.from | self.to << 2
+    }
+}
+
 /// The vocoder's settings in plain units.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Params {
@@ -258,6 +275,7 @@ pub struct Params {
     pub mod_hp_hz: f64,
     pub car_lp_hz: f64,
     pub noise_hp_hz: f64,
+    pub contour: Contour,
 }
 
 impl Default for Params {
@@ -287,6 +305,7 @@ impl Default for Params {
             mod_hp_hz: 5000.0,
             car_lp_hz: 500.0,
             noise_hp_hz: 0.0,
+            contour: Contour::default(),
         }
     }
 }
@@ -468,6 +487,10 @@ pub struct Vocoder {
     hp_s: [State; 2],
     lp_s: [State; 2],
     nhp_s: State,
+    sibilant: Coefs,
+    sibilant_s: State,
+    contour: f64,
+    contour_step: [f64; 2],
     kg: f64,
     unison: usize,
     unison_gains: [[f64; 2]; MAX_UNISON],
@@ -491,6 +514,10 @@ impl Vocoder {
             hp_s: [State::default(); 2],
             lp_s: [State::default(); 2],
             nhp_s: State::default(),
+            sibilant: Coefs::default(),
+            sibilant_s: State::default(),
+            contour: 0.0,
+            contour_step: [1.0; 2],
             kg: 1.0,
             unison: 1,
             unison_gains: [[0.0; 2]; MAX_UNISON],
@@ -556,6 +583,8 @@ impl Vocoder {
         self.hp_s = [State::default(); 2];
         self.lp_s = [State::default(); 2];
         self.nhp_s = State::default();
+        self.sibilant_s = State::default();
+        self.contour = 0.0;
         for g in &mut self.gains {
             g.v = g.to;
         }
@@ -581,6 +610,8 @@ impl Vocoder {
         self.lp = Coefs::pass(p.car_lp_hz, rate, false);
         self.nhp = Coefs::pass(p.noise_hp_hz, rate, true);
         let step = |ms: f64| if ms <= 0.0 { 1.0 } else { 1.0 - (-1000.0 / (ms * rate)).exp() };
+        self.sibilant = Coefs::pass(3500.0_f64.min(rate * 0.4), rate, true);
+        self.contour_step = [step(2.0), step(35.0)];
         self.bands.resize_with(centres.len(), Band::default);
         for (b, (i, f)) in self.bands.iter_mut().zip(centres) {
             let x = i as f64 / (bands - 1) as f64;
@@ -636,6 +667,11 @@ impl Vocoder {
         let n = out.0.len().min(out.1.len()).min(modulator.0.len()).min(modulator.1.len()).min(carrier.0.len()).min(carrier.1.len());
         let order = self.order;
         let kg = self.kg;
+        let contour = self.p.contour;
+        let contour_active = contour.from != 0 && contour.to != 0;
+        if !contour_active {
+            self.contour = 0.0;
+        }
         for i in 0..n {
             let (ml, mr) = (f64::from(modulator.0[i]), f64::from(modulator.1[i]));
             let (cl, cr) = if self.internal {
@@ -645,16 +681,28 @@ impl Vocoder {
                 (f64::from(carrier.0[i]), f64::from(carrier.1[i]))
             };
             let wet = self.gains[0].next(kg);
-            let mod_level = self.gains[1].next(kg);
+            let mut mod_level = self.gains[1].next(kg);
             let car_level = self.gains[2].next(kg);
-            let noise_level = self.gains[3].next(kg);
+            let mut noise_level = self.gains[3].next(kg);
+            let m = 0.5 * (ml + mr);
+            if contour_active {
+                let carrier = if contour.from & 1 != 0 { cl.abs().max(cr.abs()) } else { 0.0 };
+                let consonant = if contour.from & 2 != 0 { 3.0 * self.sibilant_s.run(&self.sibilant, m).abs() } else { 0.0 };
+                let level = carrier.max(consonant).min(1.0);
+                self.contour += (level - self.contour) * self.contour_step[usize::from(level < self.contour)];
+                if contour.to & 1 != 0 {
+                    mod_level *= self.contour;
+                }
+                if contour.to & 2 != 0 {
+                    noise_level *= self.contour;
+                }
+            }
             let nz = if noise_level > 0.0 {
                 let x = self.noise();
                 self.nhp_s.run(&self.nhp, x) * noise_level
             } else {
                 0.0
             };
-            let m = 0.5 * (ml + mr);
             let (xl, xr) = (cl + nz, cr + nz);
             let (mut yl, mut yr) = (0.0, 0.0);
             let mut passthrough = [ml, mr];
@@ -710,6 +758,10 @@ impl Vocoder {
         }
         for s in self.hp_s.iter_mut().chain(self.lp_s.iter_mut()).chain(std::iter::once(&mut self.nhp_s)) {
             s.flush();
+        }
+        self.sibilant_s.flush();
+        if self.contour < 1e-30 {
+            self.contour = 0.0;
         }
     }
 }
@@ -844,11 +896,12 @@ pub struct Settings {
     pub span: (f64, f64),
     pub carrier: CarrierSettings,
     pub mapping: BandMappings,
+    pub contour: Contour,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { v: DEFAULTS, lr: false, span: default_span(), carrier: CarrierSettings::default(), mapping: BandMappings::default() }
+        Settings { v: DEFAULTS, lr: false, span: default_span(), carrier: CarrierSettings::default(), mapping: BandMappings::default(), contour: Contour::default() }
     }
 }
 
@@ -859,7 +912,7 @@ impl Settings {
         let v = std::array::from_fn(|k| i32::from_le_bytes(b[o + 4 * k..o + 4 * k + 4].try_into().unwrap()));
         let lr = b.get(o + 4 * INTS + LR_BYTE).is_some_and(|x| x & 1 != 0);
         let carrier = b.get(o + 4 * INTS + SWITCHES..).and_then(CarrierSettings::from_state).unwrap_or_default();
-        Some(Settings { v, lr, span: span_of(b, at[DISTRIBUTION]).unwrap_or(default_span()), carrier, mapping: BandMappings::of(b, &at) })
+        Some(Settings { v, lr, span: span_of(b, at[DISTRIBUTION]).unwrap_or(default_span()), carrier, mapping: BandMappings::of(b, &at), contour: Contour::default() })
     }
 
     /// The vocoder's settings in plain units.
@@ -891,6 +944,7 @@ impl Settings {
             mod_hp_hz: if v[MOD_HP] <= 0 { 0.0 } else { cutoff_hz(v[MOD_HP]) },
             car_lp_hz: if v[CAR_LP] >= 65536 { 0.0 } else { cutoff_hz(v[CAR_LP]) },
             noise_hp_hz: if v[NOISE_HP] <= 0 { 0.0 } else { cutoff_hz(v[NOISE_HP]) },
+            contour: self.contour,
         }
     }
 
@@ -1349,5 +1403,32 @@ mod tests {
         let p = Params { noise: 0.5, ..Params::default() };
         let out = run(&mut Vocoder::new(44100, p), &white(n, 5), &vec![0.0; n]);
         assert!(out[n / 2..].iter().any(|&s| s.abs() > 0.01));
+    }
+
+    #[test]
+    fn contour_follows_the_selected_source_and_shapes_the_selected_path() {
+        let n = 8192;
+        let quiet = vec![0.0; n];
+        let loud = vec![0.7; n];
+        let bass = sine(n, 200.0, 0.5);
+        let hiss = sine(n, 6500.0, 0.5);
+        let level = |samples: &[f32]| samples[n / 2..].iter().map(|x| f64::from(*x).powi(2)).sum::<f64>();
+        let dry = Params { wet: 0.0, mod_level: 1.0, mod_hp_hz: 0.0, ..Params::default() };
+        let contour = |from, to, params| Vocoder::new(44100, Params { contour: Contour { from, to }, ..params });
+
+        let dry_bass = level(&run(&mut contour(0, 1, dry), &bass, &quiet));
+        assert!(dry_bass > 1.0);
+        assert_eq!(level(&run(&mut contour(1, 1, dry), &bass, &quiet)), 0.0);
+        assert!(level(&run(&mut contour(1, 1, dry), &bass, &loud)) > 0.4 * dry_bass);
+        assert_eq!(level(&run(&mut contour(1, 2, dry), &bass, &quiet)), dry_bass);
+        let bass_to_dry = level(&run(&mut contour(2, 1, dry), &bass, &quiet));
+        let hiss_to_dry = level(&run(&mut contour(2, 1, dry), &hiss, &quiet));
+        assert!(hiss_to_dry > 100.0 * bass_to_dry);
+
+        let noisy = Params { noise: 1.0, ..Params::default() };
+        let noise = white(n, 5);
+        let shaped_noise = level(&run(&mut contour(2, 2, noisy), &noise, &quiet));
+        assert!(shaped_noise > 1e-3);
+        assert_eq!(level(&run(&mut contour(1, 3, noisy), &noise, &quiet)), 0.0);
     }
 }

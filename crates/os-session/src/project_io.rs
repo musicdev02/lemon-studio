@@ -174,6 +174,7 @@ pub fn leave_in(ses: &mut Session) {
     ses.history.reset();
     ses.control.reset();
     ses.soundfont_quality.clear();
+    ses.vocoder_contour.clear();
 }
 
 /// `project`, read from `file` at `path`, becomes the session's, after `leave_in`. The interface then sets its views
