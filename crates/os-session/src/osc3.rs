@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -135,8 +136,11 @@ pub fn follow_sample(st: &crate::settings_file::SettingsStore, proj: &mut Projec
     if !proj.channels.get(row).is_some_and(is_osc3) {
         return false;
     }
-    let Some(p) = plugins.osc3_sample(row, wait).filter(|p| !p.is_empty()) else { return false };
+    let Some(p) = plugins.osc3_sample(row, wait) else { return false };
     let ch = &mut proj.channels[row];
+    if p.is_empty() {
+        return ch.sample_path.take().is_some();
+    }
     // A placeholder path (`%FLStudioFactoryData%`...) that still names the same file is kept as the project wrote it.
     if ch.sample_path.as_deref().is_some_and(|old| crate::plugins::resolve_sample(st, old) == p) {
         return false;

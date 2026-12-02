@@ -4709,11 +4709,11 @@ impl App {
             self.load_theme_file(&path);
             return;
         }
-        // macOS: a file dropped on Lemon Slicer's window comes to the main window; it goes into the Slicer, as on
-        // Windows, where the window's frame takes it (`Request::DropFile`). Other plugin windows are left as they were.
+        // macOS forwards file drops on hosted plugin windows to the main window. The Windows frame sends DropFile.
         #[cfg(target_os = "macos")]
         if let Some(row) = self.plugin_window_under_cursor() {
-            if self.loop_to_slicer(row, &path.to_string_lossy()) {
+            let path = path.to_string_lossy();
+            if self.loop_to_slicer(row, &path) || self.sample_to_osc3(row, &path) {
                 return;
             }
         }
@@ -4880,7 +4880,7 @@ impl App {
     pub fn sample_to_plugin_window(&mut self, path: &str) -> bool {
         let Some((x, y)) = self.pointer_on_screen() else { return false };
         let Some(row) = self.state.editor_host.row_at_screen(x, y) else { return false };
-        if self.loop_to_slicer(row, path) {
+        if self.loop_to_slicer(row, path) || self.sample_to_osc3(row, path) {
             return true;
         }
         let sampler = self.state.session.project.channels.get(row).is_some_and(|c| c.kind.is_sampler());
@@ -4923,7 +4923,7 @@ impl App {
             return self.invalidate();
         }
         let p = path.to_string_lossy().into_owned();
-        if self.loop_to_slicer(row, &p) {
+        if self.loop_to_slicer(row, &p) || self.sample_to_osc3(row, &p) {
             return;
         }
         let sampler = self.state.session.project.channels.get(row).is_some_and(|c| c.kind.is_sampler());

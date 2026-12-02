@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -17,6 +18,39 @@ impl crate::app::App {
     /// whose instance failed is not tried again.
     pub fn sync_osc3(&mut self) {
         self.host(sync_osc3);
+    }
+
+    /// Loads a dropped file as the channel's custom oscillator shape, preserving its oscillator setup and history.
+    pub fn sample_to_osc3(&mut self, row: usize, path: &str) -> bool {
+        if !self.state.session.project.channels.get(row).is_some_and(is_osc3) || self.state.session.plugins.osc3_sample(row, true).is_none() {
+            return false;
+        }
+        self.state.message = Some(match os_engine::sample::load_shared(std::path::Path::new(path)) {
+            Err(error) => error.to_string(),
+            Ok(sample) if sample.frames() == 0 => format!("{path}: the audio file is empty"),
+            Ok(_) => {
+                let path = crate::data_folder_ui::adopt(&mut self.state, path);
+                let state = self.state.session.plugins.state(row).and_then(|state| crate::plugins::with_sample_path(&state, &path));
+                match state {
+                    Some(state) => {
+                        crate::control_ui::settle_ids(&mut self.state);
+                        let owner = self.state.session.project.channels[row].id.0;
+                        let cmd = crate::control::command::Command::SetPluginState { owner, state };
+                        match crate::control_ui::command(&mut self.state, crate::control::command::PLUGIN_STATE, None, vec![cmd]) {
+                            Ok(_) => {
+                                self.state.session.plugin_edited = true;
+                                self.osc3_look = None;
+                                format!("Loaded custom shape in {LEMON_TRIO}")
+                            }
+                            Err(error) => error,
+                        }
+                    }
+                    None => format!("Could not load the shape in {LEMON_TRIO}"),
+                }
+            }
+        });
+        self.invalidate();
+        true
     }
 
     /// Every half second: a sample a hosted Lemon Trio loaded for its custom shape (its own file dialog) becomes its
@@ -171,9 +205,9 @@ mod tests {
         // Nothing to follow while the channel names the plugin's sample.
         a.follow_osc3_samples();
         assert_eq!(a.state.session.project.channels[row].name.as_deref(), Some(LEMON_TRIO));
-        // A sample the plugin loads itself (its file dialog): the channel takes its path and its name.
-        assert!(a.state.session.plugins.load_sample(row, &saw));
-        a.osc3_look = None;
+        // A file dropped on the plugin window goes into its custom shape, as from its own dialog.
+        a.file_on_plugin_window(row, std::path::PathBuf::from(&saw));
+        a.host_commands();
         a.follow_osc3_samples();
         let ch = &a.state.session.project.channels[row];
         assert_eq!((ch.sample_path.as_deref(), ch.name.as_deref()), (Some(saw.as_str()), Some("Saw cycle")));
