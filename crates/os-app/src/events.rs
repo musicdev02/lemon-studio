@@ -88,8 +88,10 @@ pub enum EvCmd {
     Lfo,
     ImportEvents,
     ExportEvents,
-    /// Move the selected levels around the center of the value range.
+    /// Center the current pattern's playhead in the editor.
     Center,
+    /// Move the selected levels around the center of the value range.
+    CenterLevels,
     /// Remove this target's events outside the selected time range.
     TrimSelection,
     ToggleSmoothing,
@@ -681,7 +683,7 @@ fn simplify(line: &[(f64, f64)], tol: f64) -> Vec<usize> {
 }
 
 /// Center the minimum and maximum of the selected events without changing their distances.
-fn center(s: &mut State) {
+fn center_levels(s: &mut State) {
     let (start, end) = s.events.sel.unwrap_or_else(|| whole(s));
     let points: Vec<_> = points(s).into_iter().filter(|p| (start..end).contains(&p.0)).collect();
     let Some(min) = points.iter().map(|p| p.1).min() else { return };
@@ -798,8 +800,9 @@ pub fn menu(s: &State, x: f32, y: f32) -> Popup {
         }).into()),
         PItem::head("Tools"),
         check("Auto smoothing", EvCmd::ToggleSmoothing, s.events.auto_smooth),
+        PItem::new("Center", Cmd::Events(EvCmd::Center)).key("0"),
         {
-            let item = PItem::new("Center", Cmd::Events(EvCmd::Center));
+            let item = PItem::new("Center levels", Cmd::Events(EvCmd::CenterLevels));
             if any { item } else { item.off() }
         },
         {
@@ -1239,7 +1242,15 @@ impl App {
                 None
             }
             EvCmd::Center => {
-                center(s);
+                if let Some(tick) = self.event_playhead() {
+                    let s = &mut self.state;
+                    let middle = crate::views::events::graph(s).cx();
+                    s.events.scroll = (tick - (crate::views::events::tick_at(s, middle) - s.events.scroll)).max(0.0);
+                }
+                None
+            }
+            EvCmd::CenterLevels => {
+                center_levels(s);
                 None
             }
             EvCmd::TrimSelection => {
@@ -1308,7 +1319,7 @@ impl App {
     }
 
     /// The editor's keys while it is in front (§4): Del, Ctrl+X / C / V, Ctrl+A, Ctrl+I, Ctrl+B, Ctrl+Ins / Del,
-    /// Ctrl+Left / Right, PgUp / PgDn, Shift+5.
+    /// Ctrl+Left / Right, PgUp / PgDn, Shift+5, and 0.
     pub fn events_key(&mut self, key: &crate::keys::Key, ctrl: bool, alt: bool) -> bool {
         use crate::keys::{Key, NamedKey};
         let shift = self.shift;
@@ -1328,6 +1339,7 @@ impl App {
             Key::Character(c) if ctrl && !alt && c.eq_ignore_ascii_case("a") => EvCmd::SelectAll,
             Key::Character(c) if ctrl && !alt && c.eq_ignore_ascii_case("i") => EvCmd::InsertValue,
             Key::Character(c) if ctrl && !alt && c.eq_ignore_ascii_case("l") => EvCmd::Lfo,
+            Key::Character(c) if !ctrl && !alt && !shift && c == "0" => EvCmd::Center,
             // Z: the Zoom tool (the original's key).
             Key::Character(c) if !ctrl && !alt && !shift && c.eq_ignore_ascii_case("z") => {
                 self.state.events.tool = Tool::Zoom;
@@ -1414,6 +1426,74 @@ mod tests {
     }
 
     #[test]
+    fn center_event_editor_follows_the_pattern_playhead_without_editing_values() {
+        use crate::app::Shown;
+        use crate::keys::Key;
+        use crate::views::events::{graph, x_of};
+        use os_model::target::TEMPO;
+
+        let mut app = App::new(None);
+        let mut project = test_project();
+        project.patterns[0].length = Some(768);
+        app.state.session.project = crate::locked::Locked::new(project);
+        app.edit_events(TEMPO, "Tempo", 0.5, None);
+        let original = [(0, 130_000), (288, 600_000), (672, 160_000)];
+        for (tick, value) in original {
+            set_value(&mut app.state, tick, value);
+        }
+        app.state.events.sel = Some((0, 400));
+        app.state.events.px_per_beat = 120.0;
+        let history = app.state.session.history.at();
+        let clock = |project: &os_model::Project| {
+            let mut engine = os_engine::Engine::new(project, &mut os_engine::SampleLibrary::default(), 48_000, os_engine::PlayMode::Pattern(1));
+            (0..700).map(|_| {
+                let (_, _, frame, _, length) = engine.next_tick().unwrap();
+                (frame, length, engine.tempo())
+            }).collect::<Vec<_>>()
+        };
+        let before = clock(&app.state.session.project);
+        assert_eq!((before[288].2, before[289].1), (600.0, 50));
+        let mut canvas = Canvas::new(1920, 1080, 1.0).unwrap();
+        app.show_playback(Shown { playing: true, tick: 620.0, ..Shown::default() });
+        app.paint(&mut canvas, None);
+        choose(&mut app, None, "Center");
+        let after = clock(&app.state.session.project);
+        assert_eq!((after[288].2, after[289].1), (600.0, 50));
+        assert_eq!(after, before);
+        assert!((x_of(&app.state, 620.0) - graph(&app.state).cx()).abs() < 0.01);
+        assert_eq!(app.state.events.sel, Some((0, 400)));
+        assert_eq!(app.state.session.history.at(), history);
+
+        choose(&mut app, None, "Center levels");
+        let transformed = clock(&app.state.session.project);
+        assert_eq!(transformed[288].2, 462.0);
+        assert!((64..=65).contains(&transformed[289].1));
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(EDIT));
+        assert_eq!(clock(&app.state.session.project), before);
+
+        let mut clip = os_model::Clip::new(1200, 384, 0, os_model::ClipSource::Pattern(1));
+        clip.window = Some((384.0, 768.0));
+        crate::playlist::arr_mut(&mut app.state.session).clips.push(clip);
+        app.set_detached(Win::Events, true);
+        let mut surface = Canvas::new(820, 360, 1.0).unwrap();
+        app.show_playback(Shown { playing: true, tick: 1480.0, song: true, ..Shown::default() });
+        app.paint_detached(Win::Events, &mut surface);
+        app.key_on(Some(Win::Events), &Key::Character("0".into()), false, false);
+        let (x, y) = app.on_surface(Win::Events, |app| {
+            let viewport = graph(&app.state);
+            assert!((x_of(&app.state, 664.0) - viewport.cx()).abs() < 0.01);
+            (viewport.cx() as usize, viewport.y as usize + 8)
+        });
+        app.paint_detached(Win::Events, &mut surface);
+        let centered = surface.pixmap.pixels()[y * 820 + x];
+        app.show_playback(Shown { playing: true, tick: 1484.0, song: true, ..Shown::default() });
+        app.paint_detached(Win::Events, &mut surface);
+        assert_ne!(surface.pixmap.pixels()[y * 820 + x], centered, "the marker moves with the current pattern position");
+        assert_eq!(app.state.session.history.at(), history);
+        assert_eq!(points(&app.state), original);
+    }
+
+    #[test]
     fn event_editor_tools_and_detached_view() {
         use os_model::target;
         let mut app = App::new(None);
@@ -1436,7 +1516,7 @@ mod tests {
         app.state.events.sel = Some((0, 25));
         choose(&mut app, None, "Trim selection");
         assert_eq!(points(&app.state), [(0, 4000), (24, 8000)]);
-        choose(&mut app, None, "Center");
+        choose(&mut app, None, "Center levels");
         assert_eq!(points(&app.state), [(0, 6000), (24, 10000)]);
         assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(EDIT));
         assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(EDIT));

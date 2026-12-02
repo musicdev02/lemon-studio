@@ -4224,7 +4224,7 @@ impl App {
         }
     }
 
-    /// Damage what playback moved since the shown state, then show the new one: the clock, both playheads (old and
+    /// Damage what playback moved since the shown state, then show the new one: the clock, playheads (old and
     /// new place), the rack's playing step and the lights of sounding notes. Starting, stopping, pausing and switching
     /// between pattern and song repaint everything.
     fn playback_damage(&mut self) {
@@ -4232,9 +4232,36 @@ impl App {
         self.show_playback(now);
     }
 
+    pub(crate) fn event_playhead(&self) -> Option<f64> {
+        let now = &self.shown;
+        views::events::playhead(&self.state, now.playing, now.song, now.tick)
+    }
+
+    fn damage_event_playhead(&mut self, old: &Shown) {
+        let now = &self.shown;
+        if !self.state.shown(Win::Events) || (old.playing, old.song, old.tick) == (now.playing, now.song, now.tick) {
+            return;
+        }
+        let from = views::events::playhead(&self.state, old.playing, old.song, old.tick);
+        let to = self.event_playhead();
+        if from == to && old.playing == now.playing {
+            return;
+        }
+        if self.state.is_detached(Win::Events) {
+            self.mark_detached(Some(Win::Events));
+        } else {
+            for tick in [from, to].into_iter().flatten() {
+                for stripe in views::events::playhead_strips(&self.state, tick).into_iter().flatten() {
+                    self.damage_rect(stripe);
+                }
+            }
+        }
+    }
+
     /// `playback_damage` for a given state (tests and the paint benchmark play without a device).
     pub fn show_playback(&mut self, now: Shown) {
         let old = std::mem::replace(&mut self.shown, now.clone());
+        self.damage_event_playhead(&old);
         // The song looped back to its start: the initial values again (spec: ui/settings-choices.md "Advanced:
         // Initialize controls automatically"). The engine sets them itself there; the project follows, so the controls
         // show them.
