@@ -127,8 +127,8 @@ pub struct EventsUi {
     pub sel: Option<(u32, u32)>,
     /// A right-button line being drawn: its start and its end (tick, level).
     pub line: Option<((u32, f64), (u32, f64))>,
-    /// Cut or copied events: (ticks from the selection's start, level), and the selection's length.
-    pub clipboard: Option<(Vec<(u32, f64)>, u32)>,
+    /// Selection data from Copy or Cut, shared by the editors.
+    pub clipboard: Option<EventFile>,
     /// Relocate events (§4): Paste makes room for what it pastes, Cut and Delete pull the later events back.
     pub relocate: bool,
     /// The editor's snap can follow the main setting or use its own grid.
@@ -233,6 +233,12 @@ pub fn close(s: &mut State) {
 
 /// Both editors follow the controls they display. A missing control closes only its own editor.
 pub fn follow_targets(s: &mut State, target: impl Fn(u32) -> Option<u32>) {
+    if let Some(data) = &mut s.events.clipboard {
+        data.raw = data.raw.take().and_then(|mut raw| {
+            raw.target = target(raw.target)?;
+            Some(raw)
+        });
+    }
     s.events_back = s.events_back.take().and_then(|mut editor| {
         editor.target = target(editor.target)?;
         Some(editor)
@@ -262,10 +268,11 @@ pub fn rescale(s: &mut State, from: u16, to: u16) {
             end.0 = rescale_tick(end.0, from, to);
         }
     }
-    if let Some((events, length)) = &mut s.events.clipboard {
-        *length = rescale_length(*length, from, to).max(1);
-        for (offset, _) in events {
-            *offset = rescale_tick(*offset, from, to).min(*length - 1);
+    if let Some(data) = &mut s.events.clipboard {
+        data.ppq = to;
+        data.length = rescale_length(data.length, from, to).max(1);
+        for (offset, _) in &mut data.points {
+            *offset = rescale_tick(*offset, from, to).min(data.length - 1);
         }
     }
 }
@@ -454,10 +461,10 @@ pub fn select_all(s: &mut State) {
     s.events.sel = Some((0, end.max(1)));
 }
 
-/// Edit ▸ Copy: the selection's events (all of them without one) as levels, from the selection's start.
+/// Edit ▸ Copy: the selection's events (all of them without one), relative to the selection's start.
 pub fn copy(s: &mut State) -> bool {
-    let Some((events, len)) = copy_selection(s) else { return false };
-    s.events.clipboard = Some((events, len));
+    let Some(data) = EventFile::from_selection(s) else { return false };
+    s.events.clipboard = Some(data);
     true
 }
 
@@ -467,18 +474,14 @@ fn selected_points(s: &State) -> Option<(Vec<(u32, i32)>, u32)> {
     (!events.is_empty()).then_some((events, b - a))
 }
 
-fn copy_selection(s: &State) -> Option<(Vec<(u32, f64)>, u32)> {
-    let (events, length) = selected_points(s)?;
-    Some((events.into_iter().map(|(t, v)| (t, level(s.events.range, v))).collect(), length))
-}
-
 /// Edit ▸ Paste: the clipboard at the selection's start (the pattern's without one), the control's events in the
 /// stretch it covers replaced; the stretch becomes the selection. With Relocate events on, the events from there on
 /// move later by its length first, so none is replaced.
 pub fn paste(s: &mut State) -> bool {
-    let Some((events, len)) = s.events.clipboard.clone() else { return false };
-    let range = s.events.range;
-    paste_events(s, events.into_iter().map(|(tick, level)| (tick, value(range, level))), len);
+    let Some(data) = s.events.clipboard.as_ref() else { return false };
+    let length = data.length;
+    let events: Vec<_> = data.for_target(s.events.target, s.events.range).collect();
+    paste_events(s, events, length);
     true
 }
 
@@ -503,8 +506,8 @@ struct RawEvents {
     values: Vec<i32>,
 }
 
-/// Lemon event data carries normalized levels and source tick resolution. An optional raw array preserves native
-/// values for the same built-in control, including imported values that sit beyond the editor's display range.
+/// Selection data for the clipboard and Lemon event files. The optional raw array preserves native values when
+/// pasted back into the source control, including imported values beyond the editor's display range.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EventFile {
     version: u8,
@@ -1491,7 +1494,8 @@ mod tests {
         app.key_on(Some(Win::Events), &cut, true, false);
         assert!(points(&app.state).is_empty());
         assert_eq!(points_of(&app.state, MAIN_VOLUME), [(0, 4000)]);
-        assert_eq!(app.state.events.clipboard, Some((vec![(24, 0.75)], 48)));
+        let data = app.state.events.clipboard.as_ref().unwrap();
+        assert_eq!((data.points.as_slice(), data.length), (&[(24, 0.75)][..], 48));
 
         app.on_surface(Win::Events, |app| choose(app, Some("View"), "Show other event editor"));
         assert_eq!(app.state.events.target, MAIN_VOLUME);
@@ -1591,7 +1595,10 @@ mod tests {
             assert_eq!(back.sel, Some((24 * scale, 72 * scale)));
             assert_eq!(s.events.scroll, 34.5 * f64::from(scale));
             assert_eq!(back.scroll, 12.5 * f64::from(scale));
-            assert_eq!(s.events.clipboard, Some((vec![(12 * scale, 0.75)], 48 * scale)));
+            let data = s.events.clipboard.as_ref().unwrap();
+            assert_eq!(u32::from(data.ppq), 96 * scale);
+            assert_eq!((data.points.as_slice(), data.length), (&[(12 * scale, 0.75)][..], 48 * scale));
+            assert_eq!(data.raw.as_ref().unwrap().values, [12000]);
             assert!(back.clipboard.is_none());
             assert_eq!(points(s), [(96 * scale, -600)]);
             assert_eq!(points_of(s, MAIN_VOLUME), [(36 * scale, 12000)]);
@@ -1620,6 +1627,9 @@ mod tests {
         let rack_id = app.state.session.project.channels[2].id.0;
         let mixer_id = app.state.session.project.mixer[1].id.0;
         app.edit_events(channel(2, CHANNEL_VOLUME), "Channel volume", 0.8, None);
+        set_value(&mut app.state, 0, 20_000);
+        app.state.events.sel = Some((0, 12));
+        app.events_cmd(EvCmd::Copy);
         app.edit_events_window(mixer(1, MIXER_VOLUME), "Mixer volume", 0.8, None);
         app.set_detached(Win::Events, true);
         let command = Command::MoveChannel { channel: rack_id, row: 1 };
@@ -1627,6 +1637,9 @@ mod tests {
         assert_eq!(app.state.events_back.as_ref().map(|e| e.target), Some(channel(1, CHANNEL_VOLUME)));
 
         app.on_surface(Win::Events, |app| choose(app, Some("View"), "Show other event editor"));
+        app.state.events.sel = Some((24, 48));
+        app.on_surface(Win::Events, |app| choose(app, None, "Paste"));
+        assert_eq!(points(&app.state), [(0, 20_000), (24, 20_000)]);
         crate::mixer::run(&mut app, crate::mixer::MCmd::MoveRight(1));
         assert_eq!(app.state.session.project.mixer[2].id.0, mixer_id);
         assert_eq!(app.state.events_back.as_ref().map(|e| e.target), Some(mixer(2, MIXER_VOLUME)));
@@ -1703,6 +1716,55 @@ mod tests {
         assert_eq!(points_of(&app.state, TEMPO), [(24, 522_000)]);
         assert_eq!(points_of(&app.state, MAIN_VOLUME), [(12, 6400)]);
         assert_eq!(sample_clock(&app.state.session.project), before);
+    }
+
+    #[test]
+    fn event_clipboard_preserves_native_tempo_and_converts_other_targets() {
+        use os_model::target::{MAIN_VOLUME, TEMPO};
+
+        let mut app = App::new(None);
+        app.state.session.project = crate::locked::Locked::new(test_project());
+        app.edit_events(TEMPO, "Tempo", 0.5, None);
+        set_value(&mut app.state, 24, 600_000);
+        set_value(&mut app.state, 48, 130_000);
+        app.state.events.sel = Some((20, 48));
+        choose(&mut app, None, "Copy");
+
+        app.edit_events_window(MAIN_VOLUME, "Main volume", 0.8, None);
+        app.state.events.sel = Some((40, 68));
+        choose(&mut app, None, "Paste");
+        assert_eq!(points(&app.state), [(44, 16000)]);
+        choose(&mut app, Some("View"), "Show other event editor");
+        assert_eq!(app.state.events.target, TEMPO);
+        app.state.events.sel = Some((80, 108));
+        choose(&mut app, None, "Paste");
+
+        let clock = |project: &os_model::Project| {
+            let mut engine = os_engine::Engine::new(project, &mut os_engine::SampleLibrary::default(), 48_000, os_engine::PlayMode::Pattern(1));
+            (0..110).map(|_| {
+                let (_, _, frame, _, length) = engine.next_tick().unwrap();
+                (frame, length, engine.tempo())
+            }).collect::<Vec<_>>()
+        };
+        let actual = clock(&app.state.session.project);
+        assert_eq!(actual[25].1, 50);
+        assert_eq!(actual[83].2, 130.0);
+        assert_eq!((actual[84].2, actual[85].1), (600.0, 50));
+        let copied = [(24, 600_000), (48, 130_000), (84, 600_000)];
+        assert_eq!(points(&app.state), copied);
+        assert_eq!(points_of(&app.state, MAIN_VOLUME), [(44, 16000)]);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(EDIT));
+        assert_eq!(points(&app.state), copied[..2]);
+        assert!((230..=231).contains(&clock(&app.state.session.project)[85].1));
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(EDIT));
+
+        let path = std::env::temp_dir().join(format!("lemon-event-clipboard-{}.lemon", std::process::id()));
+        assert!(app.save_to_result(path.clone()));
+        app.open(path.clone());
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(points_of(&app.state, TEMPO), copied);
+        assert_eq!(points_of(&app.state, MAIN_VOLUME), [(44, 16000)]);
+        assert_eq!(clock(&app.state.session.project), actual);
     }
 
     #[test]
