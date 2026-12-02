@@ -247,6 +247,7 @@ pub enum MCmd {
     MemberReplaceInst(u8, usize, usize),
     ContainerList(u8),
     ContainerAudioRoute(u32, crate::container::AudioEndpoint, crate::container::AudioEndpoint, Option<u8>),
+    ContainerOutputTrack(u32, u8, Option<u32>),
     ChooseContainerAudioPort(crate::container::AudioEndpoint, bool),
     ContainerNoteRoute(u32, u32, u32, bool),
     /// A member window's Rename, color and icon..., Change color... ▸ and Random color on member `.1` (its place) of the
@@ -2021,6 +2022,7 @@ fn run_now(app: &mut App, c: MCmd) -> Option<String> {
             None
         }
         MCmd::ContainerAudioRoute(container, from, to, gain) => crate::container_ui::edit_audio_route(s, container, from, to, gain),
+        MCmd::ContainerOutputTrack(container, bus, track) => crate::container_ui::edit_channel_output(s, container, bus, track),
         MCmd::ChooseContainerAudioPort(port, output) => {
             use crate::container::CAct;
             app.container_act(if output { CAct::AudioSource(port) } else { CAct::AudioDestination(port) });

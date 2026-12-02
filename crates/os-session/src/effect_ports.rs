@@ -72,6 +72,24 @@ pub fn attach_outputs(e: &mut os_engine::Engine, project: &Project) {
     #[cfg(feature = "stock-drum-sampler")]
     let highest_track = project.mixer.iter().map(|t| usize::from(t.index)).max().unwrap_or(0);
     for (c, ch) in project.channels.iter().enumerate() {
+        if crate::container::is_container_channel(ch) {
+            let state = ch.plugin_state.as_deref().unwrap_or_default();
+            if crate::container::version(state) == Some(crate::container::VERSION)
+                && let Some((_, wiring)) = crate::container::decode_routed(state)
+            {
+                let mut tracks = vec![None; wiring.output_buses()];
+                let last = crate::edit::mixer::max_insert(project);
+                for bus in wiring.connected_outputs() {
+                    if let Some(id) = wiring.channel_outputs.get(&bus)
+                        && let Some(dest) = project.mixer.iter().find(|m| m.id.0 == *id && m.index <= last)
+                    {
+                        tracks[usize::from(bus)] = Some(usize::from(dest.index));
+                    }
+                }
+                e.set_channel_output_tracks(c, tracks);
+            }
+            continue;
+        }
         #[cfg(feature = "stock-drum-sampler")]
         if crate::drums::is_fpc(ch) && !crate::project_plugins::native_first() {
             // Each stock pad chooses the bus matching its offset. Route the existing mixer tracks so an editor

@@ -261,7 +261,7 @@ fn routing(ui: &mut Ui, s: &State, win: Rect, list: &[Member]) {
             let selected = s.container.route_from == Some(endpoint);
             ui.c.fill_circle(x, y, 4.0, if hovered || selected { ui.t.accent } else { ui.t.text_dim });
         }
-        if endpoint == Output && k != crate::container::CHANNEL {
+        if endpoint == Output {
             routing_button(ui, auxiliary_port_button(rect, false), CAct::ContainerAudioOutputs, "Aux out", true);
         }
         if let Port(id) = endpoint {
@@ -279,6 +279,10 @@ fn routing(ui: &mut Ui, s: &State, win: Rect, list: &[Member]) {
     }
     let y = win.bottom() - 30.0;
     routing_button(ui, Rect::new(win.x + 10.0, y, 90.0, 24.0), CAct::Panel(Panel::Members), "Members", true);
+    if k == crate::container::CHANNEL {
+        let outputs = Rect::new(win.x + 108.0, y, 108.0, 24.0);
+        routing_button(ui, outputs, CAct::ChannelOutputTracks, "Mixer outputs", true);
+    }
     let explicit = crate::container::audio_routes(&s.session, t, k).is_some();
     routing_button(ui, Rect::new(win.right() - 145.0, y, 135.0, 24.0), CAct::RestoreSerial, "Restore serial chain", explicit);
 }

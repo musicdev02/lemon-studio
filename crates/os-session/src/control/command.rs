@@ -734,6 +734,7 @@ pub enum Command {
     RemoveMember { container: u32, member: u32 },
     /// Explicit stereo routes of a container; null restores the serial chain.
     SetContainerAudioRoutes { container: u32, routes: Option<Vec<ContainerAudioRouteIn>> },
+    SetContainerOutputTrack { container: u32, bus: u8, track: Option<u32> },
     /// Instruments receiving this channel's notes. Null restores the default fan-out.
     SetContainerNoteInputs { container: u32, members: Option<Vec<u32>> },
     /// Connect or disconnect notes between two members of a rack Container.
@@ -1697,6 +1698,7 @@ impl Command {
             Command::MoveMember { .. } => crate::container::MOVE,
             Command::RemoveMember { .. } => crate::container::REMOVE,
             Command::SetContainerAudioRoutes { .. } => "Container audio routing",
+            Command::SetContainerOutputTrack { .. } => "Container output track",
             Command::SetContainerNoteInputs { .. } => "Container note inputs",
             Command::SetContainerNoteRoute { .. } => "Container note routing",
             Command::EditContainerMacros { edit, .. } => edit.label(),
@@ -1889,6 +1891,7 @@ impl Command {
             | Command::MoveMember { container, .. }
             | Command::RemoveMember { container, .. }
             | Command::SetContainerAudioRoutes { container, .. }
+            | Command::SetContainerOutputTrack { container, .. }
             | Command::SetContainerNoteInputs { container, .. }
             | Command::SetContainerNoteRoute { container, .. }
             | Command::EditContainerMacros { container, .. }
@@ -2761,7 +2764,10 @@ impl Command {
             }
             Command::InsertContainerPreset { target, name, state } => {
                 use crate::container_preset::Target;
-                crate::container_preset::validate(target.kind(), &state)?;
+                let state = match crate::container_preset::portable_state(target.kind(), &state)? {
+                    std::borrow::Cow::Borrowed(_) => state,
+                    std::borrow::Cow::Owned(bytes) => bytes,
+                };
                 match target {
                     Target::Rack => {
                         let name = text(&name).unwrap_or_else(|| crate::container::CONTAINER.into());
@@ -3772,6 +3778,15 @@ impl Command {
                 let (t, k) = crate::edit::container::id_place(s, container).ok_or_else(|| format!("no container {container}"))?;
                 let routes = routes.map(|routes| routes.into_iter().map(crate::container::AudioRoute::from).collect::<Vec<_>>());
                 crate::edit::container::set_audio_routes(s, t, k, routes.as_deref())?;
+                s.touched.repaint = true;
+                none
+            }
+            Command::SetContainerOutputTrack { container, bus, track } => {
+                let (row, place) = crate::edit::container::id_place(s, container).ok_or_else(|| format!("no container {container}"))?;
+                if place != crate::container::CHANNEL {
+                    return Err("Mixer slot outputs use an existing mixer cable".into());
+                }
+                crate::edit::container::set_channel_output(s, row, bus, track)?;
                 s.touched.repaint = true;
                 none
             }

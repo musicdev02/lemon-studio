@@ -59,8 +59,9 @@ pub fn kind_of(path: &Path) -> Option<Kind> {
     Kind::of_header(&header)
 }
 
-pub fn validate(kind: Kind, state: &[u8]) -> Result<(), &'static str> {
-    let (members, wiring) = container::decode_routed(state).ok_or("Invalid Container graph")?;
+pub(crate) fn portable_state(kind: Kind, state: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, &'static str> {
+    use std::borrow::Cow;
+    let (members, mut wiring) = container::decode_routed(state).ok_or("Invalid Container graph")?;
     for (index, member) in members.iter().enumerate() {
         if !(1..=os_model::target::MEMBER_IDS).contains(&member.id)
             || members[..index].iter().any(|m| m.id == member.id)
@@ -69,19 +70,25 @@ pub fn validate(kind: Kind, state: &[u8]) -> Result<(), &'static str> {
             return Err("Invalid Container member");
         }
     }
-    if kind == Kind::Effect && (members.iter().any(|m| m.instrument) || wiring.notes.is_some() || !wiring.note_routes.is_empty()) {
+    if kind == Kind::Effect && (members.iter().any(|m| m.instrument) || wiring.notes.is_some()
+        || !wiring.note_routes.is_empty() || !wiring.channel_outputs.is_empty())
+    {
         return Err("An instrument Container belongs in the channel rack");
     }
-    Ok(())
+    if wiring.channel_outputs.is_empty() {
+        return Ok(Cow::Borrowed(state));
+    }
+    wiring.channel_outputs.clear();
+    Ok(Cow::Owned(container::encode_with_wiring(&members, &wiring)))
 }
 
 pub fn save(path: &Path, kind: Kind, state: &[u8]) -> Result<(), String> {
-    validate(kind, state)?;
+    let state = portable_state(kind, state)?;
     let header = presets::Header { plugin: container::CONTAINER.into(), id: kind.id().into(), format: "native".into(), body: String::new() };
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    crate::replace_file::replace(path, &presets::encode(&header, state)).map_err(|e| e.to_string())
+    crate::replace_file::replace(path, &presets::encode(&header, &state)).map_err(|e| e.to_string())
 }
 
 pub fn read(path: &Path, kind: Kind) -> Result<Vec<u8>, String> {
@@ -97,6 +104,5 @@ pub fn read(path: &Path, kind: Kind) -> Result<Vec<u8>, String> {
     if !header.body.is_empty() {
         return Err("Invalid Container preset".into());
     }
-    validate(kind, state)?;
-    Ok(state.to_vec())
+    Ok(portable_state(kind, state)?.into_owned())
 }
