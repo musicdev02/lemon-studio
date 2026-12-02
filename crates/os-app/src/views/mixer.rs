@@ -20,8 +20,8 @@ use crate::icons::{self, Icon};
 pub const STRIP_W: f32 = 44.0;
 /// The gap a track's Separator puts before its strip (measured: 6 px).
 pub const SEP_W: f32 = 6.0;
-/// From the strips' left edge: the master strip's right edge, and the gap after it (and after the left-docked strips).
-const MASTER_END: f32 = 88.0;
+/// The level scale comes before the fixed master strip.
+const SCALE_W: f32 = 44.0;
 const MASTER_GAP: f32 = 9.0;
 
 /// Where the inserts' strips are (spec: ui/mixer.md §6.1 "Group, Layout and CPU entries"). Per part (docked left,
@@ -30,10 +30,12 @@ const MASTER_GAP: f32 = 9.0;
 pub struct Docks {
     pub parts: [Vec<(u16, f32, bool)>; 3],
     pub widths: [f32; 3],
+    master_end: f32,
 }
 
 pub fn docks(s: &State) -> Docks {
-    let mut d = Docks { parts: Default::default(), widths: [0.0; 3] };
+    let master_end = SCALE_W + mx::strip_layout(s.mixer.master_layout()).width;
+    let mut d = Docks { parts: Default::default(), widths: [0.0; 3], master_end };
     let width = s.mixer.strip_width();
     for n in 1..=mx::inserts(&s.session) {
         let (dock, sep) = mx::track(&s.session, n).map_or((os_model::DOCK_MIDDLE, false), |m| (m.dock.min(os_model::DOCK_RIGHT), m.separator));
@@ -51,7 +53,7 @@ pub fn docks(s: &State) -> Docks {
 impl Docks {
     /// The scrolling middle part: after the master, the left-docked strips and the gap, up to the right-docked strips.
     pub fn area(&self, strips: Rect) -> Rect {
-        let x = strips.x + MASTER_END + MASTER_GAP + self.widths[0];
+        let x = strips.x + self.master_end + MASTER_GAP + self.widths[0];
         Rect::new(x, strips.y, (strips.right() - self.widths[2] - x).max(0.0), strips.h)
     }
 
@@ -63,11 +65,11 @@ impl Docks {
     /// Track `n`'s strip's left edge (the master's too), the middle part scrolled by `scroll`.
     pub fn x(&self, n: u16, strips: Rect, scroll: f32) -> Option<f32> {
         if n == 0 {
-            return Some(strips.x + 44.0);
+            return Some(strips.x + SCALE_W);
         }
         let (p, off) = self.place(n)?;
         Some(match p {
-            0 => strips.x + MASTER_END + off,
+            0 => strips.x + self.master_end + off,
             1 => self.area(strips).x + off - scroll,
             _ => self.area(strips).right() + off,
         })
@@ -198,9 +200,10 @@ pub fn paint(ui: &mut Ui, s: &State, r: Rect, f: &FrameInfo) {
     let bottom = r.bottom();
 
     // Header row: "C" (scale) and "M" (master) on a lighter band.
-    ui.c.fill_rect(Rect::new(r.x + 1.0, ly.y(HEAD_Y0), 92.0, HEAD_Y1 - HEAD_Y0 + 1.0), ui.t.s(0x2b2e30));
+    let master_width = mx::strip_layout(s.mixer.master_layout()).width;
+    ui.c.fill_rect(Rect::new(r.x + 1.0, ly.y(HEAD_Y0), SCALE_W + master_width - 1.0, HEAD_Y1 - HEAD_Y0 + 1.0), ui.t.s(0x2b2e30));
     ui.c.text_center(Font::new(17), Rect::new(r.x + 12.0, ly.y(HEAD_Y0), 20.0, 21.0), ui.t.s(0x6d7275), "C");
-    ui.c.text_center(Font::new(17), Rect::new(r.x + 50.0, ly.y(HEAD_Y0), 22.0, 21.0), ui.t.s(0x6d7275), "M");
+    ui.c.text_center(Font::new(17), Rect::new(r.x + SCALE_W, ly.y(HEAD_Y0), master_width, 21.0), ui.t.s(0x6d7275), "M");
 
     // "C" column: the level scale with the current track's meter (spec: ui/mixer.md §9).
     let col = Rect::new(r.x + 9.0, ly.y(METER_Y0), 28.0, bottom - 156.0 - ly.y(METER_Y0));
@@ -302,8 +305,8 @@ pub fn paint(ui: &mut Ui, s: &State, r: Rect, f: &FrameInfo) {
         icons::draw(ui.c, Icon::Plus, pb.inset(3.0), ink);
     }
     ui.c.pop_clip();
-    strip(ui, s, 0, r.x + 44.0, bottom, f, &ly, strips);
-    for (p, x0) in [(0, strips.x + MASTER_END), (2, area.right())] {
+    strip(ui, s, 0, r.x + SCALE_W, bottom, f, &ly, strips);
+    for (p, x0) in [(0, strips.x + docks.master_end), (2, area.right())] {
         for &(n, off, gap) in &docks.parts[p] {
             if gap {
                 separator(ui, x0 + off, sep_top, sep_bottom);
@@ -329,7 +332,7 @@ pub fn paint(ui: &mut Ui, s: &State, r: Rect, f: &FrameInfo) {
 fn cables(ui: &mut Ui, s: &State, strips: Rect, docks: &Docks, scroll: f32, bottom: f32) {
     let area = docks.area(strips);
     let socket_x = |n: u16| {
-        let half = if n == 0 { STRIP_W } else { s.mixer.strip_width() } / 2.0;
+        let half = if n == 0 { docks.master_end - SCALE_W } else { s.mixer.strip_width() } / 2.0;
         docks.x(n, strips, scroll).unwrap_or(area.x) + half
     };
     // Only the middle strips scroll: what is on the others is not clipped to the scrolling part.
@@ -503,9 +506,10 @@ fn meter_bar(ui: &mut Ui, x: f32, w: f32, bottom: f32, db: f32, hold: f32, cfg: 
     }
 }
 
-/// One strip. The fixed master uses Wide, while inserts take the selected layout.
+/// One strip. The master shares the effect overview in Extra large and uses Wide in other layouts.
 fn strip(ui: &mut Ui, s: &State, n: u16, left: f32, bottom: f32, _: &FrameInfo, ly: &Ly, view: Rect) {
-    let layout = mx::strip_layout(if n == 0 { mx::WIDE } else { s.mixer.layout });
+    let layout = mx::strip_layout(if n == 0 { s.mixer.master_layout() } else { s.mixer.layout });
+    let show_effects = s.mixer.layout == mx::EXTRA_LARGE;
     let width = layout.width;
     let clip = Rect::new(left, ly.y(HEAD_Y0), width, bottom - ly.y(HEAD_Y0)).intersect(&view);
     if clip.is_empty() {
@@ -516,7 +520,7 @@ fn strip(ui: &mut Ui, s: &State, n: u16, left: f32, bottom: f32, _: &FrameInfo, 
     let track = s.session.project.mixer.iter().find(|m| m.index == n);
     let selected = s.selected_mixer == n;
     let also = !selected && mx::is_selected(s, n);
-    let edge = (width * (12.0 / STRIP_W)).max(9.5);
+    let edge = if show_effects { 18.0 } else { (width * (12.0 / STRIP_W)).max(9.5) };
     let (left_column, right_column) = (left + edge, left + width - edge);
     let (sx, mx) = if layout.mirror { (right_column, left_column) } else { (left_column, right_column) };
     let kx = left + width / 2.0;
@@ -608,7 +612,7 @@ fn strip(ui: &mut Ui, s: &State, n: u16, left: f32, bottom: f32, _: &FrameInfo, 
         ui.c.stroke_rrect(Rect::new(meter.x - 1.0, meter.y - 2.0, meter.w + 2.0, meter.h + 4.0), if lemon { lk::r_btn(t) } else { 1.0 }, 2.0, t.accent);
     }
 
-    // Name, rotated, reading upward from the bottom of the meter.
+    // The overview leaves a horizontal title above its slots.
     let name = track.and_then(|m| m.name.clone()).unwrap_or_else(|| if n == 0 { "Master".into() } else { format!("Bus {n}") });
     let name_c = track
         .and_then(|m| m.color)
@@ -618,21 +622,36 @@ fn strip(ui: &mut Ui, s: &State, n: u16, left: f32, bottom: f32, _: &FrameInfo, 
         });
     // Change icon... (Lemon Studio's design): the icon at the bottom of the name's column, the name above it.
     let icon = crate::playlist::window_icon(&s.session.project, crate::playlist::TRACK_ICON_KEY + usize::from(n));
-    if let Some(ic) = icon {
-        icons::draw(ui.c, ic, Rect::new(sx - 9.0, meter.bottom() - 12.0, 12.0, 12.0), name_c);
+    if show_effects {
+        let x = left + 5.0;
+        let title = Rect::new(x, ly.y(PANEL_Y0) + 4.0, meter.x - 9.0 - x, 15.0);
+        ui.c.push_clip(title);
+        if let Some(ic) = icon {
+            icons::draw(ui.c, ic, Rect::new(title.x, title.y + 1.0, 12.0, 12.0), name_c);
+        }
+        let lead = if icon.is_some() { 15.0 } else { 0.0 };
+        ui.c.text(Font::new(12), title.x + lead, title.y + 1.0, name_c, &name);
+        ui.c.pop_clip();
+        let top = title.bottom() + 3.0;
+        strip_effects(ui, s, n, Rect::new(x, top, title.w, ly.y(TRACK_Y0) - top - 8.0), clip);
+    } else {
+        if let Some(ic) = icon {
+            icons::draw(ui.c, ic, Rect::new(sx - 9.0, meter.bottom() - 12.0, 12.0, 12.0), name_c);
+        }
+        let lead = if icon.is_some() { 15.0 } else { 0.0 };
+        let name_left = (sx - 10.0).max(left + 1.0);
+        ui.c.push_clip(Rect::new(name_left, ly.y(PANEL_Y0), 20.0, ly.y(METER_Y1) - ly.y(PANEL_Y0)));
+        ui.c.text_vertical(Font::new(15), sx - 7.0, meter.bottom() - 1.0 - lead, name_c, &name);
+        ui.c.pop_clip();
     }
-    let lead = if icon.is_some() { 15.0 } else { 0.0 };
-    let name_left = (sx - 10.0).max(left + 1.0);
-    ui.c.push_clip(Rect::new(name_left, ly.y(PANEL_Y0), 20.0, ly.y(METER_Y1) - ly.y(PANEL_Y0)));
-    ui.c.text_vertical(Font::new(15), sx - 7.0, meter.bottom() - 1.0 - lead, name_c, &name);
-    ui.c.pop_clip();
 
     let enabled = track.is_none_or(|m| m.enabled);
-    ui.hit_in(clip, Rect::new(kx - 7.0, ly.y(LED_Y) - 7.0, 14.0, 14.0), Action::Mix(MHit::Led(n)), "Mute / solo");
-    led(ui, kx, ly.y(LED_Y), enabled);
+    let control_x = if show_effects { mx } else { kx };
+    ui.hit_in(clip, Rect::new(control_x - 7.0, ly.y(LED_Y) - 7.0, 14.0, 14.0), Action::Mix(MHit::Led(n)), "Mute / solo");
+    led(ui, control_x, ly.y(LED_Y), enabled);
     let pan = KnobId::MixPan(n);
-    ui.hit_in(clip, Rect::new(kx - 14.0, ly.y(PAN_Y) - 14.0, 28.0, 28.0), Action::Knob(pan), s.knob_text(pan));
-    mixer_knob(ui, kx, ly.y(PAN_Y), 10.5, 15.0, s.knob_at(pan, kx, ly.y(PAN_Y), 16.0), Some(true));
+    ui.hit_in(clip, Rect::new(control_x - 14.0, ly.y(PAN_Y) - 14.0, 28.0, 28.0), Action::Knob(pan), s.knob_text(pan));
+    mixer_knob(ui, control_x, ly.y(PAN_Y), 10.5, 15.0, s.knob_at(pan, control_x, ly.y(PAN_Y), 16.0), Some(true));
 
     // Reverse polarity (⇕) and swap left / right (⇔) buttons, lit when on, then the separation knob (§4).
     // They keep their size and spacing below the fader's top at any mixer height (FL's short mixer stacks them the
@@ -745,6 +764,31 @@ fn strip(ui: &mut Ui, s: &State, n: u16, left: f32, bottom: f32, _: &FrameInfo, 
         }
     }
     ui.c.pop_clip();
+}
+
+/// Loaded slots in mixer order, with their bypass state and the same menu as the selected track's panel.
+fn strip_effects(ui: &mut Ui, s: &State, track: u16, area: Rect, clip: Rect) {
+    if clip.intersect(&area).is_empty() {
+        return;
+    }
+    let Some(mixer) = mx::track(&s.session, track) else { return };
+    let effects: Vec<_> = (0..10).filter_map(|slot| Some((slot, mx::slot_name(&s.session, track, slot)?))).collect();
+    let height = (area.h / effects.len().max(1) as f32).min(16.0).floor();
+    let px = (height as u16).saturating_sub(2).clamp(8, 11);
+    let font = Font::new(px);
+    for (row, (slot, name)) in effects.into_iter().enumerate() {
+        let row = Rect::new(area.x, area.y + row as f32 * height, area.w, height - 1.0);
+        let enabled = mixer.slot_on[usize::from(slot)];
+        let hint = if enabled { name.clone() } else { format!("{name} (bypassed)") };
+        let hover = ui.hit_in(clip, row, Action::Mix(MHit::StripEffect(track, slot)), hint);
+        ui.c.fill_rrect(row, 3.0, if hover { ui.t.s(0x394249) } else { ui.t.s(0x292e31) });
+        ui.c.fill_circle(row.x + 5.0, row.cy(), 2.0, if enabled { ui.t.accent } else { ui.t.s(0x6b7175) });
+        let label = Rect::new(row.x + 10.0, row.y, row.w - 12.0, row.h);
+        ui.c.push_clip(label);
+        let color = if enabled { ui.t.tx(0xd5dce0) } else { ui.t.s(0x9ca4a8) };
+        ui.c.text(font, label.x, label.y + (label.h - px as f32) * 0.5, color, &name);
+        ui.c.pop_clip();
+    }
 }
 
 /// The current track's green ⬇ (centred on `ay`): where its cables leave.

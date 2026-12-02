@@ -102,6 +102,8 @@ pub enum MHit {
     SlotName(u8),
     SlotArrow(u8),
     SlotLed(u8),
+    /// A loaded effect in an Extra large insert strip, even if another track is selected.
+    StripEffect(u16, u8),
     /// The level scale column.
     Scale,
     /// The current track's equaliser graph: a press grabs the band nearest the cursor's frequency.
@@ -273,10 +275,11 @@ const LAYOUTS: [StripLayout; 8] = [
     StripLayout { name: "Wide 2", width: 54.0, meter: 20.0, mirror: false },
     StripLayout { name: "Wide 3", width: 64.0, meter: 24.0, mirror: false },
     StripLayout { name: "Wide alt", width: 64.0, meter: 24.0, mirror: true },
-    StripLayout { name: "Extra large", width: 80.0, meter: 32.0, mirror: false },
+    StripLayout { name: "Extra large", width: 126.0, meter: 22.0, mirror: false },
 ];
-/// Index of the default layout and the fixed master strip.
+/// Index of the default layout.
 pub const WIDE: u8 = 3;
+pub(crate) const EXTRA_LARGE: u8 = 7;
 const LAYOUT_KEY: &str = "mixer_strip_layout";
 
 pub(crate) fn strip_layout(index: u8) -> StripLayout {
@@ -321,6 +324,10 @@ pub struct MixerUi {
 impl MixerUi {
     pub fn strip_width(&self) -> f32 {
         strip_layout(self.layout).width
+    }
+
+    pub(crate) fn master_layout(&self) -> u8 {
+        if self.layout == EXTRA_LARGE { EXTRA_LARGE } else { WIDE }
     }
 }
 
@@ -568,7 +575,11 @@ pub fn hit(app: &mut App, h: MHit) -> Option<String> {
             s.mixer.extra = !s.mixer.extra;
             None
         }
-        MHit::SlotName(i) => {
+        MHit::SlotName(i) | MHit::StripEffect(_, i) => {
+            if let MHit::StripEffect(track, _) = h {
+                slot_name(&s.session, track, i)?;
+                select(s, track, ctrl);
+            }
             let t = s.selected_mixer;
             if slot_name(&s.session, t, i).is_some() {
                 if !crate::control_surface_ui::open(s, i) {
@@ -761,7 +772,13 @@ pub fn right(app: &mut App, h: MHit) -> bool {
             s.playlist.popup = Some(Popup { x: at.0, y: at.1, items, sub: None, scroll: [0; 2] });
         }
         // The slot's plugin menu, like a left click (spec: ui/plugin-menu.md §1).
-        MHit::SlotArrow(i) => {
+        MHit::SlotArrow(i) | MHit::StripEffect(_, i) => {
+            if let MHit::StripEffect(track, _) = h {
+                if slot_name(&s.session, track, i).is_none() {
+                    return false;
+                }
+                select(s, track, false);
+            }
             let t = s.selected_mixer;
             if slot_name(&s.session, t, i).is_some() {
                 app.state.playlist.popup = Some(slot_menu(app, i, at.0, at.1));
@@ -805,13 +822,17 @@ pub fn right(app: &mut App, h: MHit) -> bool {
 
 /// Middle click: rename a filled slot (§7).
 pub fn middle(app: &mut App, h: MHit) -> bool {
-    if let MHit::SlotName(i) = h {
-        let t = app.state.selected_mixer;
-        if slot_name(&app.state.session, t, i).is_some() {
-            let at = app.mouse;
-            crate::playlist::start_edit(&mut app.state, EditTarget::SlotName(t, i), at);
-            return true;
+    let (t, i) = match h {
+        MHit::SlotName(i) => (app.state.selected_mixer, i),
+        MHit::StripEffect(t, i) => (t, i),
+        _ => return false,
+    };
+    if slot_name(&app.state.session, t, i).is_some() {
+        if t != app.state.selected_mixer {
+            select(&mut app.state, t, false);
         }
+        crate::playlist::start_edit(&mut app.state, EditTarget::SlotName(t, i), app.mouse);
+        return true;
     }
     false
 }
@@ -2543,7 +2564,8 @@ mod tests {
             let right = hit(&a, Action::Mix(MHit::Strip(4)));
             let first = hit(&a, Action::Mix(MHit::Strip(1)));
             let fader = hit(&a, Action::Fader(1));
-            assert_eq!(master.w, 44.0);
+            let expected_master = if i == usize::from(EXTRA_LARGE) { layout.width } else { 44.0 };
+            assert_eq!(master.w, expected_master);
             assert_eq!((left.w, first.w, right.w), (layout.width, layout.width, layout.width));
             assert_eq!((left.x, first.x), (master.right(), left.right() + 9.0));
             assert_eq!(fader.cx() < first.cx(), layout.mirror);
@@ -2558,6 +2580,57 @@ mod tests {
         assert_eq!(MixerUi::default().layout, 5);
         assert_eq!(a.state.session.history.done, history);
         assert!(!a.unsaved());
+    }
+
+    #[test]
+    fn extra_large_effects_target_their_own_track_and_slot() {
+        use crate::app::{Action, Win};
+        use os_ui::{Canvas, Rect};
+
+        let mut a = app();
+        let ws = &mut a.state.wins[Win::Mixer.slot().unwrap()];
+        (ws.maxed, ws.rect) = (false, Rect::new(100.0, 100.0, 1100.0, Win::Mixer.min_size().1));
+        a.state.z = vec![Win::Mixer];
+        for t in [0, 1, 2] {
+            let m = track_mut(&mut a.state.session, t).unwrap();
+            for (slot, p) in m.slots.iter_mut().enumerate() {
+                *p = Some(os_model::SlotPlugin {
+                    id: os_model::Id::NONE,
+                    name: format!("Track {t} slot {slot}"),
+                    state: Vec::new(),
+                });
+            }
+            m.slot_on[9] = false;
+        }
+        select(&mut a.state, 1, false);
+        a.state.mixer.layout = EXTRA_LARGE;
+        let mut canvas = Canvas::new(1920, 1080, 1.0).unwrap();
+        a.paint(&mut canvas, None);
+
+        let get = |app: &App, action| app.hits.iter().rev().find(|hit| hit.action == action).unwrap().rect;
+        let row = |track, slot| Action::Mix(MHit::StripEffect(track, slot));
+        for t in [0, 1, 2] {
+            let strip = get(&a, Action::Mix(MHit::Strip(t)));
+            for i in 0..10 {
+                let r = get(&a, row(t, i));
+                assert_eq!(r.intersect(&strip), r);
+                assert!(r.h >= 10.0, "slot {i} must fit at the minimum mixer height");
+            }
+        }
+        let target = get(&a, row(2, 9));
+        assert!(a.hits.iter().any(|h| h.action == row(2, 9) && h.hint.ends_with("(bypassed)")));
+        a.mouse_move(target.cx(), target.cy());
+        a.mouse_down();
+        a.mouse_up();
+        assert_eq!(a.state.selected_mixer, 2);
+        assert_eq!(a.state.session.fx_requests, [FxReq::Toggle { track: 2, slot: 9 }]);
+
+        a.paint(&mut canvas, None);
+        let target = get(&a, row(0, 2));
+        a.mouse_move(target.cx(), target.cy());
+        a.mouse_down_right();
+        assert_eq!(a.state.selected_mixer, 0);
+        assert!(a.state.playlist.popup.as_ref().unwrap().items.iter().any(|item| item.cmd == Cmd::Mixer(MCmd::SlotDelete(2))));
     }
 
     fn app() -> App {
