@@ -191,7 +191,7 @@ jobs:
                 cp "target/$CARGO_BUILD_TARGET/release/lemonstudio" target/release/lemonstudio || return
                 cargo run --release --locked --target x86_64-apple-darwin -p bundle-app || return
                 lipo -info "target/bundled/Lemon Studio.app/Contents/MacOS/lemonstudio" || return
-                lipo -verify_arch arm64 "target/bundled/Lemon Studio.app/Contents/MacOS/lemonstudio" || return
+                test "$(lipo -archs "target/bundled/Lemon Studio.app/Contents/MacOS/lemonstudio")" = arm64 || return
                 codesign --verify --verbose "target/bundled/Lemon Studio.app"
               }
               if ! build_macos_preview > "$log" 2>&1; then
