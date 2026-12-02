@@ -2453,7 +2453,8 @@ impl Engine {
         }
         // With delay compensation as many frames as the head skipped follow the song's end (the file keeps its length).
         let flushed = self.pdc.flush.is_none_or(|f| f == 0);
-        !self.looping && !self.paused() && drained && self.tail_done && flushed && self.inst_live.is_empty() && !self.tap_clicks.sounding()
+        !self.looping && !self.paused() && drained && self.tail_done && flushed
+            && self.inst_live.is_empty() && !self.rack_live.active() && !self.tap_clicks.sounding()
     }
 
     /// Start playback in the tick that contains `frame` (at the project tempo; notes before that tick as `seek_tick`

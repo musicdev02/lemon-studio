@@ -661,7 +661,14 @@ impl LiveNotes {
             input: BTreeMap::new(),
             pending: Vec::new(),
             plain: Vec::new(),
-            arp: (misc.arp.direction != 0).then(|| (Arps::new(misc, ppq, gate), ArpState::default())),
+            arp: (misc.arp.direction != 0).then(|| {
+                let mut arp = Arps::new(misc, ppq, gate);
+                if misc.arp.direction == 5 {
+                    // Distinct live gestures get a different deterministic seed, even after all keys have gone up.
+                    arp.rng = crate::engine::Mt19937::new(crate::engine::Mt19937::SEED.wrapping_add(id));
+                }
+                (arp, ArpState::default())
+            }),
             ended: Vec::new(),
         });
         lane.input.insert(note.key, (id, now));
