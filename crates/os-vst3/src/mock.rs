@@ -54,6 +54,7 @@ pub struct Probe {
     pub aux_output: AtomicBool,
     pub aux_inputs: AtomicBool,
     pub refuse_offline: AtomicBool,
+    pub edit_during_restore: AtomicBool,
     /// The processor received these process modes and frame counts (zero for a parameter flush).
     pub process_modes: Mutex<Vec<(i32, i32)>>,
     /// Gain points the processor received (offset, value), in order.
@@ -582,6 +583,9 @@ impl IEditController for Controller {
             Some(g) => {
                 self.values.borrow_mut()[0] = g;
                 self.probe.log(format!("ctrl.set_component_state {g}"));
+                if self.probe.edit_during_restore.load(Ordering::Acquire) {
+                    self.user_edit(GAIN, 0.625);
+                }
                 kResultOk
             }
             None => kResultFalse,

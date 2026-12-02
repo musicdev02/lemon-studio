@@ -559,6 +559,35 @@ fn installed_eq_automation_remains_audible_across_process_modes() {
 }
 
 #[test]
+fn installed_eq_restore_supersedes_an_unsent_parameter_edit() {
+    let Some(path) = std::env::var_os("OS_VST3_PLUGIN") else { return };
+    let module = Module::load(Path::new(&path)).unwrap();
+    let Some(desc) = module.plugins().iter().find(|d| d.name.contains("Lemon Parametric EQ")) else { return };
+    let shared = module.clone().create(&desc.id).unwrap();
+    let mut plugin = shared.lock().unwrap();
+    let rate = 48000;
+    assert!(plugin.activate(rate));
+    let info = (0..plugin.param_count()).filter_map(|i| plugin.param_info(i))
+        .find(|p| p.name == "Main level").unwrap();
+    let render = |plugin: &mut dyn os_host::Plugin| {
+        let mut left: Vec<_> = (0..4096).map(|n| (n as f32 * 0.125).sin() * 0.2).collect();
+        let mut right = left.clone();
+        plugin.process_fx(rate, &mut left, &mut right);
+        peak(&left[3072..])
+    };
+    assert!(plugin.set_param(info.id, 0.25));
+    let quiet = render(&mut *plugin);
+    let saved = plugin.save_state().unwrap();
+
+    assert!(plugin.set_param(info.id, 0.95));
+    assert!(plugin.load_state(&saved));
+    let restored_param = plugin.param_value(info.id).unwrap();
+    let restored = render(&mut *plugin);
+    eprintln!("Lemon EQ quiet peak {quiet}, restored peak {restored}, parameter {restored_param}");
+    assert!((restored_param - 0.25).abs() < 0.002 && (restored - quiet).abs() < 0.001);
+}
+
+#[test]
 fn installed_eq_saves_a_queued_edit_without_advancing_automation() {
     use os_host::Plugin as _;
     let Some(path) = std::env::var_os("OS_VST3_PLUGIN") else { return };
@@ -791,6 +820,53 @@ mod separate {
         assert!(!p.load_state(&other.to_bytes()));
         assert!(p.load_state(&0.5f64.to_le_bytes()));
         assert_eq!(probe.controller().value(GAIN), 0.5);
+    }
+
+    #[test]
+    fn restored_state_clears_older_processor_values_but_keeps_future_automation() {
+        let probe = Arc::new(Probe::default());
+        let (_m, mut p) = instance(&probe);
+        assert!(p.activate(48000));
+        p.param_fx(0, 0, 0.875);
+        let (mut l, mut r) = ones(64);
+        p.process_fx(48000, &mut l, &mut r);
+        assert_eq!(l[0], 1.75);
+
+        p.param_fx(41, 0, 0.25);
+        assert!(p.load_state(&0.5f64.to_le_bytes()));
+        p.idle();
+        assert_eq!(p.param_value(GAIN), Some(0.5));
+        (l, r) = ones(64);
+        p.process_fx(48000, &mut l, &mut r);
+        assert_eq!((l[40], l[41], r[63]), (1.0, 0.5, 0.5));
+        p.idle();
+        assert_eq!(p.param_value(GAIN), Some(0.25));
+    }
+
+    #[test]
+    fn a_callback_generated_during_restore_can_update_the_processor() {
+        let probe = Arc::new(Probe::default());
+        let (_m, mut p) = instance(&probe);
+        assert!(p.activate(48000));
+        assert!(p.set_param(GAIN, 0.875));
+        probe.edit_during_restore.store(true, Ordering::Release);
+        assert!(p.load_state(&0.5f64.to_le_bytes()));
+        let (mut l, mut r) = ones(64);
+        p.process_fx(48000, &mut l, &mut r);
+        assert_eq!(l[0], 1.25);
+    }
+
+    #[test]
+    fn failed_state_restore_keeps_the_pending_parameter_edit() {
+        let probe = Arc::new(Probe::default());
+        let (_m, mut p) = instance(&probe);
+        assert!(p.activate(48000));
+        assert!(p.set_param(GAIN, 0.875));
+        assert!(!p.load_state(&[0, 1, 2]));
+        assert_eq!(p.param_value(GAIN), Some(0.875));
+        let (mut l, mut r) = ones(64);
+        p.process_fx(48000, &mut l, &mut r);
+        assert_eq!(l[0], 1.75);
     }
 
     #[test]

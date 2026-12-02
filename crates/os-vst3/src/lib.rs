@@ -1198,9 +1198,17 @@ impl Plugin {
         } else {
             preset::Preset { class_id: self.desc.id.clone(), component: data.to_vec(), controller: Vec::new() }
         };
+        // Pending host/editor edits precede this restore. Stage them separately so new callbacks during setState
+        // can still queue changes without holding the host lock across plugin code.
+        let before = self.shared.to_processor.lock().ok().map(|mut q| std::mem::take(&mut *q));
         unsafe {
             let s = Stream::create(p.component.clone());
             if self.component.set_state(s.shared()) != kResultOk {
+                if let (Some(mut before), Ok(mut now)) = (before, self.shared.to_processor.lock()) {
+                    before.retain(|&(id, _)| !now.iter().any(|&(new, _)| new == id));
+                    before.append(&mut now);
+                    *now = before;
+                }
                 return false;
             }
             if let (Some(c), true) = (&self.controller, self.separate) {
@@ -1212,6 +1220,11 @@ impl Plugin {
                 }
             }
         }
+        // Reports from blocks before the restore must not overwrite the restored controller. Keep the timeline
+        // automation still waiting for its audio block.
+        self.from_processor.clear();
+        self.pending_since = None;
+        self.shared.attention.raise();
         true
     }
 
