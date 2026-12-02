@@ -1426,7 +1426,8 @@ impl Plugin {
             if self.capture {
                 let room = MAX_NOTES_OUT.saturating_sub(self.notes_out.len());
                 let notes = &mut self.notes_out;
-                self.events_out.get().drain(|events| notes.extend(notes_of(events).take(room)));
+                let block_offset = u32::try_from(at).unwrap_or(u32::MAX);
+                self.events_out.get().drain(|events| notes.extend(notes_of(events, block_offset).take(room)));
             }
             if self.outs.first() == Some(&1) {
                 right.copy_from_slice(left);
@@ -1536,9 +1537,9 @@ impl NoteIds {
 const MAX_NOTES_OUT: usize = 4096;
 
 /// The notes among a processor's output events: note ons (a velocity of 0 is a note off) and offs.
-fn notes_of(events: &[Event]) -> impl Iterator<Item = os_host::NoteOut> + '_ {
-    events.iter().filter_map(|e| {
-        let offset = e.sample_offset.max(0) as u32;
+fn notes_of(events: &[Event], block_offset: u32) -> impl Iterator<Item = os_host::NoteOut> + '_ {
+    events.iter().filter_map(move |e| {
+        let offset = block_offset.saturating_add(e.sample_offset.max(0) as u32);
         // SAFETY: the union member read is the one the event's type names.
         let (on, key, channel, velocity, voice) = match e.type_ {
             NOTE_ON_EVENT => {
@@ -1935,7 +1936,7 @@ impl Plugin {
             let n = (left.len() - at).min(max);
             self.set_context(song.map(|s| s.advanced(at as u64, rate)));
             let (l, r) = (&mut left[at..at + n], &mut right[at..at + n]);
-            if self.process_chunk(l, r, None, &[], 0) {
+            if self.process_chunk(l, r, None, &[], at) {
                 self.take_extra(extra, left.len(), at, n);
             } else {
                 l.fill(0.0);

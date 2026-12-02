@@ -1301,13 +1301,13 @@ impl Plugin {
                 }
             }
         }
-        self.take_note_ends(before);
+        self.take_note_ends(before, 0);
         self.order.clear();
     }
 
     /// Moves the voice ends the plugin reported since `param_out` held `from` events into the voice list, keeping the
     /// parameter events for the app (spec: audio/voices.md §2.4).
-    fn take_note_ends(&mut self, from: usize) {
+    fn take_note_ends(&mut self, from: usize, block_offset: u32) {
         let mut w = from;
         for r in from..self.param_out.len() {
             match self.param_out[r] {
@@ -1328,8 +1328,9 @@ impl Plugin {
                         c.1 = Some(bits);
                     }
                 }
-                OutEv::Note(note) => {
+                OutEv::Note(mut note) => {
                     if self.capture && self.notes_out.len() < MAX_OUT {
+                        note.offset = note.offset.saturating_add(block_offset);
                         self.notes_out.push(note);
                     }
                 }
@@ -2082,7 +2083,7 @@ impl Plugin {
             let loud = extra || left.iter().chain(right.iter()).any(|v| v.abs() > QUIET);
             self.sounding = status == CLAP_PROCESS_CONTINUE || status == CLAP_PROCESS_TAIL
                 || (status == CLAP_PROCESS_CONTINUE_IF_NOT_QUIET && loud);
-            self.take_note_ends(before);
+            self.take_note_ends(before, u32::try_from(at).unwrap_or(u32::MAX));
         } else {
             // A failed process call has no usable output. Leave the events from earlier, successful chunks alone.
             self.param_out.truncate(before);
@@ -2558,7 +2559,7 @@ impl Plugin {
             let n = (left.len() - at).min(max);
             self.chunk_song = song.map(|s| s.advanced(at as u64, rate));
             let (l, r) = (&mut left[at..at + n], &mut right[at..at + n]);
-            if self.process_chunk_in(l, r, None, &[], 0) {
+            if self.process_chunk_in(l, r, None, &[], at) {
                 self.take_extra(extra, left.len(), at, n);
             } else {
                 l.fill(0.0);
@@ -3226,7 +3227,7 @@ mod tests {
         assert_eq!((p.mods[0].note_id, p.mods[0].header.time, p.mods[0].amount), (id, 0, 0.0));
         // The voice ends: nothing more to resend.
         p.param_out.push(OutEv::NoteEnd(61, id));
-        p.take_note_ends(0);
+        p.take_note_ends(0, 0);
         p.channel_levels(os_engine::ChannelLevels { mod_x: 0.5, ..Default::default() });
         assert!(p.mod_resend.is_empty());
     }
@@ -3278,16 +3279,39 @@ mod tests {
         p.param_out.push(OutEv::Bend(1, 8192));
         p.param_out.push(OutEv::Bend(2, 16383));
         p.param_out.push(OutEv::Fine(2, 127));
-        p.take_note_ends(0);
+        p.take_note_ends(0, 0);
         assert_eq!(p.control_fx(1), Some((8192.0 / 16383.0) as f32));
         assert_eq!(p.control_fx(2), Some(1.0));
         assert_eq!(p.control_fx(0), None);
         assert_eq!(p.param_out.len(), 1, "only the parameter event is kept");
         // A new bend drops the old fine bits.
         p.param_out.push(OutEv::Bend(2, 0));
-        p.take_note_ends(0);
+        p.take_note_ends(0, 0);
         assert_eq!(p.control_fx(2), Some(0.0));
         assert_eq!(control_value(4096, Some(64)), ((4096.0 * 128.0 + 64.0) / 2097151.0) as f32);
+    }
+
+    #[test]
+    fn installed_generated_notes_keep_offsets_across_native_chunks() {
+        use os_host::Library as _;
+        let Some(path) = std::env::var_os("OS_HOST_NOTE_OFFSET_FIXTURE") else { return };
+        let module = Library::load(Path::new(&path)).unwrap();
+        let plugin = module.clone().create(&module.plugins()[0].id).unwrap();
+        let mut plugin = plugin.lock().unwrap();
+        assert!(plugin.activate(48000) && plugin.capture_note_output(true));
+        let levels = os_engine::NoteLevels { channel: 2, ..Default::default() };
+        plugin.scheduled_note_start(3, 62, 0.75, 0.0, levels, 11);
+        plugin.scheduled_note_start(MAX_FRAMES + 7, 60, 0.75, 0.0, levels, 12);
+        plugin.scheduled_note_off(MAX_FRAMES + 13, 60, Some(64), 12);
+        let frames = MAX_FRAMES as usize + 32;
+        let (mut left, mut right) = (vec![0.0; frames], vec![0.0; frames]);
+        plugin.process(48000, &mut left, &mut right);
+        let mut notes = Vec::new();
+        assert!(plugin.drain_note_output(&mut notes));
+        let offsets: Vec<_> = notes.iter().map(|n| (n.offset, n.key, n.channel, n.on)).collect();
+        eprintln!("native MIDI Inverter offsets {offsets:?}");
+        assert_eq!(offsets, [(3, 65, 13, true), (MAX_FRAMES + 7, 67, 13, true), (MAX_FRAMES + 13, 67, 13, false)]);
+        assert!(notes[1].voice.is_some() && notes[2].releases(&notes[1]));
     }
 
     /// The notes a plugin puts out (CLAP note events or MIDI) are kept while capturing, with their frames, and dropped
@@ -3316,14 +3340,14 @@ mod tests {
             for h in [&on.header, &mon.header, &moff.header, &off.header] {
                 assert!(unsafe { push_out(&outs, h) });
             }
-            p.take_note_ends(0);
+            p.take_note_ends(0, 16);
         };
         push(&mut p);
         assert!(p.take_notes_out().is_empty() && p.param_out.is_empty(), "not capturing");
         p.capture_notes(true);
         push(&mut p);
         let got: Vec<_> = p.take_notes_out().iter().map(|n| (n.offset, n.key, n.channel, n.on, n.velocity)).collect();
-        assert_eq!(got, [(3, 60, 2, true, 0.5), (4, 64, 1, true, 1.0), (7, 64, 1, false, 0.0), (9, 60, 2, false, 0.0)]);
+        assert_eq!(got, [(19, 60, 2, true, 0.5), (20, 64, 1, true, 1.0), (23, 64, 1, false, 0.0), (25, 60, 2, false, 0.0)]);
         assert!(p.param_out.is_empty() && p.take_param_events().is_empty());
         p.capture_notes(false);
         push(&mut p);

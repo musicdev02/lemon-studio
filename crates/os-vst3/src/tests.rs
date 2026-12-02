@@ -1664,6 +1664,28 @@ fn notes_go_on_their_midi_channel() {
     }
 }
 
+#[test]
+fn installed_generated_notes_keep_offsets_across_native_chunks() {
+    let Some(path) = std::env::var_os("OS_HOST_NOTE_OFFSET_FIXTURE") else { return };
+    let module = Module::load(Path::new(&path)).unwrap();
+    let plugin = module.clone().create(&module.plugins()[0].id).unwrap();
+    let mut plugin = plugin.lock().unwrap();
+    assert!(plugin.activate(48000) && plugin.capture_note_output(true));
+    let levels = os_engine::NoteLevels { channel: 2, ..Default::default() };
+    plugin.scheduled_note_start(3, 62, 0.75, 0.0, levels, 11);
+    plugin.scheduled_note_start(MAX_FRAMES + 7, 60, 0.75, 0.0, levels, 12);
+    plugin.scheduled_note_off(MAX_FRAMES + 13, 60, Some(64), 12);
+    let frames = MAX_FRAMES as usize + 32;
+    let (mut left, mut right) = (vec![0.0; frames], vec![0.0; frames]);
+    plugin.process(48000, &mut left, &mut right);
+    let mut notes = Vec::new();
+    assert!(plugin.drain_note_output(&mut notes));
+    let offsets: Vec<_> = notes.iter().map(|n| (n.offset, n.key, n.channel, n.on)).collect();
+    eprintln!("native MIDI Inverter offsets {offsets:?}");
+    assert_eq!(offsets, [(3, 65, 13, true), (MAX_FRAMES + 7, 67, 13, true), (MAX_FRAMES + 13, 67, 13, false)]);
+    assert!(notes[1].voice.is_some() && notes[2].releases(&notes[1]));
+}
+
 /// The notes among a processor's output events: ons, offs and a note on of velocity 0 as an off; other events are
 /// passed over (Burn MIDI to, spec: ui/channel-rack.md §18).
 #[test]
@@ -1688,7 +1710,7 @@ fn notes_among_output_events() {
     for e in [on(2, 60, 0.5), other, on(6, 64, 0.0), off] {
         list.get().push(e);
     }
-    let got: Vec<_> = notes_of(&list.get().take()).map(|n| (n.offset, n.key, n.channel, n.on, n.velocity)).collect();
-    assert_eq!(got, [(2, 60, 3, true, 0.5), (6, 64, 3, false, 0.0), (9, 60, 3, false, 0.0)]);
+    let got: Vec<_> = notes_of(&list.get().take(), 16).map(|n| (n.offset, n.key, n.channel, n.on, n.velocity)).collect();
+    assert_eq!(got, [(18, 60, 3, true, 0.5), (22, 64, 3, false, 0.0), (25, 60, 3, false, 0.0)]);
     assert!(list.get().take().is_empty());
 }
