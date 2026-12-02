@@ -123,8 +123,10 @@ pub struct Shared {
     loop_range: AtomicU64,
     /// A selection revision in the high word and its audible wraps in the low word.
     loop_traversal: AtomicU64,
-    /// A quantized song jump for the playing song: unit << 32 | target in ticks (0 = none; `jump_on`).
-    jump: AtomicU64,
+    /// The most recent quantized jump requested by the UI (`queue_jump`).
+    jump_id: AtomicU64,
+    audible_jumps: Mutex<Vec<AudibleJump>>,
+    has_audible_jumps: AtomicBool,
     /// Paused by a Marker pause: its tick + 1 (0 = not); after Resume, the same for the app to take as the playback's
     /// start (spec: audio/transport.md "Time markers in SONG mode").
     marker_hold: AtomicU64,
@@ -535,6 +537,12 @@ impl InputRecordingClock {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AudibleJump {
+    pub jump: os_engine::SongJump,
+    pub looping: Option<LoopTraversal>,
+}
+
 impl Shared {
     fn add_loop_wraps(&self, published: u64, wraps: u32) {
         let revision = published >> 32;
@@ -610,6 +618,8 @@ enum Cmd {
     Resume,
     /// The newest edited project is in `Transport::latest` (older ones are skipped).
     Update,
+    /// Arm a jump after preceding project updates have been installed.
+    SongJump { generation: u64, id: u64, unit: u32, to: u32, report: bool },
     /// Levels changed, and nothing else (`Transport::update`), tagged with the `Update` revision diffed against.
     LiveEdits(u64, Vec<os_engine::LiveEdit>),
     Preview(Box<Project>),
@@ -763,7 +773,11 @@ impl Transport {
         let (tx, rx) = mpsc::channel();
         let latest = Arc::new(Mutex::new(None));
         let instruments: Instruments = Arc::new(Mutex::new(Hosts::default()));
-        let shared = Arc::new(Shared { sounding: Mutex::new(Vec::with_capacity(256)), ..Shared::default() });
+        let shared = Arc::new(Shared {
+            sounding: Mutex::new(Vec::with_capacity(256)),
+            audible_jumps: Mutex::new(Vec::with_capacity(8)),
+            ..Shared::default()
+        });
         let s = shared.clone();
         let thread = std::thread::Builder::new()
             .name("openstudio-audio".into())
@@ -919,7 +933,6 @@ impl Transport {
         }
         let generation = self.shared.generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.shared.marker_hold.store(0, Ordering::Relaxed);
-        self.shared.jump.store(0, Ordering::Relaxed);
         self.shared.song.store(matches!(mode, PlayMode::Song), Ordering::Relaxed);
         self.shared.pattern.store(if let PlayMode::Pattern(n) = mode { n } else { 0 }, Ordering::Relaxed);
         self.shared.rewind(start_tick);
@@ -969,7 +982,35 @@ impl Transport {
     /// The playing song jumps to tick `to` when it reaches the next multiple of `unit` ticks (the playlist's Quantize
     /// song jumps); a later call replaces one still waiting.
     pub fn jump_on(&self, unit: u32, to: u32) {
-        self.shared.jump.store(u64::from(unit.max(1)) << 32 | u64::from(to), Ordering::Relaxed);
+        self.queue_jump(unit, to, self.next_jump_id(), false);
+    }
+
+    pub(crate) fn next_jump_id(&self) -> u64 {
+        self.shared.jump_id.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    fn queue_jump(&self, unit: u32, to: u32, id: u64, report: bool) {
+        let generation = self.shared.generation.load(Ordering::Acquire);
+        let _ = self.tx.send(Cmd::SongJump { generation, id, unit, to, report });
+    }
+
+    pub(crate) fn jump_on_project(&self, project: &Project, unit: u32, to: u32, id: u64) {
+        self.update(project);
+        self.queue_jump(unit, to, id, true);
+    }
+
+    pub(crate) fn take_audible_jumps(&self) -> Vec<AudibleJump> {
+        if !self.shared.has_audible_jumps.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        self.shared.audible_jumps.lock().map_or_else(|_| Vec::new(), |mut jumps| {
+            self.shared.has_audible_jumps.store(false, Ordering::Release);
+            jumps.drain(..).collect()
+        })
+    }
+
+    pub(crate) fn audible_tick(&self) -> u32 {
+        f64::from_bits(self.shared.tick.load(Ordering::Acquire)).max(0.0) as u32
     }
 
     /// Replace the playing project, continuing from the current position.
@@ -1173,7 +1214,6 @@ impl Transport {
         self.forget_sent();
         self.shared.generation.fetch_add(1, Ordering::AcqRel);
         self.shared.marker_hold.store(0, Ordering::Relaxed);
-        self.shared.jump.store(0, Ordering::Relaxed);
         self.shared.marker_resumed.store(0, Ordering::Relaxed);
         self.shared.state.store(STOPPED, Ordering::Release);
         self.shared.rewind(0.0);
@@ -1419,6 +1459,12 @@ pub struct Drops {
     pub heard: u64,
 }
 
+#[derive(Clone, Copy, Default)]
+struct QueuedJump {
+    sample: u64,
+    jump: os_engine::SongJump,
+}
+
 /// Whole ticks handed from a stream's feeder thread to its device callback: one writer, one reader, no locks. With
 /// each tick the feeder records where it starts in the queue, its tick and the engine's frame there, so the callback
 /// can publish the position of what is being heard.
@@ -1433,6 +1479,7 @@ struct Queue {
     /// Per tick: first sample, length in samples, tick (f64 bits), engine frame, and 1 for a held tick (paused: the
     /// position does not move through it).
     ticks: Box<[[AtomicU64; 6]]>,
+    jumps: crate::capture::Ring<QueuedJump>,
     ticks_written: AtomicU64,
     /// The tick record the reader is in.
     ticks_read: AtomicU64,
@@ -1458,6 +1505,7 @@ impl Queue {
             written: AtomicU64::new(0),
             read: AtomicU64::new(0),
             ticks: (0..QUEUE_TICKS).map(|_| Default::default()).collect(),
+            jumps: crate::capture::Ring::new(QUEUE_TICKS),
             ticks_written: AtomicU64::new(0),
             ticks_read: AtomicU64::new(0),
             ended: AtomicBool::new(false),
@@ -1495,8 +1543,16 @@ impl Queue {
     }
 
     /// Feeder: appends one tick (call `has_room` first).
+    #[cfg(test)]
     fn push(&self, s: &[f32], tick: f64, frame: u64, held: bool, tick_frames: u64) {
+        self.push_with_jumps(s, tick, frame, held, tick_frames, &[]);
+    }
+
+    fn push_with_jumps(&self, s: &[f32], tick: f64, frame: u64, held: bool, tick_frames: u64, jumps: &[os_engine::OutputJump]) {
         let w = self.written.load(Ordering::Relaxed);
+        if !jumps.is_empty() {
+            self.jumps.push_with(jumps.len(), |i| QueuedJump { sample: w + jumps[i].offset * self.w as u64, jump: jumps[i].jump });
+        }
         for (i, &v) in s.iter().enumerate() {
             self.samples[(w as usize + i) % QUEUE_SAMPLES].store(v.to_bits(), Ordering::Relaxed);
         }
@@ -1641,24 +1697,20 @@ impl Feeder {
         if self.ctl.report.load(Ordering::Relaxed) {
             let r = self.shared.loop_range.load(Ordering::Relaxed);
             e.set_loop_range((r != 0).then(|| (r >> 32, r & 0xffff_ffff)));
-            match self.shared.jump.swap(0, Ordering::Relaxed) {
-                0 => {}
-                j => e.jump_on(j >> 32, j & 0xffff_ffff),
-            }
         }
         let mut frames = 0u64;
         let mut peak = 0.0f32;
         while queued(&self.queue) < want && self.queue.has_room() {
-            match e.next_tick() {
+            match e.next_tick_with_jumps() {
                 None => {
                     self.queue.ended.store(true, Ordering::Release);
                     break;
                 }
-                Some((s, tick, frame, held, tick_frames)) => {
+                Some((s, tick, frame, held, tick_frames, jumps)) => {
                     frames += s.len() as u64 / w;
                     peak = s.iter().fold(peak, |m, x| m.max(x.abs()));
                     let at = self.queue.written.load(Ordering::Relaxed) / w;
-                    self.queue.push(s, tick, frame, held, tick_frames);
+                    self.queue.push_with_jumps(s, tick, frame, held, tick_frames, jumps);
                     if let Some(generation) = generation.filter(|_| self.ctl.report.load(Ordering::Relaxed)) {
                         self.shared.surfaces.capture(e, generation, self.queue.id, at);
                     }
@@ -2373,6 +2425,20 @@ impl Audio {
                     }
                     self.live_project = Some(project);
                     self.rebuild();
+                }
+            }
+            Cmd::SongJump { generation, id, unit, to, report } => {
+                if generation == self.shared.generation.load(Ordering::Acquire)
+                    && id == self.shared.jump_id.load(Ordering::Acquire)
+                {
+                    // Any preceding project update is already in the engine.
+                    let stamp = if report { id } else { 0 };
+                    let arm = |e: &mut Engine| e.jump_on_tagged(u64::from(unit), u64::from(to), stamp);
+                    if let Some((e, _)) = self.parked.as_mut() {
+                        arm(e);
+                    } else if let Some(s) = &self.main {
+                        s.with(arm);
+                    }
                 }
             }
             Cmd::Pattern(n) => self.switch_pattern(n),
@@ -3201,6 +3267,7 @@ struct Renderer {
     other: Vec<f32>,
     /// The peak of the last block it handed the device: a gap after a silent one is not heard.
     peak: f32,
+    audible_jumps: Vec<AudibleJump>,
 }
 
 #[derive(Default)]
@@ -3233,7 +3300,7 @@ impl Renderer {
     fn new(queue: Arc<Queue>, ctl: Arc<Ctl>, shared: Arc<Shared>, rate: u32) -> Renderer {
         let step = (1.0 / (f64::from(rate.max(1)) * FADE_SECONDS)) as f32;
         let other = Vec::with_capacity(queue.w * 2 * 8192);
-        Renderer { queue, wake: None, inline: None, ctl, shared, epoch: 0, loop_cursor: LoopCursor::default(), gain: 1.0, step, tap: false, detach: Arc::new(AtomicBool::new(false)), asked: None, other, peak: 0.0 }
+        Renderer { queue, wake: None, inline: None, ctl, shared, epoch: 0, loop_cursor: LoopCursor::default(), gain: 1.0, step, tap: false, detach: Arc::new(AtomicBool::new(false)), asked: None, other, peak: 0.0, audible_jumps: Vec::with_capacity(8) }
     }
 
     /// Renders one block (see `render_block`) and copies it to the monitor tap, unless it played nothing.
@@ -3339,7 +3406,28 @@ impl Renderer {
         let stamp = if loop_range == 0 { 0 } else { self.shared.loop_traversal.load(Ordering::Acquire) };
         self.loop_cursor.watch(loop_range, stamp, self.epoch);
         let mut wraps = 0;
-        let mut visit = |tick, frame| wraps += u32::from(self.loop_cursor.visit(tick, frame));
+        let read_end = self.queue.read.load(Ordering::Relaxed);
+        let mut jumps_through = |frame: u64, wraps| {
+            let mut landed = None;
+            while let Some(mark) = self.queue.jumps.pop_if(|q| q.sample < read_end && q.sample <= frame * w as u64) {
+                if running && mark.sample >= read * w as u64 {
+                    let looping = (loop_range != 0).then_some(LoopTraversal {
+                        range: ((loop_range >> 32) as u32, loop_range as u32),
+                        revision: (stamp >> 32) as u32,
+                        wraps: (stamp as u32).wrapping_add(wraps),
+                    });
+                    self.audible_jumps.push(AudibleJump { jump: mark.jump, looping });
+                    landed = Some((mark.jump.to, mark.sample / w as u64));
+                }
+            }
+            landed
+        };
+        let mut visit = |tick, frame| {
+            if let Some(landed) = jumps_through(frame, wraps) {
+                self.loop_cursor.last = Some(landed);
+            }
+            wraps += u32::from(self.loop_cursor.visit(tick, frame));
+        };
         let heard = if running
             && let Ok(mut timing) = self.shared.input_recording.try_lock()
             && let Some(clock) = timing.as_mut()
@@ -3358,16 +3446,31 @@ impl Renderer {
         } else {
             self.queue.heard()
         };
-        if active {
-            if let Some((frame, tick)) = heard {
-                self.shared.position.store(frame, Ordering::Relaxed);
-                self.shared.tick.store(tick.to_bits(), Ordering::Relaxed);
-                if wraps != 0 && self.shared.loop_range.load(Ordering::Relaxed) == loop_range {
-                    self.shared.add_loop_wraps(stamp, wraps);
+        if let Some(landed) = jumps_through(read_end / w as u64, wraps) {
+            self.loop_cursor.last = Some(landed);
+        }
+        if wraps != 0 && self.shared.loop_range.load(Ordering::Relaxed) == loop_range {
+            self.shared.add_loop_wraps(stamp, wraps);
+        }
+        if active && let Some((frame, tick)) = heard {
+            let jumped = !self.audible_jumps.is_empty();
+            let mut events = jumped.then(|| self.shared.audible_jumps.try_lock().ok()).flatten();
+            // The UI must see the jump marker before it can observe the new playhead. If it is draining a prior
+            // event, publish these markers and the current position together on the next callback.
+            if !jumped || events.is_some() {
+                if let Some(events) = events.as_mut() {
+                    events.append(&mut self.audible_jumps);
+                    self.shared.has_audible_jumps.store(true, Ordering::Release);
                 }
+                self.shared.position.store(frame, Ordering::Relaxed);
+                self.shared.tick.store(tick.to_bits(), Ordering::Release);
                 if let Ok(mut p) = self.shared.pace.try_lock() {
                     let rate = self.shared.sample_rate.load(Ordering::Relaxed);
-                    *p = Some(Pace { stream: self.queue.id, from: from.unwrap_or((frame, tick)), to: (frame, tick), read: (read, read + (got / w) as u64), frames: (got / w) as u64, at: Instant::now(), rate, wrapped: wraps != 0 });
+                    *p = Some(Pace {
+                        stream: self.queue.id, from: from.unwrap_or((frame, tick)), to: (frame, tick),
+                        read: (read, read + (got / w) as u64), frames: (got / w) as u64,
+                        at: Instant::now(), rate, wrapped: wraps != 0 || jumped,
+                    });
                 }
             }
         }

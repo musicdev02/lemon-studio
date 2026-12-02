@@ -764,6 +764,112 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn quantized_back_jump_to_an_evicted_performance_pad() {
+        use crate::device::sim;
+        use std::time::{Duration, Instant};
+        struct Restore(Option<sim::Config>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                sim::set(self.0);
+            }
+        }
+        let _restore = Restore(sim::config());
+        const RATE: u32 = 48_000;
+        const START: u32 = 3072;
+        const TARGET: u32 = START + 144;
+        sim::set(Some(sim::Config { rate: RATE, block: 128 }));
+        let dir = std::env::temp_dir().join(format!("lemon-performance-quantized-repro-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = app();
+        let s = &mut app.state;
+        s.set_song_mode(true);
+        s.set_tempo(480.0);
+        s.session.project.get_mut().auto_crossfades = Some(false);
+        arr_mut(&mut s.session).clips.clear();
+        let clips_to_add = [
+            (0, 0, 0.34f32), (0, TARGET - 24, 0.04), (1, START + 11 * 96, 0.06), (0, START + 10 * 96 + 12, 0.05),
+        ];
+        for (i, (track, at, level)) in clips_to_add.into_iter().enumerate() {
+            let path = dir.join(format!("Clip {i}.wav"));
+            let mut file = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+            os_engine::wav::write_f32_stereo(&mut file, RATE, &vec![level; RATE as usize * 2]).unwrap();
+            std::io::Write::flush(&mut file).unwrap();
+            let i = crate::playlist::add_audio_clip(s, &path.to_string_lossy(), track, at).unwrap();
+            let clip = &mut arr_mut(&mut s.session).clips[i];
+            clip.length = 96;
+            clip.window = Some((0.0, 125.0));
+        }
+        crate::control_ui::settle_ids(s);
+        let before = clips(&s.session).to_vec();
+        s.session.song_pos = START;
+        s.session.rec.armed = true;
+        trigger(s, 0, None, true, false).unwrap();
+        app.start_playback();
+
+        let step = |app: &mut App| {
+            app.record_tick();
+            crate::rack::sync_playback(&mut app.state.session);
+            std::thread::sleep(Duration::from_millis(2));
+            app.state.session.transport.tick()
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut now = 0.0;
+        while now < f64::from(START + 9 * 96 + 10) && Instant::now() < deadline {
+            now = step(&mut app);
+        }
+        assert!(app.state.session.perform.live[&0].start() > TARGET, "the target was evicted by the live Performance timer");
+        app.record_tick();
+        let generation = app.state.session.transport.generation_for_tests();
+        let history = app.state.session.history.done();
+        crate::playlist::run(&mut app, crate::playlist::Cmd::JumpQuantize(1));
+        app.set_song_pos(TARGET, true);
+        assert_eq!(app.state.session.transport.generation_for_tests(), generation);
+        let mut landed = None;
+        while Instant::now() < deadline {
+            // The renderer runs on its own while the App has not observed the intervening audio.
+            std::thread::sleep(Duration::from_millis(2));
+            let observation = app.state.session.transport.tick();
+            if observation < now && landed.is_none() {
+                assert!((f64::from(TARGET)..f64::from(TARGET + 12)).contains(&observation), "destination cursor {observation}");
+                landed = Some(observation);
+            }
+            if landed.is_some() && observation >= f64::from(TARGET + 40) {
+                break;
+            }
+            now = observation;
+        }
+        assert!(landed.is_some(), "quantized jump must reach the destination");
+        let mut audio = [0.0; 128];
+        assert!(app.state.session.transport.tap(&mut audio) >= audio.len() as u64);
+        let last = audio.iter().copied().sum::<f32>() / audio.len() as f32;
+        app.record_tick();
+        app.act(crate::app::Action::Stop);
+        app.record_tick();
+        assert_eq!(app.state.session.history.done(), history + 1);
+        let after = clips(&app.state.session).to_vec();
+        let recorded_end = after.iter().filter(|c| c.track == 0 && c.position >= START && c.source == before[0].source)
+            .map(Clip::end).max();
+        let expected_end = START + 10 * 96;
+        println!("audible landing {landed:?}, destination sample mean {last:.6}, capture ended at {recorded_end:?}, expected transition tick {expected_end}");
+        assert!((last - 0.34).abs() < 0.002, "the restored Performance pad should be audible");
+        assert_eq!(recorded_end, Some(expected_end));
+        let origin_span = START + 8 * 96;
+        let recorded_origin_ticks: u32 = after.iter().filter(|c| c.track == 0 && c.source == before[0].source)
+            .map(|c| c.end().min(expected_end).saturating_sub(c.position.max(origin_span))).sum();
+        assert_eq!(recorded_origin_ticks, expected_end - origin_span);
+        for clip in &before[2..] {
+            assert!(after.iter().any(|c| c.id.0 == clip.id.0 && c == clip), "ordinary clips outside the performed span stay in place");
+        }
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(crate::record::RECORDED));
+        assert_eq!(clips(&app.state.session), before);
+        assert!(clips(&app.state.session).iter().zip(&before).all(|(a, b)| a.id.0 == b.id.0));
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(crate::record::RECORDED));
+        assert_eq!(clips(&app.state.session), after);
+        assert!(clips(&app.state.session).iter().zip(&after).all(|(a, b)| a.id.0 == b.id.0));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// §3: the Performance mode MIDI channel's notes trigger slots; their release ends Hold & stop.
     #[test]
     fn midi_notes_trigger_slots() {
@@ -792,7 +898,7 @@ mod tests {
         assert_eq!(app.state.session.perform.origin, (0, 1), "the last column is the furthest");
         assert_eq!(app.state.session.perform.live[&0].column, 1);
         app.midi_notes(vec![note(124, true), note(121, true), note(120, true), note(120, true), note(122, true)]);
-        assert_eq!(app.state.session.perform, Perform { origin: (0, 0), paging: true, ..app.state.session.perform.clone() });
+        assert_eq!((app.state.session.perform.origin, app.state.session.perform.paging), ((0, 0), true));
         app.midi_notes(vec![note(121, true)]);
         assert_eq!(app.state.session.perform.origin, (10, 0), "a page down");
         app.state.session.perform = Perform::default();
@@ -1188,7 +1294,8 @@ mod tests {
         assert!(app.typing_held.is_empty());
         // Hold & stop: the key's release stops it; the grid scrolled one column right, 1 is column 2.
         arr_mut(&mut app.state.session).tracks[0].perf.press = 1;
-        app.state.session.perform = Perform { origin: (0, 1), ..Perform::default() };
+        app.state.session.perform = Perform::default();
+        app.state.session.perform.origin = (0, 1);
         assert!(app.typing_key(Digit1, true, false, false));
         assert_eq!(app.state.session.perform.live[&0].column, 1);
         app.typing_release_all();

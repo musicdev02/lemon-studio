@@ -57,6 +57,21 @@ impl<T: Copy + Default> Ring<T> {
         n
     }
 
+    /// Reads the next item when it is ready. Consumer only.
+    pub(crate) fn pop_if(&self, ready: impl FnOnce(T) -> bool) -> Option<T> {
+        let tail = self.tail.load(Ordering::Relaxed);
+        if tail == self.head.load(Ordering::Acquire) {
+            return None;
+        }
+        // Safety: the producer published this slot and cannot reuse it before the tail moves.
+        let item = unsafe { *self.buf[tail % self.buf.len()].get() };
+        if !ready(item) {
+            return None;
+        }
+        self.tail.store(tail + 1, Ordering::Release);
+        Some(item)
+    }
+
     /// Appends every item waiting to `out`. Consumer only.
     pub(crate) fn pop_into(&self, out: &mut Vec<T>) {
         let tail = self.tail.load(Ordering::Relaxed);

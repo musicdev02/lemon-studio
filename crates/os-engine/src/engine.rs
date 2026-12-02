@@ -1234,6 +1234,21 @@ impl MixTrack {
     }
 }
 
+/// A requested song jump as it enters the output stream.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SongJump {
+    pub id: u64,
+    pub from: u64,
+    pub to: u64,
+}
+
+/// The frame of a song jump within the returned audio block.
+#[derive(Debug, Clone, Copy)]
+pub struct OutputJump {
+    pub offset: u64,
+    pub jump: SongJump,
+}
+
 /// Things the engine skipped, so callers can report them.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct EngineReport {
@@ -1323,7 +1338,7 @@ pub struct Engine {
     /// The next tick was arrived at by a start or a jump: markers on it do not act.
     landed: bool,
     /// A quantized song jump (`jump_on`): (unit, target) in ticks.
-    quantized_jump: Option<(u64, u64)>,
+    quantized_jump: Option<(u64, u64, u64)>,
     /// A Start recording marker was passed: the song runs on past its end.
     punched: bool,
     /// The Marker pause the channels are fading out toward, and the one playback holds on until it is taken
@@ -1355,6 +1370,7 @@ pub struct Engine {
     out_frame: u64,
     out_held: bool,
     out_len: u64,
+    out_jumps: Vec<OutputJump>,
     /// Playing on a device (`set_device`): `out` holds its output pairs instead of the master.
     io: Option<DeviceIo>,
     /// Scheduled ends on instrument channels, including audio clips choked at their end.
@@ -1959,6 +1975,7 @@ impl Engine {
             out_frame: 0,
             out_held: false,
             out_len: 1,
+            out_jumps: Vec::new(),
             io: None,
             inst_offs: Vec::with_capacity(64),
             inst_shapes: Vec::new(),
@@ -2360,7 +2377,11 @@ impl Engine {
     /// that is a multiple of `unit` (this one if it is), then jumps to `to`, the way a marker jump lands. A later call
     /// replaces one still waiting.
     pub fn jump_on(&mut self, unit: u64, to: u64) {
-        self.quantized_jump = Some((unit.max(1), to));
+        self.jump_on_tagged(unit, to, 0);
+    }
+
+    pub fn jump_on_tagged(&mut self, unit: u64, to: u64, id: u64) {
+        self.quantized_jump = Some((unit.max(1), to, id));
     }
 
     /// "Play truncated notes on transport" (Settings > Audio > Mixer; spec: ui/settings-choices.md "Transport: Play
@@ -3017,6 +3038,7 @@ impl Engine {
             self.out_frame = old.out_frame;
             self.out_held = old.out_held;
             self.out_len = old.out_len;
+            self.out_jumps = std::mem::take(&mut old.out_jumps);
             // Delay compensation goes on: no new head is skipped; the delays are read again on the first tick.
             self.pdc.take_over(&mut old.pdc);
         } else {
@@ -3573,6 +3595,11 @@ impl Engine {
     /// compensation the samples are those heard now and the position where the song was when they were made (a tick's
     /// worth of samples can then span two ticks of the song).
     pub fn next_tick(&mut self) -> Option<(&[f32], f64, u64, bool, u64)> {
+        self.next_tick_with_jumps().map(|(audio, tick, frame, held, length, _)| (audio, tick, frame, held, length))
+    }
+
+    /// The audio and any tagged changes of position that become audible within it.
+    pub fn next_tick_with_jumps(&mut self) -> Option<(&[f32], f64, u64, bool, u64, &[OutputJump])> {
         self.exporting = false;
         // A tick wholly inside the head of the stream that delay compensation skips hands out nothing: on to the next.
         while self.out_pos >= self.out.len() {
@@ -3587,7 +3614,7 @@ impl Engine {
             true => (self.out_tick, self.out_frame),
             false => (self.out_tick + (from / w) as f64 / self.out_len as f64, self.out_frame + (from / w) as u64),
         };
-        Some((&self.out[from..], tick, frame, self.out_held, self.out_len))
+        Some((&self.out[from..], tick, frame, self.out_held, self.out_len, &self.out_jumps))
     }
 
     /// Takes a project edit in place (see [`LiveEdit`]), as a new engine for the edited project would have it.
@@ -3794,9 +3821,11 @@ impl Engine {
             self.jump_to(self.spans[0].0, true);
         }
         // A quantized song jump waits for a tick on its unit; markers on the tick it lands on do not act.
-        if let Some((unit, to)) = self.quantized_jump {
+        let mut jump = None;
+        if let Some((unit, to, id)) = self.quantized_jump {
             if self.tick % unit == 0 && !self.landed {
                 self.quantized_jump = None;
+                jump = (id != 0).then_some(SongJump { id, from: self.tick, to });
                 self.jump_to(to, false);
                 self.landed = true;
             }
@@ -3958,7 +3987,7 @@ impl Engine {
             }
         }
         self.route_out();
-        self.hand_out(tick, start, false, was_done);
+        self.hand_out(tick, start, false, was_done, jump.map(|mut jump| { jump.to = tick; jump }));
         // The file keeps its length: as many frames as the head skipped follow the tick that ended the song.
         if self.tail_done && !was_done && self.pdc.lag > 0 {
             self.pdc.flush = Some(self.pdc.lag - self.pdc.head);
@@ -4013,7 +4042,7 @@ impl Engine {
             }
         }
         self.route_out();
-        self.hand_out(self.tick, self.frame, true, false);
+        self.hand_out(self.tick, self.frame, true, false, None);
     }
 
     /// A tick's worth of the hosted instruments and the mixer while paused (`pause`): the position, the sampler
@@ -4054,7 +4083,7 @@ impl Engine {
             }
         }
         self.route_out();
-        self.hand_out(self.tick, self.frame, true, false);
+        self.hand_out(self.tick, self.frame, true, false, None);
     }
 
     /// Releases what ends on `tick`: notes whose length is over and audio clips whose end has come; with `song_end`

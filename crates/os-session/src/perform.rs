@@ -42,6 +42,15 @@ pub struct Perform {
     pub vel: Option<u8>,
     /// Material heard during this recording, including pads released before transport Stop.
     pub capture: Option<Capture>,
+    queued_jump: Option<QueuedSeek>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct QueuedSeek {
+    /// A superseded request may already be in an output block; its marker still closes the recorded span.
+    first: u64,
+    id: u64,
+    to: u32,
 }
 
 impl Perform {
@@ -144,16 +153,23 @@ impl Live {
         self.plan.next = Some(next);
     }
 
-    fn seek_back(&mut self, s: &Session, to: u32) {
-        if !self.passes.first().is_some_and(|first| to < first.position && self.plan.origin.at < first.position) {
+    fn needs_window(&self, to: u32) -> bool {
+        self.passes.first().is_some_and(|first| to < first.position && self.plan.origin.at < first.position)
+            || (to >= self.until() && self.next_at().is_some())
+    }
+
+    fn seek_window(&mut self, s: &Session, to: u32) {
+        if !self.needs_window(to) {
             return;
         }
-        // Restore the pass overlapping the target and a fresh bounded window. The cursor retains the random state
-        // before that pass, so replay does not make another random selection.
-        let i = self.plan.checkpoints.partition_point(|cursor| cursor.at <= to);
-        self.plan.next = Some(if i == 0 { self.plan.origin } else { self.plan.checkpoints[i - 1] });
+        if to < self.start() {
+            // Resume the sequence before its evicted pass, preserving the random state at that boundary.
+            let i = self.plan.checkpoints.partition_point(|cursor| cursor.at <= to);
+            self.plan.next = Some(if i == 0 { self.plan.origin } else { self.plan.checkpoints[i - 1] });
+        }
         self.passes.clear();
-        self.fill(s, to, to.saturating_add(lead(s)));
+        let start = to.max(self.plan.origin.at);
+        self.fill(s, to, start.saturating_add(lead(s)));
     }
 
     pub fn start(&self) -> u32 {
@@ -248,7 +264,8 @@ pub fn replenish(s: &mut Session, now: u32) {
     if !s.perform.live.values().any(|l| !l.armed && l.next_at().is_some_and(|next| next <= refill)) {
         return;
     }
-    observe(s, now, true);
+    let now = observe(s, now, true);
+    let refill = now.saturating_add(lead / 2);
     let recent = now.saturating_sub(lead / 4);
     let keep_from = s.transport.loop_range().map_or(recent, |(start, _)| recent.min(start));
     let mut live = std::mem::take(&mut s.perform.live);
@@ -263,22 +280,41 @@ pub fn replenish(s: &mut Session, now: u32) {
     s.dirty = true;
 }
 
+fn seek_windows(s: &mut Session, to: u32) {
+    let mut live = std::mem::take(&mut s.perform.live);
+    for launch in live.values_mut().filter(|l| !l.armed) {
+        launch.seek_window(s, to);
+    }
+    s.perform.live = live;
+}
+
 /// A manual song seek closes the currently heard span, then prepares active launches at the destination.
 pub fn seek(s: &mut Session, from: u32, to: u32) {
     if s.perform.live.is_empty() {
         return;
     }
     observe(s, from, true);
+    s.perform.queued_jump = None;
     if let Some(capture) = &mut s.perform.capture {
         (capture.from, capture.last) = (to, to);
     }
-    if to < from {
-        let mut live = std::mem::take(&mut s.perform.live);
-        for launch in live.values_mut().filter(|l| !l.armed) {
-            launch.seek_back(s, to);
-        }
-        s.perform.live = live;
+    seek_windows(s, to);
+}
+
+/// Install a destination window without changing what plays before the renderer reaches the quantization point.
+pub fn quantized_seek(s: &mut Session, unit: u32, to: u32) {
+    if s.perform.live.is_empty() || zone_in(s).is_none() {
+        s.perform.queued_jump = None;
+        s.transport.jump_on(unit, to);
+        return;
     }
+    let now = s.transport.tick().max(0.0) as u32;
+    observe(s, now, false);
+    let id = s.transport.next_jump_id();
+    let first = s.perform.queued_jump.map_or(id, |pending| pending.first);
+    s.perform.queued_jump = Some(QueuedSeek { first, id, to });
+    let project = crate::edit::rack::play_project_in(s);
+    s.transport.jump_on_project(&project, unit, to, id);
 }
 
 /// `zone` on the session.
@@ -421,16 +457,51 @@ fn hear(s: &Session, tracks: &mut BTreeMap<u16, Vec<Heard>>, from: u32, to: u32)
 }
 
 /// Follow the playhead while recording. Just before a launch changes the playback plan, commit the preceding audio.
-pub fn observe(s: &mut Session, now: u32, checkpoint: bool) {
-    if !s.rec.armed || !s.song_mode() || zone_in(s).is_none() {
+pub fn observe(s: &mut Session, now: u32, checkpoint: bool) -> u32 {
+    let mut now = now;
+    let jumps = s.transport.take_audible_jumps();
+    if !jumps.is_empty() {
+        now = s.transport.audible_tick();
+    }
+    let armed = s.rec.armed && s.song_mode() && zone_in(s).is_some();
+    let recording = armed && s.rec.count.is_none();
+    if !armed {
         s.perform.capture = None;
-        return;
     }
-    if s.rec.count.is_some() {
-        return;
+    if jumps.is_empty() && !recording {
+        return now;
     }
-    let looping = crate::record::Opt::Loop.on(&s.settings).then(|| s.transport.loop_traversal()).flatten();
-    let mut take = s.perform.capture.take().unwrap_or(Capture { from: now, last: now, looping, tracks: BTreeMap::new() });
+    let loop_record = crate::record::Opt::Loop.on(&s.settings);
+    for event in jumps {
+        let Some(mut pending) = s.perform.queued_jump else { continue };
+        if !(pending.first..=pending.id).contains(&event.jump.id) {
+            continue;
+        }
+        let (from, to) = (event.jump.from as u32, event.jump.to as u32);
+        if recording && let Some(mut take) = s.perform.capture.take() {
+            observe_span(s, &mut take, from, loop_record.then_some(event.looping).flatten(), true);
+            (take.from, take.last) = (to, to);
+            s.perform.capture = Some(take);
+        }
+        seek_windows(s, to);
+        if event.jump.id == pending.id {
+            s.perform.queued_jump = None;
+        } else {
+            pending.first = event.jump.id + 1;
+            s.perform.queued_jump = Some(pending);
+        }
+        s.dirty = true;
+    }
+    if recording {
+        let looping = loop_record.then(|| s.transport.loop_traversal()).flatten();
+        let mut take = s.perform.capture.take().unwrap_or(Capture { from: now, last: now, looping, tracks: BTreeMap::new() });
+        observe_span(s, &mut take, now, looping, checkpoint);
+        s.perform.capture = Some(take);
+    }
+    now
+}
+
+fn observe_span(s: &Session, take: &mut Capture, now: u32, looping: Option<LoopTraversal>, checkpoint: bool) {
     let wraps = take.looping.zip(looping).and_then(|(prior, current)| {
         let (a, b) = current.range;
         if prior.range != current.range || prior.revision != current.revision || now < a || now >= b {
@@ -455,7 +526,6 @@ pub fn observe(s: &mut Session, now: u32, checkpoint: bool) {
     }
     take.last = now;
     take.looping = looping;
-    s.perform.capture = Some(take);
 }
 
 fn ranges(pieces: impl IntoIterator<Item = (u32, u32)>) -> Vec<(u32, u32)> {
@@ -506,6 +576,7 @@ fn protected_take(s: &Session, clip: &Clip) -> bool {
 
 /// Materialize actual heard spans. A later pass takes precedence only where it overlaps an earlier one.
 pub fn record(s: &mut Session, stop: u32) -> usize {
+    s.perform.queued_jump = None;
     let Some(z) = zone_in(s) else { return 0 };
     let takes = if let Some(mut take) = s.perform.capture.take() {
         hear(s, &mut take.tracks, take.from, take.last);
@@ -570,6 +641,7 @@ pub fn record(s: &mut Session, stop: u32) -> usize {
 pub fn starting(s: &mut crate::session::Session) {
     let p = &mut s.perform;
     p.capture = None;
+    p.queued_jump = None;
     p.live.retain(|_, l| l.armed);
     p.keys.retain(|_, track| p.live.contains_key(track));
     for l in p.live.values_mut() {
@@ -608,7 +680,18 @@ pub fn apply(s: &crate::session::Session, p: &mut Project) {
     let mut played = BTreeMap::new();
     let mut add = Vec::new();
     for (&t, l) in &s.perform.live {
-        let passes = cut_at(s, l, l.until());
+        let mut passes = cut_at(s, l, l.until());
+        if let Some(QueuedSeek { to, .. }) = s.perform.queued_jump.filter(|pending| l.needs_window(pending.to)) {
+            let mut dest = l.clone();
+            dest.seek_window(s, to);
+            if to < l.start() {
+                let mut earlier = cut_at(s, &dest, l.start());
+                earlier.append(&mut passes);
+                passes = earlier;
+            } else {
+                passes.extend(cut_at(s, &dest, dest.until()));
+            }
+        }
         played.insert(t, ranges(passes.iter().map(|clip| (clip.position, clip.end()))));
         add.extend(passes);
     }

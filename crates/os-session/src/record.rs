@@ -446,8 +446,8 @@ pub fn tick_in(s: &mut Session, sel: Option<(u32, u32)>) -> bool {
     // pattern's end; the next note starts a new take (spec §4).
     let now = s.transport.tick();
     if live && s.transport.song() {
-        crate::perform::observe(s, now.max(0.0) as u32, false);
-        crate::perform::replenish(s, now.max(0.0) as u32);
+        let heard = crate::perform::observe(s, now.max(0.0) as u32, false);
+        crate::perform::replenish(s, heard);
     }
     if live && s.rec.last.is_some_and(|l| now < l) && s.rec.take.is_some() {
         let held = std::mem::take(&mut s.rec.held);

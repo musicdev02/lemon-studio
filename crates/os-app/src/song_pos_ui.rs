@@ -97,7 +97,7 @@ impl App {
             // With Quantize song jumps the playing song goes on to the next unit, then jumps there (ui/playlist.md §7a).
             if let Some(unit) = crate::playlist::jump_unit(&self.state).filter(|_| tp.song() && !tp.paused()) {
                 tp.set_loop(self.state.playlist.range);
-                tp.jump_on(unit, p);
+                crate::perform::quantized_seek(&mut self.state.session, unit, p);
             } else if tp.song() || !tp.paused() {
                 self.play_song_from(p);
             } else {
