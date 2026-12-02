@@ -1490,6 +1490,10 @@ fn paint_row_at(ui: &mut Ui, s: &State, group: &'static str, row: &Row, g: Rect,
         // ui/settings-choices.md "System: Associate project files with application").
         #[cfg(not(windows))]
         Row::Check(k, _) if *k == ASSOCIATE_CHECK => check_greyed(ui, k, x0 + 10.0, cy, ASSOCIATE_ELSEWHERE),
+        #[cfg(not(all(plugin_windows, any(windows, target_os = "macos"))))]
+        Row::Check(k, _) if *k == crate::prefs::TYPING_PRIORITY_OFF.label => {
+            check_greyed(ui, k, x0 + 10.0, cy, "Plugin keyboard priority requires plugin windows on Windows or macOS")
+        }
         // A check that is not available yet shows its default, greyed out.
         Row::Check(k, d) => check(ui, k, *d, x0 + 10.0, cy, live(k)),
         Row::Off(k, d) => check(ui, k, *d, x0 + 10.0, cy, false),

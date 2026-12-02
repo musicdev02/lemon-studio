@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -1126,8 +1127,8 @@ impl ApplicationHandler for Shell {
                     self.frame = frame_interval(monitor.as_ref().and_then(|m| m.refresh_rate_millihertz()));
                     self.frame_monitor = monitor;
                 }
-                // Paint only what changed, then present only that region.
-                let damage = self.app.take_damage();
+                // Paint changed regions, or refresh a clean canvas on an external redraw request.
+                let damage = self.app.take_window_damage();
                 let t_paint = Instant::now();
                 if damage.is_some() {
                     self.frame_start = t_paint;

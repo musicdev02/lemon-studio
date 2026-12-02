@@ -1780,6 +1780,8 @@ impl App {
             playlist_render: None,
             device_opens: 0,
         };
+        #[cfg(all(plugin_windows, any(windows, target_os = "macos")))]
+        crate::lemon_state_ui::apply_default_editor_keys(&app.state.session.settings);
         // The snap settings are program settings, kept in the user folder (spec: ui/global-snap.md §6).
         let snap = crate::snap::load();
         app.state.global_snap = snap.global;
@@ -3076,6 +3078,12 @@ impl App {
                 Some(Some(v))
             }
         }
+    }
+
+    /// Damage to paint on a platform redraw request. If the platform requested a redraw and
+    /// the app has no pending damage, Force refreshes rebuilds the canvas before presenting it.
+    pub fn take_window_damage(&mut self) -> Option<Option<Vec<Rect>>> {
+        self.take_damage().or_else(|| self.state.session.settings.check(&crate::prefs::FORCE_REFRESHES).then_some(None))
     }
 
     /// The areas the last paint moved instead of repainting (a playlist scroll; `os_ui::shift_area` rounds the area,

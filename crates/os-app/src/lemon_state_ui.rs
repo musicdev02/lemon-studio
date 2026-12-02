@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -112,9 +113,27 @@ fn set_editor_keys(on: bool) {
     crate::plugin_window::set_editor_keys(on);
 }
 
+/// Starting preference for native plugin editor focus. A saved project can still override it.
+#[cfg(all(plugin_windows, any(windows, target_os = "macos")))]
+pub(crate) fn apply_default_editor_keys(st: &crate::settings_file::SettingsStore) {
+    set_editor_keys(!st.check(&crate::prefs::TYPING_PRIORITY_OFF));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(plugin_windows, any(windows, target_os = "macos")))]
+    #[test]
+    fn startup_can_leave_the_keyboard_with_lemon_studio() {
+        let st = crate::settings_file::store();
+        st.set_check(&crate::prefs::TYPING_PRIORITY_OFF, true);
+        let _app = App::new(None);
+        assert!(!editor_keys());
+        st.set_check(&crate::prefs::TYPING_PRIORITY_OFF, false);
+        let _app = App::new(None);
+        assert!(editor_keys());
+    }
 
     fn dir(name: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("os_lemon_state_{name}_{}", std::process::id()));

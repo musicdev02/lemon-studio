@@ -105,6 +105,16 @@ mod tests {
     use crate::views::settings::{self, Row, SAct};
     use os_ui::{Canvas, Rect};
 
+    #[test]
+    fn force_refreshes_rebuild_a_clean_canvas_on_window_redraw() {
+        let mut app = App::new(None);
+        let _ = app.take_damage();
+        set_check(&FORCE_REFRESHES, false);
+        assert_eq!(app.take_window_damage(), None);
+        set_check(&FORCE_REFRESHES, true);
+        assert_eq!(app.take_window_damage(), Some(None));
+    }
+
     /// Every declaration has its own key and label, a default among its choices, and a control of its kind with that
     /// label on a settings page (checks: an enabled check; combos: a combo; value boxes: a value box). The combos of
     /// `OFF_PAGE_COMBOS` are on no page.

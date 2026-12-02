@@ -238,7 +238,8 @@ pub const DETACH_NEW: Check = Check { key: "detach_new_plugins", label: "Open ne
 pub const DETACHED_WITH_MAIN: Check =
     Check { key: "detached_with_main_window", label: "Open detached plugins with the main window", default: false };
 
-/// General ▸ Miscellaneous: stored and shown only (native plugins have no typing keyboard option). Spec: as above.
+/// General ▸ Miscellaneous: when Lemon Studio starts, keep keyboard input with the main window
+/// instead of plugin editors. Available with plugin windows on Windows and macOS.
 pub const TYPING_PRIORITY_OFF: Check =
     Check { key: "disable_typing_priority", label: "Disable computer keyboard priority by default", default: false };
 
@@ -368,9 +369,8 @@ pub const LEGACY_SCALING: Combo =
 /// visibility (2026-10-16)".
 pub const HIGH_VISIBILITY: Check = Check { key: "high_visibility", label: "High visibility", default: false };
 
-/// General ▸ Display: stored and shown only. Lemon Studio redraws its whole window itself each frame, so there is
-/// nothing to force. Spec: ui/settings-choices.md "Display: PPI ruler, Force refreshes, Thick lines, High visibility
-/// (2026-10-16)".
+/// General ▸ Display: rebuild the canvas on a platform redraw request even when the app
+/// has no pending damage. A redraw with changed regions still paints just those regions.
 pub const FORCE_REFRESHES: Check = Check { key: "force_refreshes", label: "Force refreshes", default: true };
 
 /// General ▸ Display: wider divisions on the Playlist, Piano Roll and Event Editor grids at effective
