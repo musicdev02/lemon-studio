@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -81,13 +82,14 @@ pub fn add_timer(period: Duration, call: impl FnMut() + 'static) -> Token {
 
 /// Removes a descriptor or timer; whether it was registered.
 pub fn remove(token: Token) -> bool {
-    LOOP.with(|l| {
+    // Dropping a registration can release a plugin interface whose callback reenters the run loop.
+    let (fd, timer) = LOOP.with(|l| {
         let mut l = l.borrow_mut();
-        let before = l.fds.len() + l.timers.len();
-        l.fds.retain(|f| f.token != token);
-        l.timers.retain(|t| t.token != token);
-        before != l.fds.len() + l.timers.len()
-    })
+        let fd = l.fds.iter().position(|f| f.token == token).map(|i| l.fds.remove(i));
+        let timer = l.timers.iter().position(|t| t.token == token).map(|i| l.timers.remove(i));
+        (fd, timer)
+    });
+    fd.is_some() || timer.is_some()
 }
 
 /// Anything registered: the app ticks at frame rate while it is, so editors stay responsive.

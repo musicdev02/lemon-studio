@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -27,6 +28,8 @@ use vst3_sys::vst::{
     Event, IAttributeList, IComponentHandler, IEventList, IHostApplication, IMessage, IParamValueQueue, IParameterChanges,
 };
 use vst3_sys::{c_void, ComInterface, IID, VST3};
+#[cfg(target_os = "linux")]
+use vst3_sys::VstPtr;
 
 use crate::context_menu::IComponentHandler3;
 
@@ -406,13 +409,10 @@ impl Frame {
     /// Removes the run loop entries of the handler or timer object at `key`.
     #[cfg(target_os = "linux")]
     fn unregister(&self, key: usize) {
-        let Ok(mut run) = self.run.lock() else { return };
-        run.retain(|&(k, token)| {
-            if k == key {
-                os_host::runloop::remove(token);
-            }
-            k != key
-        });
+        let gone: Vec<_> = self.run.lock().map(|mut r| r.extract_if(.., |(k, _)| *k == key).collect()).unwrap_or_default();
+        for (_, token) in gone {
+            os_host::runloop::remove(token);
+        }
     }
 
     /// Keeps a run loop registration of the handler or timer object at `key`.
@@ -420,6 +420,37 @@ impl Frame {
     fn keep(&self, key: usize, token: u64) {
         if let Ok(mut run) = self.run.lock() {
             run.push((key, token));
+        }
+    }
+}
+
+/// A run-loop registration owns a foreign reference. Releasing it is another plugin call.
+#[cfg(target_os = "linux")]
+struct RunLoopTarget<I: ComInterface + ?Sized> {
+    ptr: std::mem::ManuallyDrop<VstPtr<I>>,
+    shared: Arc<Shared>,
+}
+
+#[cfg(target_os = "linux")]
+impl<I: ComInterface + ?Sized> RunLoopTarget<I> {
+    fn retain(ptr: VstPtr<I>, shared: Arc<Shared>) -> Self {
+        Self { ptr: std::mem::ManuallyDrop::new(ptr), shared }
+    }
+
+    fn get(&self) -> &VstPtr<I> {
+        &self.ptr
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl<I: ComInterface + ?Sized> Drop for RunLoopTarget<I> {
+    fn drop(&mut self) {
+        // A stopped module never runs Release. If Release itself faults, the same guard stops the module.
+        if os_host::guard::call(&self.shared.guard, || {
+            // SAFETY: this is the sole owner of the retained interface reference.
+            unsafe { std::mem::ManuallyDrop::drop(&mut self.ptr) };
+        }).is_err() {
+            self.shared.attention.raise();
         }
     }
 }
@@ -445,8 +476,9 @@ impl IRunLoop for Frame {
     unsafe fn register_event_handler(&self, h: SharedVstPtr<dyn IEventHandler>, fd: FileDescriptor) -> tresult {
         let Some(handler) = h.upgrade() else { return kInvalidArgument };
         let key = { h }.as_ptr() as usize;
+        let handler = RunLoopTarget::retain(handler, self.shared.clone());
         let (shared, run) = (self.shared.clone(), self.run.clone());
-        let token = os_host::runloop::add_fd(fd, os_host::runloop::READ, move |fd, _| guarded(&shared, &run, || unsafe { handler.on_fd_is_set(fd) }));
+        let token = os_host::runloop::add_fd(fd, os_host::runloop::READ, move |fd, _| guarded(&shared, &run, || unsafe { handler.get().on_fd_is_set(fd) }));
         self.keep(key, token);
         kResultOk
     }
@@ -459,8 +491,9 @@ impl IRunLoop for Frame {
     unsafe fn register_timer(&self, t: SharedVstPtr<dyn ITimerHandler>, ms: TimerInterval) -> tresult {
         let Some(timer) = t.upgrade() else { return kInvalidArgument };
         let key = { t }.as_ptr() as usize;
+        let timer = RunLoopTarget::retain(timer, self.shared.clone());
         let (shared, run) = (self.shared.clone(), self.run.clone());
-        let token = os_host::runloop::add_timer(std::time::Duration::from_millis(ms), move || guarded(&shared, &run, || unsafe { timer.on_timer() }));
+        let token = os_host::runloop::add_timer(std::time::Duration::from_millis(ms), move || guarded(&shared, &run, || unsafe { timer.get().on_timer() }));
         self.keep(key, token);
         kResultOk
     }
@@ -778,16 +811,65 @@ mod tests {
     struct FaultyTimer {
         fault: Arc<AtomicBool>,
         ticks: Arc<AtomicU32>,
+        releases: Arc<AtomicU32>,
+    }
+
+    impl FaultyTimer {
+        fn maybe_fault(&self) {
+            if self.fault.load(Relaxed) {
+                // SAFETY: deliberately not: this synthetic read faults inside the guard.
+                unsafe { std::ptr::read_volatile(8 as *const usize) };
+            }
+        }
+    }
+
+    impl Drop for FaultyTimer {
+        fn drop(&mut self) {
+            // A Release callback may examine the run loop or register another callback.
+            let _ = os_host::runloop::active();
+            self.releases.fetch_add(1, Relaxed);
+            self.maybe_fault();
+        }
     }
 
     impl ITimerHandler for FaultyTimer {
         unsafe fn on_timer(&self) {
-            if self.fault.load(Relaxed) {
-                // SAFETY: deliberately not: the read faults and the host's guard catches it.
-                unsafe { std::ptr::read_volatile(8 as *const usize) };
-            }
+            self.maybe_fault();
             self.ticks.fetch_add(1, Relaxed);
         }
+    }
+
+    #[test]
+    fn clearing_a_healthy_editor_releases_its_timer() {
+        let shared = Arc::new(Shared::default());
+        let frame = Frame::create(shared.clone());
+        let releases = Arc::new(AtomicU32::new(0));
+        let timer = Com::new(FaultyTimer::allocate(Arc::default(), Arc::default(), releases.clone()));
+        assert_eq!(unsafe { frame.get().register_timer(timer.shared(), 1) }, kResultOk);
+        drop(timer);
+        frame.get().clear_run_loop();
+        assert_eq!(releases.load(Relaxed), 1);
+        assert_eq!(shared.guard.crashed(), None);
+        assert!(!os_host::runloop::active());
+    }
+
+    #[test]
+    fn a_crash_in_a_timers_final_release_stops_the_module() {
+        if !os_host::guard::contained() {
+            return;
+        }
+        let shared = Arc::new(Shared::default());
+        let frame = Frame::create(shared.clone());
+        let releases = Arc::new(AtomicU32::new(0));
+        let timer = Com::new(FaultyTimer::allocate(Arc::new(AtomicBool::new(true)), Arc::default(), releases.clone()));
+        assert_eq!(unsafe { frame.get().register_timer(timer.shared(), 1) }, kResultOk);
+        drop(timer);
+        let before = shared.attention.count();
+        frame.get().clear_run_loop();
+        assert_eq!(releases.load(Relaxed), 1);
+        assert_eq!(shared.guard.crashed(), Some(0xC000_0005));
+        assert!(shared.attention.count() > before, "the host can report the stopped module");
+        assert!(!os_host::runloop::active());
     }
 
     /// A crash in an editor's run loop callback stops the instance like a crash in any other call: the editor's
@@ -800,12 +882,14 @@ mod tests {
         let shared = Arc::new(Shared::default());
         let frame = Frame::create(shared.clone());
         let (fault, ticks) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU32::new(0)));
-        let timer = Com::new(FaultyTimer::allocate(fault.clone(), ticks.clone()));
+        let releases = Arc::new(AtomicU32::new(0));
+        let timer = Com::new(FaultyTimer::allocate(fault.clone(), ticks.clone(), releases.clone()));
         let tick = || {
             std::thread::sleep(std::time::Duration::from_millis(5));
             os_host::runloop::dispatch();
         };
         assert_eq!(unsafe { frame.get().register_timer(timer.shared(), 1) }, kResultOk);
+        drop(timer); // The registration now holds the last interface reference.
         tick();
         assert!(ticks.load(Relaxed) >= 1, "the timer runs");
         fault.store(true, Relaxed);
@@ -813,6 +897,7 @@ mod tests {
         fault.store(false, Relaxed);
         assert_eq!(shared.guard.crashed(), Some(0xC000_0005));
         assert!(!os_host::runloop::active(), "its timer is removed");
+        assert_eq!(releases.load(Relaxed), 0, "a stopped module must not release the timer");
         let before = ticks.load(Relaxed);
         tick();
         assert_eq!(ticks.load(Relaxed), before, "never called again");
