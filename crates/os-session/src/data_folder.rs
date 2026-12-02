@@ -145,13 +145,17 @@ pub(crate) fn same_contents(left: impl Read, right: impl Read) -> io::Result<boo
 /// of its name and contents there is used as it is (the sample itself, or a copy made before); a different file of that
 /// name gives `name (2).ext`, `name (3).ext`, and so on. Returns the place and whether a copy must be made there.
 pub fn copy_target(src: &Path, samples: &Path) -> Option<(PathBuf, bool)> {
+    copy_target_reusing(src, samples, &|_| true)
+}
+
+fn copy_target_reusing(src: &Path, samples: &Path, can_reuse: &impl Fn(&Path) -> bool) -> Option<(PathBuf, bool)> {
     let size = std::fs::metadata(src).ok().filter(|m| m.is_file())?.len();
     let stem = src.file_stem()?.to_string_lossy().into_owned();
     let ext = src.extension().map_or_else(String::new, |e| format!(".{}", e.to_string_lossy()));
     for n in 1u32.. {
         let to = if n == 1 { samples.join(src.file_name()?) } else { samples.join(format!("{stem} ({n}){ext}")) };
         match std::fs::symlink_metadata(&to) {
-            Ok(m) if m.is_file() && m.len() == size => {
+            Ok(m) if m.is_file() && m.len() == size && can_reuse(&to) => {
                 if src == to || File::open(src).and_then(|a| same_contents(a, File::open(&to)?)).unwrap_or(false) {
                     return Some((to, false));
                 }
@@ -194,9 +198,14 @@ pub fn copy_keeping_times(src: &Path, to: &Path) -> std::io::Result<()> {
 
 /// Copies sample `src` into `<dir>/Samples` (`copy_target`): where the channel finds it now.
 pub fn copy_sample(src: &Path, dir: &Path) -> std::io::Result<PathBuf> {
+    copy_sample_reusing(src, dir, |_| true)
+}
+
+/// Copies a sample, reusing an identical existing destination only when `can_reuse` accepts that file.
+pub fn copy_sample_reusing(src: &Path, dir: &Path, can_reuse: impl Fn(&Path) -> bool) -> std::io::Result<PathBuf> {
     let samples = dir.join(SAMPLES_DIR);
     loop {
-        let Some((to, copy)) = copy_target(src, &samples) else { return Err(std::io::ErrorKind::NotFound.into()) };
+        let Some((to, copy)) = copy_target_reusing(src, &samples, &can_reuse) else { return Err(std::io::ErrorKind::NotFound.into()) };
         if !copy {
             return Ok(to);
         }

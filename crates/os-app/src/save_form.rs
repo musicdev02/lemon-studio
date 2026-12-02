@@ -608,6 +608,50 @@ mod tests {
         done(&dir);
     }
 
+    #[test]
+    fn save_as_keeps_independent_recordings_even_when_their_wavs_are_identical() {
+        let dir = scratch("independent-takes");
+        let sources = [dir.join("Take A/Take.wav"), dir.join("Take B/Take.wav")];
+        for path in &sources {
+            std::fs::create_dir(path.parent().unwrap()).unwrap();
+            os_engine::wav::write_f32_stereo(&mut std::fs::File::create(path).unwrap(), 44100, &[0.25; 8192]).unwrap();
+        }
+        let original = std::fs::read(&sources[0]).unwrap();
+        assert_eq!(std::fs::read(&sources[1]).unwrap(), original);
+        let mut app = App::new(None);
+        app.state.session.project = crate::locked::Locked::new(crate::projects::empty_project(&app.state.session.settings));
+        let start = app.state.session.project.channels.len();
+        for (index, path) in [&sources[0], &sources[1], &sources[0]].into_iter().enumerate() {
+            crate::control::command::Command::AddAudioClip {
+                path: path.to_str().unwrap().into(), track: 1, position: index as u32 * 96, mixer: None,
+            }.apply(&mut app.state.session).unwrap();
+        }
+        app.act(Action::MenuItem(0, crate::views::menus::FILE_SAVE_AS));
+        type_text(&mut app, "Song");
+        click(&mut app, FHit::Check(1));
+        click(&mut app, FHit::Main);
+        let file = dir.join("Projects/Song/Song.lemon");
+        let opened = App::new(Some(file));
+        let copy = |row: usize| PathBuf::from(opened.state.session.project.channels[start + row].sample_path.as_deref().unwrap());
+        assert_ne!(copy(0), copy(1), "independent takes keep independent paths");
+        assert_eq!(copy(0), copy(2), "two clips referencing the same source share its copy");
+        for row in 0..2 {
+            assert_eq!(std::fs::read(copy(row)).unwrap(), original);
+        }
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(copy(1)).unwrap(), 44100, &[-0.25; 8200]).unwrap();
+        let mut library = os_engine::SampleLibrary::default();
+        let mut engine = os_engine::Engine::new(&opened.state.session.project, &mut library, 44100, os_engine::PlayMode::Song);
+        let mut audio = Vec::new();
+        engine.render_ticks(120, &mut audio);
+        assert!(audio.iter().any(|sample| *sample > 0.01));
+        assert!(audio.iter().any(|sample| *sample < -0.01));
+        for source in sources {
+            assert_eq!(std::fs::read(source).unwrap(), original);
+        }
+        os_engine::sample::set_thread_search_folders(Vec::new());
+        done(&dir);
+    }
+
     /// Typing names the project; a name that cannot name a file, or a project file that is there already, is refused
     /// with a message over the form. Without Create new project folder the file goes into the root. The Information
     /// fields go into the project.
