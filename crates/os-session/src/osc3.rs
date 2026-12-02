@@ -1,5 +1,6 @@
 // Copyright (C) 2026 ItsAlphaNeon
 // Copyright (C) 2026 OpenAI
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -250,4 +251,77 @@ mod tests {
         assert_eq!(pl.osc3_file_state(99), None);
     }
 
+    #[test]
+    fn trio_custom_shape_recovers_its_source_on_preset_load_and_rate_change() {
+        use crate::project_io;
+        use crate::session::Session;
+
+        let session = |project| {
+            let mut s = Session::new(project, crate::transport::Transport::new(None), crate::settings_file::SettingsStore::memory());
+            s.plugins = Plugins::builtins();
+            s.plugins.set_rate(48000);
+            s
+        };
+        let dir = std::env::temp_dir().join(format!("lemon-trio-custom-retry-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("Single sine cycle.wav");
+        let source_path = source.to_str().unwrap();
+        assert!(!source.exists());
+        let mut fl = default_state();
+        set_field(&mut fl, op::osc(0) + op::SHAPE + 1, i32::from(lemon_3x_osc::dsp::CUSTOM));
+        set_field(&mut fl, op::MIX2 + 1, 0);
+        set_field(&mut fl, op::MIX3 + 1, 0);
+        let mut s = session(crate::projects::test_project());
+        let row = crate::projects::add_plugin_channel_in(&mut s, FILE_NAME, "Custom sine".into(), fl);
+        s.project.get_mut().channels[row].sample_path = Some(source_path.into());
+        let native = dir.join("Custom sine.lemon");
+        let p = s.project.clone();
+        project_io::write_in(&mut s, &native, p, Vec::new(), project_io::WriteKind::Project, &mut |_| {}).0.unwrap();
+        let (_, reopened, _) = project_io::read(&native).unwrap();
+        let mut rate = session(reopened.clone());
+        let mut preset = session(reopened);
+        for reopened in [&mut rate, &mut preset] {
+            sync_osc3(reopened);
+            assert_eq!(reopened.plugins.osc3_sample(row, true).as_deref(), Some(source_path));
+        }
+        let render = |s: &Session, rate: u32| {
+            let inst = instance(&s.plugins, row);
+            let mut p = inst.lock().unwrap();
+            let (mut l, mut r) = (vec![0.0f32; 6000], vec![0.0f32; 6000]);
+            p.scheduled_note_start(0, 60, 100.0 / 128.0, 0.0, Default::default(), 1);
+            p.process(rate, &mut l, &mut r);
+            p.reset();
+            let peak = l[1024..].iter().fold(0.0f32, |p, v| p.max(v.abs()));
+            let rising: Vec<_> = l[1024..].windows(2).enumerate().filter_map(|(i, v)| {
+                (v[0] <= 0.0 && v[1] > 0.0).then(|| i as f32 - v[0] / (v[1] - v[0]))
+            }).collect();
+            let hz = if rising.len() > 1 {
+                rate as f32 * (rising.len() - 1) as f32 / (rising.last().unwrap() - rising[0])
+            } else {
+                0.0
+            };
+            (peak, hz)
+        };
+        assert_eq!(render(&rate, 48000), (0.0, 0.0));
+        assert_eq!(render(&preset, 48000), (0.0, 0.0));
+        let audio: Vec<_> = (0..256).flat_map(|i| [(i as f32 * std::f32::consts::TAU / 256.0).sin() * 0.5; 2]).collect();
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&source).unwrap(), 32000, &audio).unwrap();
+        let state = preset.plugins.state(row).unwrap();
+        assert!(preset.plugins.set_state(row, &state));
+        rate.plugins.set_rate(44100);
+        let from_preset = render(&preset, 48000);
+        let from_rate = render(&rate, 44100);
+        for reopened in [&rate, &preset] {
+            assert_eq!(reopened.plugins.osc3_sample(row, true).as_deref(), Some(source_path));
+        }
+        drop(rate);
+        drop(preset);
+        drop(s);
+        crate::plugins::sweep_retired();
+        std::fs::remove_dir_all(dir).unwrap();
+        eprintln!("Lemon Trio custom tone peak and Hz: restored preset {from_preset:?}, after rate change {from_rate:?}");
+        for (peak, hz) in [from_preset, from_rate] {
+            assert!((0.1..0.6).contains(&peak) && (522.0..525.0).contains(&hz), "the restored source should play one cycle at the note pitch: ({peak}, {hz})");
+        }
+    }
 }
