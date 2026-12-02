@@ -233,8 +233,14 @@ pub fn wrapped_slot(s: &SlotPlugin) -> Option<PluginRef> {
     (s.name == WRAPPER).then(|| wrapper::decode(&s.state)).flatten()
 }
 
-/// Whether the slot edits its inputs through the wrapper, including a newly added hosted effect.
+/// Whether the slot edits a main input through the wrapper, including a newly added hosted effect.
 pub fn slot_has_main_input(project: &Project, plugins: &Plugins, track: u16, slot: u8) -> bool {
+    let key = crate::plugins::fx_key(track, slot);
+    slot_has_wrapped_inputs(project, plugins, track, slot)
+        && plugins.hosted.get(&key).and_then(|h| h.plugin.lock().ok()).is_none_or(|p| p.has_main_input())
+}
+
+fn slot_has_wrapped_inputs(project: &Project, plugins: &Plugins, track: u16, slot: u8) -> bool {
     let Some(s) = project.mixer.iter().find(|m| m.index == track).and_then(|m| m.slots.get(usize::from(slot))?.as_ref()) else { return false };
     if s.name == WRAPPER {
         return wrapper::Records::parse(&s.state).is_some();
@@ -258,7 +264,7 @@ pub fn set_slot_sidechain(proj: &mut Project, plugins: &Plugins, track: u16, slo
 
 /// Sets an existing higher auxiliary bus of a hosted effect; zero disconnects it.
 pub fn set_slot_aux_input(proj: &mut Project, plugins: &Plugins, track: u16, slot: u8, bus: usize, port: usize) -> bool {
-    if !(2..=os_engine::MAX_HOSTED_AUX_INPUTS).contains(&bus) || !slot_has_main_input(proj, plugins, track, slot) {
+    if !(2..=os_engine::MAX_HOSTED_AUX_INPUTS).contains(&bus) || !slot_has_wrapped_inputs(proj, plugins, track, slot) {
         return false;
     }
     let key = crate::plugins::fx_key(track, slot);

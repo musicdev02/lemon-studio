@@ -371,7 +371,11 @@ pub trait Plugin: Instrument + HostedEffect + Send {
     fn extra_output_names(&self) -> Vec<String> {
         Vec::new()
     }
-    /// Names of selectable auxiliary audio inputs, in physical bus order after the main input. An unsupported or
+    /// Whether this effect has a main audio input. Defaults to the conventional layout.
+    fn has_main_input(&self) -> bool {
+        true
+    }
+    /// Names of selectable auxiliary audio inputs, in physical bus order. An unsupported or
     /// disabled bus occupies its index as `None`. Read after the instance has configured its audio buses.
     fn extra_input_names(&self) -> Vec<Option<String>> {
         Vec::new()

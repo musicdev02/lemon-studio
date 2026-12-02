@@ -21,6 +21,7 @@ use clap_sys::version::CLAP_VERSION;
 
 pub const ID: &CStr = c"org.lemonstudio.test.multi";
 pub const EFFECT_ID: &CStr = c"org.lemonstudio.test.multi-effect";
+pub const AUX_ONLY_ID: &CStr = c"org.lemonstudio.test.aux-only";
 
 struct Shared<T>(T);
 // SAFETY: read-only tables of static strings.
@@ -49,15 +50,18 @@ static EFFECT_DESC: Shared<clap_plugin_descriptor> = Shared(clap_plugin_descript
     ..DESC.0
 });
 
-fn effect(p: *const clap_plugin) -> bool {
-    unsafe { std::ptr::eq((*p).desc, &EFFECT_DESC.0) }
-}
+static AUX_ONLY_DESC: Shared<clap_plugin_descriptor> = Shared(clap_plugin_descriptor {
+    id: AUX_ONLY_ID.as_ptr(),
+    name: c"Aux Only Test".as_ptr(),
+    ..EFFECT_DESC.0
+});
 
 unsafe extern "C" fn port_count(p: *const clap_plugin, is_input: bool) -> u32 {
-    if is_input {
-        if effect(p) { 4 } else { 0 }
-    } else {
-        2
+    match (is_input, unsafe { (*p).desc }) {
+        (false, _) => 2,
+        (true, d) if std::ptr::eq(d, &EFFECT_DESC.0) => 4,
+        (true, d) if std::ptr::eq(d, &AUX_ONLY_DESC.0) => 2,
+        _ => 0,
     }
 }
 
@@ -68,7 +72,10 @@ unsafe extern "C" fn port_get(p: *const clap_plugin, index: u32, is_input: bool,
     let i = unsafe { &mut *info };
     i.id = index;
     i.name = [0; 256];
+    let aux_only = is_input && std::ptr::eq(unsafe { (*p).desc }, &AUX_ONLY_DESC.0);
     let name: &[u8] = match (is_input, index) {
+        (true, 0) if aux_only => b"External",
+        (true, 1) if aux_only => b"Ambience",
         (_, 0) => b"Main",
         (true, 1) => b"Key",
         (true, 2) => b"Reserved",
@@ -78,7 +85,7 @@ unsafe extern "C" fn port_get(p: *const clap_plugin, index: u32, is_input: bool,
     for (d, &s) in i.name.iter_mut().zip(name) {
         *d = s as c_char;
     }
-    i.flags = if index == 0 { CLAP_AUDIO_PORT_IS_MAIN } else { 0 };
+    i.flags = if index == 0 && !aux_only { CLAP_AUDIO_PORT_IS_MAIN } else { 0 };
     i.channel_count = match (is_input, index) { (true, 2) => 0, (true, 3) => 1, _ => 2 };
     i.port_type = match i.channel_count { 0 => ptr::null(), 1 => CLAP_PORT_MONO.as_ptr(), _ => CLAP_PORT_STEREO.as_ptr() };
     i.in_place_pair = CLAP_INVALID_ID;
@@ -117,6 +124,10 @@ unsafe extern "C" fn process(_: *const clap_plugin, p: *const clap_process) -> c
             if k == 0 && p.audio_inputs_count > 0 {
                 let input = unsafe { std::slice::from_raw_parts(*(*p.audio_inputs).data32.add(c), n) };
                 output.iter_mut().zip(input).for_each(|(dst, src)| *dst = 2.0 * src);
+                if p.audio_inputs_count == 2 {
+                    let second = unsafe { std::slice::from_raw_parts(*(*p.audio_inputs.add(1)).data32.add(c), n) };
+                    output.iter_mut().zip(second).for_each(|(dst, src)| *dst += src);
+                }
                 // Each declared input reaches a different part of the output. The reserved bus has no channels.
                 if p.audio_inputs_count == 4 {
                     let inputs = unsafe { std::slice::from_raw_parts(p.audio_inputs, 4) };
@@ -143,19 +154,25 @@ unsafe extern "C" fn get_extension(_: *const clap_plugin, id: *const c_char) -> 
 }
 
 unsafe extern "C" fn count(_: *const clap_plugin_factory) -> u32 {
-    2
+    3
 }
 
 unsafe extern "C" fn descriptor(_: *const clap_plugin_factory, i: u32) -> *const clap_plugin_descriptor {
     match i {
         0 => &DESC.0,
         1 => &EFFECT_DESC.0,
+        2 => &AUX_ONLY_DESC.0,
         _ => ptr::null(),
     }
 }
 
 unsafe extern "C" fn create(_: *const clap_plugin_factory, _host: *const clap_host, id: *const c_char) -> *const clap_plugin {
-    let desc = if unsafe { CStr::from_ptr(id) } == EFFECT_ID { &EFFECT_DESC.0 } else { &DESC.0 };
+    let desc = match unsafe { CStr::from_ptr(id) } {
+        id if id == ID => &DESC.0,
+        id if id == EFFECT_ID => &EFFECT_DESC.0,
+        id if id == AUX_ONLY_ID => &AUX_ONLY_DESC.0,
+        _ => return ptr::null(),
+    };
     Box::into_raw(Box::new(clap_plugin {
         desc,
         plugin_data: ptr::null_mut(),

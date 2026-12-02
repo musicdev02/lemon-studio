@@ -1455,12 +1455,12 @@ pub fn slot_menu(app: &App, slot: u8, x: f32, y: f32) -> Popup {
     if crate::project_plugins::slot_has_main_input(&s.session.project, &s.session.plugins, s.selected_mixer, slot) {
         let main = slot_input_items(s, slot, 0, "Own track", |port| MCmd::SlotMainInput(slot, port));
         items.push(PItem::sub("Main input", main));
-        for (bus, name) in s.session.plugins.extra_input_names(key).into_iter().enumerate().take(os_engine::MAX_HOSTED_AUX_INPUTS).skip(1) {
-            if let Some(name) = name {
-                let bus = bus + 1;
-                let choices = slot_input_items(s, slot, bus, "None", |port| MCmd::SlotAuxInput(slot, bus as u8, port));
-                items.push(PItem::sub(format!("Input ({name})"), choices));
-            }
+    }
+    for (bus, name) in s.session.plugins.extra_input_names(key).into_iter().enumerate().take(os_engine::MAX_HOSTED_AUX_INPUTS).skip(1) {
+        if let Some(name) = name {
+            let bus = bus + 1;
+            let choices = slot_input_items(s, slot, bus, "None", |port| MCmd::SlotAuxInput(slot, bus as u8, port));
+            items.push(PItem::sub(format!("Input ({name})"), choices));
         }
     }
     for (bus, name) in s.session.plugins.extra_output_names(key).into_iter().enumerate().take(256) {

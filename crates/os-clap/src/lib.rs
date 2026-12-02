@@ -28,7 +28,7 @@ use clap_sys::events::{
     CLAP_TRANSPORT_HAS_TEMPO, CLAP_TRANSPORT_HAS_TIME_SIGNATURE, CLAP_TRANSPORT_IS_LOOP_ACTIVE, CLAP_TRANSPORT_IS_PLAYING,
 };
 use clap_sys::fixedpoint::{CLAP_BEATTIME_FACTOR, CLAP_SECTIME_FACTOR};
-use clap_sys::ext::audio_ports::{clap_audio_port_info, clap_plugin_audio_ports, CLAP_EXT_AUDIO_PORTS};
+use clap_sys::ext::audio_ports::{clap_audio_port_info, clap_plugin_audio_ports, CLAP_AUDIO_PORT_IS_MAIN, CLAP_EXT_AUDIO_PORTS};
 use clap_sys::ext::gui::{clap_host_gui, clap_plugin_gui, clap_window, clap_window_handle, CLAP_EXT_GUI, CLAP_WINDOW_API_COCOA, CLAP_WINDOW_API_WIN32, CLAP_WINDOW_API_X11};
 use clap_sys::ext::latency::{clap_host_latency, clap_plugin_latency, CLAP_EXT_LATENCY};
 use clap_sys::ext::note_ports::{clap_note_port_info, clap_plugin_note_ports, CLAP_EXT_NOTE_PORTS, CLAP_NOTE_DIALECT_CLAP};
@@ -774,9 +774,9 @@ pub struct Plugin {
     /// audio-ports extension is taken as stereo in and out.
     ins: usize,
     outs: usize,
-    /// Channels of the ports after the main ones (a sidechain input, extra outputs). CLAP wants a buffer for every
-    /// port it declares: the first extra input gets the slot's sidechain input when it has one, the others silence;
-    /// extra outputs get unheard scratch (spec: audio/sidechain.md "Hosted plugins' input buses").
+    has_main_input: bool,
+    /// Channels of the auxiliary ports in physical order, including input port zero on an aux-only effect.
+    /// CLAP wants a buffer for every declared port, including an unassigned auxiliary input.
     aux_ins: Vec<usize>,
     aux_in_names: Vec<Option<String>>,
     aux_outs: Vec<usize>,
@@ -1106,6 +1106,7 @@ impl Plugin {
                 audio_ports,
                 ins: 2,
                 outs: 2,
+                has_main_input: true,
                 aux_ins: Vec::new(),
                 aux_in_names: Vec::new(),
                 aux_outs: Vec::new(),
@@ -1191,10 +1192,11 @@ impl Plugin {
         };
     }
 
-    /// The channels of the plugin's input and output ports, the main one first (main thread, inactive: ports only
-    /// change then), and buffers for them. Without the audio-ports extension the plugin is taken as stereo in and out.
+    /// The channels of the plugin's input and output ports, and buffers for them (main thread, inactive).
+    /// A CLAP main input is explicitly flagged at index 0. When no input is flagged, every input is auxiliary.
+    /// Without the audio-ports extension the plugin is taken as stereo in and out.
     fn read_ports(&mut self) {
-        let ports = |is_input: bool| -> Option<Vec<(usize, Option<String>)>> {
+        let ports = |is_input: bool| -> Option<Vec<(usize, Option<String>, bool)>> {
             let ports = unsafe { self.audio_ports.as_ref() }?;
             let count = unsafe { ports.count.map_or(0, |c| c(self.plugin, is_input)) }.min(MAX_PORTS);
             Some(
@@ -1204,18 +1206,21 @@ impl Plugin {
                         let mut info: clap_audio_port_info = unsafe { std::mem::zeroed() };
                         let ok = unsafe { ports.get.is_some_and(|g| g(self.plugin, i, is_input, &mut info)) };
                         match ok {
-                            true => ((info.channel_count as usize).min(64), Some(fixed_str(&info.name))),
-                            false => (2, None),
+                            true => ((info.channel_count as usize).min(64), Some(fixed_str(&info.name)), info.flags & CLAP_AUDIO_PORT_IS_MAIN != 0),
+                            false => (2, None, i == 0),
                         }
                     })
                     .collect(),
             )
         };
-        let stereo = || vec![(2, None)];
+        let stereo = || vec![(2, None, true)];
         let (ins, outs) = (ports(true).unwrap_or_else(stereo), ports(false).unwrap_or_else(stereo));
-        (self.ins, self.outs) = (ins.first().map_or(0, |p| p.0), outs.first().map_or(0, |p| p.0));
-        self.aux_ins = ins.iter().skip(1).map(|p| p.0).collect();
-        self.aux_in_names = ins.iter().enumerate().skip(1).map(|(bus, (channels, name))| {
+        self.has_main_input = ins.first().is_some_and(|p| p.2);
+        self.ins = ins.first().filter(|p| p.2).map_or(0, |p| p.0);
+        self.outs = outs.first().map_or(0, |p| p.0);
+        let first_aux_input = usize::from(self.has_main_input);
+        self.aux_ins = ins.iter().skip(first_aux_input).map(|p| p.0).collect();
+        self.aux_in_names = ins.iter().enumerate().skip(first_aux_input).map(|(bus, (channels, name, _))| {
             (*channels > 0).then_some(name.as_deref()).flatten().map(|name| {
                 let name = name.trim();
                 if name.is_empty() { format!("Input {}", bus + 1) } else { name.into() }
@@ -1981,7 +1986,7 @@ impl Plugin {
         }
         self.out_ptrs.extend((0..self.aux_outs.iter().sum::<usize>()).map(|c| spare(aux_out_at + c)));
         self.in_ptrs.clear();
-        let has_in = input.is_some() && (self.ins > 0 || !self.aux_ins.is_empty());
+        let has_in = input.is_some() && (self.has_main_input || !self.aux_ins.is_empty());
         if let Some((l, r)) = input.filter(|_| self.ins > 0) {
             if self.ins == 1 {
                 let s = spare(0);
@@ -2035,7 +2040,7 @@ impl Plugin {
         self.in_bufs.clear();
         if has_in {
             let mut at = 0;
-            for ch in std::iter::once(self.ins).chain(self.aux_ins.iter().copied()) {
+            for ch in self.has_main_input.then_some(self.ins).into_iter().chain(self.aux_ins.iter().copied()) {
                 // SAFETY: `in_ptrs` holds the main port's channels, then every other port's.
                 self.in_bufs.push(port(unsafe { self.in_ptrs.as_mut_ptr().add(at) }, ch));
                 at += ch;
@@ -2260,6 +2265,9 @@ impl os_host::Plugin for Plugin {
     fn extra_output_names(&self) -> Vec<String> {
         self.aux_out_names.clone()
     }
+    fn has_main_input(&self) -> bool {
+        self.has_main_input && self.ins > 0
+    }
     fn extra_input_names(&self) -> Vec<Option<String>> {
         self.aux_in_names.clone()
     }
@@ -2290,7 +2298,7 @@ impl os_host::Plugin for Plugin {
 
 impl os_engine::Instrument for Plugin {
     fn note_only(&self) -> bool {
-        self.note_outputs && self.ins == 0 && self.outs == 0
+        self.note_outputs && self.ins == 0 && self.aux_ins.iter().all(|&channels| channels == 0) && self.outs == 0
             && self.aux_ins.iter().chain(&self.aux_outs).all(|&width| width == 0)
     }
 
@@ -2886,6 +2894,33 @@ mod tests {
         r.fill(0.0);
         effect.process_fx_keyed(48_000, &mut l, &mut r, (&key_l, &key_r));
         assert_eq!((l, r), (key_l, key_r));
+    }
+
+    #[test]
+    fn an_effect_without_a_main_input_hears_only_its_auxiliary_inputs() {
+        use os_host::Library as _;
+        let lib = match std::env::var_os("OS_CLAP_AUX_ONLY_FIXTURE") {
+            Some(path) => Library::load(Path::new(&path)),
+            None => unsafe { Library::from_entry((&multi_mock::ENTRY as *const clap_plugin_entry).cast(), Path::new("Aux Only Test.clap")) },
+        }.unwrap();
+        let effect = lib.create(multi_mock::AUX_ONLY_ID.to_str().unwrap()).unwrap();
+        let mut effect = effect.lock().unwrap();
+        let n = MAX_FRAMES as usize + 17;
+        let (source_l, source_r) = (vec![0.125; n], vec![-0.25; n]);
+        let (room_l, room_r) = (vec![0.5; n], vec![0.125; n]);
+
+        for rate in [48_000, 44_100] {
+            assert!(effect.activate(rate));
+            let (mut l, mut r) = (vec![0.875; n], vec![-0.5; n]);
+            let inputs = [Some((&source_l[..], &source_r[..])), Some((&room_l[..], &room_r[..]))];
+            assert!(effect.process_fx_buses(rate, &mut l, &mut r, &inputs, &mut []));
+            assert!(l.iter().all(|&out| out == 0.75) && r.iter().all(|&out| out == -0.375),
+                "the output is twice the first aux plus the second, got {} / {}", l[0], r[0]);
+            assert!(!effect.has_main_input());
+            assert_eq!(effect.extra_input_names(), [Some("External".into()), Some("Ambience".into())]);
+            effect.process_fx(rate, &mut l, &mut r);
+            assert!(l.iter().chain(&r).all(|&out| out == 0.0), "unassigned auxiliary inputs must be silent");
+        }
     }
 
     /// A second output port is the plugin's first extra output, by its port's name: `process` leaves it out, and
