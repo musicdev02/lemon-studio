@@ -819,7 +819,9 @@ impl Logic {
             }
             Some(Drag::Loop { which, both, x0, s0, e0 }) => {
                 let area = view::wave_area();
-                let d = (x - x0) / area.w * self.view.wave_len as f32;
+                let frames = self.params.frames.load(Ordering::Relaxed);
+                let (_, span) = view::wave_range(&self.view, frames as usize);
+                let d = (x - x0) / area.w * (span / f64::from(frames.saturating_sub(1).max(1))) as f32;
                 if both {
                     let d = d.clamp(-s0, 1.0 - e0);
                     self.set("loop_start", s0 + d);
@@ -1206,9 +1208,9 @@ impl Logic {
         if text.trim() == self.value_text(id).trim() {
             return;
         }
-        let frames = self.params.frames.load(Ordering::Relaxed) as f32;
         let typed = if matches!(id, "loop_start" | "loop_end") {
-            text.trim().split_whitespace().next().and_then(|n| n.parse::<f32>().ok()).map(|n| (n / frames.max(1.0)).clamp(0.0, 1.0))
+            let last = self.params.frames.load(Ordering::Relaxed).saturating_sub(1).max(1);
+            text.trim().split_whitespace().next().and_then(|n| n.parse::<f32>().ok()).map(|n| (n / last as f32).clamp(0.0, 1.0))
         } else {
             parse_value(&self.vals, id, text)
         };
@@ -3209,6 +3211,19 @@ mod tests {
         assert!((l.vals.norm("fine") - 0.75).abs() < 0.01, "{}", l.vals.norm("fine"));
         l.down(x, r.cy(), Btn::Middle, Mods::default(), false);
         assert_eq!(l.vals.norm("fine"), l.vals.default_norm("fine"));
+    }
+
+    #[test]
+    fn typed_loop_bounds_name_inclusive_frames() {
+        let mut l = logic(0);
+        l.params.frames.store(33, Ordering::Relaxed);
+        assert_eq!(l.value_text("loop_end"), "32");
+        l.typed("loop_start", "10");
+        l.typed("loop_end", "11");
+        assert_eq!(l.vals.norm("loop_start"), 10.0 / 32.0);
+        assert_eq!(l.vals.norm("loop_end"), 11.0 / 32.0);
+        assert_eq!(l.value_text("loop_start"), "10");
+        assert_eq!(l.value_text("loop_end"), "11");
     }
 
     /// A typed text several values show keeps the current value, else the default; finer texts and plain numbers

@@ -15,7 +15,7 @@ use os_dsp::resample::{self, Quality};
 use os_engine::Sample;
 use os_model::SampleFx;
 
-use crate::params::FxKey;
+use crate::params::{FxKey, loop_frame};
 
 /// What the steps need to know of the file beyond its frames.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -79,11 +79,8 @@ pub fn build(raw: &Sample, src: &Source, k: &FxKey) -> Built {
     }
     // (Lemon Studio) The loop knobs, off their defaults, give the loop in place of the file's: fractions of the sample
     // as it is here, ahead of the steps that move loop points.
-    if let Some((ks, ke)) = k.knob_loop {
-        let n = s[0].len() as f64;
-        let a = (f64::from(ks.clamp(0.0, 1.0)) * n).floor() as usize;
-        let e = (f64::from(ke.clamp(0.0, 1.0)) * n).floor() as usize;
-        lp = (e >= a + 2).then(|| (a, e - 1));
+    if let Some(knobs) = k.knob_loop {
+        lp = knob_loop(knobs, s[0].len());
     }
     // 4. A crossfade without a loop makes the whole sample the loop.
     if lp.is_none() && fx.crossfade > 0 && !s[0].is_empty() {
@@ -147,16 +144,19 @@ pub fn as_is(src: &Source, k: &FxKey, rate: u32, frames: usize) -> Option<Option
         return None;
     }
     let mut lp = limit(src.file_loop.map(|(a, b)| (a as usize, b as usize)), frames);
-    if let Some((ks, ke)) = k.knob_loop {
-        let n = frames as f64;
-        let a = (f64::from(ks.clamp(0.0, 1.0)) * n).floor() as usize;
-        let e = (f64::from(ke.clamp(0.0, 1.0)) * n).floor() as usize;
-        lp = (e >= a + 2).then(|| (a, e - 1));
+    if let Some(knobs) = k.knob_loop {
+        lp = knob_loop(knobs, frames);
     }
     if fx.ping_pong && lp.is_some_and(|(a, b)| a + 1 < b) {
         return None;
     }
     Some(lp)
+}
+
+fn knob_loop((start, end): (f32, f32), frames: usize) -> Option<(usize, usize)> {
+    let start = loop_frame(start, frames);
+    let end = loop_frame(end, frames);
+    (start < end).then_some((start, end))
 }
 
 /// `end = min(end, N - 1)`, then `start = min(start, end)`; no loop in an empty sample.

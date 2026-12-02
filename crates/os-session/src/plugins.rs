@@ -2044,6 +2044,73 @@ mod slot_tests {
         assert_eq!(std::fs::read(source).unwrap(), wav);
     }
 
+    #[test]
+    fn sampler_loop_knob_edit_keeps_both_boundary_frames_after_reopen() {
+        use crate::{project_io, session::Session, settings_file::SettingsStore};
+        use os_model::ChannelSound;
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("Two frame loop.wav");
+        let expected = [(0.25, -0.125), (0.5, -0.25)];
+        const SOURCE_FRAMES: usize = 33;
+        let pcm: Vec<_> = (0..SOURCE_FRAMES).flat_map(|frame| {
+            let (l, r) = match frame {
+                10 => expected[0],
+                11 => expected[1],
+                _ => (0.0, 0.0),
+            };
+            [l, r]
+        }).collect();
+        let mut wav = Vec::new();
+        os_engine::wav::write_f32_stereo(&mut wav, 48000, &pcm).unwrap();
+        std::fs::write(&source, &wav).unwrap();
+
+        let settings = SettingsStore::memory();
+        for keep_disk in [false, true] {
+            let mut model = crate::projects::test_project();
+            let channel = &mut model.channels[0];
+            channel.sample_path = Some(source.to_string_lossy().into_owned());
+            channel.sound.sampler_flags = Some(ChannelSound::USE_LOOP | if keep_disk { ChannelSound::KEEP_ON_DISK } else { 0 });
+            channel.sound.loop_points = Some([9, 11]);
+            let state = sampler_state(&settings, channel);
+            let edit = with_params(&state, &[
+                ("loop_start", serde_json::json!({ "f32": 10.0 / (SOURCE_FRAMES - 1) as f64 })),
+            ]).unwrap();
+            store_sampler(&settings, channel, &edit);
+            assert_eq!(channel.sound.loop_points, Some([10, 11]));
+
+            let mut saved = Session::new(model, crate::transport::Transport::new(None), SettingsStore::memory());
+            let project = dir.path().join(format!("Two frame loop {keep_disk}.lemon"));
+            let snapshot = saved.project.clone();
+            project_io::write_in(&mut saved, &project, snapshot, Vec::new(), project_io::WriteKind::Project, &mut |_| {}).0.unwrap();
+            let (_, reopened, _) = project_io::read(&project).unwrap();
+            let channel = &reopened.channels[0];
+            assert_eq!(channel.sound.loop_points, Some([10, 11]));
+
+            let mut plugins = Plugins::builtins();
+            plugins.set_rate(48000);
+            let index = plugins.index_of(LEMON_SAMPLER).unwrap();
+            let state = sampler_state(&settings, channel);
+            plugins.create_with(0, index, Some(&state)).unwrap();
+            let frames = {
+                let mut player = plugins.hosted[&0].plugin.lock().unwrap();
+                let (mut left, mut right) = ([0.0; 64], [0.0; 64]);
+                player.scheduled_note_start(0, channel.misc.root, 100.0 / 128.0, 0.0, Default::default(), 1);
+                player.process(48000, &mut left, &mut right);
+                (10..18).map(|i| (left[i], right[i])).collect::<Vec<_>>()
+            };
+            drop(plugins);
+            sweep_retired();
+            eprintln!("Reopened two-frame loop, keep on disk {keep_disk}: {frames:?}");
+            assert_eq!(frames, expected.repeat(4));
+
+            let mut edited = channel.clone();
+            store_sampler(&settings, &mut edited, &state);
+            assert_eq!(edited.sound.loop_points, Some([10, 11]));
+        }
+        assert_eq!(std::fs::read(source).unwrap(), wav);
+    }
+
     /// An instance whose holds are short is taken at once, or skipped; those with long holds wait, all of them together
     /// no longer than the budget: a project with many instances keeps its frame rate during playback.
     #[test]

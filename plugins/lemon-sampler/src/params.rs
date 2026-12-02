@@ -521,8 +521,7 @@ impl Default for SamplerParams {
         let frames = Arc::new(AtomicU32::new(0));
         let samples = |f: Arc<AtomicU32>| -> Fmt {
             Arc::new(move |v| {
-                let n = f.load(Ordering::Relaxed);
-                format!("{}", (v * n as f32).round() as i64)
+                loop_frame(v, f.load(Ordering::Relaxed) as usize).to_string()
             })
         };
         SamplerParams {
@@ -812,6 +811,11 @@ pub fn fx_from_knobs(k: &FxKnobs, file: Option<&SampleFx>) -> SampleFx {
         length_bits: range(k.length, file.map(|f| f.length_bits)),
         loop_follows_reverse: k.loop_follows,
     }
+}
+
+/// The inclusive frame index of a loop knob, whose full range runs from the first frame to the last.
+pub(crate) fn loop_frame(position: f32, frames: usize) -> usize {
+    (f64::from(position.clamp(0.0, 1.0)) * frames.saturating_sub(1) as f64).round() as usize
 }
 
 /// What builds the played sample: it is rebuilt when this changes (spec: audio/precomputed-effects.md).
