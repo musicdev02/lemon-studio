@@ -448,7 +448,10 @@ clips clears the locks. Both are one undo step, and the locks are saved in `.lem
 TOOLS > Set up for MIDI export asks first, then turns every sampler and instrument channel into a Lemon MIDI Out
 channel (MIDI channel 1, 2, 3 … in rack order, port 0, patch 1, on the master track, each with a cut group of its
 own; names, places and notes kept), as one undo step that brings the channels and their instruments back.
-Not yet (greyed in the menu bar): TOOLS > Control builder; VIEW > Script output.
+**View › Script output** shows diagnostics from Piano Roll scripts, including setup, previews, and Python errors.
+Scroll to earlier output, use **Latest** to return to the end, or **Clear** to empty the session log.
+
+**Tools › Control builder** is greyed in the menu bar.
 
 **Window positions.** Where the windows were when Lemon Studio closed comes back at the next start: the main
 window (its place and size, and whether it was maximized; brought back onto a screen if its screen is gone) and the

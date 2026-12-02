@@ -55,6 +55,8 @@ pub enum Win {
     PianoDlg,
     /// The event editor (spec: ui/event-editor.md).
     Events,
+    /// Output from scripts run in this application session.
+    ScriptOutput,
     /// A container's window: its effects with their wet and dry knobs (Lemon Studio's design: spec
     /// plugins/patcher/README.md §4.3).
     Container,
@@ -196,6 +198,9 @@ pub enum Action {
     Arp(crate::arpeggiate::Act),
     /// The Flam, Flip and Scale levels dialogs' switches and buttons (spec: as `Win::PianoDlg`).
     PianoDlg(crate::piano_dlg::Act),
+    ScriptOutputText,
+    ScriptOutputClear,
+    ScriptOutputLatest,
     /// The event editor's buttons and areas (spec: ui/event-editor.md).
     Events(crate::events::EvAct),
     /// Monitor debug panel: a slider (index into `monitor::PARAMS`), Reset, Save, Close.
@@ -1156,6 +1161,7 @@ pub struct State {
     pub arp: crate::arpeggiate::ArpUi,
     /// The piano roll's Flam, Flip and Scale levels dialogs: where each was, their settings, the preview session.
     pub piano_dlg: crate::piano_dlg::Ui,
+    pub(crate) script_output: crate::script_output::Log,
     /// Mixer selection, slot requests, meters (spec: ui/mixer.md).
     pub mixer: crate::mixer::MixerUi,
     /// Open child windows, bottom to top.
@@ -1741,6 +1747,7 @@ impl App {
                 strum: Default::default(),
                 arp: Default::default(),
                 piano_dlg: Default::default(),
+                script_output: Default::default(),
                 toggles: vec!["typing"],
                 clock: crate::clock::Clock::load(),
                 toolbar: views::toolbar::Opts::load(),
@@ -8234,6 +8241,11 @@ impl App {
     fn wheel_act(&mut self, dx: f32, dy: f32, shift: bool, ctrl: bool) -> Option<Win> {
         let (x, y) = self.mouse;
         let area = self.top_hit(x, y).map(|h| h.action.clone());
+        if matches!(area, Some(Action::ScriptOutputText)) {
+            let rows = views::script_output::rows(&self.state);
+            self.state.script_output.scroll(((dy + dx) * 3.0).round() as isize, rows);
+            return Some(Win::ScriptOutput);
+        }
         if matches!(area, Some(Action::BrowserList | Action::BrowserRow(_) | Action::BrowserTab(_))) {
             self.browser_wheel(dy + dx);
             return None;
@@ -9551,6 +9563,9 @@ impl App {
             Action::Palette(a) => self.palette_act(a),
             Action::Arp(a) => self.arp_act(a),
             Action::PianoDlg(a) => self.piano_dlg_act(a),
+            Action::ScriptOutputText => {}
+            Action::ScriptOutputClear => s.script_output.clear(),
+            Action::ScriptOutputLatest => s.script_output.latest(),
             Action::Events(a) => self.events_act(a),
             Action::Placeholder(name) => s.message = Some(off_text(name)),
             Action::Monitor => {

@@ -340,7 +340,7 @@ const VIEW_ITEMS: &[Item] = &[
     it("Plugin palette", "F8").on().cmd(MenuCmd::PluginPalette),
     it("Tap tempo", "Ctrl+F5").tick().cmd(MenuCmd::Window(Win::Tapper)),
     it("Touch controller", "Alt+F7").tick().cmd(MenuCmd::Window(Win::Touch)),
-    it("Script output", ""),
+    it("Script output", "").on().tick().cmd(MenuCmd::Window(Win::ScriptOutput)),
     it("Toolbars", "").sub().cmd(MenuCmd::Sub(Sub::Toolbars)),
     it("Plugin performance monitor", "").cmd(MenuCmd::Window(Win::Perf)),
     head("Layout"),
