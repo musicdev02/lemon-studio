@@ -763,8 +763,10 @@ and Touch controller. Kept with the program's settings, not the project. Which w
   playback sends its pan, volume, pitch-bend range, bank and program, as its On reset settings say. Its window sets
   the channel, port, patch (with the General MIDI names), bank and its two checks. **Map note color to MIDI
   channel** sends each Piano Roll color on its corresponding channel, including same-pitch notes that overlap.
-  The project keeps its MIDI Out state, including imported controller pages. Editing those pages, fine-pitch
-  bends, and MIDI file capture remain open.
+  With **Send pan, volume and pitch** enabled, fine pitch is sent before the note starts. Each MIDI channel has
+  an independent bend, and stopping playback centers used bends when the pitch reset is enabled.
+  The project keeps its MIDI Out state, including imported controller pages. Editing those pages and capturing
+  live MIDI output to files remain open.
 - The piano roll's Tools menu: Import MIDI file... into its channel (replacing or blending), Export as MIDI file...
 - Not yet: FL's FLEX mapping of the mod wheel and sustain pedal
 
