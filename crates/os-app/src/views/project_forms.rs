@@ -26,8 +26,66 @@ pub fn paint(ui: &mut Ui, s: &State, m: &Modal, f: &Form) {
         #[cfg(feature = "stock-soundfont")]
         Form::Capture(f) => capture(ui, s, m, f),
         #[cfg(feature = "stock-soundfont")]
+        Form::SampleMap(draft) => sample_map(ui, s, m, draft),
+        #[cfg(feature = "stock-soundfont")]
         Form::CaptureProgress { done, total } => capture_progress(ui, s, m, *done, *total),
     }
+}
+
+#[cfg(feature = "stock-soundfont")]
+fn sample_map(ui: &mut Ui, s: &State, m: &Modal, draft: &crate::sample_map_ui::Draft) {
+    use crate::sample_map_ui::{LABELS, ROWS, TITLE};
+    let r = place(s, m, 480.0, 325.0);
+    frame(ui, r, TITLE);
+    let list = Rect::new(r.x + 12.0, r.y + 34.0, r.w - 24.0, 104.0);
+    panel(ui, list);
+    if draft.zones.is_empty() {
+        label(ui, list.x + 10.0, list.y + 12.0, "Drop local samples here or choose Add audio", true);
+    }
+    for (i, zone) in draft.zones.iter().enumerate().skip(draft.visible()).take(ROWS) {
+        let row = Rect::new(list.x + 2.0, list.y + 2.0 + (i - draft.visible()) as f32 * 20.0, list.w - 4.0, 20.0);
+        let hovered = hit(ui, row, DHit::Form(FHit::Tile(i as u8)), "Edit the sample's zone");
+        if i == draft.selected || hovered {
+            ui.c.fill_rect(row, ui.t.button_hi);
+        }
+        let name = zone.path.file_name().unwrap_or(zone.path.as_os_str()).to_string_lossy();
+        ui.c.push_clip(Rect::new(row.x + 6.0, row.y, row.w - 104.0, row.h));
+        label(ui, row.x + 6.0, row.y + 2.0, &name, true);
+        ui.c.pop_clip();
+        label(ui, row.right() - 90.0, row.y + 2.0, &format!("Zone {} of {}", i + 1, draft.zones.len()), true);
+    }
+    let y = list.bottom() + 7.0;
+    for (i, (text, h, enabled)) in [
+        ("Add audio…", FHit::Folder, true),
+        ("Remove", FHit::Check(0), !draft.zones.is_empty()),
+        (if draft.auditioning.is_some() { "Stop" } else { "Preview" }, FHit::Auto, !draft.zones.is_empty()),
+        ("Previous zone", FHit::Tile(draft.selected.saturating_sub(1) as u8), draft.selected > 0),
+        ("Next zone", FHit::Tile(draft.selected.saturating_add(1) as u8), draft.selected + 1 < draft.zones.len()),
+    ].into_iter().enumerate() {
+        let rect = Rect::new(list.x + 90.0 * i as f32, y, 86.0, BTN_H);
+        let action = Action::Dlg(DHit::Form(h));
+        let down = enabled && ui.down(rect, &action);
+        let hovered = enabled && ui.hit(rect, action, text);
+        button(ui, rect, text, false, hovered, down, false);
+        if !enabled { ui.veil(rect, ui.t.sunken); }
+    }
+    for (i, caption) in LABELS.into_iter().enumerate() {
+        let x = list.x + (i % 2) as f32 * 224.0;
+        let y = y + 32.0 + (i / 2) as f32 * 25.0;
+        label(ui, x, y + 3.0, caption, !draft.zones.is_empty());
+        let rect = Rect::new(x + 120.0, y, 61.0, 21.0);
+        if draft.zones.is_empty() {
+            field_off(ui, rect, "");
+        } else {
+            field(ui, rect, &draft.fields[i], draft.focus == Some(i), DHit::Form(FHit::Field(i as u8)), caption);
+        }
+    }
+    if let Some(status) = &draft.status {
+        ui.c.push_clip(Rect::new(list.x, r.bottom() - 36.0, 210.0, 22.0));
+        label(ui, list.x, r.bottom() - 34.0, status, true);
+        ui.c.pop_clip();
+    }
+    buttons(ui, r, "Choose file…", "Choose a destination for the mapped SoundFont");
 }
 
 /// A label at (x, y).
@@ -135,7 +193,7 @@ fn capture_progress(ui: &mut Ui, s: &State, m: &Modal, done: usize, total: usize
     let r = place(s, m, 344.0, 143.0);
     frame(ui, r, crate::instrument_capture_ui::TITLE);
     let bar = Rect::new(r.x + 16.0, r.y + 62.0, r.w - 32.0, 10.0);
-    let status = if done == total { "Preparing SoundFont…".into() } else { format!("Captured {done} of {total} samples") };
+    let status = if done == total { "Preparing SoundFont…".into() } else { format!("Processed {done} of {total} samples") };
     label(ui, bar.x, r.y + 39.0, &status, true);
     ui.c.fill_rrect(bar, 3.0, ui.t.sunken);
     if done > 0 {
@@ -145,7 +203,7 @@ fn capture_progress(ui: &mut Ui, s: &State, m: &Modal, done: usize, total: usize
     let cancel = Rect::new(r.right() - BTN_W - 12.0, r.bottom() - BTN_H - 12.0, BTN_W, BTN_H);
     let act = Action::Dlg(DHit::Cancel);
     let down = ui.down(cancel, &act);
-    let over = ui.hit(cancel, act, "Cancel instrument capture (Esc)");
+    let over = ui.hit(cancel, act, "Cancel instrument creation (Esc)");
     button(ui, cancel, "Cancel", false, over, down, false);
 }
 

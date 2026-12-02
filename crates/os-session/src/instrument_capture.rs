@@ -23,6 +23,63 @@ const MAX_ZONES: usize = 24;
 const MAX_LAYERS: u8 = 8;
 const MAX_CAPTURE_MS: u32 = MAX_ZONES as u32 * 8000;
 
+pub const MAX_MAPPED_ZONES: usize = MAX_ZONES;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mapping {
+    pub path: PathBuf,
+    pub low: u8,
+    pub high: u8,
+    pub root: u8,
+    pub velocity: [u8; 2],
+}
+
+impl Mapping {
+    pub fn from_sample(path: PathBuf, default_root: u8) -> Self {
+        let root = os_engine::sample::wav_tags(&path).unity_note.unwrap_or(default_root);
+        Self { path, low: root, high: root, root, velocity: [0, 127] }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let [low_velocity, high_velocity] = self.velocity;
+        if self.low > self.high || self.high > 127 || self.root > 127 || low_velocity > high_velocity || high_velocity > 127 {
+            return Err("Enter ordered MIDI key and velocity ranges in 0–127 and a root key in 0–127".into());
+        }
+        if !self.path.is_file() {
+            return Err(format!("Could not find {}", self.path.display()));
+        }
+        Ok(())
+    }
+}
+
+fn validate_mappings(mappings: &[Mapping]) -> Result<(), String> {
+    if !(1..=MAX_MAPPED_ZONES).contains(&mappings.len()) {
+        return Err(format!("Add 1–{MAX_MAPPED_ZONES} sample zones"));
+    }
+    mappings.iter().try_for_each(Mapping::validate)
+}
+
+pub fn preview(s: &Session, mappings: &[Mapping], key: u8, velocity: u8) -> Result<os_model::Project, String> {
+    validate_mappings(mappings)?;
+    if key > 127 || !(1..=127).contains(&velocity) {
+        return Err("Use a preview key in 0–127 and a velocity in 1–127".into());
+    }
+    let mut project = crate::projects::empty_project(&s.settings);
+    let length = u32::from(project.ppq) * 8;
+    for mapping in mappings.iter().filter(|m| (m.low..=m.high).contains(&key) && (m.velocity[0]..=m.velocity[1]).contains(&velocity)) {
+        let index = project.channels.len() as u16;
+        let mut channel = crate::projects::sampler_channel(index, "Zone preview", 0);
+        channel.misc.root = mapping.root;
+        channel.sample_path = Some(mapping.path.to_str().ok_or("The sample path needs to be valid Unicode")?.into());
+        project.channels.push(channel);
+        project.patterns[0].notes.push(os_model::Note { key: u16::from(key), velocity, length, ..os_model::Note::step(index, 0) });
+    }
+    if project.channels.is_empty() {
+        return Err("This key and velocity are outside the mapped zones".into());
+    }
+    Ok(project)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Settings {
     pub low: u8,
@@ -112,7 +169,7 @@ impl Signals {
 
 /// An offline capture owned by the UI. The extra reference keeps the detached plugin's destructor on the UI thread.
 pub struct Job {
-    _source: SharedPlugin,
+    _source: Option<SharedPlugin>,
     signals: Arc<Signals>,
     total: usize,
     worker: Option<JoinHandle<Result<Bank, String>>>,
@@ -121,6 +178,47 @@ pub struct Job {
 impl Job {
     /// Snapshot the live state and activate a detached source on the UI thread, then start its audio worker.
     pub fn start(s: &Session, row: usize, name: &str, target: &Path, settings: Settings) -> Result<Self, String> {
+        let plan = settings.plan()?;
+        let total = plan.len();
+        let source = detached(s, row)?;
+        let tempo = s.project.tempo.unwrap_or(130.0).max(1.0);
+        let signature = s.project.signature().unwrap_or((4, 4));
+        let audio = Arc::clone(&source);
+        Self::start_job(name, target, total, Some(source), move |signals| {
+            capture(&audio, settings, &plan, tempo, signature, signals)
+        })
+    }
+
+    /// Stage a mapped instrument from local audio on the capture worker.
+    pub fn map(name: &str, target: &Path, mappings: Vec<Mapping>) -> Result<Self, String> {
+        validate_mappings(&mappings)?;
+        Self::start_job(name, target, mappings.len(), None, move |signals| {
+            let mut zones = Vec::with_capacity(mappings.len());
+            let mut frames = 0;
+            for mapping in mappings {
+                signals.check()?;
+                let sample = os_engine::sample::load_shared(&mapping.path).map_err(|e| e.to_string())?;
+                frames += sample.frames();
+                if frames > (MAX_CAPTURE_MS / 1000 * RATE) as usize {
+                    return Err("Shorten the audio or use fewer mapped zones".into());
+                }
+                if sample.frames() == 0 || sample.rate == 0 {
+                    return Err(format!("{} contains no audio", mapping.path.display()));
+                }
+                zones.push(Zone {
+                    low: mapping.low, high: mapping.high, root: mapping.root, rate: sample.rate,
+                    velocity: mapping.velocity, left: sample.left.clone(), right: sample.right.clone(),
+                });
+                signals.completed.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(zones)
+        })
+    }
+
+    fn start_job(
+        name: &str, target: &Path, total: usize, source: Option<SharedPlugin>,
+        render: impl FnOnce(&Signals) -> Result<Vec<Zone>, String> + Send + 'static,
+    ) -> Result<Self, String> {
         let path = std::path::absolute(target).map_err(|e| e.to_string())?;
         if std::fs::symlink_metadata(&path).is_ok() {
             return Err("Choose a new SoundFont file name".into());
@@ -131,20 +229,14 @@ impl Job {
         let stored = path.to_str().filter(|text| text.chars().count() <= usize::from(u8::MAX)
             && text.chars().all(|c| c != '\0' && u8::try_from(c).is_ok()))
             .ok_or("Choose a SoundFont path that fits in 255 Latin-1 characters")?.to_owned();
-        let plan = settings.plan()?;
-        let total = plan.len();
-        let source = detached(s, row)?;
-        let tempo = s.project.tempo.unwrap_or(130.0).max(1.0);
-        let signature = s.project.signature().unwrap_or((4, 4));
         let signals = Arc::new(Signals::default());
-        let worker = std::thread::Builder::new().name("capture-instrument".into()).spawn({
-            let audio = Arc::clone(&source);
+        let worker = std::thread::Builder::new().name("build-instrument".into()).spawn({
             let signals = Arc::clone(&signals);
             let name = name.to_owned();
             move || {
-                let zones = capture(&audio, settings, &plan, tempo, signature, &signals)?;
+                let zones = render(&signals)?;
                 signals.check()?;
-                let bytes = capture_font::encode(&name, RATE, &zones);
+                let bytes = capture_font::encode(&name, &zones);
                 drop(zones);
                 signals.check()?;
                 let font = Font::parse(&bytes)?;
@@ -324,7 +416,7 @@ fn capture(source: &SharedPlugin, settings: Settings, plan: &[CaptureNote], temp
                 *sample *= i as f32 / fade as f32;
             }
         }
-        zones.push(Zone { low, high, root, velocity: velocity_range, left, right });
+        zones.push(Zone { low, high, root, rate: RATE, velocity: velocity_range, left, right });
         signals.completed.fetch_add(1, Ordering::Relaxed);
     }
     if !zones.iter().any(|z| z.left.iter().chain(&z.right).any(|sample| sample.abs() > 1.0 / 32_767.0)) {
@@ -367,6 +459,62 @@ mod tests {
         s.plugins = crate::plugins::Plugins::builtins();
         s.plugins.set_rate(RATE);
         s
+    }
+
+    #[test]
+    fn mapped_user_audio_previews_velocity_zones_and_plays_from_reopened_bank() {
+        use os_engine::{Engine, PlayMode, SampleLibrary};
+        let (dir, mut s) = fixture("mapping");
+        let mut low = Mapping::from_sample(dir.join("source.wav"), 60);
+        (low.low, low.high, low.velocity) = (57, 67, [0, 63]);
+        let alternate = dir.join("alternate.wav");
+        let rate = 24_000;
+        let audio: Vec<_> = (0..3000).flat_map(|i| {
+            let v = (std::f32::consts::TAU * i as f32 * 880.0 / rate as f32).sin() * 0.4;
+            [v, -v * 0.5]
+        }).collect();
+        os_engine::wav::write_f32_stereo(&mut File::create(&alternate).unwrap(), rate, &audio).unwrap();
+        let high = Mapping { path: alternate, velocity: [64, 127], ..low.clone() };
+        let zone_map = vec![low, high];
+        let crossings = |a: &[f32]| a.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
+        let previewed = |velocity| {
+            let p = preview(&s, &zone_map, 60, velocity).unwrap();
+            assert_eq!(p.channels.len(), 1);
+            let mut tape = Vec::new();
+            Engine::new(&p, &mut SampleLibrary::default(), RATE, PlayMode::Pattern(1)).render_ticks(24, &mut tape);
+            crossings(&tape.into_iter().step_by(2).take(2048).collect::<Vec<_>>())
+        };
+        let (low_preview, high_preview) = (previewed(63), previewed(64));
+        assert!((high_preview as isize - 2 * low_preview as isize).abs() <= 2 && low_preview > 10);
+        assert!(preview(&s, &zone_map, 68, 64).is_err());
+
+        let target = dir.join("Map.sf2");
+        let state = Job::map("Map", &target, zone_map).unwrap().finish().unwrap().unwrap().publish().unwrap();
+        let font = Font::open(&target).unwrap();
+        assert_eq!(font.samples.iter().map(|sample| (sample.root, sample.rate)).collect::<Vec<_>>(),
+            [(60, 48_000), (60, 48_000), (60, 24_000), (60, 24_000)]);
+        assert_ne!(font.voices(0, 60, 63)[0].sample, font.voices(0, 60, 64)[0].sample);
+        let row = crate::projects::add_plugin_channel_in(&mut s, crate::soundfont::FILE_NAME, "Map".into(), state);
+        let path = dir.join("Mapped.lemon");
+        let before = s.project.clone();
+        crate::project_io::write_in(&mut s, &path, before, Vec::new(), crate::project_io::WriteKind::Project, &mut |_| {}).0.unwrap();
+        let (_, reopened, _) = crate::project_io::read(&path).unwrap();
+        let mut back = session(reopened);
+        crate::soundfont::sync_soundfont(&mut back);
+        let mut plug = back.plugins.hosted[&row].plugin.lock().unwrap();
+        for (velocity, wanted) in [(63, low_preview), (64, high_preview)] {
+            plug.reset();
+            plug.note_on(0, 60, f32::from(velocity as u8) / 127.0);
+            let (mut l, mut r) = ([0.0; 2048], [0.0; 2048]);
+            Instrument::process(&mut *plug, RATE, &mut l, &mut r);
+            assert!(r.iter().any(|x| x.abs() > 0.01));
+            assert!((crossings(&l) as isize - wanted as isize).abs() <= 2);
+        }
+        drop(plug);
+        drop(back);
+        drop(s);
+        crate::plugins::sweep_retired();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

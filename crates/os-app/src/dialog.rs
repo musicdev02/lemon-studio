@@ -107,6 +107,10 @@ pub enum Then {
     /// Write a bank from a detached source, then add it as a rack instrument.
     #[cfg(feature = "stock-soundfont")]
     CaptureInstrument(crate::instrument_capture_ui::Form),
+    #[cfg(feature = "stock-soundfont")]
+    MapSample,
+    #[cfg(feature = "stock-soundfont")]
+    SaveSampleMap(crate::sample_map_ui::Draft),
     /// The replace question of the Save dialog under it: Yes answers that dialog with this path.
     Replace(PathBuf),
     /// File ▸ Browser extra search folders: the folder for this row (`App::search_folder_chosen`).
@@ -796,6 +800,9 @@ impl App {
             self.invalidate();
         } else if crate::loop_starter_ui::draft_top(self) {
             crate::loop_starter_ui::add_path(self, &p);
+        } else {
+            #[cfg(feature = "stock-soundfont")]
+            crate::sample_map_ui::add_path(self, p);
         }
     }
 

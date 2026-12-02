@@ -10,13 +10,14 @@ pub(super) struct Zone {
     pub low: u8,
     pub high: u8,
     pub root: u8,
+    pub rate: u32,
     pub velocity: [u8; 2],
     pub left: Vec<f32>,
     pub right: Vec<f32>,
 }
 
 /// A 16-bit stereo SF2. Two panned sample zones share each pitch range and root.
-pub(super) fn encode(name: &str, rate: u32, zones: &[Zone]) -> Vec<u8> {
+pub(super) fn encode(name: &str, zones: &[Zone]) -> Vec<u8> {
     let peak = zones.iter().flat_map(|z| z.left.iter().chain(&z.right)).fold(1.0f32, |p, x| p.max(x.abs()));
 
     let mut info = b"INFO".to_vec();
@@ -53,7 +54,7 @@ pub(super) fn encode(name: &str, rate: u32, zones: &[Zone]) -> Vec<u8> {
             let index = (n * 2 + side) as u16;
             let end = offset + samples.len() as u32;
             headers.extend(label(&format!("K{} V{} {}", zone.root, zone.velocity[0], if side == 0 { "L" } else { "R" })));
-            for value in [offset, end, offset, end, rate] {
+            for value in [offset, end, offset, end, zone.rate] {
                 headers.extend(value.to_le_bytes());
             }
             headers.extend([zone.root, 0]);

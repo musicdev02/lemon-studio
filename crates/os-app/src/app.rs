@@ -2437,6 +2437,20 @@ impl App {
                     crate::instrument_capture_ui::save_chosen(self, form, p);
                 }
             }
+            #[cfg(feature = "stock-soundfont")]
+            Then::MapSample => {
+                if let Some(path) = file {
+                    crate::sample_map_ui::add_path(self, path);
+                }
+            }
+            #[cfg(feature = "stock-soundfont")]
+            Then::SaveSampleMap(draft) => {
+                if let Some(path) = file {
+                    crate::sample_map_ui::save(self, draft, path);
+                } else {
+                    self.show_form(crate::dialog::Body::Project(crate::project_forms::Form::SampleMap(draft)));
+                }
+            }
             // Cancel and the caption's × change nothing.
             Then::StretchClips(rows, method) => {
                 if reply == Reply::Button(Answer::Ok) {

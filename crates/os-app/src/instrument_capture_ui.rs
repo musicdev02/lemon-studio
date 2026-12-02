@@ -22,7 +22,7 @@ pub struct Form {
 
 pub(crate) struct Pending {
     job: capture::Job,
-    form: Form,
+    form: project_forms::Form,
     name: String,
     target: PathBuf,
 }
@@ -101,12 +101,8 @@ pub fn choose_file(app: &mut App, form: Form) {
 
 pub fn save_chosen(app: &mut App, form: Form, target: PathBuf) {
     match begin(app, &form, &target) {
-        Ok((job, name)) => {
-            let (_, total) = job.progress();
-            app.instrument_capture = Some(Pending { job, form, name, target });
-            app.show_form(Body::Project(project_forms::Form::CaptureProgress { done: 0, total }));
-        }
-        Err(problem) => retry(app, form, &problem),
+        Ok((job, name)) => start(app, job, name, target, project_forms::Form::Capture(form)),
+        Err(problem) => retry(app, project_forms::Form::Capture(form), &problem),
     }
 }
 
@@ -124,8 +120,14 @@ fn begin(app: &App, form: &Form, target: &Path) -> Result<(capture::Job, String)
     Ok((job, name.to_owned()))
 }
 
-fn retry(app: &mut App, form: Form, problem: &str) {
-    app.show_form(Body::Project(project_forms::Form::Capture(form)));
+pub(crate) fn start(app: &mut App, job: capture::Job, name: String, target: PathBuf, form: project_forms::Form) {
+    let (_, total) = job.progress();
+    app.instrument_capture = Some(Pending { job, form, name, target });
+    app.show_form(Body::Project(project_forms::Form::CaptureProgress { done: 0, total }));
+}
+
+pub(crate) fn retry(app: &mut App, form: project_forms::Form, problem: &str) {
+    app.show_form(Body::Project(form));
     app.tell(Kind::Warning, TITLE, dialog::spans(&[problem]));
 }
 
@@ -148,6 +150,7 @@ pub(crate) fn cancel(app: &mut App, report: bool) {
 }
 
 pub(crate) fn tick(app: &mut App) {
+    crate::sample_map_ui::tick(app);
     let Some(pending) = &app.instrument_capture else { return };
     if !pending.job.ready() {
         let (done, _) = pending.job.progress();

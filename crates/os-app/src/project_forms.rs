@@ -29,6 +29,8 @@ pub enum Form {
     #[cfg(feature = "stock-soundfont")]
     Capture(crate::instrument_capture_ui::Form),
     #[cfg(feature = "stock-soundfont")]
+    SampleMap(crate::sample_map_ui::Draft),
+    #[cfg(feature = "stock-soundfont")]
     CaptureProgress { done: usize, total: usize },
     /// The rack's local Loop Starter draft.
     LoopStarter(crate::loop_starter_ui::Draft),
@@ -154,6 +156,20 @@ impl App {
 
     /// A click on a part of the top form; `Some` closes it with that answer.
     pub fn form_click(&mut self, h: FHit) -> Option<Reply> {
+        #[cfg(feature = "stock-soundfont")]
+        if let Some(Form::SampleMap(draft)) = top(self) {
+            match h {
+                FHit::Folder => crate::sample_map_ui::browse(self),
+                FHit::Auto => crate::sample_map_ui::audition(self),
+                FHit::Check(0) => draft.remove(),
+                FHit::Tile(i) => draft.select(usize::from(i)),
+                FHit::Field(i) => draft.focus(usize::from(i)),
+                FHit::Main => return self.form_accept(),
+                _ => {}
+            }
+            self.invalidate();
+            return None;
+        }
         if matches!(top(self), Some(Form::Save(_))) {
             return self.save_form_click(h);
         }
@@ -255,6 +271,17 @@ impl App {
 
     /// The form's main button (or Enter): its answer once its fields are right, else a message over it.
     fn form_accept(&mut self) -> Option<Reply> {
+        #[cfg(feature = "stock-soundfont")]
+        if let Some(Form::SampleMap(draft)) = top(self) {
+            return match draft.mappings() {
+                Ok(_) => Some(Reply::Button(Answer::Ok)),
+                Err(problem) => {
+                    draft.status = Some(problem);
+                    self.invalidate();
+                    None
+                }
+            };
+        }
         if let Some(Form::LoopStarter(draft)) = top(self) {
             return match draft.fallback() {
                 Ok(_) => Some(Reply::Button(Answer::Ok)),
@@ -308,6 +335,18 @@ impl App {
             Key::Named(NamedKey::Escape) => return Some(Reply::Button(Answer::Cancel)),
             Key::Named(NamedKey::Enter) => return self.form_accept(),
             _ => {}
+        }
+        #[cfg(feature = "stock-soundfont")]
+        if let Some(Form::SampleMap(draft)) = top(self) {
+            match (key, draft.focus) {
+                (Key::Named(NamedKey::Tab), focus) => draft.focus(focus.map_or(0, |i| (i + 1) % draft.fields.len())),
+                (key, Some(i)) => { draft.fields[i].key(key, ctrl, alt); }
+                (Key::Named(NamedKey::ArrowUp), None) => draft.select(draft.selected.saturating_sub(1)),
+                (Key::Named(NamedKey::ArrowDown), None) => draft.select(draft.selected.saturating_add(1)),
+                _ => {}
+            }
+            self.invalidate();
+            return None;
         }
         if let Some(Form::LoopStarter(draft)) = top(self) {
             if *key == Key::Named(NamedKey::Tab) {
@@ -381,6 +420,15 @@ impl App {
             Form::Capture(f) => {
                 if reply == Reply::Button(Answer::Ok) {
                     crate::instrument_capture_ui::choose_file(self, f);
+                }
+            }
+            #[cfg(feature = "stock-soundfont")]
+            Form::SampleMap(mut draft) => {
+                if draft.auditioning.take().is_some() {
+                    self.state.session.transport.stop_preview();
+                }
+                if reply == Reply::Button(Answer::Ok) {
+                    crate::sample_map_ui::choose_bank(self, draft);
                 }
             }
             #[cfg(feature = "stock-soundfont")]

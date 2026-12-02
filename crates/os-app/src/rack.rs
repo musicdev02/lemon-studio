@@ -1435,6 +1435,8 @@ pub enum RCmd {
     LoopStarterLayout(os_session::loop_starter::Layout),
     #[cfg(feature = "stock-soundfont")]
     CreateInstrument(usize),
+    #[cfg(feature = "stock-soundfont")]
+    MapSamples,
     Rotate(usize, i32),
     // LED menu (§10).
     Solo(usize),
@@ -1552,6 +1554,8 @@ pub fn options_menu(s: &State, x: f32, y: f32) -> Popup {
     width.push(it("Size to fit", RCmd::SizeToFit));
     let items = vec![
         PItem::sub("Add one", add_one_items(s)),
+        #[cfg(feature = "stock-soundfont")]
+        it("Create instrument from samples…", RCmd::MapSamples),
         it("Loop Starter…", RCmd::LoopStarter),
         it("Remove unused audio clips", RCmd::Purge),
         PItem::head("Channels"),
@@ -2097,6 +2101,11 @@ fn run_now(app: &mut App, c: RCmd) -> Option<String> {
         crate::instrument_capture_ui::open(app, r);
         return None;
     }
+    #[cfg(feature = "stock-soundfont")]
+    if c == RCmd::MapSamples {
+        crate::sample_map_ui::open(app);
+        return None;
+    }
     if let RCmd::Output(r, k, port) = c {
         return set_output(app, r, k, port);
     }
@@ -2442,7 +2451,7 @@ fn run_now(app: &mut App, c: RCmd) -> Option<String> {
         | RCmd::Output(..)
         | RCmd::AutoMapOutputs(_) => None,
         #[cfg(feature = "stock-soundfont")]
-        RCmd::CreateInstrument(_) => None,
+        RCmd::CreateInstrument(_) | RCmd::MapSamples => None,
     };
     // Channels let go without asking (`ask_delete`) are deleted now.
     let msg = match app.state.rack.delete_now.take() {
