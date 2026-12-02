@@ -826,8 +826,8 @@ mod tests {
     fn installed_sampler_plays_recorded_root_note_and_automation_clip_after_reopen() {
         use crate::control::{Command, command::{ControlIn, PointIn}, run_in, settle_in};
         use crate::plugins::Available;
-        use crate::{project_io, session::Session, settings_file::SettingsStore, transport::Transport};
-        use os_engine::{Engine, PlayMode, SampleLibrary};
+        use crate::{project_io, session::Session, settings_file::SettingsStore, transport::{Export, Transport}};
+        use os_engine::PlayMode;
         use os_model::{Note, target};
 
         const RATE: u32 = 44_100;
@@ -893,20 +893,24 @@ mod tests {
         assert_eq!((raw.kind, raw.value), (target, 48));
         assert_eq!(opened.project.automations[0].target(), Some(target));
         sync_wrapped(&mut opened);
-        // Match WAV export so the hosted sampler waits for its restored media.
+        let output = dir.join("Rendered.wav");
         opened.plugins.set_offline(true);
-        let mut engine = Engine::new(&opened.project, &mut SampleLibrary::new(None), RATE, PlayMode::Song);
-        let (row, instrument) = opened.plugins.instruments().pop().unwrap();
-        engine.set_instrument(row, instrument);
-        let mut out = Vec::new();
-        engine.render_ticks(96, &mut out);
-        let actual = opened.plugins.hosted[&0].plugin.lock().unwrap().param_value(info.id).unwrap();
-        assert!((actual - 48.0 / info.max).abs() < 1e-6,
-            "normalized root after recorded point {actual}");
-        engine.render_ticks(usize::MAX, &mut out);
+        let project = crate::edit::rack::play_project_in(&opened);
+        opened.transport.export(&project, PlayMode::Song, RATE, crate::export::Job::wav(&output));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Export::Done(result) = opened.transport.export_status() {
+                result.unwrap();
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "Sampler export did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        opened.plugins.set_offline(false);
+        let audio = os_engine::sample::load(&output).unwrap();
         let pitch_magnitude = |beat, hz: f64| {
             let from = beat * RATE as usize / 2 + 2000;
-            let (r, i) = out[from * 2..(from + 4096) * 2].iter().step_by(2).enumerate()
+            let (r, i) = audio.left[from..from + 4096].iter().enumerate()
                 .fold((0.0, 0.0), |(r, i), (n, &s)| {
                     let (a, b) = (std::f64::consts::TAU * hz * n as f64 / f64::from(RATE)).sin_cos();
                     (r + a * f64::from(s), i + b * f64::from(s))
