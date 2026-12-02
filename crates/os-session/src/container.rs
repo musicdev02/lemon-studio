@@ -46,12 +46,13 @@ pub const CONTAINER: &str = "Lemon Container";
 
 /// The state's first bytes and version (1: without the members' ids; 2: without their kinds; 3: without their CPU
 /// switches, names, colours and icons; 4: without explicit stereo audio routes; 5: without note inputs;
-/// 6: without macros; 7: without connections between note ports).
+/// 6: without macros; 7: without connections between note ports; 8: without auxiliary audio ports).
 pub const MAGIC: &[u8; 4] = b"LCNT";
 const AUDIO_ROUTES: u32 = 5;
 const NOTE_INPUTS: u32 = 6;
 const MACROS: u32 = 7;
-pub const VERSION: u32 = 8;
+const NOTE_ROUTES: u32 = 8;
+pub const VERSION: u32 = 9;
 
 /// Optional routing layers. A missing layer keeps the serial stack's original defaults.
 #[derive(Default)]
@@ -60,6 +61,14 @@ pub(crate) struct Wiring {
     pub notes: Option<Vec<u32>>,
     pub macros: Vec<MacroControl>,
     pub note_routes: Vec<NoteRoute>,
+}
+
+impl Wiring {
+    pub fn uses_auxiliary_audio(&self) -> bool {
+        self.audio.iter().flatten().any(|route|
+            matches!(route.from, AudioEndpoint::MemberAux(..)) || matches!(route.to, AudioEndpoint::MemberAux(..))
+        )
+    }
 }
 
 /// A member's kind in the state (version 3): bit 0 set for an instrument.
@@ -119,7 +128,8 @@ pub(crate) fn encode_routed(members: &[Member], routes: Option<&[AudioRoute]>) -
 
 pub(crate) fn encode_with_wiring(members: &[Member], wiring: &Wiring) -> Vec<u8> {
     let mut b = MAGIC.to_vec();
-    let version = if !wiring.note_routes.is_empty() { VERSION }
+    let version = if wiring.uses_auxiliary_audio() { VERSION }
+        else if !wiring.note_routes.is_empty() { NOTE_ROUTES }
         else if !wiring.macros.is_empty() { MACROS }
         else if wiring.notes.is_some() { NOTE_INPUTS }
         else if wiring.audio.is_some() { AUDIO_ROUTES }
@@ -148,15 +158,18 @@ pub(crate) fn encode_with_wiring(members: &[Member], wiring: &Wiring) -> Vec<u8>
     }
     if let Some(routes) = &wiring.audio {
         // Zero stands for the container's input in the source column and its output in the destination column.
-        let port = |p: AudioEndpoint| match p {
-            AudioEndpoint::Member(id) => id,
-            AudioEndpoint::Input | AudioEndpoint::Output => 0,
+        let bus = |p| match p {
+            AudioEndpoint::MemberAux(_, bus) => u32::from(bus) + 1,
+            _ => 0,
         };
         b.extend((routes.len() as u32).to_le_bytes());
         for route in routes {
-            b.extend(port(route.from).to_le_bytes());
-            b.extend(port(route.to).to_le_bytes());
+            b.extend(route.from.member().unwrap_or(0).to_le_bytes());
+            b.extend(route.to.member().unwrap_or(0).to_le_bytes());
             b.extend(route.gain.to_le_bytes());
+            if version == VERSION {
+                b.extend((bus(route.from) | (bus(route.to) << 8)).to_le_bytes());
+            }
         }
     } else if version >= NOTE_INPUTS {
         b.extend(u32::MAX.to_le_bytes());
@@ -185,7 +198,7 @@ pub(crate) fn encode_with_wiring(members: &[Member], wiring: &Wiring) -> Vec<u8>
             }
         }
     }
-    if version == VERSION {
+    if version >= NOTE_ROUTES {
         b.extend((wiring.note_routes.len() as u32).to_le_bytes());
         for route in &wiring.note_routes {
             b.extend(route.from.to_le_bytes());
@@ -222,11 +235,12 @@ pub fn has_note_inputs(b: &[u8]) -> bool {
 
 pub fn has_macros(b: &[u8]) -> bool {
     version(b) == Some(MACROS)
-        || (version(b) == Some(VERSION) && decode_routed(b).is_some_and(|(_, w)| !w.macros.is_empty()))
+        || (version(b).is_some_and(|v| v >= NOTE_ROUTES) && decode_routed(b).is_some_and(|(_, w)| !w.macros.is_empty()))
 }
 
 pub fn has_note_routes(b: &[u8]) -> bool {
-    version(b) == Some(VERSION)
+    version(b) == Some(NOTE_ROUTES)
+        || (version(b) == Some(VERSION) && decode_routed(b).is_some_and(|(_, w)| !w.note_routes.is_empty()))
 }
 
 pub(crate) fn version(b: &[u8]) -> Option<u32> {
@@ -246,6 +260,11 @@ pub(crate) fn validate_wiring(list: &[Member], wiring: &Wiring) -> Result<(), &'
     let is_instrument = |id| list.iter().any(|m| m.id == id && m.instrument);
     if wiring.note_routes.iter().any(|r| !is_instrument(r.from) || !is_instrument(r.to)) {
         return Err("Connect note routes between instrument members");
+    }
+    if wiring.audio.iter().flatten().any(|route|
+        matches!(route.to, AudioEndpoint::MemberAux(id, _) if is_instrument(id))
+    ) {
+        return Err("Connect auxiliary audio inputs to effect members");
     }
     let ids: Vec<_> = list.iter().map(|m| m.id).collect();
     chain::validate_graph(&ids, wiring.audio.as_deref(), &wiring.note_routes)
@@ -297,15 +316,26 @@ pub(crate) fn decode_routed(b: &[u8]) -> Option<(Vec<Member>, Wiring)> {
         let count = word(&mut at)?;
         if version == AUDIO_ROUTES || count != u32::MAX {
             let count = usize::try_from(count).ok()?;
-            if b.len().checked_sub(at)? < count.checked_mul(12)? {
+            let route_size = if version == VERSION { 16 } else { 12 };
+            if b.len().checked_sub(at)? < count.checked_mul(route_size)? {
                 return None;
             }
             let mut edges = Vec::with_capacity(count);
             for _ in 0..count {
                 let (from, to, gain) = (word(&mut at)?, word(&mut at)?, f32::from_bits(word(&mut at)?));
+                let buses = if version == VERSION { word(&mut at)? } else { 0 };
+                if buses > 0xffff {
+                    return None;
+                }
+                let end = |member, bus: u32, terminal| match (member, bus) {
+                    (0, 0) => Some(terminal),
+                    (0, _) => None,
+                    (id, 0) => Some(AudioEndpoint::Member(id)),
+                    (id, n) => Some(AudioEndpoint::MemberAux(id, (n - 1) as u8)),
+                };
                 edges.push(AudioRoute {
-                    from: if from == 0 { AudioEndpoint::Input } else { AudioEndpoint::Member(from) },
-                    to: if to == 0 { AudioEndpoint::Output } else { AudioEndpoint::Member(to) },
+                    from: end(from, buses & 0xff, AudioEndpoint::Input)?,
+                    to: end(to, buses >> 8, AudioEndpoint::Output)?,
                     gain,
                 });
             }
@@ -351,9 +381,9 @@ pub(crate) fn decode_routed(b: &[u8]) -> Option<(Vec<Member>, Wiring)> {
             }
             chain::validate_macros(&v.iter().map(|m| m.id).collect::<Vec<_>>(), &wiring.macros).ok()?;
         }
-        if version == VERSION {
+        if version >= NOTE_ROUTES {
             let count = usize::try_from(word(&mut at)?).ok()?;
-            if count == 0 || count > v.len().saturating_mul(v.len().saturating_sub(1))
+            if (version == NOTE_ROUTES && count == 0) || count > v.len().saturating_mul(v.len().saturating_sub(1))
                 || b.len().checked_sub(at)? != count.checked_mul(8)?
             {
                 return None;
@@ -362,12 +392,53 @@ pub(crate) fn decode_routed(b: &[u8]) -> Option<(Vec<Member>, Wiring)> {
                 wiring.note_routes.push(NoteRoute { from: word(&mut at)?, to: word(&mut at)? });
             }
         }
+        if version == VERSION && !wiring.uses_auxiliary_audio() {
+            return None;
+        }
         validate_wiring(&v, &wiring).ok()?;
         if at != b.len() {
             return None;
         }
     }
     Some((v, wiring))
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::*;
+
+    #[test]
+    fn auxiliary_buses_keep_existing_macro_and_note_connections_in_the_same_patch() {
+        let members = [
+            Member { id: 1, instrument: true, ..Member::default() },
+            Member { id: 2, instrument: true, ..Member::default() },
+            Member { id: 3, ..Member::default() },
+        ];
+        let mut wiring = Wiring {
+            audio: Some(vec![AudioRoute { from: AudioEndpoint::Member(3), to: AudioEndpoint::Output, gain: 1.0 }]),
+            notes: Some(vec![1]),
+            note_routes: vec![NoteRoute { from: 1, to: 2 }],
+            macros: vec![MacroControl { id: 0, name: "Mix".into(), value: 0.5, links: vec![MacroLink {
+                member: 3, item: MEMBER_WET, low: 0.0, high: 1.0, restore: 0.75,
+            }] }],
+        };
+        let legacy = encode_with_wiring(&members, &wiring);
+        assert_eq!(version(&legacy), Some(NOTE_ROUTES));
+        let routes = wiring.audio.as_mut().unwrap();
+        routes.push(AudioRoute { from: AudioEndpoint::MemberAux(2, 1), to: AudioEndpoint::MemberAux(3, 2), gain: 0.25 });
+        let packed = encode_with_wiring(&members, &wiring);
+        assert_eq!(version(&packed), Some(VERSION));
+        let (decoded, back) = decode_routed(&packed).unwrap();
+        assert_eq!(decoded, members);
+        assert_eq!(back.audio, wiring.audio);
+        assert_eq!(back.notes, wiring.notes);
+        assert_eq!(back.note_routes, wiring.note_routes);
+        assert_eq!(back.macros, wiring.macros);
+        assert_eq!(encode_with_wiring(&decoded, &back), packed);
+
+        wiring.audio.as_mut().unwrap().pop();
+        assert_eq!(encode_with_wiring(&members, &wiring), legacy);
+    }
 }
 
 /// Whether channel `ch` is a container (its instrument a chain).
@@ -443,7 +514,20 @@ pub struct Live {
     pub fx: Arc<Mutex<Chain>>,
     note_sources: Vec<u32>,
     note_only: Vec<u32>,
+    audio_ports: BTreeMap<u32, MemberAudioPorts>,
     scan_generation: u64,
+}
+
+pub struct MemberAudioPorts {
+    inputs: Vec<Option<String>>,
+    outputs: Vec<Option<String>>,
+}
+
+pub fn auxiliary_audio_ports(s: &crate::session::Session, t: u16, k: u8, member: u32, output: bool) -> &[Option<String>] {
+    let Some(ports) = s.plugins.containers.get(&place_key(t, k)).and_then(|live| live.audio_ports.get(&member)) else {
+        return &[];
+    };
+    if output { &ports.outputs } else { &ports.inputs }
 }
 
 pub fn sends_notes(s: &crate::session::Session, row: u16, member: u32) -> bool {
@@ -560,6 +644,7 @@ pub enum CAct {
     NoteRouteMenu(u32),
     AudioSource(AudioEndpoint),
     AudioDestination(AudioEndpoint),
+    AuxiliaryAudioPorts(u32, bool),
     RestoreSerial,
     AddMacro,
     MacroMenu(u8),
@@ -997,23 +1082,34 @@ pub fn sync_containers_in(ses: &mut crate::session::Session) -> Option<String> {
         let hosted = &ses.plugins.hosted;
         let mut note_sources = Vec::new();
         let mut note_only = Vec::new();
+        let mut audio_ports = BTreeMap::new();
         let fx = list
             .iter()
             .zip(&keys)
             .filter_map(|(m, k)| {
                 match k.and_then(|key| hosted.get(&key)).map(|h| h.plugin.clone()) {
-                    Some(plugin) if m.instrument => {
+                    Some(plugin) => {
                         if let Ok(instance) = plugin.lock() {
-                            if instance.puts_out_notes() {
+                            if m.instrument && instance.puts_out_notes() {
                                 note_sources.push(m.id);
                             }
-                            if instance.note_only() {
+                            if m.instrument && instance.note_only() {
                                 note_only.push(m.id);
                             }
+                            let mut inputs = if m.instrument { Vec::new() } else { instance.extra_input_names() };
+                            inputs.truncate(os_engine::MAX_HOSTED_AUX_INPUTS);
+                            let outputs = instance.extra_output_names().into_iter().take(os_engine::MAX_HOSTED_AUX_INPUTS)
+                                .map(Some).collect::<Vec<_>>();
+                            if !inputs.is_empty() || !outputs.is_empty() {
+                                audio_ports.insert(m.id, MemberAudioPorts { inputs, outputs });
+                            }
                         }
-                        Some(chain::Member::instrument(m.id, plugin as os_engine::SharedInstrument, m.wet, m.dry))
+                        if m.instrument {
+                            Some(chain::Member::instrument(m.id, plugin as os_engine::SharedInstrument, m.wet, m.dry))
+                        } else {
+                            Some(chain::Member::new(m.id, plugin as os_engine::SharedEffect, m.wet, m.dry).with_smart(m.cpu.smart_disable))
+                        }
                     }
-                    Some(plugin) => Some(chain::Member::new(m.id, plugin as os_engine::SharedEffect, m.wet, m.dry).with_smart(m.cpu.smart_disable)),
                     None if routed && m.instrument => Some(chain::Member::instrument(m.id, Arc::new(Mutex::new(MissingInstrument)), 0.0, 1.0)),
                     None if routed => Some(chain::Member::new(m.id, Arc::new(Mutex::new(MissingEffect)), 1.0, 0.0)),
                     None => None,
@@ -1025,7 +1121,7 @@ pub fn sync_containers_in(ses: &mut crate::session::Session) -> Option<String> {
         let _ = fx.set_graph(wiring.audio.as_deref(), &wiring.note_routes);
         fx.set_note_inputs(wiring.notes.as_deref());
         fx.set_macros(&wiring.macros);
-        let live = Live { id, src, wiring, shape, channel, keys, fx: Arc::new(Mutex::new(fx)), note_sources, note_only, scan_generation };
+        let live = Live { id, src, wiring, shape, channel, keys, fx: Arc::new(Mutex::new(fx)), note_sources, note_only, audio_ports, scan_generation };
         ses.plugins.containers.insert(key, live);
         channels |= channel;
         changed = true;

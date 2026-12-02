@@ -30,7 +30,7 @@ pub(crate) use events::ROUTED_NOTE_ID;
 use os_model::target::{member_of, MEMBER_DRY, MEMBER_WET};
 
 use crate::engine::auto_bypass::{self, Quiet};
-use crate::instrument::{ChannelLevels, ChannelVoicing, HostedEffect, Instrument, NoteLevels, NoteOutput, SharedEffect, SharedInstrument, TransportInfo};
+use crate::instrument::{ChannelLevels, ChannelVoicing, EffectInput, HostedEffect, Instrument, NoteLevels, NoteOutput, SharedEffect, SharedInstrument, TransportInfo};
 
 /// What a member plays: an effect on the chain's signal, or an instrument whose sound takes the signal's place.
 #[derive(Clone)]
@@ -94,15 +94,19 @@ impl Member {
 
     fn run(
         &mut self, rate: u32, left: &mut [f32], right: &mut [f32],
-        k: Option<(&[f32], &[f32])>, scratch: &mut [Vec<f32>; 2], auto: bool,
+        inputs: &[Option<EffectInput<'_>>], auxiliary: &mut [f32], scratch: &mut [Vec<f32>; 2], auto: bool,
         generated: Option<&mut Vec<NoteOutput>>,
     ) -> Option<bool> {
         let n = left.len().min(right.len());
         // Auto-bypass when silent: an effect member that has heard and put out silence for the hold passes its
         // silent input on without running (its dry line holds silence by then: the hold covers its delay).
         let smart = self.smart && auto && matches!(self.node, Node::Fx(_));
-        let quiet_in = smart && auto_bypass::silent(&left[..n]) && auto_bypass::silent(&right[..n]) && k.is_none_or(|k| auto_bypass::silent(k.0) && auto_bypass::silent(k.1));
-        if smart && self.quiet.skip(quiet_in, Some(auto_bypass::hold_frames(auto_bypass::HOSTED_HOLD, rate, self.delay))) {
+        let quiet_in = smart && auto_bypass::silent(&left[..n]) && auto_bypass::silent(&right[..n])
+            && inputs.iter().flatten().all(|(l, r)| auto_bypass::silent(l) && auto_bypass::silent(r));
+        let effect = if let Node::Fx(fx) = &self.node { fx.try_lock().ok() } else { None };
+        if smart && self.quiet.skip(quiet_in, Some(auto_bypass::hold_frames(auto_bypass::HOSTED_HOLD, rate, self.delay)))
+            && !effect.as_ref().is_some_and(|fx| fx.process_requested_fx())
+        {
             return None;
         }
         let blend = self.blends();
@@ -115,23 +119,33 @@ impl Member {
         // A member still busy elsewhere passes the block through (as a busy slot does); a busy instrument is silent.
         let mut ran = true;
         let mut supplied_notes = None;
-        let delay = match &self.node {
-            Node::Fx(fx) => match fx.try_lock() {
-                Ok(mut fx) => {
-                    match k {
-                        Some(k) => fx.process_fx_keyed(rate, &mut left[..n], &mut right[..n], k),
-                        None => fx.process_fx(rate, &mut left[..n], &mut right[..n]),
+        let delay = match (&self.node, effect) {
+            (Node::Fx(_), Some(mut fx)) => {
+                let capacity = auxiliary.len().min(fx.extra_outputs_fx().saturating_mul(2 * n));
+                if inputs.len() > 1 || capacity > 0 {
+                    ran = fx.process_fx_buses(rate, &mut left[..n], &mut right[..n], inputs, &mut auxiliary[..capacity]);
+                    if !ran {
+                        auxiliary.fill(0.0);
                     }
-                    fx.reported_delay_fx()
+                } else if let Some(key) = inputs.first().copied().flatten() {
+                    fx.process_fx_keyed(rate, &mut left[..n], &mut right[..n], key);
+                } else {
+                    fx.process_fx(rate, &mut left[..n], &mut right[..n]);
                 }
-                Err(_) => {
-                    ran = false;
-                    self.delay
-                }
-            },
-            Node::Inst(inst) => match inst.try_lock() {
+                fx.reported_delay_fx()
+            }
+            (Node::Fx(_), None) => {
+                ran = false;
+                self.delay
+            }
+            (Node::Inst(inst), _) => match inst.try_lock() {
                 Ok(mut i) => {
-                    i.process(rate, &mut left[..n], &mut right[..n]);
+                    let capacity = auxiliary.len().min(i.extra_outputs().saturating_mul(2 * n));
+                    if capacity > 0 {
+                        i.process_extra(rate, &mut left[..n], &mut right[..n], &mut auxiliary[..capacity]);
+                    } else {
+                        i.process(rate, &mut left[..n], &mut right[..n]);
+                    }
                     if let Some(events) = generated {
                         supplied_notes = Some(i.drain_note_output(events));
                     }
@@ -149,7 +163,11 @@ impl Member {
         }
         if smart {
             // A busy effect passed the block through: not counted as silence it made.
-            self.quiet.note(ran && quiet_in && auto_bypass::silent(&left[..n]) && auto_bypass::silent(&right[..n]), n);
+            self.quiet.note(ran && quiet_in && auto_bypass::silent(&left[..n]) && auto_bypass::silent(&right[..n])
+                && auto_bypass::silent(auxiliary), n);
+        }
+        for sample in auxiliary {
+            *sample *= self.wet;
         }
         if !blend {
             return supplied_notes;
@@ -370,7 +388,7 @@ impl Chain {
         for member in &mut self.members {
             // The sidechain input is the first effect's, run or not.
             let k = if matches!(member.node, Node::Fx(_)) { key.take() } else { None };
-            let _ = member.run(rate, left, right, k, &mut self.dry, auto, None);
+            let _ = member.run(rate, left, right, &[k], &mut [], &mut self.dry, auto, None);
         }
     }
 
@@ -788,6 +806,95 @@ mod tests {
             out.extend(l);
         }
         out
+    }
+
+    #[test]
+    fn auxiliary_container_cables_align_independent_stereo_inputs_and_outputs() {
+        use AudioEndpoint::{Input, Member as Main, MemberAux as Aux, Output};
+
+        struct Split(VecDeque<[f32; 2]>);
+        impl HostedEffect for Split {
+            fn process_fx(&mut self, _: u32, _: &mut [f32], _: &mut [f32]) {
+                panic!("the two requested outputs must be processed with the main pair");
+            }
+            fn extra_outputs_fx(&self) -> usize { 2 }
+            fn reported_delay_fx(&self) -> u32 { 3 }
+            fn process_fx_buses(&mut self, _: u32, left: &mut [f32], right: &mut [f32], inputs: &[Option<EffectInput<'_>>], extra: &mut [f32]) -> bool {
+                assert!(inputs.is_empty());
+                let n = left.len();
+                assert_eq!(extra.len(), 4 * n);
+                for (i, (l, r)) in left.iter_mut().zip(right).enumerate() {
+                    self.0.push_back([*l, *r]);
+                    let [a, b] = self.0.pop_front().unwrap();
+                    *l = a * 0.25;
+                    *r = b * 0.25;
+                    extra[i] = a * 0.5;
+                    extra[i + n] = b * 0.5;
+                    extra[i + 2 * n] = a * 0.75;
+                    extra[i + 3 * n] = b * 0.75;
+                }
+                true
+            }
+        }
+
+        struct Combine;
+        impl HostedEffect for Combine {
+            fn process_fx(&mut self, _: u32, _: &mut [f32], _: &mut [f32]) {
+                panic!("the separate key buses must reach the same invocation");
+            }
+            fn process_fx_buses(&mut self, _: u32, left: &mut [f32], right: &mut [f32], inputs: &[Option<EffectInput<'_>>], extra: &mut [f32]) -> bool {
+                let [Some((key_l, key_r)), None, Some((other_l, other_r))] = inputs else {
+                    panic!("the second key bus should be unconnected");
+                };
+                assert!(extra.is_empty());
+                for i in 0..left.len() {
+                    left[i] += key_l[i] - other_l[i];
+                    right[i] += key_r[i] - other_r[i];
+                }
+                true
+            }
+        }
+
+        let mut c = Chain::new(vec![
+            Member::new(2, Arc::new(Mutex::new(Combine)), 1.0, 0.0),
+            Member::new(1, Arc::new(Mutex::new(Split(VecDeque::from([[0.0; 2]; 3])))), 1.0, 0.0),
+        ]);
+        let cable = |from, to| AudioRoute { from, to, gain: 1.0 };
+        let mut routes = vec![
+            cable(Input, Main(1)),
+            cable(Main(1), Main(2)),
+            cable(Input, Aux(2, 0)),
+            cable(Aux(1, 1), Aux(2, 2)),
+            cable(Main(2), Output),
+            cable(Aux(1, 0), Output),
+        ];
+        c.set_audio_routes(Some(&routes)).unwrap();
+        let mut left = [0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0];
+        let mut right = [-0.5, 0.375, -0.25, 0.125, 0.0, -0.125, 0.25, -0.375];
+        let (source_l, source_r) = (left, right);
+        c.process_fx(48_000, &mut left, &mut right);
+        assert_eq!(c.reported_delay_fx(), 3);
+        assert_eq!((&left[..3], &right[..3]), (&[0.0; 3][..], &[0.0; 3][..]));
+        assert_eq!((&left[3..], &right[3..]), (&source_l[..5], &source_r[..5]));
+
+        let mut invalid = routes.clone();
+        invalid.push(cable(Main(2), Aux(1, 0)));
+        assert!(c.set_audio_routes(Some(&invalid)).is_err(), "feedback across auxiliary ports");
+        invalid.pop();
+        invalid.push(routes[2]);
+        assert!(c.set_audio_routes(Some(&invalid)).is_err(), "duplicate cable between the same ports");
+        invalid.pop();
+        invalid.push(cable(Aux(1, u8::MAX), Output));
+        assert!(c.set_audio_routes(Some(&invalid)).is_err(), "no unbounded buffers for invalid buses");
+
+        routes[5].gain = 0.5;
+        c.set_audio_routes(Some(&routes)).unwrap();
+        let mut left = [0.125; 6];
+        let mut right = [-0.125; 6];
+        c.process_fx(48_000, &mut left, &mut right);
+        assert_eq!(&left[..3], &source_l[5..].iter().map(|v| v * 0.75).collect::<Vec<_>>());
+        assert_eq!(&right[..3], &source_r[5..].iter().map(|v| v * 0.75).collect::<Vec<_>>());
+        assert_eq!((&left[3..], &right[3..]), (&[0.09375; 3][..], &[-0.09375; 3][..]));
     }
 
     #[test]

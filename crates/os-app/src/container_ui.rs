@@ -35,11 +35,19 @@ pub(crate) fn shown_audio_routes(s: &State, t: u16, k: u8, list: &[Member]) -> V
     audio_routes(&s.session, t, k).unwrap_or_else(|| chain::serial_audio_routes(list.iter().map(|m| m.id)))
 }
 
-fn audio_route_name(endpoint: AudioEndpoint, list: &[Member]) -> &str {
+fn audio_route_name(s: &State, t: u16, k: u8, endpoint: AudioEndpoint, list: &[Member]) -> String {
+    let title = |id| list.iter().find(|m| m.id == id).map_or("Member", Member::shown);
     match endpoint {
-        AudioEndpoint::Input => "Input",
-        AudioEndpoint::Output => "Output",
-        AudioEndpoint::Member(id) => list.iter().find(|m| m.id == id).map_or("Member", Member::shown),
+        AudioEndpoint::Input => "Input".into(),
+        AudioEndpoint::Output => "Output".into(),
+        AudioEndpoint::Member(id) => title(id).into(),
+        AudioEndpoint::MemberAux(id, bus) => {
+            let name = auxiliary_audio_ports(&s.session, t, k, id, true).get(usize::from(bus)).and_then(Option::as_deref);
+            match name {
+                Some(name) => format!("{} · {name}", title(id)),
+                None => format!("{} · Auxiliary {}", title(id), usize::from(bus) + 1),
+            }
+        }
     }
 }
 
@@ -491,6 +499,7 @@ impl App {
                 }
                 return;
             }
+            CAct::AuxiliaryAudioPorts(id, output) => return self.container_auxiliary_audio_menu(id, output),
             CAct::RestoreSerial => {
                 if audio_routes(&self.state.session, t, k).is_some()
                     && let Some(id) = container_id(&mut self.state, t, k)
@@ -572,6 +581,7 @@ impl App {
         match *a {
             Action::Container(CAct::Open(i) | CAct::Menu(i)) => self.container_act(CAct::Menu(i)),
             Action::Container(CAct::AudioDestination(to)) => self.container_audio_menu(to),
+            Action::Container(CAct::AuxiliaryAudioPorts(id, output)) => self.container_auxiliary_audio_menu(id, output),
             Action::Container(CAct::NoteRouteMenu(from)) => self.container_note_menu(from),
             Action::Container(CAct::MacroMenu(id)) | Action::Knob(KnobId::Macro(_, _, id)) => self.container_act(CAct::MacroMenu(id)),
             Action::Knob(id @ KnobId::Member(..)) => self.state.playlist.popup = knob_menu(&self.state, id, x, y),
@@ -592,7 +602,7 @@ impl App {
                 let mark = crate::playlist::Mark::Radio(i32::from(gain) == pct(route.gain));
                 PItem::new(format!("{gain}%"), change(Some(gain))).mark(mark)
             }).collect();
-            let name = audio_route_name(route.from, &list);
+            let name = audio_route_name(&self.state, t, k, route.from, &list);
             items.push(PItem::sub(format!("{name}  {}%", pct(route.gain)), vec![
                 PItem::sub("Gain", gains),
                 PItem::new("Disconnect", change(None)),
@@ -600,6 +610,37 @@ impl App {
         }
         if items.is_empty() {
             items.push(PItem::head("No incoming audio cables"));
+        }
+        let (x, y) = self.mouse;
+        self.state.playlist.popup = Some(Popup { x, y, items, sub: None, scroll: [0; 2] });
+        self.invalidate();
+    }
+
+    fn container_auxiliary_audio_menu(&mut self, member: u32, output: bool) {
+        let (t, k) = self.state.container.at;
+        let s = &self.state;
+        let Some(list) = members(&s.session, t, k) else { return };
+        let named = auxiliary_audio_ports(&s.session, t, k, member, output);
+        let mut ports: BTreeMap<u8, (String, bool)> = named.iter().enumerate()
+            .filter_map(|(bus, name)| Some((u8::try_from(bus).ok()?, (name.as_ref()?.clone(), true)))).collect();
+        for route in shown_audio_routes(s, t, k, &list) {
+            let endpoint = if output { route.from } else { route.to };
+            if let AudioEndpoint::MemberAux(id, bus) = endpoint
+                && id == member
+            {
+                ports.entry(bus).or_insert_with(|| (format!("Auxiliary {} (unavailable)", usize::from(bus) + 1), false));
+            }
+        }
+        let selected = s.container.route_from;
+        let mut items = vec![PItem::head(if output { "Auxiliary outputs" } else { "Auxiliary inputs" })];
+        for (bus, (name, available)) in ports {
+            let port = AudioEndpoint::MemberAux(member, bus);
+            let command = Cmd::Mixer(crate::mixer::MCmd::ChooseContainerAudioPort(port, output));
+            let item = PItem::new(name, command).mark(crate::playlist::Mark::Check(output && selected == Some(port)));
+            items.push(if available || (!output && selected.is_none()) { item } else { item.off() });
+        }
+        if items.len() == 1 {
+            items.push(PItem::head("No auxiliary ports available"));
         }
         let (x, y) = self.mouse;
         self.state.playlist.popup = Some(Popup { x, y, items, sub: None, scroll: [0; 2] });
@@ -930,6 +971,103 @@ mod tests {
         tick(&mut reopened);
         assert!(reopened.state.session.project.automations.iter().any(|clip| clip.targets.contains(&macro_target)));
         assert_eq!(audio(&reopened), heard);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[cfg(all(feature = "stock-stereo-shaper", feature = "stock-limiter"))]
+    #[test]
+    fn container_named_auxiliary_ports_preserve_audio_and_reopen() {
+        use crate::app::Action;
+        use os_engine::HostedEffect;
+        use AudioEndpoint::{Input, MemberAux as Aux, Output};
+
+        let mut a = App::new(None);
+        a.state.session.project = crate::locked::Locked::new(crate::projects::test_project());
+        a.reset_hosted();
+        a.state.session.plugins.effects = crate::plugins::builtin_effects();
+        a.state.session.plugins.set_rate(48_000);
+        let shaper = a.state.session.plugins.effect_index("Lemon Stereo Shaper").unwrap();
+        let limiter = a.state.session.plugins.effect_index("Lemon Limiter").unwrap();
+        crate::mixer::select(&mut a.state, 2, false);
+        run(&mut a, MCmd::AddEffect(0, shaper));
+        tick(&mut a);
+        crate::playlist::run(&mut a, Cmd::Mixer(MCmd::Wrap(0, false)));
+        tick(&mut a);
+        a.add_member(0, limiter, false);
+        tick(&mut a);
+        set_level(&mut a.state, 2, 0, 2, true, 0.0);
+        set_level(&mut a.state, 2, 0, 2, false, 1.0);
+        tick(&mut a);
+        let key = member_key(&a.state.session, fx_key(2, 0), 1).unwrap();
+        let left_id = a.state.session.plugins.param_infos(key).into_iter().find(|p| p.name == "Left").unwrap().id;
+        assert!(a.state.session.plugins.hosted[&key].plugin.lock().unwrap().set_param(left_id, 0.5));
+        let audio = |app: &App| {
+            let mut chain = app.state.session.plugins.containers[&fx_key(2, 0)].fx.lock().unwrap();
+            let (mut l, mut r) = ([0.0; 512], [0.0; 512]);
+            for _ in 0..12 {
+                l.fill(0.3125);
+                r.fill(-0.25);
+                chain.process_fx(48_000, &mut l, &mut r);
+            }
+            (l, r)
+        };
+        assert_eq!(audio(&a), ([0.0; 512], [-0.25; 512]));
+
+        let mut canvas = os_ui::Canvas::new(1280, 720, 1.0).unwrap();
+        let click = |app: &mut App, canvas: &mut os_ui::Canvas, action| {
+            app.paint(canvas, None);
+            let rect = app.hits.iter().rev().find(|h| h.action == Action::Container(action)).unwrap().rect;
+            app.mouse_move(rect.cx(), rect.cy());
+            app.mouse_down();
+            app.mouse_up();
+        };
+        let choose = |app: &mut App, active: &str| {
+            let items = app.state.playlist.popup.take().expect("the port chooser").items;
+            let command = cmd_of(&items, active);
+            assert!(crate::playlist::run(app, command).is_none());
+        };
+        a.state.session.history.reset();
+        show(&mut a.state, 2, 0);
+        click(&mut a, &mut canvas, CAct::Panel(Panel::Audio));
+        click(&mut a, &mut canvas, CAct::AuxiliaryAudioPorts(1, true));
+        choose(&mut a, "Difference");
+        assert_eq!(a.state.container.route_from, Some(Aux(1, 0)));
+        click(&mut a, &mut canvas, CAct::AudioDestination(Output));
+        tick(&mut a);
+        assert_eq!(audio(&a), ([0.3125; 512], [-0.25; 512]));
+        assert_eq!(a.state.session.history.len(), 1);
+        assert_eq!(crate::history_ui::undo(&mut a.state).as_deref(), Some("Container audio routing"));
+        tick(&mut a);
+        assert_eq!(audio(&a), ([0.0; 512], [-0.25; 512]));
+        assert_eq!(crate::history_ui::redo(&mut a.state).as_deref(), Some("Container audio routing"));
+        tick(&mut a);
+
+        let key_port = auxiliary_audio_ports(&a.state.session, 2, 0, 2, false)
+            .first().and_then(Option::as_ref).expect("the Limiter's auxiliary input").clone();
+        click(&mut a, &mut canvas, CAct::AudioSource(Input));
+        click(&mut a, &mut canvas, CAct::AuxiliaryAudioPorts(2, false));
+        choose(&mut a, &key_port);
+        tick(&mut a);
+        let routes = audio_routes(&a.state.session, 2, 0).unwrap();
+        assert!(routes.contains(&AudioRoute { from: Aux(1, 0), to: Output, gain: 1.0 }));
+        assert!(routes.contains(&AudioRoute { from: Input, to: Aux(2, 0), gain: 1.0 }));
+        let bytes = state_in(&a.state.session.project, 2, 0).unwrap();
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 9);
+        assert_eq!(audio(&a), ([0.3125; 512], [-0.25; 512]));
+
+        let path = std::env::temp_dir().join(format!("lemon-container-aux-{}.lemon", std::process::id()));
+        a.save_to(path.clone());
+        let mut back = App::new(None);
+        back.state.session.plugins.effects = crate::plugins::builtin_effects();
+        back.state.session.plugins.set_rate(48_000);
+        back.open(path.clone());
+        tick(&mut back);
+        assert_eq!(back.state.session.path.as_deref(), Some(path.as_path()));
+        assert_eq!(audio_routes(&back.state.session, 2, 0), Some(routes));
+        assert_eq!(audio(&back), ([0.3125; 512], [-0.25; 512]));
+        a.container_audio_menu(Output);
+        let items = a.state.playlist.popup.take().unwrap().items;
+        assert!(items.iter().any(|it| it.label.contains("Difference") && leaf(&it.children, "Disconnect").is_some()));
         let _ = std::fs::remove_file(path);
     }
 

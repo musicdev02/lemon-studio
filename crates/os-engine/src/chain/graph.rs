@@ -8,12 +8,24 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::{Member, NoteRoute, events::Events};
+use crate::{EffectInput, MAX_HOSTED_AUX_INPUTS};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AudioEndpoint {
     Input,
     Member(u32),
+    /// The member's auxiliary input or output, numbered from zero after its main stereo pair.
+    MemberAux(u32, u8),
     Output,
+}
+
+impl AudioEndpoint {
+    pub fn member(self) -> Option<u32> {
+        match self {
+            Self::Member(id) | Self::MemberAux(id, _) => Some(id),
+            Self::Input | Self::Output => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -29,13 +41,15 @@ pub fn validate_audio_routes(ids: &[u32], routes: &[AudioRoute]) -> Result<(), &
 
 struct Route {
     source: usize,
+    source_bus: usize,
+    dest_bus: usize,
     gain: f32,
     pad: Vec<[f32; 2]>,
     cursor: usize,
 }
 
 impl Route {
-    fn add(&mut self, source: &[Vec<f32>; 2], sum: &mut [Vec<f32>; 2], delay: u32) {
+    fn add(&mut self, source: EffectInput<'_>, sum: &mut [Vec<f32>; 2], delay: u32) {
         let delay = delay as usize;
         if self.pad.len() != delay {
             self.pad.clear();
@@ -43,7 +57,7 @@ impl Route {
             self.cursor = 0;
         }
         let [left, right] = sum;
-        for ((l, r), (&a, &b)) in left.iter_mut().zip(right).zip(source[0].iter().zip(&source[1])) {
+        for ((l, r), (&a, &b)) in left.iter_mut().zip(right).zip(source.0.iter().zip(source.1)) {
             let mut samples = [a, b];
             if delay > 0 {
                 std::mem::swap(&mut self.pad[self.cursor], &mut samples);
@@ -58,11 +72,39 @@ impl Route {
     }
 }
 
+#[derive(Clone, Default)]
+struct Signal {
+    main: [Vec<f32>; 2],
+    auxiliary: Vec<f32>,
+}
+
+impl Signal {
+    fn pair(&self, bus: usize, frames: usize) -> EffectInput<'_> {
+        if bus == 0 {
+            (&self.main[0], &self.main[1])
+        } else {
+            let start = (bus - 1) * 2 * frames;
+            self.auxiliary[start..start + 2 * frames].split_at(frames)
+        }
+    }
+}
+
+fn zero_block(signal: &mut [Vec<f32>; 2], frames: usize) {
+    for channel in signal {
+        channel.resize(frames, 0.0);
+        channel.fill(0.0);
+    }
+}
+
+type AuxInputs = Vec<Option<[Vec<f32>; 2]>>;
+
 pub(super) struct Graph {
     ids: Vec<u32>,
     incoming: Vec<Vec<Route>>,
     order: Vec<usize>,
-    signals: Vec<[Vec<f32>; 2]>,
+    signals: Vec<Signal>,
+    input_buses: Vec<AuxInputs>,
+    output_counts: Vec<usize>,
     leaving: Vec<u32>,
     output: usize,
 }
@@ -82,9 +124,22 @@ impl Graph {
             }
         }
         let count = output + 1;
+        let lookup = |endpoint| {
+            let (base, bus) = match endpoint {
+                AudioEndpoint::MemberAux(id, bus) => (AudioEndpoint::Member(id), usize::from(bus) + 1),
+                other => (other, 0),
+            };
+            if bus > MAX_HOSTED_AUX_INPUTS {
+                return None;
+            }
+            Some((*indices.get(&base)?, bus))
+        };
         let mut edges = HashSet::new();
+        let mut cables = HashSet::new();
         let mut incoming = (0..count).map(|_| Vec::new()).collect::<Vec<_>>();
         let mut outgoing = vec![Vec::new(); count];
+        let mut input_buses: Vec<AuxInputs> = vec![Vec::new(); count];
+        let mut output_counts = vec![0; count];
         let mut needed = vec![0usize; count];
         for route in routes {
             if route.from == AudioEndpoint::Output || route.to == AudioEndpoint::Input {
@@ -93,14 +148,24 @@ impl Graph {
             if !(0.0..=1.0).contains(&route.gain) {
                 return Err("Audio route gain must be between 0% and 100%");
             }
-            let source = *indices.get(&route.from).ok_or("Audio route source is missing")?;
-            let dest = *indices.get(&route.to).ok_or("Audio route destination is missing")?;
-            if !edges.insert((source, dest)) {
+            let (source, source_bus) = lookup(route.from).ok_or("Audio route source is missing")?;
+            let (dest, dest_bus) = lookup(route.to).ok_or("Audio route destination is missing")?;
+            if !cables.insert((route.from, route.to)) {
                 return Err("These audio ports are already connected");
             }
-            incoming[dest].push(Route { source, gain: route.gain, pad: Vec::new(), cursor: 0 });
-            outgoing[source].push(dest);
-            needed[dest] += 1;
+            incoming[dest].push(Route { source, source_bus, dest_bus, gain: route.gain, pad: Vec::new(), cursor: 0 });
+            output_counts[source] = output_counts[source].max(source_bus);
+            if dest_bus > 0 {
+                let inputs = &mut input_buses[dest];
+                if inputs.len() < dest_bus {
+                    inputs.resize_with(dest_bus, || None);
+                }
+                inputs[dest_bus - 1] = Some([Vec::new(), Vec::new()]);
+            }
+            if edges.insert((source, dest)) {
+                outgoing[source].push(dest);
+                needed[dest] += 1;
+            }
         }
         let mut note_edges = HashSet::new();
         for route in notes {
@@ -134,7 +199,9 @@ impl Graph {
             ids: ids.to_vec(),
             incoming,
             order,
-            signals: vec![[Vec::new(), Vec::new()]; count],
+            signals: vec![Signal::default(); count],
+            input_buses,
+            output_counts,
             leaving: vec![0; count],
             output,
         })
@@ -161,9 +228,18 @@ impl Graph {
             return;
         }
         std::mem::swap(&mut self.signals, &mut old.signals);
+        for (buses, prior) in self.input_buses.iter_mut().zip(&mut old.input_buses) {
+            for (input, old_input) in buses.iter_mut().zip(prior) {
+                if let (Some(input), Some(old_input)) = (input, old_input) {
+                    std::mem::swap(input, old_input);
+                }
+            }
+        }
         for (incoming, old) in self.incoming.iter_mut().zip(&mut old.incoming) {
             for route in incoming {
-                if let Some(prior) = old.iter_mut().find(|r| r.source == route.source) {
+                if let Some(prior) = old.iter_mut().find(|r|
+                    (r.source, r.source_bus, r.dest_bus) == (route.source, route.source_bus, route.dest_bus)
+                ) {
                     route.pad = std::mem::take(&mut prior.pad);
                     route.cursor = prior.cursor;
                 }
@@ -190,7 +266,7 @@ impl Graph {
     ) {
         let frames = left.len().min(right.len());
         let auto = crate::engine::auto_bypass::enabled();
-        for (signal, input) in self.signals[0].iter_mut().zip([&left[..frames], &right[..frames]]) {
+        for (signal, input) in self.signals[0].main.iter_mut().zip([&left[..frames], &right[..frames]]) {
             signal.clear();
             signal.extend_from_slice(input);
         }
@@ -198,20 +274,41 @@ impl Graph {
         let keyed = members.iter().position(|member| matches!(member.node, super::Node::Fx(_)));
         for &node in &self.order {
             let mut signal = std::mem::take(&mut self.signals[node]);
-            for channel in &mut signal {
-                channel.resize(frames, 0.0);
-                channel.fill(0.0);
-            }
+            zero_block(&mut signal.main, frames);
+            signal.auxiliary.resize(self.output_counts[node] * 2 * frames, 0.0);
+            signal.auxiliary.fill(0.0);
             let arrival = self.arrival(node);
+            let buses = &mut self.input_buses[node];
+            for input in buses.iter_mut().flatten() {
+                zero_block(input, frames);
+            }
             for route in &mut self.incoming[node] {
-                route.add(&self.signals[route.source], &mut signal, arrival - self.leaving[route.source]);
+                let src = self.signals[route.source].pair(route.source_bus, frames);
+                let dst = if route.dest_bus == 0 {
+                    &mut signal.main
+                } else {
+                    buses[route.dest_bus - 1].as_mut().expect("each auxiliary cable has an input buffer")
+                };
+                route.add(src, dst, arrival - self.leaving[route.source]);
             }
             let mut delay = 0;
             if let Some(member) = members.get_mut(node - 1) {
                 let member_key = if keyed == Some(node - 1) { key.take() } else { None };
-                let [left, right] = &mut signal;
+                let [left, right] = &mut signal.main;
+                let mut inputs = [None; MAX_HOSTED_AUX_INPUTS];
+                for (slot, buffer) in inputs.iter_mut().zip(buses.iter()) {
+                    *slot = buffer.as_ref().map(|pair| (pair[0].as_slice(), pair[1].as_slice()));
+                }
+                let count = if let Some(legacy_key) = member_key {
+                    if inputs[0].is_none() {
+                        inputs[0] = Some(legacy_key);
+                    }
+                    buses.len().max(1)
+                } else {
+                    buses.len()
+                };
                 let id = member.id;
-                let supplied_notes = member.run(rate, left, right, member_key, scratch, auto, events.output_for(id));
+                let supplied_notes = member.run(rate, left, right, &inputs[..count], &mut signal.auxiliary, scratch, auto, events.output_for(id));
                 delay = member.delay;
                 if supplied_notes == Some(false) {
                     events.lost_source(id, members);
@@ -222,7 +319,7 @@ impl Graph {
             self.leaving[node] = arrival.saturating_add(delay);
             self.signals[node] = signal;
         }
-        left[..frames].copy_from_slice(&self.signals[self.output][0]);
-        right[..frames].copy_from_slice(&self.signals[self.output][1]);
+        left[..frames].copy_from_slice(&self.signals[self.output].main[0]);
+        right[..frames].copy_from_slice(&self.signals[self.output].main[1]);
     }
 }
