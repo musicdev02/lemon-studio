@@ -302,10 +302,12 @@ impl Plugin for LemonSoundfont {
                 NoteEvent::NoteOn { note, velocity, voice_id, .. } => self.engine.note_on(note, velocity, voice_id),
                 NoteEvent::NoteOff { note, voice_id, .. } => self.engine.note_off(note, voice_id),
                 NoteEvent::PolyTuning { note, voice_id, tuning, .. } => self.engine.set_tuning(note, voice_id, f64::from(tuning)),
-                NoteEvent::MidiPitchBend { value, .. } => self.engine.controls.bend = value * 2.0 - 1.0,
-                NoteEvent::MidiChannelPressure { pressure, .. } => self.engine.controls.pressure = pressure,
+                NoteEvent::MidiPitchBend { value, .. } => self.engine.edit_controls(|c| c.bend = value * 2.0 - 1.0),
+                NoteEvent::MidiChannelPressure { pressure, .. } => self.engine.edit_controls(|c| c.pressure = pressure),
                 NoteEvent::MidiCC { cc: 120 | 123, .. } | NoteEvent::Choke { .. } => self.engine.all_off(),
-                NoteEvent::MidiCC { cc, value, .. } if (cc as usize) < 128 && !matches!(cc, 7 | 10 | 11) => self.engine.controls.cc[cc as usize] = value,
+                NoteEvent::MidiCC { cc, value, .. } if (cc as usize) < 128 && !matches!(cc, 7 | 10 | 11) => {
+                    self.engine.edit_controls(|c| c.cc[cc as usize] = value);
+                }
                 _ => {}
             }
             ended.extend(self.engine.take_ended());

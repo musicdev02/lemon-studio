@@ -366,4 +366,70 @@ mod tests {
         assert!(release < 1e-7 && a_released[..768].iter().any(|v| *v < -0.03), "the same sample tail should play after release");
         assert!(a_released[2048..].iter().all(|v| v.abs() < 1e-7), "release should end");
     }
+
+    #[cfg(feature = "stock-soundfont")]
+    #[test]
+    fn a_reopened_soundfont_follows_the_mod_wheel_on_a_held_note() {
+        use crate::capture_font::{self, Zone};
+        use crate::{project_io, session::Session};
+        use lemon_soundfont::state::State;
+
+        let dir = std::env::temp_dir().join(format!("lemon-sf2-held-mod-wheel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Modulated sine.sf2");
+        let wave = (0..64000).map(|i| {
+            (i as f32 * std::f32::consts::TAU * 880.0 / 48000.0).sin() * 0.25
+        }).collect::<Vec<_>>();
+        let zone = Zone { low: 60, high: 60, root: 60, rate: 48000, loop_frames: None, velocity: [0, 127],
+            cycle_group: 0, tone: Default::default(), left: wave.clone(), right: wave };
+        std::fs::write(&path, capture_font::encode("Modulated sine", &[zone]).unwrap()).unwrap();
+        let session = |project| {
+            let mut s = Session::new(project, crate::transport::Transport::new(None), crate::settings_file::SettingsStore::memory());
+            s.plugins = Plugins::builtins();
+            s.plugins.set_rate(48000);
+            s
+        };
+        let mut state = State::default();
+        state.set_path(path.to_str().unwrap());
+        let bytes = state.to_bytes();
+        let mut s = session(crate::projects::test_project());
+        let row = crate::projects::add_plugin_channel_in(&mut s, FILE_NAME, "Modulated sine".into(), bytes.clone());
+        let native = dir.join("Modulated sine.lemon");
+        let snapshot = s.project.clone();
+        project_io::write_in(&mut s, &native, snapshot, Vec::new(), project_io::WriteKind::Project, &mut |_| {}).0.unwrap();
+        let (_, reopened, _) = project_io::read(&native).unwrap();
+        let mut played = session(reopened);
+        sync_soundfont(&mut played);
+
+        let (flat, vibrato, back) = {
+            let note = &played.plugins.hosted[&row].plugin;
+            note.lock().unwrap().scheduled_note_start(0, 60, 100.0 / 128.0, 0.0, Default::default(), 1);
+            let render = |frames| {
+                let (mut l, mut r) = (vec![0.0f32; frames], vec![0.0f32; frames]);
+                note.lock().unwrap().process(48000, &mut l, &mut r);
+                let crossings: Vec<_> = l[1024..].windows(2).enumerate().filter_map(|(i, v)| {
+                    (v[0] <= 0.0 && v[1] > 0.0).then(|| i as f32 - v[0] / (v[1] - v[0]))
+                }).collect();
+                assert!(crossings.len() > 100);
+                crossings.windows(2).map(|w| 48000.0 / (w[1] - w[0]))
+                    .fold((f32::INFINITY, 0.0f32), |(a, b), hz| (a.min(hz), b.max(hz)))
+            };
+            let flat = render(8192);
+            note.lock().unwrap().midi(0, [0xb0, 1, 127]);
+            let vibrato = render(24000);
+            note.lock().unwrap().midi(0, [0xb0, 1, 0]);
+            let back = render(8192);
+            (flat, vibrato, back)
+        };
+        assert_eq!(played.plugins.soundfont_file_state(row), Some(bytes));
+        drop(played);
+        drop(s);
+        crate::plugins::sweep_retired();
+        std::fs::remove_dir_all(dir).unwrap();
+        eprintln!("Held SoundFont note Hz: wheel down {flat:?}, up {vibrato:?}, down again {back:?}");
+        for (lo, hi) in [flat, back] {
+            assert!((878.0..882.0).contains(&lo) && hi - lo < 1.0);
+        }
+        assert!(vibrato.0 < 862.0 && vibrato.1 > 898.0, "wheel up should add vibrato to the held note: {vibrato:?}");
+    }
 }

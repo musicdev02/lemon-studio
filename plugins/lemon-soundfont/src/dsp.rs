@@ -451,6 +451,11 @@ fn velocity_attenuation(m: &Modulator) -> bool {
     m.src == 0x0502 && m.dest == g::ATTENUATION as u16 && m.amt_src == 0 && m.transform == 0
 }
 
+fn modulator_value(m: &Modulator, key: u8, velocity: f64, c: &Controls) -> f64 {
+    let v = source(m.src, key, velocity, c) * f64::from(m.amount) * source(m.amt_src, key, velocity, c);
+    if m.transform == 2 { v.abs() } else { v }
+}
+
 /// The generator offsets of a voice's modulators.
 fn modulate(spec: &VoiceSpec, key: u8, vel: f64, c: &Controls, mode: Mode) -> [f64; g::COUNT] {
     let mut out = [0.0; g::COUNT];
@@ -458,9 +463,7 @@ fn modulate(spec: &VoiceSpec, key: u8, vel: f64, c: &Controls, mode: Mode) -> [f
         if handled(m, mode) || (m.dest as usize) >= g::COUNT {
             continue;
         }
-        let v = source(m.src, key, vel, c) * f64::from(m.amount) * source(m.amt_src, key, vel, c);
-        let v = if m.transform == 2 { v.abs() } else { v };
-        out[classic_dest(m, mode)] += v;
+        out[classic_dest(m, mode)] += modulator_value(m, key, vel, c);
     }
     out
 }
@@ -472,6 +475,26 @@ fn modulate(spec: &VoiceSpec, key: u8, vel: f64, c: &Controls, mode: Mode) -> [f
 fn classic_dest(m: &Modulator, mode: Mode) -> usize {
     let d = m.dest as usize;
     if mode == Mode::Classic && m.src & 0xFF == 0x81 && d == g::VIBLFO_TO_PITCH { g::MODLFO_TO_PITCH } else { d }
+}
+
+/// Pitch depth of the modulation and vibrato LFOs. Retain their merged SoundFont modulators so held
+/// voices can follow controller changes without restarting either oscillator.
+struct LfoPitch {
+    key: u8,
+    velocity: f64,
+    base: [f64; 2],
+    depth: [f64; 2],
+    modulators: Vec<(usize, Modulator)>,
+}
+
+impl LfoPitch {
+    fn update(&mut self, c: &Controls) {
+        let mut offsets = [0.0; 2];
+        for (lfo, m) in &self.modulators {
+            offsets[*lfo] += modulator_value(m, self.key, self.velocity, c);
+        }
+        self.depth = [self.base[0] + offsets[0], self.base[1] + offsets[1]];
+    }
 }
 
 pub struct Voice {
@@ -503,8 +526,7 @@ pub struct Voice {
     fc: f64,
     q: f64,
     cut: Option<CutoffSetting>,
-    mod_lfo_pitch: f64,
-    vib_lfo_pitch: f64,
+    lfo_pitch: LfoPitch,
     menv_pitch: f64,
     mod_lfo_fc: f64,
     menv_fc: f64,
@@ -531,7 +553,19 @@ impl Voice {
             _ => vel * 128.0,
         };
         let m = modulate(spec, keynum, f64::from(velb), c, mode);
+        let vibrato_override = ov.lfo_amount.map(|a| mode.lfo_depth(a));
         let gv = |op: usize| f64::from(spec.gens[op]) + m[op];
+        let lfo_pitch = LfoPitch {
+            key: keynum,
+            velocity: f64::from(velb),
+            base: [f64::from(spec.gens[g::MODLFO_TO_PITCH]), vibrato_override.unwrap_or(f64::from(spec.gens[g::VIBLFO_TO_PITCH]))],
+            depth: [gv(g::MODLFO_TO_PITCH), vibrato_override.unwrap_or(gv(g::VIBLFO_TO_PITCH))],
+            modulators: spec.mods.iter().filter(|m| m.amount != 0).filter_map(|m| match classic_dest(m, mode) {
+                g::MODLFO_TO_PITCH => Some((0, *m)),
+                g::VIBLFO_TO_PITCH if vibrato_override.is_none() => Some((1, *m)),
+                _ => None,
+            }).collect(),
+        };
         let sh = &font.samples[spec.sample];
         let coarse = |a: usize, b: usize| i64::from(spec.gens[a]) + 32768 * i64::from(spec.gens[b]);
         let start = i64::from(sh.start) + coarse(g::START_OFS, g::START_COARSE);
@@ -636,8 +670,7 @@ impl Voice {
             fc,
             q,
             cut: None,
-            mod_lfo_pitch: gv(g::MODLFO_TO_PITCH),
-            vib_lfo_pitch: ov.lfo_amount.map_or(gv(g::VIBLFO_TO_PITCH), |a| mode.lfo_depth(a)),
+            lfo_pitch,
             menv_pitch: gv(g::MODENV_TO_PITCH),
             mod_lfo_fc: gv(g::MODLFO_TO_FC),
             menv_fc: gv(g::MODENV_TO_FC),
@@ -751,7 +784,8 @@ impl Voice {
         let menv = self.menv.advance(n);
         let ml = self.mod_lfo.advance(n);
         let vl = self.vib_lfo.advance(n);
-        let cents = self.tuning + tuning + f64::from(c.bend * c.bend_range) * 100.0 + menv * self.menv_pitch + ml * self.mod_lfo_pitch + vl * self.vib_lfo_pitch;
+        let [mod_pitch, vib_pitch] = self.lfo_pitch.depth;
+        let cents = self.tuning + tuning + f64::from(c.bend * c.bend_range) * 100.0 + menv * self.menv_pitch + ml * mod_pitch + vl * vib_pitch;
         self.factor = 2f64.powf(cents / 1200.0);
         self.amp = if self.mod_lfo_vol != 0.0 { 10f64.powf(-(ml * self.mod_lfo_vol) / 200.0) } else { 1.0 };
         if self.filter.on {
@@ -900,8 +934,16 @@ impl Engine {
         }
         let ov = p.as_ref().map(|p| p.overrides).unwrap_or_default();
         self.overrides = ov;
-        self.controls.cc[1] = ov.mod_wheel.clamp(0, 127) as f32 / 128.0;
+        self.edit_controls(|c| c.cc[1] = ov.mod_wheel.clamp(0, 127) as f32 / 128.0);
         self.patch = p;
+    }
+
+    /// Updates live controller sources and the pitch modulation of voices already sounding.
+    pub fn edit_controls(&mut self, edit: impl FnOnce(&mut Controls)) {
+        edit(&mut self.controls);
+        for voice in &mut self.voices {
+            voice.lfo_pitch.update(&self.controls);
+        }
     }
 
     pub fn reset(&mut self) {
@@ -1334,6 +1376,24 @@ mod tests {
         assert_eq!((m[g::MODLFO_TO_PITCH], m[g::VIBLFO_TO_PITCH]), (50.0, 0.0));
         let m = modulate(spec, 60, 100.0, &c, Mode::Modern);
         assert_eq!((m[g::MODLFO_TO_PITCH], m[g::VIBLFO_TO_PITCH]), (0.0, 50.0));
+    }
+
+    #[test]
+    fn held_voices_use_their_merged_lfo_modulators_and_mode() {
+        for (mode, raised, pressure_only) in [(Mode::Classic, [80.0, 12.5], [0.0, 12.5]), (Mode::Modern, [0.0, 92.5], [0.0, 12.5])] {
+            let mut e = engine(&[16384; 2000], 44100, &[], mode);
+            let patch = Arc::get_mut(e.patch.as_mut().unwrap()).unwrap();
+            let font = Arc::get_mut(&mut patch.font).unwrap();
+            let wheel = |amount| Modulator { src: 0x0081, dest: g::VIBLFO_TO_PITCH as u16, amount, amt_src: 0, transform: 0 };
+            font.instruments[0].zones[0].mods.push(wheel(60));
+            font.presets[0].zones[0].mods.push(wheel(20));
+            e.note_on(60, 100.0 / 128.0, Some(1));
+            assert_eq!(e.voices[0].lfo_pitch.depth, [0.0, 0.0]);
+            e.edit_controls(|c| { c.cc[1] = 1.0; c.pressure = 0.25; });
+            assert_eq!(e.voices[0].lfo_pitch.depth, raised);
+            e.edit_controls(|c| c.cc[1] = 0.0);
+            assert_eq!(e.voices[0].lfo_pitch.depth, pressure_only);
+        }
     }
 
     /// The release falls 96 dB per release time.
