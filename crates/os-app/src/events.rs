@@ -67,8 +67,7 @@ pub enum EvCmd {
     SelectAll,
     /// The selection's events, or every event of the control without one.
     Delete,
-    /// An event with the control's value as it was when the editor opened, at the selection's start (or the
-    /// pattern's).
+    /// An event with the control's current value, at the selection's start (or the pattern's).
     InsertValue,
     /// The selection's events copied right after it.
     Duplicate,
@@ -559,11 +558,62 @@ impl EventFile {
     }
 }
 
+/// The level of the editor's target, independent of which control was last tweaked.
+fn current_level(s: &State, target: os_model::target::Target) -> Option<f64> {
+    use crate::knobs::KnobId;
+    use os_model::target::{Target, mixer_track_level};
+
+    let session = &s.session;
+    let channel = |id| session.project.channel(id);
+    if let Some((m, k, id, wet)) = crate::edit::container::level_of(session, target) {
+        return Some(f64::from(s.knob(KnobId::Member(m, k, id, wet))));
+    }
+    if let Some((m, k, id)) = crate::container::target_place(session, target)
+        && let Ok(id) = u8::try_from(id)
+        && let Some((_, _, level)) = crate::container_ui::macro_automation(s, m, k, id)
+    {
+        return Some(level);
+    }
+    let knob = match target {
+        Target::ChannelVolume(ch) => return Some(channel(ch)?.volume),
+        Target::ChannelPan(ch) => return Some(0.5 + channel(ch)?.pan / 2.0),
+        Target::ChannelOn(ch) => return Some(f64::from(u8::from(channel(ch)?.enabled))),
+        Target::ChannelMixerTrack(ch) => return Some(mixer_track_level(channel(ch)?.mixer_track)),
+        Target::MixerVolume(m) => return crate::typein_ui::get(s, crate::typein::Target::Fader(m)),
+        Target::SlotOn(m, k) => {
+            let on = crate::mixer::track(session, m)?.slot_on.get(usize::from(k))?;
+            return Some(f64::from(u8::from(*on)));
+        }
+        Target::MixerPan(m) => KnobId::MixPan(m),
+        Target::MixerSeparation(m) => KnobId::MixSep(m),
+        Target::MixerEq(m, b, f) => KnobId::Eq(m, b, f),
+        Target::MixerSend(m, dest) => KnobId::Send(m, dest),
+        Target::SlotMix(m, k) => KnobId::SlotMix(m, k),
+        Target::MainVolume => KnobId::MasterVol,
+        Target::MainPitch => KnobId::MasterPitch,
+        Target::MainSwing => KnobId::Swing,
+        _ => {
+            let (key, index) = crate::params::key_of(session, target)?;
+            return crate::params_ui::param_value(s, key, index);
+        }
+    };
+    session.knob(knob).map(f64::from)
+}
+
 /// Edit ▸ Insert current controller value.
 pub fn insert_value(s: &mut State) {
+    use os_model::target::{Target, decode};
+
     let at = s.events.sel.map_or(0, |(a, _)| a);
-    let level = s.events.value;
-    set(s, at, level);
+    let target = decode(s.events.target);
+    // Tempo and pitch are already in the control point's unit, including values beyond the graph's range.
+    let raw = match target {
+        Target::Tempo => Some((s.session.transport.tempo().unwrap_or_else(|| s.tempo()) * 1000.0).round() as i32),
+        Target::ChannelPitch(ch) => s.session.project.channel(ch).map(|c| c.pitch_cents),
+        _ => None,
+    };
+    let v = raw.unwrap_or_else(|| value(s.events.range, current_level(s, target).unwrap_or(s.events.value)));
+    set_value(s, at, v);
 }
 
 /// How far (in level) a clip made of the events may stray from them: Turn into automation clip keeps the fewest
@@ -1589,6 +1639,73 @@ mod tests {
     }
 
     #[test]
+    fn insert_current_value_captures_live_midi_tempo_in_the_active_editor() {
+        use crate::midi_in::{self, Ev};
+        use crate::remote::{RAct, RCmd};
+        use os_model::target::{MAIN_VOLUME, TEMPO};
+
+        let mut app = App::new(None);
+        app.state.session.project = crate::locked::Locked::new(test_project());
+        let device = "Event editor tempo controller";
+        let settings = &app.state.session.settings;
+        crate::midi_cfg::set_input(settings, device, crate::midi_cfg::InCfg { enabled: true, port: Some(7) });
+        crate::midi_cfg::Switch::Remote.set(settings, true);
+        crate::prefs::set_check(&crate::prefs::PICKUP, false);
+        let send = |app: &mut App, level| app.midi_events(vec![Ev {
+            dev: std::sync::Arc::from(device),
+            msg: midi_in::parse(&[0xb1, 74, level]).unwrap(),
+            at: std::time::Instant::now(),
+        }]);
+        app.remote_cmd(RCmd::Link(crate::typein::Target::Tempo));
+        send(&mut app, 20);
+        if app.state.link_box.is_some() {
+            app.act(Action::Remote(RAct::Accept));
+        }
+
+        let base = 130.0;
+        app.state.set_tempo(base);
+        app.edit_events(TEMPO, "Tempo", crate::playlist::tempo_value(base), None);
+        app.state.events.sel = Some((24, 48));
+        app.edit_events_window(MAIN_VOLUME, "Main volume", 0.8, None);
+        set_value(&mut app.state, 12, 6400);
+        send(&mut app, 127);
+        assert_eq!(app.state.tempo(), 522.0);
+        choose(&mut app, Some("View"), "Show other event editor");
+        assert_eq!(app.state.events.target, TEMPO);
+        assert_eq!(app.state.events.value, crate::playlist::tempo_value(base));
+        choose(&mut app, None, "Insert current controller value");
+        assert_eq!(points(&app.state), [(24, 522_000)]);
+        assert_eq!(points_of(&app.state, MAIN_VOLUME), [(12, 6400)]);
+
+        // Clear the manual tempo change without adding an Undo entry, so playback must change tempo at the event.
+        app.state.set_tempo(base);
+        let sample_clock = |project: &os_model::Project| {
+            let mut engine = os_engine::Engine::new(project, &mut os_engine::SampleLibrary::new(None), 48_000, os_engine::PlayMode::Pattern(1));
+            (0..60).map(|_| {
+                let (_, _, frame, _, length) = engine.next_tick().unwrap();
+                (frame, length, engine.tempo())
+            }).collect::<Vec<_>>()
+        };
+        let before = sample_clock(&app.state.session.project);
+        assert_eq!(before[23].2, base);
+        assert_eq!(before[24].2, 522.0);
+        assert!((230..=231).contains(&before[24].1));
+        assert!((57..=58).contains(&before[25].1));
+
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(EDIT));
+        assert!(points(&app.state).is_empty());
+        assert!((230..=231).contains(&sample_clock(&app.state.session.project)[25].1));
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(EDIT));
+        let path = std::env::temp_dir().join(format!("lemon-insert-current-{}.lemon", std::process::id()));
+        assert!(app.save_to_result(path.clone()));
+        app.open(path.clone());
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(points_of(&app.state, TEMPO), [(24, 522_000)]);
+        assert_eq!(points_of(&app.state, MAIN_VOLUME), [(12, 6400)]);
+        assert_eq!(sample_clock(&app.state.session.project), before);
+    }
+
+    #[test]
     fn event_file_round_trip_preserves_exact_native_tempo_and_selection() {
         use os_model::target::TEMPO;
 
@@ -1698,8 +1815,9 @@ mod tests {
         assert_eq!(delete(s), 2);
         assert_eq!(points(s), vec![(96, 12800)]);
         s.events.sel = None;
+        s.session.project.get_mut().channels[0].volume = 0.625;
         insert_value(s);
-        assert_eq!(point(s, 0), Some(6400), "the value it had when the editor opened");
+        assert_eq!(point(s, 0), Some(8000), "the channel's current volume");
         // Copy and paste: the selection's events from its start, pasted over the stretch they cover.
         draw(s, (24, 0.25), (48, 0.5), 24);
         s.events.sel = Some((24, 72));
