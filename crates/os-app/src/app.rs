@@ -10715,7 +10715,7 @@ mod tests {
     /// A Lemon plugin's state changed in its own window (host link `Edited`, Press's curves and knobs): the project
     /// counts as changed and one step, "Plugin edit", puts back the state the window knew before; an edit that changed
     /// nothing makes none. Lemon Studio's choice.
-    #[cfg(all(plugin_windows, not(windows)))]
+    #[cfg(all(plugin_windows, not(windows), feature = "stock-press"))]
     #[test]
     fn window_edits_of_a_plugins_state_are_steps() {
         use crate::control::command::PLUGIN_EDIT;
