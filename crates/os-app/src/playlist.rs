@@ -5271,27 +5271,11 @@ fn chop_clips(s: &mut State, clicked: Option<usize>) -> String {
         }
         total += points.len() - 1;
         points.push(end);
-        let (w0, w1) = window(&s.session, clip);
-        let offset = |tick| w0 + clip_to_src(&s.session, clip, f64::from(tick - clip.position));
-        for pair in points.windows(2) {
-            let (a, b) = (pair[0], pair[1]);
-            let mut part = *clip;
-            part.position = a;
-            part.length = b - a;
-            part.window = Some((offset(a), if b == end { w1.max(offset(a)) } else { offset(b) }));
-            let audio = source_kind(&s.session, clip.source) == PickKind::Audio;
-            if a != clip.position {
-                part.id = os_model::Id::NONE;
-                part.set_id(0);
-                if audio {
-                    part.set_fade_in(None);
-                }
-            }
-            if audio && b != end {
-                part.set_fade_out(None);
-            }
+        for part in slice_pieces(&s.session, *clip, &points) {
             selection.push(result.len());
-            result.push(ClipIn::of(&part, &s.session.project));
+            let mut input = ClipIn::of(&part, &s.session.project);
+            input.copy_timeline_length(&part);
+            result.push(input);
         }
     }
     if total == 0 {
@@ -7865,6 +7849,104 @@ mod tests {
         assert!(export_tracks(&mut app).contains("unavailable"));
         assert!(app.state.session.export.is_none());
         assert!(!clips(&app.state.session)[0].muted);
+    }
+
+    #[test]
+    fn chopping_at_the_grid_keeps_captured_audio_at_its_source_boundaries() {
+        const RATE: u32 = 48_000;
+        let dir = std::env::temp_dir().join(format!("lemon-clocked-chop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let recorded = dir.join("Clocked take.wav");
+        write_measured_take(&recorded, RATE);
+        let ordinary = dir.join("Ordinary.wav");
+        let samples = (0..RATE).flat_map(|frame| [0.2 + frame as f32 / 1_000_000.0; 2]).collect::<Vec<_>>();
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&ordinary).unwrap(), RATE, &samples).unwrap();
+
+        let mut app = app();
+        app.state.set_tempo(120.0);
+        app.state.session.project.get_mut().ppq = 96;
+        app.state.session.project.get_mut().auto_crossfades = Some(false);
+        let take = add_audio_clip(&mut app.state, recorded.to_str().unwrap(), 0, 96).unwrap();
+        assert!(preserve_timeline_length(&mut app.state.session, take, 192));
+        let clip = &mut arr_mut(&mut app.state.session).clips[take];
+        clip.set_fade_in(Some((2.0, 0.1)));
+        clip.set_fade_out(Some((3.0, -0.2)));
+        clip.recording = Some(os_model::RecordingTake { group: 11, lane: 2 });
+        let normal = add_audio_clip(&mut app.state, ordinary.to_str().unwrap(), 1, 384).unwrap();
+        assert_eq!(clips(&app.state.session)[normal].length, 192);
+        crate::control_ui::settle_ids(&mut app.state);
+        let before = clips(&app.state.session).to_vec();
+        let steps = app.state.session.history.done();
+        let render = |app: &App| {
+            let project = crate::rack::play_project(&app.state);
+            let mut engine = os_engine::Engine::new(&project, &mut os_engine::SampleLibrary::default(), RATE, os_engine::PlayMode::Song);
+            engine.set_span(0, 576);
+            engine.render_all(512)
+        };
+        let at = |tick: usize| tick * 250 * 2;
+        let original = render(&app);
+        assert_eq!(original[at(96) - 2], 0.0);
+        assert!((original[at(192)] - 0.34).abs() < 1e-5);
+
+        app.state.playlist.snap = EditorSnap::Grid(Snap::Beat);
+        app.state.playlist.sel = vec![take, normal];
+        let menu = clip_menu(&app.state, take, 0.0, 0.0);
+        let command = menu.items.iter().find(|item| item.label == "Chop at grid").unwrap().cmd.clone();
+        assert_eq!(run(&mut app, command).as_deref(), Some("Chopped at 2 grid lines"));
+        let chopped = render(&app);
+        assert!((chopped[at(192)] - original[at(192)]).abs() < 1e-5, "tick 192 must start at captured frame 24000, heard {}", chopped[at(192)]);
+        assert!((chopped[at(192) - 2] - original[at(192) - 2]).abs() < 1e-5);
+        assert_eq!(chopped[at(96) - 2], 0.0);
+        assert_eq!(chopped[at(240)], 0.0, "the recorded audio ends after its original 36000 source frames");
+        assert_eq!(&chopped[at(384)..at(576)], &original[at(384)..at(576)], "ordinary audio is unchanged");
+
+        let pieces = clips(&app.state.session).to_vec();
+        assert_eq!(pieces.len(), 4);
+        assert_eq!(app.state.playlist.sel, [0, 1, 2, 3]);
+        assert_eq!(app.state.session.history.done(), steps + 1);
+        let geometry = |c: &Clip| (c.position, c.length, c.timeline_length, c.window);
+        assert_eq!(geometry(&pieces[0]), (96, 96, Some(96), Some((0.0, 500.0))));
+        assert_eq!(geometry(&pieces[1]), (192, 96, Some(96), Some((500.0, 750.0))));
+        assert_eq!(geometry(&pieces[2]), (384, 96, None, Some((0.0, 500.0))));
+        assert_eq!(geometry(&pieces[3]), (480, 96, None, Some((500.0, 1000.0))));
+        assert_eq!((pieces[0].id.0, pieces[2].id.0), (before[0].id.0, before[1].id.0));
+        let mut ids = pieces.iter().map(|c| c.id.0).collect::<Vec<_>>();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 4);
+        assert!(!ids.contains(&0));
+        assert_eq!((pieces[0].recording, pieces[1].recording), (before[0].recording, before[0].recording));
+        assert_eq!((pieces[0].fade_in(), pieces[0].fade_out(), pieces[1].fade_in(), pieces[1].fade_out()),
+            (before[0].fade_in(), None, None, before[0].fade_out()));
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Chop clips"));
+        assert_eq!(clips(&app.state.session), before);
+        assert_eq!(render(&app), original);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some("Chop clips"));
+        assert_eq!(clips(&app.state.session), pieces);
+
+        let path = dir.join("Chopped takes.lemon");
+        crate::project_io::save(&mut app.state.session, &path).0.unwrap();
+        let mut reopened = self::app();
+        crate::project_io::open_headless(&mut reopened.state.session, &path).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while reopened.state.session.loading.is_some() && std::time::Instant::now() < deadline {
+            crate::project_io::host_tick(&mut reopened.state.session);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(reopened.state.session.loading.is_none());
+        let saved = clips(&reopened.state.session);
+        for piece in &pieces {
+            let retained = saved.iter().find(|clip| clip.id.0 == piece.id.0).unwrap();
+            assert_eq!(geometry(retained), geometry(piece));
+            assert_eq!(retained.recording, piece.recording);
+            let name = |app: &App, clip: &Clip| channel_of(&app.state.session, match clip.source {
+                ClipSource::Channel(ch) => ch,
+                _ => panic!("audio source"),
+            }).unwrap().name.clone();
+            assert_eq!(name(&reopened, retained), name(&app, piece));
+        }
+        assert_eq!(render(&reopened), chopped);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

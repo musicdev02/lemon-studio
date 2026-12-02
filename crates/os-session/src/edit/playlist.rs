@@ -636,36 +636,54 @@ pub fn clone_clips(s: &mut crate::session::Session, orig: &[(usize, Clip)]) -> V
     clips(s).iter().enumerate().skip(first).map(|(i, c)| (i, *c)).collect()
 }
 
+/// The pieces between consecutive boundaries, which include the clip's start and end. Each piece uses the
+/// original source window so additional cuts cannot move the boundaries of a clocked recording.
+pub fn slice_pieces<'a>(s: &'a crate::session::Session, c: Clip, boundaries: &'a [u32]) -> impl Iterator<Item = Clip> + 'a {
+    let audio = source_kind(s, c.source) == PickKind::Audio;
+    let measured = audio && c.timeline_length == Some(c.length);
+    let timing = match c.source {
+        ClipSource::Channel(channel) if measured => crate::track_rec::take_timing(s, channel),
+        _ => None,
+    };
+    let (w0, w1) = window(s, &c);
+    let offset = move |tick| w0 + clip_to_src(s, &c, f64::from(tick - c.position));
+    boundaries.windows(2).map(move |pair| {
+        let (start, end) = (pair[0], pair[1]);
+        let mut piece = if measured {
+            crate::track_rec::take_piece(s, c, start, end, timing.as_deref())
+        } else {
+            let a = offset(start);
+            let b = if end == c.end() { w1.max(a) } else { offset(end) };
+            let mut part = Clip { position: start, length: end - start, window: Some((a, b)), timeline_length: None, ..c };
+            if audio {
+                if start != c.position {
+                    part.set_fade_in(None);
+                }
+                if end != c.end() {
+                    part.set_fade_out(None);
+                }
+            }
+            part
+        };
+        if start != c.position {
+            piece.id = os_model::Id::NONE;
+            piece.set_id(0);
+        }
+        piece
+    })
+}
+
 /// Split clip `i` at `tick` (inside it); the right part keeps the content in place. Returns the new clip's index.
 pub fn split(s: &mut crate::session::Session, i: usize, tick: u32) -> Option<usize> {
     let c = *clips(s).get(i)?;
     if tick <= c.position || tick >= c.end() {
         return None;
     }
-    let audio = source_kind(s, c.source) == PickKind::Audio;
-    let (left, mut right) = if let ClipSource::Channel(channel) = c.source
-        && audio && c.timeline_length == Some(c.length)
-    {
-        let timing = crate::track_rec::take_timing(s, channel);
-        (
-            crate::track_rec::take_piece(s, c, c.position, tick, timing.as_deref()),
-            crate::track_rec::take_piece(s, c, tick, c.end(), timing.as_deref()),
-        )
-    } else {
-        let (w0, w1) = window(s, &c);
-        let left_len = tick - c.position;
-        let cut = w0 + clip_to_src(s, &c, f64::from(left_len));
-        let mut left = Clip { length: left_len, window: Some((w0, cut)), timeline_length: None, ..c };
-        let mut right = Clip { position: tick, length: c.end() - tick, window: Some((cut, w1.max(cut))), timeline_length: None, ..c };
-        // The fades belong to the original outside edges, as with the grid Chop edit.
-        if audio {
-            left.set_fade_out(None);
-            right.set_fade_in(None);
-        }
-        (left, right)
+    let (left, right) = {
+        let boundaries = [c.position, tick, c.end()];
+        let mut parts = slice_pieces(s, c, &boundaries);
+        (parts.next()?, parts.next()?)
     };
-    right.id = os_model::Id::NONE;
-    right.set_id(0);
     let a = arr_mut(s);
     a.clips[i] = left;
     a.clips.push(right);
