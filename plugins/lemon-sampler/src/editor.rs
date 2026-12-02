@@ -3226,6 +3226,27 @@ mod tests {
         assert_eq!(l.value_text("loop_end"), "11");
     }
 
+    #[test]
+    fn use_loop_points_controls_unfolding_without_changing_the_ping_pong_setting() {
+        let mut l = logic(0);
+        let click = |l: &mut Logic, id: &str| {
+            let target = Target::Toggle(id.into());
+            let rect = l.hits.iter().find(|hit| hit.t == target).unwrap().r;
+            l.down(rect.cx(), rect.cy(), Btn::Left, Mods::default(), false);
+            l.up(Btn::Left);
+        };
+        click(&mut l, "fx_reverse");
+        click(&mut l, "loop_pingpong");
+        let settings = l.params.fx_key(120.0, 48000);
+        assert_ne!(settings.fx.flags & os_model::SampleFx::REVERSE, 0);
+        assert!(settings.fx.ping_pong);
+        click(&mut l, "loop_use");
+        assert!(l.params.sample_fx().ping_pong);
+        assert!(!l.params.fx_key(120.0, 48000).fx.ping_pong);
+        click(&mut l, "loop_use");
+        assert_eq!(l.params.fx_key(120.0, 48000), settings);
+    }
+
     /// A typed text several values show keeps the current value, else the default; finer texts and plain numbers
     /// name their own value; a box left as it opened changes nothing.
     #[test]

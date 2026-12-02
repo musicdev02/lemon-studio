@@ -2111,6 +2111,66 @@ mod slot_tests {
         assert_eq!(std::fs::read(source).unwrap(), wav);
     }
 
+    #[test]
+    fn reversed_sampler_enters_the_ping_pong_loop_from_its_reverse_end() {
+        use crate::{project_io, session::Session, settings_file::SettingsStore};
+        use os_model::{ChannelSound, SampleFx};
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("Reverse ping pong.wav");
+        let stereo = |frame: i32| (frame as f32 / 64.0, -(frame as f32) / 128.0);
+        let pcm: Vec<_> = (0..32).flat_map(|frame| {
+            let (left, right) = stereo(frame);
+            [left, right]
+        }).collect();
+        let mut wav = Vec::new();
+        os_engine::wav::write_f32_stereo(&mut wav, 48000, &pcm).unwrap();
+        std::fs::write(&source, &wav).unwrap();
+        let settings = SettingsStore::memory();
+
+        for ((loop_on, follows_reverse), expected) in [
+            ((true, true), vec![31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 20, 21, 22, 21, 20]),
+            ((true, false), vec![31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 20, 21, 22, 21, 20]),
+            ((false, true), (14..32).rev().collect()),
+        ] {
+            let mut model = crate::projects::test_project();
+            let channel = &mut model.channels[0];
+            channel.sample_path = Some(source.to_string_lossy().into_owned());
+            channel.sound.loop_points = Some(if follows_reverse { [19, 22] } else { [9, 12] });
+            channel.sound.fx.flags |= SampleFx::REVERSE;
+            channel.sound.fx.loop_follows_reverse = follows_reverse;
+            channel.sound.fx.ping_pong = true;
+            channel.sound.sampler_flags = Some(if loop_on { ChannelSound::USE_LOOP } else { 0 });
+            let authored = channel.sound;
+            let mut saved = Session::new(model, crate::transport::Transport::new(None), SettingsStore::memory());
+            let project = dir.path().join(format!("Reverse {loop_on} {follows_reverse}.lemon"));
+            let snapshot = saved.project.clone();
+            project_io::write_in(&mut saved, &project, snapshot, Vec::new(), project_io::WriteKind::Project, &mut |_| {}).0.unwrap();
+            let (_, reopened, _) = project_io::read(&project).unwrap();
+            let channel = &reopened.channels[0];
+            assert_eq!(channel.sound, authored);
+
+            let mut plugins = Plugins::builtins();
+            plugins.set_rate(48000);
+            let index = plugins.index_of(LEMON_SAMPLER).unwrap();
+            let state = sampler_state(&settings, channel);
+            plugins.create_with(0, index, Some(&state)).unwrap();
+            let audio = {
+                let mut player = plugins.hosted[&0].plugin.lock().unwrap();
+                let (mut left, mut right) = ([0.0; 18], [0.0; 18]);
+                player.scheduled_note_start(0, channel.misc.root, 100.0 / 128.0, 0.0, Default::default(), 1);
+                player.process(48000, &mut left, &mut right);
+                left.into_iter().zip(right).collect::<Vec<_>>()
+            };
+            drop(plugins);
+            sweep_retired();
+            eprintln!("Reversed Sampler loop {loop_on}, follows reverse {follows_reverse}, source frames {:?}",
+                audio.iter().map(|(left, _)| left * 64.0).collect::<Vec<_>>());
+            assert_eq!(audio, expected.into_iter().map(stereo).collect::<Vec<_>>());
+        }
+        assert_eq!(std::fs::read(source).unwrap(), wav);
+    }
+
     /// An instance whose holds are short is taken at once, or skipped; those with long holds wait, all of them together
     /// no longer than the budget: a project with many instances keeps its frame rate during playback.
     #[test]

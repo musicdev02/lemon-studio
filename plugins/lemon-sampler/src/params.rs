@@ -937,8 +937,11 @@ impl SamplerParams {
         let stretch = stretch_whole(self.ts_mode.live());
         let time = if stretch { self.ts_seconds(tempo).unwrap_or(0.0) as f32 } else { 0.0 };
         let (ls, le) = (self.loop_start.live(), self.loop_end.live());
+        let mut fx = self.sample_fx();
+        // Unfolding adds a reverse leg to the played sample. One-shot playback has no loop to unfold.
+        fx.ping_pong &= self.loop_use.live();
         FxKey {
-            fx: self.sample_fx(),
+            fx,
             knob_loop: (ls > 0.0 || le < 1.0).then_some((ls, le)),
             rate,
             stretch,

@@ -86,21 +86,14 @@ pub fn build(raw: &Sample, src: &Source, k: &FxKey) -> Built {
     if lp.is_none() && fx.crossfade > 0 && !s[0].is_empty() {
         lp = Some((0, s[0].len() - 1));
     }
-    // 5. Ping-pong.
-    if fx.ping_pong {
-        if let Some((a, b)) = lp.filter(|&(a, b)| a + 1 < b) {
-            for side in s.iter_mut() {
-                let mut v = Vec::with_capacity(side.len() + b - a - 1);
-                v.extend_from_slice(&side[..=b]);
-                v.extend(side[a + 1..b].iter().rev());
-                v.extend_from_slice(&side[b + 1..]);
-                *side = v;
-            }
-            lp = Some((a, b + (b - a - 1)));
-        }
+    // 5. Ping-pong. For a reversed sample, unfold after reversing so the loop starts on its first leg.
+    let reverse = fx.flags & SampleFx::REVERSE != 0;
+    if fx.ping_pong && !reverse {
+        unfold_ping_pong(&mut s, &mut lp);
     }
-    // 6. The effects, only on more than three frames.
-    if s[0].len() > 3 {
+    // 6. The effects, only when the played sample has more than three frames after unfolding.
+    let unfolds_after_reverse = fx.ping_pong && reverse && lp.is_some_and(|(a, b)| a + 1 < b);
+    if s[0].len() > 3 || unfolds_after_reverse {
         // rs = 44100 / (file rate * (1 / output rate) * output rate), left to right.
         let rs = 44100.0 / (rate * (1.0 / out_rate) * out_rate);
         effects(&mut s, &mut lp, fx, src, rs);
@@ -157,6 +150,20 @@ fn knob_loop((start, end): (f32, f32), frames: usize) -> Option<(usize, usize)> 
     let start = loop_frame(start, frames);
     let end = loop_frame(end, frames);
     (start < end).then_some((start, end))
+}
+
+/// Inserts the return leg of the loop without duplicating either turning point.
+fn unfold_ping_pong(s: &mut Sides, lp: &mut Option<(usize, usize)>) {
+    let Some((a, b)) = lp.filter(|&(a, b)| a + 1 < b) else { return };
+    let return_frames = b - a - 1;
+    for side in s {
+        let mut unfolded = Vec::with_capacity(side.len() + return_frames);
+        unfolded.extend_from_slice(&side[..=b]);
+        unfolded.extend(side[a + 1..b].iter().rev());
+        unfolded.extend_from_slice(&side[b + 1..]);
+        *side = unfolded;
+    }
+    *lp = Some((a, b + return_frames));
 }
 
 /// `end = min(end, N - 1)`, then `start = min(start, end)`; no loop in an empty sample.
@@ -320,15 +327,19 @@ fn effects(s: &mut Sides, lp: &mut Option<(usize, usize)>, fx: &SampleFx, src: &
             }
         }
     }
-    let n = s[0].len();
-    let m = n - 1;
     // Reverse.
     if fx.flags & SampleFx::REVERSE != 0 {
         s.iter_mut().for_each(|x| x.reverse());
         if fx.loop_follows_reverse {
+            let m = s[0].len() - 1;
             *lp = lp.map(|(a, b)| (m - b, m - a));
         }
+        if fx.ping_pong {
+            unfold_ping_pong(s, lp);
+        }
     }
+    let n = s[0].len();
+    let m = n - 1;
     // The pass over each side.
     let pogo = fx.pogo != 256;
     let ring = fx.ring_mix > 0;
@@ -798,6 +809,13 @@ mod tests {
         let b = build(&s, &src, &key(SampleFx { ping_pong: true, ..SampleFx::default() }));
         assert_eq!(&b.sample.left[..16], &[0., 1., 2., 3., 4., 5., 6., 7., 8., 9., 8., 7., 6., 10., 11., 12.]);
         assert_eq!(b.looped, Some((5, 12)));
+        // A three-frame loop still has four played frames once reversed and unfolded.
+        let tiny = Sample { rate: 44100, left: vec![0.0, 0.25, 0.5], right: vec![0.0, -0.125, -0.25] };
+        let src = Source { file_loop: Some((0, 2)), ..Source::default() };
+        let fx = SampleFx { flags: SampleFx::REVERSE, ping_pong: true, loop_follows_reverse: true, ..SampleFx::default() };
+        let b = build(&tiny, &src, &key(fx));
+        assert_eq!((b.sample.left.as_slice(), b.sample.right.as_slice(), b.looped),
+            (&[0.5, 0.25, 0.0, 0.25][..], &[-0.25, -0.125, 0.0, -0.125][..], Some((0, 3))));
         // Crossfade 1024 on a file without a loop: half the sample fades into its beginning, the loop starts there.
         let s = Sample { rate: 44100, left: vec![1.0; 100], right: vec![1.0; 100] };
         let mut s2 = s.clone();
