@@ -12,7 +12,7 @@
 
 use os_model::target::Target;
 
-use super::param_auto::{self, Dest, ParamEvent};
+use super::param_auto;
 use super::{Engine, Fx, MixTrack};
 use crate::effects::control_surface::{self, ControlKind, Surface, SurfacePress};
 use crate::formula::Formula;
@@ -31,8 +31,6 @@ pub(super) struct CtlLink {
     target: Target,
     formula: Option<Formula>,
     smooth: Option<Option<[f64; 2]>>,
-    /// The parameter value last handed on (plugin parameters only get a value when it changes).
-    last: Option<i64>,
 }
 
 /// The project's links from controllers in mixer slots to targets the engine plays. A link from elsewhere (a
@@ -63,7 +61,6 @@ pub(super) fn links(project: &os_model::Project) -> Vec<CtlLink> {
                 target,
                 formula,
                 smooth: c.smoothing().then_some(None),
-                last: None,
             })
         })
         .collect()
@@ -117,6 +114,7 @@ impl Engine {
         }
         let len = if self.tick == self.auto_from && !momentary_only { 0 } else { len.max(1) as u32 };
         let press = self.surface_press.as_ref().filter(|_| !self.exporting).and_then(SurfacePress::current);
+        self.params.begin_controllers();
         let mut links = std::mem::take(&mut self.ctl_links);
         for link in &mut links {
             let v = if let Some(owner) = link.momentary_owner {
@@ -130,19 +128,7 @@ impl Engine {
             };
             let n = link.value(f64::from(v));
             if param_auto::is_param(link.target) && !self.is_surface_target(link.target) {
-                // Per-tick plugins take it as a clip's value; the others as an event at the tick's start.
-                let queued = self.params.tick_value(link.target, n);
-                // A busy plugin invalidates its tick values. In that case retry the momentary edge for sample-offset
-                // plugins too, so a release that missed one block cannot leave an On value at the destination.
-                if link.last != Some(n) || (queued && link.momentary_owner.is_some()) {
-                    link.last = Some(n);
-                    let (dest, index) = match link.target {
-                        Target::ChannelParam(c, k) => (Dest::Channel(usize::from(c)), k),
-                        Target::SlotParam(t, s, k) => (Dest::Slot(usize::from(t), usize::from(s)), k),
-                        _ => continue,
-                    };
-                    self.params.events.push(ParamEvent { dest, offset: 0, index: u32::from(index), value: n as f64 / 1_073_741_824.0 });
-                }
+                self.params.controller_value(link.target, n);
             } else {
                 self.auto_value(link.target, n, len);
             }

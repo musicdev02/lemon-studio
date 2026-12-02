@@ -27601,6 +27601,74 @@ mod tests {
     }
 
     #[test]
+    fn internal_controller_wins_over_hosted_clip_events_at_every_frame() {
+        use os_engine::effects::formula_ctrl::Settings;
+        use os_model::{AutoPoint, Clip, ClipSource, Id, SlotPlugin, target};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct Probe {
+            frame: u64,
+            events: Vec<(u64, u32, f64)>,
+        }
+        impl os_engine::HostedEffect for Probe {
+            fn process_fx(&mut self, _: u32, left: &mut [f32], _: &mut [f32]) {
+                self.frame += left.len() as u64;
+            }
+            fn param_fx(&mut self, offset: u32, parameter: u32, value: f64) {
+                self.events.push((self.frame + u64::from(offset), parameter, value));
+            }
+        }
+
+        let mut app = App::new(None);
+        app.state.session.project = crate::locked::Locked::new(test_project());
+        app.state.set_tempo(120.0);
+        let controlled = target::slot_param(1, 3, 7);
+        let other = target::slot_param(1, 3, 8);
+        let row = crate::playlist::automation_channel(&mut app.state, controlled, "Shared ramp", vec![
+            AutoPoint::new(0.0, 0.0), AutoPoint::new(2.0, 1.0),
+        ]);
+        let ch = app.state.session.project.channels[row].index;
+        let p = app.state.session.project.get_mut();
+        p.mixer[1].slots[0] = Some(SlotPlugin { id: Id::NONE, name: "Fruity Formula Controller".into(),
+            state: Settings { formula: "0.25".into(), ..Settings::default() }.to_state() });
+        p.mixer[1].slots[3] = Some(SlotPlugin { id: Id::NONE, name: crate::plugins::PULP_FILTER.into(), state: Vec::new() });
+        p.automation_mut(ch).unwrap().targets.push(other);
+        crate::playlist::arr_mut(&mut app.state.session).clips.push(Clip::new(0, 192, 0, ClipSource::Channel(ch)));
+        let play = |project: &os_model::Project| {
+            let mut engine = os_engine::Engine::new(project, &mut os_engine::SampleLibrary::default(), 48_000, os_engine::PlayMode::Song);
+            let probe = Arc::new(Mutex::new(Probe::default()));
+            engine.set_effect(1, 3, probe.clone());
+            for _ in 0..8 {
+                engine.next_tick().unwrap();
+            }
+            let events = probe.lock().unwrap().events.clone();
+            events
+        };
+        let for_parameter = |events: &[(u64, u32, f64)], index| events.iter().copied()
+            .filter(|&(_, parameter, _)| parameter == index).collect::<Vec<_>>();
+        let baseline = play(&app.state.session.project);
+        assert!(for_parameter(&baseline, 7).iter().any(|&(frame, _, _)| frame == 64));
+
+        let menu = crate::automation_ui::controller_items(&app.state, controlled);
+        let link = menu[0].children.iter().find(|item| item.label.ends_with("/ Formula")).unwrap();
+        crate::playlist::run(&mut app, link.cmd.clone());
+        let linked = play(&app.state.session.project);
+        let controlled_events = for_parameter(&linked, 7);
+        assert_eq!(controlled_events.iter().find(|&&(frame, _, _)| frame == 64), None, "the ramp cannot overwrite the link between ticks");
+        assert_eq!(controlled_events, [(0, 7, 0.25)], "a steady link sends its initial value once");
+        assert_eq!(for_parameter(&linked, 8), for_parameter(&baseline, 8));
+        assert!(linked.windows(2).all(|pair| pair[0].0 <= pair[1].0));
+
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Internal controller link"));
+        assert_eq!(play(&app.state.session.project), baseline);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some("Internal controller link"));
+        let saved = save_automation_test(&mut app, "hosted_controller_precedence");
+        assert_eq!(saved.automation(ch).unwrap().targets, [controlled, other]);
+        assert_eq!(play(&saved), linked);
+    }
+
+    #[test]
     fn automation_link_selects_mixer_controller_outputs() {
         use os_model::{target, Id, SlotPlugin};
         let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
