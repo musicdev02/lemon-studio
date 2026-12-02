@@ -21976,6 +21976,53 @@ mod tests {
         open(&mut app, &mut c, pan);
         enter(&mut app);
         assert_eq!(app.state.knob(pan), 0.6234);
+
+        // In the Automation Clip window, the same knob actions edit a shared range in percentages.
+        let add = (0..).find(|&i| views::menus::item_at(views::menus::ADD_MENU, i)
+            .is_some_and(|it| it.label == "Automation clip")).unwrap();
+        app.menu_item(views::menus::ADD_MENU, add);
+        let row = app.state.session.project.channels.len() - 1;
+        let ch = app.state.session.project.channels[row].index;
+        let destinations = [os_model::target::TEMPO, os_model::target::MAIN_VOLUME];
+        let automation = app.state.session.project.get_mut().automation_mut(ch).unwrap();
+        automation.points = vec![os_model::AutoPoint::new(0.0, 0.25)];
+        automation.targets = destinations.to_vec();
+        crate::playlist::arr_mut(&mut app.state.session).clips.push(os_model::Clip::new(0, 192, 0, os_model::ClipSource::Channel(ch)));
+        let min = KnobId::ChanPan(row);
+        let max = KnobId::ChanVol(row);
+        frame(&mut app, &mut c, None);
+        open(&mut app, &mut c, min);
+        assert_eq!(app.state.playlist.edit.as_ref().unwrap().text, "0%");
+        let mode = app.hits.iter().find(|h| h.action == Action::TypeIn(TiAct::Mode(false))).unwrap();
+        assert_eq!(mode.hint.as_ref(), "Enter value as: percentage");
+        typ(&mut app, "75%");
+        enter(&mut app);
+        assert_eq!(app.state.knob(min), 0.75);
+        assert_eq!(first_tempo(&app.state.session.project), 426.0);
+
+        frame(&mut app, &mut c, None);
+        open(&mut app, &mut c, max);
+        assert_eq!(app.state.playlist.edit.as_ref().unwrap().text, "100%");
+        typ(&mut app, "25");
+        enter(&mut app);
+        assert_eq!(app.state.knob(max), 0.25);
+        assert_eq!(first_tempo(&app.state.session.project), 330.0);
+
+        frame(&mut app, &mut c, None);
+        open(&mut app, &mut c, max);
+        let a = hit_rect(&app, &Action::TypeIn(TiAct::Mode(true)));
+        click(&mut app, &mut c, a);
+        assert_eq!(app.state.playlist.edit.as_ref().unwrap().text, "0.25");
+        typ(&mut app, "0.5");
+        enter(&mut app);
+        assert_eq!(app.state.knob(max), 0.5);
+        assert_eq!(first_tempo(&app.state.session.project), 362.0);
+        assert!(crate::history_ui::undo(&mut app.state).is_some());
+        assert_eq!((app.state.knob(min), app.state.knob(max)), (0.75, 0.25));
+        assert_eq!((app.state.knob(pan), app.state.knob(vol)), (0.6234, 0.5));
+        let saved = save_automation_test(&mut app, "typed_clip_range");
+        assert_eq!(saved.automation(ch).unwrap().targets, destinations);
+        assert_eq!(first_tempo(&saved), 330.0);
     }
     /// "Enter value..." from the toolbar's and the mixer's short menus (spec: ui/type-in-value.md §6, §8): master
     /// pitch's Hz box, a mixer fader in dB, the mixer pan's menu keeps its automation part.
