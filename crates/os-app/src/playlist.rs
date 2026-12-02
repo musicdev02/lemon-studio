@@ -4593,18 +4593,19 @@ pub fn run(app: &mut App, cmd: Cmd) -> Option<String> {
         }
         Cmd::ClipMute(i) => {
             if let Some(take) = clips(&s.session).get(i).filter(|c| c.muted).and_then(|c| c.recording) {
-                crate::track_rec::activate_take(&mut s.session, take);
-                return None;
+                crate::follow::around(s, |s| crate::track_rec::activate_take(&mut s.session, take));
+            } else {
+                arr_edit(s, ARRANGER_EDIT, |s| {
+                    if let Some(c) = arr_mut(&mut s.session).clips.get_mut(i) {
+                        c.muted = !c.muted;
+                    }
+                });
             }
-            arr_edit(s, ARRANGER_EDIT, |s| {
-                if let Some(c) = arr_mut(&mut s.session).clips.get_mut(i) {
-                    c.muted = !c.muted;
-                }
-            });
             None
         }
         Cmd::ClipRecordingTake(take) => {
-            crate::track_rec::activate_take(&mut s.session, take).then(|| format!("Playing recording take {}", take.lane))
+            crate::follow::around(s, |s| crate::track_rec::activate_take(&mut s.session, take))
+                .then(|| format!("Active recording take {}", take.lane))
         }
         Cmd::ClipDelete(i) => {
             arr_edit(s, ARRANGER_EDIT, |s| delete(s, vec![i]));
