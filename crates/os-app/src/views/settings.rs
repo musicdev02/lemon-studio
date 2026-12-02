@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // Copyright (C) 2026 Samrat Dutta
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
@@ -1412,6 +1413,7 @@ pub fn thick_lines_live(scale: f32) -> bool {
 pub(super) fn led(ui: &mut Ui, x: f32, cy: f32, on: bool, hov: bool) {
     let t = ui.t;
     // Round LED (spec §3): orange when on. Lemon: a rounded square check, lit with a tick when on.
+    // The theme can set the active check colour independently of other highlights.
     let lemon = super::lemon(ui);
     if !lemon {
         ui.c.fill_circle(x, cy, 6.5, t.s(0x141516));
@@ -1419,15 +1421,22 @@ pub(super) fn led(ui: &mut Ui, x: f32, cy: f32, on: bool, hov: bool) {
     if lemon {
         let b = Rect::new(x - 6.5, cy - 6.5, 13.0, 13.0);
         if on {
-            lk::lit_in(ui.c, ui.t, b, lk::r_small(t), hov);
-            ui.c.polyline(&[(x - 3.5, cy), (x - 1.0, cy + 2.5), (x + 3.5, cy - 2.5)], 1.6, lk::ink_on_lit(ui.t));
+            let ink = if let Some(color) = t.option {
+                let top = color.shade(if hov { 0.25 } else { 0.14 });
+                ui.c.fill_rect_gradient(b, top, color, lk::r_small(t));
+                lk::ink_on(color)
+            } else {
+                lk::lit_in(ui.c, ui.t, b, lk::r_small(t), hov);
+                lk::ink_on_lit(ui.t)
+            };
+            ui.c.polyline(&[(x - 3.5, cy), (x - 1.0, cy + 2.5), (x + 3.5, cy - 2.5)], 1.6, ink);
         } else {
             lk::outlined(ui.c, b, lk::r_small(t), t.s(0x141516), if hov { t.s(0x4a4c4e) } else { t.s(0x36393a) });
         }
     } else if on {
-        ui.c.fill_circle(x, cy, 5.5, t.h(0x952b15));
-        ui.c.fill_circle(x, cy, 4.2, t.h(0xf09672));
-        ui.c.fill_circle(x - 1.0, cy - 1.2, 1.6, t.h(0xffd2bc));
+        ui.c.fill_circle(x, cy, 5.5, t.option.map_or_else(|| t.h(0x952b15), |c| c.shade(-0.35)));
+        ui.c.fill_circle(x, cy, 4.2, t.option.unwrap_or_else(|| t.h(0xf09672)));
+        ui.c.fill_circle(x - 1.0, cy - 1.2, 1.6, t.option.map_or_else(|| t.h(0xffd2bc), |c| c.shade(0.4)));
     } else {
         ui.c.fill_circle(x, cy, 5.5, if hov { t.s(0x6a6c6e) } else { t.s(0x58595a) });
         ui.c.fill_circle(x, cy, 4.2, t.s(0x36393a));

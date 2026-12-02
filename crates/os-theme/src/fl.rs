@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -488,6 +489,7 @@ pub(crate) fn finish(out: &mut Palette, th: &FlTheme, note_from: Color, guard: b
     // that share of their usual difference off the grid, 0 gone into it, 200 twice as far (custom grid or not).
     out.pl_lines = (th.pl_grid.2 / 100.0).clamp(0.0, 2.0);
     out.pr_lines = (th.pr_grid.2 / 100.0).clamp(0.0, 2.0);
+    editor_colors(out, th);
     if let (1, Some(bc)) = (th.back_mode, th.back_color) {
         out.workspace = bc;
         out.watermark = bc.shade(if bc.hsl().2 > 0.5 { -0.06 } else { 0.06 });
@@ -506,6 +508,14 @@ pub(crate) fn finish(out: &mut Palette, th: &FlTheme, note_from: Color, guard: b
     // Colourful waveforms use the theme's Waves gradient as it is (spec: ui/settings-choices.md "Display: Colorful
     // waveforms").
     out.waves = th.waves.clone();
+}
+
+/// Theme keys used directly by the Event Editor and settings checks, on either skin.
+pub(crate) fn editor_colors(out: &mut Palette, th: &FlTheme) {
+    out.ee_grid = th.ee_grid.1.then_some(th.ee_grid.0);
+    out.ee_lines = if th.ee_grid.2.is_finite() { (th.ee_grid.2 / 100.0).clamp(0.0, 2.0) } else { 1.0 };
+    // The unedited stock Option is part of the skin's own colours, like its default text.
+    out.option = th.option.filter(|c| *c != colorref(-14135064));
 }
 
 #[cfg(test)]
@@ -636,6 +646,23 @@ WaveClr3=65280
         assert_eq!(p("PLGridContrast=0\n").pl_line(base.grid_bar), base.grid_bar.with_alpha(0));
         assert_eq!(p("PRGridContrast=50\n").pr_line(base.pr_bar), base.pr_bar.with_alpha(128));
         assert_eq!((base.pl_line(base.grid_bar), base.pr_line(base.pr_bar)), (base.grid_bar, base.pr_bar));
+    }
+
+    #[test]
+    fn option_and_event_editor_grid_apply_on_either_skin() {
+        use crate::design::{Design, palette};
+        let theme = FlTheme::parse("Option=255\nEEGridBack=16711680\nEEGridCustom=1\nEEGridContrast=0\n");
+        for design in Design::ALL {
+            let p = palette(design, Some(&theme));
+            let grid = Color::rgb(0x0000ff);
+            assert_eq!(p.ee_grid, Some(grid));
+            assert_eq!(p.option, Some(Color::rgb(0xff0000)));
+            assert_eq!(p.ee_line(grid, Color::rgb(0xffffff)).a, 0);
+            let no_custom = FlTheme::parse("EEGridContrast=50\n");
+            let p = palette(design, Some(&no_custom));
+            assert_eq!(p.ee_grid, None);
+            assert_eq!(p.ee_line(grid, Color::rgb(0xffffff)).a, 128);
+        }
     }
 
     // spec: ui/flstheme.md §3 (BackMode, BackPicFilename)

@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -172,11 +173,16 @@ macro_rules! tokens {
             /// Piano roll grid line strength, a `.flstheme`'s `PRGridContrast` / 100 (spec: ui/flstheme.md §3): the
             /// beat, step, bar and key row lines differ from their row by this share of their usual difference.
             pub pr_lines: f32,
+            /// An optional color for active setting checks, from the theme's Option key.
+            pub option: Option<Color>,
+            /// The Event Editor's custom grid background and its line contrast factor.
+            pub ee_grid: Option<Color>,
+            pub ee_lines: f32,
         }
 
         impl Default for Palette {
             fn default() -> Self {
-                Palette { $($name: Color::rgb($hex),)* xf: fl::Xform::default(), style: Style::CITRUS, waves: Vec::new(), wallpaper: None, pl_lines: 1.0, pr_lines: 1.0 }
+                Palette { $($name: Color::rgb($hex),)* xf: fl::Xform::default(), style: Style::CITRUS, waves: Vec::new(), wallpaper: None, pl_lines: 1.0, pr_lines: 1.0, option: None, ee_grid: None, ee_lines: 1.0 }
             }
         }
 
@@ -200,7 +206,7 @@ macro_rules! tokens {
 
             fn map(&self, f: impl Fn(Color) -> Color) -> Palette {
                 let (xf, style, waves, wallpaper) = (self.xf.clone(), self.style, self.waves.clone(), self.wallpaper.clone());
-                Palette { $($name: f(self.$name),)* xf, style, waves, wallpaper, pl_lines: self.pl_lines, pr_lines: self.pr_lines }
+                Palette { $($name: f(self.$name),)* xf, style, waves, wallpaper, pl_lines: self.pl_lines, pr_lines: self.pr_lines, option: self.option.map(&f), ee_grid: self.ee_grid.map(&f), ee_lines: self.ee_lines }
             }
 
             /// Playlist line colour `c` at the theme's line strength (`line_at` over `grid`; spec: ui/flstheme.md §3,
@@ -212,6 +218,11 @@ macro_rules! tokens {
             /// Piano roll line colour `c` at the theme's line strength (`line_at` over `pr_row`).
             pub fn pr_line(&self, c: Color) -> Color {
                 line_at(self.pr_row, c, self.pr_lines)
+            }
+
+            /// An Event Editor line at the theme's line strength over the supplied grid background.
+            pub fn ee_line(&self, grid: Color, c: Color) -> Color {
+                line_at(grid, c, self.ee_lines)
             }
         }
     };

@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -189,11 +190,16 @@ fn paint_one(ui: &mut Ui, s: &State, e: &EventsUi, front: bool) {
     if front {
         ui.hit(g, Action::Events(EvAct::Graph), "Event editor: left drag draws, right drag draws a line");
     }
-    ui.c.fill_rect(g, t.s(0x34393b));
+    let custom_grid = t.ee_grid;
+    let grid = custom_grid.unwrap_or_else(|| t.s(0x34393b));
+    let beyond = custom_grid.map_or_else(|| t.s(0x2b2f31), |c| c.shade(-0.12));
+    let beat_line = custom_grid.map_or_else(|| t.s(0x3c4144), |c| c.shade(0.06));
+    let bar_line = custom_grid.map_or_else(|| t.s(0x4a5053), |c| c.shade(0.14));
+    ui.c.fill_rect(g, grid);
     ui.c.push_clip(g);
     let end_x = x_in(s, e, len);
     if end_x < g.right() {
-        ui.c.fill_rect(Rect::new(end_x.max(g.x), g.y, g.right() - end_x.max(g.x), g.h), t.s(0x2b2f31));
+        ui.c.fill_rect(Rect::new(end_x.max(g.x), g.y, g.right() - end_x.max(g.x), g.h), beyond);
     }
     let px_beat = f64::from(e.px_per_beat);
     let beat_step = if px_beat >= 12.0 { ppq } else { bar };
@@ -204,15 +210,16 @@ fn paint_one(ui: &mut Ui, s: &State, e: &EventsUi, front: bool) {
         if x > g.right() {
             break;
         }
-        let col = if (tick / bar).fract() == 0.0 { t.s(0x4a5053) } else { t.s(0x3c4144) };
-        ui.c.fill_rect(Rect::new(x, g.y, 1.0, g.h), col);
+        let col = if (tick / bar).fract() == 0.0 { bar_line } else { beat_line };
+        let bg = if x < end_x { grid } else { beyond };
+        ui.c.fill_rect(Rect::new(x, g.y, 1.0, g.h), t.ee_line(bg, col));
         k += 1.0;
     }
     // A bipolar control's centre.
     let bipolar = os_model::target::bipolar(e.target);
     let base = if bipolar { y_of(g, 0.5) } else { g.bottom() };
     if bipolar {
-        ui.c.fill_rect(Rect::new(g.x, base.round(), g.w, 1.0), t.s(0x4a5053));
+        ui.c.fill_rect(Rect::new(g.x, base.round(), g.w, 1.0), t.ee_line(grid, bar_line));
     }
     if let Some((a, b)) = e.sel {
         let (xa, xb) = (x_in(s, e, f64::from(a)), x_in(s, e, f64::from(b)));
@@ -222,7 +229,7 @@ fn paint_one(ui: &mut Ui, s: &State, e: &EventsUi, front: bool) {
 
     // The events: each one's level held until the next.
     let points = events::points_of(s, e.target);
-    let fill = accent.mix(t.s(0x34393b), 0.55);
+    let fill = accent.mix(grid, 0.55);
     for (i, &(tick, v)) in points.iter().enumerate() {
         let xa = x_in(s, e, f64::from(tick)).floor();
         let xb = points.get(i + 1).map_or(g.right(), |n| x_in(s, e, f64::from(n.0)).floor());

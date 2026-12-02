@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -381,10 +382,12 @@ fn skin_palette(design: Design, theme: Option<&FlTheme>) -> Palette {
     // Citrus theme on Lemon is the stock Dark theme laid over Lemon (stock Dark without the key counts as Lemon's own);
     // Citrus with the Citrus theme is the stock Dark theme, as usual.
     match (design, theme.and_then(|t| t.colors)) {
-        (Design::Lemon, Some(Design::Lemon)) => return palette(design, None),
-        (Design::Citrus, Some(Design::Lemon)) => {
+        (_, Some(Design::Lemon)) => {
             let mut p = palette(Design::Lemon, None);
-            p.style = Design::Citrus.style();
+            p.style = design.style();
+            if let Some(th) = theme {
+                fl::editor_colors(&mut p, th);
+            }
             return p;
         }
         (Design::Lemon, Some(Design::Citrus)) => {
