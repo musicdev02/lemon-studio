@@ -160,10 +160,13 @@ pub fn copy_target(src: &Path, samples: &Path) -> Option<(PathBuf, bool)> {
     None
 }
 
-/// Copies `src` to `to`, which keeps the original's file times (spec: ui/data-folder.md §4).
+/// Copies `src` to a new `to`, keeping the original's file times (spec: ui/data-folder.md §4).
 pub fn copy_keeping_times(src: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::copy(src, to)?;
-    let m = std::fs::metadata(src)?;
+    let mut source = File::open(src)?;
+    let m = source.metadata()?;
+    if !m.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     let mut times = std::fs::FileTimes::new();
     if let Ok(t) = m.modified() {
         times = times.set_modified(t);
@@ -176,18 +179,30 @@ pub fn copy_keeping_times(src: &Path, to: &Path) -> std::io::Result<()> {
         use std::os::windows::fs::FileTimesExt;
         times = times.set_created(t);
     }
-    std::fs::OpenOptions::new().write(true).open(to)?.set_times(times)
+    crate::replace_file::write_new(to, |out| {
+        io::copy(&mut source, out)?;
+        out.set_times(times)?;
+        #[cfg(unix)]
+        out.set_permissions(m.permissions())?;
+        Ok(())
+    })
 }
 
 /// Copies sample `src` into `<dir>/Samples` (`copy_target`): where the channel finds it now.
 pub fn copy_sample(src: &Path, dir: &Path) -> std::io::Result<PathBuf> {
     let samples = dir.join(SAMPLES_DIR);
-    let Some((to, copy)) = copy_target(src, &samples) else { return Err(std::io::ErrorKind::NotFound.into()) };
-    if copy {
+    loop {
+        let Some((to, copy)) = copy_target(src, &samples) else { return Err(std::io::ErrorKind::NotFound.into()) };
+        if !copy {
+            return Ok(to);
+        }
         std::fs::create_dir_all(&samples)?;
-        copy_keeping_times(src, &to)?;
+        match copy_keeping_times(src, &to) {
+            Ok(()) => return Ok(to),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
     }
-    Ok(to)
 }
 
 /// Whether `name` can name a file or folder: not empty, not only dots, none of the characters Windows refuses.
@@ -241,6 +256,46 @@ mod tests {
         assert_eq!(std::fs::read(&second).unwrap(), [9; 32]);
         assert_eq!(copy_sample(&two, &project).unwrap(), second);
         assert!(copy_sample(&d.join("missing/Kick.wav"), &project).is_err());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_destination_created_after_selection_is_preserved() {
+        let d = scratch("late-collision");
+        let sample = d.join("source/Kick.wav");
+        file(&sample, 32);
+        let samples = d.join("Samples");
+        std::fs::create_dir(&samples).unwrap();
+        let (chosen, unused) = copy_target(&sample, &samples).unwrap();
+        assert!(unused);
+        std::fs::write(&chosen, b"arrived during the copy").unwrap();
+
+        let error = copy_keeping_times(&sample, &chosen).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&chosen).unwrap(), b"arrived during the copy");
+        let retried = copy_sample(&sample, &d).unwrap();
+        assert_eq!(retried, samples.join("Kick (2).wav"));
+        assert_eq!(std::fs::read(&retried).unwrap(), [7; 32]);
+        assert_eq!(std::fs::read(&sample).unwrap(), [7; 32]);
+        assert_eq!(std::fs::read_dir(&samples).unwrap().count(), 2);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_sample_can_be_copied_with_its_timestamp() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = scratch("read-only");
+        let sample = d.join("source/Kick.wav");
+        file(&sample, 32);
+        let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_500_000_000);
+        File::options().write(true).open(&sample).unwrap().set_modified(modified).unwrap();
+        std::fs::set_permissions(&sample, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let copied = copy_sample(&sample, &d).unwrap();
+        assert_eq!(std::fs::read(&copied).unwrap(), [7; 32]);
+        let metadata = std::fs::metadata(&copied).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o400);
+        assert_eq!(metadata.modified().unwrap(), modified);
         std::fs::remove_dir_all(d).unwrap();
     }
 

@@ -53,12 +53,29 @@ fn staged_write(target: &Path, permissions: Option<Permissions>, write: impl FnO
         let _ = std::fs::remove_file(&tmp);
         return written;
     }
-    // Flush the directory entry after the rename where the platform allows a directory handle.
+    sync_parent(target);
+    Ok(())
+}
+
+/// Stages a complete new file beside its destination. An occupied pathname, including a dangling symlink, wins.
+pub(crate) fn write_new<T>(target: &Path, write: impl FnOnce(&mut File) -> io::Result<T>) -> io::Result<T> {
+    let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let mut staged = tempfile::Builder::new().prefix(".lemon-save.").suffix(".tmp").tempfile_in(parent)?;
+    let value = write(staged.as_file_mut())?;
+    staged.as_file().sync_all()?;
+    staged.persist_noclobber(target).map_err(|e| e.error)?;
+    sync_parent(target);
+    Ok(value)
+}
+
+/// Flush the directory entry after publication where the platform allows a directory handle.
+fn sync_parent(target: &Path) {
     #[cfg(unix)]
     if let Some(dir) = target.parent().and_then(|d| std::fs::File::open(if d.as_os_str().is_empty() { Path::new(".") } else { d }).ok()) {
         let _ = dir.sync_all();
     }
-    Ok(())
+    #[cfg(not(unix))]
+    let _ = target;
 }
 
 /// The hidden file beside `target` the new bytes go into first: its name starts with a dot and does not end in the
@@ -136,6 +153,27 @@ mod tests {
         copy(&original, &backup).unwrap();
         assert_eq!(std::fs::read(&backup).unwrap(), b"previous project bytes");
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_new_file_is_published_only_when_complete_and_unoccupied() {
+        let d = dir("publish-new");
+        let target = d.join("copy.wav");
+        let result = write_new(&target, |file| {
+            file.write_all(b"partial")?;
+            Err::<(), _>(io::ErrorKind::UnexpectedEof.into())
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
+
+        let result = write_new(&target, |file| {
+            file.write_all(b"completed")?;
+            std::fs::write(&target, b"a different file")
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&target).unwrap(), b"a different file");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
         std::fs::remove_dir_all(d).unwrap();
     }
 
