@@ -21534,6 +21534,69 @@ mod tests {
     }
 
     #[test]
+    fn playlist_generated_spans_survive_bulk_edits_timebase_and_duplicate() {
+        use crate::playlist as pl;
+        use os_model::{Clip, ClipSource};
+
+        let mut app = App::new(None);
+        let dir = std::env::temp_dir().join(format!("lemon-placement-ppq-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("Take.wav");
+        let path = dir.join("Timebase.lemon");
+        let mut file = std::fs::File::create(&source).unwrap();
+        os_engine::wav::write_f32_stereo(&mut file, 44_100, &vec![0.2; 44_100]).unwrap();
+        drop(file);
+        app.state.session.path = Some(path.clone());
+        app.state.session.project = crate::locked::Locked::new(test_project());
+        app.state.set_tempo(120.0);
+        let i = pl::add_audio_clip_in(&mut app.state, &source.to_string_lossy(), 0, 7, Some(1)).unwrap();
+        // Capture reports the measured transport span separately from the WAV's constant-tempo duration.
+        assert!(pl::preserve_timeline_length(&mut app.state.session, i, 193));
+        pl::arr_mut(&mut app.state.session).clips.push(Clip::new(0, 96, 1, ClipSource::Pattern(1)));
+        crate::control_ui::settle_ids(&mut app.state);
+        let id = pl::clips(&app.state.session)[i].id.0;
+        let generated = |app: &App| *pl::clips(&app.state.session).iter().find(|clip| clip.id.0 == id).unwrap();
+        pl::arr_edit(&mut app.state, "Move clips", |s| {
+            pl::arr_mut(&mut s.session).clips[i].position = 23;
+            pl::arr_mut(&mut s.session).clips[1].muted = true;
+        });
+        pl::fit_audio(&mut app.state.session);
+        let moved = generated(&app);
+        assert_eq!((moved.position, moved.length, moved.timeline_length), (23, 193, Some(193)));
+
+        app.set_timebase(24);
+        let lower = generated(&app);
+        assert_eq!((lower.position, lower.length, lower.timeline_length), (6, 48, Some(48)));
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(crate::history::PROJECT_SETTINGS));
+        assert_eq!((app.state.session.project.ppq, generated(&app)), (96, moved));
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(crate::history::PROJECT_SETTINGS));
+        assert_eq!((app.state.session.project.ppq, generated(&app)), (24, lower));
+        app.save_to(path.clone());
+        app.open(path);
+        let opening = std::time::Instant::now();
+        while app.state.session.samples.wait {
+            assert!(opening.elapsed().as_secs() < 20, "reopened samples did not load");
+            app.loading_tick();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        pl::fit_audio(&mut app.state.session);
+        let reopened = generated(&app);
+        assert_eq!((app.state.session.project.ppq, reopened.position, reopened.length, reopened.timeline_length), (24, 6, 48, Some(48)));
+
+        app.state.playlist.sel = vec![pl::clips(&app.state.session).iter().position(|clip| clip.id.0 == id).unwrap()];
+        pl::run(&mut app, pl::Cmd::Duplicate);
+        pl::fit_audio(&mut app.state.session);
+        let duplicate = *pl::clips(&app.state.session).iter().find(|clip| clip.source == reopened.source && clip.id.0 != id).unwrap();
+        let original_row = pl::clips(&app.state.session).iter().position(|clip| clip.id.0 == id).unwrap();
+        assert!(pl::run(&mut app, pl::Cmd::ClipUnique(original_row)).is_some_and(|message| message.starts_with("Made unique")));
+        pl::fit_audio(&mut app.state.session);
+        let unique = generated(&app);
+        assert_ne!(unique.source, duplicate.source);
+        assert_eq!(((duplicate.length, duplicate.timeline_length), (unique.length, unique.timeline_length)), ((48, Some(48)), (48, Some(48))));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn playlist_trim_move_slice_and_undo_a_reopened_consolidation() {
         use crate::{control::command::Command, playlist as pl};
 

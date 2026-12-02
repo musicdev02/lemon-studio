@@ -1748,6 +1748,9 @@ fn change_clip_source(s: &State, clip: u32, channel: Option<u32>, window: Option
         if x.id.0 == clip {
             if let Some(channel) = channel {
                 c.channel = Some(channel);
+                if window.is_none() {
+                    c.copy_timeline_length(x);
+                }
             }
             if let Some((a, b)) = window {
                 c.window = Some(vec![a, b]);

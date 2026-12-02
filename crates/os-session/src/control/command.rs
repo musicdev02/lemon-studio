@@ -905,7 +905,7 @@ impl ClipIn {
             record: Some(c.raw.to_vec()),
             id: (c.id.0 != 0).then_some(c.id.0),
             recording: c.recording,
-            timeline_length: None,
+            timeline_length: c.timeline_length.filter(|_| c.id.is_none() && c.window.is_none()),
         }
     }
 
@@ -913,6 +913,11 @@ impl ClipIn {
         self.length = length;
         self.window = Some(Vec::new());
         self.timeline_length = Some(length);
+    }
+
+    /// Keep the original measured span when cloning its whole audio source, including while a stretch fit is active.
+    pub fn copy_timeline_length(&mut self, original: &Clip) {
+        self.timeline_length = original.timeline_length.filter(|_| original.window.is_none());
     }
 
     /// The clip, starting from the one of `held` its id names, else from a new clip's record.
@@ -961,7 +966,7 @@ impl ClipIn {
             }
             c.window = window;
         }
-        if let Some(length) = self.timeline_length {
+        if let Some(length) = self.timeline_length.filter(|_| c.window.is_none()) {
             c.timeline_length = Some(length);
         }
         if let Some(r) = &self.record {
