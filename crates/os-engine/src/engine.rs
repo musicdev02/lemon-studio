@@ -3390,6 +3390,7 @@ impl Engine {
                 event.levels = channel_notes::tracked_levels(&ch.misc.tracking, note.key, note.velocity, crate::NoteLevels::of_bytes(note.pan, note.mod_x, note.mod_y));
                 event.levels.channel = note.colour();
                 event.colour = note.colour();
+                event.porta = note.porta();
                 event.fine = laws::fine_pitch_cents(note.fine_pitch) as f32 / 100.0 + layer_cents as f32;
             }
             self.inst_events.push(event);
@@ -10013,6 +10014,34 @@ mod tests {
         let sequence = trace.log.iter().map(|&(frame, on, key, _)| (frame / 250, on, key)).collect::<Vec<_>>();
         assert_eq!(sequence, [(0, true, 60), (12, false, 60), (24, true, 67), (32, false, 67)]);
         assert!(trace.held.is_empty());
+    }
+
+    #[test]
+    fn the_arpeggiator_slide_reaches_instruments_that_take_tuning() {
+        #[derive(Default)]
+        struct Tuner(Vec<(u8, f32)>);
+        impl Instrument for Tuner {
+            fn note_on(&mut self, _: u32, _: u8, _: f32) {}
+            fn note_off(&mut self, _: u32, _: u8) {}
+            fn tune(&mut self, _: u32, key: u8, semitones: f32) {
+                self.0.push((key, semitones));
+            }
+            fn takes_tuning(&self) -> bool { true }
+            fn process(&mut self, _: u32, _: &mut [f32], _: &mut [f32]) {}
+        }
+        let mut p = project(vec![long_note(0, 72, 0)], Vec::new());
+        p.channels[0].kind = ChannelKind::Plugin;
+        let misc = &mut p.channels[0].misc;
+        misc.slide = 1.0;
+        misc.arp.direction = 1;
+        misc.arp.chord = 1;
+        misc.arp.slide = true;
+        let tuner = Arc::new(Mutex::new(Tuner::default()));
+        let mut e = Engine::with_instruments(&p, &mut SampleLibrary::default(), 48000, PlayMode::Pattern(1), &[(0, tuner.clone())]);
+        let _ = e.render_all(512);
+        let tuning = tuner.lock().unwrap();
+        assert!(tuning.0.iter().any(|&(key, semitones)| key == 64 && semitones < 0.0));
+        assert!(tuning.0.iter().any(|&(key, semitones)| key == 67 && semitones < 0.0));
     }
 
     #[test]

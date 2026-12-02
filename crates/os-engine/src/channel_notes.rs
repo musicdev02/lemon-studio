@@ -82,6 +82,8 @@ struct Play {
     my: f32,
     /// Where an arpeggio led by it starts in its list (-1: before entry 0).
     place: i32,
+    /// A following arpeggio note can request the instrument's portamento.
+    portamento: Option<bool>,
     /// The note it came from (its fine pitch, colour, flags and release).
     src: Note,
 }
@@ -100,6 +102,7 @@ impl Play {
             mx: l.mod_x,
             my: l.mod_y,
             place: -1,
+            portamento: None,
             src: *n,
         }
     }
@@ -122,7 +125,7 @@ impl Play {
             (uncurve(self.vol) * 100.0).round().clamp(0.0, 128.0) as u8
         };
         let byte = |v: f32, old: f32, b: u8, mid: f32, max: f32| if same(v, old) { b } else { (mid + v * mid).round().clamp(0.0, max) as u8 };
-        Note {
+        let mut note = Note {
             position: self.start,
             length: if self.step { 0 } else { self.end.saturating_sub(self.start).max(1) },
             key: key.clamp(0.0, 131.0) as u16,
@@ -133,7 +136,11 @@ impl Play {
             mod_y: byte(self.my, l.mod_y, n.mod_y, 128.0, 255.0),
             repeat: 0,
             ..*n
+        };
+        if let Some(portamento) = self.portamento {
+            note.set_porta(portamento);
         }
+        note
     }
 }
 
@@ -315,6 +322,7 @@ struct Arps {
     g: u32,
     hold: bool,
     slide: bool,
+    channel_porta: bool,
     /// The channel's gate time, which the arpeggio's notes pass too.
     gate: Option<u32>,
     full_porta: Option<bool>,
@@ -336,6 +344,7 @@ impl Arps {
             g: (t * gate_stored / 48).max(1),
             hold: time >= TIME_OFF,
             slide: a.slide,
+            channel_porta: misc.porta,
             gate,
             full_porta: misc.full_porta.then_some(misc.porta),
             rng: crate::engine::Mt19937::for_playback(),
@@ -431,14 +440,19 @@ impl Arps {
     /// One tick of a leading voice (spec: "Timing").
     fn work(&mut self, lead: &mut Lead, tick: u32, out: &mut Vec<Play>) {
         if self.hold || self.slide {
-            // The voice sounds itself and its pitch follows the arpeggio: written as one note per choice, lasting
-            // until the next (Lemon Studio's form of the glide; a held arpeggio chooses once).
+            // Each slide-mode choice lasts until the next; after the first, the instrument's portamento
+            // glides between the pitches on instruments with tuning support. A held arpeggio chooses once.
             let due = if self.hold { !lead.held_once } else { tick >= lead.next };
             if due {
+                let glides = self.slide && lead.chosen;
                 lead.held_once = true;
                 let e = self.choose(lead);
                 self.close(lead, tick, out);
-                lead.sounding = Some(self.note_for(lead, e, tick));
+                let mut note = self.note_for(lead, e, tick);
+                if glides {
+                    note.portamento = Some(!self.channel_porta);
+                }
+                lead.sounding = Some(note);
                 lead.next = tick.saturating_add(self.t);
             }
             return;
