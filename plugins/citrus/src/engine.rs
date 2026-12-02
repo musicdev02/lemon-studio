@@ -64,6 +64,8 @@ pub struct Citrus {
     fx: Bus,
     /// The channel's volume and pan, part of every voice's final levels.
     channel: (f32, f32),
+    /// The hosted Mod A / B parameters, added to the patch knobs and per-note offsets.
+    host_mod: [f32; 2],
 }
 
 /// A voice's final volume and pan: the note's volume times the channel's, the note's pan plus the channel's (spec:
@@ -95,6 +97,7 @@ impl Citrus {
             dry: [Vec::new(), Vec::new()],
             fx: [Vec::new(), Vec::new()],
             channel: (1.0, 0.0),
+            host_mod: [0.0; 2],
         }
     }
 
@@ -207,6 +210,7 @@ impl Citrus {
             svf: &self.svf,
             counter: self.counter,
             knobs: [p.st.s[25], p.st.s[26]],
+            host_mod: self.host_mod,
         })
     }
 
@@ -324,7 +328,11 @@ impl Citrus {
         }
     }
 
-    /// A playing note's final mod X (`k` 0) or mod Y (`k` 1), read at the voices' next control block.
+    pub fn set_host_mod(&mut self, offsets: [f32; 2]) {
+        self.host_mod = offsets;
+    }
+
+    /// A playing note's own mod X (`k` 0) or mod Y (`k` 1) offset, read at the voices' next control block.
     pub fn note_mod(&mut self, id: u64, k: usize, value: f32) {
         for n in self.notes.iter_mut().filter(|n| n.id == id) {
             for v in n.voices.iter_mut() {

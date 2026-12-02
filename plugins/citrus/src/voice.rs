@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -46,6 +47,7 @@ pub struct Ctx<'a> {
     pub counter: u64,
     /// Mod X / Y knobs.
     pub knobs: [i32; 2],
+    pub host_mod: [f32; 2],
 }
 
 impl Ctx<'_> {
@@ -381,7 +383,8 @@ impl Voice {
                 let mods = &p.mods[m][a];
                 for (k, t) in mods.iter().enumerate() {
                     if let Some(t) = t {
-                        let idx = (round(f64::from(ctx.knobs[k]) + f64::from(if k == 0 { note.levels.mod_x } else { note.levels.mod_y }) * 256.0)).clamp(0, 512) as usize;
+                        let offset = ctx.host_mod[k] + [note.levels.mod_x, note.levels.mod_y][k];
+                        let idx = round(f64::from(ctx.knobs[k]) + f64::from(offset) * 256.0).clamp(0, 512) as usize;
                         v = comb(v, t[idx]);
                     }
                 }
@@ -584,7 +587,7 @@ impl Voice {
         // Mod X / Y smoothing.
         let mut idx = [0usize; 2];
         for k in 0..2 {
-            let host = if k == 0 { self.levels.mod_x } else { self.levels.mod_y };
+            let host = ctx.host_mod[k] + [self.levels.mod_x, self.levels.mod_y][k];
             let knob = ctx.knobs[k] as f32;
             if st.s32(0) {
                 let blk = ((big_b * 8) as f64 / ((8.0 * f64::from(ctx.rate) / 44100.0) * 96.0)) as f64;

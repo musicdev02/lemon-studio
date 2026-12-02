@@ -340,6 +340,50 @@ mod tests {
             "first note {first:.3} Hz cold, {reset:.3} Hz after host reset, {preset:.3} Hz after preset load");
     }
 
+    #[test]
+    fn a_hosted_citrus_mod_knob_moves_held_notes_with_their_own_offsets() {
+        use citrus::state::{MAP_X, OP_PAN};
+        use os_dsp::curve::Point;
+        use os_engine::NoteLevels;
+
+        let mut patch = citrus::preset::default_patch();
+        patch.s[25] = 256;
+        let pan = &mut patch.modules[0].arts[OP_PAN].maps[MAP_X];
+        pan.points = vec![Point { level: 0.0, ..Point::default() }, Point { dist: 1.0, level: 1.0, ..Point::default() }];
+        pan.keep_sytrus();
+        let bytes = patch.to_bytes(None);
+        let mut s = session_at_48k(crate::projects::test_project());
+        let row = crate::projects::add_plugin_channel_in(&mut s, FILE_NAME, "Citrus pan map".into(), bytes.clone());
+        sync_citrus(&mut s);
+        assert_eq!(s.plugins.sytrus_file_state(row), Some(bytes));
+        let param = s.plugins.param_infos(row).into_iter().find(|p| p.name == "Mod A").unwrap().id;
+        let host = s.plugins.hosted[&row].plugin.clone() as SharedInstrument;
+        let balance = || {
+            let (mut l, mut r) = (vec![0.0f32; 8192], vec![0.0f32; 8192]);
+            host.lock().unwrap().process(48000, &mut l, &mut r);
+            let [left, right] = [&l[4096..], &r[4096..]].map(|side| side.iter().map(|v| v * v).sum::<f32>());
+            assert!(left + right > 0.1, "held note sounds");
+            (right - left) / (left + right)
+        };
+        let measure = |id, mod_x| {
+            assert!(s.plugins.hosted[&row].plugin.lock().unwrap().set_param(param, 0.5));
+            host.lock().unwrap().scheduled_note_start(0, 60, 100.0 / 128.0, 0.0, NoteLevels { mod_x, ..Default::default() }, id);
+            let before = balance();
+            assert!(s.plugins.hosted[&row].plugin.lock().unwrap().set_param(param, 0.75));
+            let after = balance();
+            host.lock().unwrap().reset();
+            (before, after)
+        };
+        let plain = measure(1, 0.0);
+        let offset = measure(2, -0.5);
+        drop(host);
+        drop(s);
+        crate::plugins::sweep_retired();
+        eprintln!("held-note stereo balance with global Mod A 0.0 → 0.5, plain {plain:?}, offset {offset:?}");
+        assert!(plain.0.abs() < 0.01 && plain.1 > 0.5, "plain held note should move from centre to right: {plain:?}");
+        assert!(offset.0 < -0.5 && offset.1.abs() < 0.01, "offset held note should move from left to centre: {offset:?}");
+    }
+
     /// A state Citrus cannot read is played as the default patch and still saved as it came.
     #[test]
     fn unreadable_sytrus_states_are_kept() {

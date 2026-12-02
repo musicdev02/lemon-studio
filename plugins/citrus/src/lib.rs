@@ -320,10 +320,8 @@ impl CitrusPlugin {
         let v = if link { (velocity * 128.0).round().min(128.0) * 0.01 } else { 1.0 };
         Levels {
             vol: os_dsp::level::curve(v),
-            pan: 0.0,
             pitch: note_pitch(&Held { note, channel: 0, voice_id: None, id: 0, tune: 0.0 }, self.bend),
-            mod_x: self.params.mod_x.value(),
-            mod_y: self.params.mod_y.value(),
+            ..Levels::default()
         }
     }
 }
@@ -370,6 +368,7 @@ impl Plugin for CitrusPlugin {
 
     fn process(&mut self, buffer: &mut Buffer, _aux: &mut AuxiliaryBuffers, ctx: &mut impl ProcessContext<Self>) -> ProcessStatus {
         self.pick_up_state();
+        self.engine.set_host_mod([self.params.mod_x.value(), self.params.mod_y.value()]);
         self.pick_up_edits();
         if let Some(bpm) = ctx.transport().tempo {
             self.engine.set_tempo(bpm);
@@ -399,7 +398,7 @@ impl Plugin for CitrusPlugin {
                     h.tune = tune;
                     let mut levels = self.levels(note, velocity);
                     levels.pitch = note_pitch(&h, self.bend);
-                    (levels.mod_x, levels.mod_y) = (levels.mod_x + x, levels.mod_y + y);
+                    (levels.mod_x, levels.mod_y) = (x, y);
                     h.id = self.engine.note_on(NoteOn { levels, velocity, release: 0.5 });
                     self.held.push(h);
                 }
@@ -439,16 +438,15 @@ impl Plugin for CitrusPlugin {
                         }
                     }
                 }
-                // A note's mod X / Y (the host's per-note modulation of Mod X / Mod Y), added to the parameter.
+                // A note's mod X / Y offset stays independent of subsequent changes to the parameter.
                 NoteEvent::PolyModulation { voice_id, poly_modulation_id, normalized_offset, .. } => {
                     let k = match poly_modulation_id {
                         MOD_X_POLY => 0,
                         MOD_Y_POLY => 1,
                         _ => continue,
                     };
-                    let value = [&self.params.mod_x, &self.params.mod_y][k].value() + normalized_offset;
                     for h in self.held.iter().chain(&self.ringing).filter(|h| h.voice_id == Some(voice_id)) {
-                        self.engine.note_mod(h.id, k, value);
+                        self.engine.note_mod(h.id, k, normalized_offset);
                     }
                 }
                 // The channel's volume and pan from Lemon Studio (spec: plugins/host-link.md "Channel levels").
