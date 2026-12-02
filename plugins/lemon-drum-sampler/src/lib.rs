@@ -214,11 +214,9 @@ impl Plugin for LemonDrumSampler {
         }
         if let Ok(mut q) = self.shared.previews.try_lock() {
             for (key, vel) in q.drain(..) {
-                self.engine.note_on(key, vel, None);
+                self.engine.preview(key, vel);
             }
         }
-        // The editor's previews end unreported.
-        self.engine.take_ended();
         let len = buffer.samples();
         let out = buffer.as_slice();
         for ch in out.iter_mut() {
@@ -241,9 +239,10 @@ impl Plugin for LemonDrumSampler {
                 at = t;
             }
             match ev {
-                NoteEvent::NoteOn { note, velocity, voice_id, .. } => self.engine.note_on(note, velocity, voice_id),
-                NoteEvent::NoteOff { note, voice_id, .. } => self.engine.note_off(note, voice_id),
-                NoteEvent::Choke { .. } | NoteEvent::MidiCC { cc: 120 | 123, .. } => self.engine.all_off(),
+                NoteEvent::NoteOn { channel, note, velocity, voice_id, .. } => self.engine.note_on(channel, note, velocity, voice_id),
+                NoteEvent::NoteOff { channel, note, voice_id, .. } => self.engine.note_off(channel, note, voice_id),
+                NoteEvent::Choke { channel, note, voice_id, .. } => self.engine.choke(channel, note, voice_id),
+                NoteEvent::MidiCC { cc: 120 | 123, .. } => self.engine.all_off(),
                 _ => {}
             }
             ended.extend(self.engine.take_ended());
@@ -254,8 +253,8 @@ impl Plugin for LemonDrumSampler {
         ended.extend(self.engine.take_ended());
         // Voice ends go back to the host, at the end of the block (spec: audio/voices.md §4).
         let last = (len as u32).saturating_sub(1);
-        for (note, voice_id) in ended {
-            ctx.send_event(NoteEvent::VoiceTerminated { timing: last, voice_id, channel: 0, note });
+        for (channel, note, voice_id) in ended {
+            ctx.send_event(NoteEvent::VoiceTerminated { timing: last, voice_id, channel, note });
         }
         if self.engine.has_voices() { ProcessStatus::KeepAlive } else { ProcessStatus::Normal }
     }
@@ -331,7 +330,7 @@ pub(crate) mod tests {
         assert!(kit.pads_on(37).is_empty());
         let mut e = dsp::Engine::new(44100.0);
         e.set_kit(Some(kit));
-        e.note_on(36, 100.0 / 127.0, None);
+        e.note_on(0, 36, 100.0 / 127.0, None);
         let (mut l, mut r) = (vec![0.0; 256], vec![0.0; 256]);
         e.render(&mut l, &mut r);
         assert!(l.iter().any(|v| v.abs() > 0.2));
