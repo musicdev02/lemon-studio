@@ -2650,8 +2650,8 @@ impl Engine {
     }
 
     /// What the completed automation clips before `tick` have left on their targets (spec: audio/automation.md
-    /// "A new position"). Replay has already restored pattern points that overlap or follow each finished clip.
-    /// A clip going on at `tick` hands on its own value on that tick.
+    /// "A new position"). Replay has already restored the earlier pattern points. This applies the finished clips whose
+    /// final values still hold. A clip going on at `tick` hands on its own value on that tick.
     fn chase_automation(&mut self, tick: u64) {
         let mut last: Vec<(os_model::target::Target, usize)> = Vec::new();
         for (i, a) in self.autos.iter().enumerate().filter(|(_, a)| a.end <= tick && a.end > a.start) {
@@ -2663,12 +2663,20 @@ impl Engine {
                 }
             }
         }
-        // Chase when the clip follows the points. Keep the existing result when their spans overlap.
-        let Some(first_start) = last.iter().map(|&(_, i)| self.autos[i].start).min() else { return };
-        let from = self.controls.partition_point(|point| point.tick < first_start);
+        // The mixer matrix's points and clips share the same cached value. When a point changes it, the active
+        // clip can hand its value on again during that tick, through the last tick before the clip's end.
+        let point_boundary = |(target, i): (Target, usize)| {
+            let clip = &self.autos[i];
+            match target {
+                Target::MixerVolume(_) | Target::MixerPan(_) | Target::MixerSeparation(_) => clip.end,
+                _ => clip.start, // Keep the overlap behavior of other targets.
+            }
+        };
+        let Some(first) = last.iter().copied().map(point_boundary).min() else { return };
+        let from = self.controls.partition_point(|point| point.tick < first);
         for point in &self.controls[from..self.next_ctl] {
             if let Some(target) = point.to.target() {
-                last.retain(|&(t, i)| t != target || self.autos[i].start > point.tick);
+                last.retain(|&(t, i)| t != target || point_boundary((t, i)) > point.tick);
             }
             if last.is_empty() {
                 return;
@@ -9829,6 +9837,35 @@ mod tests {
         seeking.seek_tick(12);
         seeking.next_tick();
         assert_eq!(seeking.tracks[1].vol, 3200, "seeking back clears control values from later ticks");
+    }
+
+    #[test]
+    fn overlapping_fader_automation_seeks_match_playback_at_clip_boundaries() {
+        use os_model::{target, Clip, ClipSource};
+
+        let fader = target::mixer(1, target::MIXER_VOLUME);
+        let mut p = song(vec![long_note(0, 384, 0)], vec![Clip::new(0, 384, 0, ClipSource::Pattern(1))]);
+        p.mixer = (0..3).map(os_model::MixerTrack::new).collect();
+        let point = |tick, value| ControlPoint::new(tick, (fader >> 16) as u16, fader as u16, value);
+        p.patterns[0].controls = vec![point(48, 8000), point(72, 9600), point(108, 6400), point(144, 3200), point(191, 800), point(216, 10400)];
+        add_auto(&mut p, fader, flat(0.25), 48, 48);
+        add_auto(&mut p, fader, flat(0.75), 144, 48);
+
+        let mut lib = SampleLibrary::new(None);
+        let mut playing = Engine::new(&p, &mut lib, 8000, PlayMode::Song);
+        let mut seeking = Engine::new(&p, &mut lib, 8000, PlayMode::Song);
+        for (tick, value) in [
+            (47, 12800), (48, 4000), (72, 4000), (95, 4000), (96, 4000), (107, 4000),
+            (108, 6400), (143, 6400), (144, 12000), (191, 12000), (192, 12000), (215, 12000), (216, 10400),
+        ] {
+            while playing.tick <= tick {
+                playing.next_tick();
+            }
+            assert_eq!(playing.tracks[1].vol, value, "playing at tick {tick}");
+            seeking.seek_tick(tick);
+            seeking.next_tick();
+            assert_eq!(seeking.tracks[1].vol, playing.tracks[1].vol, "seeking to tick {tick}");
+        }
     }
 
     /// A jump past a clip that is over finds its target at the clip's last value, as in the reference and as playing up
