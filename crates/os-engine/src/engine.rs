@@ -7868,6 +7868,22 @@ mod tests {
         assert!((got - reference * layer * 2.0).abs() < 1e-4, "{got}");
     }
 
+    #[test]
+    fn layer_velocity_tracking_pans_its_sampler_voice() {
+        let note = Note { velocity: 128, ..long_note(0, 48, 0) };
+        let mut p = layered(0, vec![note], &[ChannelKind::Sampler]);
+        for (pan, side) in [(1.0, 1), (-1.0, 0)] {
+            p.channels[0].misc.tracking[0].pan = pan;
+            let rendered = render(&p);
+            assert!(peak(&rendered, side) > 0.05);
+            assert!(peak(&rendered, 1 - side) < 1e-6);
+        }
+        p.patterns[0].notes[0].channel = 1;
+        let direct = render(&p);
+        assert!(peak(&direct, 0) > 0.05);
+        assert!((peak(&direct, 0) - peak(&direct, 1)).abs() < 1e-6);
+    }
+
     /// A hosted instrument is given the channel's envelopes, LFOs and filter before every tick's `process` call, whose
     /// frames are that tick's; a volume record the file did not have is a new channel's (spec: plugins/fruity-abi.md
     /// "Voices").
