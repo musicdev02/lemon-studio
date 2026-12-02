@@ -11,6 +11,27 @@ use crate::plugins::{Plugins, FX_KEY};
 #[allow(unused_imports)]
 use crate::slicer::*;
 
+use crate::control::command::{Command, NoteIn};
+
+/// Sends a newly dropped loop's Auto dump to the current pattern as part of the load's undo step.
+pub fn auto_dump_on_drop(session: &crate::session::Session, owner: u32, notes: &[os_hostlink::NoteOut]) -> Option<Command> {
+    if notes.is_empty() {
+        return None;
+    }
+    let pattern = session.project.patterns.iter().find(|p| p.number == session.pattern())?.id.0;
+    let ppq = f64::from(session.project.ppq.max(1));
+    let notes = notes.iter().map(|n| NoteIn::of(&dumped_note(n, 0, 0.0, ppq), owner)).collect();
+    Some(Command::SetNotes { pattern, channel: Some(owner), notes })
+}
+
+fn dumped_note(n: &os_hostlink::NoteOut, channel: u16, offset: f64, scale: f64) -> Note {
+    let start = (offset + n.start * scale).round().max(0.0) as u32;
+    let end = (offset + n.end * scale).round().max(0.0) as u32;
+    let fine_pitch = (120 + n.cents / 10).clamp(0, 240) as u8;
+    let pan = (64 + i16::from(n.pan)).clamp(0, 128) as u8;
+    Note { length: end.saturating_sub(start), key: u16::from(n.key), velocity: n.velocity, fine_pitch, pan, ..Note::step(channel, start) }
+}
+
 impl crate::app::App {
     /// Hosts Lemon Slicer on every Fruity Slicer channel without an instance, started from the channel's saved state
     /// (a new instance's when it has none). A row waiting for the picker's own instance is left to it; a row whose
@@ -39,16 +60,7 @@ impl crate::app::App {
         crate::piano::snapshot_as(&mut s.session, "Dump to piano roll");
         let p = crate::piano::pattern_mut(&mut s.session);
         p.notes.retain(|n| n.channel != ch || range.is_some_and(|(a, b)| !(a..b).contains(&n.position)));
-        for n in notes {
-            let start = (offset + n.start * scale).round().max(0.0) as u32;
-            let end = (offset + n.end * scale).round().max(0.0) as u32;
-            let fine_pitch = (120 + n.cents / 10).clamp(0, 240) as u8;
-            let pan = (64 + i16::from(n.pan)).clamp(0, 128) as u8;
-            p.notes.push(Note {
-                length: end.saturating_sub(start), key: u16::from(n.key), velocity: n.velocity, fine_pitch, pan,
-                ..Note::step(ch, start)
-            });
-        }
+        p.notes.extend(notes.iter().map(|n| dumped_note(n, ch, offset, scale)));
         crate::piano::finish_edit(s);
         s.session.dirty = true;
         s.message = Some(format!("Dumped {} notes to the piano roll", notes.len()));
@@ -192,7 +204,12 @@ mod tests {
         let row = a.state.session.project.channels.len() - 1;
         let channels = a.state.session.project.channels.len();
         let loaded = |a: &App| State::parse(&a.state.session.plugins.slicer_file_state(row).unwrap()).unwrap();
+        let notes = |a: &App| {
+            let ch = a.state.session.project.channels[row].index;
+            crate::piano::notes(&a.state.session).iter().filter(|n| n.channel == ch).map(|n| (n.key, n.position, n.length)).collect::<Vec<_>>()
+        };
         assert_eq!(loaded(&a).slices.len(), 2);
+        let before_notes = notes(&a);
 
         let dropped = loop_file("dropped");
         a.state.session.plugin_edited = false;
@@ -200,6 +217,7 @@ mod tests {
         // The state goes in on the next tick, as a command's does.
         a.host_commands();
         let st = loaded(&a);
+        assert_eq!(notes(&a).len(), st.slices.len());
         assert_eq!(st.path(), dropped.to_string_lossy());
         assert!(!st.slices.is_empty() && st.slices.iter().all(|s| s.name() != "Part 2"), "sliced anew");
         assert_eq!(a.state.session.project.channels.len(), channels, "no new channel");
@@ -210,6 +228,7 @@ mod tests {
         crate::history_ui::undo(&mut a.state);
         a.host_commands();
         assert_eq!(loaded(&a).path(), first.to_string_lossy(), "undone");
+        assert_eq!(notes(&a), before_notes);
         crate::history_ui::redo(&mut a.state);
         a.host_commands();
         assert_eq!(loaded(&a).path(), dropped.to_string_lossy(), "redone");

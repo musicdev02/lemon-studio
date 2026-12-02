@@ -4994,14 +4994,15 @@ impl App {
         let path = crate::data_folder_ui::adopt(&mut self.state, path);
         self.state.message = Some(match self.state.session.plugins.slicer_loop_state(row, &path) {
             // One undo step, the state the plugin had before as its undo.
-            Some(Ok((state, n))) => {
+            Some(Ok(crate::slicer::LoadedLoop { state, slices, notes })) => {
                 crate::control_ui::settle_ids(&mut self.state);
                 let owner = self.state.session.project.channels[row].id.0;
-                let c = crate::control::command::Command::SetPluginState { owner, state };
-                match crate::control_ui::command(&mut self.state, crate::control::command::PLUGIN_STATE, None, vec![c]) {
+                let mut commands = vec![crate::control::command::Command::SetPluginState { owner, state }];
+                commands.extend(crate::slicer_ui::auto_dump_on_drop(&self.state.session, owner, &notes));
+                match crate::control_ui::command(&mut self.state, crate::control::command::PLUGIN_STATE, None, commands) {
                     Ok(_) => {
                         self.state.session.plugin_edited = true;
-                        format!("{stem} loaded in {} ({n} slices)", crate::slicer::LEMON_SLICER)
+                        format!("{stem} loaded in {} ({slices} slices)", crate::slicer::LEMON_SLICER)
                     }
                     Err(e) => e,
                 }

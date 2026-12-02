@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -30,6 +31,12 @@ pub fn is_slicer(ch: &Channel) -> bool {
     ch.kind == ChannelKind::Plugin && ch.plugin.as_deref().is_some_and(is_file_name)
 }
 
+pub struct LoadedLoop {
+    pub state: Vec<u8>,
+    pub slices: usize,
+    pub notes: Vec<os_hostlink::NoteOut>,
+}
+
 impl Plugins {
     /// The Fruity Slicer state the Lemon Slicer on rack row `row` plays, `None` when the row hosts something else.
     pub fn slicer_file_state(&self, row: usize) -> Option<Vec<u8>> {
@@ -51,18 +58,19 @@ impl Plugins {
 
     /// The state of the Lemon Slicer on rack row `row` with loop file `path` loaded as its own Load does (a file dropped
     /// on its window): the file's beats, tempo and slices, the settings kept. The state, in the plugin's own form, and
-    /// the number of slices, or why the file was not taken; `None` when the row hosts no Lemon Slicer.
-    pub fn slicer_loop_state(&self, row: usize, path: &str) -> Option<Result<(Vec<u8>, usize), String>> {
+    /// slice count and any automatic dump, or why the file was not taken; `None` when the row hosts no Lemon Slicer.
+    pub fn slicer_loop_state(&self, row: usize, path: &str) -> Option<Result<LoadedLoop, String>> {
         #[cfg(feature = "stock-slicer")]
         {
             let st = lemon_slicer::state::State::parse(&self.slicer_file_state(row)?)?;
-            let st = match lemon_slicer::file_state(path, st) {
-                Ok((st, _)) => st,
+            let (st, sample) = match lemon_slicer::file_state(path, st) {
+                Ok(loop_data) => loop_data,
                 Err(e) => return Some(Err(e)),
             };
             let state = lemon_slicer::params::plugin_state_from_fl(&st.to_bytes());
             let state = crate::plugins::with_sample_path(&state, path).unwrap_or(state);
-            Some(Ok((state, st.slices.len())))
+            let notes = lemon_slicer::dump::automatic(&st, sample.frames());
+            Some(Ok(LoadedLoop { state, slices: st.slices.len(), notes }))
         }
         #[cfg(not(feature = "stock-slicer"))]
         {

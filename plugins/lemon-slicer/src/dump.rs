@@ -11,7 +11,7 @@
 
 use os_hostlink::NoteOut;
 
-use crate::state::State;
+use crate::state::{State, T_AUTO_DUMP};
 
 /// The velocity of dumped notes.
 pub const VELOCITY: u8 = 100;
@@ -66,6 +66,11 @@ pub fn normal(st: &State, frames: usize) -> Vec<NoteOut> {
     }
     let beats = st.beats();
     notes(st, frames, |f| f / frames as f64 * beats)
+}
+
+/// The normal dump after a user loads a loop or changes its timing, when Auto dump is on.
+pub fn automatic(st: &State, frames: usize) -> Vec<NoteOut> {
+    if st.switch(T_AUTO_DUMP) { normal(st, frames) } else { Vec::new() }
 }
 
 /// Original length: slice `i` at its time in seconds at the project's `tempo`, start / rate × tempo / 60 beats.

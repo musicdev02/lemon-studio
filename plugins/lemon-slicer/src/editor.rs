@@ -23,7 +23,7 @@ use os_plugkit::MenuDef;
 use os_ui::kit::menu::{Mark, MenuItem, MenuStyle};
 
 use crate::params::{self, SlicerParams, NAMES};
-use crate::state::{State, H_BEATS, H_BPM, H_METHOD, STRETCH_METHODS};
+use crate::state::{State, H_BEATS, H_BPM, H_METHOD, STRETCH_METHODS, T_AUTO_DUMP};
 use crate::view::{self, Target, ViewState};
 use crate::{dump, slicing, Shared};
 
@@ -138,6 +138,7 @@ pub enum Cmd {
     Slice(Slicing),
     Method(i32),
     Dump(dump::Mode),
+    AutoDump,
     /// The chosen slice's root key (−1 = its own).
     Root(i32),
 }
@@ -409,6 +410,7 @@ impl Logic {
     pub fn wheel(&mut self, x: f32, y: f32, notches: f32, m: Mods) -> Vec<Act> {
         let Some(t) = self.hit(x, y) else { return vec![] };
         let d = notches.signum();
+        let mut acts = vec![Act::Repaint];
         match &t {
             Target::Knob(id) => {
                 let step = if !m.ctrl && [params::PITCH_ID, params::STRETCH_ID].contains(&id.as_str()) { 10.0 } else { 1.0 };
@@ -418,24 +420,24 @@ impl Logic {
             Target::Switch(id) => self.vals.edit(id, if d > 0.0 { 1.0 } else { 0.0 }),
             Target::Bpm if self.frames() > 0 => {
                 let st = self.state();
-                self.set_tempo(Some(st.bpm() + f64::from(d)), None);
+                acts.extend(self.set_tempo(Some(st.bpm() + f64::from(d)), None));
             }
             Target::Beats if self.frames() > 0 => {
                 let st = self.state();
-                self.set_tempo(None, Some(st.beats() + f64::from(d)));
+                acts.extend(self.set_tempo(None, Some(st.beats() + f64::from(d))));
             }
             _ => return vec![],
         }
         self.hint = self.hint_for(Some(&t));
-        vec![Act::Repaint]
+        acts
     }
 
     /// Sets the loop's tempo or length; the other follows, so the loop keeps its length in seconds (spec:
     /// plugins/fruity-slicer.md §1.1).
-    pub fn set_tempo(&mut self, bpm: Option<f64>, beats: Option<f64>) {
+    pub fn set_tempo(&mut self, bpm: Option<f64>, beats: Option<f64>) -> Option<Act> {
         let mut st = self.state();
         let secs = self.shared.sample().map(|s| s.frames() as f64 / f64::from(s.rate.max(1))).filter(|s| *s > 0.0);
-        let Some(secs) = secs else { return };
+        let secs = secs?;
         let (bpm, beats) = match (bpm, beats) {
             (Some(t), _) => {
                 let t = t.clamp(10.0, 522.0);
@@ -446,11 +448,15 @@ impl Logic {
                 let b = b.clamp(0.25, 512.0).clamp(10.0 * secs / 60.0, 522.0 * secs / 60.0);
                 ((b * 60.0 / secs).clamp(10.0, 522.0), b)
             }
-            (None, None) => return,
+            (None, None) => return None,
         };
+        if st.bpm() == f64::from(bpm as f32) && st.beats() == f64::from(beats as f32) {
+            return None;
+        }
         st.set_f32(H_BPM, bpm as f32);
         st.set_f32(H_BEATS, beats as f32);
         self.commit(&st);
+        self.auto_dump()
     }
 
     pub fn menu(&self, req: &MenuReq) -> MenuDef<Cmd> {
@@ -498,6 +504,8 @@ impl Logic {
                 for (name, mode) in dump::Mode::MENU {
                     m.add(MenuItem::item(name).enabled(ok), Cmd::Dump(mode));
                 }
+                m.sep(Cmd::None);
+                m.add(MenuItem::item("Auto dump").enabled(self.hosted).mark(Mark::Check(self.state().switch(T_AUTO_DUMP))), Cmd::AutoDump);
             }
             MenuReq::Key => {
                 let st = self.state();
@@ -542,6 +550,11 @@ impl Logic {
                 self.commit(&st);
             }
             Cmd::Dump(original) => return self.dump(original).map(Act::Notes).into_iter().collect(),
+            Cmd::AutoDump => {
+                let mut st = self.state();
+                st.set_switch(T_AUTO_DUMP, !st.switch(T_AUTO_DUMP));
+                self.commit(&st);
+            }
             Cmd::Root(k) => {
                 let mut st = self.state();
                 let i = self.chosen(&st);
@@ -599,6 +612,14 @@ impl Logic {
         (!notes.is_empty()).then_some(notes)
     }
 
+    fn auto_dump(&self) -> Option<Act> {
+        if !self.hosted {
+            return None;
+        }
+        let notes = dump::automatic(&self.state(), self.frames());
+        (!notes.is_empty()).then_some(Act::Notes(notes))
+    }
+
     /// The value text a type-in box starts with.
     pub fn value_text(&self, id: &str) -> String {
         let st = self.state();
@@ -610,11 +631,11 @@ impl Logic {
     }
 
     /// Applies a typed value.
-    pub fn typed(&mut self, id: &str, text: &str) {
+    pub fn typed(&mut self, id: &str, text: &str) -> Option<Act> {
         let num = || text.trim().trim_end_matches(|c: char| c.is_alphabetic() || c.is_whitespace()).parse::<f64>().ok();
         match id {
-            BPM_ID => self.set_tempo(num(), None),
-            BEATS_ID => self.set_tempo(None, num()),
+            BPM_ID => return self.set_tempo(num(), None),
+            BEATS_ID => return self.set_tempo(None, num()),
             params::STRETCH_ID => {
                 if let Some(v) = params::parse_stretch(text) {
                     self.vals.edit_plain(id, v as f32);
@@ -626,14 +647,17 @@ impl Logic {
                 }
             }
         }
+        None
     }
 
     /// Loads a loop (the open dialog's file).
-    pub fn load(&mut self, path: &str) {
+    pub fn load(&mut self, path: &str) -> Option<Act> {
         self.view.chosen = 0;
         if let Err(e) = self.shared.load(path, self.raw()) {
             self.hint = e;
+            return None;
         }
+        self.auto_dump()
     }
 
     /// The waveform's columns for the well (made again when the sample changes).
@@ -650,7 +674,7 @@ impl Logic {
     pub fn paint(&mut self, c: &mut os_ui::Canvas, palette: &os_theme::Palette) {
         let st = self.state();
         let frames = self.frames();
-        let can_dump = self.hosted && frames > 0 && !st.slices.is_empty();
+        let can_dump = self.hosted;
         self.view.chosen = self.chosen(&st);
         let hint = if self.hosted { String::new() } else { self.hint.clone() };
         self.peaks();
@@ -959,8 +983,10 @@ mod win32 {
                     Act::TypeIn(id, x, y) => {
                         let (sx, sy) = self.screen(x, y);
                         let cur = self.logic.value_text(&id);
-                        if let Some(t) = pw::type_in(self.hwnd, sx, sy, &cur, self.scale) {
-                            self.logic.typed(&id, &t);
+                        if let Some(t) = pw::type_in(self.hwnd, sx, sy, &cur, self.scale)
+                            && let Some(act) = self.logic.typed(&id, &t)
+                        {
+                            self.run(vec![act]);
                         }
                         repaint = true;
                     }
@@ -968,8 +994,10 @@ mod win32 {
                         os_hostlink::to_host(self.hwnd as isize, os_hostlink::Cmd::Automate, i as isize);
                     }
                     Act::OpenDialog => {
-                        if let Some(path) = file_dialog(self.hwnd) {
-                            self.logic.load(&path);
+                        if let Some(path) = file_dialog(self.hwnd)
+                            && let Some(act) = self.logic.load(&path)
+                        {
+                            self.run(vec![act]);
                         }
                         repaint = true;
                     }
@@ -1204,8 +1232,10 @@ mod gui {
                     Act::TypeIn(id, x, y) => {
                         let (sx, sy) = self.screen(x, y);
                         let cur = self.logic.value_text(&id);
-                        if let Some(t) = self.win.type_in(sx, sy, &cur, self.scale) {
-                            self.logic.typed(&id, &t);
+                        if let Some(t) = self.win.type_in(sx, sy, &cur, self.scale)
+                            && let Some(act) = self.logic.typed(&id, &t)
+                        {
+                            self.act(vec![act]);
                         }
                         self.dirty = true;
                     }
@@ -1213,8 +1243,10 @@ mod gui {
                         self.link.to_host(Cmd::Automate, i as isize);
                     }
                     Act::OpenDialog => {
-                        if let Some(path) = file_dialog(&self.win) {
-                            self.logic.load(&path);
+                        if let Some(path) = file_dialog(&self.win)
+                            && let Some(act) = self.logic.load(&path)
+                        {
+                            self.act(vec![act]);
                         }
                         self.dirty = true;
                     }
@@ -1407,6 +1439,26 @@ mod tests {
         l.shared.tempo.store(60f64.to_bits(), Ordering::Relaxed);
         let Some(Act::Notes(n)) = l.pick(&MenuReq::Dump, Cmd::Dump(dump::Mode::Original), 0.0, 0.0).first().cloned() else { panic!() };
         assert_eq!(n.last().map(|n| n.end), Some(2.0));
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn auto_dump_uses_the_saved_switch_on_load_and_timing_changes() {
+        let (mut l, p) = loaded("auto_dump");
+        let path = p.to_string_lossy();
+        assert_eq!(l.load(&path), None, "a standalone host cannot accept Lemon's notes");
+        l.hosted = true;
+        assert!(matches!(l.load(&path), Some(Act::Notes(notes)) if !notes.is_empty()));
+        let Some(Act::Notes(notes)) = l.typed(BEATS_ID, "6") else { panic!("adjusting beats should dump") };
+        assert_eq!(notes.last().unwrap().end, 6.0);
+        assert_eq!(l.typed(BEATS_ID, "6"), None, "the same beat length leaves the notes alone");
+
+        let cmd = l.menu(&MenuReq::Dump).find("Auto dump").unwrap();
+        l.pick(&MenuReq::Dump, cmd, 0.0, 0.0);
+        assert!(!l.state().switch(T_AUTO_DUMP));
+        assert_eq!(l.typed(BEATS_ID, "8"), None);
+        assert_eq!(l.load(&path), None);
+        assert!(l.dump(dump::Mode::Normal).is_some());
         let _ = std::fs::remove_file(p);
     }
 

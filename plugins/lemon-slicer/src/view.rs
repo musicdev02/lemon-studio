@@ -126,7 +126,7 @@ pub struct Look<'a> {
     pub frames: usize,
     /// The waveform's low and high per column of `WAVE` (empty = no sample).
     pub peaks: &'a [(f32, f32)],
-    /// The dump is offered (hosted by Lemon Studio, a loop with slices).
+    /// The dump menu is offered by Lemon Studio, including Auto dump before a loop is loaded.
     pub can_dump: bool,
 }
 
