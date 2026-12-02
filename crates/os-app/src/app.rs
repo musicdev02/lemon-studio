@@ -17349,6 +17349,8 @@ mod tests {
         let mut app = App::new(None);
         app.state.browser_folders.push(dir.clone());
         app.state.browser_open.insert(disk_key(&dir));
+        // Keep the play cursor at the start while checking colors of the static waveform and loop markers.
+        crate::time::set_clock(true);
         frame(&mut app, &mut c, None);
         let row = |app: &App, label: &str| rows(&app.state).iter().position(|r| r.label == label).expect("the row");
         let i = row(&app, "Tone");
@@ -17385,6 +17387,7 @@ mod tests {
         app.act(Action::BrowserRow(i));
         frame(&mut app, &mut c, None);
         assert!(!app.hits.iter().any(|h| h.action == Action::BrowserWave));
+        crate::time::set_clock(false);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
