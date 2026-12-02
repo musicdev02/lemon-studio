@@ -94,18 +94,24 @@ limits. Disabled controls show their availability in the hint panel. [Project ro
 - Vertical zoom and ghost channels. Options ▸ Editable ghost notes (Ctrl+Alt+V) lets Draw move or resize a visible
   ghost note on its channel in the current pattern. Double right-click opens the ghost note's channel. Stacked
   notes show edges above the top one.
+- Slice uses the drawn cut line and previews the notes it crosses. Glue joins touching notes and preserves
+  overlapping voices.
 - Resizable event panel: drag the splitter, double-click it to hide or show the panel (remembered)
 - Pattern time markers, saved with the project
 - Step edit (toolbar, OPTIONS menu, Ctrl+E): with the transport stopped, typing-keyboard and MIDI notes are
   written at the song position a chord at a time, one main-snap step long, and the position moves on a step; in
   SONG mode they go where the current pattern plays at the song position. Keypad `/` steps back. Keypad `*` skips
-  a step or extends the held chord by one step.
+  a step or extends the held chord by one step. A sustain-pedal press performs the same advance while Step edit
+  is active and the transport is stopped.
 
 ## ✅ Song arrangement
 
 - Audio clip properties set pitch, pan and reverse. Fade and gain values can be typed from the clip menu.
   Reverse mirrors the source window for trimmed samples with compatible processing. Track height can be set per row.
 - Chop follows the grid. Merge joins compatible adjacent clips. Make unique copies an automation clip and its curve.
+- **Slice and insert space** (Ctrl+Alt+Insert) splits clips that cross the time selection start and moves their
+  right sections and later material. Recorded clips keep their measured source positions. Ctrl+Insert moves later
+  material and keeps crossing clips whole.
 - Consolidate renders the full source clips that intersect the selection, including hosted instruments and inserts.
   It mutes the originals after reading back the WAV. The new clip passes through the live master processing.
   Export all arranger tracks writes individual WAVs with matching start and end positions through the hosted mix graph.
@@ -479,6 +485,9 @@ and Touch controller. Kept with the program's settings, not the project. Which w
   with the knob's value there (one undo step). Mixer and toolbar knobs have a shorter menu without them
 - Edit clip destinations in the clip's panel. Start with a control's menu or create a free clip from ADD and assign
   one or more targets. Internal controller links to Peak and Formula outputs can be edited and persist in native saves.
+- Automation point entry accepts normalized values and percentages, BPM for tempo, and cents or semitones for
+  compatible pitch destinations. Right-click a tension handle to reset the segment. Ctrl+drag adjusts it more finely.
+  Internal controller links also support editable mapping formulas and smoothing.
 - **Control Surface** hosts named faders, knobs, latching or momentary switches, and X/Y pads with two separately
   linkable outputs. A layout supports up to 32 controls. Link clips, events, MIDI or internal controllers to the
   inputs. The open surface shows both axes and other controls at their audible positions during song and pattern
