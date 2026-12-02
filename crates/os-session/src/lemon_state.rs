@@ -181,6 +181,34 @@ fn vocoder_contour(s: &crate::session::Session) -> Event {
     Event::new(lemon::VOCODER_CONTOUR, Value::var(payload))
 }
 
+/// Native effect output assignments, stored by slot and destination identities.
+pub(crate) fn effect_outputs(p: &os_model::Project) -> Event {
+    let valid: Vec<_> = p.effect_outputs.iter().filter(|route| {
+        p.mixer.iter().any(|m| m.id.0 == route.destination_id)
+            && p.mixer.iter().flat_map(|m| m.slots.iter().flatten()).any(|s| s.id.0 == route.slot_id)
+    }).collect();
+    let mut payload = start(valid.len());
+    for route in valid {
+        payload.extend(route.slot_id.to_le_bytes());
+        payload.push(route.bus);
+        payload.extend(route.destination_id.to_le_bytes());
+    }
+    Event::new(lemon::EFFECT_OUTPUTS, Value::var(payload))
+}
+
+fn read_effect_outputs(p: &mut os_model::Project, data: &[u8]) {
+    let mut r = Reader(data);
+    let count = r.u32().unwrap_or(0).min((data.len().saturating_sub(4) / 9) as u32);
+    let mut routes = std::collections::BTreeMap::new();
+    for _ in 0..count {
+        let (Some(slot_id), Some(bus), Some(destination_id)) = (r.u32(), r.u8(), r.u32()) else { break };
+        if slot_id != 0 && destination_id != 0 {
+            routes.insert((slot_id, bus), destination_id);
+        }
+    }
+    p.effect_outputs = routes.into_iter().map(|((slot_id, bus), destination_id)| os_model::EffectOutput { slot_id, bus, destination_id }).collect();
+}
+
 /// `apply`, the session's half: what of a `.lemon` file's own state belongs to the project and its plugins (plugin
 /// delay compensation, the editors' scaling, the playlist tracks' locks, icons, slot names and colours), or for an FLP
 /// the icons its numbers stand for.
@@ -193,6 +221,9 @@ pub fn apply_session(s: &mut crate::session::Session, file: &FlpFile) {
     // Restore stable object ids first so downstream UI state and control-plane clients keep their references.
     if let Some(d) = read(lemon::OBJECT_IDS) {
         read_object_ids(s, &d[1..]);
+    }
+    if let Some(d) = read(lemon::EFFECT_OUTPUTS) {
+        read_effect_outputs(s.project.get_mut(), &d[1..]);
     }
     if let Some(d) = read(lemon::RECORDING_TAKES) {
         read_recording_takes(s, &d[1..]);

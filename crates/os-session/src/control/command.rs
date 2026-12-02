@@ -364,6 +364,8 @@ pub enum Command {
     },
     /// The input port a wrapped effect processes on its main bus. Zero takes the effect track's own audio.
     SetSlotMainInput { track: u32, slot: u8, port: u32 },
+    /// Assigns the first auxiliary effect output to an existing cable, by destination track ID; null disconnects it.
+    SetSlotOutput { track: u32, slot: u8, destination: Option<u32> },
 
     // ----- Patterns
     /// A copy of pattern number `from` (an empty one when the project holds none with that number) as pattern number
@@ -1157,6 +1159,7 @@ pub enum Taken {
     AutomationTargets(u32, Vec<u32>),
     /// The ordered internal link records, including imported formulas and opaque fields.
     ControllerLinks(Vec<os_model::ControllerLink>),
+    EffectOutputs(Vec<os_model::EffectOutput>),
     /// A channel as it was before its instrument was replaced, and the id it has now (`Command::ReplaceInstrument`).
     Swap(Box<os_model::Channel>, u32),
     /// Which channels are zipped, by id (as `Locks`).
@@ -1344,6 +1347,7 @@ impl Taken {
                 | Taken::Points(..)
                 | Taken::AutomationTargets(..)
                 | Taken::ControllerLinks(_)
+                | Taken::EffectOutputs(_)
                 | Taken::Zips(_)
                 | Taken::Start(..)
                 | Taken::Groups(_)
@@ -1572,6 +1576,7 @@ impl Command {
             Command::RemoveEffect { .. } => "Remove effect",
             Command::SetSlot { .. } => "Effect slot",
             Command::SetSlotMainInput { .. } => "Main input",
+            Command::SetSlotOutput { .. } => "Effect output",
             Command::AddPattern { .. } => "Add pattern",
             Command::CopyPattern { .. } => "Make unique",
             Command::ShiftPatterns { by, .. } => if *by > 0 { "Insert pattern" } else { "Delete pattern" },
@@ -1787,6 +1792,7 @@ impl Command {
                 let (track, _) = crate::edit::automation::surface_slot(p, *owner).ok_or("the Control Surface slot is gone")?;
                 Taken::EffectTrack(Box::new(p.mixer[track].clone()), p.controller_links.clone())
             }
+            Command::SetSlotOutput { .. } => Taken::EffectOutputs(p.effect_outputs.clone()),
             // A wrap moves plugins and what names them across the project.
             Command::WrapEffects { .. } | Command::WrapInstrument { .. } => Taken::Project(Box::new(Side::of(s))),
             Command::SetClipLfo { channel, .. } => Taken::Lfo(*channel, Box::new(clip_lfo(p, *channel)?.clone())),
@@ -1869,6 +1875,7 @@ impl Command {
                 Taken::Points(ch, _) => Taken::Points(*ch, auto_of(p, *ch)?.points.clone()),
                 Taken::AutomationTargets(ch, _) => Taken::AutomationTargets(*ch, auto_of(p, *ch)?.targets.clone()),
                 Taken::ControllerLinks(_) => Taken::ControllerLinks(p.controller_links.clone()),
+                Taken::EffectOutputs(_) => Taken::EffectOutputs(p.effect_outputs.clone()),
                 Taken::Removed(r) => Taken::Deleted(r.thing(), r.made(p)),
                 Taken::Deleted(thing, _) => Taken::Removed(Box::new(super::removal::Removed::of(s, *thing)?)),
             },
@@ -1923,6 +1930,7 @@ impl Command {
             | Taken::Points(..)
             | Taken::AutomationTargets(..)
             | Taken::ControllerLinks(_)
+            | Taken::EffectOutputs(_)
             | Taken::Swap(..) => {}
         }
     }
@@ -2792,6 +2800,40 @@ impl Command {
                 let t = track_number(&s.project, track)?;
                 if !crate::project_plugins::set_slot_main_input(s.project.get_mut(), &s.plugins, t, slot, port as usize) {
                     return Err("This effect does not use the wrapper's main input".into());
+                }
+                none
+            }
+
+            Command::SetSlotOutput { track, slot, destination } => {
+                let place = track_place(&s.project, track)?;
+                let source = &s.project.mixer[place];
+                let plugin = source.slots.get(usize::from(slot)).and_then(Option::as_ref).ok_or("The effect slot is empty")?;
+                if let Some(id) = destination {
+                    let dest = track_number(&s.project, id)?;
+                    if !crate::effect_ports::valid_output(&s.project, source.index, dest) {
+                        return Err("Choose an existing mixer cable without feedback".into());
+                    }
+                    let key = crate::plugins::fx_key(source.index, slot);
+                    if s.plugins.extra_output_names(key).is_empty() {
+                        return Err("This effect has no auxiliary output".into());
+                    }
+                }
+                let slot_id = plugin.id.0;
+                let key = (slot_id, 0);
+                let outputs = &mut s.project.get_mut().effect_outputs;
+                match outputs.binary_search_by_key(&key, |o| (o.slot_id, o.bus)) {
+                    Ok(at) => {
+                        if let Some(id) = destination {
+                            outputs[at].destination_id = id;
+                        } else {
+                            outputs.remove(at);
+                        }
+                    }
+                    Err(at) => {
+                        if let Some(destination_id) = destination {
+                            outputs.insert(at, os_model::EffectOutput { slot_id, bus: 0, destination_id });
+                        }
+                    }
                 }
                 none
             }
@@ -3674,6 +3716,10 @@ fn put(s: &mut crate::session::Session, t: Taken) {
         }
         Taken::ControllerLinks(links) => {
             s.project.get_mut().controller_links = links;
+            s.touched.repaint = true;
+        }
+        Taken::EffectOutputs(outputs) => {
+            s.project.get_mut().effect_outputs = outputs;
             s.touched.repaint = true;
         }
         Taken::Swap(c, now) => {

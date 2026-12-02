@@ -239,14 +239,19 @@ pub fn group(s: &crate::session::Session, n: u16) -> Option<std::ops::RangeInclu
 
 /// `n` and every track it reaches through sends (`down`), or every track reaching it (`!down`).
 pub fn reach(s: &crate::session::Session, n: u16, down: bool) -> Vec<u16> {
+    reach_in(&s.project, n, down)
+}
+
+/// Mixer send graph of a project snapshot.
+pub fn reach_in(project: &os_model::Project, n: u16, down: bool) -> Vec<u16> {
     let mut seen = vec![n];
     let mut i = 0;
     while i < seen.len() {
         let t = seen[i];
         let next: Vec<u16> = if down {
-            track(s, t).map(|m| m.routes.clone()).unwrap_or_default()
+            project.mixer.iter().find(|m| m.index == t).map(|m| m.routes.clone()).unwrap_or_default()
         } else {
-            s.project.mixer.iter().filter(|m| m.routes.contains(&t)).map(|m| m.index).collect()
+            project.mixer.iter().filter(|m| m.routes.contains(&t)).map(|m| m.index).collect()
         };
         for r in next {
             if !seen.contains(&r) {

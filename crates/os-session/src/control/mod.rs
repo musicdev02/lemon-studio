@@ -292,6 +292,7 @@ fn op_name(c: &Command) -> &'static str {
         Command::MoveEffect { .. } => "move_effect",
         Command::SetSlot { .. } => "set_slot",
         Command::SetSlotMainInput { .. } => "set_slot_main_input",
+        Command::SetSlotOutput { .. } => "set_slot_output",
         Command::AddPattern { .. } => "add_pattern",
         Command::CopyPattern { .. } => "copy_pattern",
         Command::ShiftPatterns { .. } => "shift_patterns",
@@ -533,7 +534,7 @@ fn region_key(c: &Command) -> Option<(u8, u32, u32)> {
         Taken::Groups(_) => (13, 0, 0),
         Taken::TracksOn(_) => (9, 0, 0),
         Taken::Row(id, _) => (8, *id, 0),
-        Taken::Project(_) | Taken::Links(_) | Taken::ControllerLinks(_) | Taken::EffectTrack(..) | Taken::Gone(_) | Taken::Back(_) | Taken::Removed(_) | Taken::Deleted(..) | Taken::WithOn(..) | Taken::Swap(..) => return None,
+        Taken::Project(_) | Taken::Links(_) | Taken::ControllerLinks(_) | Taken::EffectOutputs(_) | Taken::EffectTrack(..) | Taken::Gone(_) | Taken::Back(_) | Taken::Removed(_) | Taken::Deleted(..) | Taken::WithOn(..) | Taken::Swap(..) => return None,
     })
 }
 
@@ -776,6 +777,7 @@ pub const COMMAND_OPS: &[(&str, &str)] = &[
     ("move_effect", "mixer"),
     ("set_slot", "mixer"),
     ("set_slot_main_input", "mixer"),
+    ("set_slot_output", "mixer"),
     // Patterns & notes
     ("add_pattern", "pattern"),
     ("copy_pattern", "pattern"),

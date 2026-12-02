@@ -102,9 +102,16 @@ fn extra_output(track: &os_model::MixerTrack) -> bool {
     track.slots.iter().flatten().any(|slot| slot.name == "Fruity Stereo Shaper")
 }
 
-fn passes(track: &os_model::MixerTrack, index: usize, destination: u16, opened: &BTreeSet<(u16, u16)>) -> bool {
+fn effect_output_to(project: &Project, track: &os_model::MixerTrack, index: usize, dest: u16) -> bool {
+    !project.effect_outputs.is_empty() && track.slots.iter().enumerate().any(|(slot, _)| {
+        crate::effect_ports::slot_output(project, index, slot, 0) == Some(usize::from(dest))
+    })
+}
+
+fn passes(project: &Project, track: &os_model::MixerTrack, index: usize, destination: u16, opened: &BTreeSet<(u16, u16)>) -> bool {
     opened.contains(&(index as u16, destination))
         || track.send_levels.iter().find(|(dest, _)| *dest == destination).is_none_or(|(_, level)| *level != 0.0)
+        || effect_output_to(project, track, index, destination)
 }
 
 /// Cut only a dedicated donor's ordinary direct master send in the snapshot. No selected source or send may reach
@@ -140,8 +147,9 @@ fn suppress_direct_donors<'a>(
     }
     let donors: Vec<usize> = project.mixer.iter().enumerate().skip(1).filter_map(|(index, track)| {
         if protected.contains(&index) || !track.routes.contains(&0) || extra_output(track)
+            || effect_output_to(project, track, index, 0)
             || opened.contains(&(index as u16, 0))
-            || track.routes.iter().any(|&d| d != 0 && passes(track, index, d, opened))
+            || track.routes.iter().any(|&d| d != 0 && passes(project, track, index, d, opened))
         {
             return None;
         }
@@ -177,7 +185,7 @@ fn routing_context(
             }
             let extra = extra_output(track);
             if track.routes.iter().any(|&d| audible.get(usize::from(d)) == Some(&true)
-                && (extra || main[usize::from(d)].contains(&i) || passes(track, i, d, opened)))
+                && (extra || main[usize::from(d)].contains(&i) || passes(project, track, i, d, opened)))
             {
                 audible[i] = true;
                 changed = true;
@@ -205,7 +213,7 @@ fn routing_context(
             let extra = extra_output(track);
             if track.routes.iter().any(|&d| {
                 let k = usize::from(d);
-                (auxiliary.get(k) == Some(&true) && (extra || main[k].contains(&i) || passes(track, i, d, opened)))
+                (auxiliary.get(k) == Some(&true) && (extra || main[k].contains(&i) || passes(project, track, i, d, opened)))
                     || ((audible.get(k) == Some(&true) || auxiliary.get(k) == Some(&true)) && keys[k].contains(&i))
             }) {
                 auxiliary[i] = true;
@@ -277,6 +285,20 @@ mod tests {
         project.arrangements = vec![Arrangement { clips: vec![clip], ..Default::default() }];
 
         project
+    }
+
+    #[test]
+    fn a_hosted_auxiliary_output_keeps_its_sources_out_of_other_stems() {
+        let mut project = keyed_project();
+        project.mixer[1].id = Id(11);
+        project.mixer[2].slots[0] = Some(SlotPlugin { id: Id(12), name: "Test effect".into(), state: Vec::new() });
+        let mut disconnected = project.clone();
+        project.effect_outputs.push(os_model::EffectOutput { slot_id: 12, bus: 0, destination_id: 11 });
+        isolate(&mut project, |_| false);
+        assert!(project.arrangement().unwrap().clips.is_empty());
+
+        isolate(&mut disconnected, |_| false);
+        assert_eq!(disconnected.arrangement().unwrap().clips.len(), 1);
     }
 
     #[test]

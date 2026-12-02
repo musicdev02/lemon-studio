@@ -139,6 +139,17 @@ pub struct Project {
     /// the tracks' latency settings are (spec: audio/delay-compensation.md "Automatic"). Not in the FLP (where the
     /// original keeps it was not found): a `.lemon` file keeps it in its own events (os-app `lemon_state`).
     pub pdc_off: bool,
+    /// Native auxiliary output routes for hosted mixer effects.
+    pub effect_outputs: Vec<EffectOutput>,
+}
+
+/// A specific extra output and destination identified independently of mixer and slot placement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EffectOutput {
+    pub slot_id: u32,
+    /// Zero-based auxiliary bus index, with zero referring to the first bus after the main output.
+    pub bus: u8,
+    pub destination_id: u32,
 }
 
 /// One internal controller link (spec: flp/events/automation.md "Controller links"): output `output` of the controller

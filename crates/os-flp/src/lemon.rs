@@ -137,6 +137,8 @@ pub const VOCODER_CONTOUR: u8 = 210;
 pub const CLIP_TIMELINE_LENGTHS: u8 = 211;
 /// `LMex` event: the native arpeggiator template for each channel that uses one.
 pub const ARP_TEMPLATES: u8 = 212;
+/// Native output routes for hosted mixer slots, keyed by stable object IDs.
+pub const EFFECT_OUTPUTS: u8 = 213;
 
 /// A version byte, u32 count, and then one u16 channel row plus one template ID per entry.
 pub fn arp_templates_event(project: &os_model::Project) -> Event {
