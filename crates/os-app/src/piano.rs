@@ -835,18 +835,21 @@ pub fn select_range(s: &mut State, a: u32, b: u32) {
     s.piano.range = if b > a { Some((a, b)) } else { None };
 }
 
-/// Make room in the current pattern. A sliced note keeps its identity on the left and gets a new attack on the right.
-pub(crate) fn insert_space(s: &mut State, start: u32, end: u32, slice: bool) -> Result<bool, &'static str> {
-    use crate::control::command::{Command, Taken};
-    use crate::history::Snap;
-    use os_model::ClipSource;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpaceEdit {
+    Insert { slice: bool },
+    Delete,
+}
 
-    crate::history::settle(&mut s.session);
-    crate::control_ui::settle_ids(s);
-    let number = s.pattern();
-    let project = &s.session.project;
-    let Some(pattern) = project.pattern(number) else { return Ok(false) };
-    let before_length = project.pattern_length(number);
+struct SpaceContents {
+    notes: Vec<Note>,
+    controls: Vec<os_model::ControlPoint>,
+    length: Option<u32>,
+    control_end: u32,
+}
+
+/// A sliced note keeps its identity on the left and gets a new attack on the right.
+fn insert_space(pattern: &os_model::Pattern, before_length: u32, start: u32, end: u32, slice: bool) -> Result<SpaceContents, &'static str> {
     let added = end - start;
     let limit = "The inserted space would move pattern content past the last tick";
     let shift = |tick: u32| tick.checked_add(added).ok_or(limit);
@@ -876,6 +879,51 @@ pub(crate) fn insert_space(s: &mut State, start: u32, end: u32, slice: bool) -> 
         }
     }
     let length = pattern.length.map(|l| if start <= l && l > 0 { shift(l) } else { Ok(l) }).transpose()?;
+    Ok(SpaceContents { notes, controls, length, control_end })
+}
+
+/// Cut a half-open interval out of each gate. A note held across the whole interval remains a single note.
+fn delete_space(pattern: &os_model::Pattern, before_length: u32, start: u32, end: u32) -> SpaceContents {
+    let width = u64::from(end - start);
+    let close = |tick: u64| tick - tick.saturating_sub(u64::from(start)).min(width);
+    let notes = pattern.notes.iter().filter_map(|&note| {
+        let position = close(u64::from(note.position)) as u32;
+        if note.length == 0 {
+            return (!(start..end).contains(&note.position)).then_some(Note { position, ..note });
+        }
+        let length = (close(u64::from(note.position) + u64::from(note.length)) - u64::from(position)) as u32;
+        (length != 0).then_some(Note { position, length, ..note })
+    }).collect();
+    let mut control_end = 0;
+    let controls = pattern.controls.iter().filter(|point| !(start..end).contains(&point.position)).map(|&point| {
+        let position = close(u64::from(point.position)) as u32;
+        if point.position < before_length {
+            control_end = control_end.max(position + 1);
+        }
+        os_model::ControlPoint { position, ..point }
+    }).collect();
+    let length = pattern.length.and_then(|l| {
+        let remaining = close(u64::from(l)) as u32;
+        (remaining > 0 || l == 0).then_some(remaining)
+    });
+    SpaceContents { notes, controls, length, control_end }
+}
+
+pub(crate) fn edit_space(s: &mut State, start: u32, end: u32, edit: SpaceEdit) -> Result<bool, &'static str> {
+    use crate::control::command::{Command, Taken};
+    use crate::history::Snap;
+    use os_model::ClipSource;
+
+    crate::history::settle(&mut s.session);
+    crate::control_ui::settle_ids(s);
+    let number = s.pattern();
+    let project = &s.session.project;
+    let Some(pattern) = project.pattern(number) else { return Ok(false) };
+    let before_length = project.pattern_length(number);
+    let SpaceContents { notes, controls, length, control_end } = match edit {
+        SpaceEdit::Insert { slice } => insert_space(pattern, before_length, start, end, slice)?,
+        SpaceEdit::Delete => delete_space(pattern, before_length, start, end),
+    };
     if notes == pattern.notes && controls == pattern.controls && length == pattern.length {
         return Ok(false);
     }
@@ -884,7 +932,7 @@ pub(crate) fn insert_space(s: &mut State, start: u32, end: u32, slice: bool) -> 
     let pattern = pattern_mut(&mut s.session);
     (pattern.notes, pattern.controls, pattern.length) = (notes, controls, length);
     s.piano.clear_selection();
-    s.piano.range = Some((start, end));
+    s.piano.range = (edit != SpaceEdit::Delete).then_some((start, end));
     finish_edit(s);
     let project = &s.session.project;
     // Auto length ordinarily follows notes. Keep moved control-only material audible if it used to fit the pattern.
@@ -904,7 +952,11 @@ pub(crate) fn insert_space(s: &mut State, start: u32, end: u32, slice: bool) -> 
     let before = if arrangements.is_empty() { before } else { Snap::Several(vec![before, Snap::Commands(arrangements)]) };
     crate::edit::playlist::refit_pattern_clips(&mut s.session, number, before_length);
     crate::control_ui::settle_ids(s);
-    let title = if slice { "Slice and insert Piano Roll space" } else { "Insert Piano Roll space" };
+    let title = match edit {
+        SpaceEdit::Insert { slice: true } => "Slice and insert Piano Roll space",
+        SpaceEdit::Insert { slice: false } => "Insert Piano Roll space",
+        SpaceEdit::Delete => "Delete Piano Roll space",
+    };
     crate::history::record(&mut s.session, title, before);
     crate::history::done_with(&mut s.session);
     Ok(true)

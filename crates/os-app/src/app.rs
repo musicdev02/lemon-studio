@@ -28541,6 +28541,104 @@ mod tests {
     }
 
     #[test]
+    fn piano_delete_space_closes_the_range_and_keeps_surviving_note_gates() {
+        use crate::keys::{Key, NamedKey};
+        use crate::piano_tools::NCmd;
+        use crate::playlist::{Cmd, Snap};
+        use crate::snap::EditorSnap;
+        use os_engine::{PlayMode, scheduled_notes};
+        use os_model::{Clip, ClipSource, ControlPoint, TimeMarker};
+
+        let (mut app, mut canvas) = piano_with_note(64);
+        let pattern = app.state.pattern();
+        let ch = piano::channel(&app.state).unwrap();
+        let other = app.state.session.project.channels.iter().find(|c| c.index != ch).unwrap().index;
+        let note = |channel, position, length, key| Note {
+            length, key, fine_pitch: 124, pan: 52, release: 40, velocity: 84, group: 3, unk14: 6,
+            ..Note::step(channel, position)
+        };
+        let signature = |position, numerator, denominator| TimeMarker {
+            kind: TimeMarker::SIGNATURE, numerator, denominator, ..TimeMarker::new(position, "Meter")
+        };
+        let p = piano::pattern_mut(&mut app.state.session);
+        p.notes = vec![note(ch, 96, 144, 60), note(ch, 108, 36, 58), note(ch, 120, 48, 61), note(other, 144, 48, 62),
+            note(other, 168, 60, 63), note(ch, 192, 24, 64), note(ch, 238, 0, 65), note(ch, 290, 28, 71)];
+        p.controls = vec![ControlPoint::new(143, ch, ControlPoint::PAN, 4800), ControlPoint::new(144, ch, ControlPoint::PAN, 5200),
+            ControlPoint::new(191, ch, ControlPoint::PAN, 7200), ControlPoint::new(192, ch, ControlPoint::PAN, 6800),
+            ControlPoint::new(220, other, ControlPoint::PITCH, 170)];
+        p.markers = vec![signature(0, 7, 8), signature(192, 5, 4)];
+        p.length = Some(336);
+        let mut trimmed = Clip::new(1200, 64, 0, ClipSource::Pattern(pattern));
+        trimmed.window = Some((144.0, 208.0));
+        crate::edit::playlist::arr_mut(&mut app.state.session).clips = vec![Clip::new(500, 336, 0, ClipSource::Pattern(pattern)), trimmed];
+        app.state.piano.snap = EditorSnap::Grid(Snap::Beat);
+        app.mark_saved();
+
+        let score = |app: &App| {
+            let p = app.state.session.project.pattern(pattern).unwrap();
+            (p.notes.iter().map(|n| (*n, n.id.0)).collect::<Vec<_>>(), p.controls.iter().map(|c| (*c, c.id.0)).collect::<Vec<_>>(), p.markers.clone(), p.length)
+        };
+        let clips = |app: &App| crate::edit::playlist::clips(&app.state.session).iter().map(|c| (c.id.0, c.position, c.length, c.window)).collect::<Vec<_>>();
+        let schedule = |app: &App| scheduled_notes(&app.state.session.project, PlayMode::Song);
+        let (original, original_clips, original_schedule) = (score(&app), clips(&app), schedule(&app));
+        let history = app.state.session.history.done;
+        app.key(&Key::Named(NamedKey::Delete), true, false);
+        assert_eq!((score(&app), app.state.session.history.done), (original.clone(), history));
+
+        let select = |app: &mut App, canvas: &mut Canvas| {
+            frame(app, canvas, None);
+            let g = app.piano_geom().unwrap();
+            let ruler = hit_rect(app, &Action::PianoRuler);
+            app.mouse_move(g.x_of(144.0), ruler.cy());
+            app.mouse_down_right();
+            app.mouse_move(g.x_of(192.0), ruler.cy());
+            app.mouse_up();
+            assert_eq!(app.state.piano.range, Some((144, 192)));
+        };
+        select(&mut app, &mut canvas);
+        frame(&mut app, &mut canvas, None);
+        let b = hit_rect(&app, &Action::PianoOptionsMenu);
+        click(&mut app, &mut canvas, b);
+        let menu = app.state.playlist.popup.as_ref().unwrap();
+        let i = menu.items.iter().position(|entry| entry.cmd == Cmd::Piano(NCmd::DeleteSpace)).unwrap();
+        assert!(menu.items[i].enabled);
+        let b = hit_rect(&app, &Action::PlPopup(i));
+        click(&mut app, &mut canvas, b);
+
+        let mut want = original.clone();
+        want.0.remove(3);
+        for (i, (position, length)) in [(96, 96), (108, 36), (120, 24), (144, 36), (144, 24), (190, 0), (242, 28)].into_iter().enumerate() {
+            (want.0[i].0.position, want.0[i].0.length) = (position, length);
+        }
+        want.1.drain(1..3);
+        want.1[1].0.position = 144;
+        want.1[2].0.position = 172;
+        want.3 = Some(288);
+        let mut want_clips = original_clips.clone();
+        want_clips[0].2 = 288;
+        assert_eq!((score(&app), clips(&app), app.state.piano.range), (want.clone(), want_clips.clone(), None));
+        assert_eq!(app.state.session.history.done, history + 1);
+        let sound = schedule(&app);
+        assert_eq!(sound, [
+            (596, 96, usize::from(ch), 60, 84), (608, 36, usize::from(ch), 58, 84), (620, 24, usize::from(ch), 61, 84),
+            (644, 36, usize::from(other), 63, 84), (644, 24, usize::from(ch), 64, 84), (690, 24, usize::from(ch), 65, 84),
+            (742, 28, usize::from(ch), 71, 84), (1200, 48, usize::from(ch), 60, 84), (1200, 36, usize::from(other), 63, 84),
+            (1200, 24, usize::from(ch), 64, 84), (1246, 24, usize::from(ch), 65, 84),
+        ]);
+        let path = std::env::temp_dir().join(format!("lemon-piano-delete-space-{}.lemon", std::process::id()));
+        app.save_to(path.clone());
+        let mut reopened = App::new(None);
+        crate::project_io::open_headless(&mut reopened.state.session, &path).unwrap();
+        assert_eq!((score(&reopened), clips(&reopened), schedule(&reopened)), (want.clone(), want_clips.clone(), sound.clone()));
+        std::fs::remove_file(path).unwrap();
+        app.undo_key(false);
+        assert_eq!((score(&app), clips(&app), schedule(&app), app.state.session.history.done), (original, original_clips, original_schedule, history));
+        select(&mut app, &mut canvas);
+        app.key(&Key::Named(NamedKey::Delete), true, false);
+        assert_eq!((score(&app), clips(&app), schedule(&app), app.state.session.history.done), (want, want_clips, sound, history + 1));
+    }
+
+    #[test]
     fn piano_insert_space_moves_pattern_events_and_can_split_a_held_note() {
         use crate::keys::{Key, NamedKey};
         use crate::piano_tools::NCmd;

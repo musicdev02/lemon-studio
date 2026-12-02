@@ -29,6 +29,7 @@ pub enum NCmd {
     DiscardLengths,
     Duplicate,
     InsertSpace { slice: bool },
+    DeleteSpace,
     /// Open the Strum dialog (spec: ui/piano-strum.md).
     Strum,
     /// Open the Arpeggiate dialog (spec: ui/piano-arpeggiate.md).
@@ -156,6 +157,7 @@ pub fn options_menu(s: &State, x: f32, y: f32) -> Popup {
         item("Duplicate", Duplicate).key("Ctrl+B"),
         range(item("Insert space", InsertSpace { slice: false }).key("Ctrl+Ins")),
         range(item("Slice and insert space", InsertSpace { slice: true }).key("Ctrl+Alt+Ins")),
+        range(item("Delete space", DeleteSpace).key("Ctrl+Del")),
         item(crate::prefs::PIANO_RESIZE_FROM_LEFT.label, ResizeFromLeft).key("Ctrl+Alt+Home")
             .mark(Mark::Check(s.session.settings.check(&crate::prefs::PIANO_RESIZE_FROM_LEFT))),
         if s.song_mode() { signature.off() } else { signature },
@@ -249,6 +251,7 @@ pub fn key(app: &mut App, key: &crate::keys::Key, ctrl: bool, alt: bool) -> bool
         Key::Character(c) if ctrl && !alt && is(c, "g") => NCmd::Glue,
         Key::Character(c) if ctrl && !alt && is(c, "b") => NCmd::Duplicate,
         Key::Named(NamedKey::Insert) if ctrl && !shift => NCmd::InsertSpace { slice: alt },
+        Key::Named(NamedKey::Delete) if ctrl && !alt && !shift => NCmd::DeleteSpace,
         Key::Character(c) if shift && !ctrl && !alt && is(c, "d") => NCmd::DiscardLengths,
         Key::Character(c) if alt && !ctrl && is(c, "m") => NCmd::Mute(!shift),
         Key::Character(c) if alt && !ctrl && is(c, "q") => NCmd::Dialog(crate::piano_dlg::Tool::Quantize),
@@ -476,14 +479,18 @@ pub fn run(app: &mut App, cmd: NCmd) -> Option<String> {
             duplicate(s);
             return None;
         }
-        NCmd::InsertSpace { slice } => {
+        NCmd::InsertSpace { .. } | NCmd::DeleteSpace => {
             let Some((start, end)) = s.piano.range.filter(|(start, end)| start < end) else {
                 return Some("Select a Piano Roll time range first".into());
             };
             crate::piano_dlg::cancel_note_tool(s);
-            return match piano::insert_space(s, start, end, slice) {
-                Ok(true) => Some(format!("Inserted {} ticks in the pattern", end - start)),
-                Ok(false) => Some("There is nothing to move at or after the selected start".into()),
+            let (edit, action) = match cmd {
+                NCmd::InsertSpace { slice } => (piano::SpaceEdit::Insert { slice }, "Inserted"),
+                _ => (piano::SpaceEdit::Delete, "Deleted"),
+            };
+            return match piano::edit_space(s, start, end, edit) {
+                Ok(true) => Some(format!("{action} {} ticks in the pattern", end - start)),
+                Ok(false) => Some("There is no pattern content to change in or after that range".into()),
                 Err(e) => Some(e.into()),
             };
         }
