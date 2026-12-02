@@ -1049,4 +1049,68 @@ mod loop_tests {
         assert_eq!(p.pattern_length(1), end);
         assert_eq!(p.patterns[0].notes.iter().map(|n| (n.position, n.length)).collect::<Vec<_>>(), [(0, 512), (576, 192)]);
     }
+
+    #[test]
+    fn odd_meter_song_clip_offsets_match_burned_rack_loops() {
+        use crate::control::{command::{Command, LoopIn, NoteIn}, run_in};
+        use os_engine::{PlayMode, scheduled_notes};
+        use os_model::{Arrangement, Clip, ClipSource, Pattern, TimeMarker};
+
+        let mut p = crate::projects::test_project();
+        let sig = TimeMarker { kind: TimeMarker::SIGNATURE, numerator: 7, denominator: 8, ..TimeMarker::new(0, "7/8") };
+        let held = Note { length: 130, ..Note::step(1, 30) };
+        p.patterns[0].notes = vec![Note::step(0, 0), held];
+        p.patterns[0].markers.push(sig.clone());
+        p.patterns[0].loop_mode = Some(1);
+        p.patterns.push(Pattern { number: 2, loop_mode: Some(2), ..p.patterns[0].clone() });
+        let clip = |position, pattern| Clip { window: Some((64.0, 244.0)), ..Clip::new(position, 180, 0, ClipSource::Pattern(pattern)) };
+        p.arrangements = vec![Arrangement {
+            clips: vec![clip(500, 1), clip(800, 2)], markers: vec![sig], ..os_flp::project::default_arrangement()
+        }];
+        let settings = crate::settings_file::SettingsStore::memory();
+        let mut session = crate::session::Session::new(p, crate::transport::Transport::new(None), settings);
+        crate::control::settle_in(&mut session);
+        assert_eq!(session.project.pattern_length(1), 336);
+        assert_eq!(session.project.pattern_length(2), 336);
+        let playing = |session: &crate::session::Session| {
+            scheduled_notes(&play_project_in(session), PlayMode::Song).into_iter()
+                .map(|(start, length, row, _, _)| (start, length, row)).collect::<Vec<_>>()
+        };
+
+        let check_playback = |session: &mut crate::session::Session| {
+            let steps = [(508, 24, 0), (532, 24, 0), (556, 24, 0), (580, 24, 0), (604, 24, 0), (628, 24, 0),
+                (652, 24, 0), (676, 24, 0), (832, 24, 0), (880, 24, 0), (928, 24, 0), (976, 24, 0)];
+            for truncated in [true, false] {
+                session.project.get_mut().play_truncated = truncated;
+                let mut expected = steps.to_vec();
+                if truncated {
+                    expected.extend([(500, 96, 1), (800, 96, 1), (958, 22, 1)]);
+                } else {
+                    expected.push((958, 114, 1));
+                }
+                expected.sort_unstable();
+                assert_eq!(playing(session), expected);
+            }
+        };
+        check_playback(&mut session);
+
+        let mut expanded = session.project.clone();
+        expand_loops(&mut expanded, None);
+        for (pattern, rows) in [(1, &[0u16][..]), (2, &[0u16, 1][..])] {
+            let id = session.project.pattern(pattern).unwrap().id.0;
+            let expanded = expanded.pattern(pattern).unwrap();
+            let mut commands = Vec::new();
+            let mut loops = Vec::new();
+            for &row in rows {
+                let channel = session.project.channel(row).unwrap().id.0;
+                let notes = expanded.notes.iter().filter(|n| n.channel == row).map(|n| NoteIn::of(n, channel)).collect();
+                commands.push(Command::SetNotes { pattern: id, channel: Some(channel), notes });
+                loops.push(LoopIn { channel, value: Some(0) });
+            }
+            commands.push(Command::SetLoops { pattern: id, mode: None, loops });
+            run_in(&mut session, commands).unwrap();
+        }
+        check_playback(&mut session);
+        assert_eq!(session.project.pattern(1).unwrap().notes.iter().find(|n| n.channel == 1), Some(&held));
+    }
 }
