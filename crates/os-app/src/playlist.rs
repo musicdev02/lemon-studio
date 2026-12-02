@@ -5187,7 +5187,15 @@ pub fn quantize_starts(s: &mut State) -> String {
 #[derive(Debug)]
 pub enum Render {
     Consolidate { a: u32, b: u32, used: Vec<u32>, before: Box<os_model::Project>, path: Option<PathBuf> },
-    Tracks { todo: Vec<(u16, String)>, project: Box<os_model::Project>, end: u32, dir: PathBuf, written: usize },
+    Tracks {
+        todo: Vec<(u16, String)>,
+        project: Box<os_model::Project>,
+        before: Box<os_model::Project>,
+        path: Option<PathBuf>,
+        end: u32,
+        dir: PathBuf,
+        written: usize,
+    },
 }
 
 /// A float WAV over an absolute song span. Each stem starts at tick zero and shares the same endpoint.
@@ -5224,6 +5232,9 @@ pub fn export_tracks(app: &mut App) -> String {
     tracks.sort_unstable();
     tracks.dedup();
     let todo = tracks.into_iter().rev().map(|t| (t, track_name(&s.session, t))).collect();
+    if let Some(problem) = unavailable_source(s, &project, project.arrangement().into_iter().flat_map(|a| &a.clips)) {
+        return format!("Export tracks: {problem}");
+    }
     let stem = s.session.path.as_ref().and_then(|p| p.file_stem()).map_or_else(|| "Untitled".to_string(), |n| n.to_string_lossy().into_owned());
     let root = render_dir(s);
     if let Err(e) = std::fs::create_dir_all(&root) {
@@ -5242,18 +5253,30 @@ pub fn export_tracks(app: &mut App) -> String {
         Some(Err(e)) => return format!("Export tracks: {e}"),
         None => return "Export tracks: no available output folder".into(),
     };
-    app.playlist_render = Some(Render::Tracks { todo, project: Box::new(project), end, dir, written: 0 });
+    let before = Box::new((*s.session.project).clone());
+    let path = s.session.path.clone();
+    app.playlist_render = Some(Render::Tracks { todo, project: Box::new(project), before, path, end, dir, written: 0 });
     next_track(app)
 }
 
 /// Starts the next track. Automation lanes control the whole mix, including individual stems.
 fn next_track(app: &mut App) -> String {
-    let Some(Render::Tracks { todo, project, end, dir, written }) = &mut app.playlist_render else { return String::new() };
+    let Some(Render::Tracks { todo, project, before, path, end, dir, written }) = &mut app.playlist_render else {
+        return String::new();
+    };
     let Some((t, name)) = todo.pop() else {
         let m = format!("Exported {written} track{} to {}", if *written == 1 { "" } else { "s" }, dir.display());
         app.playlist_render = None;
         return m;
     };
+    // The engine uses the session's loaded instruments and effects. If the project changed between files, those
+    // hosts may now belong to other rows even though the batch still has the starting arrangement.
+    if *app.state.session.project != **before || app.state.session.path != *path {
+        let files = if *written == 1 { "file" } else { "files" };
+        let message = format!("Project changed during export. Kept {written} completed {files} in {}", dir.display());
+        app.playlist_render = None;
+        return message;
+    }
     let mut p = (**project).clone();
     let mut only = p.arrangement().map(|arr| arr.clips.clone()).unwrap_or_default();
     only.retain(|c| c.track == t || automation_source(&p, c.source));
@@ -5302,9 +5325,9 @@ fn consolidate_track(s: &State, a: u32, b: u32) -> Option<u16> {
     })
 }
 
-fn unavailable_source(s: &State, project: &os_model::Project, selected: &[u32]) -> Option<String> {
+fn unavailable_source<'a>(s: &State, project: &os_model::Project, selected: impl IntoIterator<Item = &'a Clip>) -> Option<String> {
     let mut channels = std::collections::BTreeSet::new();
-    for clip in project.arrangement()?.clips.iter().filter(|clip| selected.contains(&clip.id.0)) {
+    for clip in selected {
         match clip.source {
             ClipSource::Channel(ch) => { channels.insert(ch); }
             ClipSource::Pattern(n) => {
@@ -5377,7 +5400,8 @@ pub fn consolidate(app: &mut App) -> String {
     let before = Box::new((*s.session.project).clone());
     let path = s.session.path.clone();
     let mut p = crate::rack::play_project(s);
-    if let Some(problem) = unavailable_source(s, &p, &used) {
+    let selected = clips(&s.session).iter().filter(|clip| used.contains(&clip.id.0));
+    if let Some(problem) = unavailable_source(s, &p, selected) {
         return format!("Consolidate: {problem}");
     }
     let mut only = clips(&s.session).to_vec();
@@ -5447,8 +5471,8 @@ impl App {
                 Some(f) => format!("Project changed during consolidation. Kept the render at {}", f.display()),
                 None => "Consolidate: no file was written".into(),
             },
-            (Render::Tracks { todo, project, end, dir, written }, Ok(_)) => {
-                self.playlist_render = Some(Render::Tracks { todo, project, end, dir, written: written + 1 });
+            (Render::Tracks { todo, project, before, path, end, dir, written }, Ok(_)) => {
+                self.playlist_render = Some(Render::Tracks { todo, project, before, path, end, dir, written: written + 1 });
                 next_track(self)
             }
         };
@@ -6158,6 +6182,62 @@ mod tests {
     }
 
     #[test]
+    fn playlist_consolidate_range_keeps_the_full_intersection_and_avoids_locked_rows() {
+        let mut app = app();
+        let root = std::env::temp_dir().join(format!("lemon-consolidate-range-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let s = &mut app.state;
+        s.session.path = Some(root.join("Range.lemon"));
+        let channel = s.session.project.channels[0].index;
+        s.session.project.get_mut().patterns[0].notes.push(os_model::Note::step(channel, 0));
+        let a = arr_mut(&mut s.session);
+        a.clips = vec![
+            Clip::new(20, 96, 0, ClipSource::Pattern(1)),
+            Clip::new(0, 192, 1, ClipSource::Pattern(1)),
+            Clip::new(200, 96, 2, ClipSource::Pattern(1)),
+        ];
+        a.tracks[1].enabled = false;
+        a.tracks[3].clip_lock = Some(ClipSource::Pattern(1));
+        a.tracks[4].enabled = false;
+        s.playlist.range = Some((60, 70));
+
+        assert_eq!(consolidate(&mut app), "Consolidating...");
+        let start = std::time::Instant::now();
+        while app.state.session.export.is_some() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(20), "consolidation did not finish");
+            app.export_tick();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let clips = clips(&app.state.session);
+        assert!(clips[0].muted);
+        assert!(!clips[1].muted && !clips[2].muted);
+        assert_eq!((clips[3].position, clips[3].length, clips[3].track), (20, 96, 5));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn playlist_export_stops_between_tracks_if_the_project_changes() {
+        let mut app = app();
+        let p = Box::new((*app.state.session.project).clone());
+        let path = app.state.session.path.clone();
+        app.state.session.project.get_mut().channels.swap(0, 1);
+        let pending = Render::Tracks {
+            todo: vec![(1, "Track 2".into())],
+            project: p.clone(),
+            before: p,
+            path,
+            end: 96,
+            dir: PathBuf::from("Rendered"),
+            written: 0,
+        };
+
+        app.playlist_render_done(pending, Ok((0.5, vec![PathBuf::from("Rendered/01 Track 1.wav")])));
+        assert!(app.state.message.as_deref().unwrap().contains("Kept 1 completed file"));
+        assert!(app.playlist_render.is_none());
+        assert!(app.state.session.export.is_none());
+    }
+
+    #[test]
     fn playlist_consolidate_leaves_a_recreated_source_unmodified_after_render() {
         let mut app = app();
         let s = &mut app.state;
@@ -6209,6 +6289,7 @@ mod tests {
         s.playlist.sel = vec![0];
 
         assert!(consolidate(&mut app).contains("unavailable"));
+        assert!(export_tracks(&mut app).contains("unavailable"));
         assert!(app.state.session.export.is_none());
         assert!(!clips(&app.state.session)[0].muted);
     }
@@ -6336,6 +6417,8 @@ mod tests {
         let a = arr_mut(&mut s.session);
         a.clips[0].window = Some((100.0, 400.0));
         a.clips.push(Clip::new(192, 192, 0, source));
+        a.tracks[0].clip_lock = Some(source);
+        a.tracks[2].link = os_model::TrackLink::audio(2);
 
         run(&mut app, Cmd::ClipProperties(0));
         app.dialog_key(&Key::Character("700".into()), false, false);
@@ -6365,6 +6448,36 @@ mod tests {
         let ClipSource::Channel(ch) = c.source else { panic!("audio clip") };
         assert_eq!(AudioClipPlayback::of(p.channel(ch).unwrap()), expected);
         assert_eq!(c.window, Some((600.0, 900.0)));
+        let grid = Rect::new(0.0, 0.0, 800.0, 400.0);
+        let initial = clips(&s.session)[0];
+        let geometry = PGeom::new(s, grid);
+        let x0 = geometry.x_of(initial.position as f32);
+        let y0 = geometry.y_of(initial.track) + 5.0;
+        let y2 = geometry.y_of(2) + 5.0;
+        let x1 = geometry.x_of(12.0);
+        arr_begin(s, ARRANGER_EDIT);
+        let trim = PlDrag::ResizeL { x0, orig: vec![(0, initial)] };
+        app.alt = true;
+        app.mouse = (x1, y0);
+        drag_move(&mut app, trim.clone(), grid);
+        drag_end(&mut app, trim, grid);
+        let s = &mut app.state;
+        let trimmed = clips(&s.session)[0];
+        assert_eq!(trimmed.position, 12);
+        assert!(trimmed.window.unwrap().0 > 600.0);
+        assert_eq!(clip_playback(s, 0).unwrap().1, expected);
+        arr_begin(s, ARRANGER_EDIT);
+        let move_clip = PlDrag::Move { x0: x1, y0, orig: vec![(0, trimmed)], fresh: false };
+        app.mouse = (x1, y2);
+        drag_move(&mut app, move_clip.clone(), grid);
+        drag_end(&mut app, move_clip, grid);
+        let s = &app.state;
+        assert_eq!(clips(&s.session)[0].track, 2);
+        assert_eq!(clips(&s.session)[0].window, trimmed.window);
+        let row = audio_clip_row(&s.session, &clips(&s.session)[0]).unwrap();
+        assert_eq!(s.session.project.channels[row].mixer_track, 2);
+        assert_eq!(clip_playback(s, 0).unwrap().1, expected);
+        assert_eq!(track_info(&s.session, 0).unwrap().clip_lock, Some(source));
         let _ = std::fs::remove_dir_all(root);
     }
 
