@@ -809,7 +809,7 @@ fn modes(ui: &mut Ui, c: &Ctx) -> bool {
     for (i, (icon, hint)) in [
         (Icon::TypingKeyboard, "Typing keyboard to piano keyboard (Ctrl+T)"),
         (Icon::AutoScroll, "Auto scrolling - right-click for continuous scrolling"),
-        (Icon::StepEdit, "Step editing (Ctrl+E)"),
+        (Icon::StepEdit, "Step editing (Ctrl+E). Keypad / steps back. Keypad * skips a step or extends a held chord."),
         (Icon::Link, "Enable groups (Shift+Alt+G)"),
         (Icon::MidiControl, "Multilink to controllers (Ctrl+J)"),
     ]
