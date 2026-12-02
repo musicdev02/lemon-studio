@@ -1583,7 +1583,7 @@ fn add_effect_on(s: &mut State, t: u16, k: u8, index: usize, state: Option<Vec<u
         return Some(e);
     }
     let owner = track(&s.session, t)?.slots[usize::from(k)].as_ref()?.id;
-    s.session.control.host.retain(|r| !matches!(r, crate::control::HostReq::Effect { slot, .. } if *slot == owner));
+    s.session.control.host.retain(|r| !matches!(r, crate::control::HostReq::Effect { slot, .. } if slot.0 == owner.0));
     s.session.fx_requests.push(FxReq::Create { owner, index, state });
     None
 }
@@ -2650,7 +2650,7 @@ mod tests {
         assert!(!track(&a.state.session, 2).unwrap().slot_on[1]);
         run(&mut a, MCmd::SlotDelete(1));
         assert_eq!(slot_name(&a.state.session, 2, 1), None);
-        assert!(a.state.session.fx_requests.iter().any(|r| matches!(r, FxReq::Create { owner, index: 0, .. } if *owner == effect)));
+        assert!(a.state.session.fx_requests.iter().any(|r| matches!(r, FxReq::Create { owner, index: 0, .. } if owner.0 == effect.0)));
     }
 
     /// spec: audio/automation.md "Targets follow moves": an automation clip, a recorded pattern event, an initial value,
@@ -3024,7 +3024,7 @@ mod tests {
         let Some(FxReq::Create { owner, index, state: Some(st) }) = a.state.session.fx_requests.first().cloned() else {
             panic!("{:?}", a.state.session.fx_requests)
         };
-        assert_eq!(track(&a.state.session, 2).unwrap().slots[0].as_ref().unwrap().id, owner);
+        assert_eq!(track(&a.state.session, 2).unwrap().slots[0].as_ref().unwrap().id.0, owner.0);
         assert_eq!(logger(&st), want);
         // An empty Tesla already there (hosted with its defaults) is set up in place and shown.
         a.state.session.fx_requests.clear();
@@ -3040,7 +3040,7 @@ mod tests {
         assert!(a.state.session.plugins.set_state(key, &plugin_state(&Saved { sample, ..Saved::default() })));
         run(&mut a, MCmd::AudioEditorRecord(2));
         assert!(matches!(a.state.session.fx_requests.as_slice(), [FxReq::Create { owner, state: Some(_), .. }]
-            if Some(*owner) == track(&a.state.session, 2).unwrap().slots[1].as_ref().map(|fx| fx.id)));
+            if Some(owner.0) == track(&a.state.session, 2).unwrap().slots[1].as_ref().map(|fx| fx.id.0)));
         assert_eq!(from_plugin_state(&a.state.session.plugins.state(key).unwrap()).map(|s| s.sample.frames()), Some(100), "left alone");
     }
 

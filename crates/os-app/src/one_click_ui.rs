@@ -209,7 +209,7 @@ mod tests {
         let Some(FxReq::Create { owner, state: Some(st), .. }) = app.state.session.fx_requests.last().cloned() else {
             panic!("{:?}", app.state.session.fx_requests)
         };
-        assert!(app.state.session.project.mixer[0].slots.iter().flatten().any(|fx| fx.id == owner));
+        assert!(app.state.session.project.mixer[0].slots.iter().flatten().any(|fx| fx.id.0 == owner.0));
         let saved = tesla::state::from_plugin_state(&st).unwrap();
         assert!(saved.sample.frames() > 0);
         let path = std::path::PathBuf::from(&saved.path);
