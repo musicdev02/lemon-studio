@@ -75,10 +75,11 @@ pub(crate) fn portable_state(kind: Kind, state: &[u8]) -> Result<std::borrow::Co
     {
         return Err("An instrument Container belongs in the channel rack");
     }
-    if wiring.channel_outputs.is_empty() {
+    if wiring.channel_outputs.is_empty() && wiring.slot_inputs.is_empty() {
         return Ok(Cow::Borrowed(state));
     }
     wiring.channel_outputs.clear();
+    wiring.slot_inputs.clear();
     Ok(Cow::Owned(container::encode_with_wiring(&members, &wiring)))
 }
 

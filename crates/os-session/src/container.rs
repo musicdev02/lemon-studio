@@ -47,7 +47,8 @@ pub const CONTAINER: &str = "Lemon Container";
 /// The state's first bytes and version (1: without the members' ids; 2: without their kinds; 3: without their CPU
 /// switches, names, colours and icons; 4: without explicit stereo audio routes; 5: without note inputs;
 /// 6: without macros; 7: without connections between note ports; 8: without auxiliary audio ports;
-/// 9: without auxiliary outputs at the container boundary; 10: without instrument output assignments).
+/// 9: without auxiliary outputs at the container boundary; 10: without instrument output assignments;
+/// 11: without auxiliary inputs at the container boundary and mixer input assignments).
 pub const MAGIC: &[u8; 4] = b"LCNT";
 const AUDIO_ROUTES: u32 = 5;
 const NOTE_INPUTS: u32 = 6;
@@ -55,7 +56,8 @@ const MACROS: u32 = 7;
 const NOTE_ROUTES: u32 = 8;
 const AUX_AUDIO: u32 = 9;
 const AUX_OUTPUTS: u32 = 10;
-pub const VERSION: u32 = 11;
+pub(crate) const CHANNEL_OUTPUTS: u32 = 11;
+pub const VERSION: u32 = 12;
 
 /// Optional routing layers. A missing layer keeps the serial stack's original defaults.
 #[derive(Default)]
@@ -66,12 +68,14 @@ pub(crate) struct Wiring {
     pub note_routes: Vec<NoteRoute>,
     /// Instrument auxiliary bus to stable Mixer track ID.
     pub channel_outputs: BTreeMap<u8, u32>,
+    /// Physical effect input bus to the ID of its sending Mixer track. Bus zero is the main input.
+    pub slot_inputs: BTreeMap<u8, u32>,
 }
 
 impl Wiring {
     pub fn uses_auxiliary_audio(&self) -> bool {
         self.audio.iter().flatten().any(|route|
-            matches!(route.from, AudioEndpoint::MemberAux(..))
+            matches!(route.from, AudioEndpoint::MemberAux(..) | AudioEndpoint::InputAux(_))
                 || matches!(route.to, AudioEndpoint::MemberAux(..) | AudioEndpoint::OutputAux(_))
         )
     }
@@ -85,6 +89,17 @@ impl Wiring {
 
     pub fn output_buses(&self) -> usize {
         self.connected_outputs().max().map_or(0, |bus| usize::from(bus) + 1)
+    }
+
+    pub fn connected_inputs(&self) -> impl Iterator<Item = u8> + '_ {
+        self.audio.iter().flatten().filter_map(|route| match route.from {
+            AudioEndpoint::InputAux(bus) => Some(bus),
+            _ => None,
+        })
+    }
+
+    pub fn uses_input_ports(&self) -> bool {
+        !self.slot_inputs.is_empty() || self.connected_inputs().next().is_some()
     }
 }
 
@@ -145,7 +160,8 @@ pub(crate) fn encode_routed(members: &[Member], routes: Option<&[AudioRoute]>) -
 
 pub(crate) fn encode_with_wiring(members: &[Member], wiring: &Wiring) -> Vec<u8> {
     let mut b = MAGIC.to_vec();
-    let version = if !wiring.channel_outputs.is_empty() { VERSION }
+    let version = if wiring.uses_input_ports() { VERSION }
+        else if !wiring.channel_outputs.is_empty() { CHANNEL_OUTPUTS }
         else if wiring.output_buses() > 0 { AUX_OUTPUTS }
         else if wiring.uses_auxiliary_audio() { AUX_AUDIO }
         else if !wiring.note_routes.is_empty() { NOTE_ROUTES }
@@ -178,7 +194,7 @@ pub(crate) fn encode_with_wiring(members: &[Member], wiring: &Wiring) -> Vec<u8>
     if let Some(routes) = &wiring.audio {
         // Zero stands for the container's input in the source column and its output in the destination column.
         let bus = |p| match p {
-            AudioEndpoint::MemberAux(_, bus) | AudioEndpoint::OutputAux(bus) => u32::from(bus) + 1,
+            AudioEndpoint::MemberAux(_, bus) | AudioEndpoint::InputAux(bus) | AudioEndpoint::OutputAux(bus) => u32::from(bus) + 1,
             _ => 0,
         };
         b.extend((routes.len() as u32).to_le_bytes());
@@ -224,12 +240,18 @@ pub(crate) fn encode_with_wiring(members: &[Member], wiring: &Wiring) -> Vec<u8>
             b.extend(route.to.to_le_bytes());
         }
     }
-    if version == VERSION {
-        b.extend((wiring.channel_outputs.len() as u32).to_le_bytes());
-        for (&bus, &track) in &wiring.channel_outputs {
+    let mut write_assignments = |choices: &BTreeMap<u8, u32>| {
+        b.extend((choices.len() as u32).to_le_bytes());
+        for (&bus, &track) in choices {
             b.extend(u32::from(bus).to_le_bytes());
             b.extend(track.to_le_bytes());
         }
+    };
+    if version >= CHANNEL_OUTPUTS {
+        write_assignments(&wiring.channel_outputs);
+    }
+    if version == VERSION {
+        write_assignments(&wiring.slot_inputs);
     }
     b
 }
@@ -356,6 +378,7 @@ pub(crate) fn decode_routed(b: &[u8]) -> Option<(Vec<Member>, Wiring)> {
                 let end = |member, bus: u32, terminal| match (member, bus) {
                     (0, 0) => Some(terminal),
                     (0, n) if version >= AUX_OUTPUTS && terminal == AudioEndpoint::Output => Some(AudioEndpoint::OutputAux((n - 1) as u8)),
+                    (0, n) if version == VERSION && terminal == AudioEndpoint::Input => Some(AudioEndpoint::InputAux((n - 1) as u8)),
                     (0, _) => None,
                     (id, 0) => Some(AudioEndpoint::Member(id)),
                     (id, n) => Some(AudioEndpoint::MemberAux(id, (n - 1) as u8)),
@@ -419,22 +442,30 @@ pub(crate) fn decode_routed(b: &[u8]) -> Option<(Vec<Member>, Wiring)> {
                 wiring.note_routes.push(NoteRoute { from: word(&mut at)?, to: word(&mut at)? });
             }
         }
-        if version == VERSION {
-            let count = usize::try_from(word(&mut at)?).ok()?;
-            if !(1..=os_engine::MAX_HOSTED_AUX_INPUTS).contains(&count) || b.len().checked_sub(at)? != count * 8 {
+        let assignments = |at: &mut usize, limit: usize| -> Option<BTreeMap<u8, u32>> {
+            let count = usize::try_from(word(at)?).ok()?;
+            if count > limit || b.len().checked_sub(*at)? < count * 8 {
                 return None;
             }
+            let mut choices = BTreeMap::new();
             for _ in 0..count {
-                let bus = u8::try_from(word(&mut at)?).ok()?;
-                let track = word(&mut at)?;
-                if usize::from(bus) >= os_engine::MAX_HOSTED_AUX_INPUTS || track == 0
-                    || wiring.channel_outputs.insert(bus, track).is_some()
-                {
+                let bus = u8::try_from(word(at)?).ok()?;
+                let track = word(at)?;
+                if usize::from(bus) >= limit || track == 0 || choices.insert(bus, track).is_some() {
                     return None;
                 }
             }
+            Some(choices)
+        };
+        if version >= CHANNEL_OUTPUTS {
+            wiring.channel_outputs = assignments(&mut at, os_engine::MAX_HOSTED_AUX_INPUTS)?;
         }
-        if (version == AUX_AUDIO && !wiring.uses_auxiliary_audio()) || (version == AUX_OUTPUTS && wiring.output_buses() == 0) {
+        if version == VERSION {
+            wiring.slot_inputs = assignments(&mut at, os_engine::MAX_HOSTED_AUX_INPUTS + 1)?;
+        }
+        if (version == AUX_AUDIO && !wiring.uses_auxiliary_audio()) || (version == AUX_OUTPUTS && wiring.output_buses() == 0)
+            || (version == CHANNEL_OUTPUTS && wiring.channel_outputs.is_empty()) || (version == VERSION && !wiring.uses_input_ports())
+        {
             return None;
         }
         validate_wiring(&v, &wiring).ok()?;
@@ -489,10 +520,24 @@ mod routing_tests {
         assert_eq!(back.output_buses(), 5);
         wiring.channel_outputs.insert(4, 501);
         let assigned = encode_with_wiring(&members, &wiring);
-        assert_eq!(version(&assigned), Some(VERSION));
+        assert_eq!(version(&assigned), Some(CHANNEL_OUTPUTS));
         let (decoded, back) = decode_routed(&assigned).unwrap();
         assert_eq!(back.channel_outputs, wiring.channel_outputs);
         assert_eq!(encode_with_wiring(&decoded, &back), assigned);
+        wiring.audio.as_mut().unwrap().push(AudioRoute {
+            from: AudioEndpoint::InputAux(3), to: AudioEndpoint::MemberAux(3, 0), gain: 1.0,
+        });
+        wiring.slot_inputs.insert(4, 502);
+        let inputs = encode_with_wiring(&members, &wiring);
+        assert_eq!(version(&inputs), Some(VERSION));
+        let (decoded, back) = decode_routed(&inputs).unwrap();
+        assert_eq!(back.slot_inputs, wiring.slot_inputs);
+        assert_eq!(back.channel_outputs, wiring.channel_outputs);
+        assert_eq!(back.audio, wiring.audio);
+        assert_eq!(encode_with_wiring(&decoded, &back), inputs);
+        wiring.slot_inputs.clear();
+        wiring.audio.as_mut().unwrap().pop();
+        assert_eq!(encode_with_wiring(&members, &wiring), assigned);
         wiring.channel_outputs.clear();
         assert_eq!(encode_with_wiring(&members, &wiring), exposed);
         wiring.audio.as_mut().unwrap().pop();
@@ -582,6 +627,15 @@ pub struct Live {
 impl Live {
     pub(crate) fn output_names(&self) -> Vec<String> {
         (1..=self.wiring.output_buses()).map(|n| format!("Auxiliary {n}")).collect()
+    }
+
+    pub(crate) fn input_names(&self) -> Vec<Option<String>> {
+        let mut names = Vec::new();
+        for bus in self.wiring.connected_inputs().map(usize::from) {
+            names.resize_with(names.len().max(bus + 1), || None);
+            names[bus] = Some(format!("Auxiliary {}", bus + 1));
+        }
+        names
     }
 }
 
@@ -712,6 +766,7 @@ pub enum CAct {
     AudioSource(AudioEndpoint),
     AudioDestination(AudioEndpoint),
     AuxiliaryAudioPorts(u32, bool),
+    ContainerAudioInputs,
     ContainerAudioOutputs,
     ChannelOutputTracks,
     RestoreSerial,

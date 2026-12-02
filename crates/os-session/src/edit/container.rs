@@ -132,6 +132,40 @@ pub fn set_channel_output(
     Ok(())
 }
 
+pub(crate) fn set_mixer_input(project: &mut Project, track: u16, slot: u8, bus: usize, port: usize) -> Option<()> {
+    if slot == CHANNEL || bus > os_engine::MAX_HOSTED_AUX_INPUTS {
+        return None;
+    }
+    let bus = bus as u8;
+    let (members, mut wiring) = decode_routed(state_in(project, track, slot)?)?;
+    let before = wiring.slot_inputs.get(&bus).copied();
+    let selected = if let Some(port) = port.checked_sub(1) {
+        if bus > 1 && !wiring.connected_inputs().any(|n| n + 1 == bus) {
+            return None;
+        }
+        let from = *super::mixer::inputs_in(project, track).get(port)?;
+        if !crate::effect_ports::valid_output(project, from, track) {
+            return None;
+        }
+        let id = project.mixer.iter().find(|m| m.index == from)?.id.0;
+        if id == 0 {
+            return None;
+        }
+        Some(id)
+    } else {
+        None
+    };
+    if selected != before {
+        if let Some(id) = selected {
+            wiring.slot_inputs.insert(bus, id);
+        } else {
+            wiring.slot_inputs.remove(&bus);
+        }
+        *state_in_mut(project, track, slot)? = encode_with_wiring(&members, &wiring);
+    }
+    Some(())
+}
+
 /// Instrument IDs receiving the channel's notes, or none for the default fan-out.
 pub fn note_inputs(s: &crate::session::Session, row: u16) -> Option<Vec<u32>> {
     let bytes = state_in(&s.project, row, CHANNEL)?;

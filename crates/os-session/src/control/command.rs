@@ -31,6 +31,7 @@ impl From<ContainerAudioRouteIn> for crate::container::AudioRoute {
     fn from(route: ContainerAudioRouteIn) -> Self {
         use crate::container::AudioEndpoint;
         let port = |id, bus, boundary| match (id, bus) {
+            (0, Some(bus)) if boundary == AudioEndpoint::Input => AudioEndpoint::InputAux(bus),
             (0, Some(bus)) if boundary == AudioEndpoint::Output => AudioEndpoint::OutputAux(bus),
             (id, Some(bus)) => AudioEndpoint::MemberAux(id, bus),
             (0, None) => boundary,
@@ -47,7 +48,8 @@ impl From<ContainerAudioRouteIn> for crate::container::AudioRoute {
 impl From<crate::container::AudioRoute> for ContainerAudioRouteIn {
     fn from(route: crate::container::AudioRoute) -> Self {
         let bus = |endpoint| match endpoint {
-            crate::container::AudioEndpoint::MemberAux(_, bus) | crate::container::AudioEndpoint::OutputAux(bus) => Some(bus),
+            crate::container::AudioEndpoint::MemberAux(_, bus) | crate::container::AudioEndpoint::InputAux(bus)
+                | crate::container::AudioEndpoint::OutputAux(bus) => Some(bus),
             _ => None,
         };
         Self {
@@ -2946,7 +2948,7 @@ impl Command {
             Command::SetSlotMainInput { track, slot, port } => {
                 let t = track_number(&s.project, track)?;
                 if !crate::project_plugins::set_slot_main_input(s.project.get_mut(), &s.plugins, t, slot, port as usize) {
-                    return Err("This effect does not use the wrapper's main input".into());
+                    return Err("This effect cannot use that main input".into());
                 }
                 none
             }

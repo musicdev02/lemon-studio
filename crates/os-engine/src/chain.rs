@@ -540,6 +540,10 @@ impl HostedEffect for Chain {
         self.run(rate, left, right, &[Some(key)], &mut []);
     }
 
+    fn key_from_main_fx(&self) -> bool {
+        self.graph.as_ref().is_none_or(|graph| !graph.has_explicit_key())
+    }
+
     fn extra_outputs_fx(&self) -> usize {
         self.output_buses()
     }

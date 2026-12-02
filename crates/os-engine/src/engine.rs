@@ -5643,14 +5643,19 @@ fn run_slot(
             r.extend(src.chunks_exact(2).map(|f| f[1]));
             h.transport_fx(song);
             // The key's two sides go behind the input's in `l` and `r`.
+            let uses_key = key.is_some() || h.key_from_main_fx();
             match key {
                 Some(k) => {
                     l.extend(k.chunks_exact(2).map(|f| f[0]));
                     r.extend(k.chunks_exact(2).map(|f| f[1]));
                 }
-                None => {
+                None if uses_key => {
                     l.extend_from_within(..n);
                     r.extend_from_within(..n);
+                }
+                None => {
+                    l.resize(2 * n, 0.0);
+                    r.resize(2 * n, 0.0);
                 }
             }
             let available = if on && !fx.aux_outputs.is_empty() { h.extra_outputs_fx() } else { 0 };
@@ -5661,16 +5666,20 @@ fn run_slot(
             l.resize((2 + count * 2) * n, 0.0);
             let ((il, rest), (ir, kr)) = (l.split_at_mut(n), r.split_at_mut(n));
             let (kl, aux) = rest.split_at_mut(n);
+            let key = uses_key.then_some((&kl[..], &kr[..]));
             let processed = if fx.aux_inputs.is_empty() {
                 if outputs.is_empty() {
-                    h.process_fx_keyed(rate, il, ir, (kl, kr));
+                    match key {
+                        Some(key) => h.process_fx_keyed(rate, il, ir, key),
+                        None => h.process_fx(rate, il, ir),
+                    }
                     true
                 } else {
-                    h.process_fx_extra(rate, il, ir, Some((kl, kr)), aux)
+                    h.process_fx_extra(rate, il, ir, key, aux)
                 }
             } else {
                 let mut inputs = [None; MAX_HOSTED_AUX_INPUTS];
-                inputs[0] = Some((&kl[..], &kr[..]));
+                inputs[0] = key;
                 let mut end = 1;
                 for route in &fx.aux_inputs {
                     if route.audio.len() == 2 * n {

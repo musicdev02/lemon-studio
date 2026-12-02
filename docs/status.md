@@ -247,6 +247,8 @@ limits. Disabled controls show their availability in the hint panel. [Project ro
   change has an Undo step. In a mixer Container, the **Aux out** button beside the graph's Output exposes an
   independent stereo pair. Choose its destination from the mixer's slot menu. In an instrument Container,
   **Mixer outputs** assigns each exposed pair to a track and remembers it when the track moves.
+- In a mixer Container, **Aux in** beside the graph's Input lets you connect external stereo pairs separately.
+  Choose each input's sending Mixer track in the slot menu. An unconnected explicit auxiliary input is silent.
 - In a Container's **Macros** panel, one named knob can control several member parameters. Choose **Connect to**
   and pick each destination. Edit the percentages at the two ends of the knob's travel to narrow or reverse the
   range. Macros can drive member wet and dry levels, record pattern events, or follow automation clips. Native

@@ -238,6 +238,10 @@ impl Graph {
         self.input_buses[self.output].len()
     }
 
+    pub(super) fn has_explicit_key(&self) -> bool {
+        self.explicit_key
+    }
+
     pub(super) fn adopt_buffers(&mut self, old: &mut Graph) {
         // Nodes still refer to the same members. Keep the delay history of cables that stayed connected.
         if self.ids != old.ids {

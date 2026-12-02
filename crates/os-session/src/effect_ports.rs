@@ -40,6 +40,30 @@ pub fn slot_input_ports(project: &Project, track: usize, slot: usize) -> (usize,
         }).count();
         return (0, Limiter::sidechain_input(&s.state).min(inputs), Vec::new());
     }
+    if s.name == crate::container::CONTAINER
+        && crate::container::version(&s.state) == Some(crate::container::VERSION)
+        && let Ok(track) = u16::try_from(track)
+        && let Some((_, wiring)) = crate::container::decode_routed(&s.state)
+        && !wiring.slot_inputs.is_empty()
+    {
+        let inputs = crate::edit::mixer::inputs_in(project, track);
+        let port = |bus| {
+            let id = *wiring.slot_inputs.get(&bus)?;
+            let from = project.mixer.iter().find(|m| m.id.0 == id)?.index;
+            if !valid_output(project, from, track) {
+                return None;
+            }
+            inputs.binary_search(&from).ok().map(|i| i + 1)
+        };
+        let mut aux = Vec::new();
+        for bus in wiring.connected_inputs().filter(|&n| n > 0) {
+            if let Some(port) = port(bus + 1) {
+                aux.resize(aux.len().max(usize::from(bus)), 0);
+                aux[usize::from(bus) - 1] = port;
+            }
+        }
+        return (port(0).unwrap_or(0), port(1).unwrap_or(0), aux);
+    }
     if s.name != WRAPPER {
         return (0, 0, Vec::new());
     }
@@ -74,7 +98,7 @@ pub fn attach_outputs(e: &mut os_engine::Engine, project: &Project) {
     for (c, ch) in project.channels.iter().enumerate() {
         if crate::container::is_container_channel(ch) {
             let state = ch.plugin_state.as_deref().unwrap_or_default();
-            if crate::container::version(state) == Some(crate::container::VERSION)
+            if crate::container::version(state).is_some_and(|v| v >= crate::container::CHANNEL_OUTPUTS)
                 && let Some((_, wiring)) = crate::container::decode_routed(state)
             {
                 let mut tracks = vec![None; wiring.output_buses()];

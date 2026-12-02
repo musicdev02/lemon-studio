@@ -1536,9 +1536,12 @@ fn sidechain_items(s: &State, slot: u8) -> Vec<PItem> {
 
 fn slot_input_items(s: &State, slot: u8, bus: usize, default: &'static str, command: impl Fn(usize) -> MCmd) -> Vec<PItem> {
     let t = s.selected_mixer;
-    let now = track(&s.session, t).and_then(|m| m.slots.get(usize::from(slot))?.as_ref()).filter(|p| p.name == os_flp::wrapper::WRAPPER).map_or(0, |p| {
-        os_flp::wrapper::input_ports(&p.state).get(bus).map_or(0, |&p| p.max(0) as usize)
-    });
+    let (main, key, aux) = crate::effect_ports::slot_input_ports(&s.session.project, usize::from(t), usize::from(slot));
+    let now = match bus {
+        0 => main,
+        1 => key,
+        _ => aux.get(bus - 2).copied().unwrap_or(0),
+    };
     let mut items = vec![PItem::new(default, Cmd::Mixer(command(0))).mark(Mark::Radio(now == 0))];
     for (i, n) in inputs(&s.session, t).into_iter().enumerate() {
         if bus >= 2 && !crate::effect_ports::valid_output(&s.session.project, n, t) {
