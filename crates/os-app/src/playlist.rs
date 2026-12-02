@@ -5390,6 +5390,11 @@ fn merge_clips(app: &mut App) -> String {
             && p[0].gain() == p[1].gain() && p[0].stored_fade_out().is_none() && p[1].stored_fade_in().is_none()
             && (window(&s.session, &p[0]).1 - window(&s.session, &p[1]).0).abs() < 0.001
     });
+    // A merged clip can follow only one take choice. Otherwise a later lane switch could mute
+    // an independent slice or bring the wrong recording back into the mix.
+    if contiguous && parts.iter().any(|clip| clip.recording != first.recording) {
+        return "Merge: keep different recording takes and independent clips separate".into();
+    }
     let kind = source_kind(&s.session, first.source);
     if !contiguous && kind == PickKind::Audio && parts.iter().all(|c| source_kind(&s.session, c.source) == kind) {
         let range = app.state.playlist.range.take();
@@ -6676,6 +6681,92 @@ mod tests {
         }
         assert!(reopened.state.session.loading.is_none());
         assert_eq!(play(&reopened), promoted);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn merge_keeps_an_independent_slice_outside_the_recording_take() {
+        const RATE: u32 = 48_000;
+        let dir = std::env::temp_dir().join(format!("lemon-merge-independent-take-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = app();
+        app.state.set_tempo(120.0);
+        app.state.playlist_bar_w = 384.0;
+        app.state.session.project.get_mut().ppq = 96;
+        app.state.session.project.get_mut().auto_crossfades = Some(false);
+        let mut sources = Vec::new();
+        for (row, length, pcm) in [(0, 192, 0.2), (1, 96, 0.6)] {
+            let path = dir.join(format!("Take {row}.wav"));
+            os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&path).unwrap(), RATE, &vec![pcm; 2 * length as usize * 250]).unwrap();
+            let i = add_audio_clip(&mut app.state, path.to_str().unwrap(), row, 0).unwrap();
+            assert!(preserve_timeline_length(&mut app.state.session, i, length));
+            let clip = &mut arr_mut(&mut app.state.session).clips[i];
+            clip.recording = Some(os_model::RecordingTake { group: 1, lane: u32::from(row) + 1 });
+            clip.muted = row == 1;
+            sources.push(clip.source);
+        }
+        crate::control_ui::settle_ids(&mut app.state);
+        app.state.playlist.snap = EditorSnap::Grid(Snap::Beat);
+        app.state.playlist.sel = vec![0];
+        assert_eq!(run(&mut app, Cmd::ChopClips(Some(0))).as_deref(), Some("Chopped at 1 grid lines"));
+        let find = |app: &App, tick, source| clips(&app.state.session).iter()
+            .position(|clip| clip.source == source && clip.position == tick).unwrap();
+        let original_right = find(&app, 96, sources[0]);
+        app.state.playlist.sel = vec![original_right];
+        app.state.playlist.range = Some((96, 192));
+        run(&mut app, Cmd::Duplicate);
+        app.state.playlist.range = None;
+        run(&mut app, Cmd::ClipDelete(original_right));
+        let copy = find(&app, 192, sources[0]);
+        assert!(clips(&app.state.session)[copy].recording.is_none(), "the copied single lane is independent");
+
+        let grid = Rect::new(150.0, 100.0, 850.0, 360.0);
+        let geom = PGeom::new(&app.state, grid);
+        let body = geom.clip_rect(&clips(&app.state.session)[copy]);
+        app.alt = true;
+        app.mouse = (body.x + body.w * 0.5, body.y + body.h * 0.68);
+        press_grid(&mut app, grid, false);
+        let Drag::Pl(drag @ PlDrag::Move { .. }) = app.drag.take().unwrap() else { panic!("move independent clip") };
+        app.mouse.0 -= geom.x_of(96.0) - geom.x_of(0.0);
+        drag_move(&mut app, drag.clone(), grid);
+        drag_end(&mut app, drag, grid);
+        app.alt = false;
+        let copy = find(&app, 96, sources[0]);
+        let take = find(&app, 0, sources[0]);
+        let before = clips(&app.state.session).to_vec();
+        assert_eq!(before[take].window.unwrap().1, before[copy].window.unwrap().0);
+        let play = |app: &App| {
+            let mut engine = os_engine::Engine::new(&crate::rack::play_project(&app.state),
+                &mut os_engine::SampleLibrary::default(), RATE, os_engine::PlayMode::Song);
+            engine.set_span(0, 192);
+            engine.render_all(512)
+        };
+        let baseline = play(&app);
+        let steps = app.state.session.history.done();
+        app.state.playlist.sel = vec![take, copy];
+        let merge = run(&mut app, Cmd::MergeClips);
+        let lane = os_model::RecordingTake { group: 1, lane: 2 };
+        assert_eq!(run(&mut app, Cmd::ClipRecordingTake(lane)).as_deref(), Some("Active recording take 2"));
+        let alternate = play(&app);
+        assert!((alternate[24_000] - 0.6).abs() < 1e-5);
+        assert!((alternate[72_000] - 0.2).abs() < 1e-5, "the independent slice changed to {} after choosing a take", alternate[72_000]);
+        assert!(merge.unwrap().contains("different recording takes"));
+        assert_eq!(app.state.session.history.done(), steps + 1, "only the take choice edited the project");
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Choose recording take"));
+        assert_eq!(clips(&app.state.session), before);
+        assert_eq!(play(&app), baseline);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some("Choose recording take"));
+        let project = dir.join("Independent clip.lemon");
+        crate::project_io::save(&mut app.state.session, &project).0.unwrap();
+        let mut reopened = self::app();
+        crate::project_io::open_headless(&mut reopened.state.session, &project).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while reopened.state.session.loading.is_some() && std::time::Instant::now() < deadline {
+            crate::project_io::host_tick(&mut reopened.state.session);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(reopened.state.session.loading.is_none());
+        assert_eq!(play(&reopened), alternate);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
