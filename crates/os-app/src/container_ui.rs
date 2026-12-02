@@ -2247,6 +2247,7 @@ mod tests {
         for (param, value) in [(COMP_THRES, 170), (COMP_RATIO, 1000), (COMP_REL, 2500), (LIM_ATT, 0)] {
             lemon_limiter::params::set_field(&mut state, param + 1, value);
         }
+        state[lemon_limiter::params::SIDECHAIN_BYTE] = 1;
         let patch = patcher_state_with_key(
             &[("Fruity Limiter", "Keyed limiter", &state)],
             &[(1003, 1000, 0.125), (1012, 1000, 1.0), (1001, 1004, 1.0)],
@@ -2292,6 +2293,7 @@ mod tests {
         assert!(edit_audio_route(&mut a.state, owner, Input, port, None).is_none());
         tick(&mut a);
         let unkeyed = rms(&a);
+        eprintln!("Imported Patcher Limiter RMS with and without key audio {ducked}, {unkeyed}");
         assert!(ducked > 1e-4 && unkeyed > 2.0 * ducked, "ducked {ducked}, unkeyed {unkeyed}");
         assert_eq!(crate::history_ui::undo(&mut a.state).as_deref(), Some("Container audio routing"));
         tick(&mut a);
