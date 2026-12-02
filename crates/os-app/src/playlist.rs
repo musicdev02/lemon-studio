@@ -5319,9 +5319,11 @@ fn master_input(p: &mut os_model::Project) {
 
 fn consolidate_track(s: &State, a: u32, b: u32) -> Option<u16> {
     let start = track_after_used(s);
+    let rows = Rows::new(s);
     (start..TRACKS).chain(0..start).find(|&t| {
         track_on(&s.session, t)
-            && track_info(&s.session, t).is_none_or(|track| track.clip_lock.is_none() && track.link.is_none())
+            && !rows.strip(t)
+            && track_info(&s.session, t).is_none_or(|track| !track.locked && track.clip_lock.is_none() && track.link.is_none())
             && !clips(&s.session).iter().any(|c| c.track == t && c.position < b && c.end() > a)
     })
 }
@@ -6200,6 +6202,7 @@ mod tests {
         a.tracks[1].enabled = false;
         a.tracks[3].clip_lock = Some(ClipSource::Pattern(1));
         a.tracks[4].enabled = false;
+        a.tracks[5].locked = true;
         s.playlist.range = Some((60, 70));
 
         assert_eq!(consolidate(&mut app), "Consolidating...");
@@ -6212,7 +6215,7 @@ mod tests {
         let clips = clips(&app.state.session);
         assert!(clips[0].muted);
         assert!(!clips[1].muted && !clips[2].muted);
-        assert_eq!((clips[3].position, clips[3].length, clips[3].track), (20, 96, 5));
+        assert_eq!((clips[3].position, clips[3].length, clips[3].track), (20, 96, 6));
         let _ = std::fs::remove_dir_all(root);
     }
 
