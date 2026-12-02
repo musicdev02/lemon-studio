@@ -54,8 +54,10 @@ limits. Disabled controls show their availability in the hint panel. [Project ro
 - **Loop Starter** builds an arrangement from local files. Audition tagged loops using their embedded source
   bounds, pick a tempo or target note, and lock chosen sources before shuffling alternatives from their folders.
   Send fitted loops to separate or grouped Playlist tracks and build editable step patterns from one-shots.
-- **Create instrument** captures a rack instrument to a stereo SoundFont across a chosen note range and opens the
-  bank in a new Lemon SoundFont Player channel. The rack insertion is one Undo step.
+- **Create instrument** captures a rack instrument to a stereo SoundFont across chosen note and velocity ranges.
+  **Create instrument from samples** maps local samples to root notes, key ranges and velocity zones. Audition a
+  key and velocity before publishing the bank. Both workflows open the bank in a new Lemon SoundFont Player channel
+  in one Undo step.
 - Select unused channels and Purge unused audio clips (TOOLS menu and the rack's menu; purge asks first)
 - Deleting channels or a pattern asks first, unless the box's Remember my choice was ticked or the question
   is turned off in General settings ▸ Hints and warnings ▸ Manage messages
@@ -256,6 +258,9 @@ limits. Disabled controls show their availability in the hint panel. [Project ro
   compensation. Native projects keep the assignments.
 - A plugin that crashes is stopped (its slot passes the sound through) instead of closing Lemon Studio. On macOS
   and Linux this is new, and on macOS a crash in a plugin's editor still closes Lemon Studio
+- The optional **Isolate installed CLAP parameter editors** and **Isolate installed VST3 parameter editors** settings
+  run eligible editor windows in a separate process. On Linux, exposed parameter edits reach the playing plugin
+  with Undo. If the editor exits, the last applied values remain and the slot can open a new editor.
 - 32-bit VST2 plugins on Windows, through a bridge: each runs in a 32-bit helper process of its own (carried inside
   the program), with its editor, state, MIDI and automation; one that crashes goes silent and the app carries on
 - Not yet: 32-bit VST3 and CLAP plugins, and Intel-only plugins on Apple silicon (they need a bridge)
@@ -455,8 +460,9 @@ and Touch controller. Kept with the program's settings, not the project. Which w
   with the knob's value there (one undo step). Mixer and toolbar knobs have a shorter menu without them
 - Edit clip destinations in the clip's panel. Start with a control's menu or create a free clip from ADD and assign
   one or more targets. Internal controller links to Peak and Formula outputs can be edited and persist in native saves.
-- **Control Surface** hosts up to eight named faders, knobs and latching or momentary switches with stable controller routes.
-  Add, reorder or remove controls from the editor. Undo restores control state and removed links.
+- **Control Surface** hosts up to 32 named faders, knobs and latching or momentary switches with stable controller routes.
+  Save and apply reusable layout presets from the editor or mixer slot. A preset keeps the output IDs of unique
+  controls with matching names and types. Undo restores the previous controls and their routes together.
 - Single-control **MIDI Learn** pins a device input to a control in the project. **Override global mapping** stores
   a focus-following mapping in application settings. Matching project links take precedence.
 - The event editor can detach, save and load events, change its target, edit time markers, trim, center and smooth
@@ -487,7 +493,8 @@ and Touch controller. Kept with the program's settings, not the project. Which w
   FLP containers report a load error and leave the active project open.
 - Portable ZIP projects package channel samples and Trio custom shapes. Standard builds also package loops from
   recognized Fruity Slicer states, FPC pad layers and SoundFont player fonts. Archive references point to the
-  extracted copies. Same-name files stay distinct and export lists missing recognized sources.
+  extracted copies. Same-name files stay distinct and export lists missing recognized sources. Extraction publishes
+  the project after its media and can resume from verified files after a failed attempt.
 - Opaque plugin media references stay in their plugin state. A failed save keeps the open project and existing files
   available for retry.
 - An opened project's samples load behind a progress panel, one file at a time or on up to 4 threads
