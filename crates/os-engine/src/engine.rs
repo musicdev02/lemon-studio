@@ -838,6 +838,32 @@ struct AutoClip {
     env: os_model::clip_lfo::EnvWalk,
 }
 
+impl AutoClip {
+    /// The value handed on for tick `now`: one tick ahead on the clipped curve, with the range and LFO applied.
+    fn value_for_tick(&mut self, points: &[os_model::AutoPoint], now: u64, ppq: u16) -> Option<i64> {
+        let steps = now + 1 - self.start;
+        let (mut walk, mut taken) = match self.walk {
+            Some(w) if w.1 <= steps => w,
+            _ => {
+                let mut w = os_model::curve::Walk::new(points)?;
+                if self.from_beat > 0.0 {
+                    w.step(points, self.from_beat);
+                }
+                (w, 0)
+            }
+        };
+        let step = os_model::curve::tick_step(ppq);
+        while taken < steps {
+            walk.step(points, step);
+            taken += 1;
+        }
+        self.walk = Some((walk, taken));
+        // The LFO's phase starts with the clip, and its envelope is walked from the clip's start.
+        let env = self.out.envelope(&mut self.env, steps, ppq);
+        Some(os_model::clip_lfo::handed_on(self.out.out(walk.value(points), steps, env)))
+    }
+}
+
 struct MixTrack {
     /// Fader (0..16000, 12800 = unity), pan (-6400..6400) and stereo separation (-64..64, positive merges) as stored;
     /// automation rewrites them, then the matrix (spec: audio/mixer.md).
@@ -1237,6 +1263,8 @@ pub struct Engine {
     /// A render that follows the markers (`follow_markers`): the spans of ticks it plays, in order (empty: the song
     /// from where it starts).
     spans: Vec<(u64, u64)>,
+    /// Project tempo at song start, available for seek replay when tempo follows the scheduled data alone.
+    tempo_start: Option<f64>,
     tempo: f64,
     ppq: u16,
     /// Steps per beat (event 18): the tempo counts beats of this many sixteenths, so the ticks run at `tempo × steps /
@@ -1841,6 +1869,7 @@ impl Engine {
             fade_out: 0,
             fade_in: 0,
             fade_len: 0,
+            tempo_start: (!project.controller_links.iter().any(|link| os_model::target::decode(link.target()) == Target::Tempo)).then_some(tempo),
             tempo,
             ppq,
             steps: project.bar().1,
@@ -2526,16 +2555,22 @@ impl Engine {
     /// from where their sample has got to. Notes before it are not triggered, except, with "Play truncated notes on
     /// transport" on (`set_truncated_on_transport`), those still going at it: they start afresh on it.
     pub fn seek_tick(&mut self, tick: u64) {
-        self.clock = Clock::at_tick(self.rate, self.ppq, self.tick_tempo(), tick);
+        let start_tempo = self.tempo_start.filter(|_| self.nudged == 0 && !self.halved);
+        if start_tempo.is_none() {
+            self.clock = Clock::at_tick(self.rate, self.ppq, self.tick_tempo(), tick);
+        }
         self.tick = tick;
         self.landed = true;
         self.pause_at = None;
-        self.frame = self.clock.next_start();
         self.next_trigger = self.triggers.partition_point(|t| t.tick < tick);
         for t in &mut self.tracks {
             t.restore(true);
         }
         self.sync_controls(tick);
+        if let Some(tempo) = start_tempo {
+            self.seek_tempo_clock(tick, tempo);
+        }
+        self.frame = self.clock.next_start();
         self.late = self.clips_under_way(tick);
         if self.truncated_on_transport {
             let notes = self.notes_under_way(tick);
@@ -2607,6 +2642,54 @@ impl Engine {
             out.push(Trigger { tick, ..*t });
         }
         out
+    }
+
+    /// Rebuilds the running frame sum from the scheduled tempo events and clips before a seek. Each tick
+    /// uses the preceding tempo, and then its events and active clip set the tempo for the next tick.
+    fn seek_tempo_clock(&mut self, tick: u64, mut tempo: f64) {
+        let rate = self.rate;
+        let ppq = self.ppq;
+        let quarters = |bpm| bpm * f64::from(self.steps) / 4.0;
+        let mut points = self.controls.iter().take_while(|point| point.tick < tick)
+            .filter(|point| point.to == CtlTo::Target(Target::Tempo) && point.value > 0).peekable();
+        let mut clips = self.autos.iter_mut().take_while(|clip| clip.start < tick)
+            .filter(|clip| clip.targets.contains(&Target::Tempo)).peekable();
+        let mut last_level = None;
+
+        self.clock = if points.peek().is_none() && clips.peek().is_none() {
+            Clock::at_tick(rate, ppq, quarters(tempo), tick)
+        } else {
+            let mut clock = Clock::new(rate, ppq, quarters(tempo));
+            let mut active = Vec::new();
+            for now in 0..tick {
+                clock.advance();
+                let previous = tempo;
+                while let Some(point) = points.next_if(|point| point.tick == now) {
+                    tempo = f64::from(point.value) / 1000.0;
+                }
+                while let Some(clip) = clips.next_if(|clip| clip.start == now) {
+                    clip.walk = None;
+                    clip.env = None;
+                    active.push(clip);
+                }
+                active.retain(|clip| now < clip.end);
+                if let Some(level) = active.iter_mut().rev().find_map(|clip| {
+                    clip.value_for_tick(&self.curves[clip.curve].points, now, ppq)
+                }).filter(|&level| last_level != Some(level)) {
+                    last_level = Some(level);
+                    tempo = tempo_from_level(level as f64 / 1_073_741_824.0);
+                }
+                if tempo != previous {
+                    clock.set_tempo(rate, ppq, quarters(tempo));
+                }
+            }
+            clock
+        };
+        self.tempo = tempo;
+        self.auto_last.retain(|&(target, _)| target != Target::Tempo);
+        if let Some(level) = last_level {
+            self.auto_last.push((Target::Tempo, level));
+        }
     }
 
     /// Applies the control points due on the tick starting now, smoothing volume and pan; a mixer track's values ramp
@@ -3004,36 +3087,13 @@ impl Engine {
                 self.auto_value(target, n, len.max(1) as u32);
             }
         }
-        let b = os_model::curve::tick_step(self.ppq);
         let mut values: Vec<(Target, i64)> = Vec::new();
         for a in self.autos.iter_mut().rev() {
             // Where clips on one target overlap, the latest decides that target.
             if now < a.start || now >= a.end || a.targets.iter().all(|t| values.iter().any(|v| v.0 == *t)) {
                 continue;
             }
-            let pts = &self.curves[a.curve].points;
-            // The value for tick `now` is the walk's after `now + 1 - start` tick steps (and the window's step first).
-            let steps = now + 1 - a.start;
-            let (mut walk, mut taken) = match a.walk {
-                Some(w) if w.1 <= steps => w,
-                _ => {
-                    let Some(mut w) = os_model::curve::Walk::new(pts) else { continue };
-                    if a.from_beat > 0.0 {
-                        w.step(pts, a.from_beat);
-                    }
-                    (w, 0)
-                }
-            };
-            while taken < steps {
-                walk.step(pts, b);
-                taken += 1;
-            }
-            a.walk = Some((walk, taken));
-            // The level put into the clip's range and moved by its LFO, whose phase starts with the clip and whose
-            // envelope is walked from the clip's start (spec: audio/automation.md "What a clip hands on", "The LFO's
-            // value").
-            let env = a.out.envelope(&mut a.env, steps, self.ppq);
-            let n = os_model::clip_lfo::handed_on(a.out.out(walk.value(pts), steps, env));
+            let Some(n) = a.value_for_tick(&self.curves[a.curve].points, now, self.ppq) else { continue };
             for &t in &a.targets {
                 if !values.iter().any(|v| v.0 == t) {
                     values.push((t, n));
@@ -3153,7 +3213,7 @@ impl Engine {
             // The tempo for the ticks after this one: BPM = (10000 + Round(single(v) * 512000)) / 1000 (spec:
             // audio/timing.md "Tempo that changes"; this tick's length was settled before).
             Target::Tempo => {
-                let bpm = (10000.0 + (f64::from(v as f32) * 512000.0).round_ties_even()) / 1000.0;
+                let bpm = tempo_from_level(v);
                 if bpm != self.tempo {
                     self.tempo = bpm;
                     self.clock.set_tempo(self.rate, self.ppq, self.clock_tempo());
@@ -5708,6 +5768,10 @@ fn point_level(t: Target, value: i32) -> Option<f64> {
         Target::MainPitch => (v.clamp(-1200.0, 1200.0) + 1200.0) / 2400.0,
         _ => return None,
     })
+}
+
+fn tempo_from_level(level: f64) -> f64 {
+    (10000.0 + (f64::from(level as f32) * 512000.0).round_ties_even()) / 1000.0
 }
 
 fn main_gain(volume: u16) -> f32 {
@@ -9078,6 +9142,35 @@ mod tests {
         let m = e.tracks[1].matrix;
         assert!(m[1][0].abs() < 1e-6 && m[1][1].abs() < 1e-6, "full left: no right output {m:?}");
         let _ = &mut out;
+    }
+
+    #[test]
+    fn tempo_clip_seeks_match_uninterrupted_tick_lengths_and_positions() {
+        use os_model::{target, AutoPoint, Clip, ClipSource};
+        let mut p = song(vec![long_note(0, 384, 0)], vec![Clip::new(0, 384, 0, ClipSource::Pattern(1))]);
+        let tempo = target::TEMPO;
+        p.patterns[0].controls.push(ControlPoint::new(24, (tempo >> 16) as u16, tempo as u16, 110_000));
+        add_auto(&mut p, tempo, vec![AutoPoint::new(0.0, 0.2), AutoPoint::new(2.0, 0.35)], 96, 96);
+        p.arrangements[0].clips[1].window = Some((0.25, 1.25));
+
+        let mut lib = SampleLibrary::new(None);
+        let mut uninterrupted = Engine::new(&p, &mut lib, 8000, PlayMode::Song);
+        let tick = |engine: &mut Engine| {
+            let (audio, _, frame, _, len) = engine.next_tick().unwrap();
+            assert_eq!(audio.len(), len as usize * 2);
+            (frame, len)
+        };
+        let reference: Vec<_> = (0..300).map(|_| tick(&mut uninterrupted)).collect();
+        let mut seeking = Engine::new(&p, &mut lib, 8000, PlayMode::Song);
+        for start in [140, 240, 96, 97, 192, 40, 0] {
+            seeking.seek_tick(start);
+            for at in start..start + 8 {
+                let actual = tick(&mut seeking);
+                let expected = reference[at as usize];
+                assert_eq!(actual.1, expected.1, "frame length after seeking to {start}, tick {at}");
+                assert_eq!(actual.0, expected.0, "frame position after seeking to {start}, tick {at}");
+            }
+        }
     }
 
     /// Adds an automation clip channel (the next rack row) driving `target` along `points`, and its clip at `start` for
