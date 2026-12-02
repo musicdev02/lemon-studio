@@ -8,22 +8,39 @@ use std::{fs::File, io::Read, path::Path, sync::Arc};
 
 use lemon_soundfont::sf2::{Font, Modulator, SampleHeader, g};
 
-use super::{EmbeddedSource, Mapping, ZoneTone, MAX_BANK_BYTES, MAX_MAPPED_FRAMES, MAX_MAPPED_ZONES};
+use super::{EmbeddedSource, Mapping, Signals, ZoneTone, MAX_BANK_BYTES, MAX_MAPPED_FRAMES, MAX_MAPPED_ZONES};
 
 /// Read only banks whose pitch, velocity, tone, loops, and stereo audio can be preserved on export.
 pub fn read_map(path: &Path) -> Result<Vec<Mapping>, String> {
+    read_map_in(path, &Signals::default())
+}
+
+pub(super) fn read_map_in(path: &Path, signals: &Signals) -> Result<Vec<Mapping>, String> {
+    signals.check()?;
+    let io_error = |error| format!("Could not read {}: {error}", path.display());
+    let mut source = File::open(path).map_err(io_error)?.take(MAX_BANK_BYTES as u64 + 1);
     let mut bytes = Vec::new();
-    File::open(path).and_then(|file| file.take(MAX_BANK_BYTES as u64 + 1).read_to_end(&mut bytes))
-        .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+    let mut block = [0; 64 * 1024];
+    loop {
+        signals.check()?;
+        let count = source.read(&mut block).map_err(io_error)?;
+        if count == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&block[..count]);
+    }
     if bytes.len() > MAX_BANK_BYTES {
         return Err("This SoundFont exceeds the instrument editor's audio budget".into());
     }
     let font = Font::parse(&bytes)?;
     drop(bytes);
-    compatible_map(path, &font).ok_or_else(|| "Choose a SoundFont made with Lemon Studio's instrument authoring tools".into())
+    signals.check()?;
+    let mappings = compatible_map(path, &font, signals);
+    signals.check()?;
+    mappings.ok_or_else(|| "Choose a SoundFont made with Lemon Studio's instrument authoring tools".into())
 }
 
-fn compatible_map(path: &Path, font: &Font) -> Option<Vec<Mapping>> {
+fn compatible_map(path: &Path, font: &Font, signals: &Signals) -> Option<Vec<Mapping>> {
     if font.round_robin.is_none() {
         let [preset] = font.presets.as_slice() else { return None };
         let [preset_zone] = preset.zones.as_slice() else { return None };
@@ -53,6 +70,7 @@ fn compatible_map(path: &Path, font: &Font) -> Option<Vec<Mapping>> {
     let mut offset = 0usize;
     let mut frames = 0usize;
     for (i, (pair, samples)) in instrument.zones.chunks_exact(2).zip(font.samples.chunks_exact(2)).enumerate() {
+        signals.check().ok()?;
         let [left, right] = samples else { return None };
         let root = left.root;
         let rate = left.rate;

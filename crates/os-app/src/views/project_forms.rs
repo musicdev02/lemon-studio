@@ -28,6 +28,8 @@ pub fn paint(ui: &mut Ui, s: &State, m: &Modal, f: &Form) {
         #[cfg(feature = "stock-soundfont")]
         Form::SampleMap(draft) => sample_map(ui, s, m, draft),
         #[cfg(feature = "stock-soundfont")]
+        Form::SampleMapLoading => sample_map_loading(ui, s, m),
+        #[cfg(feature = "stock-soundfont")]
         Form::CaptureProgress { done, total } => capture_progress(ui, s, m, *done, *total),
     }
 }
@@ -58,7 +60,7 @@ fn sample_map(ui: &mut Ui, s: &State, m: &Modal, draft: &crate::sample_map_ui::D
     for (i, (text, h, enabled)) in [
         ("Add audio…", FHit::Folder, true),
         ("Remove", FHit::Check(0), !draft.zones.is_empty()),
-        (if draft.auditioning.is_some() { "Stop" } else { "Preview" }, FHit::Auto, !draft.zones.is_empty()),
+        (if draft.preparing_preview || draft.auditioning.is_some() { "Stop" } else { "Preview" }, FHit::Auto, !draft.zones.is_empty()),
         ("Previous zone", FHit::Tile(draft.selected.saturating_sub(1) as u8), draft.selected > 0),
         ("Next zone", FHit::Tile(draft.selected.saturating_add(1) as u8), draft.selected + 1 < draft.zones.len()),
     ].into_iter().enumerate() {
@@ -98,12 +100,24 @@ fn sample_map(ui: &mut Ui, s: &State, m: &Modal, draft: &crate::sample_map_ui::D
         if !enabled { ui.veil(rect, ui.t.sunken); }
     }
     label(ui, list.x + 192.0, r.y + 367.0, "Groups play in list order. 0 layers normally.", !draft.zones.is_empty());
-    if let Some(status) = &draft.status {
+    if let Some(status) = draft.preparing_preview.then_some("Preparing preview…").or(draft.status.as_deref()) {
         ui.c.push_clip(Rect::new(list.x, r.y + 393.0, list.w, 22.0));
         label(ui, list.x, r.y + 395.0, status, true);
         ui.c.pop_clip();
     }
     buttons(ui, r, "Choose file…", "Choose a destination for the mapped SoundFont");
+}
+
+#[cfg(feature = "stock-soundfont")]
+fn sample_map_loading(ui: &mut Ui, s: &State, m: &Modal) {
+    let r = place(s, m, 344.0, 111.0);
+    frame(ui, r, crate::sample_map_ui::LOAD_TITLE);
+    label(ui, r.x + 16.0, r.y + 39.0, "Reading sample zones…", true);
+    let cancel = Rect::new(r.right() - BTN_W - 12.0, r.bottom() - BTN_H - 12.0, BTN_W, BTN_H);
+    let action = Action::Dlg(DHit::Cancel);
+    let down = ui.down(cancel, &action);
+    let hovered = ui.hit(cancel, action, "Cancel opening the bank (Esc)");
+    button(ui, cancel, "Cancel", false, hovered, down, false);
 }
 
 /// A label at (x, y).

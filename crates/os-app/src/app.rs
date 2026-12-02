@@ -1428,6 +1428,8 @@ pub struct App {
     pub theme: Theme,
     #[cfg(feature = "stock-soundfont")]
     pub(crate) instrument_capture: Option<crate::instrument_capture_ui::Pending>,
+    #[cfg(feature = "stock-soundfont")]
+    pub(crate) sample_map_work: Option<crate::sample_map_ui::Pending>,
     /// The dropout log's watch (`crate::dropout_log`), and whether the transport played at the last tick: a start is
     /// logged.
     #[cfg(target_os = "linux")]
@@ -1628,6 +1630,8 @@ impl App {
         let mut app = App {
             #[cfg(feature = "stock-soundfont")]
             instrument_capture: None,
+            #[cfg(feature = "stock-soundfont")]
+            sample_map_work: None,
             #[cfg(target_os = "linux")]
             audio_watch: Default::default(),
             #[cfg(target_os = "linux")]
@@ -2487,7 +2491,7 @@ impl App {
             #[cfg(feature = "stock-soundfont")]
             Then::OpenSampleMap => {
                 if let Some(path) = file {
-                    crate::sample_map_ui::read_bank(self, &path);
+                    crate::sample_map_ui::read_bank(self, path);
                 }
             }
             #[cfg(feature = "stock-soundfont")]
@@ -2610,7 +2614,10 @@ impl App {
         self.remote = Default::default();
         self.piano_script = None;
         #[cfg(feature = "stock-soundfont")]
-        crate::instrument_capture_ui::cancel(self, false);
+        {
+            crate::instrument_capture_ui::cancel(self, false);
+            crate::sample_map_ui::forget_project(self);
+        }
         let s = &mut self.state;
         s.link_box = None;
         s.multilink = Default::default();

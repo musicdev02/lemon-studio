@@ -23,6 +23,7 @@ pub struct Form {
 pub(crate) struct Pending {
     job: capture::Job,
     form: project_forms::Form,
+    restore_draft: bool,
     name: String,
     target: PathBuf,
 }
@@ -122,7 +123,7 @@ fn begin(app: &App, form: &Form, target: &Path) -> Result<(capture::Job, String)
 
 pub(crate) fn start(app: &mut App, job: capture::Job, name: String, target: PathBuf, form: project_forms::Form) {
     let (_, total) = job.progress();
-    app.instrument_capture = Some(Pending { job, form, name, target });
+    app.instrument_capture = Some(Pending { job, form, name, target, restore_draft: false });
     app.show_form(Body::Project(project_forms::Form::CaptureProgress { done: 0, total }));
 }
 
@@ -140,8 +141,9 @@ fn close_progress(app: &mut App) {
 }
 
 pub(crate) fn cancel(app: &mut App, report: bool) {
-    if let Some(capture) = &app.instrument_capture {
+    if let Some(capture) = &mut app.instrument_capture {
         capture.job.cancel();
+        capture.restore_draft = report && matches!(capture.form, project_forms::Form::SampleMap(_));
         close_progress(app);
         if report {
             app.say("Instrument capture cancelled".into());
@@ -163,7 +165,7 @@ pub(crate) fn tick(app: &mut App) {
         }
         return;
     }
-    let Pending { job, form, name, target } = app.instrument_capture.take().unwrap();
+    let Pending { job, form, name, target, restore_draft } = app.instrument_capture.take().unwrap();
     close_progress(app);
     match job.finish().and_then(|bank| bank.map(capture::Bank::publish).transpose()) {
         Ok(Some(state)) => {
@@ -172,6 +174,7 @@ pub(crate) fn tick(app: &mut App) {
             app.state.browser_dirs.borrow_mut().clear();
             app.invalidate();
         }
+        Ok(None) if restore_draft => app.show_form(Body::Project(form)),
         Ok(None) => {}
         Err(problem) => retry(app, form, &problem),
     }

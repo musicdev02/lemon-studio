@@ -170,6 +170,11 @@ pub fn validate_mappings(mappings: &[Mapping]) -> Result<(), String> {
 
 /// Audition the same bank representation and note-off behavior the exported instrument uses.
 pub fn preview(mappings: &[Mapping], key: u8, velocity: u8) -> Result<os_engine::sample::Sample, String> {
+    preview_in(mappings, key, velocity, &Signals::default())
+}
+
+fn preview_in(mappings: &[Mapping], key: u8, velocity: u8, signals: &Signals) -> Result<os_engine::sample::Sample, String> {
+    signals.check()?;
     validate_mappings(mappings)?;
     if key > 127 || !(1..=127).contains(&velocity) {
         return Err("Use a preview key in 0–127 and a velocity in 1–127".into());
@@ -178,8 +183,10 @@ pub fn preview(mappings: &[Mapping], key: u8, velocity: u8) -> Result<os_engine:
     if matched.is_empty() {
         return Err("This key and velocity are outside the mapped zones".into());
     }
-    let zones = mapped_zones(matched, &Signals::default())?;
+    let zones = mapped_zones(matched, signals)?;
+    signals.check()?;
     let font = Font::parse(&capture_font::encode("Sample preview", &zones)?)?;
+    signals.check()?;
     use lemon_soundfont::dsp::{Engine, Patch};
     let mut engine = Engine::new(RATE as f32);
     engine.set_patch(Some(Arc::new(Patch { font: Arc::new(font), preset: Some(0), overrides: Default::default() })));
@@ -189,6 +196,7 @@ pub fn preview(mappings: &[Mapping], key: u8, velocity: u8) -> Result<os_engine:
     let mut left = vec![0.0; notes * (hold + tail)];
     let mut right = vec![0.0; left.len()];
     for (l, r) in left.chunks_mut(hold + tail).zip(right.chunks_mut(hold + tail)) {
+        signals.check()?;
         engine.note_on(key, f32::from(velocity) / 128.0, None);
         engine.render(&mut l[..hold], &mut r[..hold]);
         engine.note_off(key, None);
@@ -282,6 +290,52 @@ impl Signals {
     fn check(&self) -> Result<(), String> {
         if self.cancelled.load(Ordering::Relaxed) { Err("Instrument capture cancelled".into()) } else { Ok(()) }
     }
+}
+
+/// A read-only authoring task. Discarding it cancels remaining work without joining the worker.
+pub struct Preparation<T> {
+    worker: Option<JoinHandle<Result<T, String>>>,
+    signals: Arc<Signals>,
+}
+
+impl<T: Send + 'static> Preparation<T> {
+    fn start(name: &str, work: impl FnOnce(&Signals) -> Result<T, String> + Send + 'static) -> Result<Self, String> {
+        let signals = Arc::new(Signals::default());
+        let stop = Arc::clone(&signals);
+        let worker = std::thread::Builder::new().name(name.into()).spawn(move || work(&stop)).map_err(|error| error.to_string())?;
+        Ok(Self { worker: Some(worker), signals })
+    }
+
+    pub fn cancel(&self) {
+        self.signals.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    pub fn ready(&self) -> bool {
+        self.worker.as_ref().is_some_and(JoinHandle::is_finished)
+    }
+
+    /// Collect a result after `ready`. A late cancellation discards even a finished result.
+    pub fn finish(mut self) -> Result<Option<T>, String> {
+        let result = self.worker.take().expect("owned authoring worker").join();
+        if self.signals.check().is_err() {
+            return Ok(None);
+        }
+        result.map_err(|_| "The SoundFont authoring worker stopped".to_owned())?.map(Some)
+    }
+}
+
+impl<T> Drop for Preparation<T> {
+    fn drop(&mut self) {
+        self.signals.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
+pub fn prepare_map(path: PathBuf) -> Result<Preparation<Vec<Mapping>>, String> {
+    Preparation::start("read-soundfont-map", move |signals| mapped_font::read_map_in(&path, signals))
+}
+
+pub fn prepare_preview(mappings: Vec<Mapping>, key: u8, velocity: u8) -> Result<Preparation<os_engine::sample::Sample>, String> {
+    Preparation::start("render-soundfont-preview", move |signals| preview_in(&mappings, key, velocity, signals))
 }
 
 /// An offline capture owned by the UI. The extra reference keeps the detached plugin's destructor on the UI thread.
@@ -779,6 +833,34 @@ mod tests {
         assert_eq!(reproduced.left, heard.left);
         assert_eq!(reproduced.right, heard.right);
         assert_eq!(std::fs::read(original_bytes.0).unwrap(), original_bytes.1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cancelled_preparation_discards_even_a_finished_read_and_can_retry() {
+        let (dir, _) = fixture("prepare-map");
+        let source = dir.join("source.wav");
+        let bank = dir.join("Published.sf2");
+        Job::map("Published", &bank, vec![Mapping::from_sample(source.clone(), 60)])
+            .unwrap().finish().unwrap().unwrap().publish().unwrap();
+        let published = std::fs::read(&bank).unwrap();
+        let loading = prepare_map(bank.clone()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !loading.ready() {
+            assert!(std::time::Instant::now() < deadline, "SoundFont preparation timed out");
+            std::thread::yield_now();
+        }
+        loading.cancel();
+        assert!(loading.finish().unwrap().is_none());
+        let mappings = prepare_map(bank.clone()).unwrap().finish().unwrap().unwrap();
+        let rendering = prepare_preview(mappings.clone(), 60, 100).unwrap();
+        rendering.cancel();
+        assert!(rendering.finish().unwrap().is_none());
+        let heard = prepare_preview(mappings, 60, 100).unwrap().finish().unwrap().unwrap();
+        assert!(heard.left.iter().any(|sample| sample.abs() > 0.02));
+        assert_eq!(std::fs::read(bank).unwrap(), published);
+        assert!(source.is_file());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
