@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -395,7 +396,7 @@ impl Engine {
                     k if hosted => super::input_at(&self.tracks, t, k),
                     k => super::input(&self.tracks, t, k),
                 };
-                let (src, main) = (pick(fx.key_input()), pick(if hosted { fx.ports[0] } else { 0 }));
+                let (src, main) = (pick(fx.key_input()), pick(fx.main_input()));
                 let late = |s: Option<usize>| s.map_or(0, |s| (self.pdc.slot_late[t][fx.slot] - l.leaving[s]).max(0) as usize);
                 let (len, main_len) = (late(src), late(main));
                 let fx = &mut self.tracks[t].effects[i];

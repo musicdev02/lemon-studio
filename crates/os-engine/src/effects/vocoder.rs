@@ -1028,20 +1028,25 @@ impl Routing {
         })
     }
 
-    /// The input a single sidechain feed should carry: the carrier's when it names one, else the modulator's (0: none).
-    pub fn key_input(&self) -> usize {
+    /// The mixer inputs for the main and auxiliary buses. Two external sources put the modulator on main and carrier
+    /// on aux. A single external source uses aux so the main bus still hears the slot's own audio.
+    pub fn input_ports(&self) -> (usize, usize) {
         if self.lr {
-            0
+            (0, 0)
         } else if self.carrier > 0 {
-            self.carrier as usize
+            (self.modulator.max(0) as usize, self.carrier as usize)
         } else {
-            self.modulator.max(0) as usize
+            (0, self.modulator.max(0) as usize)
         }
     }
 
-    /// Picks the modulator and the carrier from the slot's own audio and its one sidechain input (`side`; silence when
-    /// it has none): an input number above 0 takes the sidechain, 0 the own audio, -1 nothing. When both name inputs
-    /// the host can only feed one: the modulator then takes the own audio (spec plugins/lemon-vocoder.md §1).
+    /// The auxiliary input number, or zero if the effect uses only main.
+    pub fn key_input(&self) -> usize {
+        self.input_ports().1
+    }
+
+    /// Picks the modulator and carrier from the main and auxiliary buses. In a slot the host prepares them from
+    /// `input_ports`; in a standalone instance the host assigns the sources to its buses.
     pub fn pick<'a>(&self, own: (&'a [f32], &'a [f32]), side: (&'a [f32], &'a [f32]), silent: &'a [f32]) -> ((&'a [f32], &'a [f32]), (&'a [f32], &'a [f32])) {
         if self.lr {
             return ((own.0, own.0), (own.1, own.1));
@@ -1060,8 +1065,7 @@ impl Routing {
     }
 }
 
-/// A slot effect playing a project's Vocodex: the modulator and the carrier come from the slot's own audio or its
-/// sidechain input as the state's selectors say.
+/// A slot effect playing a project's Vocodex with the inputs selected in its stored state.
 pub struct VocoderFx {
     v: Vocoder,
     routing: Routing,
@@ -1117,6 +1121,10 @@ impl Effect for VocoderFx {
 
     fn key_input(&self) -> usize {
         self.routing.key_input()
+    }
+
+    fn main_input(&self) -> usize {
+        self.routing.input_ports().0
     }
 
     fn process_keyed(&mut self, buf: &mut [f32], key: &[f32]) {

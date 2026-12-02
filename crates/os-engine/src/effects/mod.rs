@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -48,6 +49,10 @@ pub trait Effect: Send {
     /// A sidechain input (Fruity Limiter's): the number of the track's input it listens to, counted from 1, 0 = none
     /// (spec: audio/sidechain.md "Sidechain input").
     fn key_input(&self) -> usize {
+        0
+    }
+    /// An input that replaces the slot's main processing feed. Zero keeps the track's own signal.
+    fn main_input(&self) -> usize {
         0
     }
     /// Processes one block with its sidechain input `key`, interleaved like the block. Called instead of `process`

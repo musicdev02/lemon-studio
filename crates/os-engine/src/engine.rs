@@ -987,9 +987,8 @@ struct FxSlot {
     /// output to the lateness at the slot (spec: audio/sidechain.md "Sidechain input").
     key: Option<usize>,
     key_pad: pdc::Pad,
-    /// A hosted plugin's input ports, main and first auxiliary bus (0 = none), and the track its main bus takes instead
-    /// of the track's own audio, with the pad that delays it like a sidechain input (spec: audio/sidechain.md "Hosted
-    /// plugins' input buses").
+    /// A hosted plugin's input ports (main and first auxiliary), and the input track and delay pad for the main bus
+    /// of any effect that replaces its track's audio.
     ports: [usize; 2],
     main: Option<usize>,
     main_pad: pdc::Pad,
@@ -1026,6 +1025,14 @@ impl FxSlot {
         match &self.fx {
             Fx::Own(e) => e.key_input(),
             Fx::Hosted(_) => self.ports[1],
+        }
+    }
+
+    /// The input the slot processes on main, or zero for the track's own audio.
+    fn main_input(&self) -> usize {
+        match &self.fx {
+            Fx::Own(e) => e.main_input(),
+            Fx::Hosted(_) => self.ports[0],
         }
     }
 }
@@ -5168,6 +5175,9 @@ fn run_slot(
                 e.reset();
             }
             e.transport(song, tick);
+            if let Some(main) = main {
+                buf.copy_from_slice(main);
+            }
             match key {
                 Some(key) => e.process_keyed(buf, key),
                 None => e.process(buf),
