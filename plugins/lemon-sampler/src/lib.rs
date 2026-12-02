@@ -739,25 +739,26 @@ fn take(engine: &mut dsp::Engine, p: &Processed) {
 }
 
 impl LemonSampler {
-    /// Takes a newer processed sample when the background task has one ready (never blocks).
-    fn pick_up_sample(&mut self, ctx: &mut impl ProcessContext<Self>) {
+    /// Live playback takes a processed sample when it is ready. An offline render builds it before its first note.
+    fn pick_up_sample(&mut self, ctx: &mut impl ProcessContext<Self>, offline: bool) {
         let p = &self.params;
         let want = (self.shared.raw_version.load(Ordering::Acquire), p.fx_key(self.shared.tempo(), self.shared.rate()), p.disk_key());
-        if self.requested != Some(want) {
-            self.requested = Some(want);
-            ctx.execute_background(Task::Precompute);
-        }
+        let changed = self.requested != Some(want);
         // A note started where nothing of the file on disk is held: a played sample that holds it is made.
-        if self.engine.disk().is_some_and(|d| d.news()) {
-            ctx.execute_background(Task::Precompute);
-        }
-        if let Ok(p) = self.shared.processed.try_lock() {
-            if let Some(p) = p.as_ref() {
-                if self.current != Some(p.serial) {
-                    self.current = Some(p.serial);
-                    take(&mut self.engine, p);
-                }
+        if changed || self.engine.disk().is_some_and(|d| d.news()) {
+            self.requested = Some(want);
+            if offline {
+                // A detached capture may be destroyed as soon as its last block returns. Keep its work on
+                // the render thread, so a queued task cannot outlive the plugin instance.
+                self.shared.precompute(p);
+            } else {
+                ctx.execute_background(Task::Precompute);
             }
+        }
+        let processed = if offline { self.shared.processed.lock().ok() } else { self.shared.processed.try_lock().ok() };
+        if let Some(p) = processed.as_deref().and_then(Option::as_ref).filter(|p| self.current != Some(p.serial)) {
+            self.current = Some(p.serial);
+            take(&mut self.engine, p);
         }
     }
 
@@ -871,10 +872,11 @@ impl Plugin for LemonSampler {
         if let Some(t) = ctx.transport().tempo {
             self.shared.set_tempo(t);
         }
-        self.pick_up_sample(ctx);
+        let offline = self.offline || stream::exporting();
+        self.pick_up_sample(ctx, offline);
         // An offline render or an export waits for frames from disk (spec: plugins/lemon-sampler.md "Keep on disk
         // (Lemon Studio)").
-        self.engine.wait = self.offline || stream::exporting();
+        self.engine.wait = offline;
         self.engine.quality = if self.offline {
             Quality::Exact
         } else {

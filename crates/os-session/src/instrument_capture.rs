@@ -523,6 +523,27 @@ mod tests {
     }
 
     #[test]
+    fn detached_sampler_capture_builds_stretch_for_the_current_tempo_before_its_first_note() {
+        let (dir, fixture) = fixture("offline-tempo");
+        let mut project = fixture.project.clone();
+        project.tempo = Some(300.0);
+        project.channels[0].sound.stretch[3] = os_model::stretch_mode::AUTO as u32;
+        project.channels[0].sound.set_stretch_time(1.0);
+        let s = session(project);
+        let bank = dir.join("At 300 BPM.sf2");
+        let settings = Settings { low: 60, high: 60, hold_ms: 420, tail_ms: 0, ..TWO_ZONES };
+        export(&s, 0, "At 300 BPM", &bank, settings).unwrap();
+        let font = Font::open(&bank).unwrap();
+        let first = &font.samples[0];
+        let samples = &font.data[first.start as usize..first.end as usize];
+        assert!(samples[3000..6500].iter().any(|sample| sample.abs() > 500));
+        // One quarter at 300 BPM is 0.2 s. The default sampler tempo would leave audio until about 0.46 s.
+        let late = samples[12000..15000].iter().map(|sample| sample.unsigned_abs()).max().unwrap();
+        assert!(late < 25, "the first capture kept a stale tempo, peak {late}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn mapped_user_audio_previews_velocity_zones_and_plays_from_reopened_bank() {
         let (dir, mut s) = fixture("mapping");
         let mut low = Mapping::from_sample(dir.join("source.wav"), 60);
