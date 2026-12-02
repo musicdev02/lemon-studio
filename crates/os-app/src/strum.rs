@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -236,7 +237,7 @@ struct Session {
     pattern: u16,
     channel: u16,
     base: Vec<Note>,
-    base_sel: Vec<usize>,
+    selection: piano::SelectionSnapshot,
     last: Vec<Note>,
 }
 
@@ -258,8 +259,8 @@ pub fn preview(s: &mut State) {
         None => true,
     };
     if fresh {
-        let base_sel = s.piano.selection(s.pattern(), Some(ch));
-        s.strum.session = Some(Session { pattern: s.pattern(), channel: ch, base: now, base_sel, last: Vec::new() });
+        let selection = s.piano.selection_snapshot(s.pattern(), ch);
+        s.strum.session = Some(Session { pattern: s.pattern(), channel: ch, base: now, selection, last: Vec::new() });
     }
     restore(s);
     let (set, ppq) = (s.strum.set, u32::from(s.session.project.ppq.max(4)));
@@ -276,13 +277,9 @@ fn restore(s: &mut State) -> bool {
     if se.pattern != s.pattern() || piano::notes(&s.session) != se.last.as_slice() && !se.last.is_empty() {
         return false;
     }
-    let (base, sel, ch) = (se.base.clone(), se.base_sel.clone(), se.channel);
+    let (base, selection, ch) = (se.base.clone(), se.selection.clone(), se.channel);
     piano::pattern_mut(&mut s.session).notes = base;
-    if sel.is_empty() {
-        s.piano.clear_selection();
-    } else {
-        s.piano.select(s.pattern(), ch, sel);
-    }
+    s.piano.restore_selection(s.pattern(), ch, selection);
     s.session.dirty = true;
     true
 }

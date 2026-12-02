@@ -46,6 +46,7 @@ pub enum NCmd {
     Colour(u8),
     Recolour(u8),
     SelectColour(u8),
+    SelectFilter(SelectionFilter),
     ScaleRoot(u8),
     Scale(usize),
     SnapPitches,
@@ -63,6 +64,14 @@ pub enum NCmd {
     RiffChange(crate::piano_phrasing::RiffChange),
     ImportNoteBatch,
     RunScript,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SelectionFilter {
+    Color(u8),
+    Muted,
+    OffBeat,
+    Stacked,
 }
 
 fn item(label: &'static str, c: NCmd) -> PItem {
@@ -137,6 +146,9 @@ pub fn options_menu(s: &State, x: f32, y: f32) -> Popup {
         PItem::head("Select"),
         item("All notes", SelectAll).key("Ctrl+A"),
         item("Deselect", ClearSelection).key("Ctrl+D"),
+        item("Muted notes", SelectFilter(SelectionFilter::Muted)),
+        item("Off-beat notes", SelectFilter(SelectionFilter::OffBeat)).key("Shift+O"),
+        item("Stacked notes", SelectFilter(SelectionFilter::Stacked)),
         item("Select notes in the selected groups", SelectGroup),
         PItem::head("View"),
         item("Ghost channels", Ghosts).key("Alt+V").mark(Mark::Check(s.piano.ghosts)),
@@ -249,9 +261,11 @@ pub fn key(app: &mut App, key: &crate::keys::Key, ctrl: bool, alt: bool) -> bool
             return true;
         }
         // Selection keys (spec: ui/piano-keys.md §4 rules 11, 12, 14).
-        Key::Character(c) if shift && !ctrl && !alt && matches!(c.to_ascii_lowercase().as_str(), "i" | "r" | "m" | "c") => {
+        Key::Character(c) if shift && !ctrl && !alt && matches!(c.to_ascii_lowercase().as_str(), "i" | "r" | "m") => {
             return pick(app, &c.to_ascii_lowercase());
         }
+        Key::Character(c) if shift && !ctrl && !alt && is(c, "c") => NCmd::SelectColour(app.state.piano.colour),
+        Key::Character(c) if shift && !ctrl && !alt && is(c, "o") => NCmd::SelectFilter(SelectionFilter::OffBeat),
         Key::Named(NamedKey::Enter) if ctrl && !alt && !shift => {
             span_to_range(&mut app.state);
             app.invalidate();
@@ -296,8 +310,7 @@ fn zoom_key(app: &mut App, notches: f32) -> bool {
     true
 }
 
-/// Shift+I / R / M / C (spec: ui/piano-keys.md §4 rules 11 and 14): invert the selection among the channel's notes,
-/// select one of them or about half of them at random, or the ones of the active colour group.
+/// Shift+I / R / M: invert the selection among the channel's notes, or choose one or about half at random.
 fn pick(app: &mut App, letter: &str) -> bool {
     let s = &mut app.state;
     let Some(ch) = piano::channel(s) else { return true };
@@ -313,7 +326,7 @@ fn pick(app: &mut App, letter: &str) -> bool {
             let half: Vec<usize> = mine.iter().copied().filter(|_| next(&mut rng) & 1 == 1).collect();
             if half.is_empty() { one(&mut rng).into_iter().collect() } else { half }
         }
-        _ => mine.iter().copied().filter(|&i| all[i].colour() == s.piano.colour).collect(),
+        _ => unreachable!("selection shortcut only"),
     };
     s.piano.rng = rng;
     s.piano.select(s.pattern(), ch, new);
@@ -487,14 +500,8 @@ pub fn run(app: &mut App, cmd: NCmd) -> Option<String> {
             }
             return None;
         }
-        NCmd::SelectColour(colour) => {
-            if let Some(ch) = piano::channel(s) {
-                let selected = piano::notes(&s.session).iter().enumerate()
-                    .filter_map(|(i, n)| (n.channel == ch && n.colour() == colour).then_some(i)).collect();
-                s.piano.select(s.pattern(), ch, selected);
-            }
-            return None;
-        }
+        NCmd::SelectColour(colour) => return select_filtered(s, SelectionFilter::Color(colour)),
+        NCmd::SelectFilter(filter) => return select_filtered(s, filter),
         NCmd::ScaleRoot(root) => {
             s.piano.scale_root = root % 12;
             return None;
@@ -614,6 +621,46 @@ pub fn select_all(s: &mut State) {
     }
 }
 
+/// Filter the active channel using note onsets in the ruler's half-open range, when set.
+fn select_filtered(s: &mut State, filter: SelectionFilter) -> Option<String> {
+    let ch = piano::channel(s)?;
+    let pattern = s.pattern();
+    let range = s.piano.range;
+    let candidates = piano::notes(&s.session).iter().enumerate().filter(|(_, note)| {
+        note.channel == ch && range.is_none_or(|(a, b)| a <= note.position && note.position < b)
+    });
+    let matching: Vec<usize> = match filter {
+        SelectionFilter::Color(color) => candidates.filter_map(|(i, n)| (n.colour() == color).then_some(i)).collect(),
+        SelectionFilter::Muted => candidates.filter_map(|(i, n)| n.muted().then_some(i)).collect(),
+        SelectionFilter::OffBeat => {
+            let regions = piano::bar_regions(&s.session.project, pattern);
+            candidates.filter_map(|(i, n)| {
+                let r = regions.partition_point(|&(start, _, _)| start <= n.position) - 1;
+                let (start, _, beat) = regions[r];
+                ((n.position - start) % beat != 0).then_some(i)
+            }).collect()
+        }
+        SelectionFilter::Stacked => {
+            // Coincident spans keep their lowest note, or the earlier entry when the pitches are equal.
+            let span = |n: &Note| (n.position, piano::shown_len(&s.session, n));
+            let mut lowest = std::collections::HashMap::new();
+            for (i, n) in candidates.clone() {
+                let rank = (n.key, i);
+                let low = lowest.entry(span(n)).or_insert(rank);
+                *low = (*low).min(rank);
+            }
+            candidates.filter_map(|(i, n)| (lowest[&span(n)].1 != i).then_some(i)).collect()
+        }
+    };
+    let count = matching.len();
+    s.piano.select_filtered(pattern, ch, matching);
+    Some(match count {
+        0 => "No matching notes".into(),
+        1 => "Selected 1 note".into(),
+        count => format!("Selected {count} notes"),
+    })
+}
+
 /// Expand the selection to every note in the selected notes' groups, within the current piano roll channel.
 fn select_group(s: &mut State) -> bool {
     let Some(ch) = piano::channel(s) else { return false };
@@ -712,6 +759,7 @@ pub fn apply_as(s: &mut State, f: impl FnOnce(&State, Vec<Note>) -> Vec<Note>, s
     if idx.is_empty() {
         return false;
     }
+    let filtered = s.piano.has_filter(s.pattern(), Some(ch));
     let had_sel = !s.piano.selection(s.pattern(), Some(ch)).is_empty();
     let all = piano::notes(&s.session);
     let picked: Vec<Note> = idx.iter().filter_map(|&i| all.get(i).copied()).collect();
@@ -728,7 +776,9 @@ pub fn apply_as(s: &mut State, f: impl FnOnce(&State, Vec<Note>) -> Vec<Note>, s
     notes.extend(out);
     let end = notes.len();
     p.notes = notes;
-    if had_sel {
+    if filtered {
+        s.piano.select_filtered(s.pattern(), ch, (start..end).collect());
+    } else if had_sel {
         s.piano.select(s.pattern(), ch, (start..end).collect());
     } else {
         s.piano.clear_selection();

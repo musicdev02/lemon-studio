@@ -141,6 +141,8 @@ pub struct PianoState {
     pub snap: crate::snap::EditorSnap,
     sel: Vec<usize>,
     sel_key: (u16, u16),
+    // A filter may deliberately leave no notes selected. Editing then has no targets.
+    filtered_selection: bool,
 }
 
 impl Default for PianoState {
@@ -178,8 +180,16 @@ impl Default for PianoState {
             snap: crate::snap::EditorSnap::default(),
             sel: Vec::new(),
             sel_key: (0, 0),
+            filtered_selection: false,
         }
     }
+}
+
+#[derive(Clone)]
+pub(crate) struct SelectionSnapshot {
+    pub notes: Vec<usize>,
+    pub filtered: bool,
+    range: Option<(u32, u32)>,
 }
 
 impl PianoState {
@@ -230,11 +240,38 @@ impl PianoState {
         self.sel_key = (pattern, channel);
         self.sel = sel;
         self.range = None;
+        self.filtered_selection = false;
+    }
+
+    pub(crate) fn has_filter(&self, pattern: u16, channel: Option<u16>) -> bool {
+        self.filtered_selection && channel.is_some_and(|ch| self.sel_key == (pattern, ch))
+    }
+
+    pub(crate) fn selection_snapshot(&self, pattern: u16, channel: u16) -> SelectionSnapshot {
+        SelectionSnapshot {
+            notes: self.selection(pattern, Some(channel)),
+            filtered: self.has_filter(pattern, Some(channel)),
+            range: self.range,
+        }
+    }
+
+    pub(crate) fn restore_selection(&mut self, pattern: u16, channel: u16, selection: SelectionSnapshot) {
+        self.select(pattern, channel, selection.notes);
+        self.range = selection.range;
+        self.filtered_selection = selection.filtered;
+    }
+
+    pub fn select_filtered(&mut self, pattern: u16, channel: u16, sel: Vec<usize>) {
+        let range = self.range;
+        self.select(pattern, channel, sel);
+        self.range = range;
+        self.filtered_selection = true;
     }
 
     pub fn clear_selection(&mut self) {
         self.sel.clear();
         self.range = None;
+        self.filtered_selection = false;
     }
 
     /// Forget everything tied to the previous project.
@@ -704,7 +741,8 @@ pub fn select_range(s: &mut State, a: u32, b: u32) {
 pub fn targets(s: &State) -> Vec<usize> {
     let ch = channel(s);
     let sel = s.piano.selection(s.pattern(), ch);
-    if !sel.is_empty() {
+    let filtered = s.piano.has_filter(s.pattern(), ch);
+    if !sel.is_empty() || filtered {
         return sel;
     }
     notes(&s.session).iter().enumerate().filter(|(_, n)| Some(n.channel) == ch).map(|(i, _)| i).collect()

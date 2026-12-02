@@ -298,8 +298,7 @@ struct Session {
     channel: u16,
     base: Vec<Note>,
     base_exists: bool,
-    base_sel: Vec<usize>,
-    base_range: Option<(u32, u32)>,
+    selection: piano::SelectionSnapshot,
     base_ctl: Vec<ControlPoint>,
     last: Vec<Note>,
     last_ctl: Vec<ControlPoint>,
@@ -616,7 +615,7 @@ fn target_notes(s: &State) -> Vec<Note> {
 /// The targets as the open session found them: its selection, or every note of its channel.
 fn base_targets(s: &State) -> Vec<Note> {
     match &s.piano_dlg.session {
-        Some(se) if !se.base_sel.is_empty() => se.base_sel.iter().filter_map(|&i| se.base.get(i).copied()).collect(),
+        Some(se) if se.selection.filtered || !se.selection.notes.is_empty() => se.selection.notes.iter().filter_map(|&i| se.base.get(i).copied()).collect(),
         Some(se) => se.base.iter().filter(|n| n.channel == se.channel).copied().collect(),
         None => target_notes(s),
     }
@@ -787,6 +786,9 @@ fn riff_notes(s: &mut State, step: Option<&'static str>) -> bool {
 /// pattern's whole bars, on the piano roll's snap grid (one tick without a unit), and they end up selected, as FL leaves
 /// them; with Pattern off the Levels section works on the targets.
 fn randomize_notes(s: &mut State, step: Option<&'static str>) -> bool {
+    if s.piano.has_filter(s.pattern(), piano::channel(s)) && piano::targets(s).is_empty() {
+        return false;
+    }
     let set = s.piano_dlg.rand;
     if !set.pattern {
         return crate::piano_tools::apply_as(s, |_, ns| randomize::levels(ns, &set), step);
@@ -851,8 +853,8 @@ pub fn preview(s: &mut State) {
         if restore(s) {
             (now, now_ctl) = (piano::notes(&s.session).to_vec(), piano::controls(&s.session).to_vec());
         }
-        let base_sel = s.piano.selection(s.pattern(), Some(ch));
-        let se = Session { pattern: s.pattern(), channel: ch, base: now, base_exists: s.session.project.pattern(s.pattern()).is_some(), base_sel, base_range: s.piano.range, base_ctl: now_ctl, last: Vec::new(), last_ctl: Vec::new(), shown: false };
+        let selection = s.piano.selection_snapshot(s.pattern(), ch);
+        let se = Session { pattern: s.pattern(), channel: ch, base: now, base_exists: s.session.project.pattern(s.pattern()).is_some(), selection, base_ctl: now_ctl, last: Vec::new(), last_ctl: Vec::new(), shown: false };
         s.piano_dlg.session = Some(se);
     }
     restore(s);
@@ -879,13 +881,12 @@ pub(crate) fn script_preview(s: &mut State, change: impl FnOnce(&mut State) -> R
     let channel = piano::channel(s).ok_or("Select a piano roll channel first")?;
     let base = piano::notes(&s.session).to_vec();
     let base_exists = s.session.project.pattern(pattern).is_some();
-    let base_sel = s.piano.selection(pattern, Some(channel));
-    let base_range = s.piano.range;
+    let selection = s.piano.selection_snapshot(pattern, channel);
     let base_ctl = piano::controls(&s.session).to_vec();
     change(s)?;
     let last = piano::notes(&s.session).to_vec();
     let last_ctl = piano::controls(&s.session).to_vec();
-    s.piano_dlg.session = Some(Session { pattern, channel, base, base_exists, base_sel, base_range, base_ctl, last, last_ctl, shown: true });
+    s.piano_dlg.session = Some(Session { pattern, channel, base, base_exists, selection, base_ctl, last, last_ctl, shown: true });
     s.session.dirty = true;
     Ok(())
 }
@@ -900,20 +901,14 @@ fn restore(s: &mut State) -> bool {
     if se.shown && (p.notes != se.last || p.controls != se.last_ctl) {
         return false;
     }
-    let (base, base_ctl, sel, ch, number) = (se.base.clone(), se.base_ctl.clone(), se.base_sel.clone(), se.channel, se.pattern);
-    let range = se.base_range;
+    let (base, base_ctl, selection, ch, number) = (se.base.clone(), se.base_ctl.clone(), se.selection.clone(), se.channel, se.pattern);
     if !se.base_exists && only_score(p) {
         crate::edit::notes::remove_audition_pattern(&mut s.session, number);
     } else {
         crate::edit::notes::put_pattern(&mut s.session, number, base, base_ctl);
     }
     if s.pattern() == number && piano::channel(s) == Some(ch) {
-        if sel.is_empty() {
-            s.piano.clear_selection();
-        } else {
-            s.piano.select(number, ch, sel);
-        }
-        s.piano.range = range;
+        s.piano.restore_selection(number, ch, selection);
     }
     s.session.dirty = true;
     true

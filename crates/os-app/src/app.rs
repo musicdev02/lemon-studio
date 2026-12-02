@@ -17544,6 +17544,108 @@ mod tests {
     }
 
     #[test]
+    fn piano_filters_select_precise_note_ids_within_the_ruler_range() {
+        use crate::keys::Key;
+        use crate::piano_dlg::{Act, Tool as Dialog};
+        use crate::piano_tools::{NCmd, SelectionFilter};
+        use crate::playlist::{Cmd, Snap};
+        use os_model::TimeMarker;
+
+        let (mut app, mut canvas) = piano_with_note(100);
+        let pattern = app.state.pattern();
+        let ch = piano::channel(&app.state).unwrap();
+        let ghost = app.state.session.project.channels.iter().find(|c| c.index != ch).unwrap().index;
+        app.state.piano.snap = crate::snap::EditorSnap::Grid(Snap::None);
+        let make = |channel, pos, length, key, muted, color| {
+            let mut note = Note { length, key, ..Note::step(channel, pos) };
+            note.set_muted(muted);
+            note.set_colour(color);
+            note
+        };
+        let data = piano::pattern_mut(&mut app.state.session);
+        data.markers = vec![TimeMarker { kind: TimeMarker::SIGNATURE, numerator: 7, denominator: 8,
+            ..TimeMarker::new(53, "7/8") }];
+        data.notes = vec![
+            make(ch, 24, 112, 54, true, 4),
+            make(ch, 48, 12, 59, true, 0),
+            make(ch, 53, 16, 61, false, 4),
+            make(ghost, 72, 24, 39, true, 4),
+            make(ch, 72, 24, 63, true, 0),
+            make(ch, 96, 24, 60, false, 0),
+            make(ch, 96, 24, 60, false, 0),
+            make(ch, 96, 24, 64, false, 0),
+            make(ch, 96, 31, 67, false, 0),
+            make(ch, 101, 24, 69, false, 0),
+            make(ch, 144, 24, 71, true, 4),
+        ];
+        app.mark_saved();
+        let original = piano::notes(&app.state.session).to_vec();
+        let by_id = |notes: &[Note]| notes.iter().map(|n| (n.id.0, *n)).collect::<std::collections::BTreeMap<_, _>>();
+        let unchanged = by_id(&original);
+        let history = app.state.session.history.done;
+        let selected = |app: &App| app.state.piano.selection(pattern, Some(ch)).into_iter()
+            .map(|i| piano::notes(&app.state.session)[i].id.0).collect::<Vec<_>>();
+        let ids = |indices: &[usize]| indices.iter().map(|&i| original[i].id.0).collect::<Vec<_>>();
+        let range = |app: &mut App, canvas: &mut Canvas| {
+            frame(app, canvas, None);
+            let g = app.piano_geom().unwrap();
+            let ruler = hit_rect(app, &Action::PianoRuler);
+            app.mouse_move(g.x_of(48.0), ruler.cy());
+            app.mouse_down_right();
+            app.mouse_move(g.x_of(144.0), ruler.cy());
+            app.mouse_up();
+            assert_eq!(app.state.piano.range, Some((48, 144)));
+        };
+        let filter = |app: &mut App, canvas: &mut Canvas, kind| {
+            frame(app, canvas, None);
+            let options = hit_rect(app, &Action::PianoOptionsMenu);
+            click(app, canvas, options);
+            let popup = app.state.playlist.popup.as_ref().unwrap();
+            let index = popup.items.iter().position(|item| item.cmd == Cmd::Piano(NCmd::SelectFilter(kind))).unwrap();
+            let item = hit_rect(app, &Action::PlPopup(index));
+            click(app, canvas, item);
+        };
+        range(&mut app, &mut canvas);
+        filter(&mut app, &mut canvas, SelectionFilter::Stacked);
+        assert_eq!(selected(&app), ids(&[6, 7]));
+        app.shift = true;
+        app.key(&Key::Character("o".into()), false, false);
+        app.state.piano.colour = 4;
+        assert_eq!(selected(&app), ids(&[1, 4, 5, 6, 7, 8]));
+        app.key(&Key::Character("c".into()), false, false);
+        app.shift = false;
+        assert_eq!(selected(&app), ids(&[2]));
+        filter(&mut app, &mut canvas, SelectionFilter::Muted);
+        assert_eq!(selected(&app), ids(&[1, 4]));
+        assert_eq!(app.state.piano.range, Some((48, 144)));
+        assert_eq!(app.state.session.history.done, history);
+        assert!(!app.unsaved(), "selection does not edit the project");
+
+        app.shift = true;
+        app.key(&Key::Character("m".into()), false, true);
+        app.shift = false;
+        let mut unmuted = unchanged.clone();
+        for id in ids(&[1, 4]) {
+            unmuted.get_mut(&id).unwrap().set_muted(false);
+        }
+        assert_eq!(by_id(piano::notes(&app.state.session)), unmuted);
+        assert_eq!(selected(&app), ids(&[1, 4]));
+        assert_eq!(app.state.session.history.done, history + 1);
+
+        filter(&mut app, &mut canvas, SelectionFilter::Muted);
+        assert!(selected(&app).is_empty());
+        assert_eq!(app.state.piano.range, Some((48, 144)));
+        app.key(&Key::Character("m".into()), false, true);
+        app.open_piano_tool(Dialog::Quantize);
+        app.act(Action::PianoDlg(Act::Accept));
+        assert!(piano::targets(&app.state).is_empty());
+        assert_eq!(by_id(piano::notes(&app.state.session)), unmuted, "empty filter has no targets");
+        assert_eq!(app.state.session.history.done, history + 1);
+        app.undo_key(false);
+        assert_eq!(by_id(piano::notes(&app.state.session)), unchanged);
+    }
+
+    #[test]
     fn piano_options_note_groups_use_the_saved_group_id() {
         use crate::piano_tools::NCmd;
         use crate::playlist::Cmd;
