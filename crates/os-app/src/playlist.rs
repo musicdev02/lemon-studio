@@ -489,6 +489,8 @@ pub enum Cmd {
     TrackMuteClips(u16, bool),
     /// "Create automation clip" on a control: target, name, current value 0..1.
     CreateAutomation(u32, String, f64),
+    /// Edit an automation clip target or an internal controller link.
+    Automation(crate::automation_ui::CmdLink),
     /// "Edit automation" on a control: target, name, current value 0..1, a plugin parameter's range (`crate::events`).
     EditEvents(u32, String, f64, Option<(f64, f64)>),
     /// Edit automation in a window: a second event editor window (`App::edit_events_window`).
@@ -2408,6 +2410,7 @@ pub fn knob_menu(s: &State, auto: Option<(u32, String, f64)>, typein: Option<cra
     };
     let mut items: Vec<PItem> = reset.map(|c| PItem::new("Reset", Cmd::Reset(c))).into_iter().collect();
     let events = crate::events::menu_item(auto.as_ref(), None);
+    let target = auto.as_ref().map(|a| a.0);
     if let Some((tgt, name, value)) = auto {
         let [init, delete] = crate::init_ui::items(s, Some((tgt, value)));
         items.extend([
@@ -2417,9 +2420,16 @@ pub fn knob_menu(s: &State, auto: Option<(u32, String, f64)>, typein: Option<cra
             delete,
             events,
         ]);
+        if let Some(ch) = crate::params::driving_clip(&s.session, tgt) {
+            items.push(PItem::new("Edit automation clip...", Cmd::Param(crate::params::PCmd::EditClip(ch))));
+        }
+        items.extend(crate::automation_ui::clip_items(s, tgt));
     }
     if typein.is_some() {
         items.extend(crate::remote_ui::menu_items(typein));
+    }
+    if let Some(tgt) = target {
+        items.extend(crate::automation_ui::controller_items(s, tgt));
     }
     if let Some(t) = typein {
         items.extend([PItem::head("Value"), PItem::new("Enter value...", Cmd::TypeIn(t))]);
@@ -4523,6 +4533,7 @@ pub fn run(app: &mut App, cmd: Cmd) -> Option<String> {
             s.raise(crate::app::Win::Playlist);
             Some(format!("Created automation clip \"{name}\""))
         }
+        Cmd::Automation(c) => crate::automation_ui::run(s, c),
         // "Set as song start value": one undo step; "Remove start value": none (FL makes none). Nothing for a control
         // whose stored units aren't known (a plugin parameter).
         Cmd::InitControl(tgt, v) if os_model::InitControl::from_unit(tgt, v).is_some() => {

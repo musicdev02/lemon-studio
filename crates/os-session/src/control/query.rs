@@ -1,4 +1,5 @@
 // Copyright (C) 2026 thacer13
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -48,6 +49,7 @@ pub fn project_in(s: &crate::session::Session, selected: usize) -> Value {
                 "pitch": c.pitch_cents,
                 "enabled": c.enabled,
                 "track": track_id(p, c.mixer_track),
+                "automation_targets": p.automation(c.index).map(|a| &a.targets),
             })
         })
         .collect();
@@ -130,6 +132,14 @@ pub fn project_in(s: &crate::session::Session, selected: usize) -> Value {
         json!({ "id": a.id.0, "name": a.name, "clips": clips, "tracks": tracks })
     });
     let i = &p.info;
+    let controller_links: Vec<_> = p.controller_links.iter().map(|link| json!({
+        "target": link.target(),
+        "source": crate::edit::automation::ControllerSource::of(link),
+        "source_place": link.source(),
+        "output": link.output(),
+        "formula": link.formula,
+        "smoothing": link.smoothing(),
+    })).collect();
     json!({
         "ppq": p.ppq,
         "tempo": s.tempo(),
@@ -147,6 +157,7 @@ pub fn project_in(s: &crate::session::Session, selected: usize) -> Value {
         "mixer": tracks,
         "patterns": patterns,
         "playlist": playlist,
+        "controller_links": controller_links,
     })
 }
 

@@ -1833,8 +1833,14 @@ pub(crate) fn value_groups(s: &State, knob: Option<KnobId>, other: Option<crate:
         Some(ch) => PItem::new("Edit automation clip...", Cmd::Param(crate::params::PCmd::EditClip(ch))),
         None => PItem::new("Edit automation clip...", Cmd::Nothing).off(),
     });
+    if let Some((target, _)) = control {
+        v.extend(crate::automation_ui::clip_items(s, target));
+    }
     // The mixer box and the LED take a controller too (Lemon Studio's design, ui/remote-control.md §1).
     v.extend(crate::remote_ui::menu_items(knob.map(crate::typein::Target::Knob).or(other)));
+    if let Some((target, _)) = control {
+        v.extend(crate::automation_ui::controller_items(s, target));
+    }
     v.push(PItem::head("Value"));
     match knob {
         Some(k) => {

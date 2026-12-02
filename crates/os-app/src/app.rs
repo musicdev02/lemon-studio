@@ -223,6 +223,8 @@ pub enum Action {
     Mix(crate::mixer::MHit),
     ChannelSelect(usize),
     ChannelEnable(usize),
+    /// Automation clip settings: show the clip's targets.
+    AutomationTargets(u16),
     Step(usize, u32),
     /// Channel rack: activity / select slot, mixer track box (drag), add channel, resize edges
     /// (`views::rack::EDGE_*` bits).
@@ -8849,6 +8851,7 @@ impl App {
                 let at = views::band_rect(s, Rect::new(crate::patterns::PLUS_BOX_AT.0, crate::patterns::PLUS_BOX_AT.1, 0.0, 0.0));
                 crate::patterns::run(s, crate::patterns::Cmd::FindFirst, (at.x, at.y));
             }
+            Action::AutomationTargets(ch) => self.open_automation_targets(ch),
             Action::Pat(h) => crate::patterns::hit(s, h),
             Action::Dlg(h) => self.dialog_click(h),
             Action::SongInfo => self.close_song_info(),
@@ -23233,6 +23236,112 @@ mod tests {
         assert_eq!((app.state.bar.layout.clone(), app.state.bar.name()), (mine, "Custom".to_string()));
         THEME_DIR.with(|d| *d.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn tempo_menu_pick(app: &mut App, c: &mut Canvas, menu: &str, choice: &str) {
+        frame(app, c, None);
+        let r = hit_rect(app, &Action::Tempo);
+        app.mouse_move(r.cx(), r.cy());
+        app.mouse_down_right();
+        app.mouse_up();
+        let (parent, child) = {
+            let items = &app.state.playlist.popup.as_ref().expect("tempo context menu").items;
+            let parent = items.iter().position(|it| it.label == menu).unwrap_or_else(|| panic!("menu: {menu}"));
+            let child = items[parent].children.iter().position(|it| it.label.contains(choice)).unwrap_or_else(|| panic!("choice: {choice}"));
+            (parent, child)
+        };
+        app.act(Action::PlPopup(parent));
+        app.act(Action::PlPopupSub(child));
+    }
+
+    fn save_automation_test(app: &mut App, label: &str) -> os_model::Project {
+        let path = std::env::temp_dir().join(format!("os_{label}_{}.lemon", std::process::id()));
+        app.save_to(path.clone());
+        let result = crate::project_io::read(&path);
+        let _ = std::fs::remove_file(path);
+        result.expect("saved project opens").1
+    }
+
+    fn first_tempo(p: &os_model::Project) -> f64 {
+        let mut e = os_engine::Engine::new(p, &mut os_engine::SampleLibrary::new(None), 44100, os_engine::PlayMode::Song);
+        e.set_looping(true);
+        e.process(&mut [0.0; 512]);
+        e.tempo()
+    }
+
+    #[test]
+    fn automation_link_edits_standalone_clip_targets() {
+        use os_model::{target, Clip, ClipSource};
+        use views::menus::{item_at, ADD_MENU};
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = App::new(None);
+        app.state.session.project = crate::locked::Locked::new(test_project());
+        let add = (0..).find(|&i| item_at(ADD_MENU, i).is_some_and(|it| it.label == "Automation clip")).unwrap();
+        app.menu_item(ADD_MENU, add);
+        let first = app.state.session.project.channels.last().unwrap().index;
+        let points = app.state.session.project.automation(first).unwrap().points.clone();
+        tempo_menu_pick(&mut app, &mut c, "Link automation clips", "Automation Clip");
+        assert_eq!(app.state.session.project.automation(first).unwrap().targets, [target::TEMPO]);
+
+        app.menu_item(ADD_MENU, add);
+        let second = app.state.session.project.channels.last().unwrap().index;
+        tempo_menu_pick(&mut app, &mut c, "Reassign automation to clip", "Automation Clip #2");
+        let targets = |app: &App, ch| app.state.session.project.automation(ch).unwrap().targets.clone();
+        assert!(targets(&app, first).is_empty());
+        assert_eq!(targets(&app, second), [target::TEMPO]);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Automation clip targets"));
+        assert_eq!(targets(&app, first), [target::TEMPO]);
+        assert!(targets(&app, second).is_empty());
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some("Automation clip targets"));
+
+        // Open the clip window's targets button and remove the routed destination there.
+        frame(&mut app, &mut c, None);
+        let r = hit_rect(&app, &Action::AutomationTargets(second));
+        click(&mut app, &mut c, r);
+        let popup = app.state.playlist.popup.as_ref().expect("targets menu");
+        let i = popup.items.iter().position(|it| it.label == "Unlink Tempo").unwrap();
+        let r = hit_rect(&app, &Action::PlPopup(i));
+        click(&mut app, &mut c, r);
+        assert!(targets(&app, second).is_empty());
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Automation clip targets"));
+        assert_eq!(targets(&app, second), [target::TEMPO]);
+        crate::edit::playlist::arr_mut(&mut app.state.session).clips.push(Clip::new(0, 384, 10, ClipSource::Channel(second)));
+        let saved = save_automation_test(&mut app, "automation_targets");
+        assert_eq!(saved.automation(first).unwrap().points, points);
+        assert!(saved.automation(first).unwrap().targets.is_empty());
+        assert_eq!(saved.automation(second).unwrap().targets, [target::TEMPO]);
+        assert_eq!(first_tempo(&saved), 266.0);
+    }
+
+    #[test]
+    fn automation_link_selects_mixer_controller_outputs() {
+        use os_model::{target, Id, SlotPlugin};
+        let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = App::new(None);
+        app.state.session.project = crate::locked::Locked::new(test_project());
+        let peak = os_engine::effects::peak_ctrl::Settings { base: 32768, amount: 0, ..Default::default() };
+        let formula = os_engine::effects::formula_ctrl::Settings { formula: "0.25".into(), ..Default::default() };
+        let p = app.state.session.project.get_mut();
+        p.mixer[1].slots[3] = Some(SlotPlugin { id: Id::NONE, name: "Fruity Peak Controller".into(), state: peak.to_state() });
+        p.mixer[4].slots[6] = Some(SlotPlugin { id: Id::NONE, name: "Fruity Formula Controller".into(), state: formula.to_state() });
+
+        tempo_menu_pick(&mut app, &mut c, "Link internal controller", "Slot 4 / Lemon Peak Controller / Peak + LFO");
+        let p = &app.state.session.project;
+        assert_eq!(p.controller_links.len(), 1);
+        let before = p.controller_links[0].clone();
+        assert_eq!((before.source_slot(), before.output(), before.target()), (Some((1, 3)), 0, target::TEMPO));
+        tempo_menu_pick(&mut app, &mut c, "Link internal controller", "Slot 7 / Lemon Formula Controller / Formula");
+        let saved = save_automation_test(&mut app, "internal_controller_link");
+        assert_eq!(saved.controller_links.len(), 1);
+        let link = &saved.controller_links[0];
+        assert_eq!((link.source_slot(), link.output(), link.target()), (Some((4, 6)), 0, target::TEMPO));
+        assert_eq!(first_tempo(&saved), 138.0);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Internal controller link"));
+        assert_eq!(app.state.session.project.controller_links, [before]);
+        tempo_menu_pick(&mut app, &mut c, "Link internal controller", "Remove internal controller link");
+        assert!(app.state.session.project.controller_links.is_empty());
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Internal controller link"));
+        assert_eq!(app.state.session.project.controller_links[0].source_slot(), Some((1, 3)));
     }
 
     /// An automation clip's channel window (spec: audio/automation.md "Range", "The LFO"): a new clip's range is 0..1

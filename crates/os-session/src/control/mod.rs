@@ -1,4 +1,5 @@
 // Copyright (C) 2026 thacer13
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -310,6 +311,8 @@ fn op_name(c: &Command) -> &'static str {
         Command::SetClip { .. } => "set_clip",
         Command::SetPlaylistTrack { .. } => "set_playlist_track",
         Command::SetPoints { .. } => "set_points",
+        Command::SetAutomationTargets { .. } => "set_automation_targets",
+        Command::SetControllerLink { .. } => "set_controller_link",
         Command::AddArrangement { .. } => "add_arrangement",
         Command::DeleteArrangement { .. } => "delete_arrangement",
         Command::SetArrangement { .. } => "set_arrangement",
@@ -517,6 +520,8 @@ fn region_key(c: &Command) -> Option<(u8, u32, u32)> {
         Taken::Plugin(owner, _) => (6, *owner, 0),
         Taken::Mutes(_) => (7, 0, 0),
         Taken::Points(ch, _) => (14, *ch, 0),
+        Taken::AutomationTargets(ch, _) => (16, *ch, 0),
+        Taken::ControllerLinks(_) => (17, 0, 0),
         Taken::Locks(_) => (11, 0, 0),
         Taken::Zips(_) => (12, 0, 0),
         Taken::Start(t, _) => (15, *t, 0),
@@ -788,6 +793,8 @@ pub const COMMAND_OPS: &[(&str, &str)] = &[
     ("set_clip", "playlist"),
     ("set_playlist_track", "playlist"),
     ("set_points", "playlist"),
+    ("set_automation_targets", "playlist"),
+    ("set_controller_link", "playlist"),
     ("add_arrangement", "playlist"),
     ("delete_arrangement", "playlist"),
     ("set_arrangement", "playlist"),

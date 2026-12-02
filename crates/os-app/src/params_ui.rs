@@ -1,5 +1,6 @@
 // Copyright (C) 2026 ItsAlphaNeon
 // Copyright (C) 2026 thacer13
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -118,6 +119,7 @@ fn parameter_items(s: &State, param: Option<(usize, usize)>, create: Option<(u32
     let range = param.and_then(|(key, index)| s.session.params.plugin(key).and_then(|p| p.lock().ok()?.param_info(index))).map(|i| (i.min, i.max));
     let events = crate::events::menu_item(create.as_ref(), range);
     let window = crate::events::window_item(create.as_ref(), range);
+    let target = create.as_ref().map(|c| c.0);
     let create = match create {
         Some((tgt, name, v)) => PItem::new("Create automation clip", Cmd::CreateAutomation(tgt, name, v)),
         None => PItem::new("Create automation clip", Cmd::Nothing).off(),
@@ -142,6 +144,9 @@ fn parameter_items(s: &State, param: Option<(usize, usize)>, create: Option<(u32
         create,
         edit,
     ];
+    if let Some(target) = target {
+        v.extend(crate::automation_ui::clip_items(s, target));
+    }
     // spec: ui/remote-control.md §1. Ticked on a parameter an automation clip drives (FL observed) or a controller
     // is linked to.
     let linked = driven.is_some() || link.is_some_and(|t| crate::remote::link_of(&s.session.settings, t).is_some());
@@ -150,6 +155,9 @@ fn parameter_items(s: &State, param: Option<(usize, usize)>, create: Option<(u32
         link.mark = Mark::Check(linked);
     }
     v.extend(remote);
+    if let Some(target) = target {
+        v.extend(crate::automation_ui::controller_items(s, target));
+    }
     v.extend([
         PItem::head("Value"),
         copy,
@@ -221,7 +229,7 @@ impl App {
     }
 
     /// Target, clip name and current value of a tweak.
-    fn tweak_automation(&self, t: &Tweak) -> Option<(u32, String, f64)> {
+    pub(crate) fn tweak_automation(&self, t: &Tweak) -> Option<(u32, String, f64)> {
         match t {
             Tweak::Plugin { key, index } => automation(&self.state, *key, *index),
             Tweak::Host(a) => self.automation_target(a),

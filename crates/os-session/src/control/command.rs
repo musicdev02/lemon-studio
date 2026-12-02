@@ -1,4 +1,5 @@
 // Copyright (C) 2026 thacer13
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -495,6 +496,14 @@ pub enum Command {
     /// The points of the automation clip on channel `channel` (an id) become `points`, in beat order; a point named by
     /// its id keeps its values for what is not given. A clip keeps two points at least.
     SetPoints { channel: u32, points: Vec<PointIn> },
+    /// Replace the ordered targets of an automation clip. An empty list unlinks it from every control.
+    SetAutomationTargets { channel: u32, targets: Vec<u32> },
+    /// Link a mixer-slot controller output to a target, or remove the target's link if the source is omitted.
+    SetControllerLink {
+        target: u32,
+        #[serde(default)]
+        source: Option<crate::edit::automation::ControllerSource>,
+    },
     /// A new arrangement after the others, a copy of arrangement `copy` when given, else empty; named `name`, else
     /// "Arrangement N" (a copy: "<name> #2"). The result names its id.
     AddArrangement {
@@ -1071,6 +1080,10 @@ pub enum Taken {
     Locks(Vec<(u32, bool)>),
     /// An automation clip's points, by its channel's id.
     Points(u32, Vec<os_model::AutoPoint>),
+    /// An automation clip's targets, by its channel's id.
+    AutomationTargets(u32, Vec<u32>),
+    /// The ordered internal link records, including imported formulas and opaque fields.
+    ControllerLinks(Vec<os_model::ControllerLink>),
     /// A channel as it was before its instrument was replaced, and the id it has now (`Command::ReplaceInstrument`).
     Swap(Box<os_model::Channel>, u32),
     /// Which channels are zipped, by id (as `Locks`).
@@ -1255,6 +1268,8 @@ impl Taken {
                 | Taken::Mutes(_)
                 | Taken::Locks(_)
                 | Taken::Points(..)
+                | Taken::AutomationTargets(..)
+                | Taken::ControllerLinks(_)
                 | Taken::Zips(_)
                 | Taken::Start(..)
                 | Taken::Groups(_)
@@ -1504,6 +1519,8 @@ impl Command {
             Command::SetClips { .. } | Command::SetMarkers { .. } => crate::edit::playlist::ARRANGER_EDIT,
             Command::AddArrangement { .. } => "Add arrangement",
             Command::SetPoints { .. } => crate::edit::playlist::ARRANGER_EDIT,
+            Command::SetAutomationTargets { .. } => "Automation clip targets",
+            Command::SetControllerLink { .. } => "Internal controller link",
             Command::DeleteArrangement { .. } => "Delete arrangement",
             Command::SetArrangement { .. } => "Arrangement name",
             Command::MoveContent { .. } => crate::edit::playlist::ARRANGER_EDIT,
@@ -1664,6 +1681,8 @@ impl Command {
             Command::AddArrangement { .. } | Command::DeleteArrangement { .. } => Taken::Project(Box::new(Side::of(s))),
             Command::SetArrangement { arrangement, .. } => Taken::Arrangement(Box::new(arrangement_of(p, *arrangement)?.clone())),
             Command::SetPoints { channel, .. } => Taken::Points(*channel, auto_of(p, *channel)?.points.clone()),
+            Command::SetAutomationTargets { channel, .. } => Taken::AutomationTargets(*channel, auto_of(p, *channel)?.targets.clone()),
+            Command::SetControllerLink { .. } => Taken::ControllerLinks(p.controller_links.clone()),
             // A wrap moves plugins and what names them across the project.
             Command::WrapEffects { .. } | Command::WrapInstrument { .. } => Taken::Project(Box::new(Side::of(s))),
             Command::LoadTrackState { track, .. } => Taken::Track(Box::new(p.mixer[track_place(p, *track)?].clone())),
@@ -1744,6 +1763,8 @@ impl Command {
                 Taken::Row(id, _) => Taken::Row(*id, channel_row(p, *id)?),
                 Taken::Swap(c, now) => Taken::Swap(Box::new(p.channels[channel_row(p, *now)?].clone()), c.id.0),
                 Taken::Points(ch, _) => Taken::Points(*ch, auto_of(p, *ch)?.points.clone()),
+                Taken::AutomationTargets(ch, _) => Taken::AutomationTargets(*ch, auto_of(p, *ch)?.targets.clone()),
+                Taken::ControllerLinks(_) => Taken::ControllerLinks(p.controller_links.clone()),
                 Taken::Removed(r) => Taken::Deleted(r.thing(), r.made(p)),
                 Taken::Deleted(thing, _) => Taken::Removed(Box::new(super::removal::Removed::of(s, *thing)?)),
             },
@@ -1795,6 +1816,8 @@ impl Command {
             | Taken::Deleted(..)
             | Taken::Row(..)
             | Taken::Points(..)
+            | Taken::AutomationTargets(..)
+            | Taken::ControllerLinks(_)
             | Taken::Swap(..) => {}
         }
     }
@@ -2969,6 +2992,41 @@ impl Command {
                 s.control.settle(s.project.get_mut());
                 none
             }
+            Command::SetAutomationTargets { channel, targets } => {
+                let row = channel_row(&s.project, channel)?;
+                let index = s.project.channels[row].index;
+                let before = &auto_of(&s.project, channel)?.targets;
+                // An imported target we do not understand can stay, or be removed.
+                for (i, &target) in targets.iter().enumerate() {
+                    if before.contains(&target) {
+                        continue;
+                    }
+                    if !crate::edit::automation::has_target(&s.project, target) {
+                        return Err(format!("no automatable control for target {target:#010x}"));
+                    }
+                    if targets.iter().enumerate().any(|(j, &other)| i != j && crate::edit::automation::same_target(target, other)) {
+                        return Err(format!("target {target:#010x} is already linked"));
+                    }
+                }
+                if let Some(a) = s.project.get_mut().automation_mut(index) {
+                    a.targets = targets;
+                }
+                s.touched.repaint = true;
+                none
+            }
+            Command::SetControllerLink { target, source } => {
+                if let Some(source) = source {
+                    if crate::edit::automation::controller_output(&s.project, source).is_none() {
+                        return Err("no such mixer-slot controller output".into());
+                    }
+                    if !crate::edit::automation::has_target(&s.project, target) {
+                        return Err(format!("no automatable control for target {target:#010x}"));
+                    }
+                }
+                crate::edit::automation::set_controller_link(&mut s.project.get_mut().controller_links, target, source);
+                s.touched.repaint = true;
+                none
+            }
             Command::AddArrangement { name, copy } => {
                 let n = s.project.arrangements.iter().map(|a| a.number + 1).max().unwrap_or(0);
                 let mut a = match copy {
@@ -3342,6 +3400,19 @@ fn put(s: &mut crate::session::Session, t: Taken) {
                 }
                 s.touched.repaint = true;
             }
+        }
+        Taken::AutomationTargets(ch, targets) => {
+            if let Ok(row) = channel_row(&s.project, ch) {
+                let index = s.project.channels[row].index;
+                if let Some(a) = s.project.get_mut().automation_mut(index) {
+                    a.targets = targets;
+                    s.touched.repaint = true;
+                }
+            }
+        }
+        Taken::ControllerLinks(links) => {
+            s.project.get_mut().controller_links = links;
+            s.touched.repaint = true;
         }
         Taken::Swap(c, now) => {
             if let Ok(row) = channel_row(&s.project, now) {

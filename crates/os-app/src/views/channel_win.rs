@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -155,7 +156,7 @@ fn paint_clip(ui: &mut Ui, s: &State, body: Rect, kind: String) {
     let t = ui.t;
     let row = s.plugin_channel;
     let Some(ch) = s.session.project.channels.get(row) else { return };
-    let points = s.session.project.automation(ch.index).map_or(0, |a| a.points.len());
+    let (points, targets) = s.session.project.automation(ch.index).map_or((0, 0), |a| (a.points.len(), a.targets.len()));
     let (min, max) = (s.knob(KnobId::ChanPan(row)), s.knob(KnobId::ChanVol(row)));
     let lines = [("Generator", kind), ("Points", points.to_string()), ("Range", format!("{:.0}% to {:.0}%", min * 100.0, max * 100.0))];
     let f = Font::new(15);
@@ -166,6 +167,11 @@ fn paint_clip(ui: &mut Ui, s: &State, body: Rect, kind: String) {
     }
     knob(ui, s, KnobId::ChanPan(row), body.right() - 104.0, body.y + 34.0, "MIN");
     knob(ui, s, KnobId::ChanVol(row), body.right() - 44.0, body.y + 34.0, "MAX");
+    let button = Rect::new(body.x + 11.0, body.y + 71.0, 110.0, 20.0);
+    let look = if button.contains(ui.mouse.0, ui.mouse.1) { super::Look::Hover } else { super::Look::Off };
+    super::button_face(ui, button, look);
+    ui.c.text_center(f, button, t.text, &format!("Targets ({targets})"));
+    ui.hit(button, Action::AutomationTargets(ch.index), "Manage automation targets");
 
     // The LFO's row.
     let ly = body.y + 96.0;
