@@ -6405,7 +6405,7 @@ impl App {
                 }
                 Drag::Velocity { last_x, last_y } => {
                     self.state.session.dirty = true;
-                    self.paint_velocity(last_x, last_y, x, y);
+                    self.paint_piano_controls(last_x, last_y, x, y, false);
                     self.drag = Some(Drag::Velocity { last_x: x, last_y: y });
                 }
                 Drag::ControlErase { last_x } => {
@@ -8123,7 +8123,7 @@ impl App {
 
     /// Set the event panel's property of this channel's notes whose start lies between the last and
     /// current x; in a channel lane, set a control point at every snap step the cursor path crosses.
-    fn paint_velocity(&mut self, last_x: f32, last_y: f32, x: f32, y: f32) {
+    fn paint_piano_controls(&mut self, last_x: f32, last_y: f32, x: f32, y: f32, reset: bool) {
         let (Some(g), Some(panel)) = (self.piano_geom(), self.piano_panel) else { return };
         let lane = self.state.piano.lane;
         if lane.is_channel() {
@@ -8153,7 +8153,7 @@ impl App {
             self.damage_rect(panel);
             return;
         }
-        let v = lane.value_at(panel, y);
+        let v = if reset { lane.get(&Note::step(0, 0)) } else { lane.value_at(panel, y) };
         let (ta, tb) = (g.tick_at(last_x.min(x)), g.tick_at(last_x.max(x)));
         // The notes the cursor's path covers: those starting inside it, and the note already playing where the path
         // begins (the latest start at or before it; before the first note, the first one), so a click anywhere above
@@ -8162,11 +8162,18 @@ impl App {
         let cand = piano::targets(&self.state);
         let starts = || cand.iter().filter_map(|&i| piano::notes(&self.state.session).get(i)).map(|n| n.position);
         let anchor = starts().filter(|&p| p as f32 <= ta).max().or_else(|| starts().min());
-        let hit: Vec<usize> = cand
+        let mut hit: Vec<usize> = cand
             .iter()
             .copied()
             .filter(|&i| piano::notes(&self.state.session).get(i).is_some_and(|n| Some(n.position) == anchor || (n.position as f32 >= ta && n.position as f32 <= tb)))
             .collect();
+        if reset {
+            hit.retain(|&i| lane.get(&piano::notes(&self.state.session)[i]) != v);
+            if hit.is_empty() {
+                return;
+            }
+            piano::snapshot_as(&mut self.state.session, "Reset Piano roll note property");
+        }
         let p = piano::pattern_mut(&mut self.state.session);
         let mut span: Option<(f32, f32)> = None;
         let mut edited = None;
@@ -9484,9 +9491,14 @@ impl App {
                 }
             }
             Action::PianoVelocity => {
-                piano::snapshot(&mut s.session);
-                self.drag = Some(Drag::Velocity { last_x: x, last_y: y });
-                self.paint_velocity(x, y, x, y);
+                let reset = self.alt && !s.piano.lane.is_channel();
+                if reset {
+                    crate::piano_dlg::cancel_note_tool(s);
+                } else {
+                    piano::snapshot(&mut s.session);
+                    self.drag = Some(Drag::Velocity { last_x: x, last_y: y });
+                }
+                self.paint_piano_controls(x, y, x, y, reset);
             }
             Action::PianoKeys => {
                 let k = g.key_at(y).clamp(0, crate::piano::TOP_KEY);
@@ -20198,6 +20210,99 @@ mod tests {
     }
 
     #[test]
+    fn piano_alt_click_resets_the_selected_note_property() {
+        use os_engine::{Engine, PlayMode, SampleLibrary};
+        use os_model::{Clip, ClipSource};
+
+        let (mut app, mut canvas) = piano_with_note(100);
+        let row = app.state.selected_channel;
+        let ch = piano::channel(&app.state).unwrap();
+        let ghost = app.state.session.project.channels[0].index;
+        let pattern = app.state.pattern();
+        let target = Note { key: 60, length: 72, fine_pitch: 140, pan: 78, release: 48, ..Note::step(ch, 192) };
+        let mut neighbor = Note { key: 67, fine_pitch: 151, ..target };
+        neighbor.set_muted(true);
+        let mut ghost = Note { key: 64, channel: ghost, fine_pitch: 112, ..target };
+        ghost.set_muted(true);
+        piano::pattern_mut(&mut app.state.session).notes = vec![ghost, neighbor, target];
+        crate::edit::playlist::arr_mut(&mut app.state.session).clips = vec![Clip::new(500, 384, 0, ClipSource::Pattern(pattern))];
+        let wav = std::env::temp_dir().join(format!("lemon-piano-lane-reset-{}.wav", std::process::id()));
+        let wave: Vec<_> = (0..24_000).flat_map(|i| [0.3 * (std::f32::consts::TAU * (i % 240) as f32 / 240.0).sin(); 2]).collect();
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&wav).unwrap(), 48_000, &wave).unwrap();
+        app.state.session.project.get_mut().channels[row].sample_path = Some(wav.to_string_lossy().into_owned());
+        app.mark_saved();
+        let history = app.state.session.history.done;
+        let score = |app: &App| app.state.session.project.pattern(pattern).unwrap().notes.iter()
+            .map(|n| (*n, n.id.0)).collect::<Vec<_>>();
+        let original = score(&app);
+        let render = |app: &App| {
+            let project = crate::rack::play_project(&app.state);
+            Engine::new(&project, &mut SampleLibrary::default(), 48_000, PlayMode::Song).render_all(512)
+        };
+        let audio = render(&app);
+        let onset = (692.0 * 48_000.0 * 60.0 / (app.state.tempo() * f64::from(app.state.session.project.ppq))) as usize;
+        let period = |data: &[f32]| {
+            let mut before = 0.0;
+            let crossings: Vec<_> = data[2 * (onset + 200)..2 * (onset + 3200)].chunks_exact(2).enumerate()
+                .filter_map(|(i, f)| (std::mem::replace(&mut before, f[0]) < 0.0 && f[0] >= 0.0).then_some(i))
+                .collect();
+            assert!(crossings.len() > 10);
+            let mut periods: Vec<_> = crossings.windows(2).map(|p| p[1] - p[0]).collect();
+            periods.sort_unstable();
+            periods[periods.len() / 2]
+        };
+        let tuned = period(&audio);
+        assert!((240.0 / tuned as f32 - 2.0f32.powf(2.0 / 12.0)).abs() < 0.008);
+
+        frame(&mut app, &mut canvas, None);
+        let target_index = original.iter().position(|(n, _)| n.key == 60).unwrap();
+        let target = hit_rect(&app, &Action::PianoNote(target_index));
+        app.ctrl = true;
+        click(&mut app, &mut canvas, target);
+        app.ctrl = false;
+        let menu = hit_rect(&app, &Action::PianoLaneMenu);
+        click(&mut app, &mut canvas, menu);
+        let lane = piano::Lane::FinePitch;
+        let index = piano::Lane::ALL.iter().position(|&item| item == lane).unwrap();
+        let item = hit_rect(&app, &Action::PianoLanePick(index));
+        click(&mut app, &mut canvas, item);
+        let g = app.piano_geom().unwrap();
+        let x = g.x_of(192.0);
+        let y = lane.y_of(app.piano_panel.unwrap(), 180);
+        let reset = |app: &mut App, canvas: &mut Canvas| {
+            app.alt = true;
+            app.mouse_move(x, y);
+            app.mouse_down();
+            app.mouse_up();
+            app.alt = false;
+            frame(app, canvas, None);
+        };
+        let mut expected = original.clone();
+        expected[target_index].0.fine_pitch = 120;
+        reset(&mut app, &mut canvas);
+        assert_eq!(score(&app), expected, "Alt-click resets the selected pitch to neutral independently of pointer height");
+        assert_eq!(app.state.piano.selection(pattern, Some(ch)), [target_index]);
+        assert_eq!(app.state.session.history.done, history + 1);
+        let reset_audio = render(&app);
+        assert_eq!(period(&reset_audio), 240);
+
+        reset(&mut app, &mut canvas);
+        assert_eq!(app.state.session.history.done, history + 1, "an already neutral pitch needs no Undo");
+        let path = std::env::temp_dir().join(format!("lemon-piano-lane-reset-{}.lemon", std::process::id()));
+        app.save_to(path.clone());
+        let mut reopened = App::new(None);
+        crate::project_io::open_headless(&mut reopened.state.session, &path).unwrap();
+        assert_eq!(score(&reopened), expected);
+        assert_eq!(render(&reopened), reset_audio);
+        std::fs::remove_file(path).unwrap();
+        app.undo_key(false);
+        assert_eq!(score(&app), original);
+        assert_eq!(render(&app), audio);
+        assert_eq!(app.state.session.history.done, history);
+        std::fs::remove_file(wav).unwrap();
+    }
+
+    #[test]
     fn piano_playback_and_draw_audition_use_score_notes() {
         use crate::device::sim;
         use crate::keys::Key;
@@ -21576,7 +21681,7 @@ mod tests {
         let (low, high) = (panel.bottom() - panel.h * 0.1, panel.y + panel.h * 0.1);
         let click = |app: &mut App, tick: f32, y: f32| {
             let x = g.x_of(tick);
-            app.paint_velocity(x, y, x, y);
+            app.paint_piano_controls(x, y, x, y, false);
         };
         click(&mut app, 10.0, low);
         let first = vel(&app);
