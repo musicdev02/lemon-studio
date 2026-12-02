@@ -517,6 +517,7 @@ pub fn regroup_copies(s: &mut crate::session::Session, from: usize) {
     let mut used: Vec<u16> = arr.clips[..from.min(arr.clips.len())].iter().map(Clip::group).collect();
     let mut map: HashMap<u16, u16> = HashMap::new();
     for c in arr.clips.iter_mut().skip(from) {
+        c.id = os_model::Id::NONE;
         c.recording = None;
         let g = c.group();
         if g != 0 {
