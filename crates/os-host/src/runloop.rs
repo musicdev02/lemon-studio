@@ -83,15 +83,16 @@ pub fn add_timer(period: Duration, call: impl FnMut() + 'static) -> Token {
 /// Removes a descriptor or timer; whether it was registered.
 pub fn remove(token: Token) -> bool {
     // Dropping a registration can release a plugin interface whose callback reenters the run loop.
-    let (fd, timer) = LOOP.with(|l| unlink(&mut l.borrow_mut(), token));
-    fd.is_some() || timer.is_some()
+    LOOP.try_with(|l| unlink(&mut l.borrow_mut(), token))
+        .is_ok_and(|(fd, timer)| fd.is_some() || timer.is_some())
 }
 
 /// Detaches all these registrations before releasing a target, which may fault during editor teardown.
 pub fn remove_all(tokens: impl IntoIterator<Item = Token>) {
-    let removed: Vec<_> = LOOP.with(|l| {
+    // Deferred plugin destruction can run after this thread's loop has already released all registrations.
+    let removed = LOOP.try_with(|l| {
         let mut l = l.borrow_mut();
-        tokens.into_iter().map(|token| unlink(&mut l, token)).collect()
+        tokens.into_iter().map(|token| unlink(&mut l, token)).collect::<Vec<_>>()
     });
     drop(removed);
 }
