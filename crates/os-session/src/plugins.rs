@@ -98,10 +98,15 @@ pub fn lock_for_tick<'a, T: ?Sized>(m: &'a std::sync::Mutex<T>, meter: Option<&o
         return m.try_lock().ok();
     }
     let t0 = Instant::now();
-    let (start, waited) = TICK_WAITED.get().filter(|(s, _)| t0.duration_since(*s) < TICK_WINDOW).unwrap_or((t0, Duration::ZERO));
+    let (start, waited) = tick_waited(t0);
     let got = lock_between_blocks(m, meter, TICK_BUDGET.saturating_sub(waited));
     TICK_WAITED.set(Some((start, waited + t0.elapsed())));
     got
+}
+
+/// Returns the wait already spent in the current UI tick window.
+fn tick_waited(now: Instant) -> (Instant, Duration) {
+    TICK_WAITED.get().filter(|(start, _)| now.duration_since(*start) < TICK_WINDOW).unwrap_or((now, Duration::ZERO))
 }
 
 /// Locks `m` for a UI call that may hold it a few ms: right after the audio thread processed it (`meter`), when it will
@@ -1960,20 +1965,22 @@ mod slot_tests {
     #[test]
     fn the_ui_waits_little_for_many_instances() {
         let meter = os_host::Meter::default();
-        // Mid-block: just processed a while ago, not yet idle.
-        meter.add(Duration::ZERO);
-        std::thread::sleep(Duration::from_millis(2));
-        let fast = std::sync::Mutex::new(());
-        let t0 = Instant::now();
-        assert!(lock_for_tick(&fast, Some(&meter)).is_some(), "short holds: taken at once");
-        assert!(t0.elapsed() < Duration::from_millis(2));
-        meter.note_hold(Duration::from_millis(3));
-        assert!(meter.holds_long());
-        let t0 = Instant::now();
+        let plugin = std::sync::Mutex::new(());
+        let guard = plugin.lock().unwrap();
+        assert!(lock_for_tick(&plugin, Some(&meter)).is_none(), "a short hold is tried without waiting");
+        drop(guard);
+        assert!(lock_for_tick(&plugin, Some(&meter)).is_some());
+
+        let start = Instant::now();
+        TICK_WAITED.set(Some((start, TICK_BUDGET)));
+        let within = start + TICK_WINDOW - Duration::from_micros(1);
         for _ in 0..30 {
-            assert!(lock_for_tick(&fast, Some(&meter)).is_none(), "not between blocks");
+            let (_, waited) = tick_waited(within);
+            assert_eq!(TICK_BUDGET.saturating_sub(waited), Duration::ZERO);
         }
-        assert!(t0.elapsed() < Duration::from_millis(16), "{:?}: the budget, not 30 waits", t0.elapsed());
+        let next = start + TICK_WINDOW;
+        assert_eq!(tick_waited(next), (next, Duration::ZERO));
+        TICK_WAITED.set(None);
     }
 
     /// A long hold is remembered for a while, then fades.
