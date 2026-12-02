@@ -227,6 +227,8 @@ pub struct Module {
     factory: Option<VstPtr<dyn IPluginFactory>>,
     host: Com<HostApp>,
     lib: Option<libloading::Library>,
+    /// This factory explicitly declares that its pinned NIH adapter caches the previous VST 3 process mode.
+    prime_mode_setup: bool,
     /// An address in the module's code (its factory's method table): which module the crash guard stops when it
     /// crashes.
     code: usize,
@@ -261,7 +263,9 @@ impl Module {
         unsafe {
             let code = if factory.is_null() { 0 } else { *(factory as *const usize) };
             let factory = owned::<dyn IPluginFactory>(factory);
-            let mut m = Module { path: path.to_path_buf(), plugins: Vec::new(), classes: Vec::new(), factory: None, host: HostApp::create(), lib, code, url: String::new() };
+            let prime_mode_setup = lib.as_ref().is_some_and(|l| l.get::<*const u8>(b"LEMON_SAMPLER_VST3_MODE_SETUP_V1\0").is_ok());
+            let mut m = Module { path: path.to_path_buf(), plugins: Vec::new(), classes: Vec::new(),
+                factory: None, host: HostApp::create(), lib, prime_mode_setup, code, url: String::new() };
             let Some(factory) = factory else { return Err(format!("{}: no plug-in factory", file.display())) };
             if let Some(f3) = factory.cast::<dyn IPluginFactory3>() {
                 f3.set_host_context(m.host.raw());
@@ -501,6 +505,8 @@ pub struct Plugin {
     /// Active at this rate (0 = inactive).
     rate: u32,
     process_mode: i32,
+    /// The last successful setup's mode for a factory that opts in to priming on mode changes.
+    last_setup_mode: Option<i32>,
     wanted_rate: AtomicU32,
     processing: bool,
     max_frames: u32,
@@ -624,6 +630,7 @@ impl Plugin {
                 can_edit: false,
                 rate: 0,
                 process_mode: ProcessModes::kRealtime as i32,
+                last_setup_mode: module.prime_mode_setup.then_some(ProcessModes::kRealtime as i32),
                 wanted_rate: AtomicU32::new(0),
                 processing: false,
                 max_frames: MAX_FRAMES,
@@ -872,6 +879,15 @@ impl Plugin {
                     eprintln!("[os-vst3] {} refused {rate} Hz in process mode {}", self.desc.name, self.process_mode);
                 }
                 return false;
+            }
+            if let Some(last_mode) = &mut self.last_setup_mode {
+                // NIH's VST 3 adapter writes the old mode to BufferConfig before updating its current mode.
+                // A second setup copies the requested mode into BufferConfig before initialize reads it.
+                if std::mem::replace(last_mode, self.process_mode) != self.process_mode
+                    && self.processor.setup_processing(&setup) != kResultOk
+                {
+                    return false;
+                }
             }
             if self.component.set_active(1) != kResultOk {
                 return false;

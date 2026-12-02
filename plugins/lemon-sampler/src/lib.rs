@@ -951,6 +951,13 @@ impl Vst3Plugin for LemonSampler {
 nih_export_clap!(LemonSampler);
 #[cfg(not(feature = "linked"))]
 nih_export_vst3!(LemonSampler);
+
+/// VST3 host compatibility marker for this bundle's pinned NIH adapter. After a process-mode change, one extra
+/// setup before activation puts the new mode into the adapter's BufferConfig, which otherwise holds the prior mode.
+#[cfg(not(feature = "linked"))]
+#[unsafe(no_mangle)]
+pub static LEMON_SAMPLER_VST3_MODE_SETUP_V1: u8 = 1;
+
 os_plugkit::linked_clap_entry!(LemonSampler);
 
 #[cfg(test)]

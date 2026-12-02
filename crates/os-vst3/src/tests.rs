@@ -481,6 +481,38 @@ fn hosts_a_plugin_from_env() {
     }
 }
 
+/// An installed standalone Sampler selects its exact resampler for HQ and restores its live one afterwards.
+#[test]
+fn installed_sampler_switches_resampling_quality_with_the_process_mode() {
+    let Some(path) = std::env::var_os("OS_VST3_QUALITY_SAMPLER") else { return };
+    let module = Module::load(Path::new(&path)).unwrap();
+    let desc = module.plugins().iter().find(|d| d.name == "Lemon Sampler").unwrap();
+    let shared = module.clone().create(&desc.id).unwrap();
+    let mut plugin = shared.lock().unwrap();
+    let wave = tone("os-vst3-mode.wav", 16000);
+    assert!(plugin.load_state(&sampler_state(&wave, "")));
+    let rate = 48000;
+    assert!(plugin.activate(rate));
+    let mut render = |offline| {
+        plugin.set_offline(offline);
+        plugin.note_on(0, 67, 100.0 / 128.0);
+        let (mut left, mut right) = (vec![0.0; 1024], vec![0.0; 1024]);
+        plugin.process(rate, &mut left, &mut right);
+        assert!(peak(&left) > 0.1);
+        left
+    };
+    let live = render(false);
+    let hq = render(true);
+    let restored = render(false);
+    let max_delta = |a: &[f32], b: &[f32]| {
+        a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max)
+    };
+    let (hq_delta, restored_delta) = (max_delta(&live, &hq), max_delta(&live, &restored));
+    eprintln!("Lemon Sampler live vs HQ max delta {hq_delta}, live vs restored {restored_delta}");
+    std::fs::remove_file(wave).unwrap();
+    assert!(hq_delta > 0.0 && restored_delta == 0.0, "HQ delta {hq_delta}, restored live delta {restored_delta}");
+}
+
 #[test]
 fn installed_gain_applies_automation_in_offline_and_realtime_modes() {
     let Some(path) = std::env::var_os("OS_VST3_OFFLINE_FIXTURE") else { return };
