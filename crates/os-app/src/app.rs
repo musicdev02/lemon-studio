@@ -20636,6 +20636,125 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn playlist_stems_and_consolidation_keep_zero_send_keys_and_controller_audio() {
+        check_playlist_render_context(false);
+    }
+
+    #[test]
+    fn playlist_stems_keep_a_dedicated_key_with_a_direct_master_send() {
+        check_playlist_render_context(true);
+    }
+
+    fn check_playlist_render_context(direct_key: bool) {
+        use crate::playlist as pl;
+        use std::sync::{Arc, Mutex};
+
+        struct Duck;
+        impl os_engine::HostedEffect for Duck {
+            fn process_fx(&mut self, _: u32, _: &mut [f32], _: &mut [f32]) {}
+            fn process_fx_keyed(&mut self, _: u32, left: &mut [f32], right: &mut [f32], key: (&[f32], &[f32])) {
+                for (h, k) in left.iter_mut().zip(key.0).chain(right.iter_mut().zip(key.1)) {
+                    *h *= 1.0 - k.abs();
+                }
+            }
+        }
+
+        struct Level(f32);
+        impl os_engine::HostedEffect for Level {
+            fn process_fx(&mut self, _: u32, left: &mut [f32], _: &mut [f32]) {
+                self.0 = left.iter().map(|x| x.abs()).fold(0.0, f32::max);
+            }
+            fn reset_fx(&mut self) {
+                self.0 = 0.0;
+            }
+            fn control_fx(&self, _: usize) -> Option<f32> {
+                Some(self.0)
+            }
+        }
+
+        let mut app = App::new(None);
+        let dir = std::env::temp_dir().join(format!("lemon-stem-keys-{}-{direct_key}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        app.state.session.path = Some(dir.join("Keys.lemon"));
+        app.state.session.project = crate::locked::Locked::new(test_project());
+        app.state.set_tempo(120.0);
+        for (track, (name, bars)) in [
+            ("Music", [0.4; 4]),
+            ("Key", [0.0, 0.5, 0.5, 0.0]),
+            ("Controller", [0.8, 0.8, 0.4, 0.4]),
+            ("Audible donor", [0.9; 4]),
+        ].into_iter().enumerate() {
+            let path = dir.join(format!("{name}.wav"));
+            let frames = bars.into_iter().flat_map(|v| std::iter::repeat_n(v, 44_100 / 2)).collect::<Vec<f32>>();
+            let mut file = std::fs::File::create(&path).unwrap();
+            os_engine::wav::write_f32_stereo(&mut file, 44_100, &frames).unwrap();
+            drop(file);
+            pl::add_audio_clip_in(&mut app.state, &path.to_string_lossy(), track as u16, 0, Some(track as u16 + 1)).expect("audio clip");
+        }
+        let p = app.state.session.project.get_mut();
+        p.mixer[2].routes = if direct_key { vec![0, 1] } else { vec![1] };
+        p.mixer[2].send_levels = vec![(1, 0.0)];
+        p.mixer[3].routes.clear();
+        // This donor sends to the master. It can also feed the key input numbered 2, which this slot does not read.
+        p.mixer[4].routes = vec![0, 1];
+        p.mixer[4].send_levels = vec![(1, 0.0)];
+        let wrapped = os_flp::wrapper::encode(None, &os_model::PluginRef::default());
+        let state = os_flp::wrapper::set_input_port(&wrapped, 1, 1).unwrap();
+        p.mixer[1].slots[0] = Some(os_model::SlotPlugin { id: os_model::Id::NONE, name: os_flp::wrapper::WRAPPER.into(), state });
+        p.mixer[3].slots[0] = Some(os_model::SlotPlugin { id: os_model::Id::NONE, name: "Fixture controller".into(), state: Vec::new() });
+        let target = os_model::target::mixer(1, os_model::target::MIXER_VOLUME);
+        p.controller_links.push(os_model::ControllerLink::new(0x7000 + 3 * 64, 0, target));
+        app.state.session.transport.set_effects(vec![
+            (1, 0, Arc::new(Mutex::new(Duck))),
+            (3, 0, Arc::new(Mutex::new(Level(0.0)))),
+        ]);
+
+        // Reference playback through the normal export; the direct donor is muted but both control paths play.
+        let mut song = crate::rack::play_project(&app.state);
+        song.arrangement_mut().unwrap().clips.iter_mut().find(|c| c.track == 3).unwrap().muted = true;
+        if direct_key {
+            song.mixer[2].send_levels.push((0, 0.0));
+        }
+        let reference_path = dir.join("Reference.wav");
+        let mut reference_job = crate::export::Job::wav(&reference_path);
+        reference_job.options.tail = crate::export::Tail::Cut;
+        reference_job.span = Some((0, 192));
+        app.start_export_of(reference_job, song, true);
+        assert!(finish_playlist_render(&mut app).starts_with("Exported"));
+        let reference = os_engine::sample::load(&reference_path).unwrap();
+        let level = |s: &os_engine::sample::Sample, time: f64| s.left[(time * f64::from(s.rate)) as usize];
+        assert!((level(&reference, 0.1) - 0.4).abs() < 0.025, "music at unity");
+        assert!((level(&reference, 0.35) - 0.2).abs() < 0.025, "key ducks music");
+        assert!(level(&reference, 0.85) < 0.25, "controller turns music down");
+        assert!(level(&reference, 0.65) < level(&reference, 0.85) * 0.6, "both inputs work");
+
+        pl::run(&mut app, pl::Cmd::ExportTracks).unwrap();
+        assert!(finish_playlist_render(&mut app).starts_with("Exported 4 tracks"));
+        let stem = os_engine::sample::load(&dir.join("Rendered/Keys tracks/01 Track 1.wav")).unwrap();
+        let donor = os_engine::sample::load(&dir.join("Rendered/Keys tracks/04 Track 4.wav")).unwrap();
+        assert!(level(&donor, 0.1) > 0.8);
+        if direct_key {
+            let key = os_engine::sample::load(&dir.join("Rendered/Keys tracks/02 Track 2.wav")).unwrap();
+            assert!((level(&key, 0.35) - 0.5).abs() < 0.025, "the key keeps its own master send");
+            assert_eq!(app.state.session.project.mixer[2].send_levels, [(1, 0.0)]);
+        }
+        for time in [0.1, 0.35, 0.65, 0.85] {
+            assert!((level(&stem, time) - level(&reference, time)).abs() < 1e-4, "stem equals routed reference at {time}");
+        }
+
+        app.state.playlist.sel = vec![0];
+        pl::run(&mut app, pl::Cmd::Consolidate).unwrap();
+        let message = finish_playlist_render(&mut app);
+        let path = message.strip_prefix("Consolidated to ").expect(&message);
+        let consolidated = os_engine::sample::load(std::path::Path::new(path)).unwrap();
+        for time in [0.1, 0.35, 0.65, 0.85] {
+            assert!((level(&consolidated, time) - level(&reference, time)).abs() < 1e-4, "bounce equals routed reference at {time}");
+        }
+        assert!(pl::clips(&app.state.session)[1..4].iter().all(|clip| !clip.muted));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Tools menu (spec: ui/playlist.md §10): quick quantize moves clip starts onto the snap grid (one undo step);
     /// export renders every playing track to its own file, all as long as the song.
     #[test]

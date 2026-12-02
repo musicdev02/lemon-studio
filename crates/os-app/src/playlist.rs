@@ -7,6 +7,8 @@
 //! Playlist state and editing: tools, clips, tracks, time markers, automation points, undo.
 // spec: ui/playlist.md; flp/events/playlist.md (clips, windows, markers); flp/events/automation.md
 
+mod render_context;
+
 use std::borrow::Cow;
 #[cfg(test)]
 use std::collections::HashMap;
@@ -5373,11 +5375,7 @@ fn next_track(app: &mut App) -> String {
         return message;
     }
     let mut p = (**project).clone();
-    let mut only = p.arrangement().map(|arr| arr.clips.clone()).unwrap_or_default();
-    only.retain(|c| c.track == t || automation_source(&p, c.source));
-    if let Some(arr) = p.arrangement_mut() {
-        arr.clips = only;
-    }
+    render_context::isolate(&mut p, |c| c.track == t);
     let stem = crate::pattern_render::file_stem(dir, &format!("{:02} {name}", t + 1));
     let job = render_job(&app.state, dir, &stem, 0, *end, true);
     app.start_export_of(job, p, true);
@@ -5409,6 +5407,7 @@ fn master_input(p: &mut os_model::Project) {
         automation.targets.retain(|&t| keep(t));
     }
     p.init_controls.retain(|c| keep(c.target));
+    p.controller_links.retain(|c| keep(c.target()));
 }
 
 fn consolidate_track(s: &State, a: u32, b: u32) -> Option<u16> {
@@ -5497,16 +5496,15 @@ pub fn consolidate(app: &mut App) -> String {
     let before = Box::new((*s.session.project).clone());
     let path = s.session.path.clone();
     let mut p = crate::rack::play_project(s);
-    let selected = clips(&s.session).iter().filter(|clip| used.contains(&clip.id.0));
-    if let Some(problem) = unavailable_source(s, &p, selected) {
-        return format!("Consolidate: {problem}");
-    }
-    let mut only = clips(&s.session).to_vec();
-    only.retain(|c| used.contains(&c.id.0) || automation_source(&p, c.source));
     if let Some(arr) = p.arrangement_mut() {
-        arr.clips = only;
+        arr.clips = clips(&s.session).to_vec();
     }
     master_input(&mut p);
+    render_context::isolate(&mut p, |c| used.contains(&c.id.0));
+    let inputs = p.arrangement().into_iter().flat_map(|a| &a.clips);
+    if let Some(problem) = unavailable_source(s, &p, inputs) {
+        return format!("Consolidate: {problem}");
+    }
     let dir = render_dir(s);
     if let Err(e) = std::fs::create_dir_all(&dir) {
         return format!("Consolidate: {e}");

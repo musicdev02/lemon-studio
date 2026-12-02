@@ -1,0 +1,322 @@
+// Copyright (C) 2026 OpenAI
+// SPDX-License-Identifier: GPL-3.0-or-later
+// This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
+
+//! Song context for playlist renders. A zero-send sidechain or a dedicated controller bus can still process audio
+//! while its normal signal stays out of the master mix. A dedicated donor's direct master send can be cut in the
+//! render snapshot. Other audible paths need finer isolation when their clips share a channel or insert.
+
+use std::collections::BTreeSet;
+
+use os_model::{target, ChannelKind, Clip, ClipSource, Project};
+
+pub(super) fn isolate(project: &mut Project, selected: impl Fn(&Clip) -> bool) {
+    let Some(arrangement) = project.arrangement() else { return };
+    let clips: Vec<Clip> = arrangement.clips.iter().copied().filter(|clip| {
+        !clip.muted && arrangement.tracks.get(usize::from(clip.track)).is_none_or(|t| t.enabled)
+    }).collect();
+    let (opened, rerouted) = routing_targets(project);
+    let controllers = controller_tracks(project);
+    let (main, keys) = effect_inputs(project);
+    suppress_direct_donors(project, clips.iter().filter(|c| selected(c)), &opened, &rerouted, &controllers, &keys);
+
+    let (audible, auxiliary) = routing_context(project, &opened, &controllers, &main, &keys);
+    let keep = clips.into_iter().filter(|c| {
+        selected(c)
+            || matches!(c.source, ClipSource::Channel(ch) if project.automation(ch).is_some())
+            || clip_tracks(project, c, &rerouted).is_some_and(|tracks| {
+                tracks.iter().all(|&t| !audible[t]) && tracks.iter().any(|&t| auxiliary[t])
+            })
+    }).collect();
+    if let Some(arrangement) = project.arrangement_mut() {
+        arrangement.clips = keep;
+    }
+}
+
+fn routing_targets(project: &Project) -> (BTreeSet<(u16, u16)>, BTreeSet<u16>) {
+    use target::Target::{ChannelMixerTrack, MixerSend};
+    let mut opened = BTreeSet::new();
+    let mut rerouted = BTreeSet::new();
+    for address in project.patterns.iter().flat_map(|p| p.controls.iter().map(|p| p.kind))
+        .chain(project.automations.iter().flat_map(|a| a.targets.iter().copied()))
+        .chain(project.init_controls.iter().map(|c| c.target))
+        .chain(project.controller_links.iter().map(|c| c.target()))
+    {
+        match target::decode(address) {
+            MixerSend(track, destination) => { opened.insert((track, destination)); }
+            ChannelMixerTrack(channel) => { rerouted.insert(channel); }
+            _ => {}
+        }
+    }
+    (opened, rerouted)
+}
+
+fn controller_tracks(project: &Project) -> BTreeSet<usize> {
+    project.controller_links.iter().filter_map(|link| {
+        let (track, _) = link.source_slot()?;
+        (!matches!(target::decode(link.target()), target::Target::Other(_))).then_some(usize::from(track))
+    }).collect()
+}
+
+/// The sources of saved main and key inputs, in the engine's mixer-input order. A native Limiter or Vocodex
+/// uses the final cable when its index is beyond the list. Hosted wrapper ports have no fallback.
+fn effect_inputs(project: &Project) -> (Vec<BTreeSet<usize>>, Vec<BTreeSet<usize>>) {
+    let mut main_inputs = vec![BTreeSet::new(); project.mixer.len().max(1)];
+    let mut key_inputs = main_inputs.clone();
+    for (t, track) in project.mixer.iter().enumerate().filter(|(_, t)| t.slots.iter().any(Option::is_some)) {
+        let incoming: Vec<usize> = project.mixer.iter().enumerate().skip(1).filter_map(|(i, source)| {
+            (i != t && source.routes.contains(&(t as u16))).then_some(i)
+        }).collect();
+        for (slot, effect) in track.slots.iter().enumerate().filter_map(|(i, s)| Some((i, s.as_ref()?))) {
+            let (main, key) = crate::effect_ports::slot_ports(project, t, slot);
+            let limiter = effect.name == "Fruity Limiter";
+            let vocoder = effect.name.eq_ignore_ascii_case(crate::effect_ports::VOCODEX_FILE_NAME);
+            let key = if limiter {
+                os_engine::effects::limiter::Limiter::from_state(&effect.state, 44_100)
+                    .map_or(0, |limiter| os_engine::effects::Effect::key_input(&limiter))
+            } else {
+                key
+            };
+            if main > 0 {
+                main_inputs[t].extend(incoming.get(main - 1));
+            }
+            if key > 0 {
+                let source = incoming.get(key - 1).or_else(|| (limiter || vocoder).then(|| incoming.last()).flatten());
+                key_inputs[t].extend(source);
+            }
+        }
+    }
+    (main_inputs, key_inputs)
+}
+
+fn extra_output(track: &os_model::MixerTrack) -> bool {
+    // Native Stereo Shaper's difference output follows a cable independently of its ordinary send level.
+    track.slots.iter().flatten().any(|slot| slot.name == "Fruity Stereo Shaper")
+}
+
+fn passes(track: &os_model::MixerTrack, index: usize, destination: u16, opened: &BTreeSet<(u16, u16)>) -> bool {
+    opened.contains(&(index as u16, destination))
+        || track.send_levels.iter().find(|(dest, _)| *dest == destination).is_none_or(|(_, level)| *level != 0.0)
+}
+
+/// Cut only a dedicated donor's ordinary direct master send in the snapshot. No selected source or send may reach
+/// that insert, and every other output must already be sidechain-only. Keep the master cable for its numbered inputs.
+fn suppress_direct_donors<'a>(
+    project: &mut Project,
+    selected: impl IntoIterator<Item = &'a Clip>,
+    opened: &BTreeSet<(u16, u16)>,
+    rerouted: &BTreeSet<u16>,
+    controllers: &BTreeSet<usize>,
+    keys: &[BTreeSet<usize>],
+) {
+    let mut protected = BTreeSet::new();
+    for clip in selected {
+        let Some(tracks) = clip_tracks(project, clip, rerouted) else { return };
+        protected.extend(tracks);
+    }
+    if protected.is_empty() {
+        return;
+    }
+    let mut pending: Vec<usize> = protected.iter().copied().collect();
+    while let Some(index) = pending.pop() {
+        // Master has no mixer outputs.
+        if index == 0 {
+            continue;
+        }
+        for &next in &project.mixer[index].routes {
+            let next = usize::from(next);
+            if next < project.mixer.len() && protected.insert(next) {
+                pending.push(next);
+            }
+        }
+    }
+    let donors: Vec<usize> = project.mixer.iter().enumerate().skip(1).filter_map(|(index, track)| {
+        if protected.contains(&index) || !track.routes.contains(&0) || extra_output(track)
+            || opened.contains(&(index as u16, 0))
+            || track.routes.iter().any(|&d| d != 0 && passes(track, index, d, opened))
+        {
+            return None;
+        }
+        let key = protected.iter().any(|&t| t != 0 && keys[t].contains(&index));
+        (key || controllers.contains(&index)).then_some(index)
+    }).collect();
+    for index in donors {
+        let levels = &mut project.mixer[index].send_levels;
+        if let Some((_, level)) = levels.iter_mut().find(|(destination, _)| *destination == 0) {
+            *level = 0.0;
+        } else {
+            levels.push((0, 0.0));
+        }
+    }
+}
+
+/// Potentially audible paths take account of send automation and controllers that can open a zero-level send.
+fn routing_context(
+    project: &Project,
+    opened: &BTreeSet<(u16, u16)>,
+    controllers: &BTreeSet<usize>,
+    main: &[BTreeSet<usize>],
+    keys: &[BTreeSet<usize>],
+) -> (Vec<bool>, Vec<bool>) {
+    let n = project.mixer.len().max(1);
+    let mut audible = vec![false; n];
+    audible[0] = true;
+    loop {
+        let mut changed = false;
+        for (i, track) in project.mixer.iter().enumerate().skip(1) {
+            if audible[i] {
+                continue;
+            }
+            let extra = extra_output(track);
+            if track.routes.iter().any(|&d| audible.get(usize::from(d)) == Some(&true)
+                && (extra || main[usize::from(d)].contains(&i) || passes(track, i, d, opened)))
+            {
+                audible[i] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut auxiliary = vec![false; n];
+    for &track in controllers {
+        if let Some(flag) = auxiliary.get_mut(track) {
+            *flag = !audible[track];
+        }
+    }
+    // A silent track sending to a master-bound effect bus is a potential key. Follow incoming routes into those
+    // key and controller buses too. Keeping the original routes preserves the plugins' numbered inputs.
+    loop {
+        let mut changed = false;
+        for (i, track) in project.mixer.iter().enumerate().skip(1) {
+            if audible[i] || auxiliary[i] {
+                continue;
+            }
+            let extra = extra_output(track);
+            if track.routes.iter().any(|&d| {
+                let k = usize::from(d);
+                (auxiliary.get(k) == Some(&true) && (extra || main[k].contains(&i) || passes(track, i, d, opened)))
+                    || ((audible.get(k) == Some(&true) || auxiliary.get(k) == Some(&true)) && keys[k].contains(&i))
+            }) {
+                auxiliary[i] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    (audible, auxiliary)
+}
+
+/// Every mixer output a clip can play. A pattern may mix several sources, layers expand to their children and
+/// wrapped instruments can play extra buses. The dynamic destinations stay out of the isolation proof.
+fn clip_tracks(project: &Project, clip: &Clip, rerouted: &BTreeSet<u16>) -> Option<BTreeSet<usize>> {
+    let n = project.mixer.len().max(1);
+    let mut channels: Vec<u16> = match clip.source {
+        ClipSource::Pattern(n) => project.pattern(n).map_or_else(Vec::new, |p| p.notes.iter().map(|note| note.channel).collect()),
+        ClipSource::Channel(ch) => vec![ch],
+    };
+    let mut seen = BTreeSet::new();
+    let mut tracks = BTreeSet::new();
+    while let Some(index) = channels.pop() {
+        if !seen.insert(index) {
+            continue;
+        }
+        let channel = project.channel(index)?;
+        if channel.kind == ChannelKind::Layer {
+            channels.extend(&channel.layer_children);
+            continue;
+        }
+        if channel.kind == ChannelKind::Automation {
+            continue;
+        }
+        if rerouted.contains(&index) || crate::drums::is_fpc(channel)
+            || channel.plugin.as_deref() == Some(crate::lemon_midi_out::LEMON_MIDI_OUT)
+        {
+            return None;
+        }
+        let track = usize::from(channel.mixer_track).min(n - 1);
+        let outputs = crate::effect_ports::channel_outputs(channel);
+        tracks.insert(track);
+        tracks.extend(outputs.into_iter().filter_map(|offset| {
+            (offset != 0 && offset < n - track).then(|| track + offset)
+        }));
+    }
+    Some(tracks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use os_model::{Arrangement, ControlPoint, Id, MixerTrack, Pattern, SlotPlugin};
+
+    fn keyed_project() -> Project {
+        let tracks = (0..3).map(MixerTrack::new).collect();
+        let mut project = Project { mixer: tracks, ..Default::default() };
+        let wrapped = os_flp::wrapper::encode(None, &os_model::PluginRef::default());
+        let state = os_flp::wrapper::set_input_port(&wrapped, 1, 1).unwrap();
+        project.mixer[1].slots[0] = Some(SlotPlugin { id: Id::NONE, name: os_flp::wrapper::WRAPPER.into(), state });
+        project.mixer[2].routes = vec![1];
+        project.mixer[2].send_levels = vec![(1, 0.0)];
+        let mut channel = crate::edit::playlist::audio_clip_channel();
+        channel.mixer_track = 2;
+        project.channels = vec![channel];
+        let clip = Clip::new(0, 96, 1, ClipSource::Channel(0));
+        project.arrangements = vec![Arrangement { clips: vec![clip], ..Default::default() }];
+
+        project
+    }
+
+    #[test]
+    fn a_send_that_can_be_opened_keeps_its_clips_out_of_other_stems() {
+        let mut project = keyed_project();
+        let original = project.arrangement().unwrap().clips.clone();
+        let mut bounce = project.clone();
+        isolate(&mut bounce, |_| false);
+        assert_eq!(bounce.arrangement().unwrap().clips, original);
+
+        project.patterns = vec![Pattern {
+            controls: vec![ControlPoint {
+                kind: target::mixer(2, 64 + 1),
+                id: Id::NONE,
+                position: 0,
+                value: 12_800,
+            }],
+            ..Default::default()
+        }];
+        isolate(&mut project, |_| false);
+        assert!(project.arrangement().unwrap().clips.is_empty());
+    }
+
+    #[test]
+    fn a_shared_insert_keeps_its_master_send_and_excludes_the_other_clip() {
+        let mut project = keyed_project();
+        project.mixer[1].routes.push(2);
+        project.mixer[2].routes.push(0);
+        let mut music = crate::edit::playlist::audio_clip_channel();
+        music.index = 1;
+        music.mixer_track = 1;
+        project.channels.push(music);
+        let selected = Clip::new(0, 96, 0, ClipSource::Channel(1));
+        project.arrangement_mut().unwrap().clips.push(selected);
+
+        isolate(&mut project, |clip| clip.track == 0);
+
+        assert_eq!(project.arrangement().unwrap().clips, [selected]);
+        assert_eq!(project.mixer[2].send_levels, [(1, 0.0)]);
+    }
+
+    #[test]
+    fn a_wrapped_main_input_can_play_even_when_its_send_is_zero() {
+        let mut project = keyed_project();
+        let slot = project.mixer[1].slots[0].as_mut().unwrap();
+        slot.state = os_flp::wrapper::set_input_port(&slot.state, 0, 1).unwrap();
+
+        isolate(&mut project, |_| false);
+
+        assert!(project.arrangement().unwrap().clips.is_empty());
+    }
+}
