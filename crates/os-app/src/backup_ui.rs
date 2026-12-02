@@ -126,14 +126,15 @@ mod tests {
     /// Backups are named for their time; past Maximum the oldest go. Saving over a file keeps the old one.
     #[test]
     fn backups_and_overwritten_copies() {
-        let dir = scratch("files");
+        let root = scratch("files");
         let mut app = App::new(None);
-        let work = dir.join("work");
+        let work = root.join("work");
         std::fs::create_dir_all(&work).unwrap();
         let song = work.join("song.flp");
         app.save_to(song.clone());
         assert!(song.is_file());
-        assert_eq!(names(&dir), ["work"], "a new file: nothing saved over");
+        assert_eq!(names(&root), ["work"], "a new file: nothing saved over");
+        let dir = project_folder(&root, &song);
         app.state.set_tempo(99.0);
         app.save_to(song.clone());
         let over: Vec<String> = names(&dir).into_iter().filter(|n| n.starts_with("song (overwritten on ")).collect();
@@ -160,7 +161,50 @@ mod tests {
         assert_eq!(auto, [file_name("song", "autosaved", at(10, 1, 12, 6)), file_name("song", "autosaved", at(10, 1, 13, 0))]);
         prefs::set_number(&prefs::BACKUP_MAXIMUM, prefs::BACKUP_MAXIMUM.default);
         assert_eq!(app.state.session.path.as_deref(), Some(song.as_path()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn same_named_projects_keep_distinct_backups_and_retention() {
+        let dir = scratch("collision");
+        let left_path = dir.join("one/Song.lemon");
+        let right_path = dir.join("two/Song.lemon");
+        for path in [&left_path, &right_path] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        let mut left = App::new(None);
+        let mut right = App::new(None);
+        left.state.set_tempo(101.0);
+        right.state.set_tempo(202.0);
+        left.save_to(left_path.clone());
+        right.save_to(right_path.clone());
+        left.state.set_tempo(111.0);
+        right.state.set_tempo(212.0);
+        let same_minute = at(8, 15, 20, 1);
+        let first = left.write_backup(same_minute).unwrap().unwrap();
+        let second = right.write_backup(same_minute).unwrap().unwrap();
+        let tempo = |path: &Path| crate::project_io::read(path).unwrap().1.tempo;
+        assert_ne!(first, second);
+        assert_eq!((tempo(&first), tempo(&second)), (Some(111.0), Some(212.0)));
+
+        left.save_to(left_path.clone());
+        right.save_to(right_path.clone());
+        let overwritten = |dir: &Path| {
+            let file = names(dir).into_iter().find(|n| n.starts_with("Song (overwritten on ")).unwrap();
+            tempo(&dir.join(file))
+        };
+        assert_eq!((overwritten(first.parent().unwrap()), overwritten(second.parent().unwrap())), (Some(101.0), Some(202.0)));
+        prefs::set_number(&prefs::BACKUP_MAXIMUM, 1);
+        right.state.set_tempo(222.0);
+        let followup = right.write_backup(at(12, 31, 23, 59)).unwrap().unwrap();
+        assert!(!second.exists());
+        assert!(first.is_file());
+        assert_eq!(tempo(&followup), Some(222.0));
+        right.revert_to_backup();
+        assert_eq!(right.state.tempo(), 222.0);
+        assert_eq!(right.state.session.path.as_deref(), Some(right_path.as_path()));
+        prefs::set_number(&prefs::BACKUP_MAXIMUM, prefs::BACKUP_MAXIMUM.default);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// File ▸ Backup: Autosave and Location are live combos, Maximum a live value box the wheel moves within 1 to 999.

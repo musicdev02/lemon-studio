@@ -5,9 +5,10 @@
 
 //! Project backups (settings window, File ▸ Backup). While a project is open the interval of the Autosave choice runs;
 //! when it ends and the project changed since the last backup or save, the project is written to
-//! `<user folder>/Projects/Backup` as `<name> (autosaved on M-D-YYYY at HhMM).flp`, and the oldest autosaves of that
-//! name beyond Maximum are deleted. Saving over a file first copies the old file there as
-//! `<name> (overwritten on M-D-YYYY at HhMM).flp`. With Location's "project data folder" (the default), a project with a
+//! `<user folder>/Projects/Backup` as `<name> (autosaved on M-D-YYYY at HhMM).lemon`, and the oldest autosaves of that
+//! project beyond Maximum are deleted. Saving over a file first copies the old file there as
+//! `<name> (overwritten on M-D-YYYY at HhMM).lemon`. Named projects each have a directory within the backup folder.
+//! With Location's "project data folder" (the default), a project with a
 //! data folder backs up to `<data folder>/Backup` instead (`crate::data_folder::backup_folder`). Not yet: Never's
 //! reminder and the backups "before risky operations".
 // spec: ui/settings-choices.md "Backup files", ui/data-folder.md §3
@@ -17,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{Datelike, NaiveDateTime, Timelike};
 use os_model::Project; // This code is a part of L e m o n S t u d i o.
+use sha2::{Digest, Sha256};
 
 use crate::prefs;
 
@@ -27,7 +29,7 @@ pub struct Backup {
     every: Option<Duration>,
     due: Option<Instant>,
     /// The project and tempo of the last backup.
-    last: Option<(Project, f64)>,
+    last: Option<(Option<PathBuf>, Project, f64)>,
 }
 
 /// The interval of Autosave entry `i`: Never none, Rarely 15, Occasionally 10, Regularly 5, Frequently 5, Very
@@ -66,6 +68,21 @@ pub fn file_name(name: &str, what: &str, t: NaiveDateTime) -> String {
 /// The name backups give the project: its file's, or `untitled` for a project never saved.
 pub fn project_name(path: Option<&Path>) -> String {
     path.and_then(Path::file_stem).map_or_else(|| "untitled".to_string(), |n| n.to_string_lossy().into_owned())
+}
+
+/// A stable directory for this project file within a potentially shared backup location.
+pub fn project_folder(base: &Path, project: &Path) -> PathBuf {
+    let path = std::fs::canonicalize(project).unwrap_or_else(|_| {
+        let absolute = std::path::absolute(project).unwrap_or_else(|_| project.to_path_buf());
+        if let Some((parent, name)) = absolute.parent().zip(absolute.file_name())
+            && let Ok(parent) = std::fs::canonicalize(parent)
+        {
+            return parent.join(name);
+        }
+        absolute
+    });
+    let digest = Sha256::digest(path.as_os_str().as_encoded_bytes());
+    base.join(format!("{digest:x}"))
 }
 
 /// When file `file` was autosaved, if it is an autosave of `name`: (year, month, day, hour, minute).
@@ -109,6 +126,7 @@ pub fn prune(dir: &Path, name: &str, max: usize) {
 /// `<name> (overwritten on ...).flp` (a copy of that name made earlier in the same minute is kept).
 pub fn keep_overwritten(target: &Path, dir: Option<PathBuf>) {
     let Some(dir) = dir.filter(|_| target.is_file()) else { return };
+    let dir = project_folder(&dir, target);
     let to = dir.join(file_name(&project_name(Some(target)), "overwritten", chrono::Local::now().naive_local()));
     if !to.exists() && std::fs::create_dir_all(&dir).is_ok() {
         let _ = std::fs::copy(target, to);
@@ -139,7 +157,7 @@ pub fn changed_since(ses: &crate::session::Session, unsaved: bool) -> bool {
 
 /// Compares the project that will be backed up, which can omit an interface's audible preview.
 pub fn changed_since_project(ses: &crate::session::Session, unsaved: bool, project: &Project) -> bool {
-    unsaved && ses.backup.last.as_ref().is_none_or(|(p, t)| p != project || *t != ses.tempo())
+    unsaved && ses.backup.last.as_ref().is_none_or(|(path, p, t)| path != &ses.path || p != project || *t != ses.tempo())
 }
 
 /// Where a backup named for local time `t` goes (`place`).
@@ -153,6 +171,7 @@ pub enum Place {
 /// Where the backup named for local time `t` goes, its folder made.
 pub fn place(ses: &crate::session::Session, t: NaiveDateTime) -> Result<Place, String> {
     let dir = crate::data_folder::backup_folder(ses, ses.path.as_deref()).ok_or_else(|| "no user folder".to_string())?;
+    let dir = if let Some(path) = ses.path.as_deref() { project_folder(&dir, path) } else { dir };
     let name = project_name(ses.path.as_deref());
     let target = dir.join(file_name(&name, "autosaved", t));
     if target.exists() {
@@ -164,7 +183,7 @@ pub fn place(ses: &crate::session::Session, t: NaiveDateTime) -> Result<Place, S
 
 /// A backup of `snap` was written to `target`: it is the last one, and the oldest autosaves beyond Maximum go.
 pub fn wrote(ses: &mut crate::session::Session, target: &Path, snap: (Project, f64)) {
-    ses.backup.last = Some(snap);
+    ses.backup.last = Some((ses.path.clone(), snap.0, snap.1));
     if let Some(dir) = target.parent() {
         prune(dir, &project_name(ses.path.as_deref()), usize::from(ses.settings.number(&prefs::BACKUP_MAXIMUM)));
     }

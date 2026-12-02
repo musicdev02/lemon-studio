@@ -3319,6 +3319,7 @@ dependencies = [
  "pulseaudio",
  "serde",
  "serde_json",
+ "sha2",
  "smith",
  "tesla",
  "vorbis_rs",

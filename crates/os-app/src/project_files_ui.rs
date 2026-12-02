@@ -53,7 +53,8 @@ impl App {
         let name = crate::backup::project_name(Some(&path));
         let mut dirs: Vec<PathBuf> = crate::data_folder::backup_folder(&self.state.session, Some(&path)).into_iter().collect();
         dirs.extend(crate::backup::folder().filter(|d| !dirs.contains(d)));
-        match newest_backup(&dirs, &name) {
+        let scoped: Vec<_> = dirs.iter().map(|dir| crate::backup::project_folder(dir, &path)).collect();
+        match newest_backup(&scoped, &name).or_else(|| newest_backup(&dirs, &name)) {
             Some(b) => self.ask_discard("reverting to the last backup", Next::Revert(b)),
             None => {
                 let file = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());

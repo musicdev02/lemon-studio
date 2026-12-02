@@ -630,7 +630,8 @@ mod tests {
         let opened = App::new(Some(new.join("T3.lemon")));
         assert_eq!(opened.state.session.project.channels[0].sample_path.as_deref(), Some(moved.to_string_lossy().as_ref()));
         assert_eq!(opened.state.session.project.data_folder.clone().unwrap().folder, folder_text(&new), "the save wrote the folder");
-        let backups: Vec<String> = std::fs::read_dir(new.join(BACKUP_DIR)).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        let backup_dir = crate::backup::project_folder(&new.join(BACKUP_DIR), &new.join("T3.lemon"));
+        let backups: Vec<String> = std::fs::read_dir(backup_dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         assert!(backups.iter().any(|n| n.starts_with("T3 (overwritten on ")), "the replaced file went to Backup: {backups:?}");
         // A folder name that is taken: refused, nothing changes.
         std::fs::create_dir_all(dir.join("Taken")).unwrap();
