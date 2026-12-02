@@ -742,7 +742,7 @@ fn target_items(s: &State) -> Vec<PItem> {
         let supported = target::point_range(t).is_some()
             || matches!(t, Target::SlotParam(..) | Target::ChannelParam(..))
                 && crate::params::key_of(&s.session, t).is_some_and(|(key, index)| {
-                    s.session.params.lists.get(&key).is_some_and(|list| index < list.params.len())
+                    crate::params_ui::param_name(s, key, index).is_some()
                 });
         if supported && !targets.iter().any(|&id| target::same(id, c.kind)) {
             targets.push(c.kind);
@@ -768,7 +768,8 @@ fn change_target(s: &mut State, id: u32) -> Option<String> {
         (start.or(first).unwrap_or(0.5), None)
     } else {
         let (key, index) = crate::params::key_of(&s.session, t)?;
-        let range = s.session.params.plugin(key).and_then(|p| p.try_lock().ok()?.param_info(index)).map(|p| (p.min, p.max));
+        let range = crate::params_ui::surface_point_range(s, key, index)
+            .or_else(|| s.session.params.plugin(key).and_then(|p| p.try_lock().ok()?.param_info(index)).map(|p| (p.min, p.max)));
         let value = crate::params_ui::param_value(s, key, index).unwrap_or(0.5);
         (value, range)
     };

@@ -193,7 +193,7 @@ impl Engine {
         // is read that much earlier. Playback's first tick waits for nothing, so the curve holds where that tick left
         // it until the rest arrives (spec: audio/delay-compensation.md "Automation waits for late audio").
         let (first, from, tick_len) = (self.tick == self.auto_from, self.auto_from as f64, self.tick_len());
-        let (pa, pdc) = (&mut self.params, &self.pdc);
+        let (pa, pdc, tracks) = (&mut self.params, &self.pdc, &self.tracks);
         for step in (0..frames).step_by(PARAM_STEP) {
             // The position in ticks: the tick plus the share of it the step has reached.
             let f = now + step as f64 / len;
@@ -203,7 +203,7 @@ impl Engine {
                 // The curve's value at the position last read, for the clip's targets that wait alike.
                 let mut value: Option<(f64, Option<f64>)> = None;
                 for &target in &a.targets {
-                    if !is_param(target) || pa.done.contains(&target) {
+                    if !is_param(target) || super::surface::is_surface(tracks, target) || pa.done.contains(&target) {
                         continue;
                     }
                     let wait = if first { 0 } else { pdc.wait(target, tick_len) };

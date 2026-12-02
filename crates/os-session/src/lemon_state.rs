@@ -55,6 +55,7 @@ const CONTROL_SURFACE: &str = "Control Surface";
 const CONTROL_SURFACE_LAYOUT: &str = "Control Surface layout";
 const CONTROL_SURFACE_TYPES: &str = "Control Surface control types";
 const CONTROL_SURFACE_MOMENTARY: &str = "Momentary Control Surface outputs";
+const CONTROL_SURFACE_AUTOMATION: &str = "Control Surface automation";
 const CONTROL_SURFACE_XY: &str = "X/Y Control Surface pads";
 const CONTROL_SURFACE_EXPANDED: &str = "Expanded Control Surface layouts";
 const CONTAINER_AUDIO_ROUTING: &str = "Container audio routing";
@@ -65,7 +66,8 @@ const PROJECT_EXPRESSIVE_MIDI: &str = "Project expressive MIDI links";
 const PROJECT_NRPN: &str = "Project NRPN links";
 pub const FEATURES: &[&str] = &[
     CONTROL_SURFACE, CONTROL_SURFACE_LAYOUT, CONTROL_SURFACE_TYPES, CONTROL_SURFACE_MOMENTARY, CONTROL_SURFACE_EXPANDED, CONTROL_SURFACE_XY,
-    CONTAINER_AUDIO_ROUTING, CONTAINER_NOTE_INPUTS, CONTAINER_MACROS, PROJECT_MIDI, PROJECT_EXPRESSIVE_MIDI, PROJECT_NRPN,
+    CONTROL_SURFACE_AUTOMATION, CONTAINER_AUDIO_ROUTING, CONTAINER_NOTE_INPUTS, CONTAINER_MACROS,
+    PROJECT_MIDI, PROJECT_EXPRESSIVE_MIDI, PROJECT_NRPN,
 ];
 
 /// The features of [`FEATURES`] that `s` uses.
@@ -95,6 +97,27 @@ fn used(s: &crate::session::Session) -> Vec<&'static str> {
         features.push(CONTROL_SURFACE_XY);
     }
     let p = &s.project;
+    let surface_target = |target| {
+        if let os_model::target::Target::SlotParam(track, slot, output) = os_model::target::decode(target) {
+            crate::edit::automation::surface_input(p, track, slot, usize::from(output)).is_some()
+        } else {
+            false
+        }
+    };
+    let surface_midi = |link: crate::remote::Link| match link.target {
+        crate::typein::Target::Param(key, index) => crate::plugins::fx_of(key)
+            .is_some_and(|(track, slot)| crate::edit::automation::surface_input(p, track, slot, index).is_some()),
+        _ => false,
+    };
+    if surfaces().next().is_some()
+        && (p.automations.iter().flat_map(|a| a.targets.iter().copied())
+            .chain(p.patterns.iter().flat_map(|pattern| pattern.controls.iter().map(|point| point.kind)))
+            .chain(p.controller_links.iter().map(os_model::ControllerLink::target))
+            .any(surface_target)
+            || crate::remote::project_links(s).any(surface_midi))
+    {
+        features.push(CONTROL_SURFACE_AUTOMATION);
+    }
     let slots = p.mixer.iter().flat_map(|track| track.slots.iter().flatten())
         .filter(|slot| slot.name == crate::container::CONTAINER).map(|slot| slot.state.as_slice());
     let channels = p.channels.iter().filter(|ch| crate::container::is_container_channel(ch))

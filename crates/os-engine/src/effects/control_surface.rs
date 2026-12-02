@@ -202,6 +202,12 @@ impl Surface {
         self.controls.get_mut(row)
     }
 
+    /// Editable input for a stable output ID. Momentary controls are driven by press/release only.
+    pub fn input(&self, id: usize) -> Option<(&Control, Axis)> {
+        self.controls.iter().filter(|control| control.kind != ControlKind::Momentary)
+            .find_map(|control| control.outputs().find(|axis| usize::from(axis.id) == id).map(|axis| (control, axis)))
+    }
+
     pub fn set_kind(&mut self, id: usize, kind: ControlKind) -> Result<(), &'static str> {
         let control = self.get_mut(id).ok_or("no such surface control")?;
         if control.kind != kind {
@@ -388,6 +394,23 @@ fn record(bytes: &[u8], version: u8, row: usize) -> Option<Record<'_>> {
     let x_at = offset + if y.is_some() { 4 } else { 0 };
     let name_len = usize::from(*bytes.get(x_at + 2)?);
     Some(Record { id, kind, x_at, y, rest: bytes.get(x_at + 3 + name_len..)? })
+}
+
+/// Visit persisted positions without building a layout on the audio thread.
+pub(crate) fn state_levels(state: &[u8], mut visit: impl FnMut(usize, u16)) {
+    let Some((version, _, count, mut bytes)) = header(state) else { return };
+    for row in 0..count {
+        let Some(record) = record(bytes, version, row) else { return };
+        if let Some(level) = read_u16(bytes, record.x_at) {
+            visit(usize::from(record.id), level);
+        }
+        if let Some(y) = record.y
+            && let Some(level) = read_u16(bytes, y.at)
+        {
+            visit(usize::from(y.id), level);
+        }
+        bytes = record.rest;
+    }
 }
 
 /// Update one saved level without rebuilding the payload or allocating on the audio feeder.

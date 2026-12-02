@@ -3382,25 +3382,28 @@ impl Command {
                 if let Some(kind) = kind {
                     surface.set_kind(output, ControlKind::parse(&kind).ok_or("unknown Control Surface control type")?)?;
                 }
-                let control = surface.get_mut(output).ok_or("no such surface control")?;
                 if let Some(name) = name {
                     let name = name.trim();
                     if !valid_name(name) {
                         return Err(format!("Enter a control name of up to {MAX_NAME_BYTES} UTF-8 bytes"));
                     }
-                    control.name = name.to_string();
+                    surface.get_mut(output).ok_or("no such surface control")?.name = name.to_string();
                 }
                 if let Some(level) = level {
                     if level > 10_000 {
                         return Err("Enter a control value from 0% to 100%".into());
                     }
-                    control.level = control.kind.adjust_level(level);
+                    if surface.input(output).is_none() {
+                        return Err("no such adjustable surface control".into());
+                    }
+                    use os_engine::effects::Effect;
+                    surface.set_control(output, level);
                 }
                 if let Some(position) = position {
                     if position.into_iter().any(|axis| axis > 10_000) {
                         return Err("Enter X and Y positions from 0% to 100%".into());
                     }
-                    control.set_position(position)?;
+                    surface.get_mut(output).ok_or("no such surface control")?.set_position(position)?;
                 }
                 let state = surface.state();
                 if effect.state != state {

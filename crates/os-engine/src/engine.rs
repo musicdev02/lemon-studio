@@ -35,6 +35,7 @@ use crate::sample::{Sample, SampleLibrary};
 
 pub mod auto_bypass;
 mod controllers;
+mod surface;
 mod layers;
 mod marks;
 mod notes;
@@ -1879,6 +1880,8 @@ impl Engine {
         };
         let mut pdc = pdc::Pdc::new(channels.len(), tracks.iter().map(|t| t.slot_on));
         pdc.manual = project.pdc_off;
+        let param_curves = autos.iter().flat_map(|a| &a.targets)
+            .any(|&t| param_auto::is_param(t) && !surface::is_surface(&tracks, t));
         Engine {
             main_gain,
             main_glide: os_dsp::glide::Glide::new(main_gain),
@@ -1886,7 +1889,7 @@ impl Engine {
             exporting: false,
             current_source: None,
             current_selection: None,
-            params: param_auto::ParamAuto::new(autos.iter().flat_map(|a| &a.targets).any(|&t| param_auto::is_param(t))),
+            params: param_auto::ParamAuto::new(param_curves),
             // Seeded, one output taken, at every start of playback or of a render (spec: audio/channel-misc.md "FL's
             // random generator"; whether FL's live playback draws as its render does is not covered, Lemon Studio
             // does).
@@ -2878,6 +2881,9 @@ impl Engine {
                     self.set_auto_values(vec![(t, (v * 1_073_741_824.0).round() as i64)], len);
                 }
             }
+            CtlTo::Param(t, _) if self.is_surface_target(t) => {
+                self.surface_value(t, os_model::target::plugin_point_level(0.0, 1.0, e.value));
+            }
             CtlTo::Param(t, Some(v)) => self.params.point(t, v),
             CtlTo::Param(_, None) => {}
         }
@@ -2903,6 +2909,7 @@ impl Engine {
             let clip = &self.autos[i];
             match target {
                 Target::MixerVolume(_) | Target::MixerPan(_) | Target::MixerSeparation(_) => clip.end,
+                _ if self.is_surface_target(target) => clip.end,
                 _ => clip.start, // Keep the overlap behavior of other targets.
             }
         };
@@ -2923,7 +2930,7 @@ impl Engine {
             let Some(level) = os_model::curve::value_at(&self.curves[a.curve].points, a.from_beat + steps as f64 * beat) else { continue };
             let env = a.out.envelope(&mut None, steps, self.ppq);
             let n = os_model::clip_lfo::handed_on(a.out.out(level as f32, steps, env));
-            if param_auto::is_param(t) {
+            if param_auto::is_param(t) && !self.is_surface_target(t) {
                 self.params.point(t, n as f64 / 1_073_741_824.0);
             } else {
                 self.auto_value(t, n, 0);
@@ -2947,6 +2954,7 @@ impl Engine {
         self.next_ctl = 0;
         self.params.points.clear();
         self.set_main_volume(self.main_volume_start, 0);
+        self.reset_surface_levels();
         while let Some(&e) = self.controls.get(self.next_ctl) {
             if e.tick >= tick {
                 break;
@@ -3190,7 +3198,7 @@ impl Engine {
                     for (a, b) in new.effects.iter_mut().zip(&mut o.effects) {
                         a.dry = b.dry;
                         let same_effect = match (&mut a.fx, &mut b.fx) {
-                            (Fx::Own(a, saved), Fx::Own(b, before)) if saved == before => {
+                            (Fx::Own(a, saved), Fx::Own(b, before)) if saved == before && saved.name != crate::effects::control_surface::NAME => {
                                 std::mem::swap(a, b);
                                 true
                             }
@@ -3295,7 +3303,7 @@ impl Engine {
     /// audio/delay-compensation.md "Automation waits for late audio").
     fn set_auto_values(&mut self, values: Vec<(os_model::target::Target, i64)>, len: u32) {
         for (target, n) in values {
-            let wait = if len == 0 { 0 } else { self.wait_ticks(target) };
+            let wait = if len == 0 || self.is_surface_target(target) { 0 } else { self.wait_ticks(target) };
             if wait > 0 {
                 self.pdc.waiting.push((self.tick + wait, target, n));
             } else {
@@ -3307,6 +3315,10 @@ impl Engine {
     /// Passes automation value `n` on to `target` when it differs from the one last passed on (`set_auto_values`).
     fn auto_value(&mut self, target: os_model::target::Target, n: i64, len: u32) {
         use os_model::target::Target;
+        if self.is_surface_target(target) {
+            self.surface_value(target, n as f64 / 1_073_741_824.0);
+            return;
+        }
         // Plugin parameters: per-tick plugins get this value, the others the curve sampled through the tick
         // (`run_param_automation`).
         if param_auto::is_param(target) {

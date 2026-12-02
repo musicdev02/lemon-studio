@@ -292,7 +292,25 @@ fn menu(s: &mut State, owner: u32, output: usize, (x, y): (f32, f32)) {
     if control.kind != ControlKind::Xy {
         items.push(PItem::sub("Control type", types));
     }
+    let parameter = |label, output| PItem::new(label, Cmd::Mixer(MCmd::SurfaceParameter(owner, usize::from(output))));
+    if let Some(y) = control.y {
+        items.push(parameter("X axis automation and MIDI...", output));
+        items.push(parameter("Y axis automation and MIDI...", y.id));
+    } else if control.kind != ControlKind::Momentary {
+        items.push(parameter("Automation and MIDI...", output));
+    }
     items.extend([PItem::sep(), up, down, PItem::new(remove, layout(SurfaceLayout::Remove { output }))]);
+    s.playlist.popup = Some(Popup { x, y, items, sub: None, scroll: [0; 2] });
+}
+
+pub fn parameter_menu(s: &mut State, owner: u32, output: usize, (x, y): (f32, f32)) {
+    let Some((track, slot)) = surface_slot(&s.session.project, owner) else { return };
+    let key = crate::plugins::fx_key(s.session.project.mixer[track].index, slot as u8);
+    if crate::params_ui::surface_input(s, key, output).is_none() {
+        return;
+    }
+    let create = crate::params_ui::automation(s, key, output);
+    let items = crate::params_ui::level_items(s, create, crate::typein::Target::Param(key, output));
     s.playlist.popup = Some(Popup { x, y, items, sub: None, scroll: [0; 2] });
 }
 
@@ -1239,6 +1257,151 @@ mod tests {
         assert_eq!(read(&reopened.state, owner), read(&app.state, owner));
         assert_eq!(reopened.state.session.project.controller_links, links);
         assert_eq!(position(&reopened), [3325, 6650]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn surface_parameters_drive_audio_from_clips_events_and_reopened_midi_links() {
+        use os_model::target::{MIXER_VOLUME, mixer, slot_param};
+        use os_model::{Clip, ClipSource};
+        use crate::midi_in::{self, Ev};
+        use crate::typein::Target;
+
+        let dir = std::env::temp_dir().join(format!("lemon-surface-inputs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("Tone.wav");
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&wav).unwrap(), 48_000, &vec![0.15; 96_000]).unwrap();
+        let mut app = App::new(None);
+        let mut project = test_project();
+        project.channels[0].sample_path = Some(wav.to_string_lossy().into_owned());
+        let ppq = u32::from(project.ppq);
+        let mut arrangement = os_flp::project::default_arrangement();
+        arrangement.clips.push(Clip::new(0, ppq * 4, 0, ClipSource::Pattern(1)));
+        project.arrangements = vec![arrangement];
+        app.state.session.project = crate::locked::Locked::new(project);
+        app.state.selected_mixer = 2;
+        assert_eq!(add(&mut app.state), None);
+        let owner = app.state.control_surface.owner;
+        app.act(Action::ControlSurface(Act::AddXy(owner)));
+        let output = app.state.control_surface.focus;
+        let y_id = usize::from(read(&app.state, owner).unwrap().get(output).unwrap().y.unwrap().id);
+        accept(&mut app.state, owner, output, Field::Name, "Motion").unwrap();
+        let master = mixer(0, MIXER_VOLUME);
+        for (target, name) in [(master, "Motion X"), (TEMPO, "Motion Y")] {
+            let choices = crate::automation_ui::controller_items(&app.state, target);
+            let command = choices[0].children.iter().find(|item| item.label.ends_with(name)).unwrap().cmd.clone();
+            crate::playlist::run(&mut app, command);
+        }
+        let click = |app: &mut App, label: &str| {
+            let index = app.state.playlist.popup.as_ref().unwrap().items.iter().position(|item| item.label == label && item.enabled).unwrap();
+            app.act(Action::PlPopup(index));
+        };
+        let axis_menu = |app: &mut App, axis: &str| {
+            app.state.raise(Win::ControlSurface);
+            app.act(Action::ControlSurface(Act::Menu(owner, output)));
+            click(app, &format!("{axis} axis automation and MIDI..."));
+        };
+        let (x_target, y_target) = (slot_param(2, 0, output as u16), slot_param(2, 0, y_id as u16));
+        accept(&mut app.state, owner, output, Field::Level, "0%, 50%").unwrap();
+        app.state.playlist.range = Some((ppq, ppq * 2));
+        axis_menu(&mut app, "X");
+        click(&mut app, "Create automation clip");
+        assert_eq!(app.state.session.project.automations.last().unwrap().targets, [x_target]);
+        accept(&mut app.state, owner, output, Field::Level, "50%, 50%").unwrap();
+        axis_menu(&mut app, "Y");
+        click(&mut app, "Edit automation");
+        assert_eq!(app.state.events.target, y_target);
+        crate::events::replace(&mut app.state, ppq, ppq * 2, &[(ppq, 16384)]);
+        assert_eq!(crate::events::points_of(&app.state, y_target), [(ppq, 16384)]);
+
+        axis_menu(&mut app, "Y");
+        click(&mut app, "MIDI learn...");
+        let settings = &app.state.session.settings;
+        crate::midi_cfg::Switch::Remote.set(settings, true);
+        crate::midi_cfg::set_input(settings, "Surface Input", crate::midi_cfg::InCfg { enabled: true, port: Some(9) });
+        crate::prefs::set_check(&crate::prefs::PICKUP, false);
+        let send = |app: &mut App, val| {
+            app.midi_events(vec![Ev {
+                dev: std::sync::Arc::from("Surface Input"),
+                msg: midi_in::parse(&[0xb2, 85, val]).unwrap(),
+                at: std::time::Instant::now(),
+            }]);
+        };
+        send(&mut app, 100);
+        if app.state.link_box.is_some() {
+            app.act(Action::Remote(crate::remote::RAct::Accept));
+        }
+        let remote = Target::Param(crate::plugins::fx_key(2, 0), y_id);
+        assert_eq!(crate::remote::project_link_of(&app.state.session, remote).unwrap().ch, 2);
+        assert_eq!(layout(&mut app.state, owner, SurfaceLayout::Move { output: output as u16, earlier: true }), None);
+        let track = app.state.session.project.mixer[2].id.0;
+        let move_slot = Command::MoveEffect { track, slot: 0, to: 1 };
+        crate::control_ui::command(&mut app.state, move_slot.name(), None, vec![move_slot]).unwrap();
+        let (x_target, y_target) = (slot_param(2, 1, output as u16), slot_param(2, 1, y_id as u16));
+        let key = crate::plugins::fx_key(2, 1);
+        let input = |app: &App, index| crate::params_ui::param_value(&app.state, key, index).unwrap();
+        assert_eq!(crate::remote::project_link_of(&app.state.session, Target::Param(key, y_id)).unwrap().ch, 2);
+        let path = dir.join("Inputs.lemon");
+        app.save_to(path.clone());
+        app.open(path);
+        assert_eq!(app.state.session.project.automations.last().unwrap().targets, [x_target]);
+        let auto = app.state.session.project.automations.last().unwrap();
+        assert!(auto.points.iter().all(|point| point.value == 0.0), "{:?}", auto.points);
+        let clip = app.state.session.project.arrangement().unwrap().clips.iter().find(|clip| clip.source == ClipSource::Channel(auto.channel)).unwrap();
+        assert_eq!((clip.position, clip.length, clip.muted), (ppq, ppq, false));
+        assert_eq!(app.state.session.project.controller_links.len(), 2);
+        assert_eq!(app.state.session.project.controller_links[0].target(), master);
+        let channel = app.state.session.project.channel(auto.channel).unwrap();
+        assert_eq!((channel.pan, channel.volume), (-1.0, 1.0));
+        assert_eq!(crate::events::points_of(&app.state, y_target), [(ppq, 16384)]);
+        assert_eq!(input(&app, output), 0.5);
+        assert_eq!(input(&app, y_id), 0.5);
+
+        let play = |mode| os_engine::Engine::new(&app.state.session.project, &mut os_engine::SampleLibrary::new(None), 48_000, mode);
+        let peak = |samples: &[f32]| samples.iter().fold(0.0f32, |p, sample| p.max(sample.abs()));
+        let mut song = play(os_engine::PlayMode::Song);
+        let mut audio = Vec::new();
+        song.note_on(0, 60, 100);
+        assert!(!song.render_ticks(8, &mut audio));
+        assert_eq!(song.tempo(), 266.0);
+        assert!(peak(&audio) > 0.01);
+
+        song.seek_tick(u64::from(ppq));
+        song.note_on(0, 60, 100);
+        audio.clear();
+        assert!(!song.render_ticks(8, &mut audio));
+        assert_eq!(song.tempo(), 138.0);
+        assert_eq!(peak(&audio[audio.len() / 2..]), 0.0, "the arranged clip mutes the sounding note through its X axis link");
+
+        let mut pattern = play(os_engine::PlayMode::Pattern(1));
+        pattern.seek_tick(u64::from(ppq));
+        pattern.note_on(0, 60, 100);
+        audio.clear();
+        for _ in 0..8 {
+            audio.extend_from_slice(pattern.next_tick().unwrap().0);
+        }
+        assert_eq!(pattern.tempo(), 138.0);
+        assert!(peak(&audio) > 0.01, "pattern preview plays the event without the arranged X clip");
+        song.seek_tick(0);
+        song.note_on(0, 60, 100);
+        audio.clear();
+        assert!(!song.render_ticks(8, &mut audio));
+        assert_eq!(song.tempo(), 266.0);
+        assert!(peak(&audio) > 0.01, "seeking before the lane restores the saved positions");
+
+        let mut sent = app.state.session.project.clone();
+        send(&mut app, 127);
+        assert_eq!(input(&app, output), 0.5);
+        assert_eq!(input(&app, y_id), 1.0);
+        let edits = os_engine::live_edits(&mut sent, &app.state.session.project).unwrap();
+        assert_eq!(edits, [os_engine::LiveEdit::SurfaceLevel(2, 1, owner, y_id, 10_000)]);
+        for edit in edits {
+            song.apply_edit(edit);
+        }
+        song.next_tick().unwrap();
+        assert_eq!(song.tempo(), 522.0);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Edit surface control"));
+        assert_eq!(input(&app, y_id), 0.5);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

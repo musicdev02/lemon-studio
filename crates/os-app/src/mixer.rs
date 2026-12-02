@@ -184,6 +184,7 @@ pub enum MCmd {
     AddControlSurface,
     EditSurfaceControl(u32, usize, crate::control_surface_ui::Field),
     SetSurfaceKind(u32, usize, os_engine::effects::control_surface::ControlKind),
+    SurfaceParameter(u32, usize),
     EditSurfaceLayout(u32, crate::edit::automation::SurfaceLayout),
     SurfacePreset(u32, crate::control_surface_ui::PresetAction),
     SlotDelete(u8),
@@ -1958,6 +1959,10 @@ fn run_now(app: &mut App, c: MCmd) -> Option<String> {
         }
         MCmd::AddControlSurface => crate::control_surface_ui::add(s),
         MCmd::SetSurfaceKind(owner, output, kind) => crate::control_surface_ui::set_kind(s, owner, output, kind),
+        MCmd::SurfaceParameter(owner, output) => {
+            crate::control_surface_ui::parameter_menu(s, owner, output, at);
+            None
+        }
         MCmd::EditSurfaceLayout(owner, edit) => crate::control_surface_ui::layout(s, owner, edit),
         MCmd::SurfacePreset(owner, action) => crate::control_surface_ui::run_preset(app, owner, action),
         MCmd::EditSurfaceControl(owner, output, field) => {
