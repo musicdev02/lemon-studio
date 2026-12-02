@@ -13,6 +13,7 @@
 // spec: ui/theme-presets.md §C
 
 use crate::app::{App, Drag, State};
+use crate::theme_library::Step;
 use os_theme::Design;
 use os_theme::fl;
 use os_theme::{Color, FlTheme};
@@ -260,10 +261,16 @@ impl App {
         }
     }
 
-    fn knob_set(&mut self, i: usize, v: f32) {
+    fn knob_set(&mut self, i: usize, v: f32, step: Option<Step>) {
         let k = &KNOBS[i];
         let v = v.clamp(k.min, k.max).round();
         let text = fl::set_key(&self.theme_text(), k.key, &format!("{v:.0}"));
+        if let Some(step) = step
+            && self.state.fl_text.as_deref() != Some(text.as_str())
+            && !self.save_theme_step(Some(&text), step)
+        {
+            return;
+        }
         self.theme_edit(text);
         self.hint = std::borrow::Cow::Owned(k.text(v));
     }
@@ -279,23 +286,19 @@ impl App {
 
     /// The knob drag moved to height `y`: up for more.
     pub fn theme_knob_drag(&mut self, i: usize, y0: f32, p0: f32, y: f32) {
-        self.knob_set(i, KNOBS[i].at(p0 + (y0 - y) * KNOB_PER_PX));
+        self.knob_set(i, KNOBS[i].at(p0 + (y0 - y) * KNOB_PER_PX), None);
     }
 
-    /// Wheel notches over knob `i`: one step each, up for more.
+    /// Wheel notches over knob `i`: up for more. Neighboring notches share an Undo step.
     pub fn theme_knob_wheel(&mut self, i: usize, notches: i32) {
-        self.theme_mark(crate::theme_library::Step::Wheel(i));
         let v = knob_value(&FlTheme::parse(&self.theme_text()), i);
-        self.knob_set(i, v + notches as f32 * KNOBS[i].notch);
-        self.theme_store();
+        self.knob_set(i, v + notches as f32 * KNOBS[i].notch, Some(Step::Wheel(i)));
     }
 
     /// A middle click: knob `i` goes back to the value of the theme as it was chosen.
     pub fn theme_knob_reset(&mut self, i: usize) {
-        self.theme_mark(crate::theme_library::Step::Other);
         let base = self.state.theme_base.clone().unwrap_or_else(|| os_theme::design::default_text(self.design()));
-        self.knob_set(i, knob_value(&FlTheme::parse(&base), i));
-        self.theme_store();
+        self.knob_set(i, knob_value(&FlTheme::parse(&base), i), Some(Step::Other));
     }
 
     /// Colour circle `i` (its colour `part`) was clicked: the picker opens under it, or moves to that colour.
@@ -394,6 +397,65 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wheel_and_middle_reset_keep_the_theme_when_saving_is_blocked() {
+        use crate::app::Action;
+        use crate::views::settings::{SAct, THEME, THEME_UNDO};
+
+        let dir = std::env::temp_dir().join(format!("lemon-theme-knob-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::user_dir::THEME_DIR.with(|d| *d.borrow_mut() = Some(dir.clone()));
+        let current = dir.join("current.flstheme");
+        let saved = dir.join("prior.flstheme");
+        std::fs::write(&current, fl::DARK_TEXT).unwrap();
+        let mut app = App::new(None);
+        let mut canvas = os_ui::Canvas::new(1920, 1080, 1.0).unwrap();
+        app.open_settings(THEME);
+        app.paint(&mut canvas, None);
+        let knob = app.hits.iter().rev().find(|hit| hit.action == Action::Settings(SAct::ThemeKnob(0))).unwrap().rect;
+        app.mouse_move(knob.cx(), knob.cy());
+        let hue = |app: &App| knob_value(&app.state.fl_theme(), 0);
+        let block = || {
+            std::fs::rename(&current, &saved).unwrap();
+            std::fs::create_dir(&current).unwrap();
+        };
+        let unblock = || {
+            std::fs::remove_dir(&current).unwrap();
+            std::fs::rename(&saved, &current).unwrap();
+        };
+        block();
+        app.wheel(0.0, 1.0, false, false);
+        assert_eq!(hue(&app), 0.0);
+        assert!(app.state.settings.history.undo.is_empty());
+        assert!(app.state.message.as_deref().is_some_and(|msg| msg.starts_with("Could not save theme")));
+        unblock();
+
+        crate::time::set_clock(true);
+        app.wheel(0.0, 1.0, false, false);
+        crate::time::advance(50);
+        app.wheel(0.0, 1.0, false, false);
+        assert_eq!(hue(&app), 10.0);
+        assert_eq!(app.state.settings.history.undo.len(), 1);
+        assert_eq!(hue(&App::new(None)), 10.0);
+        block();
+        app.mouse_down_middle();
+        assert_eq!(hue(&app), 10.0);
+        assert_eq!(app.state.settings.history.undo.len(), 1);
+        unblock();
+
+        app.mouse_down_middle();
+        assert_eq!(hue(&app), 0.0);
+        assert_eq!(hue(&App::new(None)), 0.0);
+        assert_eq!(app.state.settings.history.undo.len(), 2);
+        app.settings_act(SAct::Button(THEME_UNDO));
+        assert_eq!(hue(&App::new(None)), 10.0);
+        app.settings_act(SAct::Button(THEME_UNDO));
+        assert_eq!(std::fs::read_to_string(current).unwrap(), fl::DARK_TEXT);
+        crate::time::set_clock(false);
+        crate::user_dir::THEME_DIR.with(|d| *d.borrow_mut() = None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn knob_ranges_and_texts() {

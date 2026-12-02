@@ -211,7 +211,7 @@ impl App {
     /// Before a theme change: the state now goes on the undo list (one step for a run of wheel notches on one knob) and
     /// the redo list empties.
     pub fn theme_mark(&mut self, step: Step) {
-        let now = Instant::now();
+        let now = crate::anim::now();
         let snap = self.snap();
         let h = &mut self.state.settings.history;
         let run = matches!((h.last, step), (Some((Step::Wheel(a), t)), Step::Wheel(b)) if a == b && now.duration_since(t) < WHEEL_RUN);
@@ -281,12 +281,16 @@ impl App {
 
     /// Persists the next active theme. A failed write leaves the current theme and history in place.
     pub(crate) fn save_theme_change(&mut self, text: Option<&str>) -> bool {
+        self.save_theme_step(text, Step::Other)
+    }
+
+    pub(crate) fn save_theme_step(&mut self, text: Option<&str>, step: Step) -> bool {
         if let Err(e) = persist_current(text) {
             self.state.message = Some(format!("Could not save theme: {e}"));
             self.invalidate();
             return false;
         }
-        self.theme_mark(Step::Other);
+        self.theme_mark(step);
         true
     }
 
