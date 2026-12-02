@@ -123,6 +123,7 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, ext
         Err(e) => format!("Save failed: {e}"),
     };
     if result.is_ok() {
+        crate::history::protect_recorded_files(ses);
         // The saved file now holds the channels and mixer tracks in model order, and the plugins as written.
         crate::project_io::settle_origins(ses.project.get_mut());
         crate::project_plugins::adopt_saved(ses.project.get_mut(), &proj);

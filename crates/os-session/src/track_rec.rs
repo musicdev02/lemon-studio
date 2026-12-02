@@ -286,6 +286,7 @@ pub(crate) fn place_recording<'a>(
     let mut used_groups: HashSet<_> = s.project.arrangements.iter().flat_map(|a| &a.clips).filter_map(|c| c.recording.map(|t| t.group)).collect();
     let ticks_per_frame = s.project.tick_tempo(s.tempo().max(1.0)) / 60.0 * f64::from(s.project.ppq.max(1)) / f64::from(rate.max(1));
     let mut placed = 0;
+    let mut files = Vec::new();
     for (mixer, takes) in recordings {
         let mixer = mixer.or_else(|| {
             let next = s.project.channels.iter().map(|c| c.mixer_track).max().unwrap_or(0).saturating_add(1);
@@ -308,6 +309,7 @@ pub(crate) fn place_recording<'a>(
             }) else { continue };
             if let Some(index) = playlist::add_audio_clip_on(s, &take.path.to_string_lossy(), row, take.position, mixer, brush) {
                 clips.push((index, take.frames));
+                files.push(take.path.clone());
                 next_row = Some((row + 1) % TRACKS);
             }
         }
@@ -328,6 +330,7 @@ pub(crate) fn place_recording<'a>(
         s.touched.clips = true;
         let undo = crate::control::Command::Put(Box::new(before));
         crate::history::record(s, crate::one_click::RECORDED, crate::history::Snap::Commands(vec![undo]));
+        crate::history::remember_recorded_files(s, files);
     }
     placed
 }

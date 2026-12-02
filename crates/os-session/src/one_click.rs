@@ -247,7 +247,10 @@ fn place_take(s: &mut Session, path: &std::path::Path, frames: u64, rate: u32, s
         cmds
     };
     match crate::control::apply_then_in(s, &crate::control::By::User, RECORDED, vec![add], then) {
-        Ok(_) => format!("Recorded {}", path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()),
+        Ok(_) => {
+            crate::history::remember_recorded_files(s, [path.to_path_buf()]);
+            format!("Recorded {}", path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default())
+        }
         Err(e) => format!("{text}: {e}"),
     }
 }

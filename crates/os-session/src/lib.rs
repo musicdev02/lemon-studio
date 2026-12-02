@@ -77,6 +77,7 @@ pub mod project_io;
 pub mod project_plugins;
 pub mod projects;
 pub mod record;
+mod recording_files;
 pub mod remote;
 pub mod replace_file;
 #[cfg(target_os = "linux")]

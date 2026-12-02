@@ -494,7 +494,7 @@ fn create_unique(path: &Path) -> io::Result<(PathBuf, File)> {
     unreachable!()
 }
 
-fn suffixed(path: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn suffixed(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.file_stem().unwrap_or_default().to_os_string();
     name.push(suffix);
     if let Some(extension) = path.extension() {

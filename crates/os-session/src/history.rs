@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // Copyright (C) 2026 thacer13
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
@@ -23,11 +24,13 @@
 
 #![allow(deprecated)] // writes the project directly (`crate::locked`; control-plane step 14 removes this)
 use std::borrow::Cow;
+use std::path::{Path, PathBuf};
 
 use os_model::{ControlPoint, Note};
 
 use crate::knob_id::KnobId;
 use crate::prefs;
+use crate::recording_files::RecordingFile;
 
 /// The history's first entry: the project as opened or reset.
 pub const LAST_RESET: &str = "Last reset";
@@ -129,6 +132,7 @@ pub struct Step {
     snap: Snap,
     /// Its number, never reused: what the interface keeps for a step is filed under it (`crate::follow`).
     id: u64,
+    recorded_files: Vec<RecordingFile>,
 }
 
 /// The project's undo history (`State::history`).
@@ -311,13 +315,34 @@ pub fn record_named(s: &mut crate::session::Session, name: Cow<'static, str>, sn
     let h = &mut s.history;
     h.steps.truncate(h.done);
     h.next_id += 1;
-    h.steps.push(Step { name, snap, id: h.next_id });
+    h.steps.push(Step { name, snap, id: h.next_id, recorded_files: Vec::new() });
     h.done = h.steps.len();
     h.undid = false;
     h.run = None;
     h.fresh = true;
     h.changes += 1;
     h.trim(&s.settings);
+}
+
+/// Attach the WAVs created by the just-placed recording. Other sample paths are never moved by Undo.
+pub(crate) fn remember_recorded_files(s: &mut crate::session::Session, paths: impl IntoIterator<Item = PathBuf>) {
+    let Some(i) = s.history.done.checked_sub(1) else { return };
+    let step = &mut s.history.steps[i];
+    if step.name == crate::one_click::RECORDED {
+        step.recorded_files.extend(paths.into_iter().filter_map(RecordingFile::new));
+    }
+}
+
+/// Once a project or backup refers to a take, its path is needed even if the corresponding edit is undone.
+pub(crate) fn protect_recorded_files(s: &mut crate::session::Session) {
+    let paths: std::collections::HashSet<_> = s.project.channels.iter().filter_map(|c| c.sample_path.as_deref()).map(Path::new).collect();
+    for file in s.history.steps.iter_mut().flat_map(|step| &mut step.recorded_files) {
+        file.saved |= paths.contains(file.path.as_path());
+    }
+}
+
+fn uses_file(p: &os_model::Project, path: &Path) -> bool {
+    p.channels.iter().filter_map(|c| c.sample_path.as_deref()).any(|c| Path::new(c) == path)
 }
 
 /// Adds to the newest step's commands (a plugin's values joining its step, `control::param_edit`), when it is done
@@ -502,6 +527,15 @@ pub fn undo_in(s: &mut crate::session::Session) -> Option<String> {
     h.changes += 1;
     let i = h.done;
     swap_step(s, i);
+    if s.settings.check(&prefs::UNDONE_RECORDINGS_TO_BIN) {
+        for file in &mut s.history.steps[i].recorded_files {
+            if !uses_file(&s.project, &file.path) && !uses_file(&s.saved.0, &file.path)
+                && let Err(e) = file.trash()
+            {
+                s.touched.views.push(crate::session::View::Message(format!("Undo recording: {}: {e}", file.path.display())));
+            }
+        }
+    }
     Some(s.history.steps[i].name.to_string())
 }
 
@@ -512,7 +546,32 @@ pub fn redo_in(s: &mut crate::session::Session) -> Option<String> {
         return None;
     }
     let i = h.done;
+    let mut renamed = Vec::new();
+    for file in &mut s.history.steps[i].recorded_files {
+        match file.restore() {
+            Ok(Some(pair)) => renamed.push(pair),
+            Ok(None) => {}
+            Err(e) => {
+                let current = file.in_trash().filter(|_| !file.path.exists());
+                if let Some(current) = current {
+                    renamed.push((file.path.clone(), current.to_path_buf()));
+                }
+                s.touched.views.push(crate::session::View::Message(format!("Redo recording: {}: {e}", file.path.display())));
+            }
+        }
+    }
     swap_step(s, i);
+    if !renamed.is_empty() {
+        for channel in &mut s.project.get_mut().channels {
+            if let Some(path) = &mut channel.sample_path
+                && let Some((_, actual)) = renamed.iter().find(|(before, _)| before == Path::new(path))
+            {
+                *path = actual.to_string_lossy().into_owned();
+            }
+        }
+        s.touched.clips = true;
+        s.dirty = true;
+    }
     let h = &mut s.history;
     h.done += 1;
     (h.undid, h.run, h.fresh) = (false, None, false);

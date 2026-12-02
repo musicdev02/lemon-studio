@@ -152,6 +152,7 @@ mod tests {
         assert!(crate::playlist::clips(&app.state.session).iter().any(|c| c.recording == Some(take) && c.muted));
         assert!(crate::history_ui::undo(&mut app.state).is_some());
         assert_eq!(app.state.session.project.channels.len(), channels);
+        assert!(paths.iter().all(|p| !std::path::Path::new(p).exists()), "undo moves new unreferenced takes to the recording trash");
         assert!(crate::history_ui::redo(&mut app.state).is_some());
         assert_eq!(app.state.session.project.channels.len(), channels + 3);
         for path in paths {
