@@ -477,19 +477,19 @@ fn classic_dest(m: &Modulator, mode: Mode) -> usize {
     if mode == Mode::Classic && m.src & 0xFF == 0x81 && d == g::VIBLFO_TO_PITCH { g::MODLFO_TO_PITCH } else { d }
 }
 
-/// Modulation LFO pitch depth, vibrato LFO pitch depth, and attenuation. Retain the merged
+/// Modulation LFO pitch depth, vibrato LFO pitch depth, attenuation, and pan. Retain the merged
 /// SoundFont modulators for these destinations so controller changes reach held voices.
 struct LiveModulation {
     key: u8,
     velocity: f64,
-    base: [f64; 3],
-    values: [f64; 3],
+    base: [f64; 4],
+    values: [f64; 4],
     modulators: Vec<(usize, Modulator)>,
 }
 
 impl LiveModulation {
     fn update(&mut self, c: &Controls) {
-        let mut offsets = [0.0; 3];
+        let mut offsets = [0.0; 4];
         for (destination, m) in &self.modulators {
             offsets[*destination] += modulator_value(m, self.key, self.velocity, c);
         }
@@ -520,7 +520,7 @@ pub struct Voice {
     mode: Mode,
     base_gain: f64,
     gain: f64,
-    zone_pan: f32,
+    note_pan: f32,
     pan: (f64, f64),
     tuning: f64,
     vol: VolEnv,
@@ -567,12 +567,14 @@ impl Voice {
                 f64::from(spec.gens[g::MODLFO_TO_PITCH]),
                 vibrato_override.unwrap_or(f64::from(spec.gens[g::VIBLFO_TO_PITCH])),
                 f64::from(spec.gens[g::ATTENUATION]),
+                f64::from(spec.gens[g::PAN]),
             ],
-            values: [gv(g::MODLFO_TO_PITCH), vibrato_override.unwrap_or(gv(g::VIBLFO_TO_PITCH)), gv(g::ATTENUATION)],
+            values: [gv(g::MODLFO_TO_PITCH), vibrato_override.unwrap_or(gv(g::VIBLFO_TO_PITCH)), gv(g::ATTENUATION), gv(g::PAN)],
             modulators: spec.mods.iter().filter(|m| m.amount != 0 && !handled(m, mode)).filter_map(|m| match classic_dest(m, mode) {
                 g::MODLFO_TO_PITCH => Some((0, *m)),
                 g::VIBLFO_TO_PITCH if vibrato_override.is_none() => Some((1, *m)),
                 g::ATTENUATION => Some((2, *m)),
+                g::PAN => Some((3, *m)),
                 _ => None,
             }).collect(),
         };
@@ -676,7 +678,7 @@ impl Voice {
             mode,
             base_gain,
             gain,
-            zone_pan,
+            note_pan: 0.0,
             pan: (f64::from(pl), f64::from(pr)),
             tuning,
             vol,
@@ -798,6 +800,13 @@ impl Voice {
     fn update_controls(&mut self, c: &Controls) {
         self.modulation.update(c);
         self.gain = self.base_gain * f64::from(self.mode.attenuation_gain(self.modulation.values[2] as f32));
+        self.update_pan();
+    }
+
+    fn update_pan(&mut self) {
+        let channel_pan = (self.modulation.values[3] as f32).clamp(-500.0, 500.0);
+        let (l, r) = self.mode.pan_gains(channel_pan + self.note_pan);
+        self.pan = (f64::from(l), f64::from(r));
     }
 
     /// Works out the modulated pitch, filter and level for the next block.
@@ -806,7 +815,7 @@ impl Voice {
         let menv = self.menv.advance(n);
         let ml = self.mod_lfo.advance(n);
         let vl = self.vib_lfo.advance(n);
-        let [mod_pitch, vib_pitch, _] = self.modulation.values;
+        let [mod_pitch, vib_pitch, ..] = self.modulation.values;
         let cents = self.tuning + tuning + f64::from(c.bend * c.bend_range) * 100.0 + menv * self.menv_pitch + ml * mod_pitch + vl * vib_pitch;
         self.factor = 2f64.powf(cents / 1200.0);
         self.amp = if self.mod_lfo_vol != 0.0 { 10f64.powf(-(ml * self.mod_lfo_vol) / 200.0) } else { 1.0 };
@@ -903,6 +912,27 @@ struct Pedals {
     sostenuto: bool,
 }
 
+#[derive(Clone, Copy)]
+struct MidiLevels {
+    volume: f32,
+    pan: f32,
+    expression: f32,
+}
+
+impl Default for MidiLevels {
+    fn default() -> Self {
+        Self { volume: 1.0, pan: 0.5, expression: 1.0 }
+    }
+}
+
+impl MidiLevels {
+    fn apply(self, controls: &mut Controls) {
+        controls.cc[7] = self.volume;
+        controls.cc[10] = self.pan;
+        controls.cc[11] = self.expression;
+    }
+}
+
 pub struct Engine {
     rate: f64,
     pub mode: Mode,
@@ -912,7 +942,7 @@ pub struct Engine {
     pub controls: Controls,
     voices: Vec<Voice>,
     pedals: [Pedals; MIDI_CHANNELS],
-    expression: [f32; MIDI_CHANNELS],
+    midi_levels: [MidiLevels; MIDI_CHANNELS],
     ended: Vec<(u8, u8, Option<i32>)>,
     age: u64,
     /// Tuning from the host (semitones), by voice id and key. An entry without an id is for every voice of its key
@@ -936,7 +966,7 @@ impl Engine {
             controls: Controls::default(),
             voices: Vec::with_capacity(MAX_VOICES),
             pedals: [Pedals::default(); MIDI_CHANNELS],
-            expression: [1.0; MIDI_CHANNELS],
+            midi_levels: [MidiLevels::default(); MIDI_CHANNELS],
             ended: Vec::new(),
             age: 0,
             tunings: Vec::new(),
@@ -978,17 +1008,24 @@ impl Engine {
         edit(&mut self.controls);
         let mut c = self.controls;
         for voice in &mut self.voices {
-            c.cc[11] = self.expression.get(usize::from(voice.channel)).copied().unwrap_or(1.0);
+            self.midi_levels.get(usize::from(voice.channel)).copied().unwrap_or_default().apply(&mut c);
             voice.update_controls(&c);
         }
     }
 
-    /// MIDI Expression changes the attenuation modulators of this channel's voices.
-    pub fn set_expression(&mut self, channel: u8, value: f32) {
-        if let Some(slot) = self.expression.get_mut(usize::from(channel)).filter(|_| value.is_finite()) {
-            *slot = value.clamp(0.0, 1.0);
+    /// MIDI volume, pan and expression feed the channel's SoundFont modulators.
+    pub fn set_channel_level(&mut self, channel: u8, cc: u8, value: f32) {
+        if let Some(levels) = self.midi_levels.get_mut(usize::from(channel)).filter(|_| value.is_finite()) {
+            let value = value.clamp(0.0, 1.0);
+            match cc {
+                7 => levels.volume = value,
+                // Use the MIDI byte's 1/128 fraction so byte 64 is exactly neutral.
+                10 => levels.pan = (value * 127.0).round() / 128.0,
+                11 => levels.expression = value,
+                _ => return,
+            }
             let mut c = self.controls;
-            c.cc[11] = *slot;
+            levels.apply(&mut c);
             for voice in self.voices.iter_mut().filter(|v| v.channel == channel) {
                 voice.update_controls(&c);
             }
@@ -1046,7 +1083,7 @@ impl Engine {
         self.pin_key_tuning(key);
         // Exclusive classes cut each other's voices.
         let mut controls = self.controls;
-        controls.cc[11] = self.expression.get(usize::from(channel)).copied().unwrap_or(1.0);
+        self.midi_levels.get(usize::from(channel)).copied().unwrap_or_default().apply(&mut controls);
         for s in &specs {
             let ex = s.gens[g::EXCLUSIVE_CLASS];
             if ex != 0 {
@@ -1121,8 +1158,8 @@ impl Engine {
                 && (id.is_none() || v.id == id)
         };
         for v in self.voices.iter_mut().filter(|v| matches(v)) {
-            let (l, r) = v.mode.pan_gains(v.zone_pan + offset);
-            v.pan = (f64::from(l), f64::from(r));
+            v.note_pan = offset;
+            v.update_pan();
         }
     }
 
@@ -1540,7 +1577,7 @@ mod tests {
     }
 
     #[test]
-    fn expression_uses_the_banks_attenuation_modulator_at_start_and_while_held() {
+    fn channel_volume_and_expression_use_the_banks_modulators() {
         for mode in [Mode::Classic, Mode::Modern] {
             let mut e = engine(&[16384; 8000], 44100, &[(g::ATTENUATION as u16, 100)], mode);
             let patch = Arc::get_mut(e.patch.as_mut().unwrap()).unwrap();
@@ -1548,17 +1585,47 @@ mod tests {
             font.instruments[0].zones[0].mods.push(Modulator {
                 src: 0x058b, dest: g::ATTENUATION as u16, amount: 250, amt_src: 0, transform: 0,
             });
-            e.set_expression(2, 0.5);
+            font.instruments[0].zones[0].mods.push(Modulator {
+                src: 0x0587, dest: g::ATTENUATION as u16, amount: 300, amt_src: 0, transform: 0,
+            });
+            e.set_channel_level(2, 11, 0.5);
             e.note_on_channel(2, 60, 100.0 / 128.0, Some(1));
             e.note_on_channel(5, 60, 100.0 / 128.0, Some(2));
             let gains = |e: &Engine| [e.voices[0].gain, e.voices[1].gain];
             let expected = e.voices[0].base_gain * f64::from(mode.attenuation_gain((100.0 + 250.0 * concave(0.5)) as f32));
             let full = e.voices[0].base_gain * f64::from(mode.attenuation_gain(100.0));
             assert_eq!(gains(&e), [expected, full]);
-            e.set_expression(5, 0.5);
+            e.set_channel_level(5, 11, 0.5);
             assert_eq!(gains(&e), [expected, expected]);
-            e.set_expression(2, 1.0);
+            e.set_channel_level(2, 11, 1.0);
             assert_eq!(gains(&e), [full, expected]);
+            e.set_channel_level(5, 7, 0.5);
+            let combined = e.voices[0].base_gain * f64::from(mode.attenuation_gain((100.0 + 550.0 * concave(0.5)) as f32));
+            assert_eq!(gains(&e), [full, combined]);
+        }
+    }
+
+    #[test]
+    fn midi_pan_modulates_its_channel_and_keeps_the_note_offset() {
+        for mode in [Mode::Classic, Mode::Modern] {
+            let mut e = engine(&[16384; 8000], 44100, &[(g::PAN as u16, 100)], mode);
+            let patch = Arc::get_mut(e.patch.as_mut().unwrap()).unwrap();
+            let font = Arc::get_mut(&mut patch.font).unwrap();
+            font.instruments[0].zones[0].mods.push(Modulator {
+                src: 0x028a, dest: g::PAN as u16, amount: 400, amt_src: 0, transform: 0,
+            });
+            e.set_channel_level(2, 10, 0.0);
+            e.note_on_channel(2, 60, 100.0 / 128.0, Some(1));
+            e.note_on_channel(5, 60, 100.0 / 128.0, Some(2));
+            e.set_note_pan(2, 60, Some(1), 0.25);
+            let gains = |p| {
+                let (l, r) = mode.pan_gains(p);
+                (f64::from(l), f64::from(r))
+            };
+            assert_eq!(e.voices[0].pan, gains(-175.0));
+            e.set_channel_level(2, 10, 64.0 / 127.0);
+            assert_eq!(e.voices[0].pan, gains(225.0));
+            assert_eq!(e.voices[1].pan, gains(100.0));
         }
     }
 
