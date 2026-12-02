@@ -6886,9 +6886,10 @@ mod tests {
         let it = entry(&pick_menu(&app.state.session, ch, 0.0, 0.0), "Edit sample...").clone();
         assert!(it.enabled);
         assert_eq!(run(&mut app, it.cmd).as_deref(), Some("Tone.wav is in the audio editor"));
-        let Some(crate::mixer::FxReq::Create { track: 0, state: Some(st), .. }) = app.state.session.fx_requests.last().cloned() else {
+        let Some(crate::mixer::FxReq::Create { owner, state: Some(st), .. }) = app.state.session.fx_requests.last().cloned() else {
             panic!("{:?}", app.state.session.fx_requests)
         };
+        assert!(app.state.session.project.mixer[0].slots.iter().flatten().any(|fx| fx.id == owner));
         let saved = tesla::state::from_plugin_state(&st).unwrap();
         assert_eq!((saved.sample.frames(), saved.sample.rate), (4410, 44100));
         assert_eq!(std::path::PathBuf::from(&saved.path), file);

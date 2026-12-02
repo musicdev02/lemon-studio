@@ -149,6 +149,7 @@ pub fn reset_hosted(ses: &mut Session) {
     ses.plugins.clear();
     ses.loading = None;
     ses.samples.wait = false;
+    ses.fx_requests.clear();
     ses.hosted_rows.clear();
     ses.plugins.sampler_failed.clear();
     ses.plugins.fx_failed.clear();
@@ -497,15 +498,18 @@ mod tests {
         let index = ses.plugins.effect_index(LEMON_FORMULA_CONTROLLER).unwrap();
         let copy_state = ses.plugins.state(key(0)).unwrap();
         // The UI's effect-preset path uses an AddEffect command and loads the captured state when hosting.
-        let create_from_state = |ses: &mut Session, slot, state| {
+        let queue_from_state = |ses: &mut Session, slot, state| {
             let done = add(slot).apply(ses).unwrap();
             let id = done.result["slot"].as_u64().unwrap() as u32;
             ses.control.host.retain(|r| !matches!(r, crate::control::HostReq::Effect { slot, .. } if slot.0 == id));
-            ses.fx_requests.push(FxReq::Create { track: 1, slot, index, state: Some(state) });
-            host_tick(ses);
+            ses.fx_requests.push(FxReq::Create { owner: os_model::Id(id), index, state: Some(state) });
             (id, done.undo)
         };
-        let (copy, _) = create_from_state(&mut ses, 1, copy_state);
+        let (copy, _) = queue_from_state(&mut ses, 2, copy_state);
+        Command::MoveEffect { track: mixer, slot: 2, to: 1 }.apply(&mut ses).unwrap();
+        host_tick(&mut ses);
+        assert_eq!(owner(&ses, 2), None);
+        assert_eq!(owner(&ses, 1), Some(copy));
         assert_ne!(copy, original);
         assert_eq!(ses.project.controller_links[0].source_slot(), Some((1, 0)));
         let settings = os_engine::effects::formula_ctrl::Settings { formula: "0.8".into(), ..Default::default() };
@@ -517,7 +521,8 @@ mod tests {
         assert_eq!(ses.project.controller_links[0].source_slot(), Some((1, 1)));
         assert!((render(&mut ses).0 - quiet).abs() < 0.001);
 
-        let (replacement, undo) = create_from_state(&mut ses, 1, louder);
+        let (replacement, undo) = queue_from_state(&mut ses, 1, louder.clone());
+        host_tick(&mut ses);
         assert_ne!(replacement, original);
         assert_eq!(owner(&ses, 1), Some(replacement));
         assert!(ses.project.controller_links.is_empty());
@@ -530,6 +535,37 @@ mod tests {
         let mut ses = reopen(&mut ses);
         assert_eq!((owner(&ses, 0), owner(&ses, 1)), (Some(copy), Some(original)));
         assert_eq!(ses.project.controller_links[0].source_slot(), Some((1, 1)));
+        assert!((render(&mut ses).0 - quiet).abs() < 0.001);
+
+        // Undo before the UI replacement has ever run. Its other host and the original controller
+        // must both remain live. Redo then starts the still-uncreated replacement with its preset.
+        let instance = |ses: &Session, slot| ses.plugins.hosted[&key(slot)].plugin.clone();
+        let same_instance = std::sync::Arc::ptr_eq;
+        let linked = instance(&ses, 1);
+        let neighbor = instance(&ses, 0);
+        let (pending, undo) = queue_from_state(&mut ses, 1, louder.clone());
+        let redo = undo.apply(&mut ses).unwrap().undo;
+        host_tick(&mut ses);
+        assert!(same_instance(&linked, &instance(&ses, 1)));
+        assert!(same_instance(&neighbor, &instance(&ses, 0)));
+        assert_eq!(ses.project.controller_links[0].source_slot(), Some((1, 1)));
+        assert!((render(&mut ses).0 - quiet).abs() < 0.001);
+        let undo = redo.apply(&mut ses).unwrap().undo;
+        host_tick(&mut ses);
+        assert_eq!(owner(&ses, 1), Some(pending));
+        assert_eq!(ses.plugins.state(key(1)).unwrap(), louder);
+        assert!(ses.project.controller_links.is_empty());
+        undo.apply(&mut ses).unwrap();
+        host_tick(&mut ses);
+
+        let linked = instance(&ses, 1);
+        let (_, undo) = queue_from_state(&mut ses, 1, louder);
+        undo.apply(&mut ses).unwrap();
+        Command::MoveEffect { track: mixer, slot: 1, to: 0 }.apply(&mut ses).unwrap();
+        host_tick(&mut ses);
+        assert!(same_instance(&linked, &instance(&ses, 0)));
+        assert!(same_instance(&neighbor, &instance(&ses, 1)));
+        assert_eq!(ses.project.controller_links[0].source_slot(), Some((1, 0)));
         assert!((render(&mut ses).0 - quiet).abs() < 0.001);
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // Copyright (C) 2026 thacer13
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
@@ -481,12 +482,12 @@ pub fn inputs(s: &crate::session::Session, n: u16) -> Vec<u16> {
 /// What the plugin host does next tick for a mixer slot (`App::mixer_tick`).
 #[derive(Debug, Clone, PartialEq)]
 pub enum FxReq {
-    /// `state`: the instance starts from it (a Tesla set up for recording), else from its defaults.
-    Create { track: u16, slot: u8, index: usize, state: Option<Vec<u8>> },
+    /// Create the effect at the current place of the project slot it belongs to.
+    Create { owner: os_model::Id, index: usize, state: Option<Vec<u8>> },
     Toggle { track: u16, slot: u8 },
     Show { track: u16, slot: u8 },
     Delete { track: u16, slot: u8 },
-    /// Slots moved inside a track or tracks moved: `map[(t, s)] = (t2, s2)`; unlisted instances are dropped.
+    /// Slots or tracks moved. Each pair maps a former place to a new place.
     Remap(Vec<((u16, u8), (u16, u8))>),
 }
 
@@ -568,44 +569,20 @@ pub fn max_insert(p: &os_model::Project) -> u16 {
     max_insert_of(&p.mixer)
 }
 
-/// The mixer's effect requests (`Session::fx_requests`) on the session: effects created, deleted and moved with their
-/// slots. A create waits for a native plugin's first check (`Plugins::effect_ready`); a newer request for the same slot
-/// replaces a waiting one.
+/// The mixer's effect requests (`Session::fx_requests`). Apply positional moves and deletes to the
+/// live hosts first, then place new instances by ID in the current project. A create waits for a
+/// native plugin's first check, and a create undone before hosting keeps its starting state for redo.
 pub fn fx_requests_in(ses: &mut crate::session::Session) -> FxDone {
-    let reqs = std::mem::take(&mut ses.fx_requests);
+    use crate::control::host::{follow_apply, follow_plan};
+    use crate::plugins::{fx_key, fx_of};
+
+    let mut reqs = std::mem::take(&mut ses.fx_requests);
     let mut out = FxDone { windows: Vec::new(), trying: None };
     let mut relink = false;
-    let mut waiting: Vec<FxReq> = Vec::new();
-    for r in reqs {
-        if let FxReq::Create { track, slot, .. } | FxReq::Delete { track, slot } = r {
-            waiting.retain(|w| !matches!(*w, FxReq::Create { track: t, slot: s, .. } if (t, s) == (track, slot)));
-        }
-        if let FxReq::Create { index, .. } = r {
-            if !ses.plugins.effect_ready(index) {
-                out.trying = Some(index);
-                waiting.push(r);
-                continue;
-            }
-        }
-        ses.touched.repaint = true;
-        match r {
-            FxReq::Create { track, slot, index, state } => match ses.plugins.create_effect(track, slot, index, state.as_deref()) {
-                Ok(_) => {
-                    ses.plugins.added(&ses.settings, crate::plugins::fx_key(track, slot));
-                    relink = true;
-                    out.windows.push((track, slot, false));
-                }
-                Err(e) => {
-                    if let Some(m) = track_mut(ses, track) {
-                        m.slots[usize::from(slot)] = None;
-                    }
-                    ses.touched.views.push(crate::session::View::Message(format!("Effect: {e}")));
-                }
-            },
-            FxReq::Toggle { track, slot } => out.windows.push((track, slot, true)),
-            FxReq::Show { track, slot } => out.windows.push((track, slot, false)),
+    reqs.retain(|r| {
+        match *r {
             FxReq::Delete { track, slot } => {
-                let key = crate::plugins::fx_key(track, slot);
+                let key = fx_key(track, slot);
                 if ses.plugins.hosted.contains_key(&key) {
                     // Kept for an undo that brings the slot back (`control::host`).
                     ses.plugins.keep(key);
@@ -613,10 +590,59 @@ pub fn fx_requests_in(ses: &mut crate::session::Session) -> FxDone {
                     relink = true;
                 }
             }
-            FxReq::Remap(map) => {
+            FxReq::Remap(ref map) => {
                 ses.plugins.remap_fx(&|t, k| Some(map.iter().find(|(a, _)| *a == (t, k)).map_or((t, k), |&(_, b)| b)));
                 relink = true;
             }
+            _ => return true,
+        }
+        ses.touched.repaint = true;
+        false
+    });
+    // An undo can also move an existing instance without a positional request. Reconcile this
+    // before hosting a creation so that it cannot replace an effect that still belongs elsewhere.
+    if reqs.iter().any(|r| matches!(r, FxReq::Create { .. })) {
+        let plan = follow_plan(ses, false, true);
+        follow_apply(ses, plan);
+    }
+
+    let mut waiting = Vec::new();
+    for r in reqs {
+        match r {
+            FxReq::Create { owner, index, state } => {
+                let Some((track, slot)) = crate::control::command::owner_key(ses, owner.0).and_then(fx_of) else {
+                    ses.plugins.stash_effect(owner, index, state);
+                    continue;
+                };
+                if !ses.plugins.effect_ready(index) {
+                    out.trying = Some(index);
+                    waiting.push(FxReq::Create { owner, index, state });
+                    continue;
+                }
+                ses.touched.repaint = true;
+                match ses.plugins.create_effect(track, slot, index, state.as_deref()) {
+                    Ok(_) => {
+                        let key = fx_key(track, slot);
+                        if let Some(h) = ses.plugins.hosted.get_mut(&key) {
+                            h.owner = owner;
+                        }
+                        ses.plugins.added(&ses.settings, key);
+                        relink = true;
+                        out.windows.push((track, slot, false));
+                    }
+                    Err(e) => {
+                        if let Some(m) = track_mut(ses, track) {
+                            m.slots[usize::from(slot)] = None;
+                        }
+                        ses.touched.views.push(crate::session::View::Message(format!("Effect: {e}")));
+                    }
+                }
+            }
+            FxReq::Toggle { track, slot } | FxReq::Show { track, slot } => {
+                ses.touched.repaint = true;
+                out.windows.push((track, slot, matches!(r, FxReq::Toggle { .. })));
+            }
+            FxReq::Delete { .. } | FxReq::Remap(_) => {}
         }
     }
     waiting.append(&mut ses.fx_requests);

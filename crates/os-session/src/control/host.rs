@@ -113,7 +113,7 @@ pub fn follow_apply(ses: &mut crate::session::Session, plan: FollowPlan) {
     if !(rows_too || fx_too) || ses.plugins.stash.is_empty() {
         return;
     }
-    let back: Vec<(usize, Id, bool, String, Vec<u8>)> = ses.plugins
+    let back: Vec<(usize, Id, bool, String, Option<Vec<u8>>)> = ses.plugins
         .stash
         .iter()
         .filter(|e| if e.1 { fx_too } else { rows_too })
@@ -123,18 +123,22 @@ pub fn follow_apply(ses: &mut crate::session::Session, plan: FollowPlan) {
         })
         .collect();
     for (key, id, fx, uid, state) in back {
-        ses.plugins.stash.retain(|e| e.0 .0 != id.0);
         let made = match fx_of(key) {
-            Some((t, k)) if fx => ses.plugins.effect_index_of_uid(&uid).is_some_and(|i| ses.plugins.create_effect(t, k, i, Some(&state)).is_ok()),
-            None if !fx => match ses.plugins.index_of_uid(&uid) {
-                Some(i) => {
-                    crate::project_plugins::plugin_paste_in(ses, key, i, &state);
+            Some((t, k)) if fx => match ses.plugins.effect_index_of_uid(&uid) {
+                Some(i) if !ses.plugins.effect_ready(i) => continue,
+                Some(i) => ses.plugins.create_effect(t, k, i, state.as_deref()).is_ok(),
+                None => false,
+            },
+            None if !fx => match (ses.plugins.index_of_uid(&uid), state.as_deref()) {
+                (Some(i), Some(state)) => {
+                    crate::project_plugins::plugin_paste_in(ses, key, i, state);
                     ses.plugins.hosted.contains_key(&key)
                 }
-                None => false,
+                _ => false,
             },
             _ => false,
         };
+        ses.plugins.stash.retain(|e| e.0 .0 != id.0);
         if let Some(h) = ses.plugins.hosted.get_mut(&key).filter(|_| made) {
             h.owner = id;
         }

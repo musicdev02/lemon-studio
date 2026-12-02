@@ -10704,7 +10704,8 @@ mod tests {
         let first = a.state.session.project.mixer[0].slots.iter().position(Option::is_none).unwrap() as u8;
         a.audio_editor(0, false);
         assert_eq!(slot_name(&a.state.session, 0, first).as_deref(), Some(TESLA));
-        assert!(a.state.session.fx_requests.iter().any(|r| matches!(r, FxReq::Create { track: 0, slot, .. } if *slot == first)));
+        let effect = a.state.session.project.mixer[0].slots[usize::from(first)].as_ref().unwrap().id;
+        assert!(a.state.session.fx_requests.iter().any(|r| matches!(r, FxReq::Create { owner, .. } if *owner == effect)));
         a.state.session.fx_requests.clear();
         a.audio_editor(0, false);
         assert_eq!(a.state.session.fx_requests, vec![FxReq::Show { track: 0, slot: first }]);

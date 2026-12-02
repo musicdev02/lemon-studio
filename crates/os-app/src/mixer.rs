@@ -1582,9 +1582,9 @@ fn add_effect_on(s: &mut State, t: u16, k: u8, index: usize, state: Option<Vec<u
     if let Err(e) = crate::control_ui::command(s, "Add effect", None, vec![c]) {
         return Some(e);
     }
-    let id = track(&s.session, t).and_then(|m| m.slots[usize::from(k)].as_ref()).map(|p| p.id);
-    s.session.control.host.retain(|r| !matches!(r, crate::control::HostReq::Effect { slot, .. } if Some(*slot) == id));
-    s.session.fx_requests.push(FxReq::Create { track: t, slot: k, index, state });
+    let owner = track(&s.session, t)?.slots[usize::from(k)].as_ref()?.id;
+    s.session.control.host.retain(|r| !matches!(r, crate::control::HostReq::Effect { slot, .. } if *slot == owner));
+    s.session.fx_requests.push(FxReq::Create { owner, index, state });
     None
 }
 
@@ -2643,13 +2643,14 @@ mod tests {
         select(&mut a.state, 2, false);
         run(&mut a, MCmd::AddEffect(0, 0));
         assert_eq!(slot_name(&a.state.session, 2, 0).as_deref(), Some("Test FX"));
+        let effect = track(&a.state.session, 2).unwrap().slots[0].as_ref().unwrap().id;
         run(&mut a, MCmd::SlotMove(0, 1));
         assert_eq!(slot_name(&a.state.session, 2, 1).as_deref(), Some("Test FX"));
         hit(&mut a, MHit::SlotLed(1));
         assert!(!track(&a.state.session, 2).unwrap().slot_on[1]);
         run(&mut a, MCmd::SlotDelete(1));
         assert_eq!(slot_name(&a.state.session, 2, 1), None);
-        assert!(a.state.session.fx_requests.iter().any(|r| matches!(r, FxReq::Create { track: 2, slot: 0, index: 0, .. })));
+        assert!(a.state.session.fx_requests.iter().any(|r| matches!(r, FxReq::Create { owner, index: 0, .. } if *owner == effect)));
     }
 
     /// spec: audio/automation.md "Targets follow moves": an automation clip, a recorded pattern event, an initial value,
@@ -3020,9 +3021,10 @@ mod tests {
         let want = Some((WHEN_ON_PLAY, 3, true, true, true));
         assert!(track_items(&a.state, 2).iter().any(|i| i.label == "Open audio editor and record" && i.enabled));
         run(&mut a, MCmd::AudioEditorRecord(2));
-        let Some(FxReq::Create { track: 2, slot: 0, index, state: Some(st) }) = a.state.session.fx_requests.first().cloned() else {
+        let Some(FxReq::Create { owner, index, state: Some(st) }) = a.state.session.fx_requests.first().cloned() else {
             panic!("{:?}", a.state.session.fx_requests)
         };
+        assert_eq!(track(&a.state.session, 2).unwrap().slots[0].as_ref().unwrap().id, owner);
         assert_eq!(logger(&st), want);
         // An empty Tesla already there (hosted with its defaults) is set up in place and shown.
         a.state.session.fx_requests.clear();
@@ -3037,7 +3039,8 @@ mod tests {
         let sample = tesla::sample::Sample::from_channels(44100, vec![vec![0.5; 100]], tesla::sample::Format::Int16);
         assert!(a.state.session.plugins.set_state(key, &plugin_state(&Saved { sample, ..Saved::default() })));
         run(&mut a, MCmd::AudioEditorRecord(2));
-        assert!(matches!(a.state.session.fx_requests.as_slice(), [FxReq::Create { track: 2, slot: 1, state: Some(_), .. }]));
+        assert!(matches!(a.state.session.fx_requests.as_slice(), [FxReq::Create { owner, state: Some(_), .. }]
+            if Some(*owner) == track(&a.state.session, 2).unwrap().slots[1].as_ref().map(|fx| fx.id)));
         assert_eq!(from_plugin_state(&a.state.session.plugins.state(key).unwrap()).map(|s| s.sample.frames()), Some(100), "left alone");
     }
 

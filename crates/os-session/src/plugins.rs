@@ -257,10 +257,10 @@ pub struct Plugins {
     /// plugins/fruity-abi.md "Crash containment"). `None`: no check (tests, where this program is the test harness).
     #[cfg(feature = "fl-native")]
     native_checks: Option<os_native::check::Checks>,
-    /// Instances that went with their channel or slot, by its id: (an effect, the plugin's uid, its saved state).
-    /// Only those whose channel or slot went (`keep`); an undo that brings it back hosts it again from here
+    /// Instances kept by channel or slot ID: (is an effect, plugin UID, starting or saved state).
+    /// A missing state starts the plugin at its defaults. An undo or redo hosts it from here
     /// (`App::follow_ids`); the oldest go past `STASH_MAX`.
-    pub stash: Vec<(os_model::Id, bool, String, Vec<u8>)>,
+    pub stash: Vec<(os_model::Id, bool, String, Option<Vec<u8>>)>,
     /// A plugin menu's Scaling ▸ (Lemon Studio's design, session only), by `hosted` key: the scale its window and
     /// editor are drawn at instead of the program's (`scale_for`).
     pub editor_scales: BTreeMap<usize, f32>,
@@ -763,10 +763,13 @@ impl Plugins {
     pub fn stash_copy(&mut self, key: usize, owner: os_model::Id) {
         let Some(h) = self.hosted.get(&key).filter(|h| !h.stopped()) else { return };
         let Some((uid, state)) = h.lock_for_state().and_then(|p| Some((p.desc().uid(), p.save_state()?))) else { return };
-        self.stash.retain(|e| e.0 .0 != owner.0);
-        self.stash.push((owner, key >= FX_KEY, uid, state));
-        if self.stash.len() > STASH_MAX {
-            self.stash.remove(0);
+        self.stash_instance(owner, key >= FX_KEY, uid, Some(state));
+    }
+
+    /// Keeps a queued effect's starting state for an undo or redo that brings its slot back.
+    pub(crate) fn stash_effect(&mut self, owner: os_model::Id, index: usize, state: Option<Vec<u8>>) {
+        if let Some(effect) = self.effects.get(index) {
+            self.stash_instance(owner, true, effect.desc.uid(), state);
         }
     }
 
@@ -776,7 +779,10 @@ impl Plugins {
             return;
         }
         let Some((uid, state)) = h.lock_for_state().and_then(|p| Some((p.desc().uid(), p.save_state()?))) else { return };
-        let owner = h.owner;
+        self.stash_instance(h.owner, fx, uid, Some(state));
+    }
+
+    fn stash_instance(&mut self, owner: os_model::Id, fx: bool, uid: String, state: Option<Vec<u8>>) {
         self.stash.retain(|e| e.0 .0 != owner.0);
         self.stash.push((owner, fx, uid, state));
         if self.stash.len() > STASH_MAX {
