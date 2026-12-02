@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -210,19 +211,52 @@ pub struct SampleHeader {
 }
 
 pub const ROUND_ROBIN_PREFIX: &str = "Lemon Studio round-robin v1 ";
+pub const ROUND_ROBIN_GROUPS_PREFIX: &str = "Lemon Studio round-robin v2 ";
 pub const MAX_ROUND_ROBIN: usize = 8;
+pub const MAX_CYCLE_GROUPS: u8 = 4;
 
-/// Programs 0 through N−1 are playable fixed alternatives. Instrument 0 retains the editable zone order.
+/// Program 0 uses the first take of each group. Each later program substitutes a single take.
+pub fn round_robin_programs(groups: &[&[usize]]) -> Vec<Vec<usize>> {
+    let first: Vec<_> = groups.iter().map(|zones| zones[0]).collect();
+    let mut programs = vec![first.clone()];
+    for (group, zones) in groups.iter().enumerate() {
+        for &zone in &zones[1..] {
+            let mut program = first.clone();
+            program[group] = zone;
+            programs.push(program);
+        }
+    }
+    programs
+}
+
+pub fn cycle_ranges_overlap(first: (u8, u8, [u8; 2]), second: (u8, u8, [u8; 2])) -> bool {
+    let (lo, hi, [vl, vh]) = first;
+    let (other_lo, other_hi, [other_vl, other_vh]) = second;
+    lo <= other_hi && other_lo <= hi && vl <= other_vh && other_vl <= vh
+}
+
+/// Instrument 0 retains every authored zone. Public programs link ordinary instruments.
 #[derive(Debug)]
 pub struct RoundRobin {
+    pub groups: Vec<RoundRobinGroup>,
+}
+
+#[derive(Debug)]
+pub struct RoundRobinGroup {
+    pub id: u8,
     pub zones: Vec<usize>,
     key: (u8, u8),
     velocity: (u8, u8),
+    first_alternative: usize,
 }
 
-impl RoundRobin {
+impl RoundRobinGroup {
     pub fn matches(&self, key: u8, velocity: u8) -> bool {
         (self.key.0..=self.key.1).contains(&key) && (self.velocity.0..=self.velocity.1).contains(&velocity)
+    }
+
+    pub fn program(&self, take: usize) -> usize {
+        if take == 0 { 0 } else { self.first_alternative + take - 1 }
     }
 }
 
@@ -296,8 +330,8 @@ impl Font {
                     if let Some((_, n)) = sub.iter().find(|(i, _)| *i == b"INAM") {
                         font.name = name20(n);
                     }
-                    if let Some((_, comment)) = sub.iter().find(|(id, _)| *id == b"ICMT").filter(|(_, body)| body.len() <= 128) {
-                        round_robin = std::str::from_utf8(comment).ok().and_then(|text| text.trim_end_matches('\0').strip_prefix(ROUND_ROBIN_PREFIX));
+                    if let Some((_, comment)) = sub.iter().find(|(id, _)| *id == b"ICMT").filter(|(_, body)| body.len() <= 512) {
+                        round_robin = std::str::from_utf8(comment).ok().map(|text| text.trim_end_matches('\0'));
                     }
                 }
                 b"sdta" => {
@@ -386,25 +420,60 @@ impl Font {
     }
 
     fn parse_round_robin(&self, text: &str) -> Option<RoundRobin> {
-        let zones: Vec<usize> = text.split(',').map(str::parse).collect::<Result<_, _>>().ok()?;
-        if !(2..=MAX_ROUND_ROBIN).contains(&zones.len()) || !zones.windows(2).all(|pair| pair[0] < pair[1])
-            || self.presets.len() != zones.len() || self.instruments.len() != zones.len() + 1
+        let definitions = if let Some(indices) = text.strip_prefix(ROUND_ROBIN_PREFIX) {
+            vec![(1, indices)]
+        } else {
+            text.strip_prefix(ROUND_ROBIN_GROUPS_PREFIX)?.split(';').map(|group| {
+                let (id, indices) = group.split_once(':')?;
+                Some((id.parse::<u8>().ok()?, indices))
+            }).collect::<Option<Vec<_>>>()?
+        };
+        if definitions.is_empty() || definitions.len() > usize::from(MAX_CYCLE_GROUPS)
+            || definitions.iter().any(|(id, _)| !(1..=MAX_CYCLE_GROUPS).contains(id))
+            || !definitions.windows(2).all(|pair| pair[0].0 < pair[1].0)
         {
             return None;
         }
-        let origin = &self.instruments[0];
-        if origin.zones.len() % 2 != 0 || *zones.last()? >= origin.zones.len() / 2 {
+        let origin = self.instruments.first()?;
+        if origin.zones.len() % 2 != 0 {
             return None;
         }
-        let first = &origin.zones[zones[0] * 2];
-        let key = first.range(g::KEY_RANGE);
-        let velocity = first.range(g::VEL_RANGE);
-        if key.0 > key.1 || key.1 > 127 || velocity.0 > velocity.1 || velocity.1 > 127
-            || zones.iter().any(|&i| origin.zones[i * 2..i * 2 + 2].iter().any(|z| z.range(g::KEY_RANGE) != key || z.range(g::VEL_RANGE) != velocity))
-        {
+        let mut marked = vec![false; origin.zones.len() / 2];
+        let mut groups: Vec<RoundRobinGroup> = Vec::with_capacity(definitions.len());
+        let mut first_alternative = 1;
+        for (id, indices) in definitions {
+            let zones: Vec<usize> = indices.split(',').map(str::parse).collect::<Result<_, _>>().ok()?;
+            if !(2..=MAX_ROUND_ROBIN).contains(&zones.len()) || !zones.windows(2).all(|pair| pair[0] < pair[1])
+                || *zones.last()? >= marked.len()
+            {
+                return None;
+            }
+            let first = &origin.zones[zones[0] * 2];
+            let key = first.range(g::KEY_RANGE);
+            let velocity = first.range(g::VEL_RANGE);
+            if key.0 > key.1 || key.1 > 127 || velocity.0 > velocity.1 || velocity.1 > 127
+                || zones.iter().any(|&i| marked[i] || origin.zones[i * 2..i * 2 + 2].iter().any(|z| {
+                    z.range(g::KEY_RANGE) != key || z.range(g::VEL_RANGE) != velocity
+                }))
+                || groups.iter().any(|group| cycle_ranges_overlap(
+                    (key.0, key.1, [velocity.0, velocity.1]),
+                    (group.key.0, group.key.1, [group.velocity.0, group.velocity.1]),
+                ))
+            {
+                return None;
+            }
+            for &i in &zones {
+                marked[i] = true;
+            }
+            let alternatives = zones.len() - 1;
+            groups.push(RoundRobinGroup { id, zones, key, velocity, first_alternative });
+            first_alternative += alternatives;
+        }
+        let selections = round_robin_programs(&groups.iter().map(|group| group.zones.as_slice()).collect::<Vec<_>>());
+        if self.presets.len() != selections.len() || self.instruments.len() != selections.len() + 1 {
             return None;
         }
-        for (program, (&selected, alternate)) in zones.iter().zip(self.instruments[1..].iter()).enumerate() {
+        for (program, (selected, alternate)) in selections.iter().zip(self.instruments[1..].iter()).enumerate() {
             let preset = &self.presets[program];
             let [zone] = preset.zones.as_slice() else { return None };
             if preset.program as usize != program || preset.bank != 0 || preset.global.is_some()
@@ -413,12 +482,12 @@ impl Font {
             {
                 return None;
             }
-            let expected = origin.zones.iter().enumerate().filter(|(i, _)| i / 2 == selected || zones.binary_search(&(i / 2)).is_err()).map(|(_, zone)| zone);
+            let expected = origin.zones.iter().enumerate().filter(|(i, _)| !marked[i / 2] || selected.contains(&(i / 2))).map(|(_, zone)| zone);
             if !alternate.zones.iter().eq(expected) {
                 return None;
             }
         }
-        Some(RoundRobin { zones, key, velocity })
+        Some(RoundRobin { groups })
     }
 
     /// The preset at (bank, program), if the font has one.

@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
-//! The SoundFont produced by Create instrument. One preset with rooted key and velocity zones.
+//! The SoundFont produced by Create instrument. Rooted key and velocity zones with optional cycling.
 
-use lemon_soundfont::sf2::{ROUND_ROBIN_PREFIX, g};
+use lemon_soundfont::sf2::{MAX_CYCLE_GROUPS, ROUND_ROBIN_GROUPS_PREFIX, ROUND_ROBIN_PREFIX, g, round_robin_programs};
 
 pub(super) struct Zone {
     pub low: u8,
@@ -13,7 +13,7 @@ pub(super) struct Zone {
     pub rate: u32,
     pub loop_frames: Option<[u32; 2]>,
     pub velocity: [u8; 2],
-    pub cycle: bool,
+    pub cycle_group: u8,
     pub left: Vec<f32>,
     pub right: Vec<f32>,
 }
@@ -33,10 +33,20 @@ pub(super) fn encode(name: &str, zones: &[Zone]) -> Vec<u8> {
     }
     chunk(&mut info, b"INAM", &bank_name);
 
-    let cycle: Vec<_> = zones.iter().enumerate().filter_map(|(i, zone)| zone.cycle.then_some(i)).collect();
-    if !cycle.is_empty() {
-        let indices = cycle.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
-        let mut comment = format!("{ROUND_ROBIN_PREFIX}{indices}").into_bytes();
+    let mut grouped = [(); MAX_CYCLE_GROUPS as usize].map(|_| Vec::new());
+    for (i, zone) in zones.iter().enumerate().filter(|(_, zone)| zone.cycle_group != 0) {
+        grouped[usize::from(zone.cycle_group - 1)].push(i);
+    }
+    let groups: Vec<_> = grouped.iter().enumerate().filter(|(_, indices)| !indices.is_empty()).collect();
+    let selections = round_robin_programs(&groups.iter().map(|(_, indices)| indices.as_slice()).collect::<Vec<_>>());
+    if !groups.is_empty() {
+        let join = |indices: &[usize]| indices.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
+        let mut comment = if let [(0, indices)] = groups.as_slice() {
+            format!("{ROUND_ROBIN_PREFIX}{}", join(indices))
+        } else {
+            let definitions = groups.iter().map(|(group, indices)| format!("{}:{}", group + 1, join(indices))).collect::<Vec<_>>().join(";");
+            format!("{ROUND_ROBIN_GROUPS_PREFIX}{definitions}")
+        }.into_bytes();
         comment.push(0);
         if comment.len() % 2 != 0 { comment.push(0); }
         chunk(&mut info, b"ICMT", &comment);
@@ -94,8 +104,9 @@ pub(super) fn encode(name: &str, zones: &[Zone]) -> Vec<u8> {
     let mut generators = Vec::new();
     let mut modulators = Vec::new();
     // Instrument 0 holds every authored zone for reopening the editor. Public programs use
-    // ordinary instruments that link just one member of the cycle.
-    for selected in std::iter::once(None).chain(cycle.iter().copied().map(Some)) {
+    // ordinary instruments that link one take from each group.
+    let alternates = selections.iter().filter(|_| !groups.is_empty()).map(Some);
+    for selected in std::iter::once(None).chain(alternates) {
         instrument.extend(label(name));
         instrument.extend(((bags.len() / 4) as u16).to_le_bytes());
         if layered {
@@ -107,7 +118,7 @@ pub(super) fn encode(name: &str, zones: &[Zone]) -> Vec<u8> {
             }
         }
         for (index, local) in local_generators.iter().enumerate() {
-            if selected.is_none_or(|active| index / 2 == active || cycle.binary_search(&(index / 2)).is_err()) {
+            if selected.is_none_or(|active| zones[index / 2].cycle_group == 0 || active.contains(&(index / 2))) {
                 word(&mut bags, (generators.len() / 4) as u16, (modulators.len() / 10) as u16);
                 generators.extend_from_slice(local);
             }
@@ -122,7 +133,7 @@ pub(super) fn encode(name: &str, zones: &[Zone]) -> Vec<u8> {
     let mut preset = Vec::new();
     let mut preset_bags = Vec::new();
     let mut preset_generators = Vec::new();
-    let programs = cycle.len().max(1) as u16;
+    let programs = selections.len() as u16;
     for program in 0..=programs {
         let terminal = program == programs;
         let preset_name = match program {
@@ -135,7 +146,7 @@ pub(super) fn encode(name: &str, zones: &[Zone]) -> Vec<u8> {
         preset.extend(program.to_le_bytes());
         preset.extend([0; 12]);
         word(&mut preset_bags, program, 0);
-        let selected_instrument = if cycle.is_empty() { 0 } else { program + 1 };
+        let selected_instrument = if groups.is_empty() { 0 } else { program + 1 };
         if !terminal {
             word(&mut preset_generators, g::INSTRUMENT as u16, selected_instrument);
         }

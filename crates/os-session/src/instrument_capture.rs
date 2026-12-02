@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
 use std::thread::JoinHandle;
 
-use lemon_soundfont::{sf2::{Font, MAX_ROUND_ROBIN}, state::State};
+use lemon_soundfont::{sf2::{Font, MAX_CYCLE_GROUPS, MAX_ROUND_ROBIN, cycle_ranges_overlap}, state::State};
 use os_engine::{Instrument, TransportInfo};
 use os_host::SharedPlugin;
 use os_model::ChannelKind;
@@ -43,7 +43,8 @@ pub struct Mapping {
     pub velocity: [u8; 2],
     /// A forward sustain loop as a half-open frame range.
     pub loop_frames: Option<[u32; 2]>,
-    pub cycle: bool,
+    /// Group 0 layers normally. Groups 1–4 cycle in zone list order.
+    pub cycle_group: u8,
     embedded: Option<EmbeddedSource>,
 }
 
@@ -77,13 +78,16 @@ impl Mapping {
             let end = end.checked_add(1)?;
             (end.saturating_sub(start) >= MIN_LOOP_FRAMES).then_some([start, end])
         });
-        Self { path, low: root, high: root, root, velocity: [0, 127], loop_frames, cycle: false, embedded: None }
+        Self { path, low: root, high: root, root, velocity: [0, 127], loop_frames, cycle_group: 0, embedded: None }
     }
 
     pub fn validate(&self) -> Result<(), String> {
         let [low_velocity, high_velocity] = self.velocity;
         if self.low > self.high || self.high > 127 || self.root > 127 || low_velocity > high_velocity || high_velocity > 127 {
             return Err("Enter ordered MIDI key and velocity ranges in 0–127 and a root key in 0–127".into());
+        }
+        if self.cycle_group > MAX_CYCLE_GROUPS {
+            return Err(format!("Choose a cycle group in 0–{MAX_CYCLE_GROUPS}"));
         }
         if self.loop_frames.is_some_and(|[start, end]| end.saturating_sub(start) < MIN_LOOP_FRAMES) {
             return Err(format!("The loop end must be at least {MIN_LOOP_FRAMES} frames after the start"));
@@ -105,15 +109,21 @@ pub fn validate_mappings(mappings: &[Mapping]) -> Result<(), String> {
         return Err(format!("Add 1–{MAX_MAPPED_ZONES} sample zones"));
     }
     mappings.iter().try_for_each(Mapping::validate)?;
-    let mut cycle = mappings.iter().filter(|zone| zone.cycle);
-    if let Some(first) = cycle.next() {
-        let count = cycle.clone().count() + 1;
-        if !(2..=MAX_ROUND_ROBIN).contains(&count) {
-            return Err(format!("Mark 2–{MAX_ROUND_ROBIN} zones to cycle"));
+    let mut ranges = Vec::new();
+    for group in 1..=MAX_CYCLE_GROUPS {
+        let mut takes = mappings.iter().filter(|zone| zone.cycle_group == group);
+        let Some(first) = takes.next() else { continue };
+        let range = (first.low, first.high, first.velocity);
+        if !(2..=MAX_ROUND_ROBIN).contains(&(takes.clone().count() + 1)) {
+            return Err(format!("Cycle group {group} needs 2–{MAX_ROUND_ROBIN} zones"));
         }
-        if cycle.any(|zone| (zone.low, zone.high, zone.velocity) != (first.low, first.high, first.velocity)) {
-            return Err("Cycling zones must share the same key and velocity ranges".into());
+        if takes.any(|zone| (zone.low, zone.high, zone.velocity) != range) {
+            return Err(format!("Cycle group {group} needs matching key and velocity ranges"));
         }
+        if let Some((other, _)) = ranges.iter().find(|(_, other_range)| cycle_ranges_overlap(range, *other_range)) {
+            return Err(format!("Cycle groups {other} and {group} overlap in both key and velocity"));
+        }
+        ranges.push((group, range));
     }
     Ok(())
 }
@@ -133,7 +143,7 @@ pub fn preview(mappings: &[Mapping], key: u8, velocity: u8) -> Result<os_engine:
     use lemon_soundfont::dsp::{Engine, Patch};
     let mut engine = Engine::new(RATE as f32);
     engine.set_patch(Some(Arc::new(Patch { font: Arc::new(font), preset: Some(0), overrides: Default::default() })));
-    let count = zones.iter().filter(|zone| zone.cycle).count();
+    let count = zones.iter().filter(|zone| zone.cycle_group != 0).count();
     let (notes, hold, tail) = if count > 1 { (count, RATE as usize / 8, RATE as usize / 8) }
         else { (1, PREVIEW_HOLD, PREVIEW_RELEASE) };
     let mut left = vec![0.0; notes * (hold + tail)];
@@ -411,7 +421,7 @@ fn mapped_zones(mappings: Vec<Mapping>, signals: &Signals) -> Result<Vec<Zone>, 
         }
         zones.push(Zone {
             low: mapping.low, high: mapping.high, root: mapping.root, rate: sample.rate,
-            velocity: mapping.velocity, loop_frames: mapping.loop_frames, cycle: mapping.cycle, left: sample.left, right: sample.right,
+            velocity: mapping.velocity, loop_frames: mapping.loop_frames, cycle_group: mapping.cycle_group, left: sample.left, right: sample.right,
         });
         signals.completed.fetch_add(1, Ordering::Relaxed);
     }
@@ -494,7 +504,7 @@ fn capture(source: &SharedPlugin, settings: Settings, plan: &[CaptureNote], temp
                 *sample *= i as f32 / fade as f32;
             }
         }
-        zones.push(Zone { low, high, root, rate: RATE, loop_frames: None, velocity: velocity_range, cycle: false, left, right });
+        zones.push(Zone { low, high, root, rate: RATE, loop_frames: None, velocity: velocity_range, cycle_group: 0, left, right });
         signals.completed.fetch_add(1, Ordering::Relaxed);
     }
     if !zones.iter().any(|z| z.left.iter().chain(&z.right).any(|sample| sample.abs() > 1.0 / 32_767.0)) {
@@ -539,6 +549,12 @@ mod tests {
         s
     }
 
+    fn frequency(frames: &[f32]) -> f32 {
+        assert!(frames.iter().any(|n| n.abs() > 0.03));
+        let count = frames.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
+        count as f32 * RATE as f32 / frames.len() as f32
+    }
+
     #[test]
     fn mapped_round_robin_repeats_abc_after_reopen_and_exports_fixed_programs() {
         let (dir, mut s) = fixture("cycle");
@@ -550,18 +566,13 @@ mod tests {
             }).collect();
             os_engine::wav::write_f32_stereo(&mut File::create(&path).unwrap(), RATE, &frames).unwrap();
             let velocity = if i == 3 { [0, 127] } else { [32, 112] };
-            Mapping { cycle: i != 3, velocity, ..Mapping::from_sample(path, if i == 3 { 61 } else { 60 }) }
+            Mapping { cycle_group: u8::from(i != 3), velocity, ..Mapping::from_sample(path, if i == 3 { 61 } else { 60 }) }
         }).collect();
-        let freq = |frames: &[f32]| {
-            assert!(frames.iter().any(|n| n.abs() > 0.03));
-            let count = frames.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
-            count as f32 * RATE as f32 / frames.len() as f32
-        };
         assert!(preview(&zones, 60, 113).is_err());
         let preview = preview(&zones, 60, 112).unwrap();
         let interval = RATE as usize / 4;
         for (at, hz) in [440.0, 660.0, 880.0].into_iter().enumerate() {
-            assert!((freq(&preview.left[at * interval..at * interval + 2048]) - hz).abs() < 25.0);
+            assert!((frequency(&preview.left[at * interval..at * interval + 2048]) - hz).abs() < 25.0);
         }
         assert!(validate_mappings(&zones[..1]).is_err());
         let mut mismatch = zones.clone();
@@ -570,12 +581,12 @@ mod tests {
         let file = dir.join("Cycle.sf2");
         let state = Job::map("Cycle", &file, zones).unwrap().finish().unwrap().unwrap().publish().unwrap();
         let font = Font::open(&file).unwrap();
-        assert_eq!(font.round_robin.as_ref().unwrap().zones, [0, 1, 2]);
+        assert_eq!(font.round_robin.as_ref().unwrap().groups[0].zones, [0, 1, 2]);
         for program in 0..3 {
             assert_eq!(font.voices(program, 60, 112).iter().map(|v| v.sample).collect::<Vec<_>>(), [program * 2, program * 2 + 1]);
             assert_eq!(font.voices(program, 61, 127).iter().map(|v| v.sample).collect::<Vec<_>>(), [6, 7]);
         }
-        assert_eq!(read_map(&file).unwrap().iter().map(|m| m.cycle).collect::<Vec<_>>(), [true, true, true, false]);
+        assert_eq!(read_map(&file).unwrap().iter().map(|m| m.cycle_group).collect::<Vec<_>>(), [1, 1, 1, 0]);
 
         let row = crate::projects::add_plugin_channel_in(&mut s, crate::soundfont::FILE_NAME, "Cycle".into(), state);
         let project = dir.join("Cycle.lemon");
@@ -589,7 +600,79 @@ mod tests {
             let (mut left, mut right) = ([0.0; 2048], [0.0; 2048]);
             plugin.note_on(0, key, 112.0 / 128.0);
             Instrument::process(&mut *plugin, RATE, &mut left, &mut right);
-            assert!((freq(&left) - hz).abs() < 25.0, "key {key}: wanted {hz}, got {}", freq(&left));
+            assert!((frequency(&left) - hz).abs() < 25.0, "key {key}: wanted {hz}, got {}", frequency(&left));
+            plugin.note_off(0, key);
+            Instrument::process(&mut *plugin, RATE, &mut left, &mut right);
+        }
+        drop(plugin);
+        drop(back);
+        drop(s);
+        crate::plugins::sweep_retired();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn mapped_cycle_groups_advance_independently_and_keep_edited_order_in_project() {
+        let (dir, mut s) = fixture("cycle-groups");
+        let takes = [(440.0, 1), (330.0, 3), (660.0, 1), (550.0, 3), (880.0, 1), (220.0, 0)];
+        let zones: Vec<_> = takes.into_iter().enumerate().map(|(i, (hz, cycle_group))| {
+            let path = dir.join(format!("Group Take {i}.wav"));
+            let frames: Vec<_> = (0..4096).flat_map(|frame| {
+                let sample = (frame as f32 * std::f32::consts::TAU * hz / RATE as f32).sin() * 0.6;
+                [sample, sample * 0.5]
+            }).collect();
+            os_engine::wav::write_f32_stereo(&mut File::create(&path).unwrap(), RATE, &frames).unwrap();
+            let velocity = match cycle_group {
+                1 => [1, 63],
+                3 => [64, 127],
+                _ => [0, 127],
+            };
+            Mapping { cycle_group, velocity, ..Mapping::from_sample(path, if cycle_group == 0 { 61 } else { 60 }) }
+        }).collect();
+
+        let mut overlap = zones.clone();
+        overlap[1].velocity[0] = 63;
+        overlap[3].velocity[0] = 63;
+        assert_eq!(validate_mappings(&overlap).unwrap_err(), "Cycle groups 1 and 3 overlap in both key and velocity");
+        let preview = preview(&zones, 60, 64).unwrap();
+        let step = RATE as usize / 4;
+        assert_eq!(preview.frames(), 2 * step);
+        assert!((frequency(&preview.left[..2048]) - 330.0).abs() < 25.0);
+        assert!((frequency(&preview.left[step..step + 2048]) - 550.0).abs() < 25.0);
+
+        let bank = dir.join("Groups.sf2");
+        Job::map("Groups", &bank, zones).unwrap().finish().unwrap().unwrap().publish().unwrap();
+        let font = Font::open(&bank).unwrap();
+        let groups = &font.round_robin.as_ref().unwrap().groups;
+        assert_eq!((groups[0].id, groups[0].zones.as_slice()), (1, &[0, 2, 4][..]));
+        assert_eq!((groups[1].id, groups[1].zones.as_slice()), (3, &[1, 3][..]));
+        assert_eq!(font.presets.len(), 4);
+        for (program, (soft, hard)) in [(0, 1), (2, 1), (4, 1), (0, 3)].into_iter().enumerate() {
+            for (key, velocity, zone) in [(60, 63, soft), (60, 64, hard), (61, 100, 5)] {
+                assert_eq!(font.voices(program, key, velocity).iter().map(|voice| voice.sample).collect::<Vec<_>>(), [zone * 2, zone * 2 + 1]);
+            }
+        }
+
+        let mut reopened = read_map(&bank).unwrap();
+        assert_eq!(reopened.iter().map(|m| m.cycle_group).collect::<Vec<_>>(), [1, 3, 1, 3, 1, 0]);
+        reopened.swap(0, 4);
+        let edited = dir.join("Reordered.sf2");
+        let state = Job::map("Reordered", &edited, reopened).unwrap().finish().unwrap().unwrap().publish().unwrap();
+        let row = crate::projects::add_plugin_channel_in(&mut s, crate::soundfont::FILE_NAME, "Reordered".into(), state);
+        let project = dir.join("Groups.lemon");
+        let snapshot = s.project.clone();
+        crate::project_io::write_in(&mut s, &project, snapshot, Vec::new(), crate::project_io::WriteKind::Project, &mut |_| {}).0.unwrap();
+        let (_, reopened, _) = crate::project_io::read(&project).unwrap();
+        let mut back = session(reopened);
+        crate::soundfont::sync_soundfont(&mut back);
+        let mut plugin = back.plugins.hosted[&row].plugin.lock().unwrap();
+        for (key, velocity, hz) in [(60, 63u8, 880.0), (60, 64, 330.0), (60, 64, 550.0), (60, 63, 660.0),
+            (61, 100, 220.0), (60, 64, 330.0), (60, 63, 440.0), (60, 63, 880.0)] {
+            let (mut left, mut right) = ([0.0; 2048], [0.0; 2048]);
+            plugin.note_on(0, key, f32::from(velocity) / 128.0);
+            Instrument::process(&mut *plugin, RATE, &mut left, &mut right);
+            let got = frequency(&left);
+            assert!((got - hz).abs() < 25.0, "key {key}, velocity {velocity}: wanted {hz}, got {got}");
             plugin.note_off(0, key);
             Instrument::process(&mut *plugin, RATE, &mut left, &mut right);
         }

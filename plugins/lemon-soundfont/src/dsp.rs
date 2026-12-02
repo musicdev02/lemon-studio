@@ -13,7 +13,7 @@ use std::f64::consts::PI;
 use std::sync::{Arc, OnceLock};
 
 use crate::profile::{CutoffSetting, Mode, Quality};
-use crate::sf2::{g, Font, Modulator, VoiceSpec};
+use crate::sf2::{g, Font, MAX_CYCLE_GROUPS, Modulator, VoiceSpec};
 
 const MAX_VOICES: usize = 128;
 
@@ -829,7 +829,7 @@ pub struct Engine {
     reverb: Option<crate::effects::Reverb>,
     /// Frames the effects' tails still ring after the last voice.
     tail: usize,
-    next_round_robin: usize,
+    next_round_robin: [usize; MAX_CYCLE_GROUPS as usize],
 }
 
 impl Engine {
@@ -848,7 +848,7 @@ impl Engine {
             chorus: None,
             reverb: None,
             tail: 0,
-            next_round_robin: 0,
+            next_round_robin: [0; MAX_CYCLE_GROUPS as usize],
         }
     }
 
@@ -870,7 +870,7 @@ impl Engine {
             Arc::ptr_eq(&old.font, &new.font) && old.preset == new.preset
         });
         if !same_program {
-            self.next_round_robin = 0;
+            self.next_round_robin.fill(0);
         }
         let ov = p.as_ref().map(|p| p.overrides).unwrap_or_default();
         self.overrides = ov;
@@ -879,7 +879,7 @@ impl Engine {
     }
 
     pub fn reset(&mut self) {
-        self.next_round_robin = 0;
+        self.next_round_robin.fill(0);
         for v in self.voices.drain(..) {
             self.ended.push((v.key, v.id));
         }
@@ -908,9 +908,13 @@ impl Engine {
             self.ended.push((key, id));
             return;
         }
-        if p == 0 && let Some(cycle) = patch.font.round_robin.as_ref().filter(|cycle| cycle.matches(key, midi_vel)) {
-            p = self.next_round_robin;
-            self.next_round_robin = (p + 1) % cycle.zones.len();
+        if p == 0
+            && let Some(groups) = patch.font.round_robin.as_ref()
+            && let Some(group) = groups.groups.iter().find(|group| group.matches(key, midi_vel))
+        {
+            let next = &mut self.next_round_robin[usize::from(group.id - 1)];
+            p = group.program(*next);
+            *next = (*next + 1) % group.zones.len();
         }
         let specs = patch.font.voices(p, key, midi_vel);
         if specs.is_empty() {

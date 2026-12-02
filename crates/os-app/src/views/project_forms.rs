@@ -35,7 +35,7 @@ pub fn paint(ui: &mut Ui, s: &State, m: &Modal, f: &Form) {
 #[cfg(feature = "stock-soundfont")]
 fn sample_map(ui: &mut Ui, s: &State, m: &Modal, draft: &crate::sample_map_ui::Draft) {
     use crate::sample_map_ui::{LABELS, ROWS, TITLE};
-    let r = place(s, m, 480.0, 380.0);
+    let r = place(s, m, 480.0, 403.0);
     frame(ui, r, TITLE);
     let list = Rect::new(r.x + 12.0, r.y + 34.0, r.w - 24.0, 104.0);
     panel(ui, list);
@@ -48,7 +48,7 @@ fn sample_map(ui: &mut Ui, s: &State, m: &Modal, draft: &crate::sample_map_ui::D
         if i == draft.selected || hovered {
             ui.c.fill_rect(row, ui.t.button_hi);
         }
-        let name = if zone.cycle { format!("{} · cycle", zone.label()) } else { zone.label() };
+        let name = if zone.cycle_group != 0 { format!("{} · cycle {}", zone.label(), zone.cycle_group) } else { zone.label() };
         ui.c.push_clip(Rect::new(row.x + 6.0, row.y, row.w - 104.0, row.h));
         label(ui, row.x + 6.0, row.y + 2.0, &name, true);
         ui.c.pop_clip();
@@ -80,12 +80,21 @@ fn sample_map(ui: &mut Ui, s: &State, m: &Modal, draft: &crate::sample_map_ui::D
             field(ui, rect, &draft.fields[i], draft.focus == Some(i), DHit::Form(FHit::Field(i as u8)), caption);
         }
     }
-    if let Some(zone) = draft.zones.get(draft.selected) {
-        check(ui, list.x, r.y + 316.0, "Cycle this zone", zone.cycle, true, FHit::Check(1), "Cycle 2–8 marked zones with matching key and velocity ranges");
+    for (i, (text, enabled)) in [
+        ("Move earlier", draft.selected > 0),
+        ("Move later", draft.selected + 1 < draft.zones.len()),
+    ].into_iter().enumerate() {
+        let rect = Rect::new(list.x + 96.0 * i as f32, r.y + 314.0, 90.0, BTN_H);
+        let action = Action::Dlg(DHit::Form(FHit::Seg(0, i as u8)));
+        let down = enabled && ui.down(rect, &action);
+        let hovered = enabled && ui.hit(rect, action, text);
+        button(ui, rect, text, false, hovered, down, false);
+        if !enabled { ui.veil(rect, ui.t.sunken); }
     }
+    label(ui, list.x + 192.0, r.y + 317.0, "Groups play in list order. 0 layers normally.", !draft.zones.is_empty());
     if let Some(status) = &draft.status {
-        ui.c.push_clip(Rect::new(list.x, r.bottom() - 36.0, 210.0, 22.0));
-        label(ui, list.x, r.bottom() - 34.0, status, true);
+        ui.c.push_clip(Rect::new(list.x, r.y + 343.0, list.w, 22.0));
+        label(ui, list.x, r.y + 345.0, status, true);
         ui.c.pop_clip();
     }
     buttons(ui, r, "Choose file…", "Choose a destination for the mapped SoundFont");

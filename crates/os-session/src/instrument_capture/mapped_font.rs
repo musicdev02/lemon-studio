@@ -24,8 +24,7 @@ pub fn read_map(path: &Path) -> Result<Vec<Mapping>, String> {
 }
 
 fn compatible_map(path: &Path, font: &Font) -> Option<Vec<Mapping>> {
-    let cycle = font.round_robin.as_ref().map(|cycle| cycle.zones.as_slice()).unwrap_or(&[]);
-    if cycle.is_empty() {
+    if font.round_robin.is_none() {
         let [preset] = font.presets.as_slice() else { return None };
         let [preset_zone] = preset.zones.as_slice() else { return None };
         if font.instruments.len() != 1 || preset.bank != 0 || preset.program != 0 || preset.global.is_some()
@@ -111,7 +110,10 @@ fn compatible_map(path: &Path, font: &Font) -> Option<Vec<Mapping>> {
         let embedded = EmbeddedSource {
             pcm: Arc::clone(&font.data), starts: [left.start as usize, right.start as usize], frames: length, rate, zone: i,
         };
-        let mapping = Mapping { path: path.into(), low, high, root, velocity, loop_frames, cycle: cycle.binary_search(&i).is_ok(), embedded: Some(embedded) };
+        let cycle_group = font.round_robin.as_ref().and_then(|cycle| {
+            cycle.groups.iter().find(|group| group.zones.binary_search(&i).is_ok()).map(|group| group.id)
+        }).unwrap_or_default();
+        let mapping = Mapping { path: path.into(), low, high, root, velocity, loop_frames, cycle_group, embedded: Some(embedded) };
         mapping.validate().ok()?;
         result.push(mapping);
     }

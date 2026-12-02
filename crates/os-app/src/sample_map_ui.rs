@@ -12,9 +12,9 @@ use os_session::instrument_capture::{self as capture, Mapping};
 use crate::{app::App, dialog::{Body, Field, Then}, project_forms::Form};
 
 pub const TITLE: &str = "Create instrument from samples";
-pub const LABELS: [&str; 9] = [
+pub const LABELS: [&str; 10] = [
     "Lowest key", "Highest key", "Root key", "Lowest velocity", "Highest velocity", "Preview key", "Preview velocity",
-    "Loop start frame", "Loop end (exclusive)",
+    "Loop start frame", "Loop end (exclusive)", "Cycle group (0–4)",
 ];
 pub const ROWS: usize = 5;
 
@@ -57,6 +57,7 @@ impl Draft {
                 Some([start.parse::<u32>().map_err(|_| error)?, end.parse::<u32>().map_err(|_| error)?])
             }
         };
+        zone.cycle_group = self.value(9)?;
         zone.validate()?;
         Ok(zone)
     }
@@ -82,9 +83,10 @@ impl Draft {
             for (field, value) in self.fields.iter_mut().zip(values) {
                 field.set(&value.to_string());
             }
-            for (i, field) in self.fields[7..].iter_mut().enumerate() {
+            for (i, field) in self.fields[7..9].iter_mut().enumerate() {
                 field.set(&zone.loop_frames.map_or_else(String::new, |frames| frames[i].to_string()));
             }
+            self.fields[9].set(&zone.cycle_group.to_string());
         }
         self.focus = None;
     }
@@ -112,10 +114,17 @@ impl Draft {
         }
     }
 
-    pub fn toggle_cycle(&mut self) {
-        if let Some(zone) = self.zones.get_mut(self.selected) {
-            zone.cycle = !zone.cycle;
-            self.status = None;
+    pub fn move_zone(&mut self, by: isize) {
+        let Some(index) = self.selected.checked_add_signed(by).filter(|index| *index < self.zones.len()) else { return };
+        match self.edited() {
+            Ok(edited) => {
+                self.zones[self.selected] = edited;
+                self.zones.swap(self.selected, index);
+                self.selected = index;
+                self.load_fields();
+                self.status = None;
+            }
+            Err(error) => self.status = Some(error),
         }
     }
 
@@ -286,7 +295,7 @@ mod tests {
     }
 
     #[test]
-    fn rack_sample_map_cycles_marked_zones_and_reopens_the_published_group() {
+    fn rack_sample_map_reorders_cycle_takes_and_reopens_the_published_groups() {
         let dir = std::env::temp_dir().join(format!("lemon-rack-cycle-editor-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut app = App::new(None);
@@ -294,29 +303,43 @@ mod tests {
         app.state.session.plugins.set_rate(48000);
         let channels = app.state.session.project.channels.len();
         crate::rack::run(&mut app, RCmd::MapSamples);
-        for i in 0..3 {
+        for i in 0..4 {
             let file = dir.join(format!("Take {i}.wav"));
             let frames: Vec<_> = (0..2000).flat_map(|frame| [(frame as f32 * (0.04 + i as f32 * 0.03)).sin() * 0.4; 2]).collect();
             os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&file).unwrap(), 48000, &frames).unwrap();
             app.dialog_drop(file);
-            for field in &mut top(&mut app).unwrap().fields[..3] {
-                field.set("60");
-            }
-            app.form_click(crate::project_forms::FHit::Check(1));
+            let draft = top(&mut app).unwrap();
+            let key = if i % 2 == 0 { "60" } else { "62" };
+            draft.fields[0].set(key);
+            draft.fields[1].set(key);
+            draft.fields[2].set(&(60 + i).to_string());
+            draft.fields[9].set(if i % 2 == 0 { "1" } else { "3" });
         }
         let bank = dir.join("Cycle.sf2");
         crate::dialog::fake::answer(Some(bank.clone()));
         app.dialog_key(&Key::Named(NamedKey::Enter), false, false);
         finish(&mut app);
         assert_eq!(app.state.session.project.channels.len(), channels + 1);
-        crate::dialog::fake::answer(Some(bank));
+        crate::dialog::fake::answer(Some(bank.clone()));
         crate::rack::run(&mut app, RCmd::OpenSampleMap);
         let draft = top(&mut app).unwrap();
-        assert_eq!(draft.zones.len(), 3);
-        assert!(draft.zones.iter().all(|zone| zone.cycle && zone.low == 60 && zone.high == 60));
-        app.dialog_key(&Key::Named(NamedKey::Escape), false, false);
+        assert_eq!(draft.zones.iter().map(|zone| (zone.root, zone.cycle_group)).collect::<Vec<_>>(), [(60, 1), (61, 3), (62, 1), (63, 3)]);
+
+        use crate::project_forms::FHit;
+        app.form_click(FHit::Tile(2));
+        app.form_click(FHit::Seg(0, 0));
+        app.form_click(FHit::Seg(0, 0));
+        assert_eq!(top(&mut app).unwrap().selected, 0);
+        let edited = dir.join("Reordered.sf2");
+        crate::dialog::fake::answer(Some(edited.clone()));
+        app.dialog_key(&Key::Named(NamedKey::Enter), false, false);
+        finish(&mut app);
+        assert_eq!(app.state.session.project.channels.len(), channels + 2);
+        assert_eq!(capture::read_map(&edited).unwrap().iter().map(|zone| (zone.root, zone.cycle_group)).collect::<Vec<_>>(), [(62, 1), (60, 1), (61, 3), (63, 3)]);
         assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(crate::instrument_capture_ui::TITLE));
-        assert_eq!(app.state.session.project.channels.len(), channels);
+        assert_eq!(app.state.session.project.channels.len(), channels + 1);
+        assert!(bank.is_file());
+        assert_eq!(capture::read_map(&bank).unwrap()[0].root, 60);
         drop(app);
         crate::plugins::sweep_retired();
         std::fs::remove_dir_all(dir).unwrap();
