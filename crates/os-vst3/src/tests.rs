@@ -789,6 +789,56 @@ mod separate {
         assert_eq!(c[3].3, 96000 + 4096);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn drops_a_hosted_instance_after_the_linux_ui_run_loop() {
+        use std::{cell::RefCell, rc::{Rc, Weak}, sync::atomic::AtomicBool, time::Duration};
+
+        struct Deferred {
+            plugin: Option<os_host::SharedPlugin>,
+            timer: os_host::runloop::Token,
+            registration: Weak<()>,
+            finished: Arc<AtomicBool>,
+        }
+
+        impl Drop for Deferred {
+            fn drop(&mut self) {
+                assert!(self.registration.upgrade().is_none(), "the loop already released its callbacks");
+                drop(self.plugin.take());
+                assert!(!os_host::runloop::remove(self.timer), "the timer is already gone");
+                self.finished.store(true, Ordering::Release);
+            }
+        }
+
+        thread_local! {
+            static DEFERRED: RefCell<Option<Deferred>> = const { RefCell::new(None) };
+        }
+
+        let finished = Arc::new(AtomicBool::new(false));
+        let notify = finished.clone();
+        std::thread::spawn(move || {
+            // Register the deferred destructor first so the loop is destroyed before the plugin.
+            DEFERRED.with(|_| {});
+            let registration = Rc::new(());
+            let weak = Rc::downgrade(&registration);
+            let timer = os_host::runloop::add_timer(Duration::from_secs(1), move || {
+                let _ = &registration;
+            });
+            let module = if let Some(path) = std::env::var_os("OS_VST3_TEARDOWN_FIXTURE") {
+                Module::load(Path::new(&path)).expect("load installed plugin")
+            } else {
+                test_module(&Arc::new(Probe::default()))
+            };
+            let id = module.plugins()[0].id.clone();
+            let plugin = module.create(&id).unwrap();
+            assert!(plugin.lock().unwrap().activate(48000));
+            DEFERRED.with(|slot| {
+                *slot.borrow_mut() = Some(Deferred { plugin: Some(plugin), timer, registration: weak, finished: notify });
+            });
+        }).join().unwrap();
+        assert!(finished.load(Ordering::Acquire));
+    }
+
     #[test]
     fn teardown_follows_the_documented_order() {
         let probe = Arc::new(Probe::default());
