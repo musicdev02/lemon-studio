@@ -257,6 +257,9 @@ impl<P: Plugin> HostedEffect for Guarded<P> {
     fn param_fx(&mut self, offset: u32, index: u32, value: f64) {
         self.run((), |p| p.param_fx(offset, index, value))
     }
+    fn param_range_fx(&self, index: usize) -> Option<(f64, f64)> {
+        self.look(None, |p| p.param_range_fx(index))
+    }
     fn tick_params_fx(&self) -> bool {
         self.look(false, |p| p.tick_params_fx())
     }
