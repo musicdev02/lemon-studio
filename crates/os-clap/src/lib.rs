@@ -1666,7 +1666,15 @@ impl Plugin {
         };
         let mut r = Reader(data, 0);
         let stream = clap_istream { ctx: &mut r as *mut Reader as *mut c_void, read: Some(read) };
-        unsafe { (*self.state).load.is_some_and(|f| f(self.plugin, &stream)) }
+        let restored = unsafe { (*self.state).load.is_some_and(|f| f(self.plugin, &stream)) };
+        if restored {
+            // The restored state supersedes pending edits and reports from before the load. Keep gesture boundaries
+            // so the UI can close an open edit, and leave scheduled timeline automation in its own queue.
+            self.param_queue.clear();
+            self.param_out.retain(|event| !matches!(event, OutEv::Value(..)));
+            self.host_data.attention.raise();
+        }
+        restored
     }
 
     /// Copies the output ports after the main one, as the chunk of `n` frames just processed left them in scratch, to
@@ -2879,6 +2887,60 @@ mod tests {
         assert!(l.iter().all(|&v| v == 0.5) && r.iter().all(|&v| v == -0.25));
         p.process_fx(48000, &mut l, &mut r);
         assert!(l.iter().all(|&v| v == 1.0) && r.iter().all(|&v| v == -0.5));
+    }
+
+    #[test]
+    fn restored_clap_state_supersedes_a_queued_edit_and_keeps_timeline_automation() {
+        use os_host::Library as _;
+        let shared = if let Some(path) = std::env::var_os("OS_CLAP_PRESET_FIXTURE") {
+            let module = Library::load(Path::new(&path)).unwrap();
+            let id = module.plugins()[0].id.clone();
+            module.create(&id).unwrap()
+        } else {
+            lemon_eq()
+        };
+        let mut plugin = shared.lock().unwrap();
+        let rate = 48000;
+        assert!(plugin.activate(rate));
+        let (index, info) = (0..plugin.param_count()).filter_map(|i| plugin.param_info(i).map(|p| (i, p)))
+            .find(|(_, p)| matches!(p.name.as_str(), "Main level" | "Gain")).unwrap();
+        let render = |plugin: &mut dyn os_host::Plugin| {
+            let mut left: Vec<_> = (0..4096).map(|n| (n as f32 * 0.125).sin() * 0.2).collect();
+            let mut right = left.clone();
+            plugin.process_fx(rate, &mut left, &mut right);
+            left[3072..].iter().fold(0.0f32, |peak, sample| peak.max(sample.abs()))
+        };
+        assert!(plugin.set_param(info.id, 0.25));
+        let quiet = render(&mut *plugin);
+        let saved = plugin.save_state().unwrap();
+        assert!(plugin.set_param(info.id, 0.95));
+        plugin.param_fx(4096, index as u32, 0.75);
+        assert!(plugin.load_state(&saved));
+        let parameter = plugin.param_value(info.id).unwrap();
+        let restored = render(&mut *plugin);
+        let later = render(&mut *plugin);
+        eprintln!("CLAP preset original peak {quiet}, restored {restored}, future automation {later}, restored parameter {parameter}");
+        assert!((parameter - 0.25).abs() < 0.002 && (restored - quiet).abs() < 0.001);
+        assert!(later > quiet * 1.5, "future automation was preserved");
+
+        assert!(plugin.set_param(info.id, 0.25));
+        // NIH's state stream has an eight-byte length followed by JSON. An empty JSON payload must be refused.
+        assert!(!plugin.load_state(&[0; 8]));
+        assert!((plugin.param_value(info.id).unwrap() - 0.25).abs() < 0.002);
+        assert!((render(&mut *plugin) - quiet).abs() < 0.001);
+    }
+
+    #[test]
+    fn a_clap_preset_drops_obsolete_values_and_closes_open_gestures() {
+        use os_host::{ParamEvent, Plugin as _};
+        let entry = &lemon_parametric_eq_2::LINKED_CLAP_ENTRY as *const _ as *const c_void;
+        let library = unsafe { Library::from_entry(entry, Path::new("Lemon Parametric EQ.clap")) }.unwrap();
+        let mut plugin = Plugin::new(&library, &library.plugins[0].id).unwrap();
+        let state = plugin.save_state().unwrap();
+        let id = plugin.param_info(0).unwrap().id;
+        plugin.param_out.extend([OutEv::Begin(id), OutEv::Value(id, 0.95), OutEv::End(id)]);
+        assert!(plugin.load_state(&state));
+        assert_eq!(plugin.take_param_events(), [ParamEvent::Begin(id), ParamEvent::End(id)]);
     }
 
     #[test]
