@@ -238,6 +238,32 @@ pub fn follow_targets(s: &mut State, target: impl Fn(u32) -> Option<u32>) {
     }
 }
 
+fn rescale_selection(selection: Option<(u32, u32)>, from: u16, to: u16) -> Option<(u32, u32)> {
+    use os_model::rescale_tick;
+    selection.map(|(start, end)| (rescale_tick(start, from, to), rescale_tick(end, from, to)))
+}
+
+/// Both event views keep their musical positions. The shared clipboard lives with the front editor.
+pub fn rescale(s: &mut State, from: u16, to: u16) {
+    use os_model::{rescale_length, rescale_tick};
+
+    let scale = f64::from(to.max(1)) / f64::from(from.max(1));
+    for editor in std::iter::once(&mut s.events).chain(s.events_back.iter_mut()) {
+        editor.scroll *= scale;
+        editor.sel = rescale_selection(editor.sel, from, to);
+        if let Some((start, end)) = &mut editor.line {
+            start.0 = rescale_tick(start.0, from, to);
+            end.0 = rescale_tick(end.0, from, to);
+        }
+    }
+    if let Some((events, length)) = &mut s.events.clipboard {
+        *length = rescale_length(*length, from, to).max(1);
+        for (offset, _) in events {
+            *offset = rescale_tick(*offset, from, to).min(*length - 1);
+        }
+    }
+}
+
 /// The level (0..1) of stored `value` in `range`.
 pub fn level(range: (f64, f64), value: i32) -> f64 {
     let (lo, hi) = range;
@@ -778,6 +804,7 @@ pub struct EventImport {
     pattern_id: Option<u32>,
     target: u32,
     selection: Option<(u32, u32)>,
+    ppq: u16,
     relocate: bool,
 }
 
@@ -790,8 +817,15 @@ impl EventImport {
             pattern_id: s.session.project.pattern(pattern).map(|p| p.id.0),
             target: s.events.target,
             selection: s.events.sel,
+            ppq: s.session.project.ppq,
             relocate: s.events.relocate,
         }
+    }
+
+    fn at_ppq(mut self, ppq: u16) -> Self {
+        self.selection = rescale_selection(self.selection, self.ppq, ppq);
+        self.ppq = ppq;
+        self
     }
 }
 
@@ -821,7 +855,8 @@ impl App {
 
     pub fn open_event_data(&mut self, path: &Path, request: EventImport) {
         let s = &mut self.state;
-        if !s.shown(Win::Events) || EventImport::for_editor(s) != request {
+        let current = EventImport::for_editor(s);
+        if !s.shown(Win::Events) || current != request.at_ppq(current.ppq) {
             return self.say("The event editor or its insertion point changed".into());
         }
         let at = s.events.sel.map_or(0, |(a, _)| a);
@@ -1434,6 +1469,54 @@ mod tests {
         assert_eq!(points(&app.state), [(0, -600), (24, 600)]);
         assert_eq!(points_of(&app.state, MAIN_VOLUME), [(0, 4000), (24, 12000)]);
         assert_eq!(app.state.events.clipboard, clipboard);
+    }
+
+    #[test]
+    fn event_editor_selection_and_clipboard_follow_timebase_and_undo() {
+        use os_model::target::{MAIN_PITCH, MAIN_VOLUME};
+
+        let mut app = App::new(None);
+        app.state.session.project = crate::locked::Locked::new(test_project());
+        app.state.session.project.get_mut().ppq = 96;
+        crate::control_ui::settle_ids(&mut app.state);
+        app.edit_events(MAIN_VOLUME, "Main volume", 0.8, None);
+        set(&mut app.state, 36, 0.75);
+        app.state.events.sel = Some((24, 72));
+        app.state.events.scroll = 12.5;
+        app.events_cmd(EvCmd::Copy);
+
+        app.edit_events_window(MAIN_PITCH, "Main pitch", 0.5, None);
+        app.set_detached(Win::Events, true);
+        set(&mut app.state, 96, 0.25);
+        app.state.events.sel = Some((96, 144));
+        app.state.events.scroll = 34.5;
+        let request = EventImport::for_editor(&app.state);
+
+        let check = |app: &App, scale: u32| {
+            let s = &app.state;
+            let back = s.events_back.as_ref().unwrap();
+            assert_eq!(u32::from(s.session.project.ppq), 96 * scale);
+            assert_eq!((s.events.target, back.target), (MAIN_PITCH, MAIN_VOLUME));
+            assert_eq!(s.events.sel, Some((96 * scale, 144 * scale)));
+            assert_eq!(back.sel, Some((24 * scale, 72 * scale)));
+            assert_eq!(s.events.scroll, 34.5 * f64::from(scale));
+            assert_eq!(back.scroll, 12.5 * f64::from(scale));
+            assert_eq!(s.events.clipboard, Some((vec![(12 * scale, 0.75)], 48 * scale)));
+            assert!(back.clipboard.is_none());
+            assert_eq!(points(s), [(96 * scale, -600)]);
+            assert_eq!(points_of(s, MAIN_VOLUME), [(36 * scale, 12000)]);
+            assert_eq!(request.clone().at_ppq(s.session.project.ppq), EventImport::for_editor(s));
+        };
+
+        app.set_timebase(192);
+        check(&app, 2);
+        app.on_surface(Win::Events, |app| app.events_cmd(EvCmd::Paste));
+        assert_eq!(points(&app.state), [(216, 600)]);
+        assert_eq!(points_of(&app.state, MAIN_VOLUME), [(72, 12000)]);
+
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(EDIT));
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(crate::history::PROJECT_SETTINGS));
+        check(&app, 1);
     }
 
     #[test]

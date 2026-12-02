@@ -10178,6 +10178,7 @@ pub fn retime(s: &mut State, from: u16, to: u16) {
 pub fn retime_views(s: &mut State, from: u16, to: u16) {
     crate::piano::rescale(s, from, to);
     crate::playlist::rescale(s, from, to);
+    crate::events::rescale(s, from, to);
     if let Some(rows) = &mut s.rack.clipboard {
         rows.iter_mut().flatten().for_each(|n| n.rescale(from, to));
     }
