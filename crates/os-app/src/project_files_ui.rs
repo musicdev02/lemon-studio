@@ -342,6 +342,79 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn saving_an_flp_opened_through_a_native_named_link_keeps_its_source() {
+        use crate::app::Action;
+        use crate::dialog::{Body, DHit};
+        use crate::views::menus::{FILE_OPEN, FILE_SAVE};
+
+        let dir = scratch("linked-flp-save");
+        let package = dir.join("Original");
+        let chooser = dir.join("Shortcuts");
+        std::fs::create_dir(&package).unwrap();
+        std::fs::create_dir(&chooser).unwrap();
+        let source = package.join("Song.flp");
+        let wave = package.join("Take.wav");
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&wave).unwrap(), 44_100, &[0.25; 512]).unwrap();
+        let wave_bytes = std::fs::read(&wave).unwrap();
+        let alias = chooser.join("Linked.lemon");
+        let other_alias = chooser.join("Original.lemon");
+        let mut seed = App::new(None);
+        seed.state.session.project.get_mut().channels[0].sample_path = Some("./Take.wav".into());
+        assert!(seed.save_to_result(source.clone()));
+        let bytes = std::fs::read(&source).unwrap();
+        assert!(!os_flp::lemon::is_lemon(&crate::project_io::read(&source).unwrap().0));
+        std::os::unix::fs::symlink(&source, &alias).unwrap();
+        std::os::unix::fs::symlink(&source, &other_alias).unwrap();
+
+        let choose = |app: &mut App, path: &Path| {
+            let Body::File(file) = &mut app.state.dialogs.last_mut().unwrap().body else { panic!("file picker") };
+            file.name.set(path.to_str().unwrap());
+            app.dialog_click(DHit::Accept);
+        };
+        crate::dialog::fake::live(true);
+        let mut app = App::new(None);
+        app.act(Action::MenuItem(0, FILE_OPEN));
+        choose(&mut app, &alias);
+        assert_eq!(app.state.session.path.as_deref(), Some(alias.as_path()));
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.loading() {
+            assert!(std::time::Instant::now() < limit, "the linked FLP should finish opening");
+            app.tick();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        app.state.set_tempo(155.0);
+        app.act(Action::MenuItem(0, FILE_SAVE));
+        assert!(std::fs::read(&source).unwrap() == bytes, "Save rewrote the original FLP through its link");
+        assert!(app.modal_open() && app.unsaved());
+        choose(&mut app, &other_alias);
+        app.dialog_click(DHit::Button(0));
+        assert!(app.state.message.as_deref().is_some_and(|m| m.starts_with("Save failed")));
+        assert_eq!(app.state.session.path.as_deref(), Some(alias.as_path()));
+        assert!(app.unsaved() && app.state.tempo() == 155.0);
+        assert!(std::fs::read(&source).unwrap() == bytes);
+
+        app.act(Action::MenuItem(0, FILE_SAVE));
+        app.dialog_click(DHit::Accept);
+        let native = chooser.join("Linked (converted).lemon");
+        assert_eq!(app.state.session.path.as_deref(), Some(native.as_path()));
+        let reopened = App::new(Some(native));
+        assert_eq!(reopened.state.tempo(), 155.0);
+        assert!(os_flp::lemon::is_lemon(reopened.state.session.file.as_ref().unwrap()));
+        let stored = reopened.state.session.project.channels[0].sample_path.as_deref().unwrap();
+        let resolved = crate::plugins::resolve_sample(&reopened.state.session.settings, stored);
+        assert_eq!(Path::new(&resolved), wave);
+        assert_eq!(os_engine::sample::load_shared(Path::new(&resolved)).unwrap().left[0], 0.25);
+        assert!(std::fs::read(&source).unwrap() == bytes);
+        assert_eq!(std::fs::read(&wave).unwrap(), wave_bytes);
+        assert_eq!(std::fs::read_link(&alias).unwrap(), source);
+        assert_eq!(std::fs::read_link(&other_alias).unwrap(), source);
+        crate::dialog::fake::live(false);
+        os_engine::sample::set_thread_search_folders(Vec::new());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Revert opens the newest backup under the project's own path, as a change; with no backup, a box and nothing else.
     #[test]
     fn revert_opens_the_newest_backup() {

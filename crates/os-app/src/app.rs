@@ -2016,7 +2016,7 @@ impl App {
     /// Saves the project to its file, or asks where (a project without one, or one opened from an FLP, which is never
     /// saved over: spec flp/lemon-format.md "Opening and saving"); then `next`, once it is saved.
     fn save_then(&mut self, next: Option<crate::dialog::Next>) {
-        let Some(path) = self.state.session.path.clone().filter(|p| !crate::project_files::is_flp(p)) else { return self.save_dialog(next) };
+        let Some(path) = self.state.session.path.clone().filter(|p| !crate::project_files::is_flp_source(p)) else { return self.save_dialog(next) };
         let saved = self.save_to_result(path);
         if let Some(n) = next {
             self.go_on_if_saved(n, saved);
@@ -2035,9 +2035,16 @@ impl App {
     /// The Save project as dialog, starting in the project's folder with its name (an FLP's with `.lemon`).
     pub fn save_file_dialog(&mut self, next: Option<crate::dialog::Next>) {
         use crate::filedlg::{FileDlg, Mode};
-        use crate::project_files::{as_lemon, EXT};
+        use crate::project_files::{as_lemon, is_flp, is_flp_source, EXT};
         let path = self.state.session.path.clone();
-        let name = path.as_deref().map(as_lemon).and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_else(|| format!("Untitled.{EXT}"));
+        let name = path.as_deref().map(|p| {
+            if !is_flp(p) && is_flp_source(p) {
+                let stem = p.file_stem().map_or_else(|| "Untitled".into(), |name| name.to_string_lossy());
+                format!("{stem} (converted).{EXT}")
+            } else {
+                as_lemon(p).file_name().map_or_else(|| format!("Untitled.{EXT}"), |name| name.to_string_lossy().into_owned())
+            }
+        }).unwrap_or_else(|| format!("Untitled.{EXT}"));
         let dlg = FileDlg::new(Mode::Save, "Save project as", "project", crate::dialog::Then::SaveProject(next))
             .filter("Lemon Studio project", &[EXT])
             .start(path.as_deref().and_then(|p| p.parent()))

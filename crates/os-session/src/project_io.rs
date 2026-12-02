@@ -194,12 +194,18 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut
                 return crate::replace_file::create_new(target, &b)
                     .map(|()| b.len() as u64).map_err(|e| format!("{}: {e}", target.display()));
             }
-            if !matches!(kind, WriteKind::Archive) {
-                backup_error = crate::backup::keep_overwritten(
-                    target, crate::data_folder::backup_folder_for(&ses.settings, &proj, Some(target)),
-                ).err();
-            }
-            crate::replace_file::replace(target, &b).map(|()| b.len() as u64).map_err(|e| e.to_string())
+            crate::replace_file::replace_checked(target, &b, |destination| {
+                if !crate::project_files::is_flp(target) && crate::project_files::is_flp(destination) {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
+                        format!("{} is an FLP. Choose a new Lemon Studio project file.", destination.display())));
+                }
+                if !matches!(kind, WriteKind::Archive) {
+                    backup_error = crate::backup::keep_overwritten(
+                        target, crate::data_folder::backup_folder_for(&ses.settings, &proj, Some(target)),
+                    ).err();
+                }
+                Ok(())
+            }).map(|()| b.len() as u64).map_err(|e| e.to_string())
         });
     let mut message = match &result {
         Ok(_) if lost.is_empty() => format!("Saved {}", target.display()),

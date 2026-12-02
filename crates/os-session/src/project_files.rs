@@ -110,10 +110,14 @@ pub fn is_project(p: &Path) -> bool {
     p.extension().is_some_and(|e| PROJECT_EXTS.iter().any(|x| e.eq_ignore_ascii_case(x)))
 }
 
-/// Whether `p` is an FLP: Save does not write over it but asks for a `.lemon` name (spec: flp/lemon-format.md
-/// "Opening and saving").
+/// Whether the selected filename has the FLP extension.
 pub fn is_flp(p: &Path) -> bool {
     p.extension().is_some_and(|e| e.eq_ignore_ascii_case("flp"))
+}
+
+/// Whether the selected project opens an FLP and should be saved under a new name.
+pub fn is_flp_source(p: &Path) -> bool {
+    is_flp(p) || is_flp(&physical_project_path(p))
 }
 
 /// `p` with the `.lemon` extension.

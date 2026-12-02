@@ -17,7 +17,13 @@ static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
 /// Puts `bytes` in place of the file at `path` (or creates it). A symlink stays a link: the file it points to is
 /// replaced. The old file's permissions carry over.
 pub fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    replace_checked(path, bytes, |_| Ok(()))
+}
+
+/// Validate the exact file a replacement will write, after following any symbolic link.
+pub(crate) fn replace_checked(path: &Path, bytes: &[u8], check: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
     let target = if path.is_symlink() { std::fs::canonicalize(path)? } else { path.to_path_buf() };
+    check(&target)?;
     let permissions = std::fs::metadata(&target).ok().map(|m| m.permissions());
     staged_write(&target, permissions, |f| f.write_all(bytes))
 }
