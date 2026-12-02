@@ -3621,6 +3621,14 @@ impl Engine {
     pub fn apply_edit(&mut self, edit: LiveEdit) {
         match edit {
             // What a new start of playback puts back (`ChannelState::reset`, `MixTrack::restore`) changes with each.
+            LiveEdit::AutomationRange { channel, pan, volume } => {
+                if let Some(curve) = self.curves.iter().position(|a| a.channel == channel) {
+                    let lfo = &self.curves[curve].lfo;
+                    for clip in self.autos.iter_mut().filter(|clip| clip.curve == curve) {
+                        clip.out.set_range(lfo, pan, volume);
+                    }
+                }
+            }
             LiveEdit::ChannelVolume(c, v) => {
                 if let Some(ch) = self.channels.get_mut(c) {
                     ch.glide(Some(v), None, 0);
@@ -5784,11 +5792,13 @@ fn lock_busy<'a, T: ?Sized>(m: &'a Mutex<T>, until: &mut Option<Instant>, wait: 
 }
 
 /// A project edit a playing engine can take in place ([`Engine::apply_edit`]), so that moving a knob or a switch does
-/// not build a new engine: the channels' volume, pan and pitch knobs and switch, and the mixer tracks' volume, pan,
+/// not build a new engine: the channels' volume, pan and pitch knobs and switch, automation clip ranges, and the mixer tracks' volume, pan,
 /// separation, switch, effects switch, slot switches and mix levels and send levels, by index, as `Channel` and
 /// `MixerTrack` hold them. Each holds when playback starts again elsewhere, as the project's own value would.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum LiveEdit {
+    /// Source channel index and its Min and Max controls in the Channel model's units.
+    AutomationRange { channel: u16, pan: f64, volume: f64 },
     ChannelVolume(usize, f64),
     ChannelPan(usize, f64),
     ChannelPitch(usize, i32),
@@ -5818,6 +5828,11 @@ impl LiveEdit {
             }
         };
         match self {
+            LiveEdit::AutomationRange { channel, pan, volume } => {
+                if let Some(ch) = project.channels.iter_mut().find(|ch| ch.index == channel && ch.kind == ChannelKind::Automation) {
+                    (ch.pan, ch.volume) = (pan, volume);
+                }
+            }
             LiveEdit::ChannelVolume(c, v) => channel(project, c, &mut |ch| ch.volume = v),
             LiveEdit::ChannelPan(c, p) => channel(project, c, &mut |ch| ch.pan = p),
             LiveEdit::ChannelPitch(c, cents) => channel(project, c, &mut |ch| ch.pitch_cents = cents),
@@ -5887,11 +5902,17 @@ pub fn live_edits(sent: &mut Project, new: &Project) -> Option<Vec<LiveEdit>> {
     }
     let mut edits = Vec::new();
     for (c, (a, b)) in sent.channels.iter().zip(&new.channels).enumerate() {
-        if a.volume != b.volume {
-            edits.push(LiveEdit::ChannelVolume(c, b.volume));
-        }
-        if a.pan != b.pan {
-            edits.push(LiveEdit::ChannelPan(c, b.pan));
+        if b.kind == ChannelKind::Automation {
+            if a.volume != b.volume || a.pan != b.pan {
+                edits.push(LiveEdit::AutomationRange { channel: b.index, pan: b.pan, volume: b.volume });
+            }
+        } else {
+            if a.volume != b.volume {
+                edits.push(LiveEdit::ChannelVolume(c, b.volume));
+            }
+            if a.pan != b.pan {
+                edits.push(LiveEdit::ChannelPan(c, b.pan));
+            }
         }
         if a.pitch_cents != b.pitch_cents {
             edits.push(LiveEdit::ChannelPitch(c, b.pitch_cents));

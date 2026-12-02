@@ -7387,6 +7387,87 @@ mod tests {
     }
 
     #[test]
+    fn automation_range_knobs_reach_every_live_destination() {
+        use crate::knobs::KnobId;
+        use crate::typein::Target;
+
+        let mut app = app();
+        let dir = std::env::temp_dir().join(format!("lemon-live-automation-range-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wave = dir.join("Signal.wav");
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&wave).unwrap(), 48_000, &vec![0.25; 192_000]).unwrap();
+        add_audio_clip(&mut app.state, wave.to_str().unwrap(), 1, 0).unwrap();
+        let row = automation_channel(&mut app.state, target::TEMPO, "Shared range", vec![
+            AutoPoint::new(0.0, 0.25), AutoPoint::new(2.0, 0.25),
+        ]);
+        let ch = app.state.session.project.channels[row].index;
+        let targets = [target::TEMPO, target::MAIN_VOLUME];
+        app.state.session.project.get_mut().automation_mut(ch).unwrap().targets = targets.to_vec();
+        for position in [0, 192] {
+            arr_mut(&mut app.state.session).clips.push(Clip::new(position, 192, 0, ClipSource::Channel(ch)));
+        }
+        let project = |app: &App| crate::rack::play_project(&app.state);
+        let start = |p: &os_model::Project| {
+            let mut engine = os_engine::Engine::new(p, &mut os_engine::SampleLibrary::default(), 48_000, os_engine::PlayMode::Song);
+            engine.set_span(0, 384);
+            engine
+        };
+        let sample = |engine: &mut os_engine::Engine| {
+            let (audio, tick, _, _, length) = engine.next_tick().unwrap();
+            let peak = audio.iter().fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+            (tick, length, engine.tempo(), peak)
+        };
+
+        let mut sent = project(&app);
+        let mut playing = start(&sent);
+        let initial = sample(&mut playing);
+        assert_eq!(initial.2, 138.0);
+        assert!(initial.3 > 0.0);
+
+        let send = |playing: &mut os_engine::Engine, sent: &mut os_model::Project, app: &App| {
+            for edit in os_engine::live_edits(sent, &project(app)).expect("a range knob can edit the playing engine in place") {
+                playing.apply_edit(edit);
+            }
+        };
+        let steps = app.state.session.history.at();
+        crate::typein_ui::set_value(&mut app.state, Target::Knob(KnobId::ChanPan(row)), 0.75);
+        send(&mut playing, &mut sent, &app);
+        let min = sample(&mut playing);
+        assert_eq!((min.0, min.2), (1.0, 426.0), "the running engine uses the new Min");
+        assert!((70..=71).contains(&sample(&mut playing).1));
+        assert!(min.3 > initial.3);
+        // The Main volume gain glides across ticks, including when a tempo edit shortens those ticks.
+        let min_steady = (0..24).map(|_| sample(&mut playing)).last().unwrap();
+
+        crate::typein_ui::set_value(&mut app.state, Target::Knob(KnobId::ChanVol(row)), 0.25);
+        send(&mut playing, &mut sent, &app);
+        assert_eq!(sample(&mut playing).2, 330.0, "a negative Min/Max range inverts the curve");
+        assert!((90..=91).contains(&sample(&mut playing).1));
+        let inverted = (0..24).map(|_| sample(&mut playing)).last().unwrap();
+        assert!(inverted.3 < min_steady.3 && inverted.3 > initial.3);
+        assert_eq!(app.state.session.history.at(), steps + 2);
+
+        assert!(crate::history_ui::undo(&mut app.state).is_some());
+        send(&mut playing, &mut sent, &app);
+        assert_eq!(sample(&mut playing).2, 426.0);
+        assert!(crate::history_ui::redo(&mut app.state).is_some());
+        send(&mut playing, &mut sent, &app);
+        assert_eq!(sample(&mut playing).2, 330.0);
+        let repeated = (0..192).map(|_| sample(&mut playing)).find(|tick| tick.0 == 192.0).unwrap();
+        assert_eq!((repeated.2, repeated.3), (inverted.2, inverted.3));
+
+        let path = dir.join("Range.lemon");
+        assert!(app.save_to_result(path.clone()));
+        app.open(path);
+        assert_eq!(app.state.session.project.automation(ch).unwrap().targets, targets);
+        let mut reopened = start(&project(&app));
+        let initial = sample(&mut reopened);
+        assert_eq!((initial.2, initial.3), (inverted.2, inverted.3));
+        assert!((90..=91).contains(&sample(&mut reopened).1));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn make_unique_groups_selected_automation_and_patterns_in_one_step() {
         use crate::app::Win;
         use crate::keys::Key;
