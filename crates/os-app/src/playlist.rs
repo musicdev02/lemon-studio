@@ -5056,9 +5056,19 @@ pub fn run(app: &mut App, cmd: Cmd) -> Option<String> {
         Cmd::ArrMerge(n) => {
             let Some(other) = s.session.project.arrangements.iter().find(|a| a.number == n).cloned() else { return None };
             arr_edit(s, ARRANGER_EDIT, |s| {
+                let used: std::collections::HashSet<_> = s.session.project.arrangements.iter().flat_map(|a| &a.clips)
+                    .filter_map(|c| c.recording.map(|take| take.group)).collect();
+                let mut fresh = (1..).filter(|group| !used.contains(group));
+                let mut groups = HashMap::new();
                 let a = arr_mut(&mut s.session);
-                // Copies: the other arrangement keeps its clips.
-                a.clips.extend(other.clips.iter().map(|c| Clip { id: os_model::Id::NONE, ..*c }));
+                // Give each imported take set its own group, retaining lane numbers across all of its pieces.
+                a.clips.extend(other.clips.iter().map(|&clip| {
+                    let mut copy = Clip { id: os_model::Id::NONE, ..clip };
+                    if let Some(take) = &mut copy.recording {
+                        take.group = *groups.entry(take.group).or_insert_with(|| fresh.next().expect("available take group"));
+                    }
+                    copy
+                }));
                 a.clips.sort_by_key(|c| c.position);
             });
             Some(format!("Merged the clips of {}", other.name.unwrap_or_else(|| "Arrangement".into())))
@@ -6374,6 +6384,103 @@ mod tests {
         let mut app = App::new(None);
         app.state.session.project = crate::locked::Locked::new(crate::projects::test_project());
         app
+    }
+
+    #[test]
+    fn merged_arrangement_keeps_its_alternate_takes_independent() {
+        const RATE: u32 = 48_000;
+        let dir = std::env::temp_dir().join(format!("lemon-arrangement-take-merge-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = app();
+        app.state.set_tempo(120.0);
+        app.state.session.project.get_mut().ppq = 96;
+        app.state.session.project.get_mut().auto_crossfades = Some(false);
+        for (i, level) in [0.1f32, 0.5].into_iter().enumerate() {
+            let path = dir.join(format!("Take {}.wav", i + 1));
+            let mut file = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+            let waveform = (0..RATE / 2).flat_map(|frame| [level + frame as f32 / 1_000_000.0; 2]).collect::<Vec<_>>();
+            os_engine::wav::write_f32_stereo(&mut file, RATE, &waveform).unwrap();
+            std::io::Write::flush(&mut file).unwrap();
+            let index = add_audio_clip(&mut app.state, &path.to_string_lossy(), i as u16, 0).unwrap();
+            assert!(preserve_timeline_length(&mut app.state.session, index, 96));
+            let clip = &mut arr_mut(&mut app.state.session).clips[index];
+            clip.recording = Some(os_model::RecordingTake { group: 12, lane: i as u32 + 1 });
+            clip.muted = i != 0;
+        }
+        crate::control_ui::settle_ids(&mut app.state);
+        let original_number = app.state.session.project.arrangement().unwrap().number;
+        let menu = arrangement_menu(&app.state, 0.0, 0.0);
+        run(&mut app, menu.items.iter().find(|item| item.label == "Clone...").unwrap().cmd.clone());
+        commit_edit(&mut app.state);
+        let alternate_number = app.state.session.project.arrangement().unwrap().number;
+        assert_ne!(alternate_number, original_number);
+        run(&mut app, Cmd::ShiftTime(2));
+        let alternate = app.state.session.project.arrangement().unwrap().clone();
+        assert!(alternate.clips.iter().all(|clip| clip.position == 192));
+
+        let menu = arrangement_menu(&app.state, 0.0, 0.0);
+        run(&mut app, menu.items.iter().find(|item| item.cmd == Cmd::ArrSelect(original_number)).unwrap().cmd.clone());
+        let before = app.state.session.project.arrangement().unwrap().clone();
+        let steps = app.state.session.history.done();
+        let menu = arrangement_menu(&app.state, 0.0, 0.0);
+        let merge = menu.items.iter().find(|item| item.label == "Merge with...").unwrap();
+        run(&mut app, merge.children.iter().find(|item| item.cmd == Cmd::ArrMerge(alternate_number)).unwrap().cmd.clone());
+        let merged = clips(&app.state.session).to_vec();
+        assert_eq!(merged.len(), 4);
+        assert_eq!(app.state.session.history.done(), steps + 1);
+        let second = merged.iter().position(|c| c.position == 192 && c.recording.unwrap().lane == 2).unwrap();
+        let popup = clip_menu(&app.state, second, 0.0, 0.0);
+        let takes = popup.items.iter().find(|item| item.label == "Recording takes").unwrap();
+        run(&mut app, takes.children.iter().find(|item| item.label == "Take 2").unwrap().cmd.clone());
+        assert_eq!(app.state.session.history.done(), steps + 2);
+
+        let play = |state: &State| {
+            let p = crate::rack::play_project(state);
+            let mut engine = os_engine::Engine::new(&p, &mut os_engine::SampleLibrary::default(), RATE, os_engine::PlayMode::Song);
+            engine.set_span(0, 288);
+            engine.render_all(512)
+        };
+        let after_audio = play(&app.state);
+        let old = 48 * 250 * 2;
+        let new = 240 * 250 * 2;
+        assert!((after_audio[old] - 0.112).abs() < 1e-5, "the original arrangement section still plays Take 1: {}", after_audio[old]);
+        assert!((after_audio[new] - 0.512).abs() < 1e-5);
+        let after = clips(&app.state.session).to_vec();
+        assert_ne!(after[second].recording.unwrap().group, before.clips[0].recording.unwrap().group);
+        assert_eq!(app.state.session.project.arrangements.iter().find(|a| a.number == alternate_number), Some(&alternate));
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Choose recording take"));
+        assert_eq!(clips(&app.state.session), merged);
+        assert!((play(&app.state)[new] - 0.112).abs() < 1e-5);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(ARRANGER_EDIT));
+        assert_eq!(clips(&app.state.session), before.clips);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(ARRANGER_EDIT));
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some("Choose recording take"));
+        assert_eq!(clips(&app.state.session), after);
+
+        let path = dir.join("Merged arrangements.lemon");
+        crate::project_io::save(&mut app.state.session, &path).0.unwrap();
+        let mut reopened = self::app();
+        crate::project_io::open_headless(&mut reopened.state.session, &path).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while reopened.state.session.loading.is_some() && std::time::Instant::now() < deadline {
+            crate::project_io::host_tick(&mut reopened.state.session);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(reopened.state.session.loading.is_none());
+        assert_eq!(reopened.state.session.project.arrangement().unwrap().number, original_number);
+        let fields = |c: &Clip| (c.position, c.track, c.source, c.muted, c.timeline_length, c.recording, c.id.0);
+        let saved = clips(&reopened.state.session);
+        assert_eq!(saved.len(), after.len());
+        for clip in &after {
+            assert!(saved.iter().any(|other| fields(other) == fields(clip)));
+        }
+        assert_eq!(play(&reopened.state), after_audio);
+        let menu = arrangement_menu(&reopened.state, 0.0, 0.0);
+        run(&mut reopened, menu.items.iter().find(|item| item.cmd == Cmd::ArrSelect(alternate_number)).unwrap().cmd.clone());
+        let source_audio = play(&reopened.state);
+        assert_eq!(source_audio[old], 0.0);
+        assert!((source_audio[new] - 0.112).abs() < 1e-5);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
