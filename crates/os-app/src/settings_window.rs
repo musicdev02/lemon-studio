@@ -46,7 +46,8 @@ impl App {
         let mut items = Vec::new();
         for (i, &ch) in c.choices.iter().enumerate() {
             items.extend(headings(c).iter().filter(|h| h.0 == i).map(|h| PItem::head(h.1)));
-            items.push(PItem::new(ch, Cmd::Pref(c, i)).mark(Mark::Radio(i == now)));
+            let item = PItem::new(ch, Cmd::Pref(c, i)).mark(Mark::Radio(i == now));
+            items.push(if c.key == OPTIMIZE_FOR.key && ch == "Multi-touch monitor" { item.off() } else { item });
         }
         self.state.playlist.popup = Some(Popup { x, y: y + 1.0, items, sub: None, scroll: [0; 2] });
         self.invalidate();
@@ -381,8 +382,8 @@ mod tests {
     // spec: ui/settings-choices.md "Advanced: Fast sample preview, Auto keep long audio on disk, Threaded project
     // sample loading (2026-10-16)", "Advanced: Cursors scaling and Legacy scaling (2026-10-16)"
     /// General ▸ Advanced: the sample checks and the two scaling lists have the defaults as found and are kept in the
-    /// settings file; on the page each is live: a click toggles a check, a combo lists its choices (Cursors scaling
-    /// those of Main GUI scaling) and keeps the one picked.
+    /// settings file. The active sample checks toggle, and the scaling lists show their saved values and their
+    /// backend limitations.
     #[test]
     fn advanced_sample_and_scaling_settings() {
         let checks = |s: &Store| [&FAST_SAMPLE_PREVIEW, &AUTO_KEEP_ON_DISK, &THREADED_SAMPLE_LOADING].map(|c| check_in(s, c));
@@ -408,17 +409,12 @@ mod tests {
             assert_eq!(check(k), !was, "{} toggles", k.label);
             assert!(!app.hits.iter().any(|h| h.action == Action::Placeholder(k.label)), "{} is not greyed out", k.label);
         }
-        for (k, pick) in [(&CURSORS_SCALING, 5), (&LEGACY_SCALING, 2)] {
-            let combo = |app: &App| {
-                app.hits.iter().rev().find(|h| matches!(&h.action, Action::Settings(SAct::Combo(l, ..)) if *l == k.label)).map(|h| h.rect)
-            };
-            let r = combo(&app).unwrap_or_else(|| panic!("{} works", k.label));
-            click(&mut app, &mut c, r);
-            let labels: Vec<String> = app.state.playlist.popup.as_ref().expect("its menu").items.iter().map(|it| it.label.to_string()).collect();
-            assert_eq!(labels, k.choices, "{}", k.label);
-            let item = hit_rect(&app, &Action::PlPopup(pick));
-            click(&mut app, &mut c, item);
-            assert_eq!(index(k), pick, "{}", k.label);
+        for (k, hint) in [
+            (&CURSORS_SCALING, "Cursor size follows the operating system"),
+            (&LEGACY_SCALING, "Scaling the contents of legacy plugin editors is unavailable"),
+        ] {
+            assert!(app.hits.iter().any(|h| h.hint == hint), "{}", k.label);
+            assert!(!app.hits.iter().any(|h| matches!(&h.action, Action::Settings(SAct::Combo(l, ..)) if *l == k.label)));
         }
         for k in [&FAST_SAMPLE_PREVIEW, &AUTO_KEEP_ON_DISK, &THREADED_SAMPLE_LOADING] {
             set_check(k, k.default);
@@ -456,8 +452,10 @@ mod tests {
         };
         let r = combo(&app);
         click(&mut app, &mut c, r);
-        let labels: Vec<String> = app.state.playlist.popup.as_ref().expect("its menu").items.iter().map(|it| it.label.to_string()).collect();
+        let items = &app.state.playlist.popup.as_ref().expect("its menu").items;
+        let labels: Vec<String> = items.iter().map(|it| it.label.to_string()).collect();
         assert_eq!(labels, OPTIMIZE_FOR.choices);
+        assert!(!items[2].enabled, "the multi-touch profile is unavailable");
         let item = hit_rect(&app, &Action::PlPopup(1));
         click(&mut app, &mut c, item);
         assert_eq!((choice(&OPTIMIZE_FOR), app.state.message.as_deref()), ("Pencil", Some("Optimize for: Pencil")));
@@ -536,8 +534,8 @@ mod tests {
     // spec: ui/settings-choices.md "Input / output: Auto close; CPU and Mixer: Smart disable, Align tick lengths,
     // Resampling quality (2026-10-16)"
     /// Auto close (off), Smart disable (on), Align tick lengths (off) and Resampling quality (24-point sinc, of nine,
-    /// under three grey headings) have the defaults as found and are kept in the settings file; on the Audio page
-    /// each is live: a click toggles a check, the combo lists its choices and keeps the one picked.
+    /// under three grey headings) have the defaults as found and are kept in the settings file. The Audio
+    /// page exposes the working controls and explains why tick alignment is unavailable.
     #[test]
     fn audio_cpu_and_mixer_settings() {
         let checks = |s: &Store| [&AUTO_CLOSE, &SMART_DISABLE, &ALIGN_TICK_LENGTHS].map(|c| check_in(s, c));
@@ -555,7 +553,9 @@ mod tests {
         let mut app = App::new(None);
         app.open_settings(settings::AUDIO);
         app.paint(&mut c, None);
-        for k in [&AUTO_CLOSE, &SMART_DISABLE, &ALIGN_TICK_LENGTHS] {
+        assert!(app.hits.iter().any(|h| h.hint == "Tick alignment is unavailable with the current audio engine"));
+        assert!(!app.hits.iter().any(|h| h.action == Action::Settings(SAct::Check(ALIGN_TICK_LENGTHS.label))));
+        for k in [&AUTO_CLOSE, &SMART_DISABLE] {
             let was = check(k);
             let r = hit_rect(&app, &Action::Settings(SAct::Check(k.label)));
             click(&mut app, &mut c, r);
@@ -761,6 +761,10 @@ mod tests {
         app.open_settings(settings::GENERAL);
         app.state.settings.folded.extend(["Display", "Language"]);
         app.paint(&mut c, None);
+        assert!(!app.hits.iter().any(|h| h.action == key), "only available in Pencil mode");
+        set_choice(&OPTIMIZE_FOR, 1);
+        app.invalidate();
+        app.paint(&mut c, None);
         let r = hit_rect(&app, &key);
         click(&mut app, &mut c, r);
         assert!(check(&INVERT_PENCIL_BUTTONS));
@@ -775,6 +779,7 @@ mod tests {
         click(&mut app, &mut c, r);
         assert!(!check(&INVERT_PENCIL_BUTTONS));
         assert_eq!(app.state.message.as_deref(), Some("Swap mouse buttons for drawing: off"));
+        set_choice(&OPTIMIZE_FOR, 0);
     }
 
     #[test]

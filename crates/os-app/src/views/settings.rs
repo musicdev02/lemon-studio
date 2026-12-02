@@ -1372,6 +1372,18 @@ fn paint_group(ui: &mut Ui, s: &State, gr: &Group, r: Rect, open: bool, clip: Re
 
 /// A check showing `on`; one that is not `enabled` (not in `LIVE`) is greyed out.
 fn check(ui: &mut Ui, key: &'static str, on: bool, x: f32, cy: f32, enabled: bool) {
+    use crate::prefs as p;
+    let unavailable = match key {
+        k if k == p::ALIGN_TICK_LENGTHS.label => Some("Tick alignment is unavailable with the current audio engine"),
+        k if k == p::SILENT_STARTUP.label => Some("Lemon Studio starts without playing a sound"),
+        k if k == p::INVERT_PENCIL_BUTTONS.label && p::choice(&p::OPTIMIZE_FOR) != "Pencil" => {
+            Some("Choose Pencil under Optimize for to use this setting")
+        }
+        _ => None,
+    };
+    if let Some(hint) = unavailable {
+        return check_greyed(ui, key, x, cy, hint);
+    }
     // A check declared in `crate::prefs` shows its state (the row's is its default).
     let on = crate::prefs::find_check(key).map_or(on, crate::prefs::check);
     let t = ui.t;
@@ -1521,6 +1533,19 @@ fn paint_row_at(ui: &mut Ui, s: &State, group: &'static str, row: &Row, g: Rect,
                 None => v,
             };
             let b = Rect::new(x0, y + 3.0, *w, 21.0);
+            let unavailable = match *label {
+                k if k == crate::prefs::CURSORS_SCALING.label => Some("Cursor size follows the operating system"),
+                k if k == crate::prefs::LEGACY_SCALING.label => Some("Scaling the contents of legacy plugin editors is unavailable"),
+                _ => None,
+            };
+            if let Some(hint) = unavailable {
+                kit::combo(ui.c, t, b, v, f, kit::State::NORMAL);
+                let lw = ui.c.text(f, b.right() + 8.0, ty, t.text, label);
+                let r = Rect::new(b.x, b.y, b.w + 8.0 + lw, b.h);
+                grey(ui, r);
+                ui.hit(r, Action::Settings(SAct::Body), hint);
+                return;
+            }
             let hov = ui.hit(b, Action::Settings(SAct::Combo(label, b.x, b.bottom())), "");
             kit::combo(ui.c, t, b, v, f, kit::State::hover(hov));
             // Project's "Set as" combo has no label beside it.
