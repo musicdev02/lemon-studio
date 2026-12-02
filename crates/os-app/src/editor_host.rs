@@ -67,12 +67,19 @@ struct Isolated {
 #[cfg(plugin_windows)]
 impl Isolated {
     fn open(hosted: &Hosted, rate: u32) -> Result<Option<Self>, String> {
-        if !crate::prefs::check(&crate::prefs::ISOLATE_CLAP_EDITORS) {
+        let clap = crate::prefs::check(&crate::prefs::ISOLATE_CLAP_EDITORS);
+        let vst3 = cfg!(feature = "vst3") && crate::prefs::check(&crate::prefs::ISOLATE_VST3_EDITORS);
+        if !clap && !vst3 {
             return Ok(None);
         }
         let plugin = hosted.lock_for_state().ok_or("The plugin is busy")?;
         let descriptor = plugin.desc().clone();
-        if descriptor.format != os_host::Format::Clap || crate::project_plugins::is_builtin(&descriptor) {
+        let enabled = match descriptor.format {
+            os_host::Format::Clap => clap,
+            os_host::Format::Vst3 => vst3,
+            _ => false,
+        };
+        if !enabled || crate::project_plugins::is_builtin(&descriptor) {
             return Ok(None);
         }
         if !plugin.has_editor() {

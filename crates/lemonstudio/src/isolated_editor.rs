@@ -37,10 +37,11 @@ fn editor(args: &mut impl Iterator<Item = OsString>) -> Result<(), String> {
     let (Some(format), Some(path), Some(id)) = (format, path, id) else {
         return Err(format!("usage: lemonstudio {} <format> <path> <id>", editor_process::ARG));
     };
+    let can_mirror = format == Format::Clap || cfg!(feature = "vst3") && format == Format::Vst3;
     let mirrored = match args.next() {
         None => false,
-        Some(arg) if arg == editor_process::MIRROR_ARG && args.next().is_none() && format == Format::Clap => true,
-        Some(_) => return Err("Editor state mirroring requires CLAP".into()),
+        Some(arg) if arg == editor_process::MIRROR_ARG && args.next().is_none() && can_mirror => true,
+        Some(_) => return Err("Editor state mirroring requires CLAP or VST3 hosting".into()),
     };
 
     let mut builder = EventLoop::<Command>::with_user_event();

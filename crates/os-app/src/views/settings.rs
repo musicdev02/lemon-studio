@@ -796,6 +796,8 @@ pub fn page(tab: usize, s: &State) -> Vec<Group> {
                 Check("Limit the number of open plugin editors", true),
                 #[cfg(plugin_windows)]
                 Check(crate::prefs::ISOLATE_CLAP_EDITORS.label, crate::prefs::ISOLATE_CLAP_EDITORS.default),
+                #[cfg(all(plugin_windows, feature = "vst3"))]
+                Check(crate::prefs::ISOLATE_VST3_EDITORS.label, crate::prefs::ISOLATE_VST3_EDITORS.default),
                 combo(&crate::templates::name(), 160.0, DEFAULT_TEMPLATE),
                 combo("Default template", 160.0, "Startup project"),
             ]),

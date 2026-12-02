@@ -250,6 +250,9 @@ pub const LIMIT_EDITORS: Check = Check { key: "limit_plugin_editors", label: "Li
 /// General ▸ Miscellaneous: installed CLAP editors can use a separate window process.
 pub const ISOLATE_CLAP_EDITORS: Check = Check { key: "isolate_clap_editors", label: "Isolate installed CLAP parameter editors", default: false };
 
+/// General ▸ Miscellaneous: installed VST3 editors can use a separate window process.
+pub const ISOLATE_VST3_EDITORS: Check = Check { key: "isolate_vst3_editors", label: "Isolate installed VST3 parameter editors", default: false };
+
 /// General ▸ Miscellaneous: at start, a borderless window centred on the primary monitor shows the logo mark until the
 /// main window shows (`crate::splash`). A program setting, read at start. Spec: ui/settings-choices.md "Miscellaneous:
 /// naming, detached plugins and startup".
@@ -591,6 +594,7 @@ pub const CHECKS: &[&Check] = &[
     &TYPING_PRIORITY_OFF,
     &LIMIT_EDITORS,
     &ISOLATE_CLAP_EDITORS,
+    &ISOLATE_VST3_EDITORS,
     &SHOW_SPLASH,
     &SILENT_STARTUP,
     &AUTO_CHECK_UPDATES,
