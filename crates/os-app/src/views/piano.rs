@@ -154,6 +154,9 @@ pub fn paint(ui: &mut Ui, s: &State, r: Rect, f: &FrameInfo) {
     let markers: Vec<(u32, String)> =
         s.session.project.pattern(s.pattern()).map_or(&[][..], |p| &p.markers).iter().map(|m| (m.position, super::playlist::marker_label(m))).collect();
     ruler(ui, &l, &g, range, s.session.pat_pos, &markers);
+    if let Some((_, end)) = piano::stretch_span(&s.session, &sel) {
+        stretch_handle(ui, &l, &g, end);
+    }
     // Lit keys: the one held with the mouse and this channel's notes playing now (§4).
     let mut lit: Vec<i32> = s.piano.held.into_iter().collect();
     lit.extend(s.piano.typed.iter().filter(|&&(c, _)| Some(c) == ch).map(|&(_, k)| k));
@@ -464,6 +467,22 @@ fn overview(ui: &mut Ui, s: &State, l: &Layout, g: &Geom, notes: &[Note], ch: Op
         let y = o.y + 3.0 + (1.0 - f32::from(n.key) / TOP_KEY as f32) * (o.h - 7.0);
         ui.c.fill_rect(Rect::new(x, y.round(), w, 1.0), dash);
     }
+}
+
+fn stretch_handle(ui: &mut Ui, l: &Layout, g: &Geom, end: u32) {
+    let x = g.x_of(end as f32).round();
+    if x < l.grid.x + 8.0 || x > l.grid.right() - 8.0 {
+        return;
+    }
+    let r = Rect::new(x - 8.0, l.ruler.bottom() - 16.0, 16.0, 14.0);
+    let hover = ui.hit(r, Action::PianoStretch, "Drag to stretch or compress the selected notes");
+    let t = ui.t;
+    ui.c.fill_rrect(r, 3.0, if hover { t.note_sel_rim } else { t.window_title });
+    let y = r.cy();
+    let ink = t.text;
+    ui.c.line(x - 5.0, y, x + 5.0, y, 1.0, ink);
+    ui.c.polyline(&[(x - 2.0, y - 3.0), (x - 5.0, y), (x - 2.0, y + 3.0)], 1.0, ink);
+    ui.c.polyline(&[(x + 2.0, y - 3.0), (x + 5.0, y), (x + 2.0, y + 3.0)], 1.0, ink);
 }
 
 fn ruler(ui: &mut Ui, l: &Layout, g: &Geom, range: Option<(f32, f32)>, marker: u32, markers: &[(u32, String)]) {

@@ -317,6 +317,7 @@ pub enum Action {
     /// Piano-roll time ruler: left-drag moves the play-start marker, right-drag selects a time
     /// range (spec: ui/piano-roll.md §10).
     PianoRuler,
+    PianoStretch,
     /// A scroll bar (left-drag scrolls; right-drag scrolls horizontally and zooms vertically).
     Scrollbar(Scroll),
     /// A scroll bar's arrow button: steps the axis by an eighth of its view (-1 back, 1 forward).
@@ -1000,6 +1001,7 @@ pub enum Drag {
     /// Piano roll: move notes (originals by index), resize their ends, erase, draw velocities.
     NoteMove { x0: f32, y0: f32, orig: Vec<(usize, Note)> },
     NoteResize { x0: f32, orig: Vec<(usize, Note)> },
+    NoteStretch { pattern: u16, history: usize, x0: f32, span: (u32, u32), orig: Vec<(usize, Note)> },
     GhostNote { pattern: u16, history: usize, x0: f32, y0: f32, index: usize, original: Note, resize: bool },
     NoteErase,
     /// Mute tool swipe: every note touched gets `on` (the first note's new state, §9).
@@ -6256,6 +6258,16 @@ impl App {
                     self.drag_notes(x0, 0.0, &orig, true);
                     self.state.session.dirty = true;
                 }
+                Drag::NoteStretch { pattern, history, x0, span, orig } => {
+                    let notes = piano::notes(&self.state.session);
+                    if self.state.pattern() == pattern && self.state.session.history.done == history
+                        && orig.iter().all(|(i, n)| notes.get(*i).is_some_and(|current| current.id.0 == n.id.0))
+                    {
+                        self.stretch_notes(x0, span, &orig);
+                    } else {
+                        self.finish_note_stretch(pattern, history);
+                    }
+                }
                 Drag::GhostNote { pattern, history, x0, y0, index, original, resize } => {
                     if self.state.pattern() == pattern && self.state.session.history.done == history
                         && piano::notes(&self.state.session).get(index).is_some_and(|n| n.id.0 == original.id.0)
@@ -6621,7 +6633,7 @@ impl App {
             rect = Some(nr);
         }
         // Playlist: the clip under the mouse (automation clips show their points) and the resize cursor on clip edges.
-        let mut resize = resize || ghost.is_some_and(|(_, nr, _)| x >= nr.right() - resize_zone(nr.w));
+        let mut resize = resize || hover == Some(Action::PianoStretch) || ghost.is_some_and(|(_, nr, _)| x >= nr.right() - resize_zone(nr.w));
         // The ends of the Playlist's and Piano roll's horizontal thumbs zoom (spec: ui/scroll-bars.md §4).
         if let Some(b) = hover.as_ref().and_then(|a| if let Action::Scrollbar(t) = a { self.bar(*t) } else { None }) {
             let along = if b.vertical { y - b.track.y } else { x - b.track.x };
@@ -7396,7 +7408,7 @@ impl App {
             self.damage_rect(views::cabledebug::PANEL);
             return self.damage_win(Win::Mixer);
         }
-        if action == Some(Action::PianoRuler) {
+        if matches!(action, Some(Action::PianoRuler | Action::PianoStretch)) {
             if let Some(g) = self.piano_geom() {
                 let t = crate::piano_snap::place(&self.state, &g, g.tick_at(x), self.alt);
                 self.state.piano.clear_selection();
@@ -7584,6 +7596,9 @@ impl App {
             }
             return self.damage_piano();
         }
+        if let Some(Drag::NoteStretch { pattern, history, .. }) = self.drag {
+            return self.finish_note_stretch(pattern, history);
+        }
         if matches!(self.drag, Some(Drag::NoteMove { .. } | Drag::NoteResize { .. } | Drag::NoteErase | Drag::NoteMute { .. } | Drag::NotePaint { .. } | Drag::NotePaintDrums { .. })) {
             piano::finish_edit(&mut self.state);
             self.state.session.dirty = true;
@@ -7593,6 +7608,42 @@ impl App {
         }
         self.invalidate();
         self.drag = None;
+    }
+
+    fn start_note_stretch(&mut self) {
+        let s = &mut self.state;
+        crate::piano_dlg::cancel_note_tool(s);
+        let pattern = s.pattern();
+        let selected = s.piano.selection(pattern, piano::channel(s));
+        let Some(span) = piano::stretch_span(&s.session, &selected) else { return };
+        crate::control_ui::settle_ids(s);
+        let notes = piano::notes(&s.session);
+        let orig = selected.into_iter().filter_map(|i| notes.get(i).copied().map(|n| (i, n))).collect();
+        piano::snapshot_as(&mut s.session, "Stretch Piano Roll selection");
+        self.drag = Some(Drag::NoteStretch { pattern, history: s.session.history.done, x0: self.mouse.0, span, orig });
+        self.resize_cursor = true;
+    }
+
+    fn stretch_notes(&mut self, x0: f32, span: (u32, u32), orig: &[(usize, Note)]) {
+        let Some(g) = self.piano_geom() else { return };
+        let skip: Vec<_> = orig.iter().map(|&(i, _)| i).collect();
+        let dt = crate::piano_snap::delta(&self.state, &g, span.1, (self.mouse.0 - x0) / g.ppt, self.alt, &skip);
+        let edge = i64::from(span.1).saturating_add(dt).clamp(i64::from(span.0) + 1, i64::from(u32::MAX)) as u32;
+        let notes = &mut piano::pattern_mut(&mut self.state.session).notes;
+        for &(i, n) in orig {
+            notes[i] = piano::stretch_note(n, span, edge);
+        }
+        self.state.session.dirty = true;
+        self.resize_cursor = true;
+        self.damage_piano();
+    }
+
+    fn finish_note_stretch(&mut self, pattern: u16, history: usize) {
+        self.drag = None;
+        if self.state.session.history.done == history {
+            piano::finish_edit_in(&mut self.state, pattern);
+        }
+        self.damage_piano();
     }
 
     /// Move (`resize == false`) or resize the dragged notes from their originals; the distance follows the snap
@@ -8267,7 +8318,7 @@ impl App {
         // Piano roll (spec: ui/piano-roll.md §3a): Alt+wheel over the ruler zooms time; the keyboard takes the wheel
         // like the grid (scroll, Ctrl = time zoom); the keys zoom with Ctrl+middle-drag.
         // A time zoom by the wheel eases (`crate::smooth`): a notch during its ease zooms on from where it is going.
-        if matches!(area, Some(Action::PianoRuler)) && self.alt {
+        if matches!(area, Some(Action::PianoRuler | Action::PianoStretch)) && self.alt {
             let Some(g) = self.piano_geom() else { return None };
             let from = self.zoom_from(crate::smooth::TimeZoom::Piano);
             piano::zoom_time(&mut self.state, &g, x, from, dy + dx);
@@ -9401,6 +9452,9 @@ impl App {
         if a == Action::PianoSplitter {
             return self.piano_split_press();
         }
+        if a == Action::PianoStretch {
+            return self.start_note_stretch();
+        }
         if matches!(a, Action::PianoGrid | Action::PianoNote(_) | Action::PianoVelocity | Action::PianoKeys) {
             self.piano_click(&a);
             return;
@@ -9420,7 +9474,7 @@ impl App {
         }
         let s = &mut self.state;
         match a {
-            Action::PianoGrid | Action::PianoNote(_) | Action::PianoVelocity | Action::PianoKeys | Action::PianoRuler | Action::PianoSplitter | Action::Scrollbar(_) | Action::ScrollStep(..) => {}
+            Action::PianoGrid | Action::PianoNote(_) | Action::PianoVelocity | Action::PianoKeys | Action::PianoRuler | Action::PianoStretch | Action::PianoSplitter | Action::Scrollbar(_) | Action::ScrollStep(..) => {}
             Action::PianoTool(t) => {
                 s.piano.tool = t;
                 s.piano.overlay = None;
@@ -28303,6 +28357,106 @@ mod tests {
         let four = TimeMarker { kind: TimeMarker::SIGNATURE, ..TimeMarker::new(0, "4/4") };
         assert_eq!(app.state.session.project.pattern(2).unwrap().markers, [four]);
         assert!(start(&app).is_none(), "pattern 1 keeps none");
+    }
+
+    #[test]
+    fn piano_stretch_handle_scales_selected_starts_and_lengths_across_meter() {
+        use crate::playlist::Snap;
+        use crate::snap::EditorSnap;
+        use os_engine::{PlayMode, scheduled_notes};
+        use os_model::{Clip, ClipSource, TimeMarker};
+
+        let (mut app, mut canvas) = piano_with_note(64);
+        let pattern = app.state.pattern();
+        let channel = piano::channel(&app.state).unwrap();
+        let ghost = app.state.session.project.channels.iter().find(|c| c.index != channel).unwrap().index;
+        let note = |position, length, key| Note {
+            length, key, fine_pitch: 123, release: 37, pan: 49, velocity: 83, group: 2, unk14: 6,
+            ..Note::step(channel, position)
+        };
+        let marker = |position, numerator, denominator| TimeMarker {
+            kind: TimeMarker::SIGNATURE, numerator, denominator, ..TimeMarker::new(position, "Meter")
+        };
+        let p = piano::pattern_mut(&mut app.state.session);
+        p.notes = vec![note(48, 48, 60), note(96, 0, 64), Note { channel: ghost, ..note(100, 24, 66) }, note(132, 42, 67), note(204, 36, 71), note(276, 12, 72)];
+        p.markers = vec![marker(0, 7, 8), marker(192, 5, 4)];
+        crate::edit::playlist::arr_mut(&mut app.state.session).clips = vec![Clip::new(500, 672, 0, ClipSource::Pattern(pattern))];
+        app.mark_saved();
+
+        let rows = |app: &App| app.state.session.project.pattern(pattern).unwrap().notes.iter().map(|n| (*n, n.id.0)).collect::<Vec<_>>();
+        let selected = |app: &App| {
+            let p = app.state.session.project.pattern(pattern).unwrap();
+            app.state.piano.selection(pattern, Some(channel)).iter().map(|&i| p.notes[i].id.0).collect::<std::collections::BTreeSet<_>>()
+        };
+        let schedule = |app: &App| scheduled_notes(&app.state.session.project, PlayMode::Song);
+        let before = rows(&app);
+        let original_audio = schedule(&app);
+        let history = app.state.session.history.done;
+        app.state.piano.snap = EditorSnap::Grid(Snap::None);
+        frame(&mut app, &mut canvas, None);
+        assert!(!app.hits.iter().any(|h| h.action == Action::PianoStretch));
+        let ruler = hit_rect(&app, &Action::PianoRuler);
+        let geom = app.piano_geom().unwrap();
+        app.mouse_move(geom.x_of(48.0), ruler.cy());
+        app.mouse_down_right();
+        app.mouse_move(geom.x_of(240.0), ruler.cy());
+        app.mouse_up();
+        let selection = selected(&app);
+        assert_eq!(selection, [before[0].1, before[1].1, before[3].1, before[4].1].into());
+
+        let stretch = |app: &mut App, canvas: &mut Canvas, ticks| {
+            frame(app, canvas, None);
+            let handle = hit_rect(app, &Action::PianoStretch);
+            let ppt = app.piano_geom().unwrap().ppt;
+            app.mouse_move(handle.cx(), handle.cy());
+            app.mouse_down();
+            app.mouse_move(handle.cx() + ticks * ppt, handle.cy());
+            app.mouse_up();
+        };
+        app.state.piano.snap = EditorSnap::Grid(Snap::Beat);
+        stretch(&mut app, &mut canvas, 184.0);
+        let expected = |timing: [(u32, u32); 4]| {
+            let mut rows = before.clone();
+            for (i, (position, length)) in [0, 1, 3, 4].into_iter().zip(timing) {
+                (rows[i].0.position, rows[i].0.length) = (position, length);
+            }
+            rows.sort_by_key(|(n, _)| (n.position, n.channel));
+            rows
+        };
+        let expanded = expected([(48, 96), (144, 0), (216, 84), (360, 72)]);
+        assert_eq!(rows(&app), expanded);
+        assert_eq!(selected(&app), selection);
+        assert_eq!(app.state.session.history.done, history + 1);
+        let sound = schedule(&app);
+        assert_ne!(sound, original_audio);
+        assert!(sound.contains(&(548, 96, usize::from(channel), 60, 83)));
+        assert!(sound.contains(&(716, 84, usize::from(channel), 67, 83)));
+        assert!(sound.contains(&(860, 72, usize::from(channel), 71, 83)));
+        assert!(sound.contains(&(776, 12, usize::from(channel), 72, 83)), "the unselected same-channel note stays in place");
+
+        let path = std::env::temp_dir().join(format!("lemon-note-stretch-{}.lemon", std::process::id()));
+        app.save_to(path.clone());
+        let mut reopened = App::new(None);
+        crate::project_io::open_headless(&mut reopened.state.session, &path).unwrap();
+        assert_eq!(rows(&reopened), expanded);
+        assert_eq!(schedule(&reopened), sound);
+        std::fs::remove_file(path).unwrap();
+        app.undo_key(false);
+        assert_eq!(rows(&app), before);
+        assert_eq!(schedule(&app), original_audio);
+        assert_eq!(app.state.session.history.done, history);
+
+        // Reselect by the same ruler bounds after undo, then compress without snap.
+        app.state.piano.snap = EditorSnap::Grid(Snap::None);
+        frame(&mut app, &mut canvas, None);
+        app.mouse_move(geom.x_of(48.0), ruler.cy());
+        app.mouse_down_right();
+        app.mouse_move(geom.x_of(240.0), ruler.cy());
+        app.mouse_up();
+        stretch(&mut app, &mut canvas, -96.0);
+        assert_eq!(rows(&app), expected([(48, 24), (72, 0), (90, 21), (126, 18)]));
+        assert_eq!(selected(&app), selection);
+        assert_eq!(app.state.session.history.done, history + 1);
     }
 
     #[test]

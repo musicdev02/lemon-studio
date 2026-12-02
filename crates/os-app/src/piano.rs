@@ -835,6 +835,33 @@ pub fn select_range(s: &mut State, a: u32, b: u32) {
     s.piano.range = if b > a { Some((a, b)) } else { None };
 }
 
+/// The first onset and last visible end of a phrase that can be stretched with the ruler handle.
+pub(crate) fn stretch_span(s: &crate::session::Session, selection: &[usize]) -> Option<(u32, u32)> {
+    let notes = notes(s);
+    let mut selected = selection.iter().filter_map(|&i| notes.get(i));
+    let first = selected.next()?;
+    let second = selected.next()?;
+    let end = |n: &Note| n.position.saturating_add(shown_len(s, n));
+    let (start, end) = selected.fold((first.position.min(second.position), end(first).max(end(second))), |(start, last), n| {
+        (start.min(n.position), last.max(end(n)))
+    });
+    (start < end).then_some((start, end))
+}
+
+/// Transform both note edges around the first onset. A Rack step keeps its implicit gate.
+pub(crate) fn stretch_note(mut note: Note, span: (u32, u32), edge: u32) -> Note {
+    let (start, end) = span;
+    let width = u64::from(end - start);
+    let target_width = u64::from(edge - start);
+    let at = |tick: u32| start + ((u64::from(tick - start) * target_width + width / 2) / width) as u32;
+    let position = at(note.position).min(u32::MAX - 1);
+    if note.length != 0 {
+        note.length = at(note.position.saturating_add(note.length)).saturating_sub(position).max(1);
+    }
+    note.position = position;
+    note
+}
+
 /// The selection, or every note of the channel when nothing is selected (§9 selection editing).
 pub fn targets(s: &State) -> Vec<usize> {
     let ch = channel(s);
