@@ -1604,14 +1604,18 @@ fn encode_clip(c: &Clip) -> [u8; CLIP_LEN] {
 fn encode_clips(clips: &[Clip], len: usize) -> Vec<u8> {
     let mut sorted = clips.to_vec();
     sorted.sort_by_key(|c| c.position);
-    let mut next = sorted.iter().map(Clip::id).max().unwrap_or(0) + 1;
+    let reserved: std::collections::HashSet<_> = sorted.iter().map(Clip::id).collect();
+    let advance = |id: u32| id.wrapping_add(1).max(1);
+    let mut next = advance(reserved.iter().copied().max().unwrap_or(0));
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::with_capacity(sorted.len() * len);
     for c in &mut sorted {
         if c.id() == 0 || !seen.insert(c.id()) {
+            while reserved.contains(&next) {
+                next = advance(next);
+            }
             c.set_id(next);
-            seen.insert(next);
-            next += 1;
+            next = advance(next);
         }
         let mut r = encode_clip(c);
         if len < CLIP_LEN {
@@ -3587,7 +3591,9 @@ pub fn apply(project: &Project, file: &mut FlpFile) -> Result<(), ProjectError> 
                     r[8..12].copy_from_slice(&((level * 16000.0).round() as i32).to_le_bytes());
                     recs.insert(at + k, r);
                 }
-                *data = recs.concat();
+                let mut packed = recs.concat();
+                packed.extend_from_slice(data.chunks_exact(MIXER_REC_LEN).remainder());
+                *data = packed;
             }
         }
         if let Some(data) = params.as_mut() {

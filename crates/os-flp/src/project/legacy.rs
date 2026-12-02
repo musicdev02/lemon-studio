@@ -109,7 +109,7 @@ pub fn upgrade(file: &mut FlpFile) -> Result<bool, ProjectError> {
         three_osc(&mut ev);
     }
     playlist(&mut ev, version)?;
-    mixer(&mut ev, version);
+    mixer(&mut ev, version)?;
     scan(&ev)?;
     *events = ev;
     Ok(true)
@@ -463,15 +463,19 @@ fn header_start(ev: &[Event], flags: usize) -> usize {
 
 /// The mixer in the current form (spec: flp/layouts.md "Mixer places", "A mixer track's record", "Older files";
 /// flp/events/mixer.md).
-fn mixer(ev: &mut Vec<Event>, version: (u32, u32)) {
+fn mixer(ev: &mut Vec<Event>, version: (u32, u32)) -> Result<(), ProjectError> {
     let flags: Vec<usize> = ev.iter().enumerate().filter(|(_, e)| e.id == id::MX_FLAGS).map(|(i, _)| i).collect();
+    let Some(&last_flags) = flags.last() else { return Ok(()) };
+    let params = ev.iter().position(|e| e.id == id::MX_PARAMS);
+    if params.is_some_and(|i| i <= last_flags) {
+        return Err(ProjectError::Structure("legacy mixer parameters precede its track blocks".into()));
+    }
     let count = flags.len();
-    if count == 0 {
-        return;
+    if count > usize::from(MX_SPECIAL_TRACK) + 1 {
+        return Err(ProjectError::Structure("too many tracks in legacy mixer".into()));
     }
     let last = (count - 1) as u16;
     let old_latency = version < (12, 8);
-    let params = ev.iter().position(|e| e.id == id::MX_PARAMS);
     // Older files address the mixer from 0x2000 (the master's records sit there); FL 24.2's betas already from 0x7000.
     let old_base = params.and_then(|i| ev[i].data()).is_some_and(|d| {
         let places: Vec<u16> = mixer_param_records(d).map(|r| r.3).collect();
@@ -636,7 +640,7 @@ fn mixer(ev: &mut Vec<Event>, version: (u32, u32)) {
                     Some(r) => r.extend_from_slice(run),
                     None => out.extend_from_slice(run),
                 }
-                next_slot = slot + 1;
+                next_slot = slot.saturating_add(1);
                 k = end;
             }
             for (s, run) in runs.into_iter().enumerate() {
@@ -681,6 +685,7 @@ fn mixer(ev: &mut Vec<Event>, version: (u32, u32)) {
             ev.insert(at, Event::new(id::MX_COUNT, Value::U16(total as u16)));
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -846,7 +851,7 @@ mod tests {
         // Track 1's volume, its send level to track 2 (kind 0x1F, id 64 + 2) and the last track's volume.
         let params = [rec(0x1F00, 0x2040, 12800), rec(0x1F00 + 64 + 2, 0x2040, 6400), rec(0x1F00, 0x2080, 12800)].concat();
         ev.push(Event::new(id::MX_PARAMS, Value::var(params)));
-        mixer(&mut ev, (11, 0));
+        mixer(&mut ev, (11, 0)).unwrap();
         // 103 first; each track: 42, 236, ten slot markers, 235.
         assert_eq!((ev[0].id, int(&ev[0])), (id::MX_COUNT, 3));
         let tracks: Vec<usize> = ev.iter().enumerate().filter(|(_, e)| e.id == id::MX_FLAGS).map(|(i, _)| i).collect();

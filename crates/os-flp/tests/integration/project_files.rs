@@ -91,6 +91,31 @@ fn malformed_legacy_playlist_is_rejected_without_mutating_the_source() {
 }
 
 #[test]
+fn legacy_mixer_parameters_before_the_last_track_are_rejected() {
+    let bytes = fixture(&[
+        199, 5, b'1', b'1', b'.', b'0', 0,
+        64, 0, 0, 233, 0, 225, 0, 236, 0,
+    ]);
+    let mut file = FlpFile::parse(&bytes).unwrap();
+    assert!(project::upgrade(&mut file).unwrap_err().to_string().contains("legacy mixer"));
+    assert_eq!(file.to_bytes().unwrap(), bytes);
+}
+
+#[test]
+fn clip_record_ids_reuse_free_space_after_the_largest_id() {
+    use os_model::{Clip, ClipSource, Project};
+    let mut arrangement = project::default_arrangement();
+    let clip = |position| Clip::new(position, 96, 1, ClipSource::Pattern(1));
+    arrangement.clips.extend([clip(0), clip(96), clip(192), clip(288)]);
+    arrangement.clips[0].set_id(u32::MAX);
+    arrangement.clips[2].set_id(1);
+    arrangement.clips[3].set_id(u32::MAX);
+    let file = project::create(&Project { arrangements: vec![arrangement], ppq: 96, ..Project::default() }).unwrap();
+    let loaded = project::load(&file).unwrap();
+    assert_eq!(loaded.arrangements[0].clips.iter().map(Clip::id).collect::<Vec<_>>(), [u32::MAX, 2, 1, 3]);
+}
+
+#[test]
 fn ambiguous_containers_can_be_inspected_but_cannot_be_opened_as_projects() {
     let mut file = FlpFile::parse(b"FLhd\x04\0\0\0\0\0\0\0FLdt\0\0\0\0").unwrap();
     assert!(project::load(&file).unwrap_err().to_string().contains("shorter"));
