@@ -34,6 +34,7 @@ impl App {
         if self.state.session.rec.armed {
             self.end_take();
             self.state.session.rec.armed = false;
+            self.host(crate::track_rec::finish_in);
             self.state.session.perform.capture = None;
         } else if Opt::Ask.on(&self.state.session.settings) {
             self.record_question();
@@ -193,10 +194,11 @@ impl App {
         self.start_playback_counted(bars);
     }
 
-    /// Stop ends a wait or a count-in.
+    /// Stop ends a wait or a count-in and closes the active mixer tap.
     pub fn record_stopped(&mut self) {
         self.state.session.rec.waiting = false;
         self.state.session.rec.count = None;
+        self.host(crate::track_rec::finish_in);
     }
 
     /// Start on input: the first input that counts starts playback from the start (spec §3). `what` is what the input

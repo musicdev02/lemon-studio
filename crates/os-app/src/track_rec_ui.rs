@@ -118,6 +118,80 @@ mod tests {
     }
 
     #[test]
+    fn mixer_recording_stops_at_disarm_and_stop_before_the_next_ui_tick() {
+        use crate::app::Action;
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir().join(format!("lemon-immediate-mixer-stop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let project_path = dir.join("Record twice.lemon");
+        let mut app = App::new(None);
+        let mut project = crate::projects::test_project();
+        project.ppq = 96;
+        project.tempo = Some(120.0);
+        project.data_folder = Some(os_model::DataFolder { choice: os_model::DataFolder::RELATIVE, folder: String::new() });
+        app.state.session.project = crate::locked::Locked::new(project);
+        app.state.session.path = Some(project_path.clone());
+        app.state.set_song_mode(true);
+        if Opt::Ask.on(&app.state.session.settings) {
+            Opt::Ask.toggle(&app.state.session.settings);
+        }
+        app.arm_tracks(&[1], true);
+        app.state.session.transport.pretend_at(0.0, true);
+        app.toggle_record();
+        app.track_rec_tick();
+
+        let first = app.state.session.track_rec.as_ref().unwrap().takes.clone();
+        first.push(1, 0, &[0.2; 500]);
+        first.push(1, 1, &[0.2; 500]);
+        app.toggle_record();
+        first.push(1, 2, &[0.9; 500]);
+        app.state.session.transport.pretend_at(96.0, true);
+        app.toggle_record();
+        app.track_rec_tick();
+
+        let second = app.state.session.track_rec.as_ref().unwrap().takes.clone();
+        second.push(1, 96, &[0.6; 500]);
+        second.push(1, 97, &[0.6; 500]);
+        app.act(Action::Stop);
+        second.push(1, 98, &[0.8; 500]);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while crate::track_rec::busy(&app.state.session) && Instant::now() < deadline {
+            app.track_rec_tick();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!crate::track_rec::busy(&app.state.session));
+        let snapshots = |ses: &Session| {
+            crate::edit::playlist::clips(ses).iter().map(|clip| {
+                let os_model::ClipSource::Channel(channel) = clip.source else { panic!("audio clip") };
+                let file = ses.project.channel(channel).unwrap().sample_path.as_ref().unwrap();
+                let wav = os_engine::sample::load(std::path::Path::new(file)).unwrap();
+                (clip.position, clip.timeline_length, wav.left.clone())
+            }).collect::<Vec<_>>()
+        };
+        let takes = snapshots(&app.state.session);
+        assert_eq!(takes.iter().map(|(pos, span, audio)| (*pos, *span, audio.len())).collect::<Vec<_>>(),
+            [(0, Some(2), 500), (96, Some(2), 500)], "no frames after disarm or Stop");
+        assert!(takes[0].2.iter().all(|&sample| sample == 0.2));
+        assert!(takes[1].2.iter().all(|&sample| sample == 0.6));
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(crate::one_click::RECORDED));
+        assert_eq!(snapshots(&app.state.session), takes[..1]);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(crate::one_click::RECORDED));
+        crate::project_io::save(&mut app.state.session, &project_path).0.unwrap();
+        let mut reopened = App::new(None);
+        crate::project_io::open_headless(&mut reopened.state.session, &project_path).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while reopened.state.session.loading.is_some() && Instant::now() < deadline {
+            crate::project_io::host_tick(&mut reopened.state.session);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(reopened.state.session.loading.is_none());
+        assert_eq!(snapshots(&reopened.state.session), takes);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_new_mixer_take_starts_before_the_previous_files_are_ready() {
         let mut app = App::new(None);
         app.state.set_song_mode(true);
