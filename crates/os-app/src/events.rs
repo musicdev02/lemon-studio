@@ -25,7 +25,7 @@ pub enum Tool {
     Draw,
     /// Draw, ignoring the snap: an event on every tick.
     Paint,
-    /// Left drag deletes the events it passes over.
+    /// Left drag deletes the events it passes over, at project-tick resolution.
     Erase,
     /// A drag gives the events under it the levels of a straight line (right drag: a smooth one).
     Interpolate,
@@ -33,6 +33,13 @@ pub enum Tool {
     Select,
     /// A click zooms in about it, a drag zooms on the stretch dragged over, a right click zooms out.
     Zoom,
+}
+
+impl Tool {
+    /// These tools edit the ticks under the pointer, regardless of the pencil's grid.
+    fn bypasses_snap(self) -> bool {
+        matches!(self, Self::Paint | Self::Erase | Self::Interpolate)
+    }
 }
 
 /// The window's buttons and areas.
@@ -953,8 +960,8 @@ impl App {
         let (x, y) = self.mouse;
         let ctrl = self.ctrl;
         let s = &mut self.state;
-        let alt = self.alt || s.events.tool == Tool::Paint;
-        let tick = snapped(s, crate::views::events::tick_at(s, x), alt);
+        let free = self.alt || s.events.tool.bypasses_snap();
+        let tick = snapped(s, crate::views::events::tick_at(s, x), free);
         let level = crate::views::events::level_at(s, y);
         let stroke = if ruler || ctrl || (!right && s.events.tool == Tool::Select) {
             s.events.sel = None;
@@ -975,12 +982,12 @@ impl App {
             Stroke::Line
         } else if s.events.tool == Tool::Erase {
             piano::snapshot_as(&mut s.session, EDIT);
-            let u = unit(s, alt);
+            let u = unit(s, free);
             erase(s, tick, tick + u - 1);
             Stroke::Erase(tick)
         } else {
             piano::snapshot_as(&mut s.session, EDIT);
-            let u = unit(s, alt);
+            let u = unit(s, free);
             draw(s, (tick, level), (tick, level), u);
             Stroke::Draw { last: (tick, level), span: (tick, tick) }
         };
@@ -991,10 +998,10 @@ impl App {
     /// The mouse moved during a stroke.
     pub fn events_drag(&mut self, stroke: Stroke, x: f32, y: f32) {
         let s = &mut self.state;
-        let alt = self.alt || s.events.tool == Tool::Paint;
-        let tick = snapped(s, crate::views::events::tick_at(s, x), alt);
+        let free = self.alt || s.events.tool.bypasses_snap();
+        let tick = snapped(s, crate::views::events::tick_at(s, x), free);
         let level = crate::views::events::level_at(s, y);
-        let u = unit(s, alt);
+        let u = unit(s, free);
         let next = match stroke {
             Stroke::Draw { last, span } => {
                 draw(s, last, (tick, level), u);
@@ -1028,7 +1035,7 @@ impl App {
     /// The button went up: a line is drawn, or the events under it interpolated (one undo step).
     pub fn events_release(&mut self, stroke: Stroke) {
         let s = &mut self.state;
-        let alt = self.alt || s.events.tool == Tool::Paint;
+        let free = self.alt || s.events.tool.bypasses_snap();
         // Zoom: a drag of 4 px or more zooms on its stretch, a click zooms in about it; the selection comes back.
         if let Stroke::Zoom(anchor, kept) = stroke {
             let dragged = s.events.sel.take().filter(|(a, b)| {
@@ -1065,7 +1072,7 @@ impl App {
                     interpolate(s, a, b, smooth);
                 }
                 _ => {
-                    let u = unit(s, alt);
+                    let u = unit(s, free);
                     draw(s, a, b, u);
                 }
             }
@@ -1648,6 +1655,81 @@ mod tests {
         assert_eq!(points(s), vec![(0, 0), (24, 1875), (48, 12800)]);
         s.events.sel = None;
         assert!(!space(s, true), "needs a selection");
+    }
+
+    #[test]
+    fn erase_and_spline_interpolation_use_exact_tempo_event_ticks_with_beat_snap() {
+        use os_model::target::{MAIN_VOLUME, TEMPO};
+
+        let mut app = App::new(None);
+        app.state.session.project = crate::locked::Locked::new(test_project());
+        assert_eq!(app.state.session.project.ppq, 96);
+        app.edit_events(TEMPO, "Tempo", 0.5, None);
+        choose(&mut app, Some("Snap"), "Beat");
+        assert_eq!(unit(&app.state, false), 96);
+        let original = [(24, 90_000), (31, 138_000), (37, 400_000), (43, 300_000), (55, 394_000), (72, 122_000)];
+        for (tick, value) in original {
+            set_value(&mut app.state, tick, value);
+        }
+        piano::set_control(&mut app.state.session, (MAIN_VOLUME >> 16) as u16, MAIN_VOLUME as u16, 37, 9600);
+
+        let clock = |project: &os_model::Project| {
+            let mut e = os_engine::Engine::new(project, &mut os_engine::SampleLibrary::new(None), 48_000, os_engine::PlayMode::Pattern(1));
+            (0..80).map(|i| {
+                let (_, tick, frame, _, len) = e.next_tick().unwrap();
+                assert_eq!(tick, f64::from(i));
+                (frame, len, e.tempo())
+            }).collect::<Vec<_>>()
+        };
+        let before = clock(&app.state.session.project);
+        assert_eq!(before[43].2, 300.0);
+        assert_eq!(before[44].1, 100);
+        let mut c = Canvas::new(1920, 1080, 1.0).unwrap();
+        let move_to = |app: &mut App, tick: u32, level: f32| {
+            let g = hit_rect(app, &Action::Events(EvAct::Graph));
+            app.mouse_move(crate::views::events::x_of(&app.state, f64::from(tick) + 0.25), g.bottom() - g.h * level);
+        };
+
+        app.act(Action::Events(EvAct::Tool(Tool::Interpolate)));
+        app.paint(&mut c, None);
+        move_to(&mut app, 31, 0.25);
+        app.mouse_down_right();
+        move_to(&mut app, 55, 0.75);
+        app.mouse_up();
+        let spline = points(&app.state);
+        assert_eq!(spline, [(24, 90_000), (31, 138_000), (37, 175_490), (43, 266_000), (55, 394_000), (72, 122_000)]);
+        let interpolated = clock(&app.state.session.project);
+        assert_eq!(interpolated[43].2, 266.0);
+        assert!((112..=113).contains(&interpolated[44].1));
+        assert_eq!(interpolated[..32], before[..32], "earlier events and timing stay exact");
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(EDIT));
+        assert_eq!(points(&app.state), original);
+        assert_eq!(clock(&app.state.session.project), before);
+
+        app.act(Action::Events(EvAct::Tool(Tool::Erase)));
+        app.paint(&mut c, None);
+        move_to(&mut app, 31, 0.5);
+        app.mouse_down();
+        move_to(&mut app, 43, 0.5);
+        app.mouse_up();
+        let erased = [(24, 90_000), (55, 394_000), (72, 122_000)];
+        assert_eq!(points(&app.state), erased);
+        assert_eq!(points_of(&app.state, MAIN_VOLUME), [(37, 9600)]);
+        let after = clock(&app.state.session.project);
+        assert_eq!(after[43].2, 90.0, "playback holds the preceding off-grid tempo");
+        assert!((333..=334).contains(&after[44].1));
+        assert_eq!(after[55].2, 394.0, "the later point in the same beat survived");
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(EDIT));
+        assert_eq!(clock(&app.state.session.project), before);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(EDIT));
+
+        let path = std::env::temp_dir().join(format!("lemon-event-ticks-{}.lemon", std::process::id()));
+        assert!(app.save_to_result(path.clone()));
+        app.open(path.clone());
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(points_of(&app.state, TEMPO), erased);
+        assert_eq!(points_of(&app.state, MAIN_VOLUME), [(37, 9600)]);
+        assert_eq!(clock(&app.state.session.project), after);
     }
 
     /// Tools ▸ Scale levels and LFO: the piano roll's dialogs preview on the control's events, Accept is one undo step
