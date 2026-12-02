@@ -1280,6 +1280,8 @@ fn notes_go_on_their_midi_channel() {
 /// passed over (Burn MIDI to, spec: ui/channel-rack.md §18).
 #[test]
 fn notes_among_output_events() {
+    use vst3_sys::vst::IEventList;
+
     let on = |at: i32, pitch: i16, velocity: f32| Event {
         bus_index: 0,
         sample_offset: at,
