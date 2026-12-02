@@ -365,9 +365,9 @@ mod tests {
         let riff_size = (wav.len() - 8) as u32;
         wav[4..8].copy_from_slice(&riff_size.to_le_bytes());
         std::fs::write(&wave, wav).unwrap();
-        let (mut state, _) = lemon_slicer::file_state(wave.to_str().unwrap(), State::default()).unwrap();
-        assert_eq!(state.slices.iter().map(|slice| slice.start).collect::<Vec<_>>(), [0, 32, 33]);
-        state.slices[2].flags |= 1;
+        let before = dir.join("Previous loop.wav");
+        std::fs::rename(loop_file("before-marker-edges"), &before).unwrap();
+        let mut state = State::parse(&state_for(&before)).unwrap();
         state.set_i32(H_DECAY, 0);
         state.set_switch(T_DECLICK, false);
         state.set_switch(T_AUTO_FIT, false);
@@ -379,8 +379,20 @@ mod tests {
             s
         };
         let mut original = session(crate::projects::test_project());
+        let row = crate::projects::add_plugin_channel_in(&mut original, FILE_NAME, "Marker edges".into(), state.to_bytes());
+        sync_slicer(&mut original);
+        assert_eq!(original.plugins.slicer_file_state(row), Some(state.to_bytes()));
+        let replacement = original.plugins.slicer_loop_state(row, wave.to_str().unwrap()).unwrap().unwrap();
+        assert_eq!(replacement.slices, 3);
+        assert!(original.plugins.set_state(row, &replacement.state));
+        let mut state = State::parse(&original.plugins.slicer_file_state(row).unwrap()).unwrap();
+        assert_eq!(state.path(), wave.to_string_lossy());
+        assert_eq!(state.slices.iter().map(|slice| slice.start).collect::<Vec<_>>(), [0, 32, 33]);
+        assert_eq!(state.i32(H_DECAY), 0);
+        assert!(!state.switch(T_DECLICK) && !state.switch(T_AUTO_FIT));
+        state.slices[2].flags |= 1;
         let data = state.to_bytes();
-        let row = crate::projects::add_plugin_channel_in(&mut original, FILE_NAME, "Marker edges".into(), data.clone());
+        assert!(original.plugins.set_state(row, &plugin_state(&original.settings, &data)));
         let native = dir.join("Marker edges.lemon");
         let snapshot = original.project.clone();
         project_io::write_in(&mut original, &native, snapshot, Vec::new(), project_io::WriteKind::Project, &mut |_| {}).0.unwrap();

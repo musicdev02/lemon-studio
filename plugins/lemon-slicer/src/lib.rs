@@ -169,6 +169,10 @@ impl LemonSlicer {
         if v != self.kit_seen
             && let Ok(k) = self.shared.kit.try_lock()
         {
+            // A held voice's slice index and cursor belong to its source sample.
+            if self.kit.as_ref().is_some_and(|before| k.as_ref().is_none_or(|after| !Arc::ptr_eq(&before.sample, &after.sample))) {
+                self.engine.all_off();
+            }
             self.kit = k.clone();
             self.kit_seen = v;
         }
@@ -364,6 +368,69 @@ pub(crate) mod tests {
         e.render(Some(&kit), &mut l, &mut r, &dsp::Block::default());
         assert!(l.iter().any(|v| v.abs() > 0.3));
         let _ = std::fs::remove_file(p);
+    }
+
+    #[cfg(feature = "editor")]
+    #[test]
+    fn replacing_the_editor_loop_does_not_reuse_a_held_notes_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let make = |name, marker: usize, silence: usize, stereo: [f32; 2]| {
+            let mut bytes = Vec::new();
+            let data: Vec<_> = (0..4096).flat_map(|frame| if frame < marker + silence { [0.0; 2] } else { stereo }).collect();
+            os_engine::wav::write_f32_stereo(&mut bytes, 48000, &data).unwrap();
+            for chunk in slicing::tests_support::cue_chunks(&[(0, "Intro"), (marker as u32, "Start")]) {
+                bytes.extend(chunk);
+            }
+            let size = (bytes.len() - 8) as u32;
+            bytes[4..8].copy_from_slice(&size.to_le_bytes());
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let first = make("Before.wav", 128, 0, [0.25, 0.125]);
+        let next = make("After.wav", 512, 8, [0.5, -0.125]);
+        let before_bytes = std::fs::read(&first).unwrap();
+        let next_bytes = std::fs::read(&next).unwrap();
+        let mut plugin = LemonSlicer::default();
+        plugin.engine.set_rate(48000.0);
+        let mut editor = editor::Logic::new(plugin.params.clone(), plugin.shared.clone(), None);
+        let block = dsp::Block { decay_ms: 0.0, declick: false, ..Default::default() };
+        let render = |plugin: &mut LemonSlicer| {
+            let (mut left, mut right) = ([0.0; 64], [0.0; 64]);
+            plugin.take_kit();
+            plugin.engine.render(plugin.kit.as_deref(), &mut left, &mut right, &block);
+            left.into_iter().zip(right).collect::<Vec<_>>()
+        };
+        editor.load(first.to_str().unwrap());
+        plugin.take_kit();
+        plugin.engine.note_on(plugin.kit.as_deref(), Some(2), 61, 1.0, Some(14));
+        assert_eq!(render(&mut plugin), vec![(0.25, 0.125); 64]);
+
+        let old_state = plugin.params.state().to_bytes();
+        editor.load(dir.path().join("Absent.wav").to_str().unwrap());
+        assert_eq!(plugin.params.state().to_bytes(), old_state);
+        assert_eq!(render(&mut plugin), vec![(0.25, 0.125); 64]);
+        assert!(plugin.engine.take_ended().is_empty());
+
+        let mut renamed = plugin.params.state();
+        renamed.slices[1].name = b"Tone".to_vec();
+        plugin.shared.set_state(&plugin.params, &renamed);
+        assert_eq!(render(&mut plugin), vec![(0.25, 0.125); 64]);
+        assert!(plugin.engine.take_ended().is_empty());
+
+        editor.load(next.to_str().unwrap());
+        assert_eq!(plugin.params.state().slices[1].start, 512);
+        let replaced = render(&mut plugin);
+        eprintln!("Slicer output immediately after replacing a held loop: {:?}", &replaced[..4]);
+        assert_eq!(replaced, vec![(0.0, 0.0); 64]);
+        assert_eq!(plugin.engine.take_ended(), [(2, 61, Some(14))]);
+
+        plugin.engine.note_on(plugin.kit.as_deref(), Some(2), 61, 1.0, Some(15));
+        let new_note = render(&mut plugin);
+        assert_eq!(new_note[..8], [(0.0, 0.0); 8]);
+        assert_eq!(new_note[8..], [(0.5, -0.125); 56]);
+        assert_eq!(std::fs::read(first).unwrap(), before_bytes);
+        assert_eq!(std::fs::read(next).unwrap(), next_bytes);
     }
 
     #[test]
