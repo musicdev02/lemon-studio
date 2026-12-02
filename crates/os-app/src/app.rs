@@ -8943,7 +8943,11 @@ impl App {
                 match self.state.session.transport.state() {
                     // Play toggles pause (the position is held in place); Stop rewinds.
                     TransportState::Playing => self.state.session.transport.pause(),
-                    TransportState::Paused => self.state.session.transport.resume(),
+                    TransportState::Paused => {
+                        let session = &mut self.state.session;
+                        crate::track_rec::prepare(session, session.song_pos);
+                        session.transport.resume();
+                    }
                     TransportState::Stopped => self.play_from_stop(),
                 }
             }
