@@ -122,6 +122,7 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut
                 let ids = crate::lemon_state::object_ids(&proj, &written);
                 let at = extra.iter().position(|event| event.id > ids.id).unwrap_or(extra.len());
                 extra.insert(at, ids);
+                extra.insert(at + 1, crate::lemon_state::recording_takes(&proj));
             }
             crate::project_io::lemon_or_flp(&mut file, target, extra)
         })

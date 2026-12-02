@@ -869,6 +869,9 @@ pub struct ClipIn {
     pub record: Option<Vec<u8>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<u32>,
+    /// Used internally for split pieces that belong to the same recorded pass.
+    #[serde(skip)]
+    recording: Option<os_model::RecordingTake>,
 }
 
 impl ClipIn {
@@ -888,6 +891,7 @@ impl ClipIn {
             window: Some(c.window.map_or_else(Vec::new, |(a, b)| vec![a, b])),
             record: Some(c.raw.to_vec()),
             id: (c.id.0 != 0).then_some(c.id.0),
+            recording: c.recording,
         }
     }
 
@@ -910,6 +914,12 @@ impl ClipIn {
             _ => return Err("a clip has a pattern or a channel".into()),
         };
         let mut c = was.copied().unwrap_or_else(|| Clip::new(self.position, self.length, self.track - 1, source));
+        if c.source != source {
+            c.recording = None;
+        }
+        if self.recording.is_some() {
+            c.recording = self.recording;
+        }
         (c.position, c.length, c.track, c.source) = (self.position, self.length, self.track - 1, source);
         if was.is_none() {
             c.id = Id::NONE;

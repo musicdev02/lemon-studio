@@ -175,7 +175,10 @@ mod tests {
         want.extend([lemon::SCALING, lemon::CHANNEL_CHECKS]);
         #[cfg(any(windows, target_os = "macos"))]
         want.push(lemon::KEY_FOCUS);
-        want.extend([lemon::TRACK_LOCKS, lemon::NOTE_LOCKS, lemon::FEATURES, lemon::OBJECT_IDS]);
+        want.extend([
+            lemon::TRACK_LOCKS, lemon::NOTE_LOCKS, lemon::FEATURES, lemon::OBJECT_IDS,
+            lemon::RECORDING_TAKES, lemon::FULL_PORTA_OFF, lemon::PLAYLIST_HEIGHTS,
+        ]);
         assert_eq!(ids, want);
         let mut back = App::new(None);
         back.open(path.clone());

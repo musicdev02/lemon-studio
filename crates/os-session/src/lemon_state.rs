@@ -124,7 +124,6 @@ pub fn events_in(s: &crate::session::Session, plugins: &Plugins, looks: &Looks) 
     v.push(playlist_heights(s));
     v.push(note_locks(looks));
     v.push(features(s));
-    v.push(recording_takes(s));
     v.push(lemon::full_porta_event(&s.project));
     v
 }
@@ -224,18 +223,11 @@ pub fn apply_session(s: &mut crate::session::Session, file: &FlpFile) {
     }
 }
 
-fn recording_takes(s: &crate::session::Session) -> Event {
-    let mut records = Vec::new();
-    for (a, arrangement) in s.project.arrangements.iter().enumerate() {
-        // FLdt writes clips in position order, keeping the existing order of clips at the same tick.
-        let mut clips: Vec<_> = arrangement.clips.iter().collect();
-        clips.sort_by_key(|c| c.position);
-        for (i, clip) in clips.into_iter().enumerate() {
-            if let Some(take) = clip.recording {
-                records.push([a as u32, i as u32, take.group, take.lane]);
-            }
-        }
-    }
+pub(crate) fn recording_takes(project: &os_model::Project) -> Event {
+    let records: Vec<_> = project.arrangements.iter().flat_map(|a| &a.clips).filter_map(|clip| {
+        let take = clip.recording?;
+        (!clip.id.is_none()).then_some([clip.id.0, take.group, take.lane])
+    }).collect();
     let mut data = start(records.len());
     for record in records {
         for value in record {
@@ -247,14 +239,22 @@ fn recording_takes(s: &crate::session::Session) -> Event {
 
 fn read_recording_takes(s: &mut crate::session::Session, data: &[u8]) {
     let mut r = Reader(data);
-    let project = s.project.get_mut();
-    let channels = &project.channels;
+    let mut takes = std::collections::HashMap::new();
     for _ in 0..r.u32().unwrap_or(0) {
-        let (Some(a), Some(i), Some(group), Some(lane)) = (r.u32(), r.u32(), r.u32(), r.u32()) else { break };
-        let Some(clip) = project.arrangements.get_mut(a as usize).and_then(|a| a.clips.get_mut(i as usize)) else { continue };
+        let (Some(id), Some(group), Some(lane)) = (r.u32(), r.u32(), r.u32()) else { break };
+        if id > 0 && group > 0 && lane > 0 {
+            takes.insert(id, os_model::RecordingTake { group, lane });
+        }
+    }
+    if takes.is_empty() {
+        return;
+    }
+    let project = s.project.get_mut();
+    let audio_channels: BTreeSet<_> = project.channels.iter().filter(|c| c.kind == os_model::ChannelKind::AudioClip).map(|c| c.index).collect();
+    for clip in project.arrangements.iter_mut().flat_map(|a| &mut a.clips) {
         let os_model::ClipSource::Channel(channel) = clip.source else { continue };
-        if group > 0 && lane > 0 && channels.iter().any(|c| c.index == channel && c.kind == os_model::ChannelKind::AudioClip) {
-            clip.recording = Some(os_model::RecordingTake { group, lane });
+        if audio_channels.contains(&channel) {
+            clip.recording = takes.get(&clip.id.0).copied();
         }
     }
 }

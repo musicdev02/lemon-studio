@@ -45,7 +45,7 @@ pub const FEATURES: u8 = 203;
 /// `LMex` event: stable object ids (`os_model::Id`) for channels, patterns, mixer tracks, arrangements, clips, slots,
 /// notes, controls, markers, playlist tracks and automation points so references survive closing and reopening.
 pub const OBJECT_IDS: u8 = 204;
-/// `LMex` event: audio recording take groups and lanes, keyed by arrangement and file-order clip.
+/// `LMex` event: audio recording take groups and lanes, keyed by stable clip ID.
 pub const RECORDING_TAKES: u8 = 205;
 
 /// `LMex` event: channel rows with Full portamento turned off.

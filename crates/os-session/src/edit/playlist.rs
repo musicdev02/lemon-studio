@@ -517,6 +517,7 @@ pub fn regroup_copies(s: &mut crate::session::Session, from: usize) {
     let mut used: Vec<u16> = arr.clips[..from.min(arr.clips.len())].iter().map(Clip::group).collect();
     let mut map: HashMap<u16, u16> = HashMap::new();
     for c in arr.clips.iter_mut().skip(from) {
+        c.recording = None;
         let g = c.group();
         if g != 0 {
             let n = *map.entry(g).or_insert_with(|| {
@@ -568,6 +569,7 @@ pub fn split(s: &mut crate::session::Session, i: usize, tick: u32) -> Option<usi
     right.position = tick;
     right.length = c.end() - tick;
     right.window = Some((w0 + cut, w1.max(w0 + cut)));
+    right.id = os_model::Id::NONE;
     right.set_id(0);
     let a = arr_mut(s);
     a.clips[i] = left;
@@ -1113,6 +1115,7 @@ pub fn place_in(s: &mut crate::session::Session, src: ClipSource, track: u16, ti
             c.id = os_model::Id::NONE;
             c.set_id(0);
             c.set_group(0);
+            c.recording = None;
             c.raw[19] &= !CLIP_SELECTED;
             c
         }
