@@ -726,6 +726,30 @@ mod separate {
     }
 
     #[test]
+    fn a_vst3_mono_effect_hears_both_sides_of_stereo_input() {
+        let module = if let Some(path) = std::env::var_os("OS_VST3_MONO_INPUT_FIXTURE") {
+            Module::load(Path::new(&path)).unwrap()
+        } else {
+            let probe = Arc::new(Probe::default());
+            probe.mono_main.store(true, Ordering::Release);
+            test_module(&probe)
+        };
+        let plugin = module.clone().create(&module.plugins()[0].id).unwrap();
+        let mut plugin = plugin.lock().unwrap();
+        assert!(plugin.activate(48_000));
+        let split = MAX_FRAMES as usize;
+        let (mut left, mut right) = (vec![0.0; split + 17], vec![0.5; split + 17]);
+        left[split..].fill(0.5);
+        right[split..].fill(-0.5);
+        plugin.process_fx(48_000, &mut left, &mut right);
+        eprintln!("Mono VST3 stereo samples, right-only ({}, {}), opposite-polarity ({}, {})", left[0], right[0], left[split], right[split]);
+        for side in [&left, &right] {
+            assert!(side[..split].iter().all(|&sample| sample == 0.25));
+            assert!(side[split..].iter().all(|&sample| sample == 0.0));
+        }
+    }
+
+    #[test]
     fn a_refused_idle_flush_keeps_edits_for_the_next_audio_block() {
         let module = if let Some(path) = std::env::var_os("OS_VST3_PROCESS_ERROR_FIXTURE") {
             Module::load(Path::new(&path)).unwrap()

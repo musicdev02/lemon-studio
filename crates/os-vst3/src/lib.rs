@@ -1377,6 +1377,13 @@ impl Plugin {
         let base = self.scratch.as_mut_ptr();
         let mut k = 0;
         let (il, ir) = match input {
+            Some((l, r)) if self.ins.first() == Some(&1) => {
+                // The mono main input uses its scratch channel. Keep both original sides for processor failure.
+                // SAFETY: scratch has one full segment per channel, and this block fits in the first segment.
+                let mono = unsafe { std::slice::from_raw_parts_mut(base, n) };
+                mono.iter_mut().zip(l.iter().zip(r.iter())).for_each(|(m, (a, b))| *m = (a + b) * 0.5);
+                (base, std::ptr::null_mut())
+            }
             Some((l, r)) => (l.as_mut_ptr(), r.as_mut_ptr()),
             None => (std::ptr::null_mut(), std::ptr::null_mut()),
         };
