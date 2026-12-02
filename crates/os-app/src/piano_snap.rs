@@ -112,6 +112,19 @@ impl<'a> Grid<'a> {
         }
     }
 
+    /// Step Input keeps an off-grid start and stops at a meter boundary before advancing in its new meter.
+    pub(crate) fn step_input(self, tick: u32, back: bool) -> u32 {
+        let (start, end, _) = self.region(tick);
+        let size = self.advance(tick, back).unsigned_abs() as u32;
+        if !back {
+            size.min(end - tick)
+        } else if tick > start {
+            size.min(tick - start)
+        } else {
+            size
+        }
+    }
+
     fn nearest(self, tick: f64, tie_later: bool) -> u32 {
         let tick = tick.clamp(0.0, f64::from(u32::MAX));
         let (lo, hi) = self.cell(tick as u32);

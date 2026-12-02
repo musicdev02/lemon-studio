@@ -8,19 +8,32 @@
 #![allow(unused_imports)]
 use std::borrow::Cow;
 use crate::keys::KeyCode;
-use crate::app::{App, State, HINT_RECT};
+use crate::app::{App, State, HINT_RECT, Win};
 use crate::playlist::Snap;
 #[allow(unused_imports)]
 use crate::step_edit::*;
 
-/// The step edit step in ticks: each note's length and the position's move, one main snap step (ui/global-snap.md).
-/// Line counts as one step whatever the zoom shows; Cell and (none), which have no length of their own, do too.
-pub fn step(s: &State) -> u32 {
+fn pattern_tick(s: &State, pos: u32) -> Option<u32> {
+    if s.song_mode() {
+        crate::edit::notes::pattern_tick_in_song(&s.session, f64::from(pos)).map(|t| t as u32)
+    } else {
+        Some(pos)
+    }
+}
+
+/// Piano Roll input uses its own grid, including the local meter and Line zoom. With the editor closed or the cursor
+/// outside a clip in Song mode, the Rack/Main snap is still used. Grids without a regular interval use a sixteenth.
+fn step(s: &State, at: Option<u32>, back: bool) -> u32 {
+    let ppq = u32::from(s.session.project.ppq.max(4));
+    if let Some(tick) = at.filter(|_| s.shown(Win::PianoRoll)) {
+        let bars = crate::piano::bar_regions(&s.session.project, s.pattern());
+        return crate::piano_snap::Grid::new(s, &bars).map_or(ppq / 4, |g| g.step_input(tick, back));
+    }
     let unit = match s.global_snap.now {
         Snap::Line | Snap::Cell | Snap::None => Snap::Step,
         sn => sn,
     };
-    unit.ticks(u32::from(s.session.project.ppq.max(4)), 0.0)
+    unit.ticks(ppq, 0.0)
 }
 
 impl App {
@@ -54,14 +67,19 @@ impl App {
         if !self.step_edit_live() {
             return;
         }
-        let len = step(&self.state);
+        let s = &self.state;
+        let now = crate::song_pos_ui::stored(s);
+        let tick = pattern_tick(s, now);
+        let len = step(s, tick, back);
         if self.step_chord.is_held() {
             if !back {
-                let extra = self.step_chord.extend(len);
+                let extra = self.step_chord.extend(|extra| {
+                    let end = tick.map(|at| at.saturating_add(len).saturating_add(extra));
+                    step(s, end, false)
+                });
                 self.say(format!("Step edit note length {} ticks", len.saturating_add(extra)));
             }
         } else {
-            let now = crate::song_pos_ui::stored(&self.state);
             let to = if back { now.saturating_sub(len) } else { now.saturating_add(len) };
             self.step_edit_seek(to);
         }
@@ -102,16 +120,11 @@ impl App {
         let s = &mut self.state;
         let Some(ch) = crate::piano::channel(s) else { return };
         let pos = crate::song_pos_ui::stored(s);
-        let at = if s.song_mode() {
-            let Some(t) = crate::edit::notes::pattern_tick_in_song(&s.session, f64::from(pos)) else {
-                let m = format!("Step edit: {} does not play at the song position", crate::edit::patterns::name_of(&s.session, s.pattern()));
-                return self.say(m);
-            };
-            t as u32
-        } else {
-            pos
+        let Some(at) = pattern_tick(s, pos) else {
+            let m = format!("Step edit: {} does not play at the song position", crate::edit::patterns::name_of(&s.session, s.pattern()));
+            return self.say(m);
         };
-        let len = step(s).saturating_add(entry.extra_ticks).min(u32::MAX - at);
+        let len = step(s, Some(at), false).saturating_add(entry.extra_ticks).min(u32::MAX - at);
         if len == 0 {
             return;
         }
@@ -214,7 +227,7 @@ mod tests {
     fn one_key_gives_a_step_long_note_and_the_position_moves_one_step() {
         let mut app = app();
         let (ch, st) = (piano::channel(&app.state).unwrap(), one_step(&app));
-        assert_eq!((app.state.global_snap.now, step(&app.state)), (Snap::Line, st), "Line counts as one step");
+        assert_eq!((app.state.global_snap.now, step(&app.state, Some(0), false)), (Snap::Line, st), "Line at the initial zoom counts as one step");
         typed(&mut app, KeyCode::KeyZ, true);
         assert!(notes(&app).is_empty(), "nothing while the key is held");
         assert_eq!(app.state.piano.typed, [(ch, 48)], "the typing keyboard plays it");
@@ -259,7 +272,7 @@ mod tests {
         tap(&mut app, KeyCode::KeyX);
         assert_eq!(app.state.session.pat_pos, 2 * st, "1:03");
         crate::snap::set(&mut app.state, Snap::Beat);
-        assert_eq!(step(&app.state), ppq);
+        assert_eq!(step(&app.state, Some(2 * st), false), ppq);
         tap(&mut app, KeyCode::KeyC);
         assert_eq!(notes(&app)[2], (2 * st, ppq, 52, 100), "from 1:03, a beat long");
         assert_eq!((app.state.session.pat_pos, selected(&app)), (2 * st + ppq, vec![2]));
@@ -365,6 +378,102 @@ mod tests {
         app.key(&Key::Character("z".into()), true, false);
         assert!(notes(&app).is_empty(), "one undo removes the chord");
         assert_eq!(app.state.session.history.at(), at);
+    }
+
+    #[test]
+    fn step_input_uses_the_local_grid_through_a_meter_change_and_trimmed_clip() {
+        use crate::piano_tools::NCmd;
+        use crate::playlist::Cmd;
+        use crate::snap::EditorSnap;
+        use os_engine::{PlayMode, scheduled_notes};
+        use os_model::{Clip, ClipSource, TimeMarker};
+
+        let mut app = app();
+        let mut canvas = Canvas::new(1920, 1080, 1.0).unwrap();
+        let pattern = app.state.pattern();
+        let ch = piano::channel(&app.state).unwrap();
+        let marker = |position, numerator, denominator| TimeMarker {
+            kind: TimeMarker::SIGNATURE, numerator, denominator, ..TimeMarker::new(position, "Meter")
+        };
+        piano::pattern_mut(&mut app.state.session).markers = vec![marker(0, 7, 8), marker(150, 5, 4)];
+        app.state.piano.px_per_beat = 24.0;
+
+        let rect = |app: &App, a: &Action| app.hits.iter().rev().find(|h| &h.action == a).unwrap().rect;
+        let click = |app: &mut App, r: Rect| {
+            app.mouse_move(r.cx(), r.cy());
+            app.mouse_down();
+            app.mouse_up();
+        };
+        let choose = |app: &mut App, canvas: &mut Canvas, mode| {
+            app.paint(canvas, None);
+            let button = rect(app, &Action::PianoSnapMenu);
+            click(app, button);
+            app.paint(canvas, None);
+            let popup = app.state.playlist.popup.as_ref().unwrap();
+            let i = popup.items.iter().position(|it| it.cmd == Cmd::Piano(NCmd::Snap(EditorSnap::Grid(mode)))).unwrap();
+            let item = rect(app, &Action::PlPopup(i));
+            click(app, item);
+        };
+        assert_eq!(app.state.global_snap.now, Snap::Line);
+        choose(&mut app, &mut canvas, Snap::Line);
+        app.paint(&mut canvas, None);
+        let ruler = rect(&app, &Action::PianoRuler);
+        let x = app.piano_geom().unwrap().x_of(48.0);
+        app.mouse_move(x, ruler.cy());
+        app.mouse_down();
+        app.mouse_up();
+        assert_eq!(app.state.session.pat_pos, 48);
+        tap(&mut app, KeyCode::KeyZ);
+        assert_eq!(notes(&app), [(48, 48, 48, 100)], "zoomed Line follows the eighth-note beat");
+        assert_eq!(app.state.session.pat_pos, 96);
+
+        choose(&mut app, &mut canvas, Snap::Beat);
+        let history = app.state.session.history.done;
+        tap(&mut app, KeyCode::NumpadMultiply);
+        assert_eq!(app.state.session.pat_pos, 144);
+        assert_eq!(app.state.session.history.done, history);
+        typed(&mut app, KeyCode::KeyC, true);
+        app.midi_notes(vec![Msg::Cc { ch: 0, n: 64, v: 127 }, Msg::Cc { ch: 0, n: 64, v: 0 }]);
+        assert_eq!(app.state.session.pat_pos, 144);
+        typed(&mut app, KeyCode::KeyC, false);
+        assert_eq!(notes(&app), [(48, 48, 48, 100), (144, 102, 52, 100)], "six ticks to the marker, then a quarter-note pedal extension");
+        assert_eq!(app.state.session.pat_pos, 246);
+        assert_eq!(app.state.session.history.done, history + 1);
+        tap(&mut app, KeyCode::NumpadDivide);
+        assert_eq!(app.state.session.pat_pos, 150);
+        tap(&mut app, KeyCode::NumpadDivide);
+        assert_eq!(app.state.session.pat_pos, 144);
+
+        let mut clip = Clip::new(500, 240, 0, ClipSource::Pattern(pattern));
+        clip.window = Some((96.0, 336.0));
+        crate::edit::playlist::arr_mut(&mut app.state.session).clips = vec![clip];
+        app.state.set_song_mode(true);
+        app.state.session.song_pos = 554;
+        crate::control_ui::settle_ids(&mut app.state);
+        let rows = |app: &App| piano::notes(&app.state.session).iter().map(|n| (*n, n.id.0)).collect::<Vec<_>>();
+        let before = rows(&app);
+        tap(&mut app, KeyCode::KeyX);
+        assert_eq!(notes(&app), [(48, 48, 48, 100), (144, 102, 52, 100), (150, 96, 50, 100)]);
+        assert_eq!(app.state.session.song_pos, 650);
+        assert_eq!(app.state.session.pat_pos, 144);
+        assert_eq!(app.state.session.history.done, history + 2);
+        let schedule = |app: &App| scheduled_notes(&app.state.session.project, PlayMode::Song);
+        assert_eq!(schedule(&app), [(548, 102, usize::from(ch), 52, 100), (554, 96, usize::from(ch), 50, 100)]);
+        crate::control_ui::settle_ids(&mut app.state);
+        let written = rows(&app);
+        let path = std::env::temp_dir().join(format!("lemon-step-local-grid-{}.lemon", std::process::id()));
+        app.save_to(path.clone());
+        let mut reopened = App::new(None);
+        crate::project_io::open_headless(&mut reopened.state.session, &path).unwrap();
+        reopened.state.set_pattern(pattern);
+        assert_eq!(rows(&reopened), written);
+        assert_eq!(schedule(&reopened), schedule(&app));
+        std::fs::remove_file(path).unwrap();
+        app.undo_key(false);
+        assert_eq!(rows(&app), before);
+        assert_eq!(app.state.session.history.done, history + 1);
+        app.state.hide(Win::PianoRoll);
+        assert_eq!(step(&app.state, Some(150), false), 24, "the closed editor leaves the Rack on Main snap");
     }
 
     #[test]
