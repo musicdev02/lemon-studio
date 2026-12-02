@@ -2002,18 +2002,28 @@ pub fn make_unique_sample(s: &mut State, i: usize) -> String {
     let Some(c) = clips(&s.session).get(i).copied() else { return "Make unique as sample: no clip".into() };
     let ClipSource::Channel(ch) = c.source else { return "Make unique as sample: not an audio clip".into() };
     let Some(row) = s.session.project.channels.iter().position(|x| x.index == ch) else { return "Make unique as sample: the clip's channel is gone".into() };
-    // The clip alone, at the start of a playing track; a fade the automatic crossfades derived from its neighbours
-    // (no handle bit) is theirs, not the clip's.
+    // Render the clip at its timeline position with the tempo that plays it there. Keep timing sources, while
+    // the replacement still runs through the original live mixer path.
     let mut p = s.session.project.clone();
     p.tempo = Some(s.tempo());
-    // The replacement stays on the original insert, so render the clip through a neutral master first.
     p.mixer = vec![os_model::MixerTrack::new(0)];
     p.channels[row].mixer_track = 0;
     master_input(&mut p);
+    let tempo_target = |word| target::same(word, target::TEMPO);
+    // Preserve the pattern clips' layout and length for scheduling tempo events, while silencing their notes.
+    for pattern in &mut p.patterns {
+        pattern.controls.retain(|control| tempo_target(control.kind));
+        for note in &mut pattern.notes {
+            note.group |= os_model::Note::MUTED;
+        }
+    }
+    let tempo_channels: std::collections::HashSet<_> = p.automations.iter_mut().filter_map(|automation| {
+        automation.targets.retain(|&word| tempo_target(word));
+        (!automation.targets.is_empty()).then_some(automation.channel)
+    }).collect();
     let mut alone = c;
-    alone.position = 0;
-    alone.track = 0;
     alone.muted = false;
+    // A fade the automatic crossfades derived from its neighbours (no handle bit) is theirs.
     if !alone.fade_in_set() {
         alone.set_fade_in_length(0.0);
     }
@@ -2021,17 +2031,25 @@ pub fn make_unique_sample(s: &mut State, i: usize) -> String {
         alone.set_fade_out_length(0.0);
     }
     if let Some(arr) = p.arrangement_mut() {
-        arr.clips = vec![alone];
-        for t in &mut arr.tracks {
-            t.enabled = true;
+        arr.clips.retain(|clip| track_on(&s.session, clip.track) && match clip.source {
+            ClipSource::Pattern(_) => true,
+            ClipSource::Channel(ch) => tempo_channels.contains(&ch),
+        });
+        arr.clips.push(alone);
+        if let Some(track) = arr.tracks.get_mut(usize::from(alone.track)) {
+            track.enabled = true;
         }
     }
     let rate = 44100;
     let mut lib = os_engine::SampleLibrary::new(crate::factory_folder::dir(&s.session.settings));
     let mut e = os_engine::Engine::new(&p, &mut lib, rate, os_engine::PlayMode::Song);
+    e.set_span(u64::from(c.position), u64::from(c.end()));
+    let first_frame = e.position();
     let mut audio = e.render_all(512);
-    let want = (os_engine::laws::tick_to_frame(f64::from(c.length), p.ppq, p.tick_tempo(s.tempo()), rate) as usize) * 2;
-    audio.resize(want.max(2), 0.0);
+    let Some(last_frame) = e.song_end_frame().filter(|&frame| frame > first_frame) else {
+        return "Make unique as sample: could not render the clip's time span".into();
+    };
+    audio.resize(2 * (last_frame - first_frame) as usize, 0.0);
     let dir = render_dir(s);
     if let Err(e) = std::fs::create_dir_all(&dir) {
         return format!("Make unique as sample: {e}");
@@ -2084,6 +2102,7 @@ pub fn make_unique_sample(s: &mut State, i: usize) -> String {
                 cl.set_fade_out_tension(0.0);
                 let mut c = crate::control::command::ClipIn::of(&cl, p);
                 (c.pattern, c.channel) = (None, Some(id));
+                c.preserve_timeline_length(x.length);
                 c
             })
             .collect();
@@ -6521,6 +6540,81 @@ mod tests {
         assert_eq!(clips(&app.state.session), [original]);
         assert_eq!(play(&app), before);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn make_unique_sample_preserves_a_take_through_tempo_automation() {
+        const RATE: u32 = 44_100;
+        const START: u32 = 96;
+        const LENGTH: u32 = 192;
+        let root = std::env::temp_dir().join(format!("lemon-unique-measured-take-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let source = root.join("Take.wav");
+        let pcm: Vec<_> = (0..3 * RATE).flat_map(|frame| [0.05 + frame as f32 / 500_000.0; 2]).collect();
+        let mut file = std::io::BufWriter::new(std::fs::File::create(&source).unwrap());
+        os_engine::wav::write_f32_stereo(&mut file, RATE, &pcm).unwrap();
+        std::io::Write::flush(&mut file).unwrap();
+        let mut app = app();
+        let project_file = root.join("Measured take.lemon");
+        app.state.session.path = Some(project_file.clone());
+        app.state.set_tempo(120.0);
+        app.state.session.project.get_mut().ppq = 96;
+        app.state.session.project.get_mut().auto_crossfades = Some(false);
+        let index = add_audio_clip(&mut app.state, &source.to_string_lossy(), 0, START).unwrap();
+        assert!(preserve_timeline_length(&mut app.state.session, index, LENGTH));
+        let source_clip = &mut arr_mut(&mut app.state.session).clips[index];
+        source_clip.recording = Some(os_model::RecordingTake { group: 9, lane: 2 });
+        source_clip.window = Some((100.0, 2100.0));
+        let tempo = tempo_value(60.0);
+        let row = automation_channel(&mut app.state, target::TEMPO, "Slow section", vec![AutoPoint::new(0.0, tempo), AutoPoint::new(4.0, tempo)]);
+        let ch = app.state.session.project.channels[row].index;
+        arr_mut(&mut app.state.session).clips.push(Clip::new(0, 384, 1, ClipSource::Channel(ch)));
+        crate::control_ui::settle_ids(&mut app.state);
+        let before = clips(&app.state.session).to_vec();
+        let steps = app.state.session.history.done();
+        let play = |state: &State| {
+            let p = crate::rack::play_project(state);
+            let mut engine = os_engine::Engine::new(&p, &mut os_engine::SampleLibrary::default(), RATE, os_engine::PlayMode::Song);
+            engine.set_span(0, 384);
+            engine.render_all(512)
+        };
+        let original = play(&app.state);
+        let late = 2 * (3 * RATE - RATE / 4) as usize;
+        assert!(original[late] > 0.15, "the original plays beyond one nominal second");
+        let menu = clip_menu(&app.state, index, 0.0, 0.0);
+        let cmd = menu.items.iter().find(|item| item.label == "Make unique as sample").unwrap().cmd.clone();
+        assert!(run(&mut app, cmd).unwrap().starts_with("Made unique as sample"));
+        let after = clips(&app.state.session).to_vec();
+        let rendered = play(&app.state);
+        assert!((rendered[late] - original[late]).abs() <= f32::EPSILON, "late sample must survive baking");
+        assert_eq!(rendered.len(), original.len());
+        let max_error = rendered.iter().zip(&original).map(|(baked, original)| (baked - original).abs()).fold(0.0f32, f32::max);
+        assert!(max_error <= f32::EPSILON, "baked audio differs from the original by {max_error}");
+        let baked = after[index];
+        assert_eq!((baked.id.0, baked.position, baked.length, baked.timeline_length, baked.recording, baked.window),
+            (before[index].id.0, START, LENGTH, Some(LENGTH), before[index].recording, None));
+        assert_ne!(baked.source, before[index].source);
+        assert_eq!(after[1], before[1]);
+        assert_eq!(app.state.session.history.done(), steps + 1);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Make unique as sample"));
+        assert_eq!(clips(&app.state.session), before);
+        assert_eq!(play(&app.state), original);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some("Make unique as sample"));
+        assert_eq!(clips(&app.state.session), after);
+        crate::project_io::save(&mut app.state.session, &project_file).0.unwrap();
+        let mut reopened = self::app();
+        crate::project_io::open_headless(&mut reopened.state.session, &project_file).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while reopened.state.session.loading.is_some() && std::time::Instant::now() < deadline {
+            crate::project_io::host_tick(&mut reopened.state.session);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(reopened.state.session.loading.is_none());
+        let found = clips(&reopened.state.session).iter().find(|clip| clip.id.0 == baked.id.0).unwrap();
+        assert_eq!((found.position, found.length, found.timeline_length, found.recording, found.window),
+            (START, LENGTH, Some(LENGTH), baked.recording, None));
+        assert_eq!(play(&reopened.state), rendered);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
