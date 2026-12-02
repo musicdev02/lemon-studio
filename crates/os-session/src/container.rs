@@ -443,6 +443,7 @@ pub struct Live {
     pub fx: Arc<Mutex<Chain>>,
     note_sources: Vec<u32>,
     note_only: Vec<u32>,
+    scan_generation: u64,
 }
 
 pub fn sends_notes(s: &crate::session::Session, row: u16, member: u32) -> bool {
@@ -469,6 +470,23 @@ impl os_engine::Instrument for MissingInstrument {
         left.fill(0.0);
         right.fill(0.0);
     }
+}
+
+fn member_index(plugins: &Plugins, member: &Member, channel: bool) -> Option<usize> {
+    match (member.instrument, channel) {
+        (true, true) => plugins.index_of_uid(&member.uid),
+        (true, false) => None,
+        (false, _) => plugins.effect_index_of_uid(&member.uid),
+    }
+}
+
+fn instantiate_member(plugins: &mut Plugins, member: &Member, index: usize) -> Option<os_host::SharedPlugin> {
+    let state = (!member.state.is_empty()).then_some(member.state.as_slice());
+    if member.instrument {
+        plugins.instantiate(index, state)
+    } else {
+        plugins.instantiate_effect(index, state)
+    }.ok().map(|(plugin, _)| plugin)
 }
 
 pub fn shape(members: &[Member]) -> Vec<(u32, String)> {
@@ -876,22 +894,47 @@ pub fn sync_containers_in(ses: &mut crate::session::Session) -> Option<String> {
         changed = true;
     }
     let mut missing = Vec::new();
+    let scan_generation = ses.plugins.scan_generation;
     for (key, id) in want {
         let Some((t, k)) = key_place(key) else { continue };
         let Some(p) = state_in(&ses.project, t, k) else { continue };
-        if let Some(live) = ses.plugins.containers.get_mut(&key) {
+        let (unchanged, check_missing) = ses.plugins.containers.get_mut(&key).map_or((false, false), |live| {
             live.id = id;
-            if live.src == p {
-                continue;
-            }
+            let check_missing = live.scan_generation != scan_generation && live.keys.iter().any(Option::is_none);
+            live.scan_generation = scan_generation;
+            (live.src == p, check_missing)
+        });
+        if unchanged && !check_missing {
+            continue;
         }
         let (list, wiring) = decode_routed(p).unwrap_or_default();
+        let channel = k == CHANNEL;
+        let mut discovered = if unchanged {
+            let live = &ses.plugins.containers[&key];
+            let candidates = list.iter().zip(&live.keys).map(|(member, key)| {
+                if key.is_some() {
+                    return None;
+                }
+                let i = member_index(&ses.plugins, member, channel)?;
+                let entries = if member.instrument { &ses.plugins.available } else { &ses.plugins.effects };
+                (!ses.plugins.missing.contains(&entries[i].desc.uid())).then_some(i)
+            }).collect::<Vec<_>>();
+            let instances = list.iter().zip(candidates).map(|(member, index)| {
+                index.and_then(|i| instantiate_member(&mut ses.plugins, member, i))
+            }).collect::<Vec<_>>();
+            if instances.iter().all(Option::is_none) {
+                continue;
+            }
+            Some(instances)
+        } else {
+            None
+        };
         let src = p.to_vec();
         let shape = shape(&list);
         let routed = wiring.audio.is_some() || !wiring.note_routes.is_empty();
         if let Some(live) = ses.plugins.containers.get_mut(&key).filter(|l| {
             let was_routed = l.wiring.audio.is_some() || !l.wiring.note_routes.is_empty();
-            l.shape == shape && (was_routed == routed || l.keys.iter().all(Option::is_some))
+            discovered.is_none() && l.shape == shape && (was_routed == routed || l.keys.iter().all(Option::is_some))
         }) {
             if let Ok(mut c) = live.fx.lock() {
                 let playing = list.iter().zip(&live.keys).filter(|(_, k)| routed || k.is_some());
@@ -926,23 +969,17 @@ pub fn sync_containers_in(ses: &mut crate::session::Session) -> Option<String> {
             None => Vec::new(),
         };
         let mut keys = Vec::new();
-        let channel = k == CHANNEL;
-        for m in &list {
+        for (at, m) in list.iter().enumerate() {
             if let Some(at) = pool.iter().position(|(s, _)| (s.0, s.1.as_str()) == (m.id, m.uid.as_str())) {
                 keys.push(Some(pool.remove(at).1));
                 continue;
             }
-            let state = (!m.state.is_empty()).then_some(m.state.as_slice());
-            // An instrument plays in a channel's container only.
-            let made = if !m.instrument {
-                ses.plugins.effect_index_of_uid(&m.uid).and_then(|i| ses.plugins.instantiate_effect(i, state).ok())
-            } else if channel {
-                ses.plugins.index_of_uid(&m.uid).and_then(|i| ses.plugins.instantiate(i, state).ok())
-            } else {
-                None
+            let made = match &mut discovered {
+                Some(instances) => instances[at].take(),
+                None => member_index(&ses.plugins, m, channel).and_then(|i| instantiate_member(&mut ses.plugins, m, i)),
             };
             match made {
-                Some((plugin, _)) => {
+                Some(plugin) => {
                     let k = MEMBER_KEY + ses.plugins.next_member;
                     ses.plugins.next_member += 1;
                     ses.plugins.hosted.insert(k, Hosted::new(plugin));
@@ -988,7 +1025,7 @@ pub fn sync_containers_in(ses: &mut crate::session::Session) -> Option<String> {
         let _ = fx.set_graph(wiring.audio.as_deref(), &wiring.note_routes);
         fx.set_note_inputs(wiring.notes.as_deref());
         fx.set_macros(&wiring.macros);
-        let live = Live { id, src, wiring, shape, channel, keys, fx: Arc::new(Mutex::new(fx)), note_sources, note_only };
+        let live = Live { id, src, wiring, shape, channel, keys, fx: Arc::new(Mutex::new(fx)), note_sources, note_only, scan_generation };
         ses.plugins.containers.insert(key, live);
         channels |= channel;
         changed = true;

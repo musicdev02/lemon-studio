@@ -1436,6 +1436,30 @@ mod tests {
             assert_eq!(note_routes(&back.state.session, row as u16), cables);
             assert_eq!(macros(&back.state.session, row as u16, CHANNEL), control);
             assert!(peak(&back, row) > 0.01, "{format:?} from inserted preset");
+
+            let mut late = App::new(None);
+            late.state.session.plugins.available = crate::plugins::builtin();
+            late.state.session.plugins.set_rate(48_000);
+            late.open(path);
+            ticks(&mut late);
+            let before = &late.state.session.plugins.containers[&0];
+            let synth = before.keys[0].expect("the stock member opens on its own");
+            assert_eq!(before.keys[1], None);
+            let chain = before.fx.clone();
+            let saved = state_in(&late.state.session.project, 0, CHANNEL).unwrap().to_vec();
+            assert_eq!(peak(&late, 0), 0.0);
+            late.state.session.plugins.merge(&Cache::default());
+            ticks(&mut late);
+            assert!(Arc::ptr_eq(&chain, &late.state.session.plugins.containers[&0].fx), "an unrelated scan does not rebuild the patch");
+            late.state.session.plugins.merge(&cache);
+            ticks(&mut late);
+            let resolved = &late.state.session.plugins.containers[&0];
+            assert_eq!(resolved.keys[0], Some(synth), "the existing member keeps its instance");
+            assert!(resolved.keys[1].is_some());
+            assert!(sends_notes(&late.state.session, 0, 2));
+            assert_eq!(state_in(&late.state.session.project, 0, CHANNEL), Some(saved.as_slice()));
+            assert!(!late.unsaved(), "plugin discovery leaves the saved project intact");
+            assert!(peak(&late, 0) > 0.01, "{format:?} after late discovery");
         }
         std::fs::remove_dir_all(d).unwrap();
     }

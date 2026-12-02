@@ -251,6 +251,8 @@ pub struct Plugins {
     pub preset_waits: Vec<(usize, PathBuf, std::time::Instant)>,
     /// Plugins (uids) whose file the last scan no longer found: not listed, kept so indices stay valid.
     pub missing: HashSet<String>,
+    /// Completed catalog merges, including an explicit rescan that may retry a previously unavailable plugin.
+    pub(crate) scan_generation: u64,
     /// The file and stamp each found plugin was listed from (uid -> path, size, time): an unchanged file keeps its
     /// library (and a library loaded for use stays loaded).
     stamps: HashMap<String, (String, u64, u64)>,
@@ -570,6 +572,7 @@ impl Plugins {
             }
         }
         self.missing = self.available.iter().chain(&self.effects).map(|a| a.desc.uid()).filter(|u| !seen.contains(u)).collect();
+        self.scan_generation = self.scan_generation.wrapping_add(1);
         if std::env::var_os("OS_DEBUG").is_some() {
             eprintln!("[plugins] {} instruments, {} effects, {} missing", self.available.len(), self.effects.len(), self.missing.len());
         }
