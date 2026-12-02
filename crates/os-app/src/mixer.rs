@@ -1379,7 +1379,7 @@ pub fn slot_menu(app: &App, slot: u8, x: f32, y: f32) -> Popup {
         PItem::new("Help", mx(MCmd::SlotHelp(slot))),
     ];
     let mut items = items;
-    if let Some((target, name, value)) = app.automation_target(&Action::Mix(MHit::SlotLed(slot))) {
+    if let Some((target, name, value)) = app.automation_target(&crate::app::Action::Mix(MHit::SlotLed(slot))) {
         items.push(PItem::new("Slot switch automation...", Cmd::OpenAutomationMenu(target, name, value)));
     }
     // A container's members, listed (slice 1 gives them no windows of their own).
