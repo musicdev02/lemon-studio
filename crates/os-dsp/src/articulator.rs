@@ -274,7 +274,11 @@ impl Envelope {
                     self.stage = Stage::Sustain;
                 }
             }
-            Stage::Sustain => {}
+            Stage::Sustain => {
+                // A held note follows the knob, including a temporary zero, until release.
+                self.out = t.sustain;
+                return;
+            }
             Stage::Release => {
                 self.lin -= t.release_step / self.release_scale;
                 self.out = t.curves[2].shape(self.lin);

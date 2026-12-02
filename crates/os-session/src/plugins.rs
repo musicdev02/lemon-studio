@@ -2228,6 +2228,68 @@ mod slot_tests {
         assert_eq!(std::fs::read(source).unwrap(), wav);
     }
 
+    #[test]
+    fn sampler_volume_sustain_automation_reaches_an_already_held_note() {
+        use crate::{project_io, session::Session, settings_file::SettingsStore};
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("Held volume.wav");
+        let pcm = [0.25, -0.125].repeat(48_000);
+        let mut wav = Vec::new();
+        os_engine::wav::write_f32_stereo(&mut wav, 48000, &pcm).unwrap();
+        std::fs::write(&source, &wav).unwrap();
+
+        let mut model = crate::projects::test_project();
+        let channel = &mut model.channels[0];
+        channel.sample_path = Some(source.to_string_lossy().into_owned());
+        let authored = os_model::Envelope {
+            enabled: true, delay: 100, attack: 100, hold: 100, decay: 100, sustain: 64, release: 6000,
+            release_tension: 0, ..channel.envelopes[os_model::Envelope::VOLUME]
+        };
+        channel.envelopes[os_model::Envelope::VOLUME] = authored;
+        let mut saved = Session::new(model, crate::transport::Transport::new(None), SettingsStore::memory());
+        let project = dir.path().join("Held volume.lemon");
+        let snapshot = saved.project.clone();
+        project_io::write_in(&mut saved, &project, snapshot, Vec::new(), project_io::WriteKind::Project, &mut |_| {}).0.unwrap();
+        let (_, reopened, _) = project_io::read(&project).unwrap();
+        let channel = &reopened.channels[0];
+        assert_eq!(channel.envelopes[os_model::Envelope::VOLUME], authored);
+
+        let mut plugins = Plugins::builtins();
+        plugins.set_rate(48000);
+        let index = plugins.index_of(LEMON_SAMPLER).unwrap();
+        let state = sampler_state(&saved.settings, channel);
+        plugins.create_with(0, index, Some(&state)).unwrap();
+        let sustain = plugins.param_infos(0).iter().position(|info| info.name == "Volume sustain").unwrap() as u32;
+        let levels = {
+            let mut player = plugins.hosted[&0].plugin.lock().unwrap();
+            let render = |player: &mut dyn os_engine::Instrument| {
+                let (mut left, mut right) = ([0.0; 4096], [0.0; 4096]);
+                player.process(48000, &mut left, &mut right);
+                (left[4095], right[4095])
+            };
+            player.scheduled_note_start(0, channel.misc.root, 100.0 / 128.0, 0.0, Default::default(), 1);
+            let initial = render(&mut *player);
+            let automated = [0.75, 0.0, 0.25].map(|value| {
+                player.param(0, sustain, value);
+                render(&mut *player)
+            });
+            player.scheduled_note_off(0, channel.misc.root, Some(64), 1);
+            let after_release = render(&mut *player);
+            [initial, automated[0], automated[1], automated[2], after_release]
+        };
+        drop(plugins);
+        sweep_retired();
+        eprintln!("Reopened Sampler Volume sustain, initial/up/zero/recovered/released: {levels:?}");
+        assert_eq!((levels[2], levels[4]), ((0.0, 0.0), (0.0, 0.0)));
+        for ((left, right), (want_left, want_right)) in [levels[0], levels[1], levels[3]].into_iter()
+            .zip([(0.125, -0.0625), (0.1875, -0.09375), (0.0625, -0.03125)])
+        {
+            assert!((left - want_left).abs() < 1e-7 && (right - want_right).abs() < 1e-7, "{levels:?}");
+        }
+        assert_eq!(std::fs::read(source).unwrap(), wav);
+    }
+
     /// An instance whose holds are short is taken at once, or skipped; those with long holds wait, all of them together
     /// no longer than the budget: a project with many instances keeps its frame rate during playback.
     #[test]
