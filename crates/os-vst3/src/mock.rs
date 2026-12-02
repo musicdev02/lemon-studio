@@ -24,7 +24,7 @@ use vst3_sys::base::{
 use vst3_sys::utils::SharedVstPtr;
 use vst3_sys::vst::{
     BusDirection, BusInfo, IAttributeList, IAudioProcessor, IComponent, IComponentHandler, IConnectionPoint, IContextMenu, IContextMenuTarget, IEditController,
-    IHostApplication, IMessage, IParamValueQueue, IParameterChanges, IoMode, MediaType, ParameterInfo, ProcessData, ProcessSetup, RoutingInfo,
+    IHostApplication, IMessage, IParamValueQueue, IParameterChanges, IoMode, MediaType, ParameterInfo, ProcessData, ProcessModes, ProcessSetup, RoutingInfo,
     SpeakerArrangement, TChar,
 };
 use vst3_sys::{c_void, ComInterface, VstPtr, IID, VST3};
@@ -53,6 +53,9 @@ pub struct Probe {
     pub extra: AtomicBool,
     pub aux_output: AtomicBool,
     pub aux_inputs: AtomicBool,
+    pub refuse_offline: AtomicBool,
+    /// The processor received these process modes and frame counts (zero for a parameter flush).
+    pub process_modes: Mutex<Vec<(i32, i32)>>,
     /// Gain points the processor received (offset, value), in order.
     pub gain_points: Mutex<Vec<(i32, f64)>>,
     /// The controller object, for simulating edits in its editor.
@@ -362,6 +365,10 @@ impl IAudioProcessor for Component {
     unsafe fn setup_processing(&self, setup: *const ProcessSetup) -> tresult {
         let s = unsafe { &*setup };
         self.probe.log(format!("comp.setup_processing {} {} {}", s.sample_rate, s.max_samples_per_block, s.symbolic_sample_size));
+        self.probe.log(format!("comp.process_mode {}", s.process_mode));
+        if s.process_mode == ProcessModes::kOffline as i32 && self.probe.refuse_offline.load(Ordering::Acquire) {
+            return kResultFalse;
+        }
         kResultOk
     }
 
@@ -372,6 +379,7 @@ impl IAudioProcessor for Component {
 
     unsafe fn process(&self, data: *mut ProcessData) -> tresult {
         let d = unsafe { &mut *data };
+        self.probe.process_modes.lock().unwrap().push((d.process_mode, d.num_samples));
         if !d.context.is_null() {
             let c = unsafe { &*d.context };
             let e = (c.state, c.tempo, c.project_time_music, c.project_time_samples, c.bar_position_music, c.cycle_end_music);
@@ -397,6 +405,7 @@ impl IAudioProcessor for Component {
         let mut peak = 0f32;
         let mut g = self.gain.get();
         if n > 0 && d.num_inputs > 0 && d.num_outputs > 0 {
+            let mode_gain = if d.process_mode == ProcessModes::kOffline as i32 { 0.5 } else { 1.0 };
             unsafe {
                 let (ib, ob) = (&*d.inputs, &*d.outputs);
                 for c in 0..2 {
@@ -408,7 +417,7 @@ impl IAudioProcessor for Component {
                             gc = points[p].1;
                             p += 1;
                         }
-                        o[s] = i[s] * 2.0 * gc as f32;
+                        o[s] = i[s] * 2.0 * gc as f32 * mode_gain;
                         peak = peak.max(o[s].abs());
                     }
                     if d.num_inputs == 4 {

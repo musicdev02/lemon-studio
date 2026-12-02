@@ -30,7 +30,7 @@ use vst3_sys::gui::{IPlugView, IPlugViewContentScaleSupport, ViewRect};
 use vst3_sys::utils::SharedVstPtr;
 use vst3_sys::vst::{
     AudioBusBuffers, BusInfo, Event, EventData, IAudioProcessor, IComponent, IConnectionPoint, IEditController, IMidiMapping, INoteExpressionController,
-    IUnitInfo, NoteExpressionTypeInfo, NoteExpressionValueEvent, NoteOffEvent, NoteOnEvent, ParameterInfo, ProcessContext, ProcessData, ProcessSetup, UnitInfo,
+    IUnitInfo, NoteExpressionTypeInfo, NoteExpressionValueEvent, NoteOffEvent, NoteOnEvent, ParameterInfo, ProcessContext, ProcessData, ProcessModes, ProcessSetup, UnitInfo,
 };
 use vst3_sys::{c_void, ComInterface, VstPtr, IID};
 
@@ -500,6 +500,7 @@ pub struct Plugin {
     can_edit: bool,
     /// Active at this rate (0 = inactive).
     rate: u32,
+    process_mode: i32,
     wanted_rate: AtomicU32,
     processing: bool,
     max_frames: u32,
@@ -622,6 +623,7 @@ impl Plugin {
                 editor_scale: 1.0,
                 can_edit: false,
                 rate: 0,
+                process_mode: ProcessModes::kRealtime as i32,
                 wanted_rate: AtomicU32::new(0),
                 processing: false,
                 max_frames: MAX_FRAMES,
@@ -845,11 +847,29 @@ impl Plugin {
             return true;
         }
         self.deactivate();
-        let setup = ProcessSetup { process_mode: 0, symbolic_sample_size: 0, max_samples_per_block: self.max_frames as i32, sample_rate: f64::from(rate) };
+        if self.activate_at(rate) {
+            return true;
+        }
+        // A plug-in that rejects offline setup can still render in its ordinary realtime mode.
+        if self.process_mode != ProcessModes::kOffline as i32 {
+            return false;
+        }
+        self.process_mode = ProcessModes::kRealtime as i32;
+        self.activate_at(rate)
+    }
+
+    /// Applies the current VST 3 mode while the component is inactive.
+    fn activate_at(&mut self, rate: u32) -> bool {
+        let setup = ProcessSetup {
+            process_mode: self.process_mode,
+            symbolic_sample_size: 0,
+            max_samples_per_block: self.max_frames as i32,
+            sample_rate: f64::from(rate),
+        };
         unsafe {
             if self.processor.setup_processing(&setup) != kResultOk {
                 if debug() {
-                    eprintln!("[os-vst3] {} refused {rate} Hz", self.desc.name);
+                    eprintln!("[os-vst3] {} refused {rate} Hz in process mode {}", self.desc.name, self.process_mode);
                 }
                 return false;
             }
@@ -969,7 +989,7 @@ impl Plugin {
         self.start_processing();
         self.params_out.get().clear();
         let mut data = ProcessData {
-            process_mode: 0,
+            process_mode: self.process_mode,
             symbolic_sample_size: 0,
             num_samples: 0,
             num_inputs: 0,
@@ -1319,7 +1339,7 @@ impl Plugin {
             null_static()
         };
         let mut data = ProcessData {
-            process_mode: 0,
+            process_mode: self.process_mode,
             symbolic_sample_size: 0,
             num_samples: n as i32,
             num_inputs: self.bus_in.len() as i32,
@@ -1503,6 +1523,19 @@ impl os_host::Plugin for Plugin {
 
     fn activate(&mut self, rate: u32) -> bool {
         Plugin::activate(self, rate)
+    }
+
+    fn set_offline(&mut self, offline: bool) {
+        let mode = if offline { ProcessModes::kOffline } else { ProcessModes::kRealtime } as i32;
+        if self.process_mode == mode {
+            return;
+        }
+        let rate = self.rate;
+        self.deactivate();
+        self.process_mode = mode;
+        if rate != 0 {
+            self.activate(rate);
+        }
     }
 
     fn idle(&mut self) {

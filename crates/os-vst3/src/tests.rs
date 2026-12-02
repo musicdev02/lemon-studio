@@ -482,6 +482,51 @@ fn hosts_a_plugin_from_env() {
 }
 
 #[test]
+fn installed_gain_applies_automation_in_offline_and_realtime_modes() {
+    let Some(path) = std::env::var_os("OS_VST3_OFFLINE_FIXTURE") else { return };
+    let module = Module::load(Path::new(&path)).unwrap();
+    let desc = module.plugins().iter().find(|d| d.name == "Test Gain").unwrap();
+    let shared = module.clone().create(&desc.id).unwrap();
+    let mut plugin = shared.lock().unwrap();
+    let rate = 48000;
+    assert!(plugin.activate(rate));
+    for (offline, gain, expected) in [(false, 0.5, 0.5), (true, 0.75, 0.375), (false, 0.25, 0.25)] {
+        plugin.set_offline(offline);
+        plugin.param_fx(17, 0, gain);
+        let (mut left, mut right) = (vec![0.5; 64], vec![-0.5; 64]);
+        plugin.process_fx(rate, &mut left, &mut right);
+        assert!(left[17..].iter().all(|&v| v == expected));
+        assert!(right[17..].iter().all(|&v| v == -expected));
+    }
+}
+
+#[test]
+fn installed_eq_automation_remains_audible_across_process_modes() {
+    let Some(path) = std::env::var_os("OS_VST3_PLUGIN") else { return };
+    let module = Module::load(Path::new(&path)).unwrap();
+    let Some(desc) = module.plugins().iter().find(|d| d.name.contains("Lemon Parametric EQ")) else { return };
+    let shared = module.clone().create(&desc.id).unwrap();
+    let mut plugin = shared.lock().unwrap();
+    let rate = 48000;
+    assert!(plugin.activate(rate));
+    let index = (0..plugin.param_count())
+        .find(|&i| plugin.param_info(i).is_some_and(|p| p.name == "Main level")).unwrap();
+    let input: Vec<_> = (0..2048).map(|n| (n as f32 * 0.125).sin() * 0.2).collect();
+    let mut render = |offline, gain| {
+        plugin.set_offline(offline);
+        plugin.param_fx(0, index as u32, gain);
+        let (mut left, mut right) = (input.clone(), input.clone());
+        plugin.process_fx(rate, &mut left, &mut right);
+        peak(&left[1024..])
+    };
+    let quiet = render(false, 0.25);
+    let loud = render(true, 0.75);
+    let realtime = render(false, 0.25);
+    assert!(quiet > 0.0 && loud > 1.5 * quiet && (realtime - quiet).abs() < 0.01,
+        "realtime / offline / restored realtime peaks {quiet} / {loud} / {realtime}");
+}
+
+#[test]
 fn installed_eq_saves_a_queued_edit_without_advancing_automation() {
     use os_host::Plugin as _;
     let Some(path) = std::env::var_os("OS_VST3_PLUGIN") else { return };
@@ -714,6 +759,58 @@ mod separate {
         assert!(!p.load_state(&other.to_bytes()));
         assert!(p.load_state(&0.5f64.to_le_bytes()));
         assert_eq!(probe.controller().value(GAIN), 0.5);
+    }
+
+    #[test]
+    fn offline_setup_processing_and_flush_share_the_same_mode() {
+        use vst3_sys::vst::ProcessModes;
+        let realtime = ProcessModes::kRealtime as i32;
+        let offline = ProcessModes::kOffline as i32;
+        let probe = Arc::new(Probe::default());
+        let (_m, mut p) = instance(&probe);
+        let rate = 48000;
+        assert!(p.activate(rate));
+        let (mut l, mut r) = ones(32);
+        p.process_fx(rate, &mut l, &mut r);
+        assert_eq!(l[31], 1.0);
+
+        p.set_offline(true);
+        p.param_fx(15, 0, 0.75);
+        (l, r) = ones(32);
+        p.process_fx(rate, &mut l, &mut r);
+        assert_eq!((l[14], l[15], r[31]), (0.5, 0.75, 0.75));
+        assert!(p.set_param(GAIN, 0.25));
+        assert!(p.save_state_now().is_some());
+        assert_eq!(probe.process_modes.lock().unwrap().as_slice(),
+            [(realtime, 32), (offline, 32), (offline, 0)]);
+
+        probe.controller().restart(LATENCY_CHANGED);
+        p.idle();
+        (l, r) = ones(32);
+        p.process_fx(rate, &mut l, &mut r);
+        assert_eq!((l[0], r[31]), (0.25, 0.25));
+        p.set_offline(false);
+        (l, r) = ones(32);
+        p.process_fx(rate, &mut l, &mut r);
+        assert_eq!((l[0], r[31]), (0.5, 0.5));
+        assert_eq!(probe.logged("comp.process_mode"), [
+            "comp.process_mode 0", "comp.process_mode 2", "comp.process_mode 2", "comp.process_mode 0",
+        ]);
+    }
+
+    #[test]
+    fn an_effect_that_refuses_offline_remains_audible_in_realtime_mode() {
+        let probe = Arc::new(Probe::default());
+        probe.refuse_offline.store(true, Ordering::Release);
+        let (_m, mut p) = instance(&probe);
+        p.set_offline(true);
+        assert!(p.activate(48000));
+        p.param_fx(0, 0, 0.25);
+        let (mut l, mut r) = ones(32);
+        p.process_fx(48000, &mut l, &mut r);
+        assert_eq!((l[0], r[31]), (0.5, 0.5));
+        p.set_offline(false);
+        assert_eq!(probe.logged("comp.process_mode"), ["comp.process_mode 2", "comp.process_mode 0"]);
     }
 
     #[test]
