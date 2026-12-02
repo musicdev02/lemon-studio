@@ -174,6 +174,9 @@ fn trigger_slot(s: &mut State, track: u16, col: usize, now: Option<u32>, instant
         return Some(format!("{}: stopped", crate::playlist::track_name(&s.session, track)));
     }
     let first = next_in_slot(s, &cols, track, col)?;
+    if let Some(now) = now {
+        observe(&mut s.session, now, true);
+    }
     if let Launch::Key(key) = launch
         && let Some(former) = s.session.perform.keys.remove(&key).filter(|&former| former != track)
     {
@@ -324,6 +327,9 @@ pub fn progress(s: &State, tick: u32) -> Vec<(usize, f32)> {
 /// Stop `track`'s clip (§3): at the next Trigger sync point after `now`, or at once with `instant` (or while stopped).
 pub fn stop(s: &mut State, track: u16, now: Option<u32>, instant: bool) -> bool {
     s.session.perform.clear_hold(track);
+    if let Some(now) = now {
+        observe(&mut s.session, now, true);
+    }
     let Some(l) = s.session.perform.live.get(&track) else { return false };
     let Some(t) = now else {
         s.session.perform.live.remove(&track);
@@ -449,6 +455,9 @@ fn release_track(s: &mut State, track: u16, now: Option<u32>) {
             stop(s, track, now, true);
         }
         2 => {
+            if let Some(now) = now {
+                observe(&mut s.session, now, true);
+            }
             let (Some(l), Some(t)) = (s.session.perform.live.get(&track).cloned(), now) else { return };
             let Some(cur) = l.pass_at(t).copied() else { return };
             // The pass playing finishes; Motion picks what follows it.
@@ -800,8 +809,9 @@ mod tests {
         let z = 3072;
         trigger(s, 0, Some(z + 128), true, false);
         assert_eq!(record(&mut s.session, z + 128 + 900), 3);
-        let on0: Vec<(u32, u32)> = clips(&s.session).iter().filter(|c| c.track == 0 && c.position >= z).map(|c| (c.position, c.length)).collect();
-        assert_eq!(on0, vec![(z, 128), (z + 128, 384), (z + 512, 384), (z + 896, 132)], "the clip there ends where the recording starts");
+        let mut on0: Vec<(u32, u32)> = clips(&s.session).iter().filter(|c| c.track == 0 && c.position >= z).map(|c| (c.position, c.length)).collect();
+        on0.sort_unstable();
+        assert_eq!(on0, [(z, 128), (z + 128, 384), (z + 512, 384), (z + 896, 132), (z + 1028, 508)], "the original clip survives on both sides");
         assert_eq!(clips(&s.session).iter().filter(|c| c.track == 1).count(), 1, "track 2 is left alone");
         assert!(s.session.perform.live.is_empty());
         assert_eq!(s.session.history.newest_done(), Some(crate::record::RECORDED));
@@ -809,8 +819,139 @@ mod tests {
         // A stretch over a clip that starts in it: the clip goes.
         trigger(s, 0, Some(z), true, false);
         assert_eq!(record(&mut s.session, z + 384), 1);
-        let on0: Vec<(u32, u32)> = clips(&s.session).iter().filter(|c| c.track == 0 && c.position >= z).map(|c| (c.position, c.length)).collect();
-        assert_eq!(on0, vec![(z + 512, 384), (z + 896, 132), (z, 384)]);
+        let mut on0: Vec<(u32, u32)> = clips(&s.session).iter().filter(|c| c.track == 0 && c.position >= z).map(|c| (c.position, c.length)).collect();
+        on0.sort_unstable();
+        assert_eq!(on0, [(z, 384), (z + 384, 128), (z + 512, 384), (z + 896, 132), (z + 1028, 508)]);
+    }
+
+    #[test]
+    fn performance_recording_keeps_released_pads_through_quantized_stop() {
+        const START: u32 = 3072;
+        let mut app = app();
+        prefs::set_number(&prefs::PERFORMANCE_CHANNEL, 6);
+        let note = |key, down| if down { Msg::On { ch: 5, key, vel: 100 } } else { Msg::Off { ch: 5, key, vel: 64 } };
+        app.state.set_song_mode(true);
+        arr_mut(&mut app.state.session).tracks[0].perf = PerfSettings { press: 1, trigger_sync: 3, tolerant: false, ..PerfSettings::default() };
+        crate::control_ui::settle_ids(&mut app.state);
+        app.state.playlist.sel = vec![0, 2];
+        let before = clips(&app.state.session).to_vec();
+        let before_steps = app.state.session.history.done();
+        let position = |app: &mut App, at| {
+            app.state.session.transport.pretend_at(f64::from(START + at), true);
+            app.record_tick();
+        };
+        app.state.session.rec.armed = true;
+        position(&mut app, 32);
+        app.midi_notes(vec![note(0, true)]);
+        position(&mut app, 120);
+        app.midi_notes(vec![note(0, false)]);
+        position(&mut app, 147);
+        app.midi_notes(vec![note(0, true)]);
+        position(&mut app, 232);
+        app.midi_notes(vec![note(0, false)]);
+        position(&mut app, 250);
+        app.midi_notes(vec![note(1, true)]);
+        position(&mut app, 317);
+        crate::playlist::press_header(&mut app, 0, false, (0.0, 0.0));
+        assert_eq!(app.state.session.perform.live[&0].until(), START + 384);
+        app.state.session.transport.pretend_at(f64::from(START + 408), true);
+        app.act(crate::app::Action::Stop);
+        app.record_tick();
+        let after = clips(&app.state.session).to_vec();
+        let mut played: Vec<_> = after.iter().filter(|c| c.track == 0 && c.position >= START)
+            .map(|c| (c.position - START, c.length, c.source, c.window)).collect();
+        played.sort_by_key(|c| c.0);
+        assert_eq!(played.iter().map(|&(at, len, src, _)| (at, len, src)).collect::<Vec<_>>(), [
+            (0, 96, ClipSource::Pattern(3)), (96, 24, ClipSource::Pattern(1)),
+            (120, 72, ClipSource::Pattern(3)), (192, 40, ClipSource::Pattern(1)),
+            (232, 56, ClipSource::Pattern(3)), (288, 96, ClipSource::Pattern(2)),
+            (384, 1152, ClipSource::Pattern(3)),
+        ]);
+        assert_eq!(played[2].3, Some((120.0, 192.0)));
+        assert_eq!(played[6].3, Some((384.0, 1536.0)));
+        assert_eq!(app.state.session.history.done(), before_steps + 1);
+        assert_eq!(app.state.playlist.sel.iter().map(|&i| after[i].id.0).collect::<Vec<_>>(), [before[0].id.0, before[2].id.0]);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(crate::record::RECORDED));
+        assert_eq!(clips(&app.state.session), before);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(crate::record::RECORDED));
+        assert_eq!(clips(&app.state.session), after);
+        assert!(clips(&app.state.session).iter().zip(&after).all(|(a, b)| a.id.0 == b.id.0));
+        prefs::set_number(&prefs::PERFORMANCE_CHANNEL, 0);
+    }
+
+    #[test]
+    fn performance_recording_wrap_keeps_audio_offsets_and_protected_takes() {
+        const RATE: u32 = 48_000;
+        const START: u32 = 3072;
+        let dir = std::env::temp_dir().join(format!("lemon-performing-recording-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Recorded")).unwrap();
+        let mut app = app();
+        prefs::set_number(&prefs::PERFORMANCE_CHANNEL, 6);
+        let note = |key, down| if down { Msg::On { ch: 5, key, vel: 100 } } else { Msg::Off { ch: 5, key, vel: 64 } };
+        let s = &mut app.state;
+        s.set_song_mode(true);
+        s.set_tempo(120.0);
+        s.session.project.get_mut().auto_crossfades = Some(false);
+        arr_mut(&mut s.session).clips.clear();
+        let feeds = [("Pad A.wav", 0.10, 0, 0), ("Pad B.wav", 0.40, 0, 1536),
+            ("Recorded/Previous.wav", 0.05, 0, START + 112), ("Ordinary.wav", 0.03, 1, START + 220)];
+        for (file, base, row, at) in feeds {
+            let path = dir.join(file);
+            let frames: Vec<_> = (0..RATE).flat_map(|i| [base + i as f32 / 240_000.0; 2]).collect();
+            os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&path).unwrap(), RATE, &frames).unwrap();
+            crate::playlist::add_audio_clip(s, &path.to_string_lossy(), row, at).unwrap();
+        }
+        arr_mut(&mut s.session).tracks[0].perf = PerfSettings { press: 1, trigger_sync: 0, ..PerfSettings::default() };
+        if !crate::record::Opt::Loop.on(&s.session.settings) {
+            crate::record::Opt::Loop.toggle(&s.session.settings);
+        }
+        s.playlist.range = Some((START + 100, START + 300));
+        s.session.rec.armed = true;
+        let before = clips(&s.session).to_vec();
+        let position = |app: &mut App, at| {
+            app.state.session.transport.pretend_at(f64::from(START + at), true);
+            app.record_tick();
+        };
+        position(&mut app, 60);
+        app.midi_notes(vec![note(0, true)]);
+        position(&mut app, 280);
+        position(&mut app, 110);
+        position(&mut app, 120);
+        app.midi_notes(vec![note(0, false)]);
+        position(&mut app, 140);
+        app.midi_notes(vec![note(1, true)]);
+        position(&mut app, 170);
+        app.midi_notes(vec![note(1, false)]);
+        app.act(crate::app::Action::Stop);
+        app.record_tick();
+
+        let after = clips(&app.state.session);
+        assert_eq!(&after[..before.len()], &before);
+        assert!(after.iter().zip(&before).all(|(a, b)| a.id.0 == b.id.0));
+        let made = &after[before.len()..];
+        assert_eq!(made.iter().map(|c| (c.position - START, c.length, c.track, c.source)).collect::<Vec<_>>(),
+            [(60, 80, 2, before[0].source), (140, 30, 2, before[1].source), (170, 82, 2, before[0].source), (252, 48, 2, before[0].source)]);
+        let mut project = crate::rack::play_project(&app.state);
+        for clip in &mut project.arrangement_mut().unwrap().clips {
+            if clip.track != 2 {
+                clip.muted = true;
+            }
+        }
+        let mut engine = os_engine::Engine::new(&project, &mut os_engine::SampleLibrary::default(), RATE, os_engine::PlayMode::Song);
+        engine.set_span(u64::from(START), u64::from(START + 310));
+        let audio = engine.render_all(256);
+        for (at, offset, base) in [(110, 50, 0.10), (151, 11, 0.40), (180, 120, 0.10), (290, 38, 0.10)] {
+            let expected = base + (offset * 250) as f32 / 240_000.0;
+            assert!((audio[at * 500] - expected).abs() < 0.0001, "sample offset at tick {at}");
+        }
+        assert_eq!(audio[303 * 500], 0.0);
+        let after = after.to_vec();
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(crate::record::RECORDED));
+        assert_eq!(clips(&app.state.session), before);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(crate::record::RECORDED));
+        assert_eq!(clips(&app.state.session), after);
+        prefs::set_number(&prefs::PERFORMANCE_CHANNEL, 0);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// §3a: a MIDI note's velocity picks the slot's sub-clip; the mouse goes round robin; Motion plays no sub-clips.

@@ -11,9 +11,10 @@
 #![allow(deprecated)] // writes the project directly (`crate::locked`; control-plane step 14 removes this)
 use std::collections::BTreeMap;
 
-use os_model::{Clip, Project};
+use os_model::{Clip, ClipSource, Id, Project};
 
-use crate::edit::playlist::{arr_mut, clips, start_marker, to_src, window};
+use crate::edit::playlist::{clips, clip_to_src, start_marker, track_info, window, TRACKS};
+use crate::session::Session;
 
 /// How far ahead of its start a launched clip's copies are placed, in bars of 4 beats (Lemon Studio's design: the
 /// engine plays what it is given; a trigger, a stop or an edit places them again).
@@ -39,6 +40,8 @@ pub struct Perform {
     pub snap: bool,
     /// The velocity of the MIDI note triggering, while it does: it picks the slot's sub-clip (§3a).
     pub vel: Option<u8>,
+    /// Material heard during this recording, including pads released before transport Stop.
+    pub capture: Option<Capture>,
 }
 
 impl Perform {
@@ -53,6 +56,29 @@ impl Perform {
 
 /// The MIDI grid (§3): notes 0–119 are this many tracks of this many columns.
 pub const GRID: (u16, usize) = (10, 12);
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Capture {
+    from: u32,
+    last: u32,
+    looping: Option<(u32, u32)>,
+    tracks: BTreeMap<u16, Vec<Heard>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Heard {
+    clip: Clip,
+    from: u32,
+    to: u32,
+}
+
+impl Heard {
+    fn continues(self, other: Self) -> bool {
+        self.clip.position == other.clip.position && self.clip.source == other.clip.source
+            && self.clip.raw == other.clip.raw
+            && self.clip.window.map_or(0.0, |w| w.0) == other.clip.window.map_or(0.0, |w| w.0)
+    }
+}
 
 /// A track's launched clip.
 #[derive(Debug, Clone, PartialEq)]
@@ -136,63 +162,229 @@ pub fn rng(at: u32, track: u16) -> Rng {
 }
 
 /// `l`'s passes before `at` (or before it falls silent), the one sounding there cut short.
-pub fn cut_at(s: &crate::session::Session, l: &Live, at: u32) -> Vec<Clip> {
+pub fn cut_at(s: &Session, l: &Live, at: u32) -> Vec<Clip> {
     let at = at.min(l.until());
-    let mut v: Vec<Clip> = l.passes.iter().filter(|c| c.position < at).copied().collect();
-    if let Some(c) = v.last_mut().filter(|c| c.end() > at) {
-        let keep = at - c.position;
-        let (w0, _) = window(s, c);
-        c.window = Some((w0, w0 + to_src(s, c.source, f64::from(keep))));
-        c.length = keep;
-    }
-    v
+    l.passes.iter().filter(|c| c.position < at).map(|&c| section(s, c, c.position, c.end().min(at))).collect()
 }
 
-/// Recording a performance (§3b, Lemon Studio's design): with Record armed, when the song stops, what each launched track
-/// played after the Start marker up to `stop` becomes ordinary clips on its track, a clip a pass, the last cut where
-/// it fell silent. On such a track the clips starting in the recorded stretch go and one running into it ends where it
-/// starts. One undo step ("Recorded items"); what was launched is over. Returns the clips made.
-pub fn record(s: &mut crate::session::Session, stop: u32) -> usize {
+fn section(s: &Session, clip: Clip, from: u32, to: u32) -> Clip {
+    if from == clip.position && to == clip.end() {
+        return clip;
+    }
+    let (origin, end) = window(s, &clip);
+    let offset = |at| origin + clip_to_src(s, &clip, f64::from(at - clip.position));
+    let mut part = Clip {
+        position: from,
+        length: to - from,
+        window: Some((offset(from), if to == clip.end() { end } else { offset(to) })),
+        timeline_length: (clip.timeline_length == Some(clip.length)).then_some(to - from),
+        ..clip
+    };
+    if matches!(clip.source, ClipSource::Channel(_)) && crate::edit::playlist::source_kind(s, clip.source) == crate::edit::playlist::PickKind::Audio {
+        if from != clip.position {
+            part.set_fade_in(None);
+        }
+        if to != clip.end() {
+            part.set_fade_out(None);
+        }
+    }
+    part
+}
+
+fn incorporate(list: &mut Vec<Heard>, mut heard: Heard) {
+    // Most of a performance moves forwards and only appends, except when recording over a loop.
+    if list.last().is_none_or(|old| old.to <= heard.from) {
+        if let Some(last) = list.last_mut().filter(|old| old.to == heard.from && old.continues(heard)) {
+            last.to = heard.to;
+            if heard.clip.length > last.clip.length {
+                last.clip = heard.clip;
+            }
+        } else {
+            list.push(heard);
+        }
+        return;
+    }
+    let mut out = Vec::with_capacity(list.len() + 1);
+    for old in list.drain(..) {
+        if old.to >= heard.from && heard.to >= old.from && old.continues(heard) {
+            heard.from = heard.from.min(old.from);
+            heard.to = heard.to.max(old.to);
+            if old.clip.length > heard.clip.length {
+                heard.clip = old.clip;
+            }
+        } else if old.to <= heard.from || old.from >= heard.to {
+            out.push(old);
+        } else {
+            if old.from < heard.from {
+                out.push(Heard { to: heard.from, ..old });
+            }
+            if old.to > heard.to {
+                out.push(Heard { from: heard.to, ..old });
+            }
+        }
+    }
+    out.push(heard);
+    out.sort_by_key(|piece| piece.from);
+    *list = out;
+}
+
+fn hear(s: &Session, tracks: &mut BTreeMap<u16, Vec<Heard>>, from: u32, to: u32) {
+    let Some(z) = zone_in(s) else { return };
+    if from >= to || to <= z {
+        return;
+    }
+    for (&track, live) in &s.perform.live {
+        if live.armed || !crate::edit::playlist::track_on(s, track) {
+            continue;
+        }
+        let to = to.min(live.until());
+        let first = live.passes.partition_point(|clip| clip.end() <= from);
+        for &clip in live.passes[first..].iter().take_while(|clip| clip.position < to) {
+            let (a, b) = (from.max(z).max(clip.position), to.min(clip.end()));
+            if a < b {
+                incorporate(tracks.entry(track).or_default(), Heard { clip, from: a, to: b });
+            }
+        }
+    }
+}
+
+/// Follow the playhead while recording. Just before a launch changes the playback plan, commit the preceding audio.
+pub fn observe(s: &mut Session, now: u32, checkpoint: bool) {
+    if !s.rec.armed || !s.song_mode() || zone_in(s).is_none() {
+        s.perform.capture = None;
+        return;
+    }
+    if s.rec.count.is_some() {
+        return;
+    }
+    let looping = crate::record::Opt::Loop.on(&s.settings).then(|| s.transport.loop_range()).flatten();
+    let mut take = s.perform.capture.take().unwrap_or(Capture { from: now, last: now, looping, tracks: BTreeMap::new() });
+    if now < take.last {
+        let wrapped = looping.filter(|&(a, b)| Some((a, b)) == take.looping && a <= now && now < b && take.last <= b);
+        hear(s, &mut take.tracks, take.from, wrapped.map_or(take.last, |r| r.1));
+        take.from = wrapped.map_or(now, |r| r.0);
+    }
+    if checkpoint {
+        hear(s, &mut take.tracks, take.from, now);
+        take.from = now;
+    }
+    take.last = now;
+    take.looping = looping;
+    s.perform.capture = Some(take);
+}
+
+fn ranges(pieces: impl IntoIterator<Item = (u32, u32)>) -> Vec<(u32, u32)> {
+    let mut result: Vec<(u32, u32)> = Vec::new();
+    for (a, b) in pieces {
+        if let Some(last) = result.last_mut().filter(|r| a <= r.1) {
+            last.1 = last.1.max(b);
+        } else {
+            result.push((a, b));
+        }
+    }
+    result
+}
+
+fn complement(s: &Session, clip: Clip, ranges: &[(u32, u32)]) -> Vec<Clip> {
+    let mut out = Vec::new();
+    let mut at = clip.position;
+    let end = clip.end();
+    for &(a, b) in ranges.iter().filter(|&&(a, b)| a < end && clip.position < b) {
+        if at < a {
+            out.push(section(s, clip, at, a));
+        }
+        at = b.min(end);
+    }
+    if at < end {
+        out.push(section(s, clip, at, end));
+    }
+    for piece in out.iter_mut().skip(1) {
+        new_id(piece);
+    }
+    out
+}
+
+fn new_id(clip: &mut Clip) {
+    clip.id = Id::NONE;
+    clip.set_id(0);
+}
+
+fn protected_take(s: &Session, clip: &Clip) -> bool {
+    if clip.recording.is_some() {
+        return true;
+    }
+    let ClipSource::Channel(ch) = clip.source else { return false };
+    let Some(path) = s.project.channel(ch).and_then(|c| c.sample_path.as_deref()) else { return false };
+    crate::history::recorded_file(s, std::path::Path::new(path))
+        || path.rsplit(['/', '\\']).nth(1).is_some_and(|name| name.eq_ignore_ascii_case("Recorded"))
+}
+
+/// Materialize actual heard spans. A later pass takes precedence only where it overlaps an earlier one.
+pub fn record(s: &mut Session, stop: u32) -> usize {
     let Some(z) = zone_in(s) else { return 0 };
-    let takes: Vec<(u16, Vec<Clip>)> = s
-        .perform
-        .live
-        .iter()
-        .filter(|(_, l)| !l.armed)
-        .map(|(&t, l)| (t, cut_at(s, l, stop).into_iter().filter(|c| c.position >= z && c.length > 0).collect::<Vec<_>>()))
-        .filter(|(_, v)| !v.is_empty())
-        .collect();
+    let takes = if let Some(mut take) = s.perform.capture.take() {
+        hear(s, &mut take.tracks, take.from, take.last);
+        take.tracks
+    } else {
+        let mut tracks = BTreeMap::new();
+        hear(s, &mut tracks, z, stop);
+        tracks
+    };
+    s.perform.live.retain(|_, l| l.armed);
+    s.perform.keys.retain(|_, track| s.perform.live.contains_key(track));
+    s.perform.held = None;
     if takes.is_empty() {
         return 0;
     }
+    let source_tracks: std::collections::BTreeSet<_> = takes.keys().copied().collect();
     let mut all = clips(s).to_vec();
     let mut made = 0;
-    for (t, v) in takes {
-        let (from, to) = (v[0].position, v.last().map_or(0, Clip::end));
-        all.retain(|c| c.track != t || c.position < from || c.position >= to);
-        for c in all.iter_mut().filter(|c| c.track == t && c.position >= z && c.position < from && c.end() > from) {
-            let keep = from - c.position;
-            let (w0, _) = window(s, c);
-            c.window = Some((w0, w0 + to_src(s, c.source, f64::from(keep))));
-            c.length = keep;
-        }
-        made += v.len();
-        all.extend(v.into_iter().map(|mut c| {
-            c.set_group(0);
-            c
+    for (track, heard) in takes {
+        let spans = ranges(heard.iter().map(|h| (h.from, h.to)));
+        let overlaps = |c: &Clip| spans.iter().any(|&(a, b)| a < c.end() && b > c.position);
+        let protected = all.iter().any(|c| c.track == track && overlaps(c) && protected_take(s, c));
+        let dest = if protected {
+            let available = |row| !source_tracks.contains(&row)
+                && track_info(s, row).is_none_or(|t| t.enabled && !t.locked && !t.grouped && t.clip_lock.is_none() && t.link.is_none())
+                && !all.iter().any(|c| c.track == row && overlaps(c));
+            let Some(row) = (track + 1..TRACKS).chain(0..track).find(|&r| available(r)) else {
+                s.touched.views.push(crate::session::View::Message("Performance recording needs a free Playlist track".into()));
+                return 0;
+            };
+            row
+        } else {
+            all = all.into_iter().flat_map(|clip| {
+                if clip.track == track && clip.position >= z && overlaps(&clip) { complement(s, clip, &spans) } else { vec![clip] }
+            }).collect();
+            track
+        };
+        made += heard.len();
+        all.extend(heard.into_iter().map(|h| {
+            let mut clip = section(s, h.clip, h.from, h.to);
+            clip.track = dest;
+            clip.recording = None;
+            clip.set_group(0);
+            new_id(&mut clip);
+            clip
         }));
     }
-    crate::edit::playlist::snapshot_as(s, crate::record::RECORDED);
-    arr_mut(s).clips = all;
-    s.perform.live.retain(|_, l| l.armed);
-    s.perform.keys.retain(|_, track| s.perform.live.contains_key(track));
-    s.dirty = true;
+    use crate::control::{By, Command, command::ClipIn};
+    let clips = all.iter().map(|clip| {
+        let mut record = ClipIn::of(clip, &s.project);
+        record.copy_timeline_length(clip);
+        record
+    }).collect();
+    if let Err(error) = crate::control::apply_in(s, &By::User, Some(crate::record::RECORDED), vec![Command::SetClips { clips }]) {
+        s.touched.views.push(crate::session::View::Message(error));
+        return 0;
+    }
     made
 }
 
 /// Playback starts (§3): clips triggered while stopped start with it; what played before is over.
 pub fn starting(s: &mut crate::session::Session) {
     let p = &mut s.perform;
+    p.capture = None;
     p.live.retain(|_, l| l.armed);
     p.keys.retain(|_, track| p.live.contains_key(track));
     for l in p.live.values_mut() {
@@ -228,32 +420,24 @@ pub const CONFIRM: &str = "The project will be tweaked for best results in a liv
 pub fn apply(s: &crate::session::Session, p: &mut Project) {
     let Some(z) = zone_in(s) else { return };
     let Some(a) = p.arrangement_mut() else { return };
-    for c in a.clips.iter_mut().filter(|c| c.position < z) {
-        c.muted = true;
-    }
+    let mut played = BTreeMap::new();
     let mut add = Vec::new();
     for (&t, l) in &s.perform.live {
-        let (from, to) = (l.start(), l.until());
-        if from >= to {
-            continue;
-        }
-        for c in a.clips.iter_mut().filter(|c| c.track == t && c.position >= z && c.position < to && c.end() > from) {
-            if c.position < from {
-                let (w0, _) = window(s, c);
-                c.window = Some((w0, w0 + to_src(s, c.source, f64::from(from - c.position))));
-                c.length = from - c.position;
-            } else {
-                c.muted = true;
-            }
-        }
-        add.extend(l.passes.iter().filter(|c| c.position < to).map(|c| {
-            let mut c = *c;
-            if c.end() > to {
-                c.length = to - c.position;
-            }
-            c
-        }));
+        let passes = cut_at(s, l, l.until());
+        played.insert(t, ranges(passes.iter().map(|clip| (clip.position, clip.end()))));
+        add.extend(passes);
     }
-    a.clips.extend(add);
+    a.clips = std::mem::take(&mut a.clips).into_iter().flat_map(|mut c| {
+        if c.position < z {
+            c.muted = true;
+        } else if let Some(spans) = played.get(&c.track) {
+            let pieces = complement(s, c, spans);
+            if !pieces.is_empty() {
+                return pieces;
+            }
+            c.muted = true;
+        }
+        vec![c]
+    }).chain(add).collect();
     a.clips.sort_by_key(|c| c.position);
 }

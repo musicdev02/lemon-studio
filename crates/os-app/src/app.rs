@@ -9194,6 +9194,11 @@ impl App {
             Action::Stop => {
                 self.finish_surface_drag();
                 self.perf_transport();
+                let session = &mut self.state.session;
+                if session.transport.playing() && !session.transport.paused() && session.transport.song() {
+                    let now = session.transport.tick().max(0.0) as u32;
+                    crate::perform::observe(session, now, true);
+                }
                 self.state.session.transport.stop();
                 self.record_stopped();
                 // Stop rewinds to where playback started: the song position (or the piano roll's play-start marker)

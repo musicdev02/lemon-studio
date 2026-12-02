@@ -343,6 +343,10 @@ pub(crate) fn remember_recorded_files(s: &mut crate::session::Session, paths: im
     }
 }
 
+pub(crate) fn recorded_file(s: &crate::session::Session, path: &Path) -> bool {
+    s.history.steps.iter().flat_map(|step| &step.recorded_files).any(|file| file.path == path)
+}
+
 /// Once a project or backup refers to a take, its path is needed even if the corresponding edit is undone.
 pub(crate) fn protect_recorded_files(s: &mut crate::session::Session) {
     let paths: std::collections::HashSet<_> = s.project.channels.iter().filter_map(|c| c.sample_path.as_deref()).map(Path::new).collect();

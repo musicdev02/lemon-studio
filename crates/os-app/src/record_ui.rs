@@ -34,6 +34,7 @@ impl App {
         if self.state.session.rec.armed {
             self.end_take();
             self.state.session.rec.armed = false;
+            self.state.session.perform.capture = None;
         } else if Opt::Ask.on(&self.state.session.settings) {
             self.record_question();
         } else {
@@ -402,6 +403,7 @@ impl App {
         self.state.session.rec.waiting = false;
         self.state.session.rec.count = None;
         self.act(crate::app::Action::Stop);
+        self.state.session.perform.capture = None;
         let mut undone = 0;
         while since.is_some_and(|k| self.state.session.history.done() > k) && self.state.session.history.newest_done() == Some(RECORDED) {
             crate::history_ui::undo(&mut self.state);

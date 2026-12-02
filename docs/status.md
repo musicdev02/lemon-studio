@@ -153,8 +153,10 @@ limits. Disabled controls show their availability in the hint panel. [Project ro
   track header can show the pass's progress (the ▸ menu's Performance clip / track progress; these checks, Ctrl+click triggers +Scene and Velocity picks
   sub-clips are saved in `.lemon` projects); the clock's bars are
   negative in the zone. Each track's Performance settings ▸ (Press, Motion, Trigger sync, Queue, Tolerant,
-  Position sync) are saved as FL saves them. With Record armed, stopping the song writes what the launched tracks
-  played after the Start marker as clips on their tracks (one undo step). A slot's later clips are sub-clips: the
+  Position sync) are saved as FL saves them. With Record armed, Stop writes the spans played after the Start marker,
+  including released pads and quantized stops, as one undo step. Lemon Studio keeps the later pass where recording
+  across a loop overlaps an earlier pass. Gaps and content outside played spans stay in place. A performance that
+  overlaps a mixer or Quick Record take goes on the next available Playlist row. A slot's later clips are sub-clips: the
   mouse plays them in turn, a MIDI note's velocity picks one (the ▸ menu's Velocity picks sub-clips), and Motion
   plays each slot's first clip. In Performance mode the typing keyboard launches slots as those notes do (the
   original's layout: 1–5, Q–T, A–G and Z–B are tracks 1–4, 6–0, Y–P, H–; and N–/ tracks 5–8, five columns; it
