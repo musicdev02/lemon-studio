@@ -198,7 +198,7 @@ fn begin(s: &mut Session, pos: u32) {
     let mut recs = Vec::new();
     for (i, (&t, name)) in armed.iter().zip(&names).enumerate() {
         let takes = takes.clone();
-        match Recorder::start_from(dir.join(file_name(&project, now, name)), rate, move |out, starts| {
+        match Recorder::start_from(dir.join(file_name(&project, now, name)), rate, move |out, starts, last| {
             let ring = &takes.tracks[i];
             if !takes.on.load(Ordering::SeqCst) {
                 while ring.writing.load(Ordering::SeqCst) {
@@ -207,6 +207,7 @@ fn begin(s: &mut Session, pos: u32) {
             }
             ring.ring.pop_into(out);
             ring.starts.pop_into(starts);
+            if last { ring.last_tick.load(Ordering::Relaxed).checked_add(1) } else { None }
         }) {
             Ok(w) => recs.push((t, Some(w))),
             Err(e) => {

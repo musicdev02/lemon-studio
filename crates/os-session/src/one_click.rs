@@ -125,6 +125,7 @@ fn finish(s: &mut Session) {
         let head = if r.est.1 > 0 { (r.est.0 / f64::from(r.est.1)).round() as i64 } else { capture().frames() as i64 };
         (head, Vec::new())
     });
+    let timeline_end = clock.as_ref().and_then(crate::transport::InputRecordingClock::timeline_end);
     r.unmarked_passes = clock.map_or(0, |c| c.omitted);
     capture().stop();
     r.stream = None;
@@ -134,7 +135,7 @@ fn finish(s: &mut Session) {
     if let Some(w) = &r.recorder {
         w.set_rate(rate);
         w.set_head(head.saturating_add(latency));
-        w.set_input_end(tail, passes);
+        w.set_input_end(tail, passes, timeline_end);
         w.finish();
     }
     r.ending = true;

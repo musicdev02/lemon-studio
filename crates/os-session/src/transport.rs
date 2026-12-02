@@ -484,6 +484,11 @@ impl InputRecordingClock {
         self.passes.push(InputPass { tick, previous_end, region, output_frame: frame, input_frame, output_rate, dropped });
     }
 
+    /// The last audible tick may have played in part. Use its exclusive end for the take's tick span.
+    pub fn timeline_end(&self) -> Option<u64> {
+        self.last.and_then(|(_, tick)| tick.checked_add(1))
+    }
+
     pub fn boundaries(&self, rate: u32) -> Option<(i64, Vec<crate::capture::TakeStart>)> {
         let first = *self.passes.first()?;
         let mut frame = 0;

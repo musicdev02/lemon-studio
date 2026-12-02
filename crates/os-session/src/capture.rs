@@ -407,6 +407,7 @@ pub(crate) struct RecordedTake {
 struct InputEnd {
     tail: Vec<f32>,
     starts: Vec<TakeStart>,
+    timeline_end: Option<u64>,
 }
 
 /// The writer drains the capture into a raw file, then makes a WAV for each pass.
@@ -425,14 +426,18 @@ impl Recorder {
     /// Starts writing what the capture takes in into `file` (a WAV at `rate` once finished).
     pub fn start(file: PathBuf, rate: u32) -> Result<Recorder, String> {
         let generation = capture().generation.load(Ordering::SeqCst);
-        Recorder::start_from(file, rate, move |out, _| capture().drain(generation, out))
+        Recorder::start_from(file, rate, move |out, _, _| {
+            capture().drain(generation, out);
+            None
+        })
     }
 
-    /// The drain appends the waiting stereo samples and any new take boundaries.
+    /// The drain appends stereo samples and take boundaries. On the final drain it can also report
+    /// the exclusive timeline tick through which it recorded.
     pub(crate) fn start_from(
         file: PathBuf,
         rate: u32,
-        mut drain: impl FnMut(&mut Vec<f32>, &mut Vec<TakeStart>) + Send + 'static,
+        mut drain: impl FnMut(&mut Vec<f32>, &mut Vec<TakeStart>, bool) -> Option<u64> + Send + 'static,
     ) -> Result<Recorder, String> {
         if let Some(d) = file.parent() {
             std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
@@ -452,29 +457,30 @@ impl Recorder {
                 let mut buf = Vec::with_capacity(1 << 16);
                 let mut starts = Vec::new();
                 let mut samples = 0u64;
-                loop {
+                let timeline_end = loop {
                     let last = s.load(Ordering::Acquire);
                     buf.clear();
-                    drain(&mut buf, &mut starts);
+                    let mut until = drain(&mut buf, &mut starts, last);
                     if last {
                         let mut end = input.lock().unwrap_or_else(|e| e.into_inner());
                         buf.append(&mut end.tail);
                         if !end.starts.is_empty() {
                             starts = std::mem::take(&mut end.starts);
                         }
+                        until = end.timeline_end.or(until);
                     }
                     for x in &buf {
                         w.write_all(&x.to_le_bytes()).map_err(|e| format!("{}: {e}", raw_path.display()))?;
                     }
                     samples += buf.len() as u64;
                     if last {
-                        break;
+                        break until;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(5));
-                }
+                };
                 let raw = w.into_inner().map_err(|e| format!("{}: {e}", raw_path.display()))?;
                 drop(raw);
-                let takes = finish_takes(&raw_path, &file, r.load(Ordering::Acquire), h.load(Ordering::Acquire), samples / 2, &starts)
+                let takes = finish_takes(&raw_path, &file, r.load(Ordering::Acquire), h.load(Ordering::Acquire), samples / 2, &starts, timeline_end)
                     .map_err(|e| format!("{}: {e}. Captured audio remains in {}", file.display(), raw_path.display()))?;
                 let _ = std::fs::remove_file(raw_path);
                 Ok(takes)
@@ -495,8 +501,8 @@ impl Recorder {
         self.rate.store(rate, Ordering::Release);
     }
 
-    pub(crate) fn set_input_end(&self, tail: Vec<f32>, starts: Vec<TakeStart>) {
-        *self.input_end.lock().unwrap_or_else(|e| e.into_inner()) = InputEnd { tail, starts };
+    pub(crate) fn set_input_end(&self, tail: Vec<f32>, starts: Vec<TakeStart>, timeline_end: Option<u64>) {
+        *self.input_end.lock().unwrap_or_else(|e| e.into_inner()) = InputEnd { tail, starts, timeline_end };
     }
 
     /// Stops taking in; the WAV is made on the writer thread (`done`, then `join`).
@@ -552,7 +558,9 @@ pub(crate) fn suffixed(path: &Path, suffix: &str) -> PathBuf {
     path.with_file_name(name)
 }
 
-fn finish_takes(part: &Path, name: &Path, rate: u32, head: i64, frames: u64, starts: &[TakeStart]) -> io::Result<Vec<RecordedTake>> {
+fn finish_takes(
+    part: &Path, name: &Path, rate: u32, head: i64, frames: u64, starts: &[TakeStart], timeline_end: Option<u64>,
+) -> io::Result<Vec<RecordedTake>> {
     let initial = [TakeStart::default()];
     let starts = if starts.is_empty() { &initial } else { starts };
     let frames = frames as i64;
@@ -566,8 +574,13 @@ fn finish_takes(part: &Path, name: &Path, rate: u32, head: i64, frames: u64, sta
         let boundary = next.map_or(frames, |next| (next.frame as i64).saturating_add(head));
         let to = boundary.min(frames);
         let n = to.saturating_sub(from).max(0) as u64;
-        let timeline_ticks = next.filter(|_| to == boundary).and_then(|next| {
-            let ticks = next.previous_end?.checked_sub(start.tick?)?;
+        let end = match next {
+            Some(next) if to == boundary => next.previous_end,
+            Some(_) => None,
+            None => timeline_end,
+        };
+        let timeline_ticks = end.and_then(|end| {
+            let ticks = end.checked_sub(start.tick?)?;
             u32::try_from(ticks).ok().filter(|&ticks| ticks > 0)
         });
         if n == 0 && starts.len() > 1 {
@@ -633,12 +646,12 @@ mod tests {
         let raw: Vec<u8> = (0..8).flat_map(|i| (i as f32).to_le_bytes()).collect();
         std::fs::write(&part, raw).unwrap();
         let wav = dir.join("t.wav");
-        let positive = finish_takes(&part, &wav, 48000, 1, 4, &[]).unwrap().remove(0);
+        let positive = finish_takes(&part, &wav, 48000, 1, 4, &[], None).unwrap().remove(0);
         assert_eq!(positive.frames, 3);
         let b = std::fs::read(&positive.path).unwrap();
         let data: Vec<f32> = b[44..].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
         assert_eq!(data, [2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
-        let negative = finish_takes(&part, &wav, 48000, -1, 4, &[]).unwrap().remove(0);
+        let negative = finish_takes(&part, &wav, 48000, -1, 4, &[], None).unwrap().remove(0);
         assert_eq!(negative.frames, 5);
         assert_ne!(positive.path, negative.path, "a second take keeps the first file");
         assert_eq!(std::fs::metadata(positive.path).unwrap().len(), 44 + 3 * 8);
@@ -661,10 +674,10 @@ mod tests {
             TakeStart { frame: 2, tick: Some(2), previous_end: Some(2), region: None },
             TakeStart { frame: 5, tick: Some(5), previous_end: None, region: Some(5) },
         ];
-        let takes = finish_takes(&part, &dir.join("take.wav"), 48000, 1, 8, &starts).unwrap();
+        let takes = finish_takes(&part, &dir.join("take.wav"), 48000, 1, 8, &starts, Some(8)).unwrap();
         assert_eq!(
             takes.iter().map(|t| (t.frames, t.tick, t.region, t.timeline_ticks)).collect::<Vec<_>>(),
-            [(2, Some(0), 0, Some(2)), (2, Some(5), 5, None)],
+            [(2, Some(0), 0, Some(2)), (2, Some(5), 5, Some(3))],
         );
         let samples = |path: &Path| {
             std::fs::read(path).unwrap()[44..].chunks_exact(4)
@@ -685,7 +698,7 @@ mod tests {
             TakeStart { frame: 0, tick: Some(20), ..TakeStart::default() },
             TakeStart { frame: 4, tick: Some(16), previous_end: Some(24), ..TakeStart::default() },
         ];
-        let takes = finish_takes(&part, &dir.join("take.wav"), 48000, 1, 8, &starts).unwrap();
+        let takes = finish_takes(&part, &dir.join("take.wav"), 48000, 1, 8, &starts, None).unwrap();
         assert_eq!(
             takes.iter().map(|t| (t.frames, t.tick, t.timeline_ticks)).collect::<Vec<_>>(),
             [(4, Some(20), Some(4)), (3, Some(16), None)],
