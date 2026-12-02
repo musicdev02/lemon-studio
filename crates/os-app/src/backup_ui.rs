@@ -171,6 +171,47 @@ mod tests {
     }
 
     #[test]
+    fn another_hosted_edit_with_undo_disabled_updates_the_recovery_snapshot() {
+        let root = scratch("hosted-edits");
+        std::fs::create_dir_all(&root).unwrap();
+        let project = root.join("Song.lemon");
+        let mut app = App::new(None);
+        assert!(app.save_to_result(project.clone()));
+        let original = std::fs::read(&project).unwrap();
+        let undo = prefs::check(&prefs::UNDO_KNOB_TWEAKS);
+        let interval = app.state.session.settings.index(&prefs::AUTOSAVE);
+        prefs::set_check(&prefs::UNDO_KNOB_TWEAKS, false);
+        prefs::set_choice(&prefs::AUTOSAVE, 5);
+        let steps = app.state.session.history.changes();
+
+        crate::control::param_edit(&mut app.state.session, 1, &[(1, 0.65)], false);
+        let previous = (chrono::Local::now() - chrono::Duration::minutes(2)).naive_local();
+        let first = app.write_backup(previous).unwrap().unwrap();
+        let first_bytes = std::fs::read(&first).unwrap();
+        assert!(!app.changed_since_backup());
+        let now = Instant::now();
+        app.backup_tick(now);
+        crate::control::param_edit(&mut app.state.session, 1, &[(1, 0.70)], false);
+        assert!(app.changed_since_backup());
+        app.backup_tick(now + Duration::from_secs(61));
+        assert!(!app.changed_since_backup());
+        assert_eq!(app.state.session.history.changes(), steps);
+        assert_eq!(std::fs::read(&first).unwrap(), first_bytes);
+        assert_eq!(std::fs::read(&project).unwrap(), original);
+        prefs::set_choice(&prefs::AUTOSAVE, interval);
+        prefs::set_check(&prefs::UNDO_KNOB_TWEAKS, undo);
+        recovery::simulate_interruption(&mut app.state.session);
+        drop(app);
+
+        let pending = recovery::pending();
+        assert_eq!(pending.len(), 1);
+        assert_ne!(pending[0].backup(), first);
+        assert_eq!(pending[0].project(), Some(project.as_path()));
+        assert!(pending[0].clone().readable().is_some());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn an_interrupted_named_autosave_can_be_recovered_without_overwriting_the_project() {
         let root = scratch("startup-recovery");
         std::fs::create_dir_all(&root).unwrap();

@@ -30,7 +30,7 @@ pub struct Backup {
     /// The running interval (None: Never) and when it ends.
     every: Option<Duration>,
     due: Option<Instant>,
-    /// This session's last backup and the project and tempo it holds.
+    /// This session's last backup and the project, tempo and hosted edits it holds.
     last: Option<LastBackup>,
     recovery: recovery::Journal,
 }
@@ -41,6 +41,7 @@ struct LastBackup {
     target: PathBuf,
     project: Project,
     tempo: f64,
+    plugin_edit_revision: u64,
 }
 
 impl Backup {
@@ -192,6 +193,7 @@ pub fn changed_since(ses: &crate::session::Session, unsaved: bool) -> bool {
 pub fn changed_since_project(ses: &crate::session::Session, unsaved: bool, project: &Project) -> bool {
     unsaved && ses.backup.last.as_ref().is_none_or(|last| {
         last.source != ses.path || &last.project != project || last.tempo != ses.tempo()
+            || last.plugin_edit_revision != ses.plugin_edit_revision
     })
 }
 
@@ -271,7 +273,10 @@ pub fn snapshot_folder(ses: &crate::session::Session) -> Option<PathBuf> {
 
 /// A backup of `snap` was written to `target`: it is the last one, and the oldest autosaves beyond Maximum go.
 pub fn wrote(ses: &mut crate::session::Session, target: &Path, snap: (Project, f64)) -> std::io::Result<()> {
-    ses.backup.last = Some(LastBackup { source: ses.path.clone(), target: target.to_path_buf(), project: snap.0, tempo: snap.1 });
+    ses.backup.last = Some(LastBackup {
+        source: ses.path.clone(), target: target.to_path_buf(), project: snap.0, tempo: snap.1,
+        plugin_edit_revision: ses.plugin_edit_revision,
+    });
     let recovery = ses.backup.recovery.write(ses.path.as_deref(), target);
     if recovery.is_ok() && let Some(dir) = target.parent() {
         prune(dir, &project_name(ses.path.as_deref()), usize::from(ses.settings.number(&prefs::BACKUP_MAXIMUM)));
