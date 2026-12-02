@@ -7128,18 +7128,64 @@ mod tests {
         assert!((rendered[onset] - 0.370).abs() < 1e-4);
         let path = dir.join("Trimmed take.lemon");
         crate::project_io::save(&mut app.state.session, &path).0.unwrap();
-        let mut reopened = self::app();
-        crate::project_io::open_headless(&mut reopened.state.session, &path).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while reopened.state.session.loading.is_some() && std::time::Instant::now() < deadline {
-            crate::project_io::host_tick(&mut reopened.state.session);
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        assert!(reopened.state.session.loading.is_none());
+        let reopen = |path: &Path| {
+            let mut opened = self::app();
+            opened.state.z = vec![Win::Playlist];
+            crate::project_io::open_headless(&mut opened.state.session, path).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while opened.state.session.loading.is_some() && std::time::Instant::now() < deadline {
+                crate::project_io::host_tick(&mut opened.state.session);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert!(opened.state.session.loading.is_none());
+            opened
+        };
+        let mut reopened = reopen(&path);
         let saved = clips(&reopened.state.session)[index];
         assert_eq!((saved.id.0, saved.position, saved.length, saved.timeline_length, saved.window, saved.recording, saved.fade_out()),
             (after.id.0, after.position, after.length, after.timeline_length, after.window, after.recording, after.fade_out()));
         assert_eq!(play(&reopened.state), rendered);
+        let extend_step = reopened.state.session.history.done();
+        trim(&mut reopened, true, START + 48);
+        let extended_audio = play(&reopened.state);
+        let new_onset = 2 * 250 * (START + 48) as usize;
+        assert_eq!(extended_audio[new_onset - 2], 0.0);
+        assert!((extended_audio[new_onset] - 0.220).abs() < 1e-5,
+            "the extension restores captured frame 12000 across the tempo change, heard {}", extended_audio[new_onset]);
+        let left_extended = clips(&reopened.state.session)[index];
+        assert_eq!((left_extended.position, left_extended.length, left_extended.timeline_length, left_extended.window),
+            (START + 48, 120, Some(120), Some((250.0, 687.5))));
+        assert_eq!(reopened.state.session.history.done(), extend_step + 1);
+        assert_eq!(crate::history_ui::undo(&mut reopened.state).as_deref(), Some(ARRANGER_EDIT));
+        assert_eq!(clips(&reopened.state.session)[index], saved);
+        assert_eq!(play(&reopened.state), rendered);
+        assert_eq!(crate::history_ui::redo(&mut reopened.state).as_deref(), Some(ARRANGER_EDIT));
+        assert_eq!(play(&reopened.state), extended_audio);
+
+        reopened.state.playlist.last_clip = None;
+        trim(&mut reopened, false, START + 240);
+        let right_extended = clips(&reopened.state.session)[index];
+        assert_eq!((right_extended.position, right_extended.length, right_extended.timeline_length, right_extended.window),
+            (START + 48, 144, Some(144), Some((250.0, 750.0))), "the right edge stops at the last captured frame");
+        let right_audio = play(&reopened.state);
+        let tail = 2 * (250 * (START + 48) as usize + 24_000);
+        assert!(right_audio[tail - 400] > 0.0);
+        assert_eq!(right_audio[tail], 0.0);
+        reopened.state.playlist.last_clip = None;
+        trim(&mut reopened, true, START - 48);
+        let restored = clips(&reopened.state.session)[index];
+        assert_eq!((restored.position, restored.length, restored.timeline_length, restored.window),
+            (START, 192, Some(192), Some((0.0, 750.0))), "the left edge stops at the first captured frame");
+        assert_eq!((restored.id.0, restored.recording, restored.fade_out()), (before.id.0, Some(take), before.fade_out()));
+        let restored_audio = play(&reopened.state);
+        assert!((restored_audio[2 * 250 * START as usize] - 0.1).abs() < 1e-5);
+        let extended_path = dir.join("Restored take.lemon");
+        crate::project_io::save(&mut reopened.state.session, &extended_path).0.unwrap();
+        let restored_project = reopen(&extended_path);
+        let retained = clips(&restored_project.state.session)[index];
+        assert_eq!((retained.id.0, retained.position, retained.length, retained.timeline_length, retained.window, retained.recording),
+            (restored.id.0, restored.position, restored.length, restored.timeline_length, restored.window, restored.recording));
+        assert_eq!(play(&restored_project.state), restored_audio);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

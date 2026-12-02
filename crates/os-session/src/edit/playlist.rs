@@ -737,9 +737,27 @@ fn trim_measured(s: &mut crate::session::Session, i: usize, orig: &Clip, pos: u3
     true
 }
 
+/// Restore a trimmed edge using its original clock. The opposite source edge stays anchored.
+fn extend_measured(s: &mut crate::session::Session, i: usize, orig: &Clip, delta: i64) -> bool {
+    if orig.timeline_length != Some(orig.length) || source_kind(s, orig.source) != PickKind::Audio {
+        return false;
+    }
+    let Some((applied, span)) = crate::track_rec::extend_take_window(s, orig, delta) else { return false };
+    let Some(clip) = arr_mut(s).clips.get_mut(i) else { return false };
+    clip.position = (i64::from(orig.position) + applied.min(0)) as u32;
+    clip.length = orig.length + applied.unsigned_abs() as u32;
+    clip.timeline_length = Some(clip.length);
+    clip.window = if applied == 0 { orig.window } else { Some(span) };
+    s.dirty = true;
+    true
+}
+
 /// Resize from the right: the window end follows the length.
 pub fn resize_right(s: &mut crate::session::Session, i: usize, orig: &Clip, len: u32) {
     if len.max(1) < orig.length && trim_measured(s, i, orig, orig.position, len.max(1)) {
+        return;
+    }
+    if len > orig.length && extend_measured(s, i, orig, i64::from(len - orig.length)) {
         return;
     }
     let (w0, _) = window(s, orig);
@@ -765,6 +783,9 @@ pub fn resize_right(s: &mut crate::session::Session, i: usize, orig: &Clip, len:
 
 /// Resize from the left (trim start): the content stays in place (§2a).
 pub fn resize_left(s: &mut crate::session::Session, i: usize, orig: &Clip, dt: i64) {
+    if dt < 0 && extend_measured(s, i, orig, dt.max(-i64::from(orig.position))) {
+        return;
+    }
     let (w0, w1) = window(s, orig);
     // The window start may not go below the source start.
     let min_dt = -(w0 / clip_to_src(s, orig, 1.0)).floor() as i64;

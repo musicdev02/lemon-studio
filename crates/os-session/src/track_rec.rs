@@ -533,6 +533,16 @@ pub(crate) fn slip_take_window(s: &Session, clip: &Clip, shift: f64) -> Option<(
     timing.slipped_window(start, shift, clip.length, s.project.ppq, take_reversed(s, clip.source))
 }
 
+pub(crate) fn extend_take_window(s: &Session, clip: &Clip, delta: i64) -> Option<(i64, (f64, f64))> {
+    let ClipSource::Channel(ch) = clip.source else { return None };
+    let timing = take_timing(s, ch)?;
+    let (start, end) = playlist::window(s, clip);
+    let edge = if delta < 0 { start } else { end };
+    let (applied, source) = timing.extend_edge(edge, delta, s.project.ppq, take_reversed(s, clip.source))?;
+    let span = if delta < 0 { (source, end) } else { (start, source) };
+    Some((applied, span))
+}
+
 pub(crate) fn take_window(s: &Session, original: &Clip, start: u32, end: u32, timing: Option<&TakeTiming>) -> (f64, f64) {
     let reversed = timing.is_some() && take_reversed(s, original.source);
     let (source_start, source_end) = playlist::window(s, original);

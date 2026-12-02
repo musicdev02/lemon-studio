@@ -150,6 +150,29 @@ impl TakeTiming {
         Some((at(start), at(start + span)))
     }
 
+    /// Extend a source edge by at most the requested signed project ticks, within the captured file.
+    pub fn extend_edge(&self, edge_ms: f64, delta: i64, project_ppq: u16, reversed: bool) -> Option<(i64, f64)> {
+        let last = (self.frames.len() - 1) as f64;
+        let frame = (edge_ms * f64::from(self.rate) / 1000.0).round();
+        let final_frame = f64::from(*self.frames.last()?);
+        if !(0.0..=final_frame).contains(&frame) {
+            return None;
+        }
+        let duration = self.ms_at_tick(last);
+        let tick = if reversed { last - self.tick_at_ms(duration - edge_ms) } else { self.tick_at_ms(edge_ms) };
+        let stride = f64::from(self.ppq) / f64::from(project_ppq.max(1));
+        let remaining = if delta < 0 { tick } else { last - tick };
+        // A mathematically exact boundary can land just below an integer after converting timebases.
+        let available = (remaining / stride + 1e-8).floor() as u64;
+        let applied = delta.unsigned_abs().min(available) as i64 * delta.signum();
+        if applied == 0 {
+            return Some((0, edge_ms));
+        }
+        let next = tick + applied as f64 * stride;
+        let source = if reversed { duration - self.ms_at_tick(last - next) } else { self.ms_at_tick(next) };
+        Some((applied, source))
+    }
+
     fn tick_at_ms(&self, start_ms: f64) -> f64 {
         let frame = (start_ms * f64::from(self.rate) / 1000.0).round().max(0.0) as u32;
         let hi = self.frames.partition_point(|&p| p < frame).clamp(1, self.frames.len() - 1);
