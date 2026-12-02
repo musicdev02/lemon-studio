@@ -115,10 +115,10 @@ fn clip(ui: &mut Ui, s: &State, m: &Modal, f: &ClipProperties) {
 #[cfg(feature = "stock-soundfont")]
 fn capture(ui: &mut Ui, s: &State, m: &Modal, f: &crate::instrument_capture_ui::Form) {
     use crate::instrument_capture_ui::{FIELDS, TITLE};
-    let r = place(s, m, 370.0, 204.0);
+    let r = place(s, m, 370.0, 231.0);
     frame(ui, r, TITLE);
-    panel(ui, Rect::new(r.x + 5.0, r.y + 29.0, r.w - 10.0, 128.0));
-    label(ui, r.x + 16.0, r.y + 39.0, "Stereo capture before the mixer, at one velocity", true);
+    panel(ui, Rect::new(r.x + 5.0, r.y + 29.0, r.w - 10.0, 155.0));
+    label(ui, r.x + 16.0, r.y + 39.0, "Stereo capture before the mixer", true);
     for (i, name) in FIELDS.into_iter().enumerate() {
         let x = r.x + 16.0 + (i % 2) as f32 * 176.0;
         let y = r.y + 64.0 + (i / 2) as f32 * 27.0;

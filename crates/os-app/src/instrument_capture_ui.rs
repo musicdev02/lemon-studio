@@ -11,7 +11,7 @@ use os_session::instrument_capture::{self as capture, Settings};
 use crate::{app::App, dialog::{self, Body, Field, Kind, Then}, project_forms};
 
 pub const TITLE: &str = "Create instrument";
-pub const FIELDS: [&str; 6] = ["Low key (MIDI)", "High key (MIDI)", "Keys per zone", "Velocity", "Hold (ms)", "Release tail (ms)"];
+pub const FIELDS: [&str; 7] = ["Low key (MIDI)", "High key (MIDI)", "Keys per zone", "Max velocity", "Velocity layers", "Hold (ms)", "Release tail (ms)"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Form {
@@ -22,7 +22,10 @@ pub struct Form {
 
 impl Form {
     fn new(channel: u32, settings: Settings) -> Self {
-        let values = [u32::from(settings.low), u32::from(settings.high), u32::from(settings.width), u32::from(settings.velocity), settings.hold_ms, settings.tail_ms];
+        let values = [
+            u32::from(settings.low), u32::from(settings.high), u32::from(settings.width), u32::from(settings.velocity),
+            u32::from(settings.layers), settings.hold_ms, settings.tail_ms,
+        ];
         let mut fields = values.map(|value| {
             let mut field = Field::default();
             field.set(&value.to_string());
@@ -41,8 +44,9 @@ impl Form {
             high: u8::from_str(text(1)).map_err(|_| problem(1))?,
             width: u8::from_str(text(2)).map_err(|_| problem(2))?,
             velocity: u8::from_str(text(3)).map_err(|_| problem(3))?,
-            hold_ms: u32::from_str(text(4)).map_err(|_| problem(4))?,
-            tail_ms: u32::from_str(text(5)).map_err(|_| problem(5))?,
+            layers: u8::from_str(text(4)).map_err(|_| problem(4))?,
+            hold_ms: u32::from_str(text(5)).map_err(|_| problem(5))?,
+            tail_ms: u32::from_str(text(6)).map_err(|_| problem(6))?,
         };
         settings.validate()?;
         Ok(settings)
@@ -153,7 +157,7 @@ mod tests {
             Body::Project(project_forms::Form::Capture(form)) => form,
             _ => panic!("rack did not open the capture form"),
         };
-        for (field, value) in form.fields.iter_mut().zip(["48", "71", "12", "100", "40", "30"]) {
+        for (field, value) in form.fields.iter_mut().zip(["48", "71", "12", "100", "2", "40", "30"]) {
             field.set(value);
         }
         let broken = dir.join("missing").join("Bank.sf2");

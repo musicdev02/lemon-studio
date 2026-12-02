@@ -442,9 +442,13 @@ fn source(src: u16, key: u8, vel: f64, c: &Controls) -> f64 {
 /// velocity law), the pitch wheel default (the host's bend), and in classic mode the velocity → cutoff default
 /// (which that player does not apply).
 fn handled(m: &Modulator, mode: Mode) -> bool {
-    (m.src == 0x0502 && m.dest == g::ATTENUATION as u16 && m.amt_src == 0 && m.transform == 0)
+    (velocity_attenuation(m) && m.amount == 960)
         || (m.src == 0x020E && m.dest == g::FINE_TUNE as u16 && m.amt_src == 0x0010)
         || (!mode.velocity_filters() && m.src == 0x0102 && m.dest == g::FILTER_FC as u16 && m.amt_src == 0)
+}
+
+fn velocity_attenuation(m: &Modulator) -> bool {
+    m.src == 0x0502 && m.dest == g::ATTENUATION as u16 && m.amt_src == 0 && m.transform == 0
 }
 
 /// The generator offsets of a voice's modulators.
@@ -581,7 +585,14 @@ impl Voice {
         let fc = gv(g::FILTER_FC);
         let q = gv(g::FILTER_Q);
         let att = mode.attenuation_gain(gv(g::ATTENUATION) as f32) as f64;
-        let gain = f64::from(mode.gain()) * f64::from(mode.velocity_gain(velb)) * att;
+        // The measured velocity law substitutes for the standard modulator. A zone which replaces that
+        // modulator, including with zero for a sampled velocity layer, supplies its own attenuation.
+        let velocity_gain = if spec.mods.iter().any(|m| velocity_attenuation(m) && m.amount != 960) {
+            1.0
+        } else {
+            mode.velocity_gain(velb)
+        };
+        let gain = f64::from(mode.gain()) * f64::from(velocity_gain) * att;
         let (pl, pr) = mode.pan_gains(gv(g::PAN) as f32);
         let mut v = Voice {
             key,

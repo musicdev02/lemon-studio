@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
-//! The SoundFont produced by Create instrument. One preset with non-overlapping, rooted key zones.
+//! The SoundFont produced by Create instrument. One preset with rooted key and velocity zones.
 
 use lemon_soundfont::sf2::g;
 
@@ -10,6 +10,7 @@ pub(super) struct Zone {
     pub low: u8,
     pub high: u8,
     pub root: u8,
+    pub velocity: [u8; 2],
     pub left: Vec<f32>,
     pub right: Vec<f32>,
 }
@@ -33,12 +34,25 @@ pub(super) fn encode(name: &str, rate: u32, zones: &[Zone]) -> Vec<u8> {
     let mut headers = Vec::new();
     let mut bags = Vec::new();
     let mut generators = Vec::new();
+    let mut modulators = Vec::new();
+    let layered = zones.iter().any(|zone| zone.velocity != [0, 127]);
+    if layered {
+        // Globally replace the standard velocity-dependent attenuation and filter modulators.
+        // The source's captured layers already contain these changes in level and timbre.
+        word(&mut bags, 0, 0);
+        for (source, target) in [(0x0502, g::ATTENUATION), (0x0102, g::FILTER_FC)] {
+            word(&mut modulators, source, target as u16);
+            modulators.extend([0; 6]);
+        }
+    }
+    let mod_count = (modulators.len() / 10) as u16;
+    modulators.extend([0; 10]);
     let mut offset = 0;
     for (n, zone) in zones.iter().enumerate() {
         for (side, samples) in [&zone.left, &zone.right].into_iter().enumerate() {
             let index = (n * 2 + side) as u16;
             let end = offset + samples.len() as u32;
-            headers.extend(label(&format!("Key {} {}", zone.root, if side == 0 { "L" } else { "R" })));
+            headers.extend(label(&format!("K{} V{} {}", zone.root, zone.velocity[0], if side == 0 { "L" } else { "R" })));
             for value in [offset, end, offset, end, rate] {
                 headers.extend(value.to_le_bytes());
             }
@@ -52,14 +66,18 @@ pub(super) fn encode(name: &str, rate: u32, zones: &[Zone]) -> Vec<u8> {
             sample_data.extend([0; 92]);
             offset = end + 46;
 
-            word(&mut bags, (generators.len() / 4) as u16, 0);
+            word(&mut bags, (generators.len() / 4) as u16, mod_count);
             let range = u16::from_le_bytes([zone.low, zone.high]);
             word(&mut generators, g::KEY_RANGE as u16, range);
+            if layered {
+                word(&mut generators, g::VEL_RANGE as u16, u16::from_le_bytes(zone.velocity));
+            }
             word(&mut generators, g::PAN as u16, if side == 0 { -500i16 as u16 } else { 500 });
             word(&mut generators, g::SAMPLE_ID as u16, index);
         }
     }
-    word(&mut bags, (generators.len() / 4) as u16, 0);
+    let terminal_bag = (bags.len() / 4) as u16;
+    word(&mut bags, (generators.len() / 4) as u16, mod_count);
     word(&mut generators, 0, 0);
     headers.extend(label("EOS"));
     headers.extend([0; 26]);
@@ -69,7 +87,7 @@ pub(super) fn encode(name: &str, rate: u32, zones: &[Zone]) -> Vec<u8> {
     let mut instrument = label(name).to_vec();
     instrument.extend(0u16.to_le_bytes());
     instrument.extend(label("EOI"));
-    instrument.extend((zones.len() as u16 * 2).to_le_bytes());
+    instrument.extend(terminal_bag.to_le_bytes());
     let mut preset = Vec::new();
     for (name, bag) in [(name, 0u16), ("EOP", 1)] {
         preset.extend(label(name));
@@ -84,7 +102,7 @@ pub(super) fn encode(name: &str, rate: u32, zones: &[Zone]) -> Vec<u8> {
     let mut tables = b"pdta".to_vec();
     for (tag, data) in [
         (b"phdr", preset.as_slice()), (b"pbag", &[0, 0, 0, 0, 1, 0, 0, 0]), (b"pmod", &[0; 10]),
-        (b"pgen", &preset_generators), (b"inst", &instrument), (b"ibag", &bags), (b"imod", &[0; 10]),
+        (b"pgen", &preset_generators), (b"inst", &instrument), (b"ibag", &bags), (b"imod", &modulators),
         (b"igen", &generators), (b"shdr", &headers),
     ] {
         chunk(&mut tables, tag, data);
