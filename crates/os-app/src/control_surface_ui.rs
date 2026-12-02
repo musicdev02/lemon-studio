@@ -75,6 +75,7 @@ pub fn open(s: &mut State, slot: u8) -> bool {
         s.control_surface.placed = true;
     }
     if s.control_surface.owner != owner {
+        s.session.transport.surface_press().release();
         s.control_surface.focus = surface.controls().first().map_or(0, |c| usize::from(c.id));
     }
     s.control_surface.owner = owner;
@@ -88,6 +89,14 @@ fn current(s: &State, owner: u32) -> bool {
 
 pub fn focused_row(s: &State, surface: &Surface) -> Option<usize> {
     surface.row(s.control_surface.focus).or_else(|| (!surface.controls().is_empty()).then_some(0))
+}
+
+pub(crate) fn release_missing_press(s: &State) -> bool {
+    let press = s.session.transport.surface_press();
+    let Some((owner, output)) = press.current() else { return false };
+    let valid = current(s, owner) && read(s, owner).and_then(|surface| surface.get(usize::from(output)).map(|c| c.kind))
+        == Some(ControlKind::Momentary);
+    !valid && press.release()
 }
 
 fn menu(s: &mut State, owner: u32, output: usize, (x, y): (f32, f32)) {
@@ -112,8 +121,10 @@ fn menu(s: &mut State, owner: u32, output: usize, (x, y): (f32, f32)) {
     up.enabled = row > 0;
     let mut down = PItem::new("Move down", layout(SurfaceLayout::Move { output, earlier: false }));
     down.enabled = row + 1 < surface.controls().len();
+    let mut value = PItem::new("Set value...", edit(Field::Level));
+    value.enabled = control.kind != ControlKind::Momentary;
     let items = vec![
-        PItem::new("Set value...", edit(Field::Level)),
+        value,
         PItem::new("Rename...", edit(Field::Name)).key("F2"),
         PItem::sub("Control type", types),
         PItem::sep(),
@@ -186,6 +197,7 @@ impl App {
                     ControlKind::Switch => {
                         self.state.message = set_level(&mut self.state, owner, control, 10_000 - control.level, None).err();
                     }
+                    ControlKind::Momentary => self.state.session.transport.surface_press().press(owner, control.id),
                 }
             }
         }
@@ -220,6 +232,9 @@ impl App {
     }
 
     pub fn finish_surface_drag(&mut self) {
+        if self.state.session.transport.surface_press().release() {
+            self.damage_win(Win::ControlSurface);
+        }
         if let Some(Drag::SurfaceLevel(owner, output) | Drag::SurfaceKnob { owner, output, .. }) = self.drag {
             self.drag = None;
             self.state.session.history.end_run_of(crate::history::Run::Surface(owner, output));
@@ -263,7 +278,7 @@ pub fn key(s: &mut State, key: &crate::keys::Key, shift: bool) -> bool {
             let field = if *key == Key::Named(NamedKey::F2) { Field::Name } else { Field::Level };
             edit(s, owner, output, field, (r.x, r.y));
         }
-        Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight) => {
+        Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight) if control.kind != ControlKind::Momentary => {
             let right = *key == Key::Named(NamedKey::ArrowRight);
             let level = if control.kind == ControlKind::Switch {
                 if right { 10_000 } else { 0 }
@@ -279,7 +294,9 @@ pub fn key(s: &mut State, key: &crate::keys::Key, shift: bool) -> bool {
 }
 
 pub fn edit(s: &mut State, owner: u32, output: usize, field: Field, at: (f32, f32)) {
-    if !current(s, owner) || read(s, owner).is_none_or(|surface| surface.get(output).is_none()) {
+    if !current(s, owner) || read(s, owner).is_none_or(|surface|
+        surface.get(output).is_none_or(|control| field == Field::Level && control.kind == ControlKind::Momentary)
+    ) {
         return;
     }
     crate::playlist::start_edit(s, EditTarget::SurfaceControl(owner, output, field), at);
@@ -289,7 +306,7 @@ pub fn edit(s: &mut State, owner: u32, output: usize, field: Field, at: (f32, f3
 }
 
 pub fn level_text(control: &Control) -> String {
-    if control.kind == ControlKind::Switch {
+    if matches!(control.kind, ControlKind::Switch | ControlKind::Momentary) {
         return String::from(if control.level == 0 { "Off" } else { "On" });
     }
     format!("{:.2}%", f32::from(control.level) / 100.0)
@@ -312,6 +329,9 @@ pub fn accept(s: &mut State, owner: u32, output: usize, field: Field, text: &str
     let text = text.trim();
     let surface = read(s, owner).ok_or("the Control Surface slot is gone")?;
     let control = surface.get(output).ok_or("no such surface control")?;
+    if control.kind == ControlKind::Momentary {
+        return Err("Hold the momentary switch to turn it on".into());
+    }
     let level = if control.kind == ControlKind::Switch {
         if text.eq_ignore_ascii_case("on") { 10_000 } else if text.eq_ignore_ascii_case("off") { 0 }
         else { return Err("Enter On or Off".into()); }
@@ -651,6 +671,103 @@ mod tests {
         assert_eq!((surface.get(0).unwrap().kind, surface.get(0).unwrap().level), (ControlKind::Knob, 7500));
         assert_eq!((surface.get(1).unwrap().kind, surface.get(1).unwrap().level), (ControlKind::Switch, 10_000));
         assert_eq!(engine(&reopened).tempo(), 522.0);
+    }
+
+    #[test]
+    fn momentary_press_releases_on_mouse_up_focus_close_stop_and_undo() {
+        let mut app = App::new(None);
+        app.state.session.project = crate::locked::Locked::new(test_project());
+        app.state.selected_mixer = 2;
+        assert_eq!(add(&mut app.state), None);
+        let owner = app.state.control_surface.owner;
+        app.act(Action::ControlSurface(Act::Menu(owner, 0)));
+        let menu = app.state.playlist.popup.as_ref().unwrap().items.iter()
+            .position(|item| item.label == "Control type").unwrap();
+        app.act(Action::PlPopup(menu));
+        let popup = app.state.playlist.popup.as_ref().unwrap();
+        let item = popup.items[popup.sub.unwrap()].children.iter()
+            .position(|item| item.label == "Momentary switch").unwrap();
+        app.act(Action::PlPopupSub(item));
+        let choices = crate::automation_ui::controller_items(&app.state, TEMPO);
+        let command = choices[0].children.iter().find(|item| item.label.ends_with("Lemon Control Surface / Control 1")).unwrap().cmd.clone();
+        crate::playlist::run(&mut app, command);
+        let make_engine = |app: &App| {
+            let mut e = os_engine::Engine::new(
+                &app.state.session.project, &mut os_engine::SampleLibrary::new(None), 44100, os_engine::PlayMode::Song,
+            );
+            e.set_looping(true);
+            e
+        };
+        let press = app.state.session.transport.surface_press().clone();
+        let mut engine = make_engine(&app);
+        engine.set_surface_press(press.clone());
+        engine.next_tick().unwrap();
+        assert_eq!(engine.tempo(), 10.0);
+        let baseline = read(&app.state, owner).unwrap().state();
+        let done = app.state.session.history.done();
+
+        let mut canvas = os_ui::Canvas::new(1920, 1080, 1.0).unwrap();
+        let push = |app: &mut App, canvas: &mut os_ui::Canvas, engine: &mut os_engine::Engine| {
+            app.paint(canvas, None);
+            let control = crate::views::control_surface::slider(&app.state, 0);
+            app.mouse_move(control.cx(), control.cy());
+            app.mouse_down();
+            assert_eq!(press.current(), Some((owner, 0)));
+            engine.next_tick().unwrap();
+            assert_eq!(engine.tempo(), 522.0);
+            assert_eq!(read(&app.state, owner).unwrap().state(), baseline);
+            assert_eq!(app.state.session.history.done(), done);
+        };
+        let released = |engine: &mut os_engine::Engine| {
+            assert_eq!(press.current(), None);
+            engine.next_tick().unwrap();
+            assert_eq!(engine.tempo(), 10.0);
+        };
+
+        push(&mut app, &mut canvas, &mut engine);
+        app.mouse_move(-15.0, -20.0);
+        assert_eq!(press.current(), Some((owner, 0)), "leaving the button while held keeps it on");
+        app.mouse_up_from(None);
+        released(&mut engine);
+
+        push(&mut app, &mut canvas, &mut engine);
+        app.main_focused(false);
+        released(&mut engine);
+        app.main_focused(true);
+
+        push(&mut app, &mut canvas, &mut engine);
+        app.act(Action::CloseWin(Win::ControlSurface));
+        released(&mut engine);
+        assert!(!app.state.shown(Win::ControlSurface));
+        app.act(Action::Mix(MHit::SlotName(0)));
+
+        push(&mut app, &mut canvas, &mut engine);
+        engine.pause();
+        assert!((0..32).any(|_| engine.next_tick().unwrap().3), "the engine is rendering held ticks");
+        app.act(Action::Stop);
+        released(&mut engine);
+        engine.resume();
+
+        push(&mut app, &mut canvas, &mut engine);
+        let path = std::env::temp_dir().join(format!("lemon-control-surface-momentary-{}.lemon", std::process::id()));
+        app.save_to(path.clone());
+        let mut reopened = App::new(None);
+        let opened = crate::project_io::open_headless(&mut reopened.state.session, &path);
+        std::fs::remove_file(path).unwrap();
+        opened.unwrap();
+        assert_eq!(reopened.state.session.transport.surface_press().current(), None);
+        let restored = read(&reopened.state, owner).unwrap();
+        assert_eq!(restored.state(), baseline);
+        assert_eq!(restored.get(0).unwrap().kind, ControlKind::Momentary);
+        let mut render = make_engine(&app);
+        render.set_surface_press(press.clone());
+        render.render_ticks(1, &mut Vec::new());
+        assert_eq!(render.tempo(), 10.0, "a render never reads the held pointer");
+        assert_eq!(engine.tempo(), 522.0, "saving leaves the running press alone");
+
+        crate::history_ui::undo(&mut app.state).unwrap();
+        released(&mut engine);
+        assert_eq!(app.state.session.history.done(), done - 1);
     }
 
 }

@@ -1383,6 +1383,7 @@ pub struct Engine {
     auto_from: u64,
     /// Controller links from slots to targets (spec: plugins/lemon-peak-controller.md "Links").
     ctl_links: Vec<controllers::CtlLink>,
+    surface_press: Option<crate::effects::control_surface::SurfacePress>,
     /// The project's initial values the engine can set (song mode), as automation values: a song that loops sets them
     /// again at its start (spec: ui/settings-choices.md "Advanced: Initialize controls automatically").
     init: Vec<(os_model::target::Target, i64)>,
@@ -1862,6 +1863,7 @@ impl Engine {
             auto_last: Vec::new(),
             auto_from: 0,
             ctl_links: controllers::links(project),
+            surface_press: None,
             init,
             rate,
             channels,
@@ -3764,7 +3766,7 @@ impl Engine {
         self.run_controls(len);
         self.run_automation(len);
         self.run_param_automation(len);
-        self.run_controllers(len);
+        self.run_controllers(len, false);
         for b in &mut self.bus {
             b.clear();
             b.resize(len * 2, 0.0);
@@ -3896,6 +3898,7 @@ impl Engine {
         let len = (at(done + 1) - at(done)).max(1) as usize;
         let mut song = self.transport_at(self.frame);
         song.playing = false;
+        self.run_controllers(len, true);
         for b in &mut self.bus {
             b.clear();
             b.resize(len * 2, 0.0);
@@ -3937,6 +3940,7 @@ impl Engine {
         let len = (self.clock.samples_per_tick().round() as usize).max(1);
         let mut song = self.transport_at(self.frame);
         song.playing = false;
+        self.run_controllers(len, true);
         // Each held tick waits for its busy plugins anew, as a playing one does: a wait used up on an earlier tick
         // would leave every later moment the UI holds an effect a missed tick (heard as dropouts while tails ring).
         self.busy_until = None;

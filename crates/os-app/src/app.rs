@@ -1400,6 +1400,9 @@ impl State {
         if w == Win::PianoRoll {
             crate::piano_dlg::cancel_note_tool(self);
         }
+        if w == Win::ControlSurface {
+            self.session.transport.surface_press().release();
+        }
         self.z.retain(|&o| o != w);
     }
 
@@ -2186,6 +2189,7 @@ impl App {
     /// them (spec: ui/dialogs.md §1f), and `next` follows once they are saved or not wanted; otherwise right away.
     pub fn ask_discard(&mut self, doing: &str, next: crate::dialog::Next) {
         use crate::dialog::{spans, Answer, Kind, Msg, Next, Then};
+        self.finish_surface_drag();
         if matches!(next, Next::Close | Next::Quit) && self.recording_unfinished() {
             // An AppKit Quit needs an answer even if a window close already waited for the same recordings.
             if self.exit_after_recording.is_none() || next == Next::Quit {
@@ -8490,6 +8494,7 @@ impl App {
 
     /// TOOLS > Stop sound (Ctrl+H): stops playback and every voice, and the effects' tails.
     fn stop_sound(&mut self) {
+        self.finish_surface_drag();
         self.state.session.transport.silence();
         self.state.message = Some("Sound stopped".into());
     }
@@ -9149,6 +9154,7 @@ impl App {
                 }
             }
             Action::Stop => {
+                self.finish_surface_drag();
                 self.perf_transport();
                 self.state.session.transport.stop();
                 self.record_stopped();

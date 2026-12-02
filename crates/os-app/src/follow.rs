@@ -69,7 +69,7 @@ pub fn after(s: &mut State, b: Before) -> bool {
             v.put(s);
         }
     }
-    repaint
+    crate::control_surface_ui::release_missing_press(s) || repaint
 }
 
 fn view(s: &mut State, v: crate::session::View) {

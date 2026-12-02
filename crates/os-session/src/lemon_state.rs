@@ -54,11 +54,12 @@ const CLIP_CHANNEL: u8 = 1;
 const CONTROL_SURFACE: &str = "Control Surface";
 const CONTROL_SURFACE_LAYOUT: &str = "Control Surface layout";
 const CONTROL_SURFACE_TYPES: &str = "Control Surface control types";
+const CONTROL_SURFACE_MOMENTARY: &str = "Momentary Control Surface outputs";
 const CONTAINER_AUDIO_ROUTING: &str = "Container audio routing";
 const CONTAINER_NOTE_INPUTS: &str = "Container note inputs";
 const PROJECT_MIDI: &str = "Project MIDI links";
 pub const FEATURES: &[&str] = &[
-    CONTROL_SURFACE, CONTROL_SURFACE_LAYOUT, CONTROL_SURFACE_TYPES,
+    CONTROL_SURFACE, CONTROL_SURFACE_LAYOUT, CONTROL_SURFACE_TYPES, CONTROL_SURFACE_MOMENTARY,
     CONTAINER_AUDIO_ROUTING, CONTAINER_NOTE_INPUTS, PROJECT_MIDI,
 ];
 
@@ -76,6 +77,11 @@ fn used(s: &crate::session::Session) -> Vec<&'static str> {
     }
     if surfaces().any(|s| control_surface::has_typed_controls(&s.state)) {
         features.push(CONTROL_SURFACE_TYPES);
+    }
+    if surfaces().any(|s| control_surface::Surface::from_state(&s.state).is_some_and(|surface|
+        surface.controls().iter().any(|c| c.kind == control_surface::ControlKind::Momentary)
+    )) {
+        features.push(CONTROL_SURFACE_MOMENTARY);
     }
     let p = &s.project;
     let slots = p.mixer.iter().flat_map(|track| track.slots.iter().flatten())

@@ -14,6 +14,7 @@ use os_model::target::Target;
 
 use super::param_auto::{self, Dest, ParamEvent};
 use super::{Engine, Fx, MixTrack};
+use crate::effects::control_surface::{self, ControlKind, Surface, SurfacePress};
 use crate::formula::Formula;
 
 /// The smoothing's step per tick: two one-pole stages in a row (an approximation of the original's Smoothing at its
@@ -26,6 +27,7 @@ pub(super) struct CtlLink {
     track: usize,
     slot: usize,
     output: usize,
+    momentary_owner: Option<u32>,
     target: Target,
     formula: Option<Formula>,
     smooth: Option<Option<[f64; 2]>>,
@@ -41,6 +43,12 @@ pub(super) fn links(project: &os_model::Project) -> Vec<CtlLink> {
         .iter()
         .filter_map(|c| {
             let (track, slot) = c.source_slot()?;
+            let (track, slot, output) = (usize::from(track), usize::from(slot), usize::from(c.output()));
+            let momentary_owner = project.mixer.get(track).and_then(|m| m.slots.get(slot)).and_then(Option::as_ref)
+                .filter(|effect| effect.name == control_surface::NAME).and_then(|effect| {
+                    let surface = Surface::from_state(&effect.state)?;
+                    (surface.get(output)?.kind == ControlKind::Momentary).then_some(effect.id.0)
+                });
             let target = os_model::target::decode(c.target());
             if matches!(target, Target::Other(_)) {
                 return None;
@@ -48,9 +56,10 @@ pub(super) fn links(project: &os_model::Project) -> Vec<CtlLink> {
             // An unreadable formula hands the value on as it is.
             let formula = c.formula.as_deref().and_then(Formula::parse).filter(|f| !f.is_identity());
             Some(CtlLink {
-                track: usize::from(track),
-                slot: usize::from(slot),
-                output: usize::from(c.output()),
+                track,
+                slot,
+                output,
+                momentary_owner,
                 target,
                 formula,
                 smooth: c.smoothing().then_some(None),
@@ -87,21 +96,45 @@ impl CtlLink {
 }
 
 impl Engine {
+    /// Share a transient pointer input with this device engine. Preview and offline render use stored values only.
+    pub fn set_surface_press(&mut self, press: SurfacePress) {
+        self.surface_press = Some(press);
+    }
+
     /// Hands every link's value to its target for the tick starting now (after the automation clips' values, so a link
     /// wins over a clip on the same target). On playback's first tick volumes and pans are set in place.
-    pub(super) fn run_controllers(&mut self, len: usize) {
+    pub(super) fn run_controllers(&mut self, len: usize, momentary_only: bool) {
         if self.ctl_links.is_empty() {
             return;
         }
-        let len = if self.tick == self.auto_from { 0 } else { len.max(1) as u32 };
+        if momentary_only {
+            if self.surface_press.is_none() || !self.ctl_links.iter().any(|link| link.momentary_owner.is_some()) {
+                return;
+            }
+            // The position is held. Only new momentary changes belong in this block, never the last song tick's events.
+            self.params.events.clear();
+            self.params.ticks.clear();
+        }
+        let len = if self.tick == self.auto_from && !momentary_only { 0 } else { len.max(1) as u32 };
+        let press = self.surface_press.as_ref().filter(|_| !self.exporting).and_then(SurfacePress::current);
         let mut links = std::mem::take(&mut self.ctl_links);
         for link in &mut links {
-            let Some(v) = read(&self.tracks, link.track, link.slot, link.output) else { continue };
+            let v = if let Some(owner) = link.momentary_owner {
+                f32::from(u8::from(press == Some((owner, link.output as u16))))
+            } else {
+                if momentary_only {
+                    continue;
+                }
+                let Some(value) = read(&self.tracks, link.track, link.slot, link.output) else { continue };
+                value
+            };
             let n = link.value(f64::from(v));
             if param_auto::is_param(link.target) {
                 // Per-tick plugins take it as a clip's value; the others as an event at the tick's start.
-                self.params.tick_value(link.target, n);
-                if link.last != Some(n) {
+                let queued = self.params.tick_value(link.target, n);
+                // A busy plugin invalidates its tick values. In that case retry the momentary edge for sample-offset
+                // plugins too, so a release that missed one block cannot leave an On value at the destination.
+                if link.last != Some(n) || (queued && link.momentary_owner.is_some()) {
                     link.last = Some(n);
                     let (dest, index) = match link.target {
                         Target::ChannelParam(c, k) => (Dest::Channel(usize::from(c)), k),
@@ -125,6 +158,7 @@ mod tests {
     use os_model::target::{mixer, slot_param, MIXER_VOLUME};
     use os_model::{ControllerLink, Id, MixerTrack, Project, SlotPlugin};
 
+    use super::{control_surface, ControlKind, Surface, SurfacePress};
     use crate::effects::peak_ctrl::{amount_factor, decay_per_tick, Settings};
     use crate::{Engine, HostedEffect, PlayMode, SampleLibrary};
 
@@ -222,6 +256,39 @@ mod tests {
         assert!(seen.iter().all(|s| s.1 == 0));
     }
 
+    #[test]
+    fn momentary_release_retries_when_a_paused_plugin_is_busy() {
+        let mut project = project(Settings::default(), vec![pc_link(0, slot_param(1, 1, 7))]);
+        let mut surface = Surface::default();
+        surface.set_kind(0, ControlKind::Momentary).unwrap();
+        let owner = 8;
+        project.mixer[1].slots[0] = Some(SlotPlugin { id: Id(owner), name: control_surface::NAME.into(), state: surface.state() });
+        project.mixer[1].slots[1] = Some(SlotPlugin { id: Id::NONE, name: "Something".into(), state: vec![] });
+        let mut engine = Engine::new(&project, &mut SampleLibrary::new(None), 44100, PlayMode::Song);
+        engine.set_looping(true);
+        let press = SurfacePress::default();
+        engine.set_surface_press(press.clone());
+        let target = Arc::new(Mutex::new(Stub::default()));
+        engine.set_effect(1, 1, target.clone());
+
+        press.press(owner, 0);
+        engine.next_tick().unwrap();
+        assert_eq!(target.lock().unwrap().seen.last().unwrap().2, 1.0);
+        engine.pause();
+        assert!((0..32).any(|_| engine.next_tick().unwrap().3));
+        let mut busy = target.lock().unwrap();
+        busy.seen.clear();
+        press.release();
+        engine.next_tick().unwrap();
+        drop(busy);
+
+        engine.next_tick().unwrap();
+        engine.next_tick().unwrap();
+        let seen = &target.lock().unwrap().seen;
+        assert_eq!(seen.len(), 1);
+        assert_eq!((seen[0].1, seen[0].2), (0, 0.0));
+    }
+
     /// The engine's own Fruity Peak Controller: the input's peak acts on the target one tick later and falls by the
     /// decay per tick once the input is quiet.
     #[test]
@@ -235,7 +302,7 @@ mod tests {
                 let mut b = vec![if k == 0 { 0.5 } else { 0.0 }; 2 * 212];
                 fx.process(&mut b);
             }
-            e.run_controllers(212);
+            e.run_controllers(212, false);
             vols.push(vol(&e, 2));
         }
         let want = |ticks: f64| (16000.0 * (0.5 - decay_per_tick(66) * ticks).max(0.0) * amount_factor(179)).round() as i32;

@@ -562,7 +562,7 @@ pub enum Command {
         #[serde(default)]
         source: Option<crate::edit::automation::ControllerSource>,
     },
-    /// Edit a Control Surface output by its mixer-slot owner and stable output ID. Kind is fader, knob, or switch.
+    /// Edit a Control Surface output by its mixer-slot owner and stable output ID. Kind is fader, knob, switch, or momentary.
     SetSurfaceControl {
         owner: u32,
         output: usize,

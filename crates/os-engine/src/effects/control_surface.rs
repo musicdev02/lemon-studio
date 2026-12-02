@@ -4,6 +4,8 @@
 
 //! Lemon Control Surface publishes project-stored values and leaves the insert's audio untouched.
 
+use std::sync::{atomic::{AtomicU64, Ordering}, Arc};
+
 use super::Effect;
 
 pub const NAME: &str = "Lemon Control Surface";
@@ -22,16 +24,18 @@ pub enum ControlKind {
     Fader = 0,
     Knob = 1,
     Switch = 2,
+    Momentary = 3,
 }
 
 impl ControlKind {
-    pub const ALL: [Self; 3] = [Self::Fader, Self::Knob, Self::Switch];
+    pub const ALL: [Self; 4] = [Self::Fader, Self::Knob, Self::Switch, Self::Momentary];
 
     pub fn key(self) -> &'static str {
         match self {
             Self::Fader => "fader",
             Self::Knob => "knob",
             Self::Switch => "switch",
+            Self::Momentary => "momentary",
         }
     }
 
@@ -40,6 +44,7 @@ impl ControlKind {
             Self::Fader => "Fader",
             Self::Knob => "Knob",
             Self::Switch => "Latching switch",
+            Self::Momentary => "Momentary switch",
         }
     }
 
@@ -51,7 +56,27 @@ impl ControlKind {
         match self {
             Self::Switch => if level >= 5000 { 10_000 } else { 0 },
             Self::Fader | Self::Knob => level.min(10_000),
+            Self::Momentary => 0,
         }
+    }
+}
+
+/// The pointer's single held momentary output. Active playback engines share it across rebuilds.
+#[derive(Clone, Default)]
+pub struct SurfacePress(Arc<AtomicU64>);
+
+impl SurfacePress {
+    pub fn press(&self, owner: u32, output: u16) {
+        self.0.store((u64::from(owner) << 16) | u64::from(output), Ordering::Relaxed);
+    }
+
+    pub fn current(&self) -> Option<(u32, u16)> {
+        let key = self.0.load(Ordering::Relaxed);
+        (key != 0).then_some(((key >> 16) as u32, key as u16))
+    }
+
+    pub fn release(&self) -> bool {
+        self.0.swap(0, Ordering::Relaxed) != 0
     }
 }
 

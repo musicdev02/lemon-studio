@@ -528,6 +528,7 @@ fn swap_step(s: &mut crate::session::Session, i: usize) {
 
 /// `undo` in the session.
 pub fn undo_in(s: &mut crate::session::Session) -> Option<String> {
+    s.transport.surface_press().release();
     let h = &mut s.history;
     if h.done == 0 {
         return None;
@@ -551,6 +552,7 @@ pub fn undo_in(s: &mut crate::session::Session) -> Option<String> {
 
 /// `redo` in the session.
 pub fn redo_in(s: &mut crate::session::Session) -> Option<String> {
+    s.transport.surface_press().release();
     let h = &mut s.history;
     if h.done == h.steps.len() {
         return None;

@@ -107,6 +107,8 @@ pub struct Shared {
     state: AtomicU8,
     /// Counts play and stop requests (see the module docs).
     generation: AtomicU64,
+    /// Held pointer input for the currently active native Control Surface output.
+    surface_press: os_engine::effects::control_surface::SurfacePress,
     /// The running playback is the playlist (else one pattern).
     song: AtomicBool,
     /// The pattern the running pattern playback plays (`switch_pattern` changes it); meaningful while not `song`.
@@ -1087,7 +1089,13 @@ impl Transport {
         self.stop_with(false);
     }
 
+    /// The live pointer input for momentary Control Surface switches.
+    pub fn surface_press(&self) -> &os_engine::effects::control_surface::SurfacePress {
+        &self.shared.surface_press
+    }
+
     fn stop_with(&self, ring: bool) {
+        self.surface_press().release();
         self.forget_sent();
         self.shared.generation.fetch_add(1, Ordering::AcqRel);
         self.shared.marker_hold.store(0, Ordering::Relaxed);
@@ -2014,6 +2022,9 @@ impl Audio {
     fn build(&mut self, project: &Project, mode: PlayMode, kind: Kind, at: At, rate: u32, pairs: usize) -> Engine {
         let song = kind == Kind::Song;
         let mut e = engine(project, &mut self.library, rate, mode, &self.inst, kind != Kind::Preview);
+        if kind != Kind::Preview {
+            e.set_surface_press(self.shared.surface_press.clone());
+        }
         // The device's output pairs, and its inputs for the mixer tracks that hear them (a preview hears none; spec:
         // audio/track-io.md §2.2).
         let input = (kind != Kind::Preview).then(|| crate::device::input_reader((f64::from(rate) * MARGIN_MAX) as u64));
@@ -2135,7 +2146,7 @@ impl Audio {
     /// `rebuild`; `from`: the pattern the playback played until now, when it switches to the one its mode now names
     /// (`Engine::pattern_switched`, on the grid of `from`).
     fn rebuild_from(&mut self, from: Option<u16>) {
-        let Audio { role, parked, main, library, inst, live_project, .. } = self;
+        let Audio { role, parked, main, library, inst, live_project, shared, .. } = self;
         let Some(s) = main.as_ref() else { return };
         let spec = match role {
             Role::Song(p) | Role::Ringing(p, _) => Some((&p.project, p.mode, false)),
@@ -2149,6 +2160,7 @@ impl Audio {
         };
         if let Some((project, mode, live)) = spec {
             let mut e = engine(project, library, s.rate, mode, inst, true);
+            e.set_surface_press(shared.surface_press.clone());
             if live {
                 e.clear_schedule();
             }
@@ -2164,6 +2176,7 @@ impl Audio {
         }
         if let Some((old, p)) = parked.as_mut() {
             let mut e = engine(&p.project, library, s.rate, p.mode, inst, true);
+            e.set_surface_press(shared.surface_press.clone());
             e.continue_from(old);
             switched(&mut e, &p.project);
             *old = e;
@@ -4922,4 +4935,43 @@ mod tests {
         }
         assert_eq!(audio.live_project.as_ref().unwrap().channels[0].volume, 0.75);
     }
+
+    #[test]
+    fn momentary_surface_hold_is_shared_across_device_engine_rebuilds() {
+        use os_engine::effects::control_surface::{self, ControlKind, Surface};
+        use os_model::{ControllerLink, Id, SlotPlugin, target::TEMPO};
+
+        let _sim = Sim::new();
+        let mut project = crate::projects::test_project();
+        let mut surface = Surface::default();
+        surface.set_kind(0, ControlKind::Momentary).unwrap();
+        let owner = 32;
+        project.mixer[1].slots[0] = Some(SlotPlugin { id: Id(owner), name: control_surface::NAME.into(), state: surface.state() });
+        project.controller_links.push(ControllerLink::new(0x7000 + 64, 0, TEMPO));
+
+        let transport = Transport::new(None);
+        transport.play(&project, PlayMode::Pattern(1), 0.0);
+        let expect_tempo = |bpm| {
+            wait_for(|| transport.tempo() == Some(bpm));
+            assert_eq!(transport.tempo(), Some(bpm));
+        };
+        expect_tempo(10.0);
+        transport.surface_press().press(owner, 0);
+        expect_tempo(522.0);
+
+        project.controller_links[0].formula = Some("Input*0.5".into());
+        transport.update(&project);
+        expect_tempo(266.0);
+
+        transport.surface_press().release();
+        expect_tempo(10.0);
+        transport.surface_press().press(owner, 0);
+        expect_tempo(266.0);
+        transport.stop();
+        assert_eq!(transport.surface_press().current(), None);
+        transport.play(&project, PlayMode::Pattern(1), 0.0);
+        expect_tempo(10.0);
+        transport.stop();
+    }
+
 }

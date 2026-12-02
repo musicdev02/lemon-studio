@@ -109,19 +109,20 @@ impl ParamAuto {
     }
 
     /// The value `n` (`Round(level * 2^30)`) an automation clip hands on to plugin parameter `target` for the tick
-    /// starting now, kept for per-tick plugins when it changed.
-    pub fn tick_value(&mut self, target: Target, n: i64) {
+    /// starting now. Returns whether the value was queued for per-tick plugins.
+    pub fn tick_value(&mut self, target: Target, n: i64) -> bool {
         let (dest, index) = match target {
             Target::ChannelParam(c, k) => (Dest::Channel(usize::from(c)), k),
             Target::SlotParam(t, s, k) => (Dest::Slot(usize::from(t), usize::from(s)), k),
-            _ => return,
+            _ => return false,
         };
         match self.last_tick.iter_mut().find(|(t, _)| *t == target) {
-            Some((_, last)) if *last == n => return,
+            Some((_, last)) if *last == n => return false,
             Some((_, last)) => *last = n,
             None => self.last_tick.push((target, n)),
         }
         self.ticks.push(ParamEvent { dest, offset: 0, index: u32::from(index), value: n as f64 / 1_073_741_824.0 });
+        true
     }
 
     /// Channel `c`'s per-tick values for this tick.

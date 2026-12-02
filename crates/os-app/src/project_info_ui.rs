@@ -1,5 +1,6 @@
 // Copyright (C) 2026 ItsAlphaNeon
 // Copyright (C) 2026 thacer13
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -176,6 +177,9 @@ impl App {
     /// front (`WorkClock`).
     pub fn main_focused(&mut self, on: bool) {
         self.state.credits.clock.focus(on, crate::anim::now());
+        if !on {
+            self.finish_surface_drag();
+        }
     }
 
     /// Periodic (`App::tick`): the Info page shows the time spent by the minute; it repaints when that changes.
