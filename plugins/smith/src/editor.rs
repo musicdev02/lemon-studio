@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -779,8 +780,11 @@ impl Logic {
             tone.add(MenuItem::item(l).mark(Mark::Radio(self.st.quality == v as i32)), Cmd::Set(Field::Quality, v as i32));
         }
         tone.sep(Cmd::None);
-        off(&mut tone, "Key");
-        off(&mut tone, "Velocity");
+        for (heading, field) in [("Key", Field::KeyPitch), ("Velocity", Field::VelocityVolume)] {
+            tone.head(heading, Cmd::None);
+            let checked = ctl::get(&self.st, field) != 0;
+            tone.add(MenuItem::item(&ctl::name(field)).mark(Mark::Check(checked)), Cmd::Toggle(field));
+        }
         m.submenu("Tone", tone, Cmd::None);
         m.sep(Cmd::None);
         check(&mut m, Flag::LinkRelease, "Link timbre release to volume decay");

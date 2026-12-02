@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -599,12 +600,18 @@ fn table_len(top: usize, quality: i32) -> usize {
     (((top as f64 * over) as usize).max(4096).next_power_of_two()).min(1 << 18)
 }
 
+/// A fixed pitch uses C5 as its root. Pitch expression still offsets the note from that root.
+fn tracked_pitch(pitch: f32, key: i32, tracked: bool) -> f64 {
+    f64::from(pitch) - if tracked { 0.0 } else { 100.0 * f64::from(key - 60) }
+}
+
 /// A playing note.
 struct Note {
     id: u64,
     key: i32,
     patch: Arc<Patch>,
     levels: Levels,
+    velocity_gain: f64,
     released: bool,
     /// The release's rates are in use.
     timbre_released: bool,
@@ -684,7 +691,7 @@ impl Note {
 
         let r = st.ints[RICH].clamp(6, 16);
         let lines_n = (1usize << (r - 1)) - 1;
-        let cents = f64::from(n.levels.pitch) + 100.0 * f64::from(st.ints[COARSE]) + f64::from(st.ints[FINE]);
+        let cents = tracked_pitch(n.levels.pitch, key, st.key_pitch != 0) + 100.0 * f64::from(st.ints[COARSE]) + f64::from(st.ints[FINE]);
         let f_key = F60 * (cents / 1200.0).exp2();
         let f0 = f_key * f64::from(6 - r).exp2();
 
@@ -837,7 +844,7 @@ impl Note {
 
         // The live articulators.
         let mut arts: Vec<ArtRun> = (0..=A_U_PITCH).map(|i| ArtRun::new(ctx, &patch, i, kmap, vel)).collect();
-        if st.porta && st.arts[A_PITCH].env.enabled && st.arts[A_PITCH].env.decay >= 0 {
+        if st.key_pitch != 0 && st.porta && st.arts[A_PITCH].env.enabled && st.arts[A_PITCH].env.decay >= 0 {
             if let Some(prev) = previous {
                 let mut d = f64::from(prev) - f64::from(n.levels.pitch);
                 match st.porta_limit {
@@ -891,6 +898,7 @@ impl Note {
             id,
             key,
             levels: n.levels,
+            velocity_gain: vel.clamp(0.0, 1.0) / (100.0 / 128.0),
             released: false,
             timbre_released: false,
             finished: false,
@@ -1176,7 +1184,8 @@ impl Note {
         // Pitch. The key and velocity maps move it four times as far as the X and Y maps, the envelope and the LFO.
         let fixed = f64::from(self.arts[A_PITCH].fixed);
         let moving = f64::from(values[A_PITCH]) - fixed;
-        let cents = f64::from(self.levels.pitch) + 100.0 * f64::from(live.ints[COARSE]) + f64::from(live.ints[FINE]) + fixed * 4800.0 + moving * 1200.0;
+        let pitch = tracked_pitch(self.levels.pitch, self.key, live.key_pitch != 0);
+        let cents = pitch + 100.0 * f64::from(live.ints[COARSE]) + f64::from(live.ints[FINE]) + fixed * 4800.0 + moving * 1200.0;
         let f0 = F60 * (cents / 1200.0).exp2() * f64::from(6 - self.r).exp2();
         self.f0 = f0;
         let len = self.plan.len as f64;
@@ -1195,7 +1204,8 @@ impl Note {
         }
         // The gain.
         let level = c3(f64::from(live.ints[LEVEL]) / 128.0);
-        let target = level * f64::from(self.levels.vol) * f64::from(values[A_VOLUME]).max(0.0);
+        let velocity = if live.vel_vol != 0 { self.velocity_gain } else { 1.0 };
+        let target = level * velocity * f64::from(self.levels.vol) * f64::from(values[A_VOLUME]).max(0.0);
         if self.first {
             self.gain = target;
             self.dgain = 0.0;
@@ -1934,6 +1944,24 @@ mod tests {
         st.ints[RICH] = 8;
         st.arts[A_VOLUME].env.enabled = false;
         st
+    }
+
+    #[test]
+    fn keyboard_pitch_and_velocity_volume_links_can_be_switched_off() {
+        let play = |key_pitch, vel_vol, key, velocity| {
+            let mut state = flat();
+            (state.key_pitch, state.vel_vol) = (key_pitch, vel_vol);
+            let mut synth = Smith::new(44100);
+            synth.set_patch(Patch::new(state));
+            synth.note_on(note(key, velocity));
+            let (left, _) = render(&mut synth, 8000);
+            (synth.notes[0].f0, rms(&left[2000..]))
+        };
+        let (c, normal) = play(1, 1, 60, 100.0 / 128.0);
+        assert!((play(1, 1, 72, 100.0 / 128.0).0 / c - 2.0).abs() < 1e-9);
+        assert!((play(0, 1, 72, 100.0 / 128.0).0 - c).abs() < 1e-9);
+        assert!((play(1, 1, 60, 50.0 / 128.0).1 / normal - 0.5).abs() < 1e-5);
+        assert!((play(1, 0, 60, 50.0 / 128.0).1 / normal - 1.0).abs() < 1e-5);
     }
 
     #[test]

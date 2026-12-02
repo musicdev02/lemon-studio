@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -48,6 +49,8 @@ pub enum Field {
     EqType(usize),
     Quality,
     PortaLimit,
+    KeyPitch,
+    VelocityVolume,
 }
 
 fn flag_ref(st: &mut State, f: Flag) -> &mut bool {
@@ -100,6 +103,8 @@ fn part_mut(st: &mut State, a: usize, p: usize) -> &mut Curve {
 pub fn get(st: &State, f: Field) -> i32 {
     match f {
         Field::Int(k) => st.ints[k],
+        Field::KeyPitch => i32::from(st.key_pitch != 0),
+        Field::VelocityVolume => i32::from(st.vel_vol != 0),
         Field::Flag(g) => i32::from(flag_of(st, g)),
         Field::Part(a, p, k) => {
             let c = part(st, a, p);
@@ -124,6 +129,8 @@ pub fn set(st: &mut State, f: Field, v: i32) {
     let v = v.clamp(lo, hi);
     match f {
         Field::Int(k) => st.ints[k] = v,
+        Field::KeyPitch => st.key_pitch = v as u8,
+        Field::VelocityVolume => st.vel_vol = v as u8,
         Field::Flag(g) => *flag_ref(st, g) = v != 0,
         Field::Part(a, p, k) => {
             let c = part_mut(st, a, p);
@@ -193,7 +200,7 @@ fn int_range(k: usize) -> (i32, i32) {
 pub fn range(f: Field) -> (i32, i32) {
     match f {
         Field::Int(k) => int_range(k),
-        Field::Flag(_) => (0, 1),
+        Field::Flag(_) | Field::KeyPitch | Field::VelocityVolume => (0, 1),
         Field::Part(_, 0, 1 | 2 | 4) => (0, 256),
         Field::Part(_, 0, 3) => (-128, 128),
         Field::Part(_, 1, 1) => (512, 65536),
@@ -245,6 +252,8 @@ pub const PORTA_LIMITS: [&str; 6] = ["None", "Octave wrap", "4 semitones", "3 se
 /// The name the hint shows.
 pub fn name(f: Field) -> String {
     match f {
+        Field::KeyPitch => "Link key to pitch".into(),
+        Field::VelocityVolume => "Link velocity to volume".into(),
         Field::Int(k) => match k {
             LEVEL => "Level",
             COARSE => "Coarse pitch",
@@ -387,7 +396,7 @@ pub fn text(f: Field, v: i32) -> String {
             FLAT => on_off(v),
             _ => v.to_string(),
         },
-        Field::Flag(_) | Field::Part(_, _, 0 | 5 | 6) => on_off(v),
+        Field::Flag(_) | Field::KeyPitch | Field::VelocityVolume | Field::Part(_, _, 0 | 5 | 6) => on_off(v),
         Field::Part(_, 1, 1) => pct(v - 512, (65536 - 512) as f32),
         Field::Part(_, 1, 4) => pct(v, 112.0),
         Field::Part(..) => pct(v, 128.0),
@@ -402,7 +411,7 @@ pub fn text(f: Field, v: i32) -> String {
 pub fn hint(st: &State, f: Field) -> String {
     let v = get(st, f);
     match f {
-        Field::Flag(_) | Field::Part(_, _, 0 | 5 | 6) | Field::Int(FLAT) => name(f),
+        Field::Flag(_) | Field::KeyPitch | Field::VelocityVolume | Field::Part(_, _, 0 | 5 | 6) | Field::Int(FLAT) => name(f),
         Field::Int(27) if st.delay_tempo => format!("{}: {}", name(f), citrus::ctl::time_text(v, true)),
         Field::Int(33) if st.reverb_tempo => format!("{}: {}", name(f), citrus::ctl::time_text(v, true)),
         _ => format!("{}: {}", name(f), text(f, v)),
