@@ -28015,6 +28015,88 @@ mod tests {
     }
 
     #[test]
+    fn linked_main_volume_clip_keeps_its_last_heard_value_when_seeking() {
+        use os_model::{target, AutoPoint, Clip, ClipSource};
+
+        let mut app = App::new(None);
+        app.state.session.project = crate::locked::Locked::new(test_project());
+        let dir = std::env::temp_dir().join(format!("lemon-volume-chase-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Constant.wav");
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&path).unwrap(), 48_000, &vec![0.25; 192_000]).unwrap();
+        crate::playlist::add_audio_clip(&mut app.state, path.to_str().unwrap(), 1, 0).unwrap();
+        let first = crate::playlist::automation_channel(&mut app.state, target::MAIN_VOLUME, "Long volume", vec![
+            AutoPoint::new(0.0, 0.60), AutoPoint::new(1.0, 0.60),
+        ]);
+        let second = crate::playlist::automation_channel(&mut app.state, target::MAIN_VOLUME, "Short volume", vec![
+            AutoPoint::new(0.0, 0.85), AutoPoint::new(1.0, 0.85),
+        ]);
+        let first = app.state.session.project.channels[first].index;
+        let second = app.state.session.project.channels[second].index;
+        app.state.session.project.get_mut().automation_mut(second).unwrap().targets.clear();
+        crate::playlist::arr_mut(&mut app.state.session).clips.extend([
+            Clip::new(0, 192, 1, ClipSource::Pattern(1)),
+            Clip::new(32, 80, 2, ClipSource::Channel(first)),
+            Clip::new(56, 32, 3, ClipSource::Channel(second)),
+        ]);
+        let (place, id) = ((target::MAIN_VOLUME >> 16) as u16, target::MAIN_VOLUME as u16);
+        crate::piano::set_control(&mut app.state.session, place, id, 83, 2000);
+        crate::piano::set_control(&mut app.state.session, place, id, 128, 12000);
+        let engine = |p: &os_model::Project| os_engine::Engine::new(p, &mut os_engine::SampleLibrary::default(), 48_000, os_engine::PlayMode::Song);
+        let uninterrupted = |p: &os_model::Project| {
+            let mut e = engine(p);
+            (0..160).map(|_| {
+                let (audio, _, frame, _, length) = e.next_tick().unwrap();
+                (frame, length, audio.to_vec())
+            }).collect::<Vec<_>>()
+        };
+        let before = uninterrupted(&app.state.session.project);
+
+        let mut canvas = Canvas::new(1920, 1080, 1.0).unwrap();
+        frame(&mut app, &mut canvas, None);
+        let knob = hit_rect(&app, &Action::Knob(crate::knobs::KnobId::MasterVol));
+        app.mouse_move(knob.cx(), knob.cy());
+        app.mouse_down_right();
+        app.mouse_up();
+        let menu = app.state.playlist.popup.as_ref().unwrap();
+        let parent = menu.items.iter().position(|p| p.label == "Link automation clips").unwrap();
+        let child = menu.items[parent].children.iter().position(|p| p.label == "Short volume").unwrap();
+        app.act(Action::PlPopup(parent));
+        app.act(Action::PlPopupSub(child));
+        let p = &app.state.session.project;
+        assert_eq!(p.automation(second).unwrap().targets, [target::MAIN_VOLUME]);
+        let linked = uninterrupted(p);
+        assert_ne!(linked[76], before[76], "the late-starting linked clip wins during the overlap");
+        assert_eq!(linked[112], before[112], "the first clip takes back control when the overlap ends");
+        assert!(linked[112].2.iter().any(|&v| v != 0.0), "there is audio at the tested boundary");
+
+        let check_seeks = |p: &os_model::Project| {
+            for tick in [94, 112, 120, 135] {
+                let mut sought = engine(p);
+                sought.seek_tick(tick);
+                let (_, _, frame, _, length) = sought.next_tick().unwrap();
+                assert_eq!((frame, length), (linked[tick as usize].0, linked[tick as usize].1));
+                // A seek into the WAV adds a short declick fade. Compare after it has finished.
+                let _ = sought.next_tick().unwrap();
+                let (audio, _, frame, _, length) = sought.next_tick().unwrap();
+                let (start, frames, expected) = &linked[tick as usize + 2];
+                assert_eq!((frame, length), (*start, *frames));
+                assert!(audio == expected, "audio differs after seeking to {tick} ({} vs {})", audio[0], expected[0]);
+            }
+        };
+        check_seeks(p);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Automation clip targets"));
+        assert_eq!(uninterrupted(&app.state.session.project), before);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some("Automation clip targets"));
+        let save = dir.join("Main Volume.lemon");
+        assert!(app.save_to_result(save.clone()));
+        app.open(save);
+        assert_eq!(uninterrupted(&app.state.session.project), linked);
+        check_seeks(&app.state.session.project);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn automation_link_edits_standalone_clip_targets() {
         use os_model::{target, Clip, ClipSource};
         use views::menus::{item_at, ADD_MENU};

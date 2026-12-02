@@ -2969,12 +2969,12 @@ impl Engine {
                 }
             }
         }
-        // The mixer matrix's points and clips share the same cached value. When a point changes it, the active
-        // clip can hand its value on again during that tick, through the last tick before the clip's end.
+        // Pattern events and clips for these targets share the same cached value. When an event changes it,
+        // the active clip can hand on its value again on that tick, through the last tick before the clip ends.
         let point_boundary = |(target, i): (Target, usize)| {
             let clip = &self.autos[i];
             match target {
-                Target::MixerVolume(_) | Target::MixerPan(_) | Target::MixerSeparation(_) => clip.end,
+                Target::MainVolume | Target::MixerVolume(_) | Target::MixerPan(_) | Target::MixerSeparation(_) => clip.end,
                 _ if self.is_surface_target(target) => clip.end,
                 _ => clip.start, // Keep the overlap behavior of other targets.
             }
