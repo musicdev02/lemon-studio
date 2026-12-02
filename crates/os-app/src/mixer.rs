@@ -185,6 +185,7 @@ pub enum MCmd {
     EditSurfaceControl(u32, usize, crate::control_surface_ui::Field),
     SetSurfaceKind(u32, usize, os_engine::effects::control_surface::ControlKind),
     EditSurfaceLayout(u32, crate::edit::automation::SurfaceLayout),
+    SurfacePreset(u32, crate::control_surface_ui::PresetAction),
     SlotDelete(u8),
     SlotMove(u8, i8),
     SlotRename(u8),
@@ -1480,7 +1481,20 @@ pub fn slot_menu(app: &App, slot: u8, x: f32, y: f32) -> Popup {
         items.insert(3, PItem::sub("Container", list));
     }
     let mut menu = Popup { x, y, items, sub: None, scroll: [0; 2] };
-    crate::presets_ui::fill_window_menu(app, crate::plugins::fx_key(s.selected_mixer, slot), &mut menu);
+    if let Some(owner) = crate::control_surface_ui::owner_at(s, slot) {
+        use crate::control_surface_ui::{preset_rows, PresetAction};
+        for item in &mut menu.items {
+            let command = |action| mx(MCmd::SurfacePreset(owner, action));
+            match &*item.label {
+                "Presets" if !item.head => *item = PItem::sub("Presets", preset_rows(owner)),
+                "Browse presets" => *item = PItem::new("Open preset...", command(PresetAction::Open)),
+                "Save preset as..." => *item = PItem::new("Save preset as...", command(PresetAction::Save)),
+                _ => {}
+            }
+        }
+    } else {
+        crate::presets_ui::fill_window_menu(app, crate::plugins::fx_key(s.selected_mixer, slot), &mut menu);
+    }
     menu
 }
 
@@ -1932,6 +1946,7 @@ fn run_now(app: &mut App, c: MCmd) -> Option<String> {
         MCmd::AddControlSurface => crate::control_surface_ui::add(s),
         MCmd::SetSurfaceKind(owner, output, kind) => crate::control_surface_ui::set_kind(s, owner, output, kind),
         MCmd::EditSurfaceLayout(owner, edit) => crate::control_surface_ui::layout(s, owner, edit),
+        MCmd::SurfacePreset(owner, action) => crate::control_surface_ui::run_preset(app, owner, action),
         MCmd::EditSurfaceControl(owner, output, field) => {
             crate::control_surface_ui::edit(s, owner, output, field, at);
             None

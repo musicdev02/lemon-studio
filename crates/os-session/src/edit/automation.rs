@@ -77,12 +77,13 @@ pub fn controller_output(p: &Project, source: ControllerSource) -> Option<Cow<'s
 }
 
 /// A Control Surface's display-order edits; each existing controller is addressed by its stable output ID.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum SurfaceLayout {
     Insert { after: Option<u16> },
     Move { output: u16, earlier: bool },
     Remove { output: u16 },
+    ApplyPreset { state: Vec<u8> },
 }
 
 pub fn surface_output_links(p: &Project, owner: u32, output: u16) -> usize {

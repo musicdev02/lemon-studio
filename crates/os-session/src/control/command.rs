@@ -1647,6 +1647,7 @@ impl Command {
                     SurfaceLayout::Insert { .. } => "Add surface control",
                     SurfaceLayout::Move { .. } => "Move surface control",
                     SurfaceLayout::Remove { .. } => "Remove surface control",
+                    SurfaceLayout::ApplyPreset { .. } => "Apply Control Surface preset",
                 }
             }
             Command::DeleteArrangement { .. } => "Delete arrangement",
@@ -3337,25 +3338,35 @@ impl Command {
                 let (track, slot) = surface_slot(&s.project, owner).ok_or("the Control Surface slot is gone")?;
                 let effect = s.project.mixer[track].slots[slot].as_ref().unwrap();
                 let mut surface = Surface::from_state(&effect.state).ok_or("unsupported Control Surface state")?;
-                let mut disconnected = 0;
-                let output = match edit {
-                    SurfaceLayout::Insert { after } => Some(surface.insert(after)?),
+                let (output, removed) = match edit {
+                    SurfaceLayout::Insert { after } => (Some(surface.insert(after)?), Vec::new()),
                     SurfaceLayout::Move { output, earlier } => {
                         surface.move_control(output, earlier)?;
-                        Some(output)
+                        (Some(output), Vec::new())
                     }
                     SurfaceLayout::Remove { output } => {
                         surface.remove(output)?;
-                        let place = (s.project.mixer[track].index, slot as u8);
-                        let links = &mut s.project.get_mut().controller_links;
-                        let before = links.len();
-                        links.retain(|link| link.source_slot() != Some(place) || link.output() != output);
-                        disconnected = before - links.len();
-                        None
+                        (None, vec![output])
+                    }
+                    SurfaceLayout::ApplyPreset { state } => {
+                        let preset = Surface::from_state(&state).ok_or("invalid Control Surface preset")?;
+                        (None, surface.apply_preset(&preset)?)
                     }
                 };
-                s.project.get_mut().mixer[track].slots[slot].as_mut().unwrap().state = surface.state();
-                s.touched.repaint = true;
+                let place = (s.project.mixer[track].index, slot as u8);
+                let state = surface.state();
+                let changed = state != effect.state;
+                let mut disconnected = 0;
+                if !removed.is_empty() {
+                    let links = &mut s.project.get_mut().controller_links;
+                    let before = links.len();
+                    links.retain(|link| link.source_slot() != Some(place) || !removed.contains(&link.output()));
+                    disconnected = before - links.len();
+                }
+                if changed {
+                    s.project.get_mut().mixer[track].slots[slot].as_mut().unwrap().state = state;
+                    s.touched.repaint = true;
+                }
                 Ok(serde_json::json!({"output": output, "disconnected": disconnected}))
             }
             Command::AddArrangement { name, copy } => {

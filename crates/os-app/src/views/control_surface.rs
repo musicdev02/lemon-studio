@@ -6,35 +6,60 @@ use os_engine::effects::control_surface::{self, ControlKind};
 use os_ui::kit::{self, inst};
 use os_ui::{Font, Rect};
 
-use crate::app::{Action, State, Ui, Win};
+use crate::app::{Action, Scroll, State, Ui, Win};
 use crate::control_surface_ui::{self, Act};
 use crate::icons::{self, Icon};
 
-const ROW_HEIGHT: f32 = 36.0;
+pub const ROW_HEIGHT: f32 = 36.0;
+const CHROME_HEIGHT: f32 = 75.0;
+const MAX_VISIBLE: usize = 8;
 
-pub fn size(count: usize) -> (f32, f32) {
-    (390.0, 75.0 + count.max(1) as f32 * ROW_HEIGHT)
+pub fn size(count: usize, available: f32) -> (f32, f32) {
+    let rows = (((available - CHROME_HEIGHT) / ROW_HEIGHT).floor().max(1.0) as usize).min(MAX_VISIBLE);
+    (390.0, CHROME_HEIGHT + count.clamp(1, rows) as f32 * ROW_HEIGHT)
+}
+
+fn window(s: &State, count: usize) -> Rect {
+    let (x, y) = s.control_surface.pos;
+    let work = s.work_rect();
+    let (w, h) = size(count, work.h);
+    Rect::new(x.min((work.right() - w).max(work.x)), y.min((work.bottom() - h).max(work.y)), w, h)
 }
 
 pub fn rect(s: &State) -> Rect {
-    let (x, y) = s.control_surface.pos;
     let count = control_surface_ui::read(s, s.control_surface.owner).map_or(0, |surface| surface.controls().len());
-    let (w, h) = size(count);
-    let work = s.work_rect();
-    Rect::new(x.min((work.right() - w).max(work.x)), y.min((work.bottom() - h).max(work.y)), w, h)
+    window(s, count)
 }
 
 pub fn bounds(s: &State) -> Rect {
     rect(s).outset(1.0)
 }
 
-fn row(window: Rect, output: usize) -> Rect {
-    Rect::new(window.x + 8.0, window.y + 35.0 + output as f32 * ROW_HEIGHT, window.w - 16.0, 34.0)
+fn viewport(window: Rect, count: usize) -> (Rect, f32) {
+    let h = window.h - CHROME_HEIGHT;
+    let max = (count as f32 * ROW_HEIGHT - h).max(0.0);
+    let margin = if max > 0.0 { 26.0 } else { 16.0 };
+    (Rect::new(window.x + 8.0, window.y + 35.0, window.w - margin, h), max)
+}
+
+fn row(view: Rect, scroll: f32, output: usize) -> Rect {
+    Rect::new(view.x, view.y + output as f32 * ROW_HEIGHT - scroll, view.w, 34.0)
+}
+
+fn track(row: Rect) -> Rect {
+    Rect::new(row.x + 131.0, row.cy() - 9.0, row.w - 218.0, 18.0)
 }
 
 pub fn slider(s: &State, output: usize) -> Rect {
-    let row = row(rect(s), output);
-    Rect::new(row.x + 131.0, row.cy() - 9.0, row.w - 218.0, 18.0)
+    let count = control_surface_ui::read(s, s.control_surface.owner).map_or(0, |surface| surface.controls().len());
+    let (view, max) = viewport(window(s, count), count);
+    track(row(view, s.control_surface.scroll.min(max), output))
+}
+
+pub fn reveal(s: &State, count: usize, output: usize) -> f32 {
+    let (view, max) = viewport(window(s, count), count);
+    let y = output as f32 * ROW_HEIGHT;
+    s.control_surface.scroll.clamp((y + ROW_HEIGHT - view.h).max(0.0), y).min(max)
 }
 
 pub fn paint(ui: &mut Ui, s: &State) {
@@ -60,9 +85,17 @@ pub fn paint(ui: &mut Ui, s: &State) {
     if surface.controls().is_empty() {
         ui.c.text(label, win.x + 15.0, win.y + 45.0, t.text_dim, "No controls");
     }
+    let count = surface.controls().len();
+    let (view, max) = viewport(win, count);
+    let scroll = s.control_surface.scroll.min(max);
+    ui.hit(view, Action::ControlSurface(Act::Rows), "");
+    ui.c.push_clip(view);
     for (index, control) in surface.controls().iter().enumerate() {
-        let row = row(win, index);
-        let track = slider(s, index);
+        let row = row(view, scroll, index);
+        if row.y >= view.bottom() || row.bottom() <= view.y {
+            continue;
+        }
+        let track = track(row);
         let output = usize::from(control.id);
         let selected = focus == Some(index) && s.in_front(Win::ControlSurface);
         if selected {
@@ -78,7 +111,7 @@ pub fn paint(ui: &mut Ui, s: &State) {
             ControlKind::Momentary => (Rect::new(track.cx() - 22.0, track.cy() - 14.0, 44.0, 28.0), "Hold for On"),
         };
         let hint = format!("{}. {gesture}. Right-click for control options.", control.name);
-        let hover = ui.hit(hit, act.clone(), hint);
+        let hover = ui.hit_in(view, hit, act.clone(), hint);
         let state = kit::State::new(hover, ui.down(hit, &act), false);
         let held = control.kind == ControlKind::Momentary && s.session.transport.surface_press().current() == Some((owner, control.id));
         let level = f32::from(control.level) / 10_000.0;
@@ -96,12 +129,17 @@ pub fn paint(ui: &mut Ui, s: &State) {
         }
         let value = Rect::new(track.right() + 15.0, row.y + 3.0, row.right() - track.right() - 20.0, row.h - 6.0);
         let menu = Action::ControlSurface(Act::Menu(owner, output));
-        let hover = ui.hit(value, menu.clone(), "Value and layout options");
+        let hover = ui.hit_in(view, value, menu.clone(), "Value and layout options");
         let state = kit::State::new(hover, ui.down(value, &menu), false);
         kit::button(ui.c, t, value, state);
         let text = if held { "On".into() } else { control_surface_ui::level_text(control) };
         let x = value.cx() - ui.c.text_width(label, &text) / 2.0;
         ui.c.text(label, x.round(), y, t.text, &text);
+    }
+    ui.c.pop_clip();
+    if max > 0.0 {
+        let bar = Rect::new(view.right() + 2.0, view.y, 12.0, view.h);
+        super::scrollbar(ui, bar, true, scroll, view.h, count as f32 * ROW_HEIGHT, Scroll::SurfaceRows);
     }
     let add = Rect::new(win.x + 14.0, win.bottom() - 34.0, 110.0, 24.0);
     let action = Action::ControlSurface(Act::Add(owner));
@@ -112,4 +150,11 @@ pub fn paint(ui: &mut Ui, s: &State) {
     let ink = if enabled { t.text } else { t.text_faint };
     let y = y_of(add, ui.c.line_height(label));
     ui.c.text(label, add.x + 10.0, y, ink, "Add control");
+
+    let presets = Rect::new(add.right() + 8.0, add.y, 88.0, add.h);
+    let action = Action::ControlSurface(Act::Presets(owner));
+    let hover = ui.hit(presets, action.clone(), "Open or save a Control Surface preset");
+    let down = ui.down(presets, &action);
+    kit::button(ui.c, t, presets, kit::State::new(hover, down, false));
+    ui.c.text(label, presets.x + 10.0, y, t.text, "Presets");
 }

@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
+use std::path::{Path, PathBuf};
+
 use os_engine::effects::control_surface::{self, Control, ControlKind, Surface};
 
 use crate::app::{App, Drag, State, Win};
@@ -21,13 +23,25 @@ pub enum Act {
     Level(u32, usize),
     Menu(u32, usize),
     Add(u32),
+    Presets(u32),
+    Rows,
 }
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PresetAction {
+    Open,
+    Save,
+    Load(PathBuf),
+}
+
+const PRESET_ID: &str = "lemon-control-surface";
 
 #[derive(Default)]
 pub struct Editor {
     pub owner: u32,
     pub pos: (f32, f32),
     pub focus: usize,
+    pub scroll: f32,
     placed: bool,
 }
 
@@ -70,13 +84,16 @@ pub fn open(s: &mut State, slot: u8) -> bool {
     };
     if !s.control_surface.placed {
         let work = s.work_rect();
-        let (w, h) = crate::views::control_surface::size(surface.controls().len());
+        let (w, h) = crate::views::control_surface::size(surface.controls().len(), work.h);
         s.control_surface.pos = ((work.cx() - w / 2.0).max(work.x).round(), (work.cy() - h / 2.0).max(work.y).round());
         s.control_surface.placed = true;
     }
     if s.control_surface.owner != owner {
         s.session.transport.surface_press().release();
+    }
+    if s.control_surface.owner != owner || surface.get(s.control_surface.focus).is_none() {
         s.control_surface.focus = surface.controls().first().map_or(0, |c| usize::from(c.id));
+        s.control_surface.scroll = 0.0;
     }
     s.control_surface.owner = owner;
     s.raise(Win::ControlSurface);
@@ -87,8 +104,154 @@ fn current(s: &State, owner: u32) -> bool {
     s.shown(Win::ControlSurface) && s.control_surface.owner == owner
 }
 
+pub fn owner_at(s: &State, slot: u8) -> Option<u32> {
+    let plugin = crate::edit::mixer::track(&s.session, s.selected_mixer)?.slots.get(usize::from(slot))?.as_ref()?;
+    (plugin.name == control_surface::NAME && plugin.id.0 != 0).then_some(plugin.id.0)
+}
+
+fn preset_command(owner: u32, action: PresetAction) -> Cmd {
+    Cmd::Mixer(MCmd::SurfacePreset(owner, action))
+}
+
+pub fn preset_rows(owner: u32) -> Vec<PItem> {
+    let mut rows: Vec<_> = crate::presets::user(control_surface::NAME).into_iter()
+        .map(|preset| PItem::new(preset.name, preset_command(owner, PresetAction::Load(preset.path))))
+        .collect();
+    if rows.is_empty() {
+        rows.push(PItem::new("(no presets)", Cmd::Nothing).off());
+    }
+    rows
+}
+
+fn preset_menu(s: &mut State, owner: u32, (x, y): (f32, f32)) {
+    if !current(s, owner) {
+        return;
+    }
+    let mut items = preset_rows(owner);
+    items.extend([
+        PItem::sep(),
+        PItem::new("Open preset...", preset_command(owner, PresetAction::Open)),
+        PItem::new("Save preset as...", preset_command(owner, PresetAction::Save)),
+    ]);
+    s.playlist.popup = Some(Popup { x, y, items, sub: None, scroll: [0; 2] });
+}
+
+pub fn run_preset(app: &mut App, owner: u32, action: PresetAction) -> Option<String> {
+    use crate::dialog::Then;
+    use crate::filedlg::{FileDlg, Mode};
+    use crate::presets::{self, EXT};
+
+    if read(&app.state, owner).is_none() {
+        return Some("The Control Surface slot is unavailable".into());
+    }
+    let (mode, title, then) = match action {
+        PresetAction::Open => (Mode::Open, "Open Control Surface preset", Then::OpenSurfacePreset(owner)),
+        PresetAction::Save => (Mode::Save, "Save Control Surface preset", Then::SaveSurfacePreset(owner)),
+        PresetAction::Load(path) => return Some(load_preset(&mut app.state, owner, &path)),
+    };
+    let saving = mode == Mode::Save;
+    let dir = presets::dir_for(control_surface::NAME)
+        .filter(|dir| !saving || std::fs::create_dir_all(dir).is_ok());
+    let dlg = FileDlg::new(mode, title, "preset", then)
+        .filter("Lemon Studio preset", &[EXT]).start(dir.as_deref());
+    app.file_dialog(if saving { dlg.name("New preset.ospreset") } else { dlg });
+    None
+}
+
+pub fn save_preset(s: &State, owner: u32, path: PathBuf) -> String {
+    use crate::presets::{self, Header};
+
+    let Some(surface) = read(s, owner) else { return "The Control Surface slot is unavailable".into() };
+    let header = Header { plugin: control_surface::NAME.into(), id: PRESET_ID.into(), format: "native".into(), body: String::new() };
+    let path = presets::with_ext(path);
+    match presets::save(&path, &header, &surface.state()) {
+        Ok(()) => format!("Saved preset {}", presets::shown_name(&path)),
+        Err(e) => format!("Preset not saved: {e}"),
+    }
+}
+
+fn decode_preset(bytes: &[u8]) -> Option<Result<Surface, String>> {
+    let (header, state) = crate::presets::decode(bytes)?;
+    (header.id == PRESET_ID && header.format == "native").then(|| {
+        Surface::from_state(state).filter(|_| header.body.is_empty())
+            .ok_or_else(|| "Invalid Control Surface preset".into())
+    })
+}
+
+fn apply_preset(s: &mut State, owner: u32, surface: Surface) -> Result<u64, String> {
+    let edit = SurfaceLayout::ApplyPreset { state: surface.state() };
+    let command = Command::EditSurfaceLayout { owner, edit };
+    let results = crate::control_ui::command(s, command.name(), None, vec![command])?;
+    if current(s, owner) {
+        reveal_focus(s);
+    }
+    Ok(results[0]["disconnected"].as_u64().unwrap_or(0))
+}
+
+pub fn load_preset(s: &mut State, owner: u32, path: &Path) -> String {
+    let preset = crate::presets::read(path).and_then(|bytes|
+        decode_preset(&bytes).ok_or_else(|| "Choose a Control Surface preset".to_owned())?
+    );
+    preset_status(path, preset.and_then(|surface| apply_preset(s, owner, surface)))
+}
+
+fn preset_status(path: &Path, result: Result<u64, String>) -> String {
+    let name = crate::presets::shown_name(path);
+    match result {
+        Ok(0) => format!("Preset: {name}"),
+        Ok(1) => format!("Preset: {name} · Disconnected 1 controller link"),
+        Ok(n) => format!("Preset: {name} · Disconnected {n} controller links"),
+        Err(e) => e,
+    }
+}
+
+/// A native surface preset dropped on an existing surface, an empty mixer slot or the workspace.
+pub fn drop_preset(s: &mut State, path: &Path, win: Option<Win>, slot: Option<u8>) -> Option<String> {
+    if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case(crate::presets::EXT)) {
+        return None;
+    }
+    let bytes = crate::presets::read(path).ok()?;
+    let preset = match decode_preset(&bytes)? {
+        Ok(preset) => preset,
+        Err(e) => return Some(e),
+    };
+    if win == Some(Win::ControlSurface) {
+        return Some(preset_status(path, apply_preset(s, s.control_surface.owner, preset)));
+    }
+    crate::control_ui::settle_ids(s);
+    if let Some(owner) = slot.and_then(|slot| owner_at(s, slot)) {
+        return Some(preset_status(path, apply_preset(s, owner, preset)));
+    }
+    let track = crate::edit::mixer::track(&s.session, s.selected_mixer)?;
+    let slot = match slot {
+        Some(slot) if track.slots[usize::from(slot)].is_some() => return Some("Drop this preset on a Control Surface or an empty mixer slot".into()),
+        Some(slot) => slot,
+        None => match track.slots.iter().position(Option::is_none) {
+            Some(slot) => slot as u8,
+            None => return Some("Every slot of this track is in use".into()),
+        },
+    };
+    let command = Command::AddEffect { track: track.id.0, slot: Some(slot), plugin: control_surface::NAME.into() };
+    let result = crate::control_ui::command_then(s, "Add Control Surface preset", vec![command], |_, made| {
+        let owner = made[0]["slot"].as_u64().unwrap_or(0) as u32;
+        let edit = SurfaceLayout::ApplyPreset { state: preset.state() };
+        vec![Command::EditSurfaceLayout { owner, edit }]
+    });
+    if result.is_ok() {
+        open(s, slot);
+    }
+    Some(preset_status(path, result.map(|_| 0)))
+}
+
 pub fn focused_row(s: &State, surface: &Surface) -> Option<usize> {
     surface.row(s.control_surface.focus).or_else(|| (!surface.controls().is_empty()).then_some(0))
+}
+
+fn reveal_focus(s: &mut State) {
+    let Some(surface) = read(s, s.control_surface.owner) else { return };
+    let Some(row) = focused_row(s, &surface) else { return };
+    s.control_surface.focus = usize::from(surface.controls()[row].id);
+    s.control_surface.scroll = crate::views::control_surface::reveal(s, surface.controls().len(), row);
 }
 
 pub(crate) fn release_missing_press(s: &State) -> bool {
@@ -160,6 +323,7 @@ pub fn layout(s: &mut State, owner: u32, edit: SurfaceLayout) -> Option<String> 
             if let Some(output) = result["output"].as_u64() {
                 s.control_surface.focus = output as usize;
             }
+            reveal_focus(s);
             match result["disconnected"].as_u64().unwrap_or(0) {
                 0 => None,
                 1 => Some("Disconnected 1 controller link".into()),
@@ -180,6 +344,8 @@ impl App {
         match act {
             Act::Menu(owner, output) => menu(&mut self.state, owner, output, self.mouse),
             Act::Add(owner) => insert(&mut self.state, owner),
+            Act::Presets(owner) => preset_menu(&mut self.state, owner, self.mouse),
+            Act::Rows => (),
             Act::Level(owner, output) => {
                 self.finish_surface_drag();
                 let Some(surface) = read(&self.state, owner).filter(|_| current(&self.state, owner)) else { return };
@@ -268,12 +434,20 @@ pub fn key(s: &mut State, key: &crate::keys::Key, shift: bool) -> bool {
     let control = &surface.controls()[row];
     let output = usize::from(control.id);
     match key {
-        Key::Named(NamedKey::Tab) => {
+        Key::Named(NamedKey::Tab | NamedKey::ArrowUp | NamedKey::ArrowDown | NamedKey::Home | NamedKey::End) => {
             let count = surface.controls().len();
-            let next = (row + if shift { count - 1 } else { 1 }) % count;
+            let next = match key {
+                Key::Named(NamedKey::ArrowUp) => row.saturating_sub(1),
+                Key::Named(NamedKey::ArrowDown) => (row + 1).min(count - 1),
+                Key::Named(NamedKey::Home) => 0,
+                Key::Named(NamedKey::End) => count - 1,
+                _ => (row + if shift { count - 1 } else { 1 }) % count,
+            };
             s.control_surface.focus = usize::from(surface.controls()[next].id);
+            reveal_focus(s);
         }
         Key::Named(NamedKey::Enter | NamedKey::F2) => {
+            reveal_focus(s);
             let r = crate::views::control_surface::slider(s, row);
             let field = if *key == Key::Named(NamedKey::F2) { Field::Name } else { Field::Level };
             edit(s, owner, output, field, (r.x, r.y));
@@ -768,6 +942,148 @@ mod tests {
         crate::history_ui::undo(&mut app.state).unwrap();
         released(&mut engine);
         assert_eq!(app.state.session.history.done(), done - 1);
+    }
+
+    #[test]
+    fn surface_preset_reuses_matching_local_outputs_and_restores_routes_on_undo() {
+        use crate::dialog::fake;
+        use crate::edit::automation::ControllerSource;
+        use os_model::target::MAIN_VOLUME;
+
+        let mut app = App::new(None);
+        app.state.session.project = crate::locked::Locked::new(test_project());
+        app.state.selected_mixer = 2;
+        assert_eq!(add(&mut app.state), None);
+        let source = app.state.control_surface.owner;
+        accept(&mut app.state, source, 2, Field::Name, "Motion").unwrap();
+        accept(&mut app.state, source, 2, Field::Level, "75%").unwrap();
+        assert_eq!(set_kind(&mut app.state, source, 2, ControlKind::Knob), None);
+        for (output, name) in [(0, "Preset only"), (1, "Duplicate"), (3, "Duplicate")] {
+            accept(&mut app.state, source, output, Field::Name, name).unwrap();
+        }
+        assert_eq!(layout(&mut app.state, source, SurfaceLayout::Move { output: 2, earlier: true }), None);
+        let layout_before_save = read(&app.state, source).unwrap();
+        let dir = std::env::temp_dir().join(format!("lemon-surface-presets-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let preset = dir.join("Performance.ospreset");
+
+        app.act(Action::ControlSurface(Act::Presets(source)));
+        let item = app.state.playlist.popup.as_ref().unwrap().items.iter().position(|item| item.label == "Save preset as...").unwrap();
+        fake::answer(Some(preset.clone()));
+        app.act(Action::PlPopup(item));
+        let bytes = std::fs::read(&preset).unwrap();
+        assert_eq!(decode_preset(&bytes), Some(Ok(layout_before_save)));
+
+        app.state.selected_mixer = 3;
+        assert_eq!(add(&mut app.state), None);
+        let owner = app.state.control_surface.owner;
+        accept(&mut app.state, owner, 0, Field::Name, "Motion").unwrap();
+        accept(&mut app.state, owner, 1, Field::Name, "Duplicate").unwrap();
+        assert_eq!(set_kind(&mut app.state, owner, 0, ControlKind::Knob), None);
+        accept(&mut app.state, owner, 0, Field::Level, "25%").unwrap();
+        let link = |target, output| Command::SetControllerLink {
+            target, source: Some(ControllerSource { track: 3, slot: 0, output }),
+        };
+        crate::control_ui::command(&mut app.state, "Link controllers", None, vec![link(TEMPO, 0), link(MAIN_VOLUME, 1)]).unwrap();
+        let old = read(&app.state, owner).unwrap().state();
+        let links = app.state.session.project.controller_links.clone();
+        let count = app.state.session.history.done();
+
+        // The mixer slot reads and applies presets with the editor closed.
+        app.act(Action::CloseWin(Win::ControlSurface));
+        let menu = crate::mixer::slot_menu(&app, 0, 0.0, 0.0);
+        let open = menu.items.iter().find(|item| item.label == "Open preset...").unwrap();
+        assert!(open.enabled);
+        fake::answer(Some(preset.clone()));
+        crate::playlist::run(&mut app, open.cmd.clone());
+        assert_eq!(app.state.message.as_deref(), Some("Preset: Performance · Disconnected 1 controller link"));
+        let applied = read(&app.state, owner).unwrap();
+        assert_eq!(applied.controls().iter().map(|c| c.id).collect::<Vec<_>>(), [4, 0, 5, 6]);
+        assert_eq!(applied.get(0).unwrap().level, 7500);
+        assert_eq!(app.state.session.project.controller_links, links[..1]);
+        assert_eq!(app.state.session.history.done(), count + 1);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Apply Control Surface preset"));
+        assert_eq!(read(&app.state, owner).unwrap().state(), old);
+        assert_eq!(app.state.session.project.controller_links, links);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some("Apply Control Surface preset"));
+        assert_eq!(read(&app.state, owner), Some(applied.clone()));
+        assert_eq!(load_preset(&mut app.state, owner, &preset), "Preset: Performance");
+        assert_eq!(app.state.session.history.done(), count + 1);
+        assert_eq!(read(&app.state, owner), Some(applied.clone()));
+
+        // A workspace drop creates a reusable surface as one undoable action.
+        app.state.selected_mixer = 4;
+        assert_eq!(crate::presets_ui::dropped(&mut app, &preset).as_deref(), Some("Preset: Performance"));
+        assert_eq!(app.state.control_surface.owner, owner_at(&app.state, 0).unwrap());
+        assert_ne!(app.state.control_surface.owner, owner);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Add Control Surface preset"));
+        assert!(app.state.session.project.mixer[4].slots[0].is_none());
+
+        let path = dir.join("Reopen.lemon");
+        app.save_to(path.clone());
+        let mut reopened = App::new(None);
+        crate::project_io::open_headless(&mut reopened.state.session, &path).unwrap();
+        assert_eq!(read(&reopened.state, owner), Some(applied));
+        assert_eq!(reopened.state.session.project.controller_links, links[..1]);
+        let mut engine = os_engine::Engine::new(
+            &reopened.state.session.project, &mut os_engine::SampleLibrary::new(None), 44100, os_engine::PlayMode::Song,
+        );
+        engine.set_looping(true);
+        engine.next_tick().unwrap();
+        assert_eq!(engine.tempo(), 394.0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn extended_surface_scrolls_and_reveals_keyboard_focused_controls() {
+        let mut app = App::new(None);
+        app.state.session.project = crate::locked::Locked::new(test_project());
+        app.state.selected_mixer = 2;
+        assert_eq!(add(&mut app.state), None);
+        let owner = app.state.control_surface.owner;
+        app.key(&Key::Named(NamedKey::End), false, false);
+        for _ in 4..12 {
+            app.key(&Key::Named(NamedKey::Insert), false, false);
+        }
+        let surface = read(&app.state, owner).unwrap();
+        assert_eq!(surface.controls().len(), 12);
+        assert!(control_surface::has_expanded_layout(&surface.state()));
+        assert_eq!(app.state.control_surface.focus, 11);
+        assert!(app.state.control_surface.scroll > 0.0);
+        let mut canvas = os_ui::Canvas::new(1920, 1080, 1.0).unwrap();
+        let visible = |app: &App, output| app.hits.iter().any(|h| h.action == Action::ControlSurface(Act::Level(owner, output)) && h.rect.h > 0.0);
+        app.paint(&mut canvas, None);
+        assert!(visible(&app, 11));
+        assert!(!visible(&app, 0));
+        assert!(app.bar(crate::app::Scroll::SurfaceRows).is_some());
+
+        app.key(&Key::Named(NamedKey::Home), false, false);
+        app.paint(&mut canvas, None);
+        assert!(visible(&app, 0));
+        let first = crate::views::control_surface::slider(&app.state, 0);
+        app.mouse_move(first.cx(), first.cy());
+        app.wheel(0.0, -2.0, false, false);
+        app.paint(&mut canvas, None);
+        assert!(!visible(&app, 0));
+        assert!(visible(&app, 2));
+        app.key(&Key::Named(NamedKey::End), false, false);
+        app.paint(&mut canvas, None);
+        assert!(visible(&app, 11));
+        app.key(&Key::Named(NamedKey::F2), false, false);
+        assert_eq!(app.state.playlist.edit.as_ref().unwrap().target, EditTarget::SurfaceControl(owner, 11, Field::Name));
+        app.state.playlist.edit.as_mut().unwrap().text = "Extra".into();
+        app.key(&Key::Named(NamedKey::Enter), false, false);
+        let surface = read(&app.state, owner).unwrap();
+        assert_eq!(surface.get(11).unwrap().name, "Extra");
+        assert_eq!(set_kind(&mut app.state, owner, 11, ControlKind::Switch), None);
+        let surface = read(&app.state, owner).unwrap();
+        let path = std::env::temp_dir().join(format!("lemon-surface-workspace-{}.lemon", std::process::id()));
+        app.save_to(path.clone());
+        let mut reopened = App::new(None);
+        let opened = crate::project_io::open_headless(&mut reopened.state.session, &path);
+        std::fs::remove_file(path).unwrap();
+        opened.unwrap();
+        assert_eq!(read(&reopened.state, owner), Some(surface));
     }
 
 }

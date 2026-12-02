@@ -86,6 +86,8 @@ pub enum Then {
     ExportZip,
     /// Save preset as... for the plugin with this key (`plugins::Plugins::hosted`).
     SavePreset(usize),
+    SaveSurfacePreset(u32),
+    OpenSurfacePreset(u32),
     /// Save channel state as... for this rack row (`crate::channel_states`).
     SaveChannelState(usize),
     /// Import preset... for the plugin with this key.

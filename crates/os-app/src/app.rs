@@ -392,6 +392,7 @@ pub enum Scroll {
     PopupSub,
     /// The plugin palette's list (spec: ui/plugin-menu.md §6.2).
     Palette,
+    SurfaceRows,
 }
 
 /// A scroll bar painted this frame.
@@ -471,6 +472,7 @@ pub fn scroll_win(t: Scroll) -> Option<Win> {
         Scroll::MixerX => Some(Win::Mixer),
         Scroll::RackX | Scroll::RackY => Some(Win::ChannelRack),
         Scroll::Palette => Some(Win::PluginPalette),
+        Scroll::SurfaceRows => Some(Win::ControlSurface),
         Scroll::Settings | Scroll::PlugTable | Scroll::Popup | Scroll::PopupSub => None,
     }
 }
@@ -2377,6 +2379,16 @@ impl App {
             Then::SavePreset(key) => {
                 if let Some(p) = file {
                     self.state.message = crate::presets_ui::save_chosen(self, key, p);
+                }
+            }
+            Then::SaveSurfacePreset(owner) => {
+                if let Some(path) = file {
+                    self.state.message = Some(crate::control_surface_ui::save_preset(&self.state, owner, path));
+                }
+            }
+            Then::OpenSurfacePreset(owner) => {
+                if let Some(path) = file {
+                    self.state.message = Some(crate::control_surface_ui::load_preset(&mut self.state, owner, &path));
                 }
             }
             Then::SaveChannelState(row) => {
@@ -6844,6 +6856,7 @@ impl App {
             Scroll::Settings => s.settings.scroll,
             Scroll::PlugTable => s.plugdb.top as f32 * views::settings::TABLE_ROW_H,
             Scroll::Palette => s.palette.scroll,
+            Scroll::SurfaceRows => s.control_surface.scroll.min(self.bar(t).map_or(0.0, |bar| bar.max)),
             Scroll::Popup | Scroll::PopupSub => s.playlist.popup.as_ref().map_or(0.0, |p| p.scroll[usize::from(t == Scroll::PopupSub)] as f32),
         }
     }
@@ -6867,6 +6880,7 @@ impl App {
             Scroll::Settings => s.settings.scroll = v,
             Scroll::PlugTable => s.plugdb.top = (v / views::settings::TABLE_ROW_H).round() as usize,
             Scroll::Palette => s.palette.scroll = v,
+            Scroll::SurfaceRows => s.control_surface.scroll = v.round(),
             Scroll::Popup | Scroll::PopupSub => {
                 let Some(p) = s.playlist.popup.as_mut() else { return };
                 let (k, col) = (usize::from(t == Scroll::PopupSub), v.round() as usize);
@@ -8000,6 +8014,15 @@ impl App {
         if matches!(area, Some(Action::Palette(crate::plugin_palette::PalAct::List | crate::plugin_palette::PalAct::Row(_)) | Action::Scrollbar(Scroll::Palette))) {
             self.palette_wheel(dy + dx);
             return Some(Win::PluginPalette);
+        }
+        if matches!(area, Some(Action::ControlSurface(crate::control_surface_ui::Act::Rows | crate::control_surface_ui::Act::Level(..)
+            | crate::control_surface_ui::Act::Menu(..)) | Action::Scrollbar(Scroll::SurfaceRows)))
+        {
+            if self.bar(Scroll::SurfaceRows).is_some() {
+                let step = views::control_surface::ROW_HEIGHT;
+                self.scroll_set(Scroll::SurfaceRows, self.scroll_get(Scroll::SurfaceRows) - (dy + dx) * step);
+            }
+            return Some(Win::ControlSurface);
         }
         if matches!(area, Some(Action::Perf(crate::perf::PerfAct::List | crate::perf::PerfAct::Row(_)))) {
             self.perf_wheel(dy + dx);

@@ -10,7 +10,7 @@ use super::Effect;
 
 pub const NAME: &str = "Lemon Control Surface";
 pub const DEFAULT_COUNT: usize = 4;
-pub const MAX_CONTROLS: usize = 8;
+pub const MAX_CONTROLS: usize = 32;
 pub const MAX_NAME_BYTES: usize = 80;
 const LEGACY: u8 = 1;
 const ORDERED: u8 = 2;
@@ -179,6 +179,39 @@ impl Surface {
         Ok(())
     }
 
+    /// A preset's IDs belong to its source surface. Keep each unambiguously matching local output.
+    pub fn apply_preset(&mut self, preset: &Self) -> Result<Vec<u16>, &'static str> {
+        if self.controls.len() == preset.controls.len() && self.controls.iter().zip(&preset.controls)
+            .all(|(local, incoming)| local.name == incoming.name && local.kind == incoming.kind && local.level == incoming.level)
+        {
+            return Ok(Vec::new());
+        }
+        let mut next = self.next;
+        let mut controls = Vec::with_capacity(preset.controls.len());
+        for control in &preset.controls {
+            let matches = |other: &&Control| other.name == control.name && other.kind == control.kind;
+            let mut local = self.controls.iter().filter(matches);
+            let same = local.next().filter(|_| local.next().is_none() && preset.controls.iter().filter(matches).count() == 1);
+            let id = match same {
+                Some(local) => local.id,
+                None if next < OUTPUT_LIMIT => {
+                    let id = next;
+                    next += 1;
+                    id
+                }
+                None => return Err("This surface has no unused output IDs for the layout"),
+            };
+            controls.push(Control { id, ..control.clone() });
+        }
+        let retired = self.controls.iter().filter(|old| !controls.iter().any(|c| c.id == old.id)).map(|c| c.id).collect();
+        if controls != self.controls {
+            self.controls = controls;
+            self.next = next;
+            self.version = self.version.max(preset.version).max(ORDERED);
+        }
+        Ok(retired)
+    }
+
     pub fn can_insert(&self) -> bool {
         self.controls.len() < MAX_CONTROLS && self.next < OUTPUT_LIMIT
     }
@@ -226,6 +259,11 @@ pub fn has_dynamic_layout(state: &[u8]) -> bool {
 
 pub fn has_typed_controls(state: &[u8]) -> bool {
     state.first() == Some(&TYPED)
+}
+
+/// Earlier editors can only decode layouts with up to eight controls.
+pub fn has_expanded_layout(state: &[u8]) -> bool {
+    header(state).is_some_and(|(_, _, count, _)| count > 8)
 }
 
 fn header(state: &[u8]) -> Option<(u8, u16, usize, &[u8])> {

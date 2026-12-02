@@ -297,6 +297,9 @@ pub fn dropped(app: &mut App, path: &Path) -> Option<String> {
         }),
         None => (None, None),
     };
+    if let Some(message) = crate::control_surface_ui::drop_preset(&mut app.state, path, win, mix) {
+        return Some(message);
+    }
     let mut slot = None;
     match win {
         Some(Win::ChannelRack) => {
