@@ -618,6 +618,7 @@ mod tests {
     }
 
     /// A real input device takes in (needs one: `cargo test -- --ignored`).
+    #[cfg(feature = "device")]
     #[test]
     #[ignore]
     fn a_system_input_takes_in() {

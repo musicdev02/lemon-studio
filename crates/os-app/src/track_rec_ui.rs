@@ -140,13 +140,17 @@ mod tests {
         assert!(clips.windows(2).all(|c| c[0].track < c[1].track));
         assert_eq!(clips.iter().map(|clip| clip.muted).collect::<Vec<_>>(), [true, false, true]);
         let take = clips[0].recording.unwrap();
+        let index = crate::playlist::clips(&app.state.session).len() - 3;
+        let menu = crate::playlist::clip_menu(&app.state.session, index, 0.0, 0.0);
+        let choose = menu.items.iter().find(|item| item.label == "Recording takes").unwrap();
+        assert_eq!(choose.children[0].cmd, crate::playlist::Cmd::ClipRecordingTake(take));
         let paths: Vec<_> = app.state.session.project.channels[channels..].iter().filter_map(|c| c.sample_path.clone()).collect();
         assert_eq!(paths.len(), 3);
         for (path, value) in paths.iter().zip([0.1f32, 0.2, 0.3]) {
             let bytes = std::fs::read(path).unwrap();
             assert_eq!(&bytes[44..48], &value.to_le_bytes());
         }
-        assert!(activate_take(&mut app.state.session, take));
+        crate::playlist::run(&mut app, choose.children[0].cmd.clone());
         assert!(crate::playlist::clips(&app.state.session).iter().any(|c| c.recording == Some(take) && !c.muted));
         assert!(crate::history_ui::undo(&mut app.state).is_some());
         assert!(crate::playlist::clips(&app.state.session).iter().any(|c| c.recording == Some(take) && c.muted));
@@ -155,6 +159,12 @@ mod tests {
         assert!(paths.iter().all(|p| !std::path::Path::new(p).exists()), "undo moves new unreferenced takes to the recording trash");
         assert!(crate::history_ui::redo(&mut app.state).is_some());
         assert_eq!(app.state.session.project.channels.len(), channels + 3);
+        let project = std::env::temp_dir().join(format!("lemon_saved_takes_{}.lemon", std::process::id()));
+        app.save_to(project.clone());
+        assert!(project.is_file());
+        assert!(crate::history_ui::undo(&mut app.state).is_some());
+        assert!(paths.iter().all(|p| std::path::Path::new(p).is_file()), "saved projects still need these WAVs");
+        std::fs::remove_file(project).unwrap();
         for path in paths {
             std::fs::remove_file(path).unwrap();
         }
