@@ -19,6 +19,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+mod timing;
+pub(crate) use timing::{TakeTick, TakeTiming, TICK_RING};
+
 /// One producer, one consumer ring: the device's callback pushes, the writer thread pops; neither locks.
 pub struct Ring<T = f32> {
     buf: Box<[UnsafeCell<T>]>,
@@ -425,9 +428,16 @@ pub struct Recorder {
 impl Recorder {
     /// Starts writing what the capture takes in into `file` (a WAV at `rate` once finished).
     pub fn start(file: PathBuf, rate: u32) -> Result<Recorder, String> {
+        Self::start_input(file, rate, 1, None)
+    }
+
+    pub(crate) fn start_input(file: PathBuf, rate: u32, ppq: u16, timing: Option<Arc<Ring<TakeTick>>>) -> Result<Recorder, String> {
         let generation = capture().generation.load(Ordering::SeqCst);
-        Recorder::start_from(file, rate, move |out, _, _| {
+        Recorder::start_from(file, rate, ppq, move |out, _, points, _| {
             capture().drain(generation, out);
+            if let Some(timing) = &timing {
+                timing.pop_into(points);
+            }
             None
         })
     }
@@ -437,7 +447,8 @@ impl Recorder {
     pub(crate) fn start_from(
         file: PathBuf,
         rate: u32,
-        mut drain: impl FnMut(&mut Vec<f32>, &mut Vec<TakeStart>, bool) -> Option<u64> + Send + 'static,
+        ppq: u16,
+        mut drain: impl FnMut(&mut Vec<f32>, &mut Vec<TakeStart>, &mut Vec<TakeTick>, bool) -> Option<u64> + Send + 'static,
     ) -> Result<Recorder, String> {
         if let Some(d) = file.parent() {
             std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
@@ -456,11 +467,12 @@ impl Recorder {
                 let mut w = BufWriter::new(raw);
                 let mut buf = Vec::with_capacity(1 << 16);
                 let mut starts = Vec::new();
+                let mut points = Vec::new();
                 let mut samples = 0u64;
                 let timeline_end = loop {
                     let last = s.load(Ordering::Acquire);
                     buf.clear();
-                    let mut until = drain(&mut buf, &mut starts, last);
+                    let mut until = drain(&mut buf, &mut starts, &mut points, last);
                     if last {
                         let mut end = input.lock().unwrap_or_else(|e| e.into_inner());
                         buf.append(&mut end.tail);
@@ -480,7 +492,8 @@ impl Recorder {
                 };
                 let raw = w.into_inner().map_err(|e| format!("{}: {e}", raw_path.display()))?;
                 drop(raw);
-                let takes = finish_takes(&raw_path, &file, r.load(Ordering::Acquire), h.load(Ordering::Acquire), samples / 2, &starts, timeline_end)
+                let timing = CaptureTiming { ppq, points: &points };
+                let takes = finish_takes(&raw_path, &file, r.load(Ordering::Acquire), h.load(Ordering::Acquire), samples / 2, &starts, timeline_end, timing)
                     .map_err(|e| format!("{}: {e}. Captured audio remains in {}", file.display(), raw_path.display()))?;
                 let _ = std::fs::remove_file(raw_path);
                 Ok(takes)
@@ -558,8 +571,14 @@ pub(crate) fn suffixed(path: &Path, suffix: &str) -> PathBuf {
     path.with_file_name(name)
 }
 
+#[derive(Default)]
+struct CaptureTiming<'a> {
+    ppq: u16,
+    points: &'a [TakeTick],
+}
+
 fn finish_takes(
-    part: &Path, name: &Path, rate: u32, head: i64, frames: u64, starts: &[TakeStart], timeline_end: Option<u64>,
+    part: &Path, name: &Path, rate: u32, head: i64, frames: u64, starts: &[TakeStart], timeline_end: Option<u64>, timing: CaptureTiming<'_>,
 ) -> io::Result<Vec<RecordedTake>> {
     let initial = [TakeStart::default()];
     let starts = if starts.is_empty() { &initial } else { starts };
@@ -589,7 +608,8 @@ fn finish_takes(
         let number = takes.len() + 1;
         let wav = if number == 1 { name.to_path_buf() } else { suffixed(name, &format!(" - Take {number}")) };
         let (path, out) = create_unique(&wav)?;
-        if let Err(e) = write_take(&mut raw, BufWriter::new(out), rate, from, to.max(from)) {
+        let clock = start.tick.zip(timeline_ticks).and_then(|(tick, len)| TakeTiming::of(rate, timing.ppq, start.frame, tick, len, n, timing.points));
+        if let Err(e) = write_take(&mut raw, BufWriter::new(out), rate, from, to.max(from), clock.as_ref()) {
             let _ = std::fs::remove_file(&path);
             return Err(e);
         }
@@ -599,12 +619,17 @@ fn finish_takes(
 }
 
 /// WAV of one frame interval. An input with negative latency compensation is padded before frame zero.
-fn write_take(raw: &mut File, mut out: impl Write, rate: u32, from: i64, to: i64) -> io::Result<()> {
-    os_engine::wav::write_f32_stereo_header(&mut out, rate, (to - from) as u64)?;
+fn write_take(raw: &mut File, mut out: impl Write, rate: u32, from: i64, to: i64, clock: Option<&TakeTiming>) -> io::Result<()> {
+    let frames = (to - from) as u64;
+    let clock = clock.filter(|clock| frames <= u64::from(u32::MAX - 36 - clock.chunk_bytes()) / 8);
+    os_engine::wav::write_f32_stereo_header_with_trailing_bytes(&mut out, rate, frames, clock.map_or(0, TakeTiming::chunk_bytes))?;
     let pad = to.min(0) - from.min(0);
     io::copy(&mut io::repeat(0).take(pad as u64 * 8), &mut out)?;
     raw.seek(SeekFrom::Start(from.max(0) as u64 * 8))?;
     io::copy(&mut raw.take((to.max(0) - from.max(0)) as u64 * 8), &mut out)?;
+    if let Some(clock) = clock {
+        clock.write(&mut out)?;
+    }
     out.flush()?;
     Ok(())
 }
@@ -627,6 +652,44 @@ mod tests {
     }
 
     #[test]
+    fn a_recording_wav_keeps_timing_without_changing_its_audio() {
+        let dir = std::env::temp_dir().join(format!("lemon-recorded-timing-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("raw");
+        let source: Vec<_> = (0..32).map(|i| i as f32 / 64.0).collect();
+        let bytes: Vec<_> = source.iter().flat_map(|sample| sample.to_le_bytes()).collect();
+        std::fs::write(&part, bytes).unwrap();
+        let starts = [TakeStart { tick: Some(96), ..TakeStart::default() }];
+        let points = [
+            TakeTick { frame: 0, tick: 96 }, TakeTick { frame: 6, tick: 97 },
+            TakeTick { frame: 12, tick: 98 }, TakeTick { frame: 14, tick: 99 },
+        ];
+        let timing = CaptureTiming { ppq: 96, points: &points };
+        let take = finish_takes(&part, &dir.join("timed.wav"), 48000, 0, 16, &starts, Some(100), timing).unwrap().remove(0);
+        let wave = os_engine::sample::load(&take.path).unwrap();
+        assert_eq!(wave.left, source.iter().step_by(2).copied().collect::<Vec<_>>());
+        assert_eq!(wave.right, source.iter().skip(1).step_by(2).copied().collect::<Vec<_>>());
+        let clock = TakeTiming::read(&take.path, 48000, 16).unwrap();
+        assert_eq!(clock.source_ms(0.0, 2, 192), 6.0 * 1000.0 / 48000.0, "current PPQ can differ from the capture");
+        assert_eq!(clock.source_ms(6.0 * 1000.0 / 48000.0, 2, 96), 14.0 * 1000.0 / 48000.0);
+
+        let mut damaged = std::fs::read(&take.path).unwrap();
+        let chunk = damaged.windows(4).position(|s| s == b"lmpt").unwrap();
+        damaged[chunk + 8] = 2;
+        std::fs::write(&take.path, &damaged).unwrap();
+        assert!(TakeTiming::read(&take.path, 48000, 16).is_none());
+        assert_eq!(os_engine::sample::load(&take.path).unwrap().left, wave.left);
+        damaged.pop();
+        std::fs::write(&take.path, damaged).unwrap();
+        assert!(TakeTiming::read(&take.path, 48000, 16).is_none());
+        let timing = CaptureTiming { ppq: 96, points: &points[..3] };
+        let take = finish_takes(&part, &dir.join("interrupted.wav"), 48000, 0, 16, &starts, Some(100), timing).unwrap().remove(0);
+        assert!(TakeTiming::read(&take.path, 48000, 16).is_none(), "an incomplete clock does not invalidate the take");
+        assert_eq!(os_engine::sample::load(&take.path).unwrap().frames(), 16);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn inputs_their_labels_and_keys() {
         let v = Input::of("Driver", true, 3);
         let labels: Vec<String> = v.iter().map(Input::label).collect();
@@ -646,12 +709,12 @@ mod tests {
         let raw: Vec<u8> = (0..8).flat_map(|i| (i as f32).to_le_bytes()).collect();
         std::fs::write(&part, raw).unwrap();
         let wav = dir.join("t.wav");
-        let positive = finish_takes(&part, &wav, 48000, 1, 4, &[], None).unwrap().remove(0);
+        let positive = finish_takes(&part, &wav, 48000, 1, 4, &[], None, CaptureTiming::default()).unwrap().remove(0);
         assert_eq!(positive.frames, 3);
         let b = std::fs::read(&positive.path).unwrap();
         let data: Vec<f32> = b[44..].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
         assert_eq!(data, [2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
-        let negative = finish_takes(&part, &wav, 48000, -1, 4, &[], None).unwrap().remove(0);
+        let negative = finish_takes(&part, &wav, 48000, -1, 4, &[], None, CaptureTiming::default()).unwrap().remove(0);
         assert_eq!(negative.frames, 5);
         assert_ne!(positive.path, negative.path, "a second take keeps the first file");
         assert_eq!(std::fs::metadata(positive.path).unwrap().len(), 44 + 3 * 8);
@@ -674,7 +737,7 @@ mod tests {
             TakeStart { frame: 2, tick: Some(2), previous_end: Some(2), region: None },
             TakeStart { frame: 5, tick: Some(5), previous_end: None, region: Some(5) },
         ];
-        let takes = finish_takes(&part, &dir.join("take.wav"), 48000, 1, 8, &starts, Some(8)).unwrap();
+        let takes = finish_takes(&part, &dir.join("take.wav"), 48000, 1, 8, &starts, Some(8), CaptureTiming::default()).unwrap();
         assert_eq!(
             takes.iter().map(|t| (t.frames, t.tick, t.region, t.timeline_ticks)).collect::<Vec<_>>(),
             [(2, Some(0), 0, Some(2)), (2, Some(5), 5, Some(3))],
@@ -698,7 +761,7 @@ mod tests {
             TakeStart { frame: 0, tick: Some(20), ..TakeStart::default() },
             TakeStart { frame: 4, tick: Some(16), previous_end: Some(24), ..TakeStart::default() },
         ];
-        let takes = finish_takes(&part, &dir.join("take.wav"), 48000, 1, 8, &starts, None).unwrap();
+        let takes = finish_takes(&part, &dir.join("take.wav"), 48000, 1, 8, &starts, None, CaptureTiming::default()).unwrap();
         assert_eq!(
             takes.iter().map(|t| (t.frames, t.tick, t.timeline_ticks)).collect::<Vec<_>>(),
             [(4, Some(20), Some(4)), (3, Some(16), None)],

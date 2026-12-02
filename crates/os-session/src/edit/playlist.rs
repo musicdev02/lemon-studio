@@ -445,7 +445,7 @@ pub fn window(s: &crate::session::Session, c: &Clip) -> (f64, f64) {
     c.window.unwrap_or_else(|| (0.0, clip_to_src(s, c, f64::from(c.length))))
 }
 
-fn natural_audio_rate(s: &crate::session::Session, channel: &os_model::Channel) -> bool {
+pub(crate) fn natural_audio_rate(s: &crate::session::Session, channel: &os_model::Channel) -> bool {
     channel.sound.stretch_time().is_none() && (audio_speed(s, ClipSource::Channel(channel.index)) - 1.0).abs() < 1e-9
 }
 

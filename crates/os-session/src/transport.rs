@@ -445,12 +445,20 @@ struct InputPass {
     dropped: u64,
 }
 
+impl InputPass {
+    fn elapsed(&self, frame: u64, rate: u32, dropped: u64) -> Option<u64> {
+        let elapsed = frame.checked_sub(self.output_frame)? as f64 / f64::from(self.output_rate.max(1));
+        Some(((elapsed * f64::from(rate)).round() as u64).saturating_sub(dropped.saturating_sub(self.dropped)))
+    }
+}
+
 /// Tracks the starts of passes in the actual output stream, including wraps between UI updates.
 pub(crate) struct InputRecordingClock {
     passes: Vec<InputPass>,
     last: Option<(u64, u64)>,
     split: bool,
     input_rate: Option<u32>,
+    timing: Option<Arc<crate::capture::Ring<crate::capture::TakeTick>>>,
     punches: crate::capture::PunchRanges,
     pub omitted: usize,
 }
@@ -458,7 +466,7 @@ pub(crate) struct InputRecordingClock {
 impl InputRecordingClock {
     fn new(split: bool, input_rate: Option<u32>, punches: crate::capture::PunchRanges) -> Self {
         let capacity = if split || !punches.is_empty() { 4096 } else { 1 };
-        Self { passes: Vec::with_capacity(capacity), last: None, split, input_rate, punches, omitted: 0 }
+        Self { passes: Vec::with_capacity(capacity), last: None, split, input_rate, timing: None, punches, omitted: 0 }
     }
 
     fn tick(&mut self, tick: u64, frame: u64, block_start: u64, output_rate: u32, captured: (u64, u64)) {
@@ -467,21 +475,31 @@ impl InputRecordingClock {
         }
         let previous = self.last.replace((frame, tick));
         let region = self.punches.at(tick);
-        if previous.is_some_and(|(_, last_tick)| {
+        let same_pass = previous.is_some_and(|(_, last_tick)| {
             self.punches.at(last_tick) == region && !(self.split && region.is_some() && tick <= last_tick)
-        }) {
-            return;
-        }
-        if self.passes.len() == self.passes.capacity() {
-            self.omitted += 1;
-            return;
-        }
+        });
         let (frames, dropped) = captured;
-        let delta = (i128::from(frame) - i128::from(block_start)) as f64;
-        let rate = f64::from(self.input_rate.unwrap_or(output_rate));
-        let input_frame = (frames.saturating_sub(dropped) as f64 + delta * rate / f64::from(output_rate.max(1))).round().max(0.0) as u64;
-        let previous_end = previous.and_then(|(_, tick)| tick.checked_add(1));
-        self.passes.push(InputPass { tick, previous_end, region, output_frame: frame, input_frame, output_rate, dropped });
+        let rate = self.input_rate.unwrap_or(output_rate);
+        if !same_pass {
+            if self.passes.len() == self.passes.capacity() {
+                self.omitted += 1;
+            } else {
+                let delta = (i128::from(frame) - i128::from(block_start)) as f64;
+                let input_frame = (frames.saturating_sub(dropped) as f64 + delta * f64::from(rate) / f64::from(output_rate.max(1))).round().max(0.0) as u64;
+                let previous_end = previous.and_then(|(_, tick)| tick.checked_add(1));
+                self.passes.push(InputPass { tick, previous_end, region, output_frame: frame, input_frame, output_rate, dropped });
+            }
+        }
+        if let (Some(timing), Some(first)) = (&self.timing, self.passes.first()) {
+            if first.output_rate == output_rate && first.dropped == dropped
+                && let Some(frame) = first.elapsed(frame, rate, dropped)
+            {
+                timing.push_with(1, |_| crate::capture::TakeTick { frame, tick });
+            } else {
+                // The old pass-placement fallback still works after a device discontinuity.
+                self.timing = None;
+            }
+        }
     }
 
     /// The last audible tick may have played in part. Use its exclusive end for the take's tick span.
@@ -493,13 +511,8 @@ impl InputRecordingClock {
         let first = *self.passes.first()?;
         let mut frame = 0;
         let starts = self.passes.iter().map(|pass| {
-            let same_clock = pass.output_rate == first.output_rate && pass.output_frame >= first.output_frame;
-            let estimate = if same_clock {
-                let elapsed = (pass.output_frame - first.output_frame) as f64 / f64::from(first.output_rate.max(1));
-                ((elapsed * f64::from(rate)).round() as u64).saturating_sub(pass.dropped.saturating_sub(first.dropped))
-            } else {
-                pass.input_frame.saturating_sub(first.input_frame)
-            };
+            let estimate = (pass.output_rate == first.output_rate).then(|| first.elapsed(pass.output_frame, rate, pass.dropped))
+                .flatten().unwrap_or_else(|| pass.input_frame.saturating_sub(first.input_frame));
             frame = frame.max(estimate);
             crate::capture::TakeStart { frame, tick: Some(pass.tick), previous_end: pass.previous_end, region: pass.region }
         }).collect();
@@ -899,9 +912,17 @@ impl Transport {
         let _ = self.tx.send(Cmd::Record);
     }
 
-    pub(crate) fn begin_input_recording(&self, split: bool, input_rate: Option<u32>, punches: crate::capture::PunchRanges) {
+    pub(crate) fn begin_input_recording(
+        &self,
+        split: bool,
+        input_rate: Option<u32>,
+        punches: crate::capture::PunchRanges,
+        timing: Option<Arc<crate::capture::Ring<crate::capture::TakeTick>>>,
+    ) {
         if let Ok(mut clock) = self.shared.input_recording.lock() {
-            *clock = Some(InputRecordingClock::new(split, input_rate, punches));
+            let mut capture = InputRecordingClock::new(split, input_rate, punches);
+            capture.timing = timing;
+            *clock = Some(capture);
         }
     }
 
@@ -3249,6 +3270,27 @@ mod tests {
         let (head, starts) = clock.boundaries(24000).unwrap();
         assert_eq!(head, 42, "the count-in's first 30 input frames are before the first take");
         assert_eq!(starts.into_iter().map(|p| (p.tick, p.frame)).collect::<Vec<_>>(), [(Some(96), 0), (Some(96), 60), (Some(96), 120)]);
+    }
+
+    #[test]
+    fn input_recording_marks_tempo_changes_at_the_input_rate() {
+        use crate::capture::{PunchRanges, Ring, TakeTiming};
+        let queue = Queue::new(2);
+        for (tick, len) in [(0, 240), (1, 240), (2, 120), (3, 120), (0, 240)] {
+            queue.push(&vec![0.0; len * 2], f64::from(tick), 0, false, len as u64);
+        }
+        let mut clock = InputRecordingClock::new(true, Some(24000), PunchRanges::default());
+        let timing = Arc::new(Ring::new(32));
+        clock.timing = Some(timing.clone());
+        assert_eq!(queue.pop(&mut [0.0; 1920], None), 1920);
+        queue.heard_with(|tick, frame| clock.tick(tick, frame, 0, 48000, (0, 0)));
+        let mut points = Vec::new();
+        timing.pop_into(&mut points);
+        assert_eq!(points.iter().map(|p| (p.tick, p.frame)).collect::<Vec<_>>(), [(0, 0), (1, 120), (2, 240), (3, 300), (0, 360)]);
+        let (_, starts) = clock.boundaries(24000).unwrap();
+        let first = starts[0];
+        let map = TakeTiming::of(24000, 96, first.frame, 0, 4, starts[1].frame, &points).unwrap();
+        assert_eq!(map.source_ms(0.0, 2, 96), 10.0);
     }
 
     #[test]

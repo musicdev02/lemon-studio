@@ -1,0 +1,140 @@
+// Copyright (C) 2026 OpenAI
+// SPDX-License-Identifier: GPL-3.0-or-later
+// This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
+
+//! The optional RIFF timing chunk in a recorded WAV, independent of the project that uses the file.
+
+use std::fs::File;
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::path::Path;
+
+const CHUNK: [u8; 4] = *b"lmpt";
+const VERSION: u32 = 1;
+const HEADER: usize = 12;
+const MAX_POINTS: usize = 8 * 1024 * 1024;
+
+/// A captured tick and its first stereo frame in the writer's input timeline.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct TakeTick {
+    pub frame: u64,
+    pub tick: u64,
+}
+
+pub(crate) const TICK_RING: usize = 4096;
+
+/// Boundary frames from the start of one recorded file, in its capture timebase.
+pub(crate) struct TakeTiming {
+    rate: u32,
+    ppq: u16,
+    frames: Vec<u32>,
+}
+
+impl TakeTiming {
+    pub fn of(rate: u32, ppq: u16, frame: u64, tick: u64, len: u32, wav_frames: u64, points: &[TakeTick]) -> Option<Self> {
+        let n = usize::try_from(len).ok()?.checked_add(1)?;
+        if !(3..=MAX_POINTS).contains(&n) || rate == 0 || ppq == 0 {
+            return None;
+        }
+        let wav_frames = u32::try_from(wav_frames).ok()?;
+        let start = points.partition_point(|p| p.frame < frame);
+        let points = points.get(start..start.checked_add(n - 1)?)?;
+        if points.first()?.frame != frame {
+            return None;
+        }
+        let mut frames = Vec::with_capacity(n);
+        for (i, point) in points.iter().enumerate() {
+            if point.tick != tick.checked_add(i as u64)? {
+                return None;
+            }
+            frames.push(u32::try_from(point.frame.checked_sub(frame)?).ok()?);
+        }
+        frames.push(wav_frames);
+        if !frames.windows(2).all(|pair| pair[0] < pair[1]) {
+            return None;
+        }
+        // A constant-tempo take already cuts at the right frame to within clock rounding.
+        let len = i64::from(len);
+        let total = i64::from(wav_frames);
+        if frames.iter().enumerate().all(|(i, &actual)| (i64::from(actual) * len - i as i64 * total).abs() <= len) {
+            return None;
+        }
+        Some(Self { rate, ppq, frames })
+    }
+
+    pub fn chunk_bytes(&self) -> u32 {
+        (8 + HEADER + 4 * self.frames.len()) as u32
+    }
+
+    pub fn write(&self, w: &mut impl Write) -> io::Result<()> {
+        w.write_all(&CHUNK)?;
+        w.write_all(&(self.chunk_bytes() - 8).to_le_bytes())?;
+        for word in [VERSION, self.rate, u32::from(self.ppq)].into_iter().chain(self.frames.iter().copied()) {
+            w.write_all(&word.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
+    pub fn read(path: &Path, expected_rate: u32, expected_frames: usize) -> Option<Self> {
+        let mut file = BufReader::new(File::open(path).ok()?);
+        let mut riff = [0u8; 12];
+        file.read_exact(&mut riff).ok()?;
+        if &riff[..4] != b"RIFF" || &riff[8..] != b"WAVE" {
+            return None;
+        }
+        let end = 8 + u64::from(u32::from_le_bytes(riff[4..8].try_into().ok()?));
+        if end > file.get_ref().metadata().ok()?.len() {
+            return None;
+        }
+        let mut at = 12;
+        while at + 8 <= end {
+            let mut id = [0u8; 4];
+            file.read_exact(&mut id).ok()?;
+            let len = u64::from(read_word(&mut file)?);
+            let next = at + 8 + len + len % 2;
+            if next > end {
+                return None;
+            }
+            if id == CHUNK {
+                let bytes = usize::try_from(len).ok()?.checked_sub(HEADER)?;
+                let count = bytes / 4;
+                if bytes % 4 != 0 || !(3..=MAX_POINTS).contains(&count) || read_word(&mut file)? != VERSION {
+                    return None;
+                }
+                let rate = read_word(&mut file)?;
+                let ppq = u16::try_from(read_word(&mut file)?).ok()?;
+                if ppq == 0 || rate == 0 || rate != expected_rate {
+                    return None;
+                }
+                let frames: Vec<_> = (0..count).map(|_| read_word(&mut file)).collect::<Option<_>>()?;
+                if frames[0] != 0 || *frames.last()? as usize != expected_frames || !frames.windows(2).all(|pair| pair[0] < pair[1]) {
+                    return None;
+                }
+                return Some(Self { rate, ppq, frames });
+            }
+            file.seek(SeekFrom::Start(next)).ok()?;
+            at = next;
+        }
+        None
+    }
+
+    /// Offset measured from a piece's source start, in the current project timebase. Existing trims can start
+    /// between recorded ticks. Snap a persisted offset back to its captured frame within rounding precision.
+    pub fn source_ms(&self, start_ms: f64, ticks: u32, project_ppq: u16) -> f64 {
+        let frame = (start_ms * f64::from(self.rate) / 1000.0).round().max(0.0) as u32;
+        let hi = self.frames.partition_point(|&p| p < frame).clamp(1, self.frames.len() - 1);
+        let (a, b) = (self.frames[hi - 1], self.frames[hi]);
+        let origin = (hi - 1) as f64 + f64::from(frame.saturating_sub(a)) / f64::from(b - a);
+        let tick = (origin + f64::from(ticks) * f64::from(self.ppq) / f64::from(project_ppq.max(1)))
+            .min((self.frames.len() - 1) as f64);
+        let left = tick.floor() as usize;
+        let a = f64::from(self.frames[left]);
+        let b = f64::from(self.frames[(left + 1).min(self.frames.len() - 1)]);
+        (a + (b - a) * tick.fract()) * 1000.0 / f64::from(self.rate)
+    }
+}
+
+fn read_word(r: &mut impl Read) -> Option<u32> {
+    let mut bytes = [0u8; 4];
+    r.read_exact(&mut bytes).ok()?;
+    Some(u32::from_le_bytes(bytes))
+}

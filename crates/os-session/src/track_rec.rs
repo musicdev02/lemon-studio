@@ -14,11 +14,11 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use os_model::{Clip, ClipSource, Id};
 
-use crate::capture::{PunchRanges, RecordedTake, Recorder, Ring, TakeStart};
+use crate::capture::{PunchRanges, RecordedTake, Recorder, Ring, TakeStart, TakeTick, TakeTiming, TICK_RING};
 use crate::edit::playlist::{self, Brush, TRACKS};
 use crate::record::Opt;
 use crate::session::{Session, View};
@@ -38,6 +38,7 @@ struct TrackRing {
     track: usize,
     ring: Ring,
     starts: Ring<TakeStart>,
+    timing: Ring<TakeTick>,
     /// The last tick accepted by the tap (`u64::MAX`: none yet).
     last_tick: AtomicU64,
     /// A producer in flight when Stop closes the tap.
@@ -78,6 +79,7 @@ impl TrackRing {
             track,
             ring: Ring::new(capacity),
             starts: Ring::new(1024),
+            timing: Ring::new(TICK_RING),
             last_tick: AtomicU64::new(u64::MAX),
             writing: AtomicBool::new(false),
             dropped: AtomicU64::new(0),
@@ -87,9 +89,10 @@ impl TrackRing {
     fn push(&self, tick: u64, frames: &[f32], looping: bool, punches: &PunchRanges) {
         let last = self.last_tick.load(Ordering::Relaxed);
         let region = punches.at(tick);
+        let frame = (self.ring.written() / 2) as u64;
         if last == u64::MAX || punches.at(last) != region || (looping && region.is_some() && tick <= last) {
             let start = TakeStart {
-                frame: (self.ring.written() / 2) as u64,
+                frame,
                 tick: Some(tick),
                 previous_end: last.checked_add(1),
                 region,
@@ -101,6 +104,9 @@ impl TrackRing {
         }
         self.last_tick.store(tick, Ordering::Relaxed);
         let went = self.ring.push_with(frames.len(), |k| frames[k]);
+        if went == frames.len() {
+            self.timing.push_with(1, |_| TakeTick { frame, tick });
+        }
         self.dropped.fetch_add(((frames.len() - went) / 2) as u64, Ordering::Relaxed);
     }
 }
@@ -215,10 +221,11 @@ fn begin(s: &mut Session, pos: u32) {
         let name = crate::edit::mixer::name(s, t);
         names.push(if names.contains(&name) { format!("{name} ({t})") } else { name });
     }
+    let ppq = s.project.ppq.max(1);
     let mut recs = Vec::new();
     for (i, (&t, name)) in armed.iter().zip(&names).enumerate() {
         let takes = takes.clone();
-        match Recorder::start_from(dir.join(file_name(&project, now, name)), rate, move |out, starts, last| {
+        match Recorder::start_from(dir.join(file_name(&project, now, name)), rate, ppq, move |out, starts, points, last| {
             let ring = &takes.tracks[i];
             if !takes.on.load(Ordering::SeqCst) {
                 while ring.writing.load(Ordering::SeqCst) {
@@ -227,6 +234,7 @@ fn begin(s: &mut Session, pos: u32) {
             }
             ring.ring.pop_into(out);
             ring.starts.pop_into(starts);
+            ring.timing.pop_into(points);
             if last { ring.last_tick.load(Ordering::Relaxed).checked_add(1) } else { None }
         }) {
             Ok(w) => recs.push((t, Some(w))),
@@ -236,7 +244,6 @@ fn begin(s: &mut Session, pos: u32) {
             }
         }
     }
-    let ppq = s.project.ppq.max(1);
     let song_pos = (!s.song_mode()).then_some(pos);
     s.transport.record_tracks(Some(takes.clone()));
     s.track_rec = Some(TrackRec { takes, recs, rate, ppq, song_pos, ending: false });
@@ -452,6 +459,7 @@ pub fn comp_take(s: &Session, index: usize, selection: (u32, u32)) -> Result<Opt
         return Err("The recording sample is unavailable");
     }
     let mut out = clips.to_vec();
+    let mut clocks = HashMap::new();
     for (i, &clip) in clips.iter().enumerate() {
         let position = start.max(clip.position);
         let limit = end.min(clip.end());
@@ -465,12 +473,18 @@ pub fn comp_take(s: &Session, index: usize, selection: (u32, u32)) -> Result<Opt
         if track.is_some_and(|track| track.locked) {
             return Err("Unlock the affected recording take tracks first");
         }
-        if (position != clip.position || limit != clip.end()) && !has_audio(&clip) {
+        let cut = position != clip.position || limit != clip.end();
+        if cut && !has_audio(&clip) {
             return Err("An overlapping take's recording sample is unavailable");
         }
+        let timing = match (cut, clip.source, clip.timeline_length) {
+            (true, ClipSource::Channel(ch), Some(length)) if length == clip.length =>
+                clocks.entry(ch).or_insert_with(|| take_timing(s, ch)).as_ref(),
+            _ => None,
+        };
         let bounds = [(clip.position, position, clip.muted), (position, limit, mute), (limit, clip.end(), clip.muted)];
         for (part, (a, b, muted)) in bounds.into_iter().filter(|(a, b, _)| a < b).enumerate() {
-            let mut piece = take_piece(s, clip, a, b);
+            let mut piece = take_piece(s, clip, a, b, timing);
             piece.muted = muted;
             if part == 0 {
                 out[i] = piece;
@@ -484,14 +498,34 @@ pub fn comp_take(s: &Session, index: usize, selection: (u32, u32)) -> Result<Opt
     Ok((out != clips).then_some(out))
 }
 
-fn take_piece(s: &Session, original: Clip, start: u32, end: u32) -> Clip {
+fn take_timing(s: &Session, index: u16) -> Option<TakeTiming> {
+    let channel = s.project.channel(index)?;
+    let sound = &channel.sound;
+    let fx = &sound.fx;
+    if !playlist::natural_audio_rate(s, channel) || sound.start_offset() != 0.0 || sound.loop_points.is_some()
+        || fx.flags & os_model::SampleFx::REVERSE != 0 || fx.trim != 0
+        || fx.start() != 0.0 || fx.length() != 1.0 || fx.pogo != 256
+    {
+        return None;
+    }
+    let path = channel.sample_path.as_deref()?;
+    let wave = s.samples.wave(&s.settings, path)?;
+    let real = crate::plugins::resolve_sample(&s.settings, path);
+    TakeTiming::read(std::path::Path::new(&real), wave.rate, wave.frames)
+}
+
+fn take_piece(s: &Session, original: Clip, start: u32, end: u32, timing: Option<&TakeTiming>) -> Clip {
     if start == original.position && end == original.end() {
         return original;
     }
     let (source_start, source_end) = playlist::window(s, &original);
     let source_at = |tick| {
-        if tick == original.end() {
+        if tick == original.position {
+            source_start
+        } else if tick == original.end() {
             source_end
+        } else if let Some(timing) = timing.filter(|_| source_start.is_finite() && source_start <= source_end) {
+            timing.source_ms(source_start, tick - original.position, s.project.ppq).clamp(source_start, source_end)
         } else {
             source_start + playlist::clip_to_src(s, &original, f64::from(tick - original.position))
         }

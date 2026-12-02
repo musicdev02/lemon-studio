@@ -76,8 +76,10 @@ pub fn begin_in(s: &mut Session, input: Input, stream: Option<InputStream>, edit
     let rate = stream.as_ref().map(|s| s.rate);
     let dir = crate::data_folder::resolve(&s.project, s.path.as_deref()).or_else(crate::user_dir::theme_dir).unwrap_or_else(std::env::temp_dir).join("Recorded");
     let name = capture::file_name(&crate::backup::project_name(s.path.as_deref()), chrono::Local::now().naive_local());
+    let ppq = s.project.ppq.max(1);
+    let timing = (!editor).then(|| std::sync::Arc::new(crate::capture::Ring::new(crate::capture::TICK_RING)));
     capture().start(input.first, input.stereo);
-    let recorder = match Recorder::start(dir.join(name), rate.unwrap_or(48000)) {
+    let recorder = match Recorder::start_input(dir.join(name), rate.unwrap_or(48000), ppq, timing.clone()) {
         Ok(r) => r,
         Err(e) => {
             capture().stop();
@@ -86,13 +88,12 @@ pub fn begin_in(s: &mut Session, input: Input, stream: Option<InputStream>, edit
     };
     let start_tick = pos;
     let p = &s.project;
-    let ppq = p.ppq.max(1);
     let tempo = p.tick_tempo(s.tempo().max(1.0));
     let start_secs = os_engine::laws::tick_to_frame(f64::from(start_tick), ppq, tempo, 48000) as f64 / 48000.0;
     s.rec.audio = true;
     let split = !editor && crate::record::Opt::Loop.on(&s.settings);
     let punches = if editor { Default::default() } else { crate::capture::PunchRanges::of(&s.project) };
-    s.transport.begin_input_recording(split, rate, punches);
+    s.transport.begin_input_recording(split, rate, punches, timing);
     if let Some(previous) = s.audio_rec.take() {
         s.audio_rec_finishing.push_back(previous);
     }
