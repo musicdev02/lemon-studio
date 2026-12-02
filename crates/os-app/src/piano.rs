@@ -848,6 +848,19 @@ pub(crate) fn select_pitches(s: &mut State, a: u16, b: u16, base: &[usize]) {
     s.piano.select_filtered(s.pattern(), ch, sel);
 }
 
+/// Include each selected note's group within its owning channel.
+pub(crate) fn expand_groups(notes: &[Note], channel: u16, selected: &mut Vec<usize>) -> bool {
+    let groups: std::collections::HashSet<_> = selected.iter().filter_map(|&i| notes.get(i))
+        .filter_map(|n| (n.channel == channel && n.unk14 != 0).then_some(n.unk14)).collect();
+    if groups.is_empty() {
+        return false;
+    }
+    selected.extend(notes.iter().enumerate().filter_map(|(i, n)| (n.channel == channel && groups.contains(&n.unk14)).then_some(i)));
+    selected.sort_unstable();
+    selected.dedup();
+    true
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SpaceEdit {
     Insert { slice: bool },

@@ -747,15 +747,9 @@ fn select_filtered(s: &mut State, filter: SelectionFilter) -> Option<String> {
 fn select_group(s: &mut State) -> bool {
     let Some(ch) = piano::channel(s) else { return false };
     let mut selected = s.piano.selection(s.pattern(), Some(ch));
-    let notes = piano::notes(&s.session);
-    let groups: std::collections::HashSet<_> = selected.iter().filter_map(|&i| notes.get(i))
-        .filter_map(|n| (n.channel == ch && n.unk14 != 0).then_some(n.unk14)).collect();
-    if groups.is_empty() {
+    if !piano::expand_groups(piano::notes(&s.session), ch, &mut selected) {
         return false;
     }
-    selected.extend(notes.iter().enumerate().filter_map(|(i, n)| (n.channel == ch && groups.contains(&n.unk14)).then_some(i)));
-    selected.sort_unstable();
-    selected.dedup();
     s.piano.select(s.pattern(), ch, selected);
     true
 }
