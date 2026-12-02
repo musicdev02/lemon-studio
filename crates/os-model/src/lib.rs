@@ -1406,7 +1406,7 @@ pub struct Note {
     pub flags: u16,
     /// Byte 19: colour group in the low nibble, `MUTED` bit; other bits kept as read.
     pub group: u8,
-    /// Unknown record bytes 14–15, kept as read.
+    /// Selection group in record bytes 14–15 (0 = ungrouped).
     pub unk14: u16,
     /// Note repeat index 0..=14 (byte 17; 0 = off; spec: flp/events/patterns.md).
     pub repeat: u8,

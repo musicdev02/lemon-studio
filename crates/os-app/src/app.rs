@@ -294,6 +294,7 @@ pub enum Action {
     /// Event panel "Control" button and its menu entries (index into `Lane::ALL`).
     PianoLaneMenu,
     PianoColourMenu,
+    PianoOptionsMenu,
     PianoHelpersMenu,
     PianoProperties,
     /// Toolbar "Piano roll tools" button: the Tools menu (spec: ui/piano-roll.md §11).
@@ -8078,12 +8079,7 @@ impl App {
             // Piano roll editing keys (spec: ui/piano-roll.md §8).
             // Ctrl+A also makes the whole pattern the time selection, as FL does (spec: ui/piano-keys.md §4 rule 4).
             Key::Character(c) if ctrl && c.eq_ignore_ascii_case("a") && self.state.shown(Win::PianoRoll) => {
-                let s = &mut self.state;
-                if let Some(ch) = piano::channel(s) {
-                    let all = piano::notes(&s.session).iter().enumerate().filter(|(_, n)| n.channel == ch).map(|(i, _)| i).collect();
-                    s.piano.select(s.pattern(), ch, all);
-                    s.piano.range = Some((0, piano::pattern_end(&s.session)));
-                }
+                crate::piano_tools::select_all(&mut self.state);
             }
             Key::Character(c) if ctrl && c.eq_ignore_ascii_case("t") => self.toggle_typing(),
             Key::Character(c) if ctrl && !alt && !self.shift && c.eq_ignore_ascii_case("m") => self.toggle_metronome(),
@@ -9040,6 +9036,10 @@ impl App {
             Action::PianoColourMenu => {
                 let (x, y) = self.mouse;
                 s.playlist.popup = Some(crate::piano_tools::colour_menu(s, x, y + 10.0));
+            }
+            Action::PianoOptionsMenu => {
+                let (x, y) = self.mouse;
+                s.playlist.popup = Some(crate::piano_tools::options_menu(s, x, y + 10.0));
             }
             Action::PianoHelpersMenu => {
                 let (x, y) = self.mouse;
@@ -16337,6 +16337,7 @@ mod tests {
     #[test]
     fn piano_colour_pick_recolour_select_and_roundtrip() {
         use crate::piano_tools::NCmd;
+        use crate::playlist::Cmd;
         let (mut app, mut c) = piano_with_note(100);
         let ch = piano::channel(&app.state).unwrap();
         let pattern = app.state.pattern();
@@ -16385,6 +16386,7 @@ mod tests {
     #[test]
     fn piano_helpers_stamp_a_chord_in_one_undo_step() {
         use crate::piano_tools::NCmd;
+        use crate::playlist::Cmd;
         let (mut app, mut c) = piano_with_note(100);
         let button = hit_rect(&app, &Action::PianoHelpersMenu);
         click(&mut app, &mut c, button);
@@ -16442,6 +16444,34 @@ mod tests {
         assert!(piano::notes(&app.state.session)[0].slide());
         app.undo_key(false);
         assert!(!piano::notes(&app.state.session)[0].slide());
+    }
+
+    #[test]
+    fn piano_options_note_groups_use_the_saved_group_id() {
+        use crate::piano_tools::NCmd;
+        use crate::playlist::Cmd;
+        let (mut app, mut c) = piano_with_note(100);
+        let (pattern, channel) = (app.state.pattern(), piano::channel(&app.state).unwrap());
+        let rows = &mut piano::pattern_mut(&mut app.state.session).notes;
+        rows[0].set_colour(5);
+        rows.push(Note { key: 64, ..rows[0] });
+        rows.push(Note { channel: channel + 1, unk14: 1, ..rows[0] });
+        app.state.piano.select(pattern, channel, vec![0, 1]);
+        let button = hit_rect(&app, &Action::PianoOptionsMenu);
+        click(&mut app, &mut c, button);
+        let items = &app.state.playlist.popup.as_ref().unwrap().items;
+        let group = items.iter().position(|item| item.cmd == Cmd::Piano(NCmd::Group(true))).unwrap();
+        let choice = hit_rect(&app, &Action::PlPopup(group));
+        click(&mut app, &mut c, choice);
+        assert_eq!(piano::notes(&app.state.session).iter().map(|n| n.unk14).collect::<Vec<_>>(), [2, 2, 1]);
+        assert_eq!(piano::notes(&app.state.session)[0].colour(), 5);
+        app.state.piano.select(pattern, channel, vec![0]);
+        crate::playlist::run(&mut app, Cmd::Piano(NCmd::SelectGroup));
+        assert_eq!(app.state.piano.selection(pattern, Some(channel)), [0, 1]);
+        crate::playlist::run(&mut app, Cmd::Piano(NCmd::Group(false)));
+        assert_eq!(piano::notes(&app.state.session).iter().map(|n| n.unk14).collect::<Vec<_>>(), [0, 0, 1]);
+        app.undo_key(false);
+        assert_eq!(piano::notes(&app.state.session).iter().map(|n| n.unk14).collect::<Vec<_>>(), [2, 2, 1]);
     }
 
     /// A clicked note sounds at its own velocity, and keeps it when dragged to other keys (issue #384).

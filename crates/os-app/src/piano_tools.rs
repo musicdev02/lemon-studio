@@ -49,6 +49,14 @@ pub enum NCmd {
     ScaleRoot(u8),
     Scale(usize),
     Stamp(usize),
+    Properties,
+    SelectAll,
+    ClearSelection,
+    SelectGroup,
+    Group(bool),
+    FitNotes,
+    EventPanel,
+    NewNoteFlag(crate::note_properties::Flag),
 }
 
 fn item(label: &'static str, c: NCmd) -> PItem {
@@ -96,6 +104,35 @@ pub fn helpers_menu(s: &State, x: f32, y: f32) -> Popup {
         stamps.push(item(chords::label(k), NCmd::Stamp(k)).mark(Mark::Radio(s.piano.stamp == k)));
     }
     let items = vec![PItem::sub("Scale root", roots), PItem::sub("Scale highlighting", scales), PItem::sub("Chord stamp", stamps)];
+    Popup { x, y, items, sub: None, scroll: [0; 2] }
+}
+
+pub fn options_menu(s: &State, x: f32, y: f32) -> Popup {
+    use crate::note_properties::Flag;
+    use NCmd::*;
+    let on = |flag: Flag| s.piano.last_controls.is_some_and(|n| flag.is_on(&n));
+    let items = vec![
+        PItem::head("File"),
+        PItem::new("Import MIDI file...", Cmd::MidiImport(true)),
+        PItem::new("Export as MIDI file...", Cmd::MidiExport(true)),
+        PItem::head("Edit"),
+        item("Note properties...", Properties),
+        item("Duplicate", Duplicate).key("Ctrl+B"),
+        item("Group selected notes", Group(true)),
+        item("Ungroup selected notes", Group(false)),
+        PItem::head("Select"),
+        item("All notes", SelectAll).key("Ctrl+A"),
+        item("Deselect", ClearSelection).key("Ctrl+D"),
+        item("Select notes in the selected groups", SelectGroup),
+        PItem::head("View"),
+        item("Ghost channels", Ghosts).key("Alt+V").mark(Mark::Check(s.piano.ghosts)),
+        item("Event panel", EventPanel).mark(Mark::Check(!s.piano.split.panel_collapsed())),
+        item("Fit notes", FitNotes),
+        item("Add time marker", AddMarker).key("Alt+T"),
+        PItem::head("New notes"),
+        item("Slide", NewNoteFlag(Flag::Slide)).mark(Mark::Check(on(Flag::Slide))),
+        item("Portamento", NewNoteFlag(Flag::Portamento)).mark(Mark::Check(on(Flag::Portamento))),
+    ];
     Popup { x, y, items, sub: None, scroll: [0; 2] }
 }
 
@@ -448,9 +485,96 @@ pub fn run(app: &mut App, cmd: NCmd) -> Option<String> {
             s.piano.tool = piano::Tool::Draw;
             return Some(if stamp == 0 { "Piano roll: draw single notes".into() } else { format!("Piano roll: click the grid to stamp {}", crate::chords::label(stamp)) });
         }
+        NCmd::Properties => {
+            app.open_note_properties(None);
+            return None;
+        }
+        NCmd::SelectAll => {
+            select_all(s);
+            return None;
+        }
+        NCmd::ClearSelection => {
+            s.piano.clear_selection();
+            return None;
+        }
+        NCmd::SelectGroup => {
+            return Some(if select_group(s) { "Selected all notes in the groups" } else { "Select a grouped note first" }.into());
+        }
+        NCmd::Group(group) => {
+            change_group(s, group);
+            return None;
+        }
+        NCmd::FitNotes => {
+            let grid = crate::views::piano::grid_rect(s);
+            s.piano.scroll_x = 0.0;
+            piano::auto_zoom(s, grid);
+            return None;
+        }
+        NCmd::EventPanel => {
+            s.piano.split = s.piano.split.toggled();
+            crate::piano_split::save(s.piano.split);
+            return None;
+        }
+        NCmd::NewNoteFlag(flag) => {
+            flag.toggle(s.piano.last_controls.get_or_insert_with(|| Note::step(0, 0)));
+            return None;
+        }
     };
     s.session.dirty = true;
     Some(msg)
+}
+
+pub fn select_all(s: &mut State) {
+    if let Some(ch) = piano::channel(s) {
+        let all = piano::notes(&s.session).iter().enumerate().filter_map(|(i, n)| (n.channel == ch).then_some(i)).collect();
+        s.piano.select(s.pattern(), ch, all);
+        s.piano.range = Some((0, piano::pattern_end(&s.session)));
+    }
+}
+
+/// Expand the selection to every note in the selected notes' groups, within the current piano roll channel.
+fn select_group(s: &mut State) -> bool {
+    let Some(ch) = piano::channel(s) else { return false };
+    let mut selected = s.piano.selection(s.pattern(), Some(ch));
+    let notes = piano::notes(&s.session);
+    let groups: std::collections::HashSet<_> = selected.iter().filter_map(|&i| notes.get(i))
+        .filter_map(|n| (n.channel == ch && n.unk14 != 0).then_some(n.unk14)).collect();
+    if groups.is_empty() {
+        return false;
+    }
+    selected.extend(notes.iter().enumerate().filter_map(|(i, n)| (n.channel == ch && groups.contains(&n.unk14)).then_some(i)));
+    selected.sort_unstable();
+    selected.dedup();
+    s.piano.select(s.pattern(), ch, selected);
+    true
+}
+
+fn change_group(s: &mut State, group: bool) {
+    let Some(ch) = piano::channel(s) else { return };
+    let notes = piano::notes(&s.session);
+    let selected: Vec<_> = s.piano.selection(s.pattern(), Some(ch)).into_iter().filter(|&i| {
+        notes.get(i).is_some_and(|n| n.channel == ch && (group || n.unk14 != 0))
+    }).collect();
+    let id = if group {
+        if selected.len() < 2 {
+            s.message = Some("Select at least two notes to group them".into());
+            return;
+        }
+        let used: std::collections::HashSet<_> = notes.iter().map(|n| n.unk14).collect();
+        let Some(id) = (1..=u16::MAX).find(|i| !used.contains(i)) else { return };
+        id
+    } else {
+        if selected.is_empty() {
+            return;
+        }
+        0
+    };
+    piano::snapshot_as(&mut s.session, if group { "Piano roll group notes" } else { "Piano roll ungroup notes" });
+    let notes = &mut piano::pattern_mut(&mut s.session).notes;
+    for i in selected {
+        notes[i].unk14 = id;
+    }
+    s.session.dirty = true;
 }
 
 /// Add a time marker to the current pattern at `tick` snapped down to a step (§10a). Saved with the pattern
