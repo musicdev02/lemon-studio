@@ -102,7 +102,7 @@ pub enum MHit {
     SlotName(u8),
     SlotArrow(u8),
     SlotLed(u8),
-    /// A loaded effect in an Extra large insert strip, even if another track is selected.
+    /// An effect slot in an Extra large strip, even if another track is selected.
     StripEffect(u16, u8),
     /// The level scale column.
     Scale,
@@ -579,7 +579,7 @@ pub fn hit(app: &mut App, h: MHit) -> Option<String> {
         }
         MHit::SlotName(i) | MHit::StripEffect(_, i) => {
             if let MHit::StripEffect(track, _) = h {
-                slot_name(&s.session, track, i)?;
+                self::track(&s.session, track)?.slots.get(usize::from(i))?;
                 select(s, track, ctrl);
             }
             let t = s.selected_mixer;
@@ -776,7 +776,7 @@ pub fn right(app: &mut App, h: MHit) -> bool {
         // The slot's plugin menu, like a left click (spec: ui/plugin-menu.md §1).
         MHit::SlotArrow(i) | MHit::StripEffect(_, i) => {
             if let MHit::StripEffect(track, _) = h {
-                if slot_name(&s.session, track, i).is_none() {
+                if self::track(&s.session, track).and_then(|m| m.slots.get(usize::from(i))).is_none() {
                     return false;
                 }
                 select(s, track, false);
@@ -2635,6 +2635,16 @@ mod tests {
         a.mouse_down_right();
         assert_eq!(a.state.selected_mixer, 0);
         assert!(a.state.playlist.popup.as_ref().unwrap().items.iter().any(|item| item.cmd == Cmd::Mixer(MCmd::SlotDelete(2))));
+
+        a.state.playlist.popup = None;
+        track_mut(&mut a.state.session, 1).unwrap().slots[4] = None;
+        a.paint(&mut canvas, None);
+        let target = get(&a, row(1, 4));
+        a.mouse_move(target.cx(), target.cy());
+        a.mouse_down_right();
+        assert_eq!(a.state.selected_mixer, 1);
+        assert!(a.state.shown(Win::PluginPalette));
+        assert_eq!(a.state.palette.target, crate::plugin_menu::Target::Fx(Some(4)));
     }
 
     fn app() -> App {

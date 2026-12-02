@@ -766,28 +766,37 @@ fn strip(ui: &mut Ui, s: &State, n: u16, left: f32, bottom: f32, _: &FrameInfo, 
     ui.c.pop_clip();
 }
 
-/// Loaded slots in mixer order, with their bypass state and the same menu as the selected track's panel.
+/// Slots in mixer order, with bypass state and direct access to the editor, menu or effect picker.
 fn strip_effects(ui: &mut Ui, s: &State, track: u16, area: Rect, clip: Rect) {
     if clip.intersect(&area).is_empty() {
         return;
     }
     let Some(mixer) = mx::track(&s.session, track) else { return };
-    let effects: Vec<_> = (0..10).filter_map(|slot| Some((slot, mx::slot_name(&s.session, track, slot)?))).collect();
-    let height = (area.h / effects.len().max(1) as f32).min(16.0).floor();
+    let first_free = mixer.slots.iter().position(Option::is_none);
+    let height = (area.h / mixer.slots.len() as f32).min(16.0).floor();
     let px = (height as u16).saturating_sub(2).clamp(8, 11);
     let font = Font::new(px);
-    for (row, (slot, name)) in effects.into_iter().enumerate() {
-        let row = Rect::new(area.x, area.y + row as f32 * height, area.w, height - 1.0);
-        let enabled = mixer.slot_on[usize::from(slot)];
-        let hint = if enabled { name.clone() } else { format!("{name} (bypassed)") };
-        let hover = ui.hit_in(clip, row, Action::Mix(MHit::StripEffect(track, slot)), hint);
-        ui.c.fill_rrect(row, 3.0, if hover { ui.t.s(0x394249) } else { ui.t.s(0x292e31) });
-        ui.c.fill_circle(row.x + 5.0, row.cy(), 2.0, if enabled { ui.t.accent } else { ui.t.s(0x6b7175) });
+    for (slot, plugin) in mixer.slots.iter().enumerate() {
+        let row = Rect::new(area.x, area.y + slot as f32 * height, area.w, height - 1.0);
+        let name = plugin.as_ref().and_then(|_| mx::slot_name(&s.session, track, slot as u8));
+        let enabled = mixer.slot_on[slot];
+        let hint = match &name {
+            Some(name) if enabled => name.clone(),
+            Some(name) => format!("{name} (bypassed)"),
+            None => format!("Add effect in slot {}", slot + 1),
+        };
+        let hover = ui.hit_in(clip, row, Action::Mix(MHit::StripEffect(track, slot as u8)), hint);
+        let (caption, color) = if let Some(name) = name.as_deref() {
+            let dot = if enabled { ui.t.accent } else { ui.t.s(0x6b7175) };
+            ui.c.fill_rrect(row, 3.0, if hover { ui.t.s(0x394249) } else { ui.t.s(0x292e31) });
+            ui.c.fill_circle(row.x + 5.0, row.cy(), 2.0, dot);
+            (name, if enabled { ui.t.tx(0xd5dce0) } else { ui.t.s(0x9ca4a8) })
+        } else {
+            ui.c.fill_rrect(row, 3.0, if hover { ui.t.s(0x394249) } else { ui.t.s(0x24282a) });
+            (if hover || first_free == Some(slot) { "Add effect" } else { "" }, ui.t.text_dim)
+        };
         let label = Rect::new(row.x + 10.0, row.y, row.w - 12.0, row.h);
-        ui.c.push_clip(label);
-        let color = if enabled { ui.t.tx(0xd5dce0) } else { ui.t.s(0x9ca4a8) };
-        ui.c.text(font, label.x, label.y + (label.h - px as f32) * 0.5, color, &name);
-        ui.c.pop_clip();
+        ui.c.text_clip(font, label.x, label.y + (label.h - px as f32) * 0.5, label.w, color, caption);
     }
 }
 
