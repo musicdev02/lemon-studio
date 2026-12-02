@@ -36,6 +36,10 @@ on:
         description: "Package codex-dex previews without the release updater"
         type: boolean
         default: false
+      preview_source_run:
+        description: "Reuse Windows and Linux packages from this codex-dex preview run and build only macOS"
+        type: string
+        default: ""
       rehearse_tag:
         description: "With dry run: rehearse this release tag (e.g. v0.1.0) instead of a nightly"
         type: string
@@ -45,7 +49,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: release
+  group: ${{ inputs.preview_source_run != '' && 'codex-dex-preview-recovery' || 'release' }}
   cancel-in-progress: false
 
 env:
@@ -65,6 +69,7 @@ jobs:
       previous: ${{ steps.plan.outputs.previous }}
       sha: ${{ steps.plan.outputs.sha }}
       skip: ${{ steps.plan.outputs.skip }}
+      source_sha: ${{ steps.recovery.outputs.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -73,6 +78,24 @@ jobs:
       - name: Check preview scope
         if: inputs.branch_preview
         run: test "$GITHUB_REF" = refs/heads/codex-dex
+
+      - name: Validate preview source
+        id: recovery
+        if: inputs.preview_source_run != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN: ${{ inputs.preview_source_run }}
+          BRANCH_PREVIEW: ${{ inputs.branch_preview }}
+        run: |
+          set -euo pipefail
+          test "$BRANCH_PREVIEW" = true
+          test "$GITHUB_REF" = refs/heads/codex-dex
+          [[ "$SOURCE_RUN" =~ ^[0-9]+$ ]]
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN" \
+            --jq 'select(.head_branch == "codex-dex" and .event == "workflow_dispatch" and .path == ".github/workflows/release.yml") | .head_sha')
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          git merge-base --is-ancestor "$sha" HEAD
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
       - name: Check the signing key is set up
         if: ${{ !inputs.branch_preview }}
@@ -101,17 +124,7 @@ jobs:
     strategy:
       fail-fast: ${{ !inputs.branch_preview }}
       matrix:
-        include:
-          - name: Windows
-            os: windows-latest
-            platform: windows-x86_64
-          # An older Ubuntu than CI's: the AppImage runs where its C and C++ runtimes are at least this old.
-          - name: Linux
-            os: ubuntu-22.04
-            platform: linux-x86_64
-          - name: macOS
-            os: macos-latest
-            platform: macos-aarch64
+        include: ${{ fromJSON(inputs.preview_source_run != '' && '[{"name":"macOS","os":"macos-15","platform":"macos-aarch64"}]' || '[{"name":"Windows","os":"windows-latest","platform":"windows-x86_64"},{"name":"Linux","os":"ubuntu-22.04","platform":"linux-x86_64"},{"name":"macOS","os":"macos-latest","platform":"macos-aarch64"}]') }}
     env:
       LEMON_CHANNEL: ${{ needs.plan.outputs.channel }}
       LEMON_VERSION: ${{ needs.plan.outputs.version }}
@@ -123,7 +136,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.plan.outputs.sha }}
+          ref: ${{ needs.plan.outputs.source_sha || needs.plan.outputs.sha }}
 
       - name: Install Linux packages
         if: runner.os == 'Linux'
@@ -213,6 +226,59 @@ jobs:
           name: ${{ matrix.platform }}
           path: dist/*
           if-no-files-found: error
+
+  publish-preview-downloads:
+    name: Publish public Windows and Linux downloads
+    if: inputs.branch_preview && inputs.preview_source_run != ''
+    needs: plan
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.preview_source_run }}
+          pattern: '{windows-x86_64,linux-x86_64}'
+          path: dist
+      - name: Publish preview release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.plan.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          windows=dist/windows-x86_64/LemonStudio.exe
+          linux=dist/linux-x86_64/LemonStudio.AppImage
+          test -s "$windows"
+          test -s "$linux"
+          tag="codex-dex-preview-${SOURCE_SHA:0:8}"
+          gh release create "$tag" "$windows" "$linux" --repo "$GITHUB_REPOSITORY" \
+            --target "$SOURCE_SHA" --prerelease --latest=false --title "Lemon Studio codex-dex preview" \
+            --notes "Manual-install branch preview. Automatic updates are disabled."
+
+  publish-preview-macos:
+    name: Publish public macOS download
+    if: inputs.branch_preview && inputs.preview_source_run != ''
+    needs: [plan, build, publish-preview-downloads]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-aarch64
+          path: dist
+      - name: Upload macOS package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ needs.plan.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          packages=(dist/LemonStudio-*-macos-aarch64.zip)
+          test "${#packages[@]}" -eq 1
+          test -s "${packages[0]}"
+          unzip -tq "${packages[0]}"
+          gh release upload "codex-dex-preview-${SOURCE_SHA:0:8}" \
+            "${packages[0]}#macOS Apple silicon" --repo "$GITHUB_REPOSITORY"
 
   publish:
     name: Publish
