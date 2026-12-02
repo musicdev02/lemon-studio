@@ -12,7 +12,7 @@
 // spec: ui/zipped-projects.md
 
 #![allow(deprecated)] // writes the project directly (`crate::locked`; control-plane step 14 removes this)
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -256,20 +256,24 @@ pub struct Pack {
 impl Pack {
     /// The archived model uses paths relative to itself; the normal project keeps its original paths. Reserve the
     /// names of missing sources so opening the archive cannot replace a missing source with a packaged namesake.
-    pub fn gather(&mut self, st: &crate::settings_file::SettingsStore, p: &mut os_model::Project) {
+    pub fn gather(&mut self, st: &crate::settings_file::SettingsStore, p: &mut os_model::Project) -> Result<(), &'static str> {
         let mut available = Vec::new();
+        let mut latin1 = HashSet::new();
         for ch in &mut p.channels {
-            visit_media(ch, |stored| {
+            visit_media(ch, |stored, latin1_only| {
                 if !stored.trim().is_empty() {
                     let real = PathBuf::from(crate::plugins::resolve_sample(st, stored));
                     if real.is_file() {
+                        if latin1_only {
+                            latin1.insert(real.clone());
+                        }
                         available.push((stored.to_owned(), real));
                     } else {
                         self.missing.push(file_name(stored).to_owned());
                     }
                 }
                 None
-            });
+            })?;
         }
         let mut paths = HashMap::new();
         for (stored, real) in available {
@@ -277,6 +281,11 @@ impl Pack {
                 Some((_, n)) => n.clone(),
                 None => {
                     let original = real.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                    let original = if latin1.contains(&real) {
+                        original.chars().map(|c| if u8::try_from(c).is_ok() { c } else { '_' }).collect()
+                    } else {
+                        original
+                    };
                     let name = self.free_name(&original);
                     // A stock sampler may store its path in a single-byte length field.
                     let name = if name.len() > 253 {
@@ -294,8 +303,9 @@ impl Pack {
             paths.insert(stored, format!("./{name}"));
         }
         for ch in &mut p.channels {
-            visit_media(ch, |stored| paths.get(stored).cloned());
+            visit_media(ch, |stored, _| paths.get(stored).cloned())?;
         }
+        Ok(())
     }
 
     /// `name`, else `<stem>_2.<ext>` and on, so no two files in the zip share a name (case does not count).
@@ -318,9 +328,9 @@ impl Pack {
 }
 
 /// Visits paths understood by the writer. A callback returning no replacement leaves the original bytes in place.
-fn visit_media(ch: &mut os_model::Channel, mut map: impl FnMut(&str) -> Option<String>) {
+fn visit_media(ch: &mut os_model::Channel, mut map: impl FnMut(&str, bool) -> Option<String>) -> Result<(), &'static str> {
     if let Some(path) = &mut ch.sample_path
-        && let Some(replacement) = map(path)
+        && let Some(replacement) = map(path, false)
     {
         *path = replacement;
     }
@@ -329,7 +339,7 @@ fn visit_media(ch: &mut os_model::Channel, mut map: impl FnMut(&str) -> Option<S
         && let Some(raw) = &mut ch.plugin_state
         && raw.starts_with(&lemon_slicer::state::VERSION.to_le_bytes())
         && let Some(mut state) = lemon_slicer::state::State::parse(raw)
-        && let Some(replacement) = map(&state.path())
+        && let Some(replacement) = map(&state.path(), false)
     {
         state.set_path(&replacement);
         *raw = state.to_bytes();
@@ -338,10 +348,11 @@ fn visit_media(ch: &mut os_model::Channel, mut map: impl FnMut(&str) -> Option<S
     if crate::drums::is_fpc(ch)
         && let Some(raw) = &mut ch.plugin_state
         && let Some(mut state) = lemon_drum_sampler::state::State::parse(raw)
-        && state.map_sample_paths(map)
+        && state.map_sample_paths(|path| map(path, false))
     {
         *raw = state.to_bytes();
     }
+    crate::soundfont::map_media(ch, |path| map(path, true))
 }
 
 fn portable_name(name: &str) -> bool {
@@ -549,10 +560,51 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(feature = "stock-soundfont")]
+    #[test]
+    fn archived_soundfont_resolves_beside_the_project_and_keeps_its_state() {
+        use lemon_soundfont::{params::PATH_FIELD, state::State};
+
+        let dir = temp("font");
+        let source = dir.join("Kit.sf2");
+        let bytes = b"font file carried unchanged";
+        std::fs::write(&source, bytes).unwrap();
+        let mut font = State::default();
+        font.set_path(source.to_str().unwrap());
+        let mut raw = font.to_bytes();
+        raw.extend([9, 18, 27]);
+        let mut project = crate::projects::test_project();
+        project.channels.truncate(1);
+        let ch = &mut project.channels[0];
+        ch.kind = os_model::ChannelKind::Plugin;
+        ch.plugin = Some(crate::soundfont::FILE_NAME.into());
+        ch.sample_path = None;
+        ch.plugin_state = Some(raw);
+
+        let archive = archive_project(&dir, project, |pack| {
+            assert_eq!(pack.files, [(source.clone(), "Kit.sf2".into())]);
+            std::fs::remove_file(&source).unwrap();
+        });
+        let (_, reopened, _) = crate::project_io::read(&archive).unwrap();
+        let reopened = reopened.channels[0].plugin_state.as_deref().unwrap();
+        font.set_path("./Kit.sf2");
+        let mut expected = font.to_bytes();
+        expected.extend([9, 18, 27]);
+        assert_eq!(reopened, expected);
+        os_engine::sample::set_thread_search_folders(vec![archive.parent().unwrap().to_owned()]);
+        let state = crate::soundfont::plugin_state(&crate::settings_file::SettingsStore::memory(), reopened);
+        let (_, json) = os_hostlink::state::json(&state);
+        let json: serde_json::Value = serde_json::from_slice(json).unwrap();
+        let font_path = PathBuf::from(serde_json::from_str::<String>(json["fields"][PATH_FIELD].as_str().unwrap()).unwrap());
+        assert_eq!(font_path, archive.with_file_name("Kit.sf2"));
+        assert_eq!(std::fs::read(font_path).unwrap(), bytes);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[cfg(any(feature = "stock-slicer", feature = "stock-drum-sampler", feature = "stock-soundfont"))]
     fn archive_project(dir: &Path, mut project: os_model::Project, after_write: impl FnOnce(&Pack)) -> PathBuf {
         let mut pack = Pack { project: "Song.lemon".into(), ..Pack::default() };
-        pack.gather(&crate::settings_file::SettingsStore::memory(), &mut project);
+        pack.gather(&crate::settings_file::SettingsStore::memory(), &mut project).unwrap();
         let bytes = os_flp::project::create(&project).unwrap().to_bytes().unwrap();
         let zip = dir.join("Song.zip");
         let (done, total) = (AtomicU64::new(0), AtomicU64::new(0));

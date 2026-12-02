@@ -69,9 +69,11 @@ fn prepare(app: &mut App, zip: &Path) -> Result<(Vec<u8>, Pack), String> {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let temp = std::env::temp_dir().join(format!("lemon-zip-{}-{nanos}.{ext}", std::process::id()));
     let settings = app.state.session.settings.clone();
-    let saved = app.save_copy_with(temp.clone(), &mut |p| pack.gather(&settings, p));
+    let mut gathered = Ok(());
+    let saved = app.save_copy_with(temp.clone(), &mut |p| gathered = pack.gather(&settings, p));
     let bytes = std::fs::read(&temp);
     let _ = std::fs::remove_file(&temp);
+    gathered.map_err(str::to_owned)?;
     match saved {
         None => Err("wait until the project has loaded".into()),
         Some(Err(e)) => Err(e),
