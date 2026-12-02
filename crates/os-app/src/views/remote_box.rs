@@ -13,7 +13,7 @@ use os_ui::{Color, Font, Rect};
 
 use super::settings::{led, value_red};
 use crate::app::{Action, State, Ui};
-use crate::remote::{LinkBox, RAct};
+use crate::remote::{InputKind, LinkBox, RAct};
 
 /// The box's size (spec §2).
 pub const SIZE: (f32, f32) = (270.0, 373.0);
@@ -59,18 +59,20 @@ pub fn paint(ui: &mut Ui, s: &State, b: &LinkBox) {
     group(ui, r, gy, 112.0, "MIDI controller");
     let port = b.port.map_or_else(|| "---".into(), |p| p.to_string());
     let ch = (b.ch + 1).to_string();
-    let cc = b.cc.map_or_else(|| "---".into(), |c| c.to_string());
+    let cc = b.cc.filter(|_| b.input != InputKind::Bend).map_or_else(|| "---".into(), |c| c.to_string());
     for (i, (label, v, a, hint)) in [
         ("Port", port, RAct::Port, "MIDI input port number (--- = any device)"),
         ("Channel", ch, RAct::Channel, "MIDI channel number"),
-        if all { ("First ctrl", cc, RAct::Ctrl, "Controller of the first parameter (the next ones follow)") } else { ("Ctrl", cc, RAct::Ctrl, "Continuous Controller number") },
+        if all { ("First ctrl", cc, RAct::Ctrl, "Controller of the first parameter (the next ones follow)") } else { ("Ctrl", cc, RAct::Ctrl, "Controller number (MSB for a 14-bit CC pair)") },
     ]
     .into_iter()
     .enumerate()
     {
         let bx = Rect::new(r.x + 20.0 + 62.0 * i as f32, gy + 38.0, 50.0, 21.0);
         ui.c.text(Font::new(12), bx.x, gy + 22.0, dim, label);
-        hit(ui, bx, a, hint);
+        if a != RAct::Ctrl || b.input != InputKind::Bend {
+            hit(ui, bx, a, hint);
+        }
         value_red(ui, bx, &v);
     }
     check(ui, r.x + 30.0, gy + 76.0, b.auto, RAct::Auto, "Auto detect", "Just move your MIDI controller");
@@ -83,6 +85,12 @@ pub fn paint(ui: &mut Ui, s: &State, b: &LinkBox) {
     let hov = hit(ui, mode, RAct::Mode, "How to treat a note or button link (click for the next)");
     combo(ui, mode, b.mode.name(), hov);
     ui.c.text(f, mode.right() + 8.0, mode.y + 3.0, t.text, "Mode");
+
+    if !all {
+        let input = Rect::new(r.x + 154.0, mode.y, 96.0, 21.0);
+        let hover = hit(ui, input, RAct::Input, "Input type. Select 14-bit CC before learning a paired controller");
+        combo(ui, input, b.input.name(), hover);
+    }
 
     // Mapping formula.
     let gy = r.y + 184.0;

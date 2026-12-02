@@ -45,6 +45,7 @@ pub struct Play {
     pub pedal: bool,
     /// The row bent by pitch bend, while off centre.
     pub bend_row: Option<usize>,
+    bend_source: Option<(Arc<str>, u8)>,
     /// Generator muting keys held with Toggle on release on: (key, row).
     pub muted: Vec<(u8, usize)>,
 }
@@ -136,9 +137,9 @@ pub fn release_of(st: &SettingsStore, v: u8) -> u8 {
 
 /// Plays messages `evs`, oldest first, with notes going to `to`; returns what else they do, in order. With Enable MIDI
 /// remote control off, all are ignored.
-pub fn events_in(s: &mut Session, evs: Vec<Ev>, to: To) -> Vec<Then> {
+pub fn events_in(s: &mut Session, evs: impl IntoIterator<Item = Ev>, to: To) -> Vec<Then> {
     let mut then = Vec::new();
-    if evs.is_empty() || !cfg::Switch::Remote.on(&s.settings) {
+    if !cfg::Switch::Remote.on(&s.settings) {
         return then;
     }
     for ev in evs {
@@ -148,19 +149,36 @@ pub fn events_in(s: &mut Session, evs: Vec<Ev>, to: To) -> Vec<Then> {
             Msg::Off { ch, key, vel } => note_off(s, ch, key, vel, ev.at, &mut then),
             Msg::Cc { n: 64, v, .. } if s.settings.check(&prefs::FOOT_PEDAL) => pedal(s, v >= 64, ev.at, &mut then),
             Msg::Cc { ch, n, v } => then.push(Then::Cc { dev: ev.dev, ch, n, v }),
-            Msg::Bend { .. } => {
-                if to.row < s.project.channels.len() {
-                    s.sync_live();
-                    if let Some(b) = ev.msg.bytes() {
-                        s.live(Live::Midi { row: to.row, bytes: b, bend_cents: 200.0 });
-                    }
-                    s.midi_play.bend_row = Some(to.row);
-                }
-            }
+            Msg::Bend { .. } => bend_in(s, ev.dev, ev.msg, to.row),
             Msg::Pressure { .. } | Msg::Poly { .. } | Msg::Program { .. } => forward_in(s, ev.msg, to.row),
         }
     }
     then
+}
+
+/// Forward unmatched pitch bend and remember the row that must be centred when input moves away.
+pub fn bend_in(s: &mut Session, device: Arc<str>, msg: Msg, row: usize) {
+    if let Msg::Bend { ch, .. } = msg
+        && row < s.project.channels.len()
+    {
+        forward_in(s, msg, row);
+        s.midi_play.bend_row = Some(row);
+        s.midi_play.bend_source = Some((device, ch));
+    }
+}
+
+/// A bend newly taken by a mapping can no longer send its centre to the instrument.
+pub fn release_bend_source(s: &mut Session, device: &str, ch: u8) {
+    if s.midi_play.bend_source.as_ref().is_some_and(|(d, c)| &**d == device && *c == ch) {
+        clear_bend(s);
+    }
+}
+
+fn clear_bend(s: &mut Session) {
+    s.midi_play.bend_source = None;
+    if let Some(row) = s.midi_play.bend_row.take() {
+        s.live(Live::Midi { row, bytes: [0xe0, 0, 64], bend_cents: 200.0 });
+    }
 }
 
 /// A message for the hosted instrument of rack row `row`, on MIDI channel 1 (spec §4).
@@ -172,9 +190,8 @@ pub fn forward_in(s: &mut Session, m: Msg, row: usize) {
 
 /// The bent row returns to the centre when notes go to another (spec §4).
 pub fn unbend_in(s: &mut Session, row: usize) {
-    if let Some(bent) = s.midi_play.bend_row.filter(|&r| r != row) {
-        s.midi_play.bend_row = None;
-        s.live(Live::Midi { row: bent, bytes: [0xe0, 0, 64], bend_cents: 200.0 });
+    if s.midi_play.bend_row.is_some_and(|bent| bent != row) {
+        clear_bend(s);
     }
 }
 

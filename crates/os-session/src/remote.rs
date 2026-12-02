@@ -90,6 +90,83 @@ pub const SMOOTH_MIN: u16 = 10;
 pub const SMOOTH_MAX: u16 = 1000;
 pub const SMOOTH_DEFAULT: u16 = 100;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InputKind {
+    #[default]
+    Cc7,
+    Cc14,
+    Bend,
+}
+
+impl InputKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Cc7 => "7-bit CC",
+            Self::Cc14 => "14-bit CC",
+            Self::Bend => "Pitch bend",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Cc7 => Self::Cc14,
+            Self::Cc14 => Self::Bend,
+            Self::Bend => Self::Cc7,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Controller {
+    Cc7(u8),
+    Cc14(u8),
+    Bend,
+}
+
+impl Controller {
+    pub fn kind(self) -> InputKind {
+        match self {
+            Self::Cc7(_) => InputKind::Cc7,
+            Self::Cc14(_) => InputKind::Cc14,
+            Self::Bend => InputKind::Bend,
+        }
+    }
+
+    pub fn cc(self) -> Option<u8> {
+        match self {
+            Self::Cc7(cc) | Self::Cc14(cc) => Some(cc),
+            Self::Bend => None,
+        }
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            Self::Cc7(cc) => format!("ctrl {cc}"),
+            Self::Cc14(cc) => format!("14-bit CC {cc} / {}", u16::from(cc) + 32),
+            Self::Bend => "pitch bend".into(),
+        }
+    }
+
+    fn text(self) -> String {
+        match self {
+            Self::Cc7(cc) => cc.to_string(),
+            Self::Cc14(cc) => format!("cc14:{cc}"),
+            Self::Bend => "bend".into(),
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        if text == "bend" {
+            Some(Self::Bend)
+        } else if let Some(cc) = text.strip_prefix("cc14:") {
+            let cc = cc.parse::<u8>().ok()?;
+            (cc < 32).then_some(Self::Cc14(cc))
+        } else {
+            Some(Self::Cc7(text.parse::<u8>().ok()?.min(127)))
+        }
+    }
+}
+
 /// A controller linked to a knob.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Link {
@@ -97,7 +174,7 @@ pub struct Link {
     pub port: Option<u8>,
     /// MIDI channel 0..15.
     pub ch: u8,
-    pub cc: u8,
+    pub controller: Controller,
     pub mode: Mode,
     pub formula: Formula,
     /// Smoothing time in milliseconds, when on.
@@ -109,17 +186,17 @@ pub struct Link {
 
 impl Link {
     pub fn new(ch: u8, cc: u8, target: Target) -> Link {
-        Link { port: None, ch, cc, mode: Mode::Default, formula: Formula::Input, smooth: None, omni: false, target }
+        Link { port: None, ch, controller: Controller::Cc7(cc), mode: Mode::Default, formula: Formula::Input, smooth: None, omni: false, target }
     }
 
     /// Whether a controller message from a device of port `port` drives it.
-    pub fn hears(&self, port: Option<u8>, ch: u8, cc: u8) -> bool {
-        self.ch == ch && self.cc == cc && (self.port.is_none() || self.port == port)
+    pub fn hears(&self, port: Option<u8>, ch: u8, controller: Controller) -> bool {
+        self.ch == ch && self.controller == controller && (self.port.is_none() || self.port == port)
     }
 
     /// The same controller as `o` (Remove conflicts).
     fn same_controller(&self, o: &Link) -> bool {
-        self.ch == o.ch && self.cc == o.cc && self.port == o.port
+        self.ch == o.ch && self.controller == o.controller && self.port == o.port
     }
 }
 
@@ -191,7 +268,7 @@ fn link_text(l: &Link) -> String {
     let mode = Mode::ALL.iter().position(|&m| m == l.mode).unwrap_or(0);
     let formula = Formula::ALL.iter().position(|&f| f == l.formula).unwrap_or(0);
     let port = l.port.map_or_else(|| "---".into(), |p| p.to_string());
-    format!("{port}|{}|{}|{mode}|{formula}|{}|{}|{}", l.ch, l.cc, l.smooth.unwrap_or(0), u8::from(l.omni), target_text(l.target))
+    format!("{port}|{}|{}|{mode}|{formula}|{}|{}|{}", l.ch, l.controller.text(), l.smooth.unwrap_or(0), u8::from(l.omni), target_text(l.target))
 }
 
 fn parse_link(s: &str) -> Option<Link> {
@@ -203,7 +280,7 @@ fn parse_link(s: &str) -> Option<Link> {
     Some(Link {
         port: f[0].parse().ok(),
         ch: f[1].parse::<u8>().ok()?.min(15),
-        cc: f[2].parse::<u8>().ok()?.min(127),
+        controller: Controller::parse(f[2])?,
         mode: *Mode::ALL.get(f[3].parse::<usize>().ok()?)?,
         formula: *Formula::ALL.get(f[4].parse::<usize>().ok()?)?,
         smooth: (smooth > 0).then(|| smooth.clamp(SMOOTH_MIN, SMOOTH_MAX)),
@@ -314,6 +391,7 @@ pub struct LinkBox {
     /// 0..15 (shown 1..16).
     pub ch: u8,
     pub cc: Option<u8>,
+    pub input: InputKind,
     pub auto: bool,
     pub omni: bool,
     pub mode: Mode,
@@ -337,7 +415,8 @@ impl LinkBox {
         if let Some(link) = existing {
             box_.port = link.port;
             box_.ch = link.ch;
-            box_.cc = Some(link.cc);
+            box_.cc = link.controller.cc();
+            box_.input = link.controller.kind();
             box_.omni = link.omni;
             box_.mode = link.mode;
             box_.formula = link.formula;
@@ -363,6 +442,7 @@ impl LinkBox {
             port: None,
             ch: 0,
             cc: None,
+            input: InputKind::Cc7,
             auto: true,
             omni: false,
             mode: Mode::Default,
@@ -392,7 +472,8 @@ impl LinkBox {
         if self.all.is_empty() {
             return vec![l];
         }
-        self.all.iter().zip(l.cc..=127).map(|(&target, cc)| Link { cc, target, ..l }).collect()
+        let Controller::Cc7(first) = l.controller else { return Vec::new() };
+        self.all.iter().zip(first..=127).map(|(&target, cc)| Link { controller: Controller::Cc7(cc), target, ..l }).collect()
     }
 
     /// The link it makes on Accept: none while Ctrl is "---".
@@ -400,7 +481,11 @@ impl LinkBox {
         Some(Link {
             port: self.port,
             ch: self.ch,
-            cc: self.cc?,
+            controller: match self.input {
+                InputKind::Cc7 => Controller::Cc7(self.cc?),
+                InputKind::Cc14 => Controller::Cc14(self.cc?),
+                InputKind::Bend => Controller::Bend,
+            },
             mode: self.mode,
             formula: self.formula,
             smooth: self.smooth.then_some(self.time),
@@ -424,6 +509,7 @@ pub enum RAct {
     Port,
     Channel,
     Ctrl,
+    Input,
     Auto,
     Omni,
     Mode,
@@ -471,14 +557,45 @@ pub enum Priority {
     Legacy,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct Pair {
+    coarse: Option<u8>,
+    fine: u8,
+}
+
 /// The currently active mappings and their gesture state.
 #[derive(Debug, Default)]
 pub struct Remote {
     pub links: Vec<(Priority, Link)>,
     pub live: Vec<Live>,
+    pairs: std::collections::HashMap<String, [[Pair; 32]; 16]>,
 }
 
 impl Remote {
+    /// Combine the two controllers belonging to the same device, channel and MSB number.
+    pub fn cc14(&mut self, device: &str, ch: u8, cc: u8, value: u8) -> Option<(Controller, Option<u16>)> {
+        if cc >= 64 || ch >= 16 {
+            return None;
+        }
+        let base = cc & 31;
+        let channels = match self.pairs.get_mut(device) {
+            Some(pairs) => pairs,
+            None => self.pairs.entry(device.into()).or_default(),
+        };
+        let pair = &mut channels[usize::from(ch)][usize::from(base)];
+        if cc < 32 {
+            pair.coarse = Some(value);
+        } else {
+            pair.fine = value;
+        }
+        let combined = pair.coarse.map(|msb| u16::from(msb) << 7 | u16::from(pair.fine));
+        Some((Controller::Cc14(base), combined))
+    }
+
+    pub fn clear_pairs(&mut self) {
+        self.pairs.clear();
+    }
+
     pub fn sync(&mut self, links: Vec<(Priority, Link)>) {
         if self.links != links {
             self.live = links.iter().map(|link| {
@@ -545,6 +662,21 @@ mod tests {
     }
 
     #[test]
+    fn legacy_and_expressive_controller_tokens_round_trip() {
+        let old = "12|2|74|0|0|0|0|tempo";
+        let link = parse_link(old).unwrap();
+        assert_eq!((link.port, link.ch, link.controller), (Some(12), 2, Controller::Cc7(74)));
+        assert_eq!(link_text(&link), old);
+        for (source, controller) in [("cc14:31", Controller::Cc14(31)), ("bend", Controller::Bend)] {
+            let text = format!("12|2|{source}|0|0|0|0|tempo");
+            let link = parse_link(&text).unwrap();
+            assert_eq!(link.controller, controller);
+            assert_eq!(link_text(&link), text);
+        }
+        assert!(parse_link("12|2|cc14:32|0|0|0|0|tempo").is_none());
+    }
+
+    #[test]
     fn formulas() {
         assert_eq!(Formula::Inverted.map(0.25), 0.75);
         assert_eq!(Formula::Square.map(0.5), 0.25);
@@ -561,7 +693,7 @@ mod tests {
         b.cc = Some(20);
         b.ch = 1;
         let l = b.links();
-        assert_eq!(l.iter().map(|l| (l.cc, l.target)).collect::<Vec<_>>(), [(20, Target::Param(7, 0)), (21, Target::Param(7, 2)), (22, Target::Param(7, 3)), (23, Target::Param(7, 5))]);
+        assert_eq!(l.iter().map(|l| (l.controller.cc().unwrap(), l.target)).collect::<Vec<_>>(), [(20, Target::Param(7, 0)), (21, Target::Param(7, 2)), (22, Target::Param(7, 3)), (23, Target::Param(7, 5))]);
         assert!(l.iter().all(|l| l.ch == 1 && !l.omni));
         b.cc = Some(126);
         assert_eq!(b.links().len(), 2, "up to controller 127");
@@ -577,7 +709,7 @@ mod tests {
         b.cc = Some(10);
         b.omni = true;
         let l = b.link().unwrap();
-        assert!(l.omni && l.cc == 10 && l.port.is_none());
+        assert!(l.omni && l.controller == Controller::Cc7(10) && l.port.is_none());
         b.reset();
         assert_eq!(b.cc, None);
     }

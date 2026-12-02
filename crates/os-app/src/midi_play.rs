@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -65,6 +66,7 @@ impl App {
     /// Lists the devices again (Refresh device list, the watcher, a device switched on or off); `said` names what
     /// changed in the hint bar.
     pub fn midi_refresh(&mut self, said: bool) {
+        self.remote.clear_pairs();
         let before: Vec<String> = self.midi_page().inputs.iter().map(|i| i.name.clone()).collect();
         let opened = self.state.session.midi.refresh(&self.state.session.settings);
         self.state.session.midi.set_ext_sync(cfg::ext_sync(&self.state.session.settings).as_deref());
@@ -116,7 +118,22 @@ impl App {
             eprintln!("[midi] {} message(s), the oldest waited {:.2} ms for the window", evs.len(), waited.as_secs_f64() * 1000.0);
         }
         let to = self.midi_to();
-        let then = midi_notes::events_in(&mut self.state.session, evs, to);
+        // Keep bend in order with the notes on either side of it, including when no mapping takes it.
+        let mut ordinary = Vec::new();
+        for event in evs {
+            if let Msg::Bend { ch, v } = event.msg {
+                let then = midi_notes::events_in(&mut self.state.session, ordinary.drain(..), to);
+                self.midi_then(then);
+                if self.remote_bend(&event.dev, ch, v) {
+                    midi_notes::release_bend_source(&mut self.state.session, &event.dev, ch);
+                } else {
+                    midi_notes::bend_in(&mut self.state.session, event.dev, event.msg, to.row);
+                }
+            } else {
+                ordinary.push(event);
+            }
+        }
+        let then = midi_notes::events_in(&mut self.state.session, ordinary, to);
         self.midi_then(then);
         if notes {
             self.typing_lit_changed();
@@ -169,6 +186,7 @@ impl App {
 
     /// Every device note ends (the device list changed, remote control switched off).
     pub fn midi_release_all(&mut self) {
+        self.remote.clear_pairs();
         let then = midi_notes::release_all_in(&mut self.state.session);
         self.midi_then(then);
         self.typing_lit_changed();
@@ -519,7 +537,7 @@ mod tests {
         assert!(app.state.link_box.is_some());
         app.midi_notes(vec![cc(21, 5)]);
         assert!(app.state.link_box.is_none(), "auto accepted");
-        assert_eq!(crate::remote::project_link_of(&app.state.session, vol).map(|l| (l.ch, l.cc)), Some((0, 21)));
+        assert_eq!(crate::remote::project_link_of(&app.state.session, vol).map(|l| (l.ch, l.controller.cc().unwrap())), Some((0, 21)));
         app.midi_notes(vec![cc(21, 127)]);
         assert!((app.state.knob(KnobId::ChanVol(0)) - 1.0).abs() < 1e-4);
         app.midi_notes(vec![cc(21, 0)]);
@@ -537,8 +555,8 @@ mod tests {
         app.multilink_knob(pan);
         app.multilink_knob(Target::Knob(KnobId::MasterVol));
         app.midi_notes(vec![cc(30, 64), cc(31, 64)]);
-        assert_eq!(crate::remote::link_of(&crate::settings_file::store(), pan).map(|l| l.cc), Some(30));
-        assert_eq!(crate::remote::link_of(&crate::settings_file::store(), Target::Knob(KnobId::MasterVol)).map(|l| l.cc), Some(31));
+        assert_eq!(crate::remote::link_of(&crate::settings_file::store(), pan).and_then(|l| l.controller.cc()), Some(30));
+        assert_eq!(crate::remote::link_of(&crate::settings_file::store(), Target::Knob(KnobId::MasterVol)).and_then(|l| l.controller.cc()), Some(31));
         assert!(!app.state.multilink.on, "the queue is empty: off");
         // An unlinked controller goes to the instrument; Remove link drops the link.
         assert!(!app.remote_cc("Test", 0, 99, 1));
@@ -635,6 +653,119 @@ mod tests {
 
         // Project settings do not rewrite a user's pre-existing global links.
         assert_eq!(crate::remote::links(&app.state.session.settings), [Link::new(0, 20, Target::Knob(KnobId::MasterVol))]);
+    }
+
+    #[test]
+    fn expressive_midi_learns_pairs_and_bend_without_crossing_devices_or_channels() {
+        use crate::app::{Action, Win};
+        use crate::knobs::KnobId;
+        use crate::remote::{Controller, RAct};
+        use crate::typein::Target;
+
+        let mut app = app();
+        app.state.session.project = crate::locked::Locked::new(crate::app::test_project());
+        prefs::set_check(&prefs::PICKUP, false);
+        prefs::set_check(&prefs::AUTO_ACCEPT, false);
+        for (device, port) in [("Faders", 7), ("Second", 7), ("Pads", 8)] {
+            cfg::set_input(&app.state.session.settings, device, cfg::InCfg { enabled: true, port: Some(port) });
+        }
+        let send = |app: &mut App, device, bytes: [u8; 3]| {
+            app.midi_events(vec![Ev { dev: std::sync::Arc::from(device), msg: crate::midi_in::parse(&bytes).unwrap(), at: Instant::now() }]);
+        };
+        let choose = |app: &mut App, target, label| {
+            let item = crate::remote_ui::menu_items(&app.state, Some(target)).into_iter()
+                .find(|item| item.label == label && item.enabled).unwrap();
+            crate::playlist::run(app, item.cmd);
+        };
+        let precise = Target::Knob(KnobId::ChanVol(0));
+        let old = Target::Knob(KnobId::ChanPan(1));
+        let amount = |app: &App| app.state.knob(KnobId::ChanVol(0));
+        let expected = |value: u16| f32::from(value) / 16_383.0;
+
+        choose(&mut app, old, "MIDI learn...");
+        send(&mut app, "Faders", [0xb2, 7, 100]);
+        app.act(Action::Remote(RAct::Accept));
+        let dir = std::env::temp_dir().join(format!("lemon-expressive-midi-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let old_path = dir.join("Legacy.lemon");
+        app.save_to(old_path.clone());
+        let file = app.state.session.file.as_ref().unwrap();
+        let old_payload = os_flp::lemon::data(file, os_flp::lemon::PROJECT_MIDI_LINKS).unwrap().to_vec();
+        let mut legacy = file.clone();
+        let mut events = os_flp::lemon::events(&legacy).unwrap();
+        events.retain(|event| event.id != os_flp::lemon::PROJECT_EXPRESSIVE_MIDI_LINKS);
+        os_flp::lemon::to_flp(&mut legacy);
+        os_flp::lemon::to_lemon(&mut legacy, &events).unwrap();
+        std::fs::write(&old_path, legacy.to_bytes().unwrap()).unwrap();
+        app.open(old_path);
+        send(&mut app, "Faders", [0xb2, 7, 127]);
+        assert_eq!(app.state.knob(KnobId::ChanPan(1)), 1.0);
+
+        choose(&mut app, precise, "MIDI learn...");
+        // Use the foreground panel's input selector before learning either half of the pair.
+        app.act(Action::Remote(RAct::Input));
+        send(&mut app, "Faders", [0xb2, 33, 0]);
+        let detected = app.state.link_box.as_ref().unwrap().link().unwrap();
+        assert_eq!((detected.port, detected.ch, detected.controller), (Some(7), 2, Controller::Cc14(1)));
+        app.act(Action::Remote(RAct::Accept));
+        let initial = amount(&app);
+        send(&mut app, "Faders", [0xb2, 33, 11]);
+        assert_eq!(amount(&app), initial, "a fine byte on its own does not drive the target");
+        send(&mut app, "Faders", [0xb2, 1, 64]);
+        assert_eq!(amount(&app), expected(8203));
+        send(&mut app, "Faders", [0xb2, 33, 12]);
+        assert_eq!(amount(&app), expected(8204), "one fine step is preserved");
+        send(&mut app, "Second", [0xb2, 33, 100]);
+        send(&mut app, "Pads", [0xb2, 1, 40]);
+        send(&mut app, "Faders", [0xb3, 1, 40]);
+        assert_eq!(amount(&app), expected(8204), "each port and channel has its own pair");
+        send(&mut app, "Second", [0xb2, 1, 32]);
+        assert_eq!(amount(&app), expected(4196), "devices sharing a logical port still keep separate bytes");
+        send(&mut app, "Faders", [0xb2, 33, 13]);
+        assert_eq!(amount(&app), expected(8205));
+
+        let global = Target::Tempo;
+        send(&mut app, "Faders", [0xe2, 0, 90]);
+        assert_eq!(app.state.session.midi_play.bend_row, Some(app.state.selected_channel));
+        choose(&mut app, global, "Override global mapping...");
+        send(&mut app, "Faders", [0xe2, 0, 64]);
+        assert_eq!(app.state.session.midi_play.bend_row, None, "learning clears the bend previously sent by this input");
+        let bend = app.state.link_box.as_ref().unwrap().link().unwrap();
+        assert_eq!((bend.port, bend.ch, bend.controller), (Some(7), 2, Controller::Bend));
+        app.act(Action::Remote(RAct::Accept));
+        let tempo = app.state.tempo();
+        send(&mut app, "Pads", [0xe2, 127, 127]);
+        send(&mut app, "Faders", [0xe3, 127, 127]);
+        assert_eq!(app.state.tempo(), tempo);
+        assert_eq!(app.state.session.midi_play.bend_row, Some(app.state.selected_channel), "unmatched bend still reaches the instrument");
+        app.state.session.midi_play.bend_row = None;
+        send(&mut app, "Faders", [0xe2, 0, 64]);
+        assert_eq!(app.state.tempo(), 266.0);
+        assert_eq!(app.state.session.midi_play.bend_row, None, "mapped bend is consumed");
+        send(&mut app, "Faders", [0xe2, 127, 127]);
+        assert_eq!(app.state.tempo(), 522.0);
+
+        let local_bend = Target::Knob(KnobId::ChanPan(2));
+        choose(&mut app, local_bend, "MIDI learn...");
+        send(&mut app, "Faders", [0xe1, 0, 64]);
+        app.act(Action::Remote(RAct::Accept));
+        let path = dir.join("Expressive.lemon");
+        app.save_to(path.clone());
+        let file = app.state.session.file.as_ref().unwrap();
+        assert_eq!(os_flp::lemon::data(file, os_flp::lemon::PROJECT_MIDI_LINKS).unwrap(), old_payload);
+        let payload = os_flp::lemon::data(file, os_flp::lemon::PROJECT_EXPRESSIVE_MIDI_LINKS).unwrap();
+        assert_eq!(payload[..5], [1, 2, 0, 0, 0]);
+        app.empty_project();
+        app.open(path);
+        app.state.raise(Win::Playlist);
+        send(&mut app, "Faders", [0xb2, 1, 63]);
+        send(&mut app, "Faders", [0xb2, 33, 127]);
+        assert_eq!(amount(&app), expected(8191));
+        send(&mut app, "Faders", [0xe1, 127, 127]);
+        assert_eq!(app.state.knob(KnobId::ChanPan(2)), 1.0);
+        send(&mut app, "Faders", [0xe2, 0, 0]);
+        assert_eq!(app.state.tempo(), 10.0, "global bend is still mapped after reopening");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Master sync to a real loopback port (loopMIDI's "LemonKeys" here): Start, then clocks at 24 a quarter, then Stop

@@ -141,6 +141,8 @@ pub const ARP_TEMPLATES: u8 = 212;
 pub const EFFECT_OUTPUTS: u8 = 213;
 /// MIDI mappings pinned to project objects.
 pub const PROJECT_MIDI_LINKS: u8 = 214;
+/// Project-owned high-resolution MIDI CC and pitch-bend mappings.
+pub const PROJECT_EXPRESSIVE_MIDI_LINKS: u8 = 215;
 
 /// A version byte, u32 count, and then one u16 channel row plus one template ID per entry.
 pub fn arp_templates_event(project: &os_model::Project) -> Event {

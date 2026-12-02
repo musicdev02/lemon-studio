@@ -59,9 +59,10 @@ const CONTROL_SURFACE_EXPANDED: &str = "Expanded Control Surface layouts";
 const CONTAINER_AUDIO_ROUTING: &str = "Container audio routing";
 const CONTAINER_NOTE_INPUTS: &str = "Container note inputs";
 const PROJECT_MIDI: &str = "Project MIDI links";
+const PROJECT_EXPRESSIVE_MIDI: &str = "Project expressive MIDI links";
 pub const FEATURES: &[&str] = &[
     CONTROL_SURFACE, CONTROL_SURFACE_LAYOUT, CONTROL_SURFACE_TYPES, CONTROL_SURFACE_MOMENTARY, CONTROL_SURFACE_EXPANDED,
-    CONTAINER_AUDIO_ROUTING, CONTAINER_NOTE_INPUTS, PROJECT_MIDI,
+    CONTAINER_AUDIO_ROUTING, CONTAINER_NOTE_INPUTS, PROJECT_MIDI, PROJECT_EXPRESSIVE_MIDI,
 ];
 
 /// The features of [`FEATURES`] that `s` uses.
@@ -102,6 +103,9 @@ fn used(s: &crate::session::Session) -> Vec<&'static str> {
     }
     if crate::remote::project_links(s).next().is_some() {
         features.push(PROJECT_MIDI);
+    }
+    if crate::remote::project_links(s).any(|link| link.controller.kind() != crate::remote::InputKind::Cc7) {
+        features.push(PROJECT_EXPRESSIVE_MIDI);
     }
     features
 }
@@ -182,7 +186,7 @@ pub fn events_in(s: &crate::session::Session, plugins: &Plugins, looks: &Looks) 
 /// `saved_form` on the session, with the interface's choices `looks`.
 pub fn saved_form_in(s: &crate::session::Session, plugins: &Plugins, looks: &Looks) -> Vec<u8> {
     let mut b = Vec::new();
-    for e in events_in(s, plugins, looks).into_iter().chain(std::iter::once(project_midi_links(s))).filter(|e| e.id != lemon::KEY_FOCUS) {
+    for e in events_in(s, plugins, looks).into_iter().chain(project_midi_links(s)).filter(|e| e.id != lemon::KEY_FOCUS) {
         b.push(e.id);
         b.extend_from_slice(e.data().unwrap_or_default());
     }
@@ -265,7 +269,7 @@ pub fn apply_session(s: &mut crate::session::Session, file: &FlpFile) {
         read_recording_takes(s, &d[1..]);
     }
     s.project_midi_links.clear();
-    if let Some(data) = read(lemon::PROJECT_MIDI_LINKS) {
+    for data in [lemon::PROJECT_MIDI_LINKS, lemon::PROJECT_EXPRESSIVE_MIDI_LINKS].into_iter().filter_map(read) {
         let mut input = Reader(&data[1..]);
         for _ in 0..input.u32().unwrap_or(0) {
             let Some(len) = input.u16() else { break };
@@ -850,14 +854,25 @@ fn read_object_ids(s: &mut crate::session::Session, d: &[u8]) {
     s.control.settle(s.project.get_mut());
 }
 
-pub(crate) fn project_midi_links(s: &crate::session::Session) -> Event {
-    let links: Vec<_> = s.project_midi_links.iter().filter(|link| link.resolve(s).is_some()).map(|link| link.text()).collect();
-    let mut data = start(links.len());
-    for link in links {
-        data.extend_from_slice(&(link.len() as u16).to_le_bytes());
-        data.extend_from_slice(link.as_bytes());
+pub(crate) fn project_midi_links(s: &crate::session::Session) -> [Event; 2] {
+    let (mut regular, mut expressive) = (Vec::new(), Vec::new());
+    for link in &s.project_midi_links {
+        let Some(resolved) = link.resolve(s) else { continue };
+        if resolved.controller.kind() == crate::remote::InputKind::Cc7 {
+            regular.push(link.text());
+        } else {
+            expressive.push(link.text());
+        }
     }
-    Event::new(lemon::PROJECT_MIDI_LINKS, Value::var(data))
+    let event = |id, links: Vec<String>| {
+        let mut data = start(links.len());
+        for link in links {
+            data.extend_from_slice(&(link.len() as u16).to_le_bytes());
+            data.extend_from_slice(link.as_bytes());
+        }
+        Event::new(id, Value::var(data))
+    };
+    [event(lemon::PROJECT_MIDI_LINKS, regular), event(lemon::PROJECT_EXPRESSIVE_MIDI_LINKS, expressive)]
 }
 
 /// A payload's layout version and entry count.

@@ -34,7 +34,7 @@ pub fn label(s: &State, l: &Link) -> String {
         _ => name,
     };
     let omni = if l.omni { ", omni" } else { "" };
-    format!("{what}: channel {}, ctrl {}{omni}", l.ch + 1, l.cc)
+    format!("{what}: channel {}, {}{omni}", l.ch + 1, l.controller.label())
 }
 
 pub fn linked(s: &State, target: Target) -> bool {
@@ -118,58 +118,98 @@ impl App {
         self.remote.sync(self.active_remote_links());
     }
 
-    /// A controller message from device `dev` (spec §2-§5): the open box detects it, Multilink links it, the links it
-    /// drives take it. Returns whether something took it (otherwise it goes to the instrument).
+    /// A controller byte can be an ordinary CC, half of a high-resolution pair, or both.
+    /// An unmatched message remains available to the instrument.
     pub fn remote_cc(&mut self, dev: &str, ch: u8, cc: u8, v: u8) -> bool {
         let port = crate::midi_cfg::input(&self.state.session.settings, dev).port;
-        if let Some(b) = self.state.link_box.as_mut().filter(|b| b.auto) {
-            b.port = port;
-            b.ch = ch;
-            b.cc = Some(cc);
-            self.state.message = Some(format!("Detected: channel {}, controller {cc}", ch + 1));
-            if crate::prefs::check(&crate::prefs::AUTO_ACCEPT) {
-                self.link_accept();
+        let pair = self.remote.cc14(dev, ch, cc, v);
+        let cc7 = Controller::Cc7(cc);
+        let learned = self.state.link_box.as_ref().filter(|b| b.auto).and_then(|b| match b.input {
+            InputKind::Cc7 => Some(cc7),
+            InputKind::Cc14 => pair.map(|(controller, _)| controller),
+            InputKind::Bend => None,
+        });
+        if let Some(controller) = learned {
+            self.remote_detect(port, ch, controller);
+            return true;
+        }
+        self.sync_remote_links();
+        let taken_7 = self.remote_route(port, ch, cc7, Some(f32::from(v) / 127.0));
+        let taken_14 = pair.is_some_and(|(controller, unit)| {
+            self.remote_route(port, ch, controller, unit.map(|value| f32::from(value) / 16_383.0))
+        });
+        if taken_7 || taken_14 {
+            return true;
+        }
+        if self.state.multilink.on && let Some(t) = self.state.multilink.queue.pop_front() {
+            let mut l = Link::new(ch, cc, t);
+            l.port = port;
+            add(&self.state.session.settings, l, true);
+            self.sync_remote_links();
+            let name = crate::typein_ui::caption(&self.state, t);
+            self.state.message = Some(format!("Linked channel {}, controller {cc} to {}", ch + 1, name.trim_start_matches("Value for ")));
+            if self.state.multilink.queue.is_empty() {
+                self.state.multilink.on = false;
             }
             self.invalidate();
             return true;
         }
+        false
+    }
+
+    /// Pitch bend has its own status byte, so single-link learn can recognize it directly.
+    pub fn remote_bend(&mut self, dev: &str, ch: u8, v: u16) -> bool {
+        let port = crate::midi_cfg::input(&self.state.session.settings, dev).port;
+        if self.state.link_box.as_ref().is_some_and(|b| b.auto && b.all.is_empty() && b.input != InputKind::Cc14) {
+            self.remote_detect(port, ch, Controller::Bend);
+            return true;
+        }
         self.sync_remote_links();
+        let position = if v <= 8192 {
+            f32::from(v) / 16_384.0
+        } else {
+            0.5 + f32::from(v - 8192) / 16_382.0
+        };
+        self.remote_route(port, ch, Controller::Bend, Some(position))
+    }
+
+    fn remote_detect(&mut self, port: Option<u8>, ch: u8, controller: Controller) {
+        let Some(b) = self.state.link_box.as_mut() else { return };
+        b.port = port;
+        b.ch = ch;
+        b.input = controller.kind();
+        b.cc = controller.cc();
+        self.state.message = Some(format!("Detected: channel {}, {}", ch + 1, controller.label()));
+        if crate::prefs::check(&crate::prefs::AUTO_ACCEPT) {
+            self.link_accept();
+        }
+        self.invalidate();
+    }
+
+    fn remote_route(&mut self, port: Option<u8>, ch: u8, controller: Controller, position: Option<f32>) -> bool {
         let matches: Vec<_> = self.remote.links.iter().enumerate().filter_map(|(i, (priority, link))| {
-            (link.hears(port, ch, cc) && crate::typein_ui::get(&self.state, link.target).is_some())
+            (link.hears(port, ch, controller) && crate::typein_ui::get(&self.state, link.target).is_some())
                 .then_some((i, (*priority, *priority != Priority::Legacy && link.port.is_none())))
         }).collect();
         let priority = matches.iter().map(|(_, rank)| *rank).min();
         let hit: Vec<_> = matches.into_iter().filter_map(|(i, rank)| (Some(rank) == priority).then_some(i)).collect();
-        if hit.is_empty() && self.state.multilink.on {
-            if let Some(t) = self.state.multilink.queue.pop_front() {
-                let mut l = Link::new(ch, cc, t);
-                l.port = port;
-                add(&self.state.session.settings, l, true);
-                self.sync_remote_links();
-                let name = crate::typein_ui::caption(&self.state, t);
-                self.state.message = Some(format!("Linked channel {}, controller {cc} to {}", ch + 1, name.trim_start_matches("Value for ")));
-                if self.state.multilink.queue.is_empty() {
-                    self.state.multilink.on = false;
-                }
-                self.invalidate();
-                return true;
+        if let Some(position) = position {
+            for &i in &hit {
+                self.remote_drive(i, position);
             }
-        }
-        for i in hit.iter().copied() {
-            self.remote_drive(i, v);
         }
         !hit.is_empty()
     }
 
     /// Link `i` gets controller value `v` (spec §5).
-    fn remote_drive(&mut self, i: usize, v: u8) {
+    fn remote_drive(&mut self, i: usize, v: f32) {
         let (_, l) = self.remote.links[i];
         let t = l.target;
         // A rack box's position over its travel (its track over the last insert, the LED 0 / 1), a knob's value.
         let now = crate::typein_ui::position(&self.state, t).or_else(|| crate::typein_ui::get(&self.state, t));
         let Some(now) = now.map(|x| x as f32) else { return };
-        let x = l.formula.map(f32::from(v) / 127.0);
-        let pressed = v > 0;
+        let x = l.formula.map(v);
+        let pressed = v > 0.0;
         let val = match l.mode {
             Mode::Default | Mode::Hold => x,
             Mode::Stay if !pressed => return,
@@ -366,8 +406,8 @@ impl App {
                     made.len(),
                     group_name(&self.state, &b),
                     a.ch + 1,
-                    a.cc,
-                    z.cc
+                    a.controller.cc().unwrap_or(0),
+                    z.controller.cc().unwrap_or(0)
                 ),
                 _ => "No controller: nothing linked".into(),
             });
@@ -397,7 +437,7 @@ impl App {
                 };
                 self.sync_remote_links();
                 let name = crate::typein_ui::caption(&self.state, target);
-                self.state.message = Some(format!("Linked channel {}, controller {} to {}", l.ch + 1, l.cc, name.trim_start_matches("Value for ")));
+                self.state.message = Some(format!("Linked channel {}, {} to {}", l.ch + 1, l.controller.label(), name.trim_start_matches("Value for ")));
             }
             None => self.state.message = Some("No controller: nothing linked".into()),
         }
@@ -411,6 +451,15 @@ impl App {
             RAct::Body | RAct::Port | RAct::Channel | RAct::Ctrl | RAct::Time => {}
             RAct::Close => self.state.link_box = None,
             RAct::Auto => b.auto = !b.auto,
+            RAct::Input if b.all.is_empty() => {
+                b.input = b.input.next();
+                b.cc = b.cc.filter(|&cc| match b.input {
+                    InputKind::Cc7 => true,
+                    InputKind::Cc14 => cc < 32,
+                    InputKind::Bend => false,
+                });
+            }
+            RAct::Input => {}
             RAct::Omni => b.omni = !b.omni,
             RAct::Smooth => b.smooth = !b.smooth,
             RAct::Conflicts => b.conflicts = !b.conflicts,
@@ -438,7 +487,11 @@ impl App {
         };
         match a {
             RAct::Port => b.port = step(b.port, 255),
-            RAct::Ctrl => b.cc = step(b.cc, 127),
+            RAct::Ctrl => match b.input {
+                InputKind::Cc7 => b.cc = step(b.cc, 127),
+                InputKind::Cc14 => b.cc = step(b.cc, 31),
+                InputKind::Bend => (),
+            },
             RAct::Channel => b.ch = (i32::from(b.ch) + steps).clamp(0, 15) as u8,
             RAct::Time => b.time = (i32::from(b.time) + steps * 10).clamp(i32::from(SMOOTH_MIN), i32::from(SMOOTH_MAX)) as u16,
             _ => return,
@@ -545,7 +598,7 @@ mod tests {
         assert!(app.state.link_box.is_none(), "auto accepted");
         let made = links(&crate::settings_file::store());
         assert_eq!(made.iter().map(|l| l.target).collect::<Vec<_>>(), want);
-        assert_eq!(made.iter().map(|l| l.cc).collect::<Vec<_>>(), (20..20 + want.len() as u8).collect::<Vec<_>>());
+        assert_eq!(made.iter().map(|l| l.controller.cc().unwrap()).collect::<Vec<_>>(), (20..20 + want.len() as u8).collect::<Vec<_>>());
         assert!(app.state.message.as_deref().is_some_and(|m| m.contains(&crate::edit::mixer::name(&app.state.session, 1))), "{:?}", app.state.message);
         // The volume follows its controller, one undo step as a knob's moves are.
         let before = crate::edit::mixer::track(&app.state.session, 1).and_then(|t| t.volume);

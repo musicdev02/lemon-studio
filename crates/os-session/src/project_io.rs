@@ -152,7 +152,7 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut
                 extra.push(crate::lemon_state::clip_timeline_lengths(&proj));
                 extra.push(os_flp::lemon::arp_templates_event(&proj));
                 extra.push(crate::lemon_state::effect_outputs(&proj));
-                extra.push(crate::lemon_state::project_midi_links(ses));
+                extra.extend(crate::lemon_state::project_midi_links(ses));
             }
             crate::project_io::lemon_or_flp(&mut file, target, extra)
         })
