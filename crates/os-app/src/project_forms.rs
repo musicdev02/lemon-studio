@@ -181,7 +181,16 @@ impl App {
                 }
                 FHit::Check(1) => crate::loop_starter_ui::audition(self),
                 FHit::Check(2) => crate::loop_starter_ui::stop(self),
+                FHit::Check(3) => crate::loop_starter_ui::use_selected_tempo(self),
+                FHit::Check(4) => {
+                    draft.tempo = None;
+                    crate::loop_starter_ui::stop(self);
+                }
                 FHit::Seg(0, i) if let Some(&layout) = Layout::ALL.get(usize::from(i)) => draft.layout = layout,
+                FHit::Seg(1, i) if i <= 12 => {
+                    draft.target_root = i.checked_sub(1);
+                    crate::loop_starter_ui::stop(self);
+                }
                 FHit::Main => return self.form_accept(),
                 _ => {}
             }

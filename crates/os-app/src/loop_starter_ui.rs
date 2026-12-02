@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use os_session::loop_starter::{self as loops, Layout, Plan, Source};
+use os_session::loop_starter::{self as loops, Layout, Plan, Settings, Source};
 
 use crate::{app::{App, Win}, dialog::{self, Body, Field, Kind, Then}, project_forms};
 
@@ -21,6 +21,8 @@ pub struct Draft {
     pub(crate) layout: Layout,
     pub(crate) status: Option<String>,
     pub(crate) auditioning: bool,
+    pub(crate) target_root: Option<u8>,
+    pub(crate) tempo: Option<f64>,
 }
 
 impl Draft {
@@ -33,6 +35,14 @@ impl Draft {
         }
         self.fallback.text.trim().parse::<f64>().ok().filter(|v| (0.25..=128.0).contains(v))
             .ok_or("Enter 0.25–128 quarter notes for untagged loops")
+    }
+
+    fn settings(&self, fallback_quarters: f64) -> Settings {
+        Settings { fallback_quarters, layout: self.layout, target_root: self.target_root, tempo: self.tempo }
+    }
+
+    pub(crate) fn selected_tempo(&self, project: &os_model::Project) -> Option<f64> {
+        self.selected.and_then(|index| self.sources.get(index))?.tempo(project)
     }
 
     pub(crate) fn remove(&mut self) {
@@ -63,7 +73,7 @@ pub fn open(app: &mut App) {
     fallback.set(&loops::default_quarters(&s.session).to_string());
     let mut draft = Draft {
         sources: Vec::new(), selected: None, fallback, focus: false, layout: s.rack.loop_starter_layout,
-        status: None, auditioning: false,
+        status: None, auditioning: false, target_root: None, tempo: None,
     };
     for path in s.rack.sel.iter().filter_map(|&i| s.session.project.channels.get(i).and_then(|c| c.sample_path.as_deref())) {
         draft.add(Source::open(&s.session, path));
@@ -89,12 +99,13 @@ pub fn stop(app: &mut App) {
 }
 
 pub fn audition(app: &mut App) {
-    let Some((source, quarters)) = draft_mut(app).and_then(|draft| {
+    let Some((source, settings)) = draft_mut(app).and_then(|draft| {
         let source = draft.sources.get(draft.selected?)?.clone();
-        Some((source, draft.fallback.text.trim().parse::<f64>().unwrap_or(f64::NAN)))
+        let fallback = draft.fallback.text.trim().parse::<f64>().unwrap_or(f64::NAN);
+        Some((source, draft.settings(fallback)))
     }) else { return };
     stop(app);
-    match loops::audition(&app.state.session, &source, quarters) {
+    match loops::audition(&app.state.session, &source, settings) {
         Ok(project) => {
             app.state.browser_play = None;
             app.state.session.transport.preview_song(project);
@@ -109,6 +120,15 @@ pub fn audition(app: &mut App) {
             }
         }
     }
+}
+
+pub fn use_selected_tempo(app: &mut App) {
+    let Some(Body::Project(project_forms::Form::LoopStarter(draft))) = app.state.dialogs.last().map(|modal| &modal.body) else { return };
+    let tempo = draft.selected_tempo(&app.state.session.project);
+    if let Some(draft) = draft_mut(app) {
+        draft.tempo = tempo;
+    }
+    stop(app);
 }
 
 pub fn choose_audio(app: &mut App) {
@@ -135,7 +155,7 @@ pub fn add_path(app: &mut App, path: &Path) {
 
 pub fn send(app: &mut App, draft: Draft) {
     let planned = draft.fallback().map_err(str::to_owned)
-        .and_then(|quarters| Plan::prepare(&app.state.session, &draft.sources, quarters, draft.layout));
+        .and_then(|quarters| Plan::prepare(&app.state.session, &draft.sources, draft.settings(quarters)));
     match planned {
         Ok(plan) => {
             app.finish_rack_graph();

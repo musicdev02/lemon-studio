@@ -129,7 +129,7 @@ fn capture(ui: &mut Ui, s: &State, m: &Modal, f: &crate::instrument_capture_ui::
 }
 
 fn loop_starter(ui: &mut Ui, s: &State, m: &Modal, draft: &crate::loop_starter_ui::Draft) {
-    let r = place(s, m, 488.0, 347.0);
+    let r = place(s, m, 488.0, 426.0);
     frame(ui, r, crate::loop_starter_ui::TITLE);
     let list = Rect::new(r.x + 12.0, r.y + 34.0, r.w - 24.0, 160.0);
     panel(ui, list);
@@ -143,12 +143,16 @@ fn loop_starter(ui: &mut Ui, s: &State, m: &Modal, draft: &crate::loop_starter_u
         if selected || over {
             ui.c.fill_rect(row, if selected { ui.t.button_hi } else { ui.t.button });
         }
-        let name = Rect::new(row.x + 8.0, row.y, row.w - 132.0, row.h);
+        let name = Rect::new(row.x + 8.0, row.y, row.w - 166.0, row.h);
         ui.c.push_clip(name);
         label(ui, name.x, row.y + 3.0, &source.name, true);
         ui.c.pop_clip();
-        let duration = source.quarters.map_or_else(|| "Uses length below".into(), |v| format!("{v} quarter notes"));
-        label(ui, row.right() - 112.0, row.y + 3.0, &duration, true);
+        let mut detail = source.quarters.map_or_else(|| "Uses length below".into(), |v| format!("{v} quarter notes"));
+        if let Some(root) = source.root {
+            detail.push_str(" · ");
+            detail.push_str(os_model::NOTE_NAMES[usize::from(root)]);
+        }
+        label(ui, row.right() - 153.0, row.y + 3.0, &detail, true);
     }
     let y = list.bottom() + 7.0;
     for (x, text, action, enabled) in [
@@ -178,9 +182,36 @@ fn loop_starter(ui: &mut Ui, s: &State, m: &Modal, draft: &crate::loop_starter_u
         let over = ui.hit(b, act, layout.label());
         button(ui, b, layout_labels[i], draft.layout == layout, over, down, false);
     }
+    let y = y + 30.0;
+    let have_tempo = draft.selected_tempo(&s.session.project).is_some();
+    for (x, text, field, enabled) in [
+        (list.x, "Tempo from selection", 3, have_tempo),
+        (list.x + 158.0, "Keep project tempo", 4, draft.tempo.is_some()),
+    ] {
+        let b = Rect::new(x, y, 146.0, BTN_H);
+        let act = Action::Dlg(DHit::Form(FHit::Check(field)));
+        let down = enabled && ui.down(b, &act);
+        let over = enabled && ui.hit(b, act, text);
+        button(ui, b, text, false, over, down, false);
+        if !enabled {
+            ui.veil(b, ui.t.sunken);
+        }
+    }
+    label(ui, list.x + 316.0, y + 4.0, &format!("{:.3} BPM", draft.tempo.unwrap_or_else(|| s.tempo())), true);
+    let y = y + 28.0;
+    label(ui, list.x, y, "Transpose tagged root notes", true);
+    let y = y + 17.0;
+    for (i, name) in std::iter::once("Original").chain(os_model::NOTE_NAMES).enumerate() {
+        let (x, width) = if i == 0 { (list.x, 63.0) } else { (list.x + 67.0 + 33.0 * (i - 1) as f32, 31.0) };
+        let b = Rect::new(x, y, width, BTN_H);
+        let act = Action::Dlg(DHit::Form(FHit::Seg(1, i as u8)));
+        let down = ui.down(b, &act);
+        let over = ui.hit(b, act, "Transpose each tagged loop to this root without changing its length");
+        button(ui, b, name, draft.target_root == (i as u8).checked_sub(1), over, down, false);
+    }
     if let Some(status) = draft.status.as_deref() {
-        ui.c.push_clip(Rect::new(list.x, y + 28.0, 235.0, 28.0));
-        label(ui, list.x, y + 32.0, status, true);
+        ui.c.push_clip(Rect::new(list.x, y + 30.0, 214.0, 28.0));
+        label(ui, list.x, y + 33.0, status, true);
         ui.c.pop_clip();
     }
     buttons(ui, r, "Send to Arranger", "Place all loops together in this arrangement (Enter)");
