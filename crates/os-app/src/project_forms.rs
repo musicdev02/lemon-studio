@@ -28,6 +28,8 @@ pub enum Form {
     /// Rack > Create instrument.
     #[cfg(feature = "stock-soundfont")]
     Capture(crate::instrument_capture_ui::Form),
+    /// The rack's local Loop Starter draft.
+    LoopStarter(crate::loop_starter_ui::Draft),
 }
 
 /// The parts of a form that take clicks (`dialog::DHit::Form`); Cancel and the caption's × are the dialog's own.
@@ -159,6 +161,26 @@ impl App {
         if matches!(top(self), Some(Form::Midi(_))) {
             return self.midi_form_click(h);
         }
+        if let Some(Form::LoopStarter(draft)) = top(self) {
+            use os_session::loop_starter::Layout;
+            match h {
+                FHit::Folder => crate::loop_starter_ui::choose_audio(self),
+                FHit::Tile(i) if usize::from(i) < draft.sources.len() => {
+                    draft.selected = Some(usize::from(i));
+                    draft.focus = false;
+                }
+                FHit::Field(0) => {
+                    draft.focus = true;
+                    draft.fallback.select_all();
+                }
+                FHit::Check(0) => draft.remove(),
+                FHit::Seg(0, i) if let Some(&layout) = Layout::ALL.get(usize::from(i)) => draft.layout = layout,
+                FHit::Main => return self.form_accept(),
+                _ => {}
+            }
+            self.invalidate();
+            return None;
+        }
         #[cfg(feature = "stock-soundfont")]
         if let Some(Form::Capture(f)) = top(self) {
             match h {
@@ -208,6 +230,15 @@ impl App {
 
     /// The form's main button (or Enter): its answer once its fields are right, else a message over it.
     fn form_accept(&mut self) -> Option<Reply> {
+        if let Some(Form::LoopStarter(draft)) = top(self) {
+            return match draft.fallback() {
+                Ok(_) => Some(Reply::Button(Answer::Ok)),
+                Err(problem) => {
+                    self.tell(Kind::Warning, crate::loop_starter_ui::TITLE, spans(&[problem]));
+                    None
+                }
+            };
+        }
         #[cfg(feature = "stock-soundfont")]
         if let Some(Form::Capture(f)) = top(self) {
             return match f.settings() {
@@ -253,6 +284,18 @@ impl App {
             Key::Named(NamedKey::Enter) => return self.form_accept(),
             _ => {}
         }
+        if let Some(Form::LoopStarter(draft)) = top(self) {
+            if *key == Key::Named(NamedKey::Tab) {
+                draft.focus = true;
+                draft.fallback.select_all();
+            } else if draft.focus {
+                draft.fallback.key(key, ctrl, alt);
+            } else if *key == Key::Named(NamedKey::Delete) {
+                draft.remove();
+            }
+            self.invalidate();
+            return None;
+        }
         #[cfg(feature = "stock-soundfont")]
         if let Some(Form::Capture(f)) = top(self) {
             if *key == Key::Named(NamedKey::Tab) {
@@ -296,6 +339,11 @@ impl App {
             Form::Save(f) => self.save_form_closed(*f, reply),
             Form::Export(f) => self.export_form_closed(*f, reply),
             Form::Midi(f) => self.midi_form_closed(*f, reply),
+            Form::LoopStarter(draft) => {
+                if reply == Reply::Button(Answer::Ok) {
+                    crate::loop_starter_ui::send(self, draft);
+                }
+            }
             #[cfg(feature = "stock-soundfont")]
             Form::Capture(f) => {
                 if reply == Reply::Button(Answer::Ok) {

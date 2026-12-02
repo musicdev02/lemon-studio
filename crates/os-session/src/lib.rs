@@ -30,6 +30,7 @@ pub mod soundfont;
 mod capture_font;
 #[cfg(feature = "stock-soundfont")]
 pub mod instrument_capture;
+pub mod loop_starter;
 pub mod edit;
 pub mod effect_ports;
 pub mod enable_groups;

@@ -22,6 +22,7 @@ pub fn paint(ui: &mut Ui, s: &State, m: &Modal, f: &Form) {
         Form::Save(f) => super::save_form::paint(ui, s, m, f),
         Form::Export(f) => super::export_form::paint(ui, s, m, f),
         Form::Midi(f) => super::midi_form::paint(ui, s, m, f),
+        Form::LoopStarter(f) => loop_starter(ui, s, m, f),
         #[cfg(feature = "stock-soundfont")]
         Form::Capture(f) => capture(ui, s, m, f),
     }
@@ -125,4 +126,60 @@ fn capture(ui: &mut Ui, s: &State, m: &Modal, f: &crate::instrument_capture_ui::
         field(ui, Rect::new(x + 110.0, y, 49.0, 22.0), &f.fields[i], i == f.focus, DHit::Form(FHit::Field(i as u8)), name);
     }
     buttons(ui, r, "Choose file…", "Choose the SoundFont destination (Enter)");
+}
+
+fn loop_starter(ui: &mut Ui, s: &State, m: &Modal, draft: &crate::loop_starter_ui::Draft) {
+    let r = place(s, m, 488.0, 347.0);
+    frame(ui, r, crate::loop_starter_ui::TITLE);
+    let list = Rect::new(r.x + 12.0, r.y + 34.0, r.w - 24.0, 160.0);
+    panel(ui, list);
+    if draft.sources.is_empty() {
+        label(ui, list.x + 10.0, list.cy() - 8.0, "Drop local audio files here or choose Add audio", true);
+    }
+    for (i, source) in draft.sources.iter().enumerate() {
+        let row = Rect::new(list.x + 1.0, list.y + i as f32 * 20.0, list.w - 2.0, 20.0);
+        let selected = draft.selected == Some(i);
+        let over = hit(ui, row, DHit::Form(FHit::Tile(i as u8)), "Select this loop");
+        if selected || over {
+            ui.c.fill_rect(row, if selected { ui.t.button_hi } else { ui.t.button });
+        }
+        let name = Rect::new(row.x + 8.0, row.y, row.w - 132.0, row.h);
+        ui.c.push_clip(name);
+        label(ui, name.x, row.y + 3.0, &source.name, true);
+        ui.c.pop_clip();
+        let duration = source.quarters.map_or_else(|| "Uses length below".into(), |v| format!("{v} quarter notes"));
+        label(ui, row.right() - 112.0, row.y + 3.0, &duration, true);
+    }
+    let y = list.bottom() + 7.0;
+    for (x, text, action, enabled) in [
+        (list.x, "Add audio…", FHit::Folder, draft.sources.len() < os_session::loop_starter::MAX_LOOPS),
+        (list.x + 100.0, "Remove", FHit::Check(0), draft.selected.is_some()),
+    ] {
+        let b = Rect::new(x, y, 92.0, BTN_H);
+        let act = Action::Dlg(DHit::Form(action));
+        let down = enabled && ui.down(b, &act);
+        let over = enabled && ui.hit(b, act, text);
+        button(ui, b, text, false, over, down, false);
+        if !enabled {
+            ui.veil(b, ui.t.sunken);
+        }
+    }
+    let y = y + 32.0;
+    label(ui, list.x, y + 4.0, "Quarter notes for untagged loops", true);
+    field(ui, Rect::new(list.x + 211.0, y, 65.0, 22.0), &draft.fallback, draft.focus, DHit::Form(FHit::Field(0)), "Set the length of files without tempo metadata");
+    let y = y + 28.0;
+    let layout_labels = ["Separate tracks", "Group tracks", "Group with pattern"];
+    for (i, layout) in os_session::loop_starter::Layout::ALL.into_iter().enumerate() {
+        let b = Rect::new(list.x + i as f32 * 151.0, y, 145.0, BTN_H);
+        let act = Action::Dlg(DHit::Form(FHit::Seg(0, i as u8)));
+        let down = ui.down(b, &act);
+        let over = ui.hit(b, act, layout.label());
+        button(ui, b, layout_labels[i], draft.layout == layout, over, down, false);
+    }
+    if let Some(status) = draft.status.as_deref() {
+        ui.c.push_clip(Rect::new(list.x, y + 28.0, 235.0, 28.0));
+        label(ui, list.x, y + 32.0, status, true);
+        ui.c.pop_clip();
+    }
+    buttons(ui, r, "Send to Arranger", "Place all loops together in this arrangement (Enter)");
 }

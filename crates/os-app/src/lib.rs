@@ -140,6 +140,7 @@ pub use os_session::soundfont;
 pub mod soundfont_ui;
 #[cfg(feature = "stock-soundfont")]
 mod instrument_capture_ui;
+mod loop_starter_ui;
 pub use os_session::monitor;
 pub mod motion;
 pub use os_session::params;

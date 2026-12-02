@@ -403,6 +403,7 @@ pub struct RackUi {
     pub colorful: bool,
     pub align_left: bool,
     pub auto_resize: AutoResize,
+    pub loop_starter_layout: os_session::loop_starter::Layout,
     pub graph_open: bool,
     pub graph_tab: Tab,
     /// Steps copied by Cut / Copy: the copied channels' notes of the pattern, a row each (§11).
@@ -469,6 +470,7 @@ impl Default for RackUi {
             colorful: false,
             align_left: false,
             auto_resize: AutoResize::Min,
+            loop_starter_layout: Default::default(),
             graph_open: false,
             graph_tab: Tab::Vel,
             clipboard: None,
@@ -500,9 +502,9 @@ impl RackUi {
 
     /// Back to the defaults for a new or opened project (view options stay).
     pub fn reset(&mut self) {
-        let keep = (self.name_pct, self.show_mixer, self.colorful, self.align_left, self.auto_resize, self.opts.clone());
+        let keep = (self.name_pct, self.show_mixer, self.colorful, self.align_left, self.auto_resize, self.loop_starter_layout, self.opts.clone());
         *self = RackUi::default();
-        (self.name_pct, self.show_mixer, self.colorful, self.align_left, self.auto_resize, self.opts) = keep;
+        (self.name_pct, self.show_mixer, self.colorful, self.align_left, self.auto_resize, self.loop_starter_layout, self.opts) = keep;
     }
 
     /// Follow a channel renumbering (`m(old row) = new row`, `None` = removed).
@@ -1429,6 +1431,8 @@ pub enum RCmd {
     PasteSel,
     Fill(usize, u32),
     AdvancedFill(usize),
+    LoopStarter,
+    LoopStarterLayout(os_session::loop_starter::Layout),
     #[cfg(feature = "stock-soundfont")]
     CreateInstrument(usize),
     Rotate(usize, i32),
@@ -1548,7 +1552,7 @@ pub fn options_menu(s: &State, x: f32, y: f32) -> Popup {
     width.push(it("Size to fit", RCmd::SizeToFit));
     let items = vec![
         PItem::sub("Add one", add_one_items(s)),
-        PItem::not_yet("Loop starter").mark(Mark::Check(false)),
+        it("Loop Starter…", RCmd::LoopStarter),
         it("Remove unused audio clips", RCmd::Purge),
         PItem::head("Channels"),
         it("Select unused instruments", RCmd::SelectUnused),
@@ -1588,7 +1592,9 @@ pub fn options_menu(s: &State, x: f32, y: f32) -> Popup {
         PItem::head("Options"),
         PItem::sub(
             "Group arranger tracks created by Loop starter",
-            vec![PItem::not_yet("Don't group tracks"), PItem::not_yet("Group tracks"), PItem::not_yet("Always create a track for the pattern clip")],
+            os_session::loop_starter::Layout::ALL.into_iter().map(|layout| {
+                it(layout.label(), RCmd::LoopStarterLayout(layout)).mark(Mark::Radio(r.loop_starter_layout == layout))
+            }).collect(),
         ),
         PItem::sub(
             "Auto resize",
@@ -2065,6 +2071,10 @@ pub fn run(app: &mut App, c: RCmd) -> Option<String> {
 }
 
 fn run_now(app: &mut App, c: RCmd) -> Option<String> {
+    if c == RCmd::LoopStarter {
+        crate::loop_starter_ui::open(app);
+        return None;
+    }
     if let RCmd::Restretch = c {
         return restretch_all(app);
     }
@@ -2209,6 +2219,11 @@ fn run_now(app: &mut App, c: RCmd) -> Option<String> {
         }
         RCmd::AdvancedFill(r) => {
             open_fill(s, r);
+            None
+        }
+        RCmd::LoopStarter => None,
+        RCmd::LoopStarterLayout(layout) => {
+            s.rack.loop_starter_layout = layout;
             None
         }
         RCmd::Rotate(r, d) => {

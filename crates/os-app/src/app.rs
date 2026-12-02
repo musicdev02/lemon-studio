@@ -348,6 +348,7 @@ pub enum Action {
     /// speaker (play / pause pattern), pattern length box, loop mode, graph editor; per-row loop boxes (§15),
     /// graph editor area and tabs (§14), Advanced fill dialog (§22).
     RackOptions,
+    RackLoopStarter,
     RackFilter,
     RackDots,
     RackSpeaker,
@@ -2372,6 +2373,11 @@ impl App {
             Then::RackSample(row) => {
                 if let Some(p) = file {
                     crate::rack::sample_chosen(self, row, p);
+                }
+            }
+            Then::LoopStarterSample => {
+                if let Some(p) = file {
+                    crate::loop_starter_ui::add_path(self, &p);
                 }
             }
             #[cfg(feature = "stock-soundfont")]
@@ -9358,6 +9364,7 @@ impl App {
             Action::ChannelEnable(_)
             | Action::Step(..)
             | Action::RackOptions
+            | Action::RackLoopStarter
             | Action::RackFilter
             | Action::RackDots
             | Action::RackSpeaker
@@ -9708,6 +9715,7 @@ impl App {
                 let p = rk::options_menu(&self.state, self.state.rack_pos.0, self.state.rack_pos.1 + 28.0);
                 self.state.playlist.popup = Some(p);
             }
+            Action::RackLoopStarter => crate::loop_starter_ui::open(self),
             Action::RackFilter => {
                 let p = rk::filter_menu(&self.state.session, mouse.0, mouse.1 + 8.0);
                 self.state.playlist.popup = Some(p);

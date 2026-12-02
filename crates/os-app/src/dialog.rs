@@ -100,6 +100,8 @@ pub enum Then {
     DeleteToolbarPreset(PathBuf),
     /// Load sample... for this rack row.
     RackSample(usize),
+    /// A local audio file added to the Loop Starter draft.
+    LoopStarterSample,
     /// Write a bank from a detached source, then add it as a rack instrument.
     #[cfg(feature = "stock-soundfont")]
     CaptureInstrument(crate::instrument_capture_ui::Form),
@@ -785,6 +787,8 @@ impl App {
         if let Some(f) = self.top_file() {
             f.dropped(&p);
             self.invalidate();
+        } else if crate::loop_starter_ui::draft_top(self) {
+            crate::loop_starter_ui::add_path(self, &p);
         }
     }
 
