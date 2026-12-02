@@ -340,6 +340,9 @@ struct ChannelState {
     /// The switch and the mixer track the channel stores, which automation changes while the song plays
     /// (`Engine::switch_channel`, `Engine::route_channel`) and a new position or a loop puts back first.
     stored: (bool, usize),
+    /// The sampler's independent START OFFSET. The built-in sampler applies this to audio clips;
+    /// hosted Lemon Sampler gets the same setting through its own state.
+    sample_start_offset: f32,
     /// Sample-rate conversion alone (`base_rate` without the channel pitch).
     src_ratio: f64,
     /// The pitch knob in cents as control points and automation leave it, and what the channel adds to it: fine tune,
@@ -1467,6 +1470,8 @@ impl Engine {
                 let src_ratio = played.map_or(1.0, |(_, r)| f64::from(r) / f64::from(rate)) * speed;
                 let insert = usize::from(ch.mixer_track).min(n_tracks - 1);
                 let knob = f64::from(ch.pitch_cents);
+                let offset = ch.sound.start_offset();
+                let sample_start_offset = if offset.is_finite() { (offset as f32).clamp(0.0, 1.0) } else { 0.0 };
                 let main = ch.misc.main_pitch.then(|| i32::from(project.main_pitch.unwrap_or(0)));
                 let mut state = ChannelState {
                     sample,
@@ -1478,6 +1483,7 @@ impl Engine {
                     base_rate: src_ratio,
                     enabled: ch.enabled,
                     stored: (ch.enabled, insert),
+                    sample_start_offset,
                     src_ratio,
                     knob,
                     init_knob: knob,
@@ -2547,7 +2553,8 @@ impl Engine {
                 let plain = ClipShape { since: 0, total, fade_in: 0, fade_out: 0, tension_in: 0.0, tension_out: 0.0, gain: 1.0, declick: 0 };
                 let declick = (LATE_START_SECONDS * f64::from(self.rate)).round() as u64;
                 let shape = Some(ClipShape { since, declick, ..t.shape.unwrap_or(plain) });
-                (from < frames).then(|| Trigger { tick, from, start: (from / frames) as f32, shape, ..*t })
+                let offset = if ch.plugin { 0.0 } else { (f64::from(ch.sample_start_offset) * frames).floor() };
+                (from + offset < frames).then(|| Trigger { tick, from, start: (from / frames) as f32, shape, ..*t })
             })
             .collect()
     }
@@ -3939,9 +3946,16 @@ impl Engine {
         let layer = t.via.and_then(|w| self.channels.get(w.layer).map(|l| (l.layer_adds(), w.gain)));
         let gain = self.channels[t.channel].start_gain_via(t.vel, t.pan, layer);
         let serial = self.channels[t.channel].serial;
+        let channel = &self.channels[t.channel];
+        let start_offset = if t.cut.is_some() {
+            let frames = channel.frames(t.buf).unwrap_or(0) as f64;
+            (frames * f64::from(channel.sample_start_offset)).floor()
+        } else {
+            0.0
+        };
         self.voices.push(Voice {
             channel: t.channel,
-            pos: t.from,
+            pos: t.from + start_offset,
             step: t.rate,
             cut: t.cut,
             release_at: t.end,

@@ -1242,8 +1242,10 @@ fn waveform(ui: &mut Ui, s: &State, g: &PGeom, c: &Clip, ch: u16, body: Body, co
         }
         k
     };
+    let offset = channel.sound.start_offset() as f32;
+    let start = if offset.is_finite() { (f64::from(offset.clamp(0.0, 1.0)) * w.frames as f64).floor() } else { 0.0 };
     let frame_range = |da: f64, db: f64| {
-        let frame = |d: f64| (w0 + d / ppt * ms_per_tick) * frames_per_ms;
+        let frame = |d: f64| start + (w0 + d / ppt * ms_per_tick) * frames_per_ms;
         let (a, b) = (frame(da), frame(db));
         if reversed {
             (w.frames as f64 - b, w.frames as f64 - a)
@@ -1254,6 +1256,9 @@ fn waveform(ui: &mut Ui, s: &State, g: &PGeom, c: &Clip, ch: u16, body: Body, co
     // Peaks from `da` to `db` px into the body.
     let range = |da: f64, db: f64| -> Option<(f32, f32)> {
         let (a, b) = frame_range(da, db);
+        if b <= 0.0 {
+            return None;
+        }
         let fa = a.max(0.0) as usize / w.per;
         let fb = (b.max(0.0) as usize / w.per).max(fa + 1);
         if fa >= w.peaks.len() {

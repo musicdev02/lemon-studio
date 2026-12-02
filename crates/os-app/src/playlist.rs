@@ -1779,6 +1779,61 @@ pub fn clip_playback(s: &State, i: usize) -> Option<(u32, AudioClipPlayback)> {
     Some((clip.id.0, AudioClipPlayback::of(&s.session.project.channels[row])))
 }
 
+/// Mirror the audible file interval. The sampler adds its independent start offset to both trim points, so fold
+/// that offset into the mirrored window and use a zero offset on the edited clip's own sampler channel.
+fn reverse_window(s: &State, clip: &Clip, channel: &os_model::Channel) -> Result<(Option<(f64, f64)>, bool), String> {
+    let offset = f64::from((channel.sound.start_offset() as f32).clamp(0.0, 1.0));
+    if clip.window.is_none() && offset == 0.0 {
+        return Ok((None, false));
+    }
+    let mut fx = channel.sound.fx;
+    let defaults = os_model::SampleFx::default();
+    // Per-sample gain, polarity, clipping and stereo swap, and whole-sample normalization commute with reversal.
+    fx.flags &= !(os_model::SampleFx::REVERSE | os_model::SampleFx::CLIP | os_model::SampleFx::SWAP);
+    fx.boost = 0;
+    fx.polarity = false;
+    fx.normalize = false;
+    fx.remove_dc = false;
+    fx.loop_follows_reverse = false;
+    fx.ring_freq = defaults.ring_freq;
+    fx.reverb_type = defaults.reverb_type;
+    if fx != defaults {
+        return Err("Reverse with a trim or start offset requires time-dependent sample preprocessing to be off.".into());
+    }
+    let sound = &channel.sound;
+    if sound.stretch_mode() != os_model::stretch_mode::RESAMPLE
+        && (sound.stretch[..3] != [0; 3] || os_model::stretch_mode::realtime(sound.stretch_mode()))
+    {
+        return Err("Reverse with a trim or start offset requires Resample mode when stretching is active.".into());
+    }
+    let flags = sound.sampler_flags.unwrap_or(if channel.kind == ChannelKind::AudioClip {
+        os_model::ChannelSound::AUDIO_CLIP_FLAGS
+    } else {
+        os_model::ChannelSound::DEFAULT_FLAGS
+    });
+    let path = channel.sample_path.as_deref().ok_or("Reverse needs the clip's sample file.")?;
+    let wave = s.session.samples.wave(&s.session.settings, path).ok_or("Reverse could not read the clip's sample file.")?;
+    if flags & os_model::ChannelSound::USE_LOOP != 0 {
+        let loop_points = sound.loop_points.is_some_and(|[a, b]| b > a && (a > 0 || b < wave.frames as i64));
+        let file = crate::plugins::resolve_sample(&s.session.settings, path);
+        if loop_points || lemon_sampler::file_loops(Path::new(&file)) {
+            return Err("Reverse with a trim or start offset requires loop playback to be off.".into());
+        }
+    }
+    if wave.rate < 8_000 {
+        return Err("Reverse with a trim or start offset requires a source sample rate of at least 8 kHz.".into());
+    }
+    let frames = wave.frames as f64;
+    let to_frames = f64::from(wave.rate) / 1000.0;
+    let (a, b) = clip.window.unwrap_or((0.0, frames / to_frames));
+    let first = (frames * offset + a * to_frames).floor().clamp(0.0, frames);
+    let last = (frames * offset + b * to_frames).round_ties_even().clamp(0.0, frames);
+    if !offset.is_finite() || !a.is_finite() || !b.is_finite() || a < 0.0 || last <= first {
+        return Err("Reverse needs a non-empty trim within the clip's sample.".into());
+    }
+    Ok((Some(((frames - last) / to_frames, (frames - first) / to_frames)), offset > 0.0))
+}
+
 /// Audio clip treatments use an ordinary sampler channel for playback. Fork it only when there is another user of
 /// the channel, so a clip edit never changes the sound of another clip, pattern or layer.
 pub fn edit_clip_playback(s: &mut State, id: u32, playback: AudioClipPlayback) -> Result<(), String> {
@@ -1792,13 +1847,10 @@ pub fn edit_clip_playback(s: &mut State, id: u32, playback: AudioClipPlayback) -
     if was.pitch == playback.pitch && !pan_changed && was.reversed == playback.reversed {
         return Ok(());
     }
-    let window = if was.reversed != playback.reversed {
-        clip.window.and_then(|(a, b)| {
-            let ms = sample_secs(&s.session, ch) * 1000.0;
-            (ms > 0.0 && b > a && a >= 0.0 && b <= ms + 0.01).then(|| ((ms - b).max(0.0), ms - a))
-        })
+    let (window, clear_offset) = if was.reversed != playback.reversed {
+        reverse_window(s, clip, ch)?
     } else {
-        None
+        (None, false)
     };
     let src = clip.source;
     let row_id = ch.id.0;
@@ -1831,11 +1883,15 @@ pub fn edit_clip_playback(s: &mut State, id: u32, playback: AudioClipPlayback) -
             commands.push(set);
         }
         if was.reversed != playback.reversed {
-            commands.push(Command::SetSampleReverse { channel, reversed: playback.reversed });
+            commands.push(Command::SetSampleReverse {
+                channel,
+                reversed: playback.reversed,
+                clear_offset,
+            });
         }
         commands
     };
-    if shared {
+    if shared || clear_offset {
         clone_clip_source(s, row_id, id, "Clip properties", window, changes)?;
     } else {
         let mut commands = changes(s, row_id);
@@ -6447,6 +6503,120 @@ mod tests {
         crate::history_ui::undo(&mut app.state);
         assert_eq!(clips(&app.state.session)[0].gain(), 1.0);
         assert_eq!(clips(&app.state.session)[0].fade_in(), Some((120.0, 2.0)));
+    }
+
+    #[test]
+    fn playlist_reverses_the_audible_trim_with_a_sampler_start_offset() {
+        fn render(s: &State, hosted: bool, from: u64) -> Vec<f32> {
+            let mut library = os_engine::SampleLibrary::default();
+            if hosted {
+                library.length_reader = Some(lemon_sampler::stream::length);
+            }
+            let instruments = if hosted { s.session.plugins.instruments() } else { Vec::new() };
+            for (_, instrument) in &instruments {
+                instrument.lock().unwrap().reset();
+            }
+            // Match the offline engine's blocking reads so a streamed source sounds its actual frames.
+            struct StreamExport;
+            impl Drop for StreamExport {
+                fn drop(&mut self) {
+                    lemon_sampler::stream::export_finished();
+                }
+            }
+            lemon_sampler::stream::export_started();
+            let _export = StreamExport;
+            let mut engine = os_engine::Engine::with_instruments(
+                &crate::rack::play_project(s),
+                &mut library,
+                48_000,
+                os_engine::PlayMode::Song,
+                &instruments,
+            );
+            engine.set_span(from, 48);
+            engine.render_all(512).into_iter().step_by(2).collect()
+        }
+
+        let root = std::env::temp_dir().join(format!("lemon-reverse-offset-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("ramp.wav");
+        let audio: Vec<f32> = (0..48_000).flat_map(|i| [0.1 + i as f32 / 60_000.0; 2]).collect();
+        let mut file = std::fs::File::create(&path).unwrap();
+        os_engine::wav::write_f32_stereo(&mut file, 48_000, &audio).unwrap();
+        drop(file);
+
+        for (hosted, boost) in [(false, 0), (true, 0), (true, 4)] {
+            let mut studio = app();
+            let s = &mut studio.state;
+            s.set_tempo(120.0);
+            let i = add_audio_clip(s, &path.to_string_lossy(), 0, 0).unwrap();
+            let clip = &mut arr_mut(&mut s.session).clips[i];
+            clip.window = Some((125.0, 375.0));
+            clip.length = 48;
+            let row = audio_clip_row(&s.session, &clips(&s.session)[i]).unwrap();
+            let sound = &mut s.session.project.get_mut().channels[row].sound;
+            sound.start_offset_bits = 0.375f64.to_bits();
+            sound.fx.boost = boost;
+            if hosted {
+                s.session.plugins.available = crate::plugins::builtin();
+                s.session.plugins.set_rate(48_000);
+                assert!(crate::loading::sync_samplers(&mut s.session, None));
+                assert!(s.session.plugins.instruments().iter().any(|(r, _)| *r == row));
+            }
+            let forward = render(s, hosted, 0);
+            let continued = render(s, hosted, 24);
+            let expected = 0.51667 * (1.0 + f32::from(boost) / 16.0);
+            assert!((forward[1000] - expected).abs() < 0.025, "offset is audible ({hosted}, boost {boost}): {}", forward[1000]);
+            assert!((continued[1000] - forward[7000]).abs() < 0.01, "seek keeps the audible offset");
+            let (id, mut playback) = clip_playback(s, i).unwrap();
+            playback.reversed = true;
+            edit_clip_playback(s, id, playback).unwrap();
+
+            let clip = &clips(&s.session)[i];
+            assert_eq!(clip.window, Some((250.0, 500.0)));
+            let copy = audio_clip_row(&s.session, clip).unwrap();
+            assert_ne!(row, copy);
+            assert_eq!(s.session.project.channels[row].sound.start_offset(), 0.375);
+            assert_eq!(s.session.project.channels[copy].sound.start_offset(), 0.0);
+            if hosted {
+                assert!(crate::loading::sync_samplers(&mut s.session, None));
+                assert!(s.session.plugins.instruments().iter().any(|(r, _)| *r == copy));
+            }
+            let reversed = render(s, hosted, 0);
+            for i in (512..11_488).step_by(128) {
+                assert!((reversed[i] - forward[11_999 - i]).abs() < 0.005,
+                    "reversed frame {i} with hosted={hosted}: {} vs {}", reversed[i], forward[11_999 - i]);
+            }
+            playback.reversed = false;
+            edit_clip_playback(s, id, playback).unwrap();
+            assert_eq!(clips(&s.session)[i].window, Some((500.0, 750.0)));
+            let restored = render(s, hosted, 0);
+            assert!((restored[1000] - forward[1000]).abs() < 0.005, "reversing twice preserves the original segment");
+            crate::history_ui::undo(s);
+            assert!(clip_playback(s, i).unwrap().1.reversed);
+            crate::history_ui::undo(s);
+            assert_eq!(clips(&s.session)[i].window, Some((125.0, 375.0)));
+            assert_eq!(audio_clip_row(&s.session, &clips(&s.session)[i]), Some(row));
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn playlist_explains_why_a_processed_trim_cannot_be_reversed() {
+        let mut studio = app();
+        let s = &mut studio.state;
+        let ch = &mut s.session.project.get_mut().channels[0];
+        ch.kind = ChannelKind::AudioClip;
+        ch.sound.fx.fade_in = 64;
+        let source = ClipSource::Channel(ch.index);
+        let mut clip = Clip::new(0, 12, 0, source);
+        clip.window = Some((10.0, 20.0));
+        arr_mut(&mut s.session).clips.push(clip);
+        clip_ids(s);
+        let (id, mut playback) = clip_playback(s, 0).unwrap();
+        playback.reversed = true;
+        let before = (*s.session.project).clone();
+        assert!(edit_clip_playback(s, id, playback).unwrap_err().contains("sample preprocessing"));
+        assert_eq!(*s.session.project, before);
     }
 
     #[test]

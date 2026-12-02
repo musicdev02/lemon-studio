@@ -208,7 +208,13 @@ pub enum Command {
     /// A sample file into a sampler channel (empty: none).
     LoadSample { channel: u32, path: String },
     /// The sampler channel's playback direction.
-    SetSampleReverse { channel: u32, reversed: bool },
+    SetSampleReverse {
+        channel: u32,
+        reversed: bool,
+        /// Clear the sampler's independent offset once the clip's window includes it.
+        #[serde(default)]
+        clear_offset: bool,
+    },
     /// Control `target`'s song start value (an automation target, as `add_channel` takes one) at `value` (0..=1, as the
     /// control's knob), or (no value) none. A control whose stored units aren't known (a plugin parameter) has none.
     SetStartValue {
@@ -2343,7 +2349,7 @@ impl Command {
                 }
                 none
             }
-            Command::SetSampleReverse { channel, reversed } => {
+            Command::SetSampleReverse { channel, reversed, clear_offset } => {
                 let row = channel_row(&s.project, channel)?;
                 let ch = &mut s.project.get_mut().channels[row];
                 if !ch.kind.is_sampler() {
@@ -2351,7 +2357,10 @@ impl Command {
                 }
                 let flag = os_model::SampleFx::REVERSE;
                 ch.sound.fx.flags = if reversed { ch.sound.fx.flags | flag } else { ch.sound.fx.flags & !flag };
-                sync_sample_reverse(s, row, reversed);
+                if clear_offset {
+                    ch.sound.start_offset_bits = 0;
+                }
+                sync_sample_reverse(s, row);
                 none
             }
             Command::LoadSample { channel, path } => {
@@ -3437,8 +3446,14 @@ impl Taken {
     }
 }
 
-fn sync_sample_reverse(s: &mut crate::session::Session, row: usize, reversed: bool) {
-    s.plugins.set_sampler(row, None, &[("fx_reverse", serde_json::json!({ "bool": reversed }))]);
+fn sync_sample_reverse(s: &mut crate::session::Session, row: usize) {
+    let sound = &s.project.channels[row].sound;
+    let reversed = sound.fx.flags & os_model::SampleFx::REVERSE != 0;
+    let offset = sound.start_offset().clamp(0.0, 1.0) as f32;
+    s.plugins.set_sampler(row, None, &[
+        ("fx_reverse", serde_json::json!({ "bool": reversed })),
+        ("start_offset", serde_json::json!({ "f32": offset })),
+    ]);
     s.params.reread(row);
 }
 
@@ -3459,7 +3474,9 @@ fn put(s: &mut crate::session::Session, t: Taken) {
                 }
                 let flag = os_model::SampleFx::REVERSE;
                 let reversed = c.sound.fx.flags & flag != 0;
-                let reverse_changed = c.kind.is_sampler() && ((ch.sound.fx.flags & flag != 0) != reversed);
+                let reverse_changed = c.kind.is_sampler() && (
+                    (ch.sound.fx.flags & flag != 0) != reversed || ch.sound.start_offset_bits != c.sound.start_offset_bits
+                );
                 let declick = ch.sound.declick != c.sound.declick && c.kind.is_sampler();
                 let stretch = ch.sound.stretch != c.sound.stretch && c.kind.is_sampler();
                 // Muting is a step of its own, a lock, a zip and a filter group none: the channel stays as it is in
@@ -3468,7 +3485,7 @@ fn put(s: &mut crate::session::Session, t: Taken) {
                 *ch = *c;
                 (ch.enabled, ch.rack.locked, ch.rack.zipped, ch.rack.group) = (on, locked, zipped, group);
                 if reverse_changed {
-                    sync_sample_reverse(s, row, reversed);
+                    sync_sample_reverse(s, row);
                 }
                 if declick {
                     crate::edit::rack::sync_declick(s, row);

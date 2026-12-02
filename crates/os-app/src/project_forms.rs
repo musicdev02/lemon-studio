@@ -266,7 +266,8 @@ impl App {
             Form::Clip(f) => {
                 if reply == Reply::Button(Answer::Ok) && let Ok(playback) = f.playback() {
                     if let Err(e) = crate::playlist::edit_clip_playback(&mut self.state, f.clip, playback) {
-                        self.state.message = Some(e);
+                        self.show_form(Body::Project(Form::Clip(f)));
+                        self.tell(Kind::Warning, ClipProperties::TITLE, spans(&[&e]));
                     }
                 }
             }
