@@ -52,6 +52,7 @@ pub struct Probe {
     /// The controller has the extra parameter.
     pub extra: AtomicBool,
     pub aux_output: AtomicBool,
+    pub aux_inputs: AtomicBool,
     /// Gain points the processor received (offset, value), in order.
     pub gain_points: Mutex<Vec<(i32, f64)>>,
     /// The controller object, for simulating edits in its editor.
@@ -272,8 +273,12 @@ impl IComponent for Component {
     }
 
     unsafe fn get_bus_count(&self, type_: MediaType, dir: BusDirection) -> i32 {
-        // One stereo audio input and output, and optionally a second stereo output.
-        if type_ != 0 { 0 } else { 1 + i32::from(dir == 1 && self.probe.aux_output.load(Ordering::Acquire)) }
+        match (type_, dir) {
+            (0, 0) if self.probe.aux_inputs.load(Ordering::Acquire) => 4,
+            (0, 1) => 1 + i32::from(self.probe.aux_output.load(Ordering::Acquire)),
+            (0, _) => 1,
+            _ => 0,
+        }
     }
 
     unsafe fn get_bus_info(&self, type_: MediaType, dir: BusDirection, index: i32, info: *mut BusInfo) -> tresult {
@@ -283,8 +288,16 @@ impl IComponent for Component {
         let info = unsafe { &mut *info };
         info.media_type = 0;
         info.direction = dir;
-        info.channel_count = 2;
-        copy_w(&mut info.name, if index != 0 { "Aux" } else if dir == 0 { "In" } else { "Out" });
+        info.channel_count = if dir == 0 && index == 3 { 1 } else { 2 };
+        let name = match (dir, index) {
+            (0, 0) => "In",
+            (0, 1) => "Key",
+            (0, 2) => "Disabled",
+            (0, _) => "Room",
+            (_, 0) => "Out",
+            _ => "Aux",
+        };
+        copy_w(&mut info.name, name);
         info.bus_type = index;
         info.flags = 1;
         kResultOk
@@ -296,7 +309,7 @@ impl IComponent for Component {
 
     unsafe fn activate_bus(&self, type_: MediaType, dir: BusDirection, index: i32, state: TBool) -> tresult {
         self.probe.log(format!("comp.activate_bus {type_} {dir} {index} {state}"));
-        kResultOk
+        if type_ == 0 && dir == 0 && index == 2 { kResultFalse } else { kResultOk }
     }
 
     unsafe fn set_active(&self, state: TBool) -> tresult {
@@ -330,11 +343,11 @@ impl IAudioProcessor for Component {
         if ok { kResultOk } else { kResultFalse }
     }
 
-    unsafe fn get_bus_arrangement(&self, _dir: BusDirection, index: i32, arr: *mut SpeakerArrangement) -> tresult {
-        if index != 0 {
+    unsafe fn get_bus_arrangement(&self, dir: BusDirection, index: i32, arr: *mut SpeakerArrangement) -> tresult {
+        if index < 0 || index >= unsafe { self.get_bus_count(0, dir) } {
             return kInvalidArgument;
         }
-        unsafe { *arr = 3 };
+        unsafe { *arr = if dir == 0 && index == 3 { 1 << 19 } else { 3 } };
         kResultOk
     }
 
@@ -383,7 +396,7 @@ impl IAudioProcessor for Component {
         let n = d.num_samples.max(0) as usize;
         let mut peak = 0f32;
         let mut g = self.gain.get();
-        if n > 0 && d.num_inputs == 1 && d.num_outputs > 0 {
+        if n > 0 && d.num_inputs > 0 && d.num_outputs > 0 {
             unsafe {
                 let (ib, ob) = (&*d.inputs, &*d.outputs);
                 for c in 0..2 {
@@ -397,6 +410,15 @@ impl IAudioProcessor for Component {
                         }
                         o[s] = i[s] * 2.0 * gc as f32;
                         peak = peak.max(o[s].abs());
+                    }
+                    if d.num_inputs == 4 {
+                        let input = |bus: usize, channel: usize| {
+                            std::slice::from_raw_parts(*((*d.inputs.add(bus)).buffers as *mut *mut f32).add(channel), n)
+                        };
+                        let (key, disabled, room) = (input(1, c), input(2, c), input(3, 0));
+                        for s in 0..n {
+                            o[s] += key[s] + disabled[s] + 2.0 * room[s];
+                        }
                     }
                     g = gc;
                 }

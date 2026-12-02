@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use crate::guard::{self, Module};
 use crate::{Attention, Descriptor, HostedEffect, Instrument, Menu, Meter, NoteOut, ParamEvent, ParamInfo, Plugin, SharedPlugin};
-use os_engine::{ChannelLevels, ChannelVoicing, TransportInfo};
+use os_engine::{ChannelLevels, ChannelVoicing, EffectInput, TransportInfo};
 
 /// A plugin instance of any format, called through the crash guard. Once its code crashed (this instance, or another
 /// one of the same plugin file) it is stopped: it is never called again, nor destroyed (its memory is left as the crash
@@ -228,8 +228,11 @@ impl<P: Plugin> HostedEffect for Guarded<P> {
         self.look(0, |p| p.extra_outputs_fx())
     }
     fn process_fx_extra(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], key: Option<(&[f32], &[f32])>, extra: &mut [f32]) -> bool {
+        self.process_fx_buses(rate, left, right, &[key], extra)
+    }
+    fn process_fx_buses(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], inputs: &[Option<EffectInput<'_>>], extra: &mut [f32]) -> bool {
         let t0 = Instant::now();
-        let returned = self.run(false, |p| p.process_fx_extra(rate, left, right, key, extra));
+        let returned = self.run(false, |p| p.process_fx_buses(rate, left, right, inputs, extra));
         self.meter.add(t0.elapsed());
         if !returned {
             extra.fill(0.0);
@@ -368,6 +371,9 @@ impl<P: Plugin> Plugin for Guarded<P> {
     }
     fn extra_output_names(&self) -> Vec<String> {
         self.look(Vec::new(), |p| p.extra_output_names())
+    }
+    fn extra_input_names(&self) -> Vec<Option<String>> {
+        self.look(Vec::new(), |p| p.extra_input_names())
     }
     fn take_menu(&mut self) -> Option<Menu> {
         self.run(None, |p| p.take_menu())

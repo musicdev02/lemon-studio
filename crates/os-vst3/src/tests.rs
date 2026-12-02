@@ -531,6 +531,31 @@ mod separate {
     }
 
     #[test]
+    fn a_hosted_effect_reads_auxiliary_inputs_around_a_disabled_bus() {
+        let probe = Arc::new(Probe::default());
+        probe.aux_inputs.store(true, Ordering::Release);
+        let m = test_module(&probe);
+        let id = m.plugins()[0].id.clone();
+        let effect = m.create(&id).unwrap();
+        let mut effect = effect.lock().unwrap();
+        assert!(effect.activate(48_000));
+        assert_eq!(effect.extra_input_names(), [Some("Key".into()), None, Some("Room".into())]);
+        assert!(probe.log.lock().unwrap().iter().any(|line| line == "comp.activate_bus 0 0 3 1"));
+        let n = MAX_FRAMES as usize + 17;
+        let (mut l, mut r) = (vec![0.0; n], vec![0.0; n]);
+        let (key_l, key_r) = (vec![0.125; n], vec![-0.25; n]);
+        let (mut room_l, room_r) = (vec![0.25; n], vec![0.0; n]);
+        room_l[MAX_FRAMES as usize..].fill(0.5);
+        assert!(effect.process_fx_buses(48_000, &mut l, &mut r, &[Some((&key_l, &key_r)), Some((&key_r, &key_r)), Some((&room_l, &room_r))], &mut []));
+        assert!(l.iter().zip(&room_l).all(|(out, room)| *out == 0.125 + room));
+        assert!(r.iter().zip(&room_l).all(|(out, room)| *out == -0.25 + room));
+        l.fill(0.0);
+        r.fill(0.0);
+        effect.process_fx_keyed(48_000, &mut l, &mut r, (&key_l, &key_r));
+        assert_eq!((l, r), (key_l, key_r));
+    }
+
+    #[test]
     fn lists_only_audio_classes() {
         let probe = Arc::new(Probe::default());
         let m = test_module(&probe);

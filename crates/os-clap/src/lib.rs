@@ -774,6 +774,7 @@ pub struct Plugin {
     /// port it declares: the first extra input gets the slot's sidechain input when it has one, the others silence;
     /// extra outputs get unheard scratch (spec: audio/sidechain.md "Hosted plugins' input buses").
     aux_ins: Vec<usize>,
+    aux_in_names: Vec<Option<String>>,
     aux_outs: Vec<usize>,
     /// The names of the output ports after the main one (`extra_output_names`).
     aux_out_names: Vec<String>,
@@ -1086,6 +1087,7 @@ impl Plugin {
                 ins: 2,
                 outs: 2,
                 aux_ins: Vec::new(),
+                aux_in_names: Vec::new(),
                 aux_outs: Vec::new(),
                 aux_out_names: Vec::new(),
                 scratch: Vec::new(),
@@ -1171,7 +1173,7 @@ impl Plugin {
     /// The channels of the plugin's input and output ports, the main one first (main thread, inactive: ports only
     /// change then), and buffers for them. Without the audio-ports extension the plugin is taken as stereo in and out.
     fn read_ports(&mut self) {
-        let ports = |is_input: bool| -> Option<Vec<(usize, String)>> {
+        let ports = |is_input: bool| -> Option<Vec<(usize, Option<String>)>> {
             let ports = unsafe { self.audio_ports.as_ref() }?;
             let count = unsafe { ports.count.map_or(0, |c| c(self.plugin, is_input)) }.min(MAX_PORTS);
             Some(
@@ -1181,19 +1183,28 @@ impl Plugin {
                         let mut info: clap_audio_port_info = unsafe { std::mem::zeroed() };
                         let ok = unsafe { ports.get.is_some_and(|g| g(self.plugin, i, is_input, &mut info)) };
                         match ok {
-                            true => ((info.channel_count as usize).min(64), fixed_str(&info.name)),
-                            false => (2, String::new()),
+                            true => ((info.channel_count as usize).min(64), Some(fixed_str(&info.name))),
+                            false => (2, None),
                         }
                     })
                     .collect(),
             )
         };
-        let stereo = || vec![(2, String::new())];
+        let stereo = || vec![(2, None)];
         let (ins, outs) = (ports(true).unwrap_or_else(stereo), ports(false).unwrap_or_else(stereo));
         (self.ins, self.outs) = (ins.first().map_or(0, |p| p.0), outs.first().map_or(0, |p| p.0));
         self.aux_ins = ins.iter().skip(1).map(|p| p.0).collect();
+        self.aux_in_names = ins.iter().enumerate().skip(1).map(|(bus, (channels, name))| {
+            (*channels > 0).then_some(name.as_deref()).flatten().map(|name| {
+                let name = name.trim();
+                if name.is_empty() { format!("Input {}", bus + 1) } else { name.into() }
+            })
+        }).collect();
         self.aux_outs = outs.iter().skip(1).map(|p| p.0).collect();
-        self.aux_out_names = outs.iter().enumerate().skip(1).map(|(i, p)| if p.1.trim().is_empty() { format!("Output {}", i + 1) } else { p.1.trim().to_string() }).collect();
+        self.aux_out_names = outs.iter().enumerate().skip(1).map(|(i, p)| {
+            let name = p.1.as_deref().unwrap_or_default().trim();
+            if name.is_empty() { format!("Output {}", i + 1) } else { name.into() }
+        }).collect();
         let (aux_in, aux_out): (usize, usize) = (self.aux_ins.iter().sum(), self.aux_outs.iter().sum());
         self.scratch = vec![0.0; (self.ins + self.outs + aux_in + aux_out) * self.max_frames as usize];
         self.in_ptrs = Vec::with_capacity(self.ins + aux_in);
@@ -1651,7 +1662,7 @@ impl Plugin {
 
     /// Processes `n` frames (≤ max) with the queued events whose time falls inside them.
     fn process_chunk(&mut self, left: &mut [f32], right: &mut [f32]) {
-        self.process_chunk_in(left, right, None, None);
+        self.process_chunk_in(left, right, None, &[], 0);
     }
 
     /// The plugin reported that it is done (no CONTINUE / TAIL, and quiet output with CONTINUE_IF_NOT_QUIET) and
@@ -1668,8 +1679,8 @@ impl Plugin {
     }
 
     /// `process_chunk` with an audio input (effects): `input` holds the frames to process, `left` / `right` receive
-    /// the output, `key` the sidechain input's frames for the first extra input port.
-    fn process_chunk_in(&mut self, left: &mut [f32], right: &mut [f32], input: Option<(&mut [f32], &mut [f32])>, key: Option<(&[f32], &[f32])>) {
+    /// the output. `aux` holds each auxiliary bus for the whole block and `at` is this chunk's start in it.
+    fn process_chunk_in(&mut self, left: &mut [f32], right: &mut [f32], input: Option<(&mut [f32], &mut [f32])>, aux: &[Option<os_engine::EffectInput<'_>>], at: usize) {
         let n = left.len() as u32;
         // This block answers a request to be processed; one made while it runs asks for the next.
         self.host_data.process.store(false, Ordering::Release);
@@ -1944,7 +1955,7 @@ impl Plugin {
         }
         self.out_ptrs.extend((0..self.aux_outs.iter().sum::<usize>()).map(|c| spare(aux_out_at + c)));
         self.in_ptrs.clear();
-        let has_in = input.is_some() && self.ins > 0;
+        let has_in = input.is_some() && (self.ins > 0 || !self.aux_ins.is_empty());
         if let Some((l, r)) = input.filter(|_| self.ins > 0) {
             if self.ins == 1 {
                 let s = spare(0);
@@ -1959,18 +1970,27 @@ impl Plugin {
                     self.in_ptrs.push(spare(c));
                 }
             }
-            self.in_ptrs.extend((0..self.aux_ins.iter().sum::<usize>()).map(|c| spare(aux_in_at + c)));
-            // The sidechain input in the first extra port: its two sides, a mono port their average.
-            if let (Some((kl, kr)), Some(&ch)) = (key, self.aux_ins.first()) {
+        }
+        if has_in {
+            let mut aux_channel = aux_in_at;
+            for (bus, &ch) in self.aux_ins.iter().enumerate() {
+                let input = aux.get(bus).copied().flatten()
+                    .filter(|_| self.aux_in_names[bus].is_some())
+                    .and_then(|(l, r)| Some((l.get(at..at + frames)?, r.get(at..at + frames)?)));
                 for c in 0..ch {
-                    // SAFETY: the port's channels are `spare` buffers of `frames` frames (above).
-                    let d = unsafe { std::slice::from_raw_parts_mut(base.add((aux_in_at + c) * max), frames) };
-                    match (ch, c) {
-                        (1, _) => d.iter_mut().zip(kl.iter().zip(kr)).for_each(|(m, (a, b))| *m = (a + b) * 0.5),
-                        (_, 0) => d.copy_from_slice(&kl[..frames]),
-                        (_, 1) => d.copy_from_slice(&kr[..frames]),
-                        _ => {}
+                    let p = spare(aux_channel);
+                    self.in_ptrs.push(p);
+                    if let Some((l, r)) = input {
+                        // SAFETY: each `spare` is a separate zeroed channel of `frames` frames.
+                        let d = unsafe { std::slice::from_raw_parts_mut(p, frames) };
+                        match (ch, c) {
+                            (1, _) => d.iter_mut().zip(l.iter().zip(r)).for_each(|(m, (a, b))| *m = (a + b) * 0.5),
+                            (_, 0) => d.copy_from_slice(l),
+                            (_, 1) => d.copy_from_slice(r),
+                            _ => {}
+                        }
                     }
+                    aux_channel += 1;
                 }
             }
         }
@@ -2203,6 +2223,9 @@ impl os_host::Plugin for Plugin {
 
     fn extra_output_names(&self) -> Vec<String> {
         self.aux_out_names.clone()
+    }
+    fn extra_input_names(&self) -> Vec<Option<String>> {
+        self.aux_in_names.clone()
     }
 
     fn take_automation_requests(&mut self) -> Vec<u32> {
@@ -2481,7 +2504,7 @@ impl Plugin {
 // activated it at the stream's rate the sound passes through unchanged.
 impl os_engine::HostedEffect for Plugin {
     fn process_fx(&mut self, rate: u32, left: &mut [f32], right: &mut [f32]) {
-        self.effect(rate, left, right, None, &mut []);
+        self.effect(rate, left, right, &[], &mut []);
     }
 
     fn param_range_fx(&self, index: usize) -> Option<(f64, f64)> {
@@ -2489,7 +2512,7 @@ impl os_engine::HostedEffect for Plugin {
     }
 
     fn process_fx_keyed(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], key: (&[f32], &[f32])) {
-        self.effect(rate, left, right, Some(key), &mut []);
+        self.effect(rate, left, right, &[Some(key)], &mut []);
     }
 
     fn extra_outputs_fx(&self) -> usize {
@@ -2497,7 +2520,11 @@ impl os_engine::HostedEffect for Plugin {
     }
 
     fn process_fx_extra(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], key: Option<(&[f32], &[f32])>, extra: &mut [f32]) -> bool {
-        self.effect(rate, left, right, key, extra)
+        self.effect(rate, left, right, &[key], extra)
+    }
+
+    fn process_fx_buses(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], inputs: &[Option<os_engine::EffectInput<'_>>], extra: &mut [f32]) -> bool {
+        self.effect(rate, left, right, inputs, extra)
     }
 
     fn reset_fx(&mut self) {
@@ -2528,8 +2555,8 @@ fn control_value(bend: u16, fine: Option<u8>) -> f32 {
 }
 
 impl Plugin {
-    /// An effect's block: `left` / `right` processed in place, `key` for its sidechain port.
-    fn effect(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], key: Option<(&[f32], &[f32])>, extra: &mut [f32]) -> bool {
+    /// An effect's block with independent auxiliary input buses and optional auxiliary output.
+    fn effect(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], aux: &[Option<os_engine::EffectInput<'_>>], extra: &mut [f32]) -> bool {
         extra.fill(0.0);
         if self.rate != rate {
             self.wanted_rate.store(rate, Ordering::Release);
@@ -2544,7 +2571,9 @@ impl Plugin {
         }
         // Quiet input (and a quiet sidechain) to a sleeping effect passes through as it is.
         let quiet = |s: &[f32]| s.iter().all(|v| v.abs() <= QUIET);
-        if self.asleep() && quiet(left) && quiet(right) && key.is_none_or(|(a, b)| quiet(a) && quiet(b)) {
+        if self.asleep() && quiet(left) && quiet(right)
+            && aux.iter().zip(&self.aux_in_names).all(|(input, name)| name.is_none() || input.is_none_or(|(a, b)| quiet(a) && quiet(b)))
+        {
             self.song = None;
             self.steady += left.len() as i64;
             return true;
@@ -2560,8 +2589,7 @@ impl Plugin {
             ir.clear();
             il.extend_from_slice(&left[at..at + n]);
             ir.extend_from_slice(&right[at..at + n]);
-            let key = key.map(|(a, b)| (&a[at..at + n], &b[at..at + n]));
-            self.process_chunk_in(&mut left[at..at + n], &mut right[at..at + n], Some((&mut il[..], &mut ir[..])), key);
+            self.process_chunk_in(&mut left[at..at + n], &mut right[at..at + n], Some((&mut il[..], &mut ir[..])), aux, at);
             self.take_extra(extra, left.len(), at, n);
             at += n;
         }
@@ -2767,6 +2795,36 @@ mod tests {
         assert!(l.iter().all(|&v| v == 0.5) && r.iter().all(|&v| v == -0.25));
         p.process_fx(48000, &mut l, &mut r);
         assert!(l.iter().all(|&v| v == 1.0) && r.iter().all(|&v| v == -0.5));
+    }
+
+    #[test]
+    fn a_hosted_effect_reads_sparse_auxiliary_inputs_in_physical_order() {
+        use os_host::Library as _;
+        let lib = match std::env::var_os("OS_CLAP_AUX_INPUT_FIXTURE") {
+            Some(path) => Library::load(Path::new(&path)),
+            None => {
+                let entry = (&multi_mock::ENTRY as *const clap_plugin_entry).cast();
+                unsafe { Library::from_entry(entry, Path::new("Multi Test.clap")) }
+            }
+        }.unwrap();
+        let effect = lib.create(multi_mock::EFFECT_ID.to_str().unwrap()).unwrap();
+        let mut effect = effect.lock().unwrap();
+        assert!(effect.activate(48_000));
+        assert_eq!(effect.extra_input_names(), [Some("Key".into()), None, Some("Room".into())]);
+        let n = MAX_FRAMES as usize + 17;
+        let (mut l, mut r) = (vec![0.0; n], vec![0.0; n]);
+        let (key_l, key_r) = (vec![0.125; n], vec![-0.25; n]);
+        let (mut room_l, room_r) = (vec![0.25; n], vec![0.0; n]);
+        room_l[MAX_FRAMES as usize..].fill(0.5);
+        let mut extra = vec![0.0; 2 * n];
+        assert!(effect.process_fx_buses(48_000, &mut l, &mut r, &[Some((&key_l, &key_r)), Some((&key_r, &key_r)), Some((&room_l, &room_r))], &mut extra));
+        assert!(l.iter().zip(&room_l).all(|(out, room)| *out == 0.125 + room));
+        assert!(r.iter().zip(&room_l).all(|(out, room)| *out == -0.25 + room));
+        assert!(extra[..n].iter().all(|&out| out == 0.5));
+        l.fill(0.0);
+        r.fill(0.0);
+        effect.process_fx_keyed(48_000, &mut l, &mut r, (&key_l, &key_r));
+        assert_eq!((l, r), (key_l, key_r));
     }
 
     /// A second output port is the plugin's first extra output, by its port's name: `process` leaves it out, and

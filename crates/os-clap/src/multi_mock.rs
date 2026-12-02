@@ -11,7 +11,7 @@ use std::ffi::{c_char, c_void, CStr};
 use std::ptr;
 
 use clap_sys::entry::clap_plugin_entry;
-use clap_sys::ext::audio_ports::{clap_audio_port_info, clap_plugin_audio_ports, CLAP_AUDIO_PORT_IS_MAIN, CLAP_EXT_AUDIO_PORTS, CLAP_PORT_STEREO};
+use clap_sys::ext::audio_ports::{clap_audio_port_info, clap_plugin_audio_ports, CLAP_AUDIO_PORT_IS_MAIN, CLAP_EXT_AUDIO_PORTS, CLAP_PORT_MONO, CLAP_PORT_STEREO};
 use clap_sys::factory::plugin_factory::{clap_plugin_factory, CLAP_PLUGIN_FACTORY_ID};
 use clap_sys::host::clap_host;
 use clap_sys::id::CLAP_INVALID_ID;
@@ -55,7 +55,7 @@ fn effect(p: *const clap_plugin) -> bool {
 
 unsafe extern "C" fn port_count(p: *const clap_plugin, is_input: bool) -> u32 {
     if is_input {
-        u32::from(effect(p))
+        if effect(p) { 4 } else { 0 }
     } else {
         2
     }
@@ -68,13 +68,19 @@ unsafe extern "C" fn port_get(p: *const clap_plugin, index: u32, is_input: bool,
     let i = unsafe { &mut *info };
     i.id = index;
     i.name = [0; 256];
-    let name: &[u8] = if index == 0 { b"Main" } else { b"Snare" };
+    let name: &[u8] = match (is_input, index) {
+        (_, 0) => b"Main",
+        (true, 1) => b"Key",
+        (true, 2) => b"Reserved",
+        (true, _) => b"Room",
+        _ => b"Snare",
+    };
     for (d, &s) in i.name.iter_mut().zip(name) {
         *d = s as c_char;
     }
     i.flags = if index == 0 { CLAP_AUDIO_PORT_IS_MAIN } else { 0 };
-    i.channel_count = 2;
-    i.port_type = CLAP_PORT_STEREO.as_ptr();
+    i.channel_count = match (is_input, index) { (true, 2) => 0, (true, 3) => 1, _ => 2 };
+    i.port_type = match i.channel_count { 0 => ptr::null(), 1 => CLAP_PORT_MONO.as_ptr(), _ => CLAP_PORT_STEREO.as_ptr() };
     i.in_place_pair = CLAP_INVALID_ID;
     true
 }
@@ -111,6 +117,15 @@ unsafe extern "C" fn process(_: *const clap_plugin, p: *const clap_process) -> c
             if k == 0 && p.audio_inputs_count > 0 {
                 let input = unsafe { std::slice::from_raw_parts(*(*p.audio_inputs).data32.add(c), n) };
                 output.iter_mut().zip(input).for_each(|(dst, src)| *dst = 2.0 * src);
+                // Each declared input reaches a different part of the output. The reserved bus has no channels.
+                if p.audio_inputs_count == 4 {
+                    let inputs = unsafe { std::slice::from_raw_parts(p.audio_inputs, 4) };
+                    let key = unsafe { std::slice::from_raw_parts(*inputs[1].data32.add(c), n) };
+                    let room = unsafe { std::slice::from_raw_parts(*inputs[3].data32, n) };
+                    for ((dst, key), room) in output.iter_mut().zip(key).zip(room) {
+                        *dst += key + 2.0 * room;
+                    }
+                }
             } else {
                 output.fill(v);
             }

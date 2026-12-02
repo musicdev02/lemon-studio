@@ -505,6 +505,7 @@ pub struct Plugin {
     max_frames: u32,
     /// Channel count of each audio input / output bus, and whether the plug-in takes notes.
     ins: Vec<usize>,
+    aux_in_names: Vec<Option<String>>,
     outs: Vec<usize>,
     /// The names of the output buses after the main one (`extra_output_names`).
     out_names: Vec<String>,
@@ -623,6 +624,7 @@ impl Plugin {
                 processing: false,
                 max_frames: MAX_FRAMES,
                 ins: Vec::new(),
+                aux_in_names: Vec::new(),
                 outs: Vec::new(),
                 out_names: Vec::new(),
                 takes_notes: false,
@@ -687,8 +689,8 @@ impl Plugin {
         &self.desc
     }
 
-    /// Bus arrangements and activation (spec §4.5): stereo main buses, the first auxiliary audio input (a sidechain,
-    /// spec: audio/sidechain.md "Hosted plugins' input buses"), the first event input.
+    /// Bus arrangements and activation (spec §4.5): stereo main buses, independent auxiliary audio inputs, and the
+    /// first event input. Unavailable auxiliary buses still occupy their physical index.
     fn setup_buses(&mut self) {
         unsafe {
             let c = &self.component;
@@ -708,9 +710,7 @@ impl Plugin {
             if debug() && r != kResultOk {
                 eprintln!("[os-vst3] {} keeps its own bus arrangement", self.desc.name);
             }
-            for b in 0..n_in.min(2) {
-                c.activate_bus(AUDIO, INPUT, b as i32, 1);
-            }
+            let active_in: Vec<_> = (0..n_in).map(|b| c.activate_bus(AUDIO, INPUT, b as i32, 1) == kResultOk).collect();
             // Every output bus: the ones after the main bus are the extra outputs (spec: audio/multi-output.md).
             for b in 0..n_out {
                 c.activate_bus(AUDIO, OUTPUT, b as i32, 1);
@@ -730,6 +730,14 @@ impl Plugin {
             };
             self.ins = channels(INPUT, n_in);
             self.outs = channels(OUTPUT, n_out);
+            self.aux_in_names = (1..n_in).map(|b| {
+                let mut info: BusInfo = std::mem::zeroed();
+                if !active_in[b] || c.get_bus_info(AUDIO, INPUT, b as i32, &mut info) != kResultOk || info.channel_count <= 0 {
+                    return None;
+                }
+                let name = from_utf16(&info.name);
+                Some(if name.trim().is_empty() { format!("Input {}", b + 1) } else { name.trim().to_string() })
+            }).collect();
             self.out_names = (1..n_out)
                 .map(|b| {
                     let mut info: BusInfo = std::mem::zeroed();
@@ -1196,7 +1204,7 @@ impl Plugin {
 
     /// Processes up to `max_frames` frames: queued notes inside them, waiting parameter changes, the given audio, and
     /// `key` in the first auxiliary input bus.
-    fn process_chunk(&mut self, left: &mut [f32], right: &mut [f32], input: Option<(&mut [f32], &mut [f32])>, key: Option<(&[f32], &[f32])>) {
+    fn process_chunk(&mut self, left: &mut [f32], right: &mut [f32], input: Option<(&mut [f32], &mut [f32])>, aux: &[Option<os_engine::EffectInput<'_>>], at: usize) {
         let n = left.len();
         let max = self.max_frames as usize;
         // Notes of this chunk; later ones move on.
@@ -1245,14 +1253,19 @@ impl Plugin {
         };
         for (b, &ch) in self.ins.iter().enumerate() {
             let start = self.ptrs.len();
+            let aux_input = b.checked_sub(1).and_then(|bus| {
+                self.aux_in_names.get(bus)?.as_ref()?;
+                let (l, r) = aux.get(bus).copied().flatten()?;
+                Some((l.get(at..at + n)?, r.get(at..at + n)?))
+            });
             for c in 0..ch {
                 let host = if b == 0 && !il.is_null() { [il, ir].get(c).copied() } else { None };
                 let p = host.unwrap_or_else(|| {
                     // SAFETY: scratch holds max_frames frames for every channel.
                     let s = unsafe { base.add(k * max) };
                     unsafe { std::ptr::write_bytes(s, 0, n) };
-                    // The sidechain: the key's two sides, a mono bus their average.
-                    if let Some((kl, kr)) = key.filter(|_| b == 1) {
+                    // A mono auxiliary bus takes the average of its source's two channels.
+                    if let Some((kl, kr)) = aux_input {
                         // SAFETY: as above, `n` frames.
                         let d = unsafe { std::slice::from_raw_parts_mut(s, n) };
                         match (ch, c) {
@@ -1448,6 +1461,9 @@ impl os_host::Plugin for Plugin {
 
     fn extra_output_names(&self) -> Vec<String> {
         self.out_names.clone()
+    }
+    fn extra_input_names(&self) -> Vec<Option<String>> {
+        self.aux_in_names.clone()
     }
 
     fn help_url(&self) -> Option<String> {
@@ -1757,7 +1773,7 @@ impl Plugin {
         while at < left.len() {
             let n = (left.len() - at).min(max);
             self.set_context(song.map(|s| s.advanced(at as u64, rate)));
-            self.process_chunk(&mut left[at..at + n], &mut right[at..at + n], None, None);
+            self.process_chunk(&mut left[at..at + n], &mut right[at..at + n], None, &[], 0);
             self.take_extra(extra, left.len(), at, n);
             at += n;
         }
@@ -1791,11 +1807,11 @@ impl Plugin {
 // passes through unchanged.
 impl os_engine::HostedEffect for Plugin {
     fn process_fx(&mut self, rate: u32, left: &mut [f32], right: &mut [f32]) {
-        self.effect(rate, left, right, None, &mut []);
+        self.effect(rate, left, right, &[], &mut []);
     }
 
     fn process_fx_keyed(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], key: (&[f32], &[f32])) {
-        self.effect(rate, left, right, Some(key), &mut []);
+        self.effect(rate, left, right, &[Some(key)], &mut []);
     }
 
     fn extra_outputs_fx(&self) -> usize {
@@ -1803,7 +1819,11 @@ impl os_engine::HostedEffect for Plugin {
     }
 
     fn process_fx_extra(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], key: Option<(&[f32], &[f32])>, extra: &mut [f32]) -> bool {
-        self.effect(rate, left, right, key, extra)
+        self.effect(rate, left, right, &[key], extra)
+    }
+
+    fn process_fx_buses(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], inputs: &[Option<os_engine::EffectInput<'_>>], extra: &mut [f32]) -> bool {
+        self.effect(rate, left, right, inputs, extra)
     }
 
     fn reset_fx(&mut self) {
@@ -1820,8 +1840,8 @@ impl os_engine::HostedEffect for Plugin {
 }
 
 impl Plugin {
-    /// An effect's block: `left` / `right` processed in place, `key` for its first auxiliary input bus.
-    fn effect(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], key: Option<(&[f32], &[f32])>, extra: &mut [f32]) -> bool {
+    /// An effect's block with independent auxiliary input buses and optional auxiliary output.
+    fn effect(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], aux: &[Option<os_engine::EffectInput<'_>>], extra: &mut [f32]) -> bool {
         extra.fill(0.0);
         if self.rate != rate {
             self.wanted_rate.store(rate, Ordering::Release);
@@ -1841,8 +1861,7 @@ impl Plugin {
             ir.clear();
             il.extend_from_slice(&left[at..at + n]);
             ir.extend_from_slice(&right[at..at + n]);
-            let key = key.map(|(a, b)| (&a[at..at + n], &b[at..at + n]));
-            self.process_chunk(&mut left[at..at + n], &mut right[at..at + n], Some((&mut il[..], &mut ir[..])), key);
+            self.process_chunk(&mut left[at..at + n], &mut right[at..at + n], Some((&mut il[..], &mut ir[..])), aux, at);
             self.take_extra(extra, left.len(), at, n);
             at += n;
         }

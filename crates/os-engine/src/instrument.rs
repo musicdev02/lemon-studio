@@ -445,6 +445,9 @@ impl fmt::Debug for Slot {
     }
 }
 
+/// One auxiliary input of a hosted effect, with a slice for each side of the current block.
+pub type EffectInput<'a> = (&'a [f32], &'a [f32]);
+
 /// An insert effect plugin hosted in a mixer slot (a CLAP effect): stereo in, stereo out. Shared like instruments,
 /// because the instance outlives engine rebuilds; the audio thread only `try_lock`s it (a busy instance passes the
 /// sound through unchanged).
@@ -472,6 +475,11 @@ pub trait HostedEffect: Send {
             None => self.process_fx(rate, left, right),
         }
         true
+    }
+    /// Processes independent auxiliary inputs and optional extra outputs. Auxiliary input index zero is the first
+    /// key bus. An absent index or `None` supplies silence. The default preserves legacy first-key processing.
+    fn process_fx_buses(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], inputs: &[Option<EffectInput<'_>>], extra: &mut [f32]) -> bool {
+        self.process_fx_extra(rate, left, right, inputs.first().copied().flatten(), extra)
     }
     /// Drops tails and delay lines (Stop).
     fn reset_fx(&mut self) {}
