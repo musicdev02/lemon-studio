@@ -291,6 +291,7 @@ pub enum Action {
     /// Event panel "Control" button and its menu entries (index into `Lane::ALL`).
     PianoLaneMenu,
     PianoColourMenu,
+    PianoHelpersMenu,
     /// Toolbar "Piano roll tools" button: the Tools menu (spec: ui/piano-roll.md §11).
     PianoToolsMenu,
     /// Toolbar magnet: the Snap menu; right-click: Stock note lengths (spec: ui/piano-snap.md §1).
@@ -7248,6 +7249,10 @@ impl App {
             .into_iter()
             .filter_map(|(c, k, v)| Some((channels.iter().position(|x| x.index == c)?, k, v)))
             .collect();
+        self.preview_piano_notes(want);
+    }
+
+    fn preview_piano_notes(&mut self, want: Vec<(usize, u16, u8)>) {
         let transport = &self.state.session.transport;
         self.scrub_notes.retain(|&(r, k, _)| {
             let keep = want.iter().any(|&(wr, wk, _)| (wr, wk) == (r, k));
@@ -8431,6 +8436,15 @@ impl App {
         }
         let s = &mut self.state;
         match *a {
+            Action::PianoGrid if s.piano.stamp != 0 => {
+                let tick = crate::piano_snap::place(s, &g, g.tick_at(x), self.alt);
+                let added = piano::stamp_chord(s, ch, tick, g.key_at(y));
+                let row = s.selected_channel;
+                if !added.is_empty() && self.audition() {
+                    self.preview_piano_notes(added.iter().filter(|n| !n.slide()).map(|n| (row, n.key, n.velocity)).collect());
+                }
+                self.damage_piano();
+            }
             Action::PianoGrid => {
                 piano::snapshot_as(&mut s.session, "Piano roll add note");
                 s.piano.clear_selection();
@@ -8946,6 +8960,10 @@ impl App {
             Action::PianoColourMenu => {
                 let (x, y) = self.mouse;
                 s.playlist.popup = Some(crate::piano_tools::colour_menu(s, x, y + 10.0));
+            }
+            Action::PianoHelpersMenu => {
+                let (x, y) = self.mouse;
+                s.playlist.popup = Some(crate::piano_tools::helpers_menu(s, x, y + 10.0));
             }
             Action::PianoToolsMenu => {
                 let (x, y) = self.mouse;
@@ -16186,6 +16204,37 @@ mod tests {
         let first = piano::notes(&app.state.session).iter().find(|n| n.channel == ch && n.muted()).unwrap();
         assert_eq!(first.group, 0xb3);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn piano_helpers_stamp_a_chord_in_one_undo_step() {
+        use crate::piano_tools::NCmd;
+        let (mut app, mut c) = piano_with_note(100);
+        let button = hit_rect(&app, &Action::PianoHelpersMenu);
+        click(&mut app, &mut c, button);
+        let items = &app.state.playlist.popup.as_ref().unwrap().items;
+        assert_eq!(items[0].children[2].cmd, Cmd::Piano(NCmd::ScaleRoot(2)));
+        assert_eq!(items[1].children[2].cmd, Cmd::Piano(NCmd::Scale(crate::chords::FIRST_SCALE)));
+        assert_eq!(items[2].children[2].cmd, Cmd::Piano(NCmd::Stamp(1)));
+        for cmd in [NCmd::ScaleRoot(2), NCmd::Scale(crate::chords::FIRST_SCALE), NCmd::Stamp(1)] {
+            crate::playlist::run(&mut app, Cmd::Piano(cmd));
+        }
+        assert_eq!(app.state.piano.scale_root, 2);
+        assert_eq!(app.state.piano.scale, crate::chords::FIRST_SCALE);
+
+        let g = app.piano_geom().unwrap();
+        let root = g.key_at(500.0) as u16;
+        let expected_start = crate::piano_snap::place(&app.state, &g, g.tick_at(600.0), false);
+        app.mouse_move(600.0, 500.0);
+        app.mouse_down();
+        app.mouse_up();
+        let notes = piano::notes(&app.state.session);
+        assert_eq!(notes.len(), 4);
+        let selected = app.state.piano.selection(app.state.pattern(), piano::channel(&app.state));
+        let chord: Vec<_> = selected.iter().map(|&i| (notes[i].position, notes[i].key)).collect();
+        assert_eq!(chord, [(expected_start, root), (expected_start, root + 4), (expected_start, root + 7)]);
+        app.undo_key(false);
+        assert_eq!(piano::notes(&app.state.session).len(), 1);
     }
 
     /// A clicked note sounds at its own velocity, and keeps it when dragged to other keys (issue #384).

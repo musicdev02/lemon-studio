@@ -87,6 +87,11 @@ pub struct PianoState {
     pub last_controls: Option<Note>,
     /// Colour group for new notes, independent of the last touched note's other controls.
     pub colour: u8,
+    /// Root pitch class and scale entry used to highlight the grid. Scale 0 disables highlighting.
+    pub scale_root: u8,
+    pub scale: usize,
+    /// Chord entry stamped by Draw on the grid, or 0 for a single note.
+    pub stamp: usize,
     /// Key held with the mouse (keyboard press or a dragged note), lit on the keyboard (§4).
     pub held: Option<i32>,
     /// Keys held on the typing keyboard as (channel index, key), lit too (ui/typing-keyboard.md).
@@ -135,6 +140,9 @@ impl Default for PianoState {
             last_len: 0,
             last_controls: None,
             colour: 0,
+            scale_root: 0,
+            scale: 0,
+            stamp: 0,
             held: None,
             typed: Vec::new(),
             tool: Tool::Draw,
@@ -495,6 +503,27 @@ pub fn add_note(s: &mut State, channel: u16, tick: u32, key: i32) -> usize {
     let p = pattern_mut(&mut s.session);
     p.notes.push(note);
     p.notes.len() - 1
+}
+
+/// Place a chord rooted at `key`, skipping pitches already present at the snapped start.
+pub fn stamp_chord(s: &mut State, channel: u16, tick: u32, key: i32) -> Vec<Note> {
+    let Some(entry) = crate::chords::entry(s.piano.stamp) else { return Vec::new() };
+    let mut key = key.clamp(0, TOP_KEY);
+    let keys: Vec<i32> = std::iter::once(0).chain(entry.intervals.iter().copied())
+        .map(|interval| { key += i32::from(interval); key })
+        .take_while(|&k| k <= TOP_KEY)
+        .filter(|&k| !notes(&s.session).iter().any(|n| n.channel == channel && n.position == tick && i32::from(n.key) == k))
+        .collect();
+    if keys.is_empty() {
+        return Vec::new();
+    }
+    snapshot_as(&mut s.session, "Piano roll stamp chord");
+    let selected: Vec<_> = keys.into_iter().map(|key| add_note(s, channel, tick, key)).collect();
+    let added: Vec<_> = selected.iter().map(|&i| notes(&s.session)[i]).collect();
+    s.piano.select(s.pattern(), channel, selected);
+    finish_edit(s);
+    s.session.dirty = true;
+    added
 }
 
 /// "Monophonic painting in piano roll" (spec: ui/settings-choices.md "Miscellaneous: seven more checks"): with the

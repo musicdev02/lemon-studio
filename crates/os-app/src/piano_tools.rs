@@ -46,6 +46,9 @@ pub enum NCmd {
     Colour(u8),
     Recolour(u8),
     SelectColour(u8),
+    ScaleRoot(u8),
+    Scale(usize),
+    Stamp(usize),
 }
 
 fn item(label: &'static str, c: NCmd) -> PItem {
@@ -73,6 +76,26 @@ pub fn colour_menu(s: &State, x: f32, y: f32) -> Popup {
         PItem::sub("Recolor selected notes", list(NCmd::Recolour, None)),
         PItem::sub("Select by color", list(NCmd::SelectColour, None)),
     ];
+    Popup { x, y, items, sub: None, scroll: [0; 2] }
+}
+
+pub fn helpers_menu(s: &State, x: f32, y: f32) -> Popup {
+    use crate::chords;
+    let roots = os_model::NOTE_NAMES.iter().enumerate().map(|(k, &name)| {
+        item(name, NCmd::ScaleRoot(k as u8)).mark(Mark::Radio(s.piano.scale_root == k as u8))
+    }).collect();
+    let mut scales = vec![item("Off", NCmd::Scale(0)).mark(Mark::Radio(s.piano.scale == 0)), PItem::sep()];
+    scales.extend((chords::FIRST_SCALE..=chords::ENTRIES.len()).map(|k| {
+        item(chords::label(k), NCmd::Scale(k)).mark(Mark::Radio(s.piano.scale == k))
+    }));
+    let mut stamps = vec![item("Single note", NCmd::Stamp(0)).mark(Mark::Radio(s.piano.stamp == 0)), PItem::sep()];
+    for k in 1..chords::FIRST_SCALE {
+        if k == 23 || k == 45 {
+            stamps.push(PItem::col());
+        }
+        stamps.push(item(chords::label(k), NCmd::Stamp(k)).mark(Mark::Radio(s.piano.stamp == k)));
+    }
+    let items = vec![PItem::sub("Scale root", roots), PItem::sub("Scale highlighting", scales), PItem::sub("Chord stamp", stamps)];
     Popup { x, y, items, sub: None, scroll: [0; 2] }
 }
 
@@ -411,6 +434,19 @@ pub fn run(app: &mut App, cmd: NCmd) -> Option<String> {
                 s.piano.select(s.pattern(), ch, selected);
             }
             return None;
+        }
+        NCmd::ScaleRoot(root) => {
+            s.piano.scale_root = root % 12;
+            return None;
+        }
+        NCmd::Scale(scale) => {
+            s.piano.scale = scale;
+            return None;
+        }
+        NCmd::Stamp(stamp) => {
+            s.piano.stamp = stamp;
+            s.piano.tool = piano::Tool::Draw;
+            return Some(if stamp == 0 { "Piano roll: draw single notes".into() } else { format!("Piano roll: click the grid to stamp {}", crate::chords::label(stamp)) });
         }
     };
     s.session.dirty = true;
