@@ -7619,20 +7619,21 @@ impl App {
         }
         dirty.extend(rects(&self.state));
         self.damage_notes(&dirty);
-        if held.is_some() {
-            if let Some(&(_, o)) = orig.first() {
-                self.key_velocity = o.velocity;
-            }
-            let play = self.audition();
+        if let (Some(_), Some((_, o))) = (held, orig.first()) {
+            self.key_velocity = o.velocity;
+            let play = self.audition_note(o);
             self.hold_key_on(held, play, channel);
         }
     }
 
-    /// Set the key held with the mouse (lit on the keyboard). With `play` it sounds as a live note, like a typing-keyboard
-    /// key, until another key is held or the button is released (§8).
-    /// Notes clicked or dragged in the piano roll are auditioned, except while playback runs (it is heard already).
+    /// Whether note edits should audition at the current transport state.
     fn audition(&self) -> bool {
-        !(self.state.session.transport.playing() && !self.state.session.transport.paused())
+        let s = &self.state.session;
+        !s.transport.playing() || s.transport.paused() || s.settings.check(&crate::prefs::PIANO_PREVIEW_DURING_PLAYBACK)
+    }
+
+    fn audition_note(&self, note: &Note) -> bool {
+        piano::auditionable(note) && self.audition()
     }
 
     /// Velocity of a click on the piano roll's keyboard at `x`: soft at the keys' left end, loud at their tips (as FL).
@@ -7642,6 +7643,7 @@ impl App {
         (1.0 + 126.0 * ((x - left) / w).clamp(0.0, 1.0)).round() as u8
     }
 
+    /// Light the pressed key and, when enabled, sound it until another key is held or the mouse is released.
     fn hold_key(&mut self, key: Option<i32>, play: bool) {
         self.hold_key_on(key, play, piano::channel(&self.state));
     }
@@ -7783,7 +7785,7 @@ impl App {
         if let Some(note) = latest {
             s.session.dirty = true;
             self.key_velocity = note.velocity;
-            let play = self.audition();
+            let play = self.audition_note(&note);
             self.hold_key(Some(i32::from(note.key)), play);
             self.damage_piano();
         }
@@ -8987,7 +8989,7 @@ impl App {
             self.resize_cursor = true;
         } else {
             self.key_velocity = original.velocity;
-            self.hold_key_on(Some(i32::from(original.key)), self.audition(), Some(original.channel));
+            self.hold_key_on(Some(i32::from(original.key)), self.audition_note(&original), Some(original.channel));
         }
     }
 
@@ -9054,7 +9056,7 @@ impl App {
                     s.session.dirty = true;
                     self.drag = Some(Drag::NotePaint { key, start, len });
                     self.key_velocity = n.velocity;
-                    let play = self.audition();
+                    let play = self.audition_note(&n);
                     self.hold_key(Some(key), play);
                     self.damage_piano();
                     return;
@@ -9116,7 +9118,7 @@ impl App {
                 let added = piano::stamp_chord(s, ch, tick, key);
                 let row = s.selected_channel;
                 if !added.is_empty() && self.audition() {
-                    self.preview_piano_notes(added.iter().filter(|n| !n.slide()).map(|n| (row, n.key, n.velocity)).collect());
+                    self.preview_piano_notes(added.iter().filter(|n| piano::auditionable(n)).map(|n| (row, n.key, n.velocity)).collect());
                 }
                 self.damage_piano();
             }
@@ -9130,7 +9132,7 @@ impl App {
                 s.piano.last_len = n.length;
                 self.drag = Some(Drag::NoteMove { x0: x, y0: y, orig: vec![(i, n)] });
                 self.key_velocity = n.velocity;
-                let play = self.audition();
+                let play = self.audition_note(&n);
                 self.hold_key(Some(i32::from(n.key)), play);
                 // Held without a move, the new note's type cycles (Click-and-hold & special gesture functions).
                 self.hold_start(crate::hold::Kind::NewNote);
@@ -9157,7 +9159,7 @@ impl App {
                     Drag::NoteResize { x0: x, orig }
                 } else {
                     self.key_velocity = n.velocity;
-                    let play = self.audition();
+                    let play = self.audition_note(&n);
                     self.hold_key(Some(i32::from(n.key)), play);
                     Drag::NoteMove { x0: x, y0: y, orig }
                 });
@@ -19473,6 +19475,94 @@ mod tests {
 
     /// The Playback tool holds the notes under its line, at their velocities, until they are left or the button goes up;
     /// moving up or down starts nothing new (issues #349, #305).
+    #[test]
+    fn piano_preview_switch_plays_regular_notes_without_sounding_slide_or_mute() {
+        use crate::keys::Key;
+        use crate::piano_tools::NCmd;
+        use crate::playlist::{Cmd, Mark};
+
+        let (mut app, mut canvas) = piano_with_note(37);
+        let ch = piano::channel(&app.state).unwrap();
+        let row = app.state.selected_channel;
+        let voice = Note { length: 48, key: 60, velocity: 37, ..Note::step(ch, 24) };
+        let mut slide = Note { position: 96, key: 64, velocity: 120, ..voice };
+        slide.set_slide(true);
+        let mut muted = Note { position: 192, key: 67, ..voice };
+        muted.set_muted(true);
+        piano::pattern_mut(&mut app.state.session).notes = vec![voice, slide, muted];
+        app.mark_saved();
+        let rows = |app: &App| piano::notes(&app.state.session).iter().map(|n| (*n, n.id.0)).collect::<Vec<_>>();
+        let original = rows(&app);
+        let history = app.state.session.history.done;
+        frame(&mut app, &mut canvas, None);
+        let g = app.piano_geom().unwrap();
+        let press = |app: &mut App, n: &Note| {
+            let r = g.note_rect(n).unwrap();
+            app.mouse_move(r.cx(), r.cy());
+            app.mouse_down();
+        };
+
+        app.key(&Key::Character("y".into()), false, false);
+        frame(&mut app, &mut canvas, None);
+        press(&mut app, &slide);
+        assert!(app.scrub_notes.is_empty(), "a standalone slide marker has no attack while scrubbing");
+        app.mouse_up();
+        press(&mut app, &voice);
+        assert_eq!(app.scrub_notes, [(row, voice.key, voice.velocity)]);
+        app.mouse_up();
+        assert!(app.scrub_notes.is_empty());
+
+        app.key(&Key::Character("p".into()), false, false);
+        frame(&mut app, &mut canvas, None);
+        press(&mut app, &muted);
+        assert!(app.mouse_note.is_none());
+        let r = g.note_rect(&muted).unwrap();
+        app.mouse_move(r.cx(), r.cy() - 2.0 * g.row);
+        assert!(app.mouse_note.is_none(), "the muted note is silent during the entire drag");
+        app.mouse_up();
+        let mut moved = original.clone();
+        moved[2].0.key += 2;
+        assert_eq!(rows(&app), moved);
+        assert_eq!(app.state.session.history.done, history + 1);
+        app.undo_key(false);
+        assert_eq!(rows(&app), original);
+
+        app.state.session.transport.pretend_playing();
+        frame(&mut app, &mut canvas, None);
+        press(&mut app, &voice);
+        assert!(app.mouse_note.is_none(), "note-edit preview is off by default during playback");
+        app.mouse_up();
+        frame(&mut app, &mut canvas, None);
+        let r = hit_rect(&app, &Action::PianoKeys);
+        app.mouse_move(r.cx(), g.note_rect(&voice).unwrap().cy());
+        app.mouse_down();
+        assert_eq!(app.mouse_note.map(|n| (n.0, n.1)), Some((row, voice.key)), "the preview keyboard still works");
+        app.mouse_up();
+
+        let toggle = |app: &mut App, canvas: &mut Canvas, marked| {
+            frame(app, canvas, None);
+            let r = hit_rect(app, &Action::PianoOptionsMenu);
+            click(app, canvas, r);
+            let popup = app.state.playlist.popup.as_ref().unwrap();
+            let i = popup.items.iter().position(|it| it.cmd == Cmd::Piano(NCmd::PreviewDuringPlayback)).unwrap();
+            assert_eq!(popup.items[i].mark, Mark::Check(marked));
+            let r = hit_rect(app, &Action::PlPopup(i));
+            click(app, canvas, r);
+        };
+        toggle(&mut app, &mut canvas, false);
+        press(&mut app, &voice);
+        assert_eq!(app.mouse_note, Some((row, voice.key, voice.velocity)));
+        app.mouse_up();
+        assert!(app.mouse_note.is_none());
+        press(&mut app, &slide);
+        assert!(app.mouse_note.is_none(), "the playback option still treats slides as instructions");
+        app.mouse_up();
+        toggle(&mut app, &mut canvas, true);
+        assert_eq!(rows(&app), original);
+        assert_eq!(app.state.session.history.done, history);
+        assert!(!app.unsaved());
+    }
+
     #[test]
     fn the_playback_tool_holds_what_its_line_is_on() {
         let (mut app, mut c) = piano_with_note(37);

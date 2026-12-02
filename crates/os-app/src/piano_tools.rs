@@ -38,6 +38,7 @@ pub enum NCmd {
     Dialog(crate::piano_dlg::Tool),
     Ghosts,
     EditableGhosts,
+    PreviewDuringPlayback,
     AddMarker,
     /// The magnet button's menus (spec: ui/piano-snap.md): the snap setting, a stock length for new notes.
     Snap(crate::snap::EditorSnap),
@@ -158,6 +159,8 @@ pub fn options_menu(s: &State, x: f32, y: f32) -> Popup {
         PItem::head("View"),
         item("Ghost channels", Ghosts).key("Alt+V").mark(Mark::Check(s.piano.ghosts)),
         item("Editable ghost notes", EditableGhosts).key("Ctrl+Alt+V").mark(Mark::Check(s.piano.editable_ghosts)),
+        item(crate::prefs::PIANO_PREVIEW_DURING_PLAYBACK.label, PreviewDuringPlayback)
+            .mark(Mark::Check(s.session.settings.check(&crate::prefs::PIANO_PREVIEW_DURING_PLAYBACK))),
         item("Event panel", EventPanel).mark(Mark::Check(!s.piano.split.panel_collapsed())),
         item("Fit notes", FitNotes),
         item("Add time marker", AddMarker).key("Alt+T"),
@@ -482,6 +485,10 @@ pub fn run(app: &mut App, cmd: NCmd) -> Option<String> {
             } else {
                 "Editable ghost notes off".into()
             }
+        }
+        NCmd::PreviewDuringPlayback => {
+            s.session.settings.toggle(&crate::prefs::PIANO_PREVIEW_DURING_PLAYBACK);
+            return None;
         }
         NCmd::AddMarker => {
             let tick = if app.state.session.transport.playing() && !app.state.session.transport.song() { app.state.session.transport.tick() as u32 } else { app.state.session.pat_pos };
