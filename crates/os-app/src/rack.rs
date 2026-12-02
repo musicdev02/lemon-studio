@@ -2707,6 +2707,7 @@ enum GraphMode {
 #[derive(Clone, Debug)]
 pub struct GraphStroke {
     target: (usize, u16, Tab),
+    ppq: u16,
     mode: GraphMode,
     first: Option<(u32, f32)>,
     last: Option<(u32, f32)>,
@@ -2720,11 +2721,11 @@ impl GraphStroke {
         let mode = if alt { GraphMode::Reset } else if ctrl { GraphMode::Scale } else if right { GraphMode::Ramp } else { GraphMode::Draw };
         let row = s.selected_channel;
         let before = if matches!(mode, GraphMode::Ramp | GraphMode::Scale) { row_notes(&s.session, row).into() } else { Default::default() };
-        Self { target: (row, s.pattern(), s.rack.graph_tab), mode, first: None, last: None, before }
+        Self { target: (row, s.pattern(), s.rack.graph_tab), ppq: s.session.project.ppq, mode, first: None, last: None, before }
     }
 
     pub fn applies_to(&self, s: &State) -> bool {
-        self.target == (s.selected_channel, s.pattern(), s.rack.graph_tab)
+        self.ppq == s.session.project.ppq && self.target == (s.selected_channel, s.pattern(), s.rack.graph_tab)
     }
 
     /// Apply this cursor position as part of the stroke. Right draws a ramp, Ctrl scales and Alt restores defaults

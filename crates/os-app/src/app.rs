@@ -5513,6 +5513,7 @@ impl App {
     pub fn set_timebase(&mut self, ppq: u16) -> Option<String> {
         let (from, to) = (self.state.session.project.ppq.max(1), ppq.max(1));
         if from != to {
+            self.finish_rack_graph();
             self.state.session.transport.stop();
             // One step, "Project settings", that brings the ticks back exactly (spec: ui/settings-choices.md "Undo
             // history: the four checks").
@@ -9532,7 +9533,7 @@ impl App {
         }
     }
 
-    /// A graph stroke belongs to the channel, pattern and tab that were showing on its press.
+    /// A graph stroke belongs to the channel, pattern, tab and timebase at its press.
     fn rack_graph_at(&mut self, (x, y): (f32, f32)) {
         let Some(Drag::RackGraph(stroke)) = self.drag.as_mut() else { return };
         if !stroke.applies_to(&self.state) {
@@ -13629,6 +13630,46 @@ mod tests {
                 assert_eq!(velocities(&reopened, 1), [80; 4]);
             }
         }
+    }
+
+    #[test]
+    fn changing_ppq_ends_a_step_graph_shift_before_retiming() {
+        let mut app = App::new(None);
+        app.state.raise(Win::ChannelRack);
+        app.state.rack.graph_open = true;
+        app.state.rack.graph_tab = crate::rack::Tab::Shift;
+        app.state.selected_channel = 0;
+        app.state.session.project.get_mut().ppq = 96;
+        let pat = app.state.pattern();
+        let channel = app.state.session.project.channels[0].index;
+        let original = [0, 24, 48];
+        crate::edit::patterns::pat_mut(&mut app.state.session, pat).notes = original.map(|tick| Note::step(channel, tick)).to_vec();
+        let positions = |app: &App| app.state.session.project.pattern(pat).unwrap().notes.iter().map(|note| note.position).collect::<Vec<_>>();
+        let count = app.state.session.history.done();
+        let bars = views::rack::graph_bars(&app.state).unwrap();
+        let x = bars.x + 4.0;
+        app.mouse = (x + views::rack::STEP_W, bars.bottom() - bars.h * 0.25);
+        app.rack_graph_press(true);
+        app.rack_graph_at((x + 2.0 * views::rack::STEP_W, bars.bottom() - bars.h * 0.75));
+        let Some(Drag::RackGraph(old_grid)) = app.drag.as_ref() else { panic!("the shift ramp is active") };
+        let old_grid = old_grid.clone();
+        let shifted = [0, 30, 65];
+        assert_eq!(positions(&app), shifted);
+        assert_eq!(app.state.session.history.done(), count + 1);
+
+        app.set_timebase(192);
+        assert!(!matches!(app.drag, Some(Drag::RackGraph(_))));
+        assert!(!old_grid.applies_to(&app.state));
+        app.rack_graph_at((x + 3.0 * views::rack::STEP_W, bars.y));
+        app.mouse_up();
+        assert_eq!(positions(&app), shifted.map(|tick| tick * 2));
+        assert_eq!(app.state.session.history.done(), count + 2);
+
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(crate::history::PROJECT_SETTINGS));
+        assert_eq!(app.state.session.project.ppq, 96);
+        assert_eq!(positions(&app), shifted);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Graph editor change time shift"));
+        assert_eq!(positions(&app), original);
     }
 
     fn hit_rect(app: &App, a: &Action) -> Rect {
