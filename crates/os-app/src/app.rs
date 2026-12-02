@@ -8145,6 +8145,7 @@ impl App {
             && c.eq_ignore_ascii_case("z")
         {
             if self.shift {
+                self.finish_rack_graph();
                 let m = crate::history_ui::ctrl_shift_z(&mut self.state);
                 self.say(m);
                 return self.invalidate();
@@ -9455,6 +9456,7 @@ impl App {
     /// Ctrl+Z (`alt` = Ctrl+Alt+Z) and EDIT's entries: a move in the project's undo history (`crate::history`; spec:
     /// ui/settings-choices.md "Undo history: the four checks (2026-10-16)").
     pub fn undo_key(&mut self, alt: bool) {
+        self.finish_rack_graph();
         let s = &mut self.state;
         s.piano.clear_note_click();
         if let Some(m) = if alt { crate::history_ui::ctrl_alt_z(s) } else { crate::history_ui::ctrl_z(s) } {
@@ -13816,6 +13818,48 @@ mod tests {
         assert_eq!(note(&app).id.0, original.id.0);
         assert!(crate::history_ui::redo(&mut app.state).is_some());
         assert_eq!(note(&app), edited);
+    }
+
+    #[test]
+    fn rack_graph_releases_its_stroke_when_undo_or_redo_is_pressed() {
+        let mut app = App::new(None);
+        app.state.selected_channel = 0;
+        app.state.raise(Win::ChannelRack);
+        app.state.rack.graph_open = true;
+        app.state.rack.graph_tab = crate::rack::Tab::Shift;
+        let pattern = app.state.pattern();
+        let channel = app.state.session.project.channels[0].index;
+        let step = crate::rack::per_step(&app.state.session);
+        let original = Note { length: 96, ..Note::step(channel, 2 * step) };
+        crate::edit::patterns::pat_mut(&mut app.state.session, pattern).notes = vec![original];
+        let note = |app: &App| app.state.session.project.pattern(pattern).unwrap().notes[0];
+        let count = app.state.session.history.done();
+        let bars = views::rack::graph_bars(&app.state).unwrap();
+        let x = bars.x + 4.0 + 2.0 * views::rack::STEP_W;
+        let z = crate::keys::Key::Character("z".into());
+
+        app.mouse = (x, bars.y);
+        app.rack_graph_press(true);
+        let shifted = Note { position: 3 * step - 1, ..original };
+        assert_eq!(note(&app), shifted);
+        assert_eq!(app.state.session.history.done(), count + 1);
+        app.key(&z, true, false);
+        app.rack_graph_at((x, bars.bottom() - bars.h / 2.0));
+        assert_eq!(note(&app), original);
+        assert_eq!(app.state.session.history.done(), count);
+        app.mouse_up();
+
+        // An unchanged press leaves the redo branch available until the shortcut runs.
+        app.mouse = (x, bars.bottom());
+        app.rack_graph_press(true);
+        assert!(matches!(app.drag, Some(Drag::RackGraph(_))));
+        app.shift = true;
+        app.key(&z, true, false);
+        app.shift = false;
+        app.rack_graph_at((x, bars.bottom() - bars.h / 2.0));
+        app.mouse_up();
+        assert_eq!(note(&app), shifted);
+        assert_eq!(app.state.session.history.done(), count + 1);
     }
 
     fn hit_rect(app: &App, a: &Action) -> Rect {
