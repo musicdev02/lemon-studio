@@ -2468,8 +2468,8 @@ impl os_engine::HostedEffect for Plugin {
         self.aux_outs.len()
     }
 
-    fn process_fx_extra(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], key: Option<(&[f32], &[f32])>, extra: &mut [f32]) {
-        self.effect(rate, left, right, key, extra);
+    fn process_fx_extra(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], key: Option<(&[f32], &[f32])>, extra: &mut [f32]) -> bool {
+        self.effect(rate, left, right, key, extra)
     }
 
     fn reset_fx(&mut self) {
@@ -2501,17 +2501,17 @@ fn control_value(bend: u16, fine: Option<u8>) -> f32 {
 
 impl Plugin {
     /// An effect's block: `left` / `right` processed in place, `key` for its sidechain port.
-    fn effect(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], key: Option<(&[f32], &[f32])>, extra: &mut [f32]) {
+    fn effect(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], key: Option<(&[f32], &[f32])>, extra: &mut [f32]) -> bool {
         extra.fill(0.0);
         if self.rate != rate {
             self.wanted_rate.store(rate, Ordering::Release);
             self.host_data.attention.raise();
-            return;
+            return false;
         }
         if !self.processing {
             self.processing = unsafe { (*self.plugin).start_processing.is_none_or(|s| s(self.plugin)) };
             if !self.processing {
-                return;
+                return false;
             }
         }
         // Quiet input (and a quiet sidechain) to a sleeping effect passes through as it is.
@@ -2519,7 +2519,7 @@ impl Plugin {
         if self.asleep() && quiet(left) && quiet(right) && key.is_none_or(|(a, b)| quiet(a) && quiet(b)) {
             self.song = None;
             self.steady += left.len() as i64;
-            return;
+            return true;
         }
         let (mut il, mut ir) = std::mem::take(&mut self.fx_in);
         let song = self.song.take();
@@ -2538,6 +2538,7 @@ impl Plugin {
             at += n;
         }
         self.fx_in = (il, ir);
+        true
     }
 }
 

@@ -978,6 +978,21 @@ struct Route {
     pad: pdc::Pad,
 }
 
+/// The first auxiliary output of a hosted effect, sent along an existing forward cable.
+struct HostedOutput {
+    dest: usize,
+    pad: pdc::Pad,
+    pending: bool,
+}
+
+impl HostedOutput {
+    fn clear(&mut self) {
+        if std::mem::take(&mut self.pending) {
+            self.pad.clear();
+        }
+    }
+}
+
 /// One filled mixer slot: Lemon Studio's own effect or a hosted plugin, with the slot's switch and stored mix level
 /// (0..12800) and its dry level as it glides (spec: audio/mixer.md "An effect slot").
 struct FxSlot {
@@ -1006,6 +1021,7 @@ struct FxSlot {
     ports: [usize; 2],
     main: Option<usize>,
     main_pad: pdc::Pad,
+    aux_output: Option<HostedOutput>,
 }
 
 impl FxSlot {
@@ -1031,6 +1047,7 @@ impl FxSlot {
             ports: [0; 2],
             main: None,
             main_pad: pdc::Pad::default(),
+            aux_output: None,
         }
     }
 
@@ -2064,6 +2081,25 @@ impl Engine {
         }
     }
 
+    /// Assigns the first auxiliary output of a hosted effect to one of its track's forward cables.
+    /// The ordinary cable may have zero gain. Returns false if the slot or destination cannot carry it.
+    pub fn set_effect_output(&mut self, track: usize, slot: usize, dest: Option<usize>) -> bool {
+        let Some(t) = self.tracks.get_mut(track) else { return false };
+        if let Some(d) = dest {
+            let mut order = self.order.iter();
+            let forward = order.any(|&s| s == track) && order.any(|&s| s == d);
+            if !forward || !t.routes.iter().any(|r| r.dest == d) {
+                return false;
+            }
+        }
+        let Some(fx) = t.effects.iter_mut().find(|e| e.slot == slot && matches!(e.fx, Fx::Hosted(_))) else { return false };
+        if fx.aux_output.as_ref().map(|r| r.dest) != dest {
+            fx.aux_output = dest.map(|dest| HostedOutput { dest, pad: pdc::Pad::default(), pending: false });
+            self.pdc.due = true;
+        }
+        true
+    }
+
     /// Where generator channel `channel`'s instrument's extra outputs go (spec: audio/multi-output.md): `ports[k]` for
     /// extra output `k` (the plugin's output bus `k + 2`), the number of mixer tracks after the channel's own track it
     /// plays into, 0 for none. An output past the last track goes nowhere.
@@ -2623,6 +2659,7 @@ impl Engine {
                 fx.dry_pad.clear();
                 fx.key_pad.clear();
                 fx.main_pad.clear();
+                if let Some(o) = &mut fx.aux_output { o.clear(); }
             }
         }
     }
@@ -3077,6 +3114,11 @@ impl Engine {
                             }
                             if a.main_input() == b.main_input() {
                                 a.main_pad = std::mem::take(&mut b.main_pad);
+                            }
+                            if let (Some(next), Some(prev)) = (&mut a.aux_output, &mut b.aux_output)
+                                && next.dest == prev.dest
+                            {
+                                std::mem::swap(next, prev);
                             }
                         }
                     }
@@ -4808,6 +4850,10 @@ fn mix_track(lane: Lane, cx: &multicore::MixCx, s: &mut multicore::MixScratch) {
             let extra = (t, &track.routes[..], &mut *out);
             fx.skipped = run_slot(fx, buf, cx.rate, limit, (cx.song, cx.tick), dry, l, r, (&mut *until, cx.wait, cx.export, &mut *missed), &mut *moved, extra, (key, main), cx.auto_bypass);
         }
+    } else {
+        for output in track.effects.iter_mut().filter_map(|fx| fx.aux_output.as_mut()) {
+            output.clear();
+        }
     }
     if let Some((r, at, rec::Arm { point: RecordPoint::PostFx, .. })) = tap {
         r.push(t, at, buf);
@@ -5202,6 +5248,7 @@ fn run_slot(
         &m.1[..]
     });
     if !fx.on {
+        if let Some(o) = &mut fx.aux_output { o.clear(); }
         return false;
     }
     // Auto-bypass when silent (spec: audio/auto-bypass.md): a slot that has heard and put out silence for its hold time
@@ -5214,7 +5261,10 @@ fn run_slot(
             Fx::Own(e, _) => e.quiet_hold(),
             Fx::Hosted(_) => Some(auto_bypass::HOSTED_HOLD),
         };
-        if fx.quiet.skip(quiet_in, hold.map(|h| auto_bypass::hold_frames(h, rate, fx.delay))) {
+        let aux_wait = fx.aux_output.as_ref().map_or(0, |o| u32::try_from(o.pad.len()).unwrap_or(u32::MAX));
+        let delay = fx.delay.saturating_add(aux_wait);
+        if fx.quiet.skip(quiet_in, hold.map(|h| auto_bypass::hold_frames(h, rate, delay))) {
+            if let Some(o) = &mut fx.aux_output { o.clear(); }
             return true;
         }
     }
@@ -5269,10 +5319,12 @@ fn run_slot(
                 *missed += u64::from(!h.is_poisoned());
                 fx.fresh |= fresh;
                 fx.quiet.note(false, n);
+                if let Some(o) = &mut fx.aux_output { o.clear(); }
                 return false;
             };
             if fresh {
                 h.reset_fx();
+                if let Some(o) = &mut fx.aux_output { o.clear(); }
             }
             // A main port takes another input instead of the track's own audio; an auxiliary port without an input hears
             // the track's own audio too (spec: audio/sidechain.md "Hosted plugins' input buses").
@@ -5293,8 +5345,31 @@ fn run_slot(
                     r.extend_from_within(..n);
                 }
             }
-            let ((il, kl), (ir, kr)) = (l.split_at_mut(n), r.split_at_mut(n));
-            h.process_fx_keyed(rate, il, ir, (kl, kr));
+            let route = fx.aux_output.as_mut().filter(|_| h.extra_outputs_fx() > 0);
+            if route.is_some() {
+                l.resize(4 * n, 0.0);
+            }
+            let ((il, rest), (ir, kr)) = (l.split_at_mut(n), r.split_at_mut(n));
+            let (kl, aux) = rest.split_at_mut(n);
+            if let Some(route) = route {
+                if h.process_fx_extra(rate, il, ir, Some((kl, kr)), aux) {
+                    loud_extra = smart && !auto_bypass::silent(aux);
+                    let (al, ar) = aux.split_at(n);
+                    let dest = out.put(multicore::Dest::Track(route.dest));
+                    let mut wet = ramp;
+                    for (&a, &b) in al.iter().zip(ar) {
+                        let gain = 1.0 - wet.next();
+                        dest.extend([a * gain, b * gain]);
+                    }
+                    route.pad.run(dest);
+                    route.pending = true;
+                } else {
+                    route.clear();
+                }
+            } else {
+                h.process_fx_keyed(rate, il, ir, (kl, kr));
+                if let Some(o) = &mut fx.aux_output { o.clear(); }
+            }
             for (i, f) in buf.chunks_exact_mut(2).enumerate() {
                 f[0] = l[i];
                 f[1] = r[i];
@@ -10921,6 +10996,83 @@ mod tests {
         block.clear();
         rebuilt.render_ticks(20, &mut block);
         assert!(peak(&block, 0) > 0.1);
+    }
+
+    #[test]
+    fn hosted_effect_auxiliary_wav_stem_aligns_and_stops_cleanly() {
+        use crate::HostedEffect;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Aux(Arc<AtomicBool>);
+        impl HostedEffect for Aux {
+            fn process_fx(&mut self, _: u32, _: &mut [f32], _: &mut [f32]) {}
+            fn extra_outputs_fx(&self) -> usize { 1 }
+            fn process_fx_extra(&mut self, _: u32, l: &mut [f32], r: &mut [f32], _: Option<(&[f32], &[f32])>, aux: &mut [f32]) -> bool {
+                let (al, ar) = aux.split_at_mut(l.len());
+                al.iter_mut().zip(l).for_each(|(a, s)| *a = *s * 0.5);
+                ar.iter_mut().zip(r).for_each(|(a, s)| *a = -*s * 0.5);
+                self.0.load(Ordering::Relaxed)
+            }
+        }
+
+        struct Delay(pdc::Pad);
+        impl HostedEffect for Delay {
+            fn process_fx(&mut self, _: u32, l: &mut [f32], r: &mut [f32]) {
+                let mut stereo: Vec<_> = l.iter().zip(r.iter()).flat_map(|(&l, &r)| [l, r]).collect();
+                self.0.run(&mut stereo);
+                for ((l, r), pair) in l.iter_mut().zip(r).zip(stereo.chunks_exact(2)) {
+                    (*l, *r) = (pair[0], pair[1]);
+                }
+            }
+            fn reported_delay_fx(&self) -> u32 { 600 }
+        }
+
+        let mut p = insert_project();
+        p.mixer[1].routes.push(2);
+        p.mixer[1].send_levels.push((2, 0.0));
+        p.patterns[0].notes[0].length = 192;
+        let dir = std::env::temp_dir().join(format!("lemon-effect-output-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Input.wav");
+        let wave: Vec<_> = (0..44_100).flat_map(|n| {
+            let v = (n as f32 * 0.17).sin() * 0.3;
+            [v, v]
+        }).collect();
+        crate::wav::write_f32_stereo(&mut std::fs::File::create(&file).unwrap(), 44_100, &wave).unwrap();
+        p.channels[0].sample_path = Some(file.to_string_lossy().into_owned());
+
+        let mut library = SampleLibrary::new(None);
+        let mut engine = Engine::new(&p, &mut library, 44_100, PlayMode::Pattern(1));
+        let working = Arc::new(AtomicBool::new(true));
+        engine.set_effect(1, 0, Arc::new(Mutex::new(Aux(working.clone()))));
+        let mut pad = pdc::Pad::default();
+        pad.set_len(600);
+        engine.set_effect(1, 1, Arc::new(Mutex::new(Delay(pad))));
+        assert!(!engine.set_effect_output(1, 0, Some(1)), "a slot cannot feed its own track");
+        assert!(!engine.set_effect_output(2, 0, Some(1)), "a missing return path cannot be selected");
+        assert!(engine.set_effect_output(1, 0, Some(2)));
+        engine.set_track_capture(true);
+        engine.render_ticks(20, &mut Vec::new());
+        let stems = engine.take_track_audio();
+        assert_eq!(engine.tracks[1].effects[0].aux_output.as_ref().unwrap().pad.len(), 600);
+        let out = dir.join("Auxiliary.wav");
+        crate::wav::write_f32_stereo(&mut std::fs::File::create(&out).unwrap(), 44_100, &stems[2]).unwrap();
+        let wav = crate::sample::load(&out).unwrap();
+        assert!(wav.left.iter().any(|v| v.abs() > 0.05));
+        for ((&l, &r), main) in wav.left.iter().zip(&wav.right).zip(stems[1].chunks_exact(2)) {
+            assert!((l - 0.5 * main[0]).abs() < 1e-6);
+            assert!((r + 0.5 * main[1]).abs() < 1e-6);
+        }
+        working.store(false, Ordering::Relaxed);
+        engine.render_ticks(12, &mut Vec::new());
+        assert!(engine.take_track_audio()[2].iter().all(|&v| v == 0.0), "failure clears the delayed auxiliary tail");
+        working.store(true, Ordering::Relaxed);
+        engine.render_ticks(12, &mut Vec::new());
+        assert!(engine.take_track_audio()[2].iter().any(|&v| v != 0.0));
+        engine.apply_edit(LiveEdit::SlotOn(1, 0, false));
+        engine.render_ticks(12, &mut Vec::new());
+        assert!(engine.take_track_audio()[2].iter().all(|&v| v == 0.0), "bypass clears the delayed auxiliary tail");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A version 7 Fruity Limiter state: `p`, the spare bank, editor bytes, sidechain input `key`, no flags.

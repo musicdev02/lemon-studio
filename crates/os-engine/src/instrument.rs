@@ -464,12 +464,14 @@ pub trait HostedEffect: Send {
     }
     /// Processes the main signal, with optional sidechain input, and fills the extra output pairs in
     /// [`Instrument::process_extra`]'s layout. An empty `extra` requests only the main signal.
-    fn process_fx_extra(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], key: Option<(&[f32], &[f32])>, extra: &mut [f32]) {
+    /// Returns false if processing was unavailable, so the mixer can discard pending auxiliary samples.
+    fn process_fx_extra(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], key: Option<(&[f32], &[f32])>, extra: &mut [f32]) -> bool {
         extra.fill(0.0);
         match key {
             Some(key) => self.process_fx_keyed(rate, left, right, key),
             None => self.process_fx(rate, left, right),
         }
+        true
     }
     /// Drops tails and delay lines (Stop).
     fn reset_fx(&mut self) {}

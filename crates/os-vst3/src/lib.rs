@@ -1796,8 +1796,8 @@ impl os_engine::HostedEffect for Plugin {
         self.outs.len().saturating_sub(1)
     }
 
-    fn process_fx_extra(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], key: Option<(&[f32], &[f32])>, extra: &mut [f32]) {
-        self.effect(rate, left, right, key, extra);
+    fn process_fx_extra(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], key: Option<(&[f32], &[f32])>, extra: &mut [f32]) -> bool {
+        self.effect(rate, left, right, key, extra)
     }
 
     fn reset_fx(&mut self) {
@@ -1815,13 +1815,13 @@ impl os_engine::HostedEffect for Plugin {
 
 impl Plugin {
     /// An effect's block: `left` / `right` processed in place, `key` for its first auxiliary input bus.
-    fn effect(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], key: Option<(&[f32], &[f32])>, extra: &mut [f32]) {
+    fn effect(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], key: Option<(&[f32], &[f32])>, extra: &mut [f32]) -> bool {
         extra.fill(0.0);
         if self.rate != rate {
             self.wanted_rate.store(rate, Ordering::Release);
             self.shared.attention.raise();
             os_host::wake();
-            return;
+            return false;
         }
         self.start_processing();
         let (mut il, mut ir) = std::mem::take(&mut self.fx_in);
@@ -1841,6 +1841,7 @@ impl Plugin {
             at += n;
         }
         self.fx_in = (il, ir);
+        true
     }
 }
 

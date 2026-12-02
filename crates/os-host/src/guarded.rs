@@ -227,16 +227,14 @@ impl<P: Plugin> HostedEffect for Guarded<P> {
     fn extra_outputs_fx(&self) -> usize {
         self.look(0, |p| p.extra_outputs_fx())
     }
-    fn process_fx_extra(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], key: Option<(&[f32], &[f32])>, extra: &mut [f32]) {
+    fn process_fx_extra(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], key: Option<(&[f32], &[f32])>, extra: &mut [f32]) -> bool {
         let t0 = Instant::now();
-        let returned = self.run(false, |p| {
-            p.process_fx_extra(rate, left, right, key, extra);
-            true
-        });
+        let returned = self.run(false, |p| p.process_fx_extra(rate, left, right, key, extra));
         self.meter.add(t0.elapsed());
         if !returned {
             extra.fill(0.0);
         }
+        returned
     }
     fn reset_fx(&mut self) {
         self.run((), |p| p.reset_fx())
@@ -437,9 +435,10 @@ mod tests {
             1
         }
 
-        fn process_fx_extra(&mut self, rate: u32, l: &mut [f32], r: &mut [f32], _: Option<(&[f32], &[f32])>, extra: &mut [f32]) {
+        fn process_fx_extra(&mut self, rate: u32, l: &mut [f32], r: &mut [f32], _: Option<(&[f32], &[f32])>, extra: &mut [f32]) -> bool {
             extra.fill(0.5);
             self.process_fx(rate, l, r);
+            true
         }
     }
 

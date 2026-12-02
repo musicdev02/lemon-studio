@@ -370,15 +370,17 @@ impl Engine {
             for r in &mut m.routes {
                 r.pad.set_len(l.send_pad(t, r.dest));
             }
-            // A slot's dry part waits for its effect.
-            for fx in &mut m.effects {
-                fx.dry_pad.set_len(fx.delay as usize);
-            }
             let mut late = l.arriving[t];
             for k in 0..10 {
                 self.pdc.slot_late[t][k] = late;
-                if runs[t] {
-                    late += m.effects.iter().filter(|f| f.slot == k && f.on).map(|f| i64::from(f.delay)).sum::<i64>();
+                for fx in m.effects.iter_mut().filter(|f| f.slot == k) {
+                    fx.dry_pad.set_len(fx.delay as usize);
+                    if runs[t] && fx.on {
+                        late += i64::from(fx.delay);
+                    }
+                    if let Some(out) = &mut fx.aux_output {
+                        out.pad.set_len((l.arriving[out.dest] - late).max(0) as usize);
+                    }
                 }
             }
         }
