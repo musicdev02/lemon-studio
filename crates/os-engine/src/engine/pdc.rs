@@ -328,7 +328,7 @@ impl Engine {
         }
         for fx in self.tracks.iter_mut().flat_map(|t| t.effects.iter_mut()) {
             fx.delay = match &fx.fx {
-                Fx::Own(e) => e.latency() as u32,
+                Fx::Own(e, _) => e.latency() as u32,
                 Fx::Hosted(h) => match h.is_poisoned() {
                     true => 0,
                     false => lock_busy(h, until, wait, export).map_or(fx.delay, |h| h.reported_delay_fx()),

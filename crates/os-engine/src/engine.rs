@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 use os_model::target::Target;
-use os_model::{ChannelKind, ClipSource, ControlPoint, Project, Stretching};
+use os_model::{ChannelKind, ClipSource, ControlPoint, Project, SlotPlugin, Stretching};
 
 use crate::channel_notes;
 use crate::clock::Clock;
@@ -997,7 +997,7 @@ struct FxSlot {
 impl FxSlot {
     fn new(slot: usize, on: bool, mix: i32, smart: bool, fx: Fx) -> FxSlot {
         let delay = match &fx {
-            Fx::Own(e) => e.latency() as u32,
+            Fx::Own(e, _) => e.latency() as u32,
             Fx::Hosted(_) => 0,
         };
         FxSlot {
@@ -1023,7 +1023,7 @@ impl FxSlot {
     /// The number of the track's input the slot listens to, counted from 1 (0 = none).
     fn key_input(&self) -> usize {
         match &self.fx {
-            Fx::Own(e) => e.key_input(),
+            Fx::Own(e, _) => e.key_input(),
             Fx::Hosted(_) => self.ports[1],
         }
     }
@@ -1031,7 +1031,7 @@ impl FxSlot {
     /// The input the slot processes on main, or zero for the track's own audio.
     fn main_input(&self) -> usize {
         match &self.fx {
-            Fx::Own(e) => e.main_input(),
+            Fx::Own(e, _) => e.main_input(),
             Fx::Hosted(_) => self.ports[0],
         }
     }
@@ -1043,7 +1043,7 @@ fn mix_level(v: f64) -> i32 {
 }
 
 enum Fx {
-    Own(Box<dyn Effect>),
+    Own(Box<dyn Effect>, SlotPlugin),
     Hosted(crate::instrument::SharedEffect),
 }
 
@@ -1601,7 +1601,7 @@ impl Engine {
                         match crate::effects::from_slot(&slot.name, &slot.state, rate) {
                             Some(mut fx) => {
                                 fx.set_tempo(tempo);
-                                effects.push(FxSlot::new(k, m.slot_on[k], mix_level(m.slot_mix[k]), m.slot_cpu[k].smart_disable, Fx::Own(fx)));
+                                effects.push(FxSlot::new(k, m.slot_on[k], mix_level(m.slot_mix[k]), m.slot_cpu[k].smart_disable, Fx::Own(fx, slot.clone())));
                                 report.effects_active += 1;
                             }
                             None => report.effects_bypassed += 1,
@@ -3034,18 +3034,29 @@ impl Engine {
                         a.pad = std::mem::take(&mut b.pad);
                     }
                 }
-                // Own effects keep their state (delay lines, envelopes) when the slot layout is unchanged; the new
-                // slot LEDs and mix levels apply.
+                // Delay lines and envelopes carry over for effects whose saved settings still match. The new slot
+                // switches and mix levels apply in either case.
                 let same = new.effects.len() == o.effects.len() && new.effects.iter().zip(&o.effects).all(|(a, b)| a.slot == b.slot);
                 if same {
                     for (a, b) in new.effects.iter_mut().zip(&mut o.effects) {
                         a.dry = b.dry;
-                        a.quiet = b.quiet;
-                        a.dry_pad = std::mem::take(&mut b.dry_pad);
-                        a.key_pad = std::mem::take(&mut b.key_pad);
-                        a.main_pad = std::mem::take(&mut b.main_pad);
-                        if let (Fx::Own(_), Fx::Own(_)) = (&a.fx, &b.fx) {
-                            std::mem::swap(&mut a.fx, &mut b.fx);
+                        let same_effect = match (&mut a.fx, &mut b.fx) {
+                            (Fx::Own(a, saved), Fx::Own(b, before)) if saved == before => {
+                                std::mem::swap(a, b);
+                                true
+                            }
+                            (Fx::Hosted(a), Fx::Hosted(b)) => Arc::ptr_eq(a, b),
+                            _ => false,
+                        };
+                        if same_effect {
+                            a.quiet = b.quiet;
+                            a.dry_pad = std::mem::take(&mut b.dry_pad);
+                            if a.key_input() == b.key_input() {
+                                a.key_pad = std::mem::take(&mut b.key_pad);
+                            }
+                            if a.main_input() == b.main_input() {
+                                a.main_pad = std::mem::take(&mut b.main_pad);
+                            }
                         }
                     }
                 }
@@ -5155,7 +5166,7 @@ fn run_slot(
     let quiet_in = smart && auto_bypass::silent(buf) && key.is_none_or(auto_bypass::silent) && main.is_none_or(auto_bypass::silent);
     if smart {
         let hold = match &fx.fx {
-            Fx::Own(e) => e.quiet_hold(),
+            Fx::Own(e, _) => e.quiet_hold(),
             Fx::Hosted(_) => Some(auto_bypass::HOSTED_HOLD),
         };
         if fx.quiet.skip(quiet_in, hold.map(|h| auto_bypass::hold_frames(h, rate, fx.delay))) {
@@ -5178,7 +5189,7 @@ fn run_slot(
     }
     // The delay the effect reports, read right after it processes.
     let delay = match &mut fx.fx {
-        Fx::Own(e) => {
+        Fx::Own(e, _) => {
             if fresh {
                 e.reset();
             }
@@ -10688,6 +10699,40 @@ mod tests {
         assert_eq!(heard(halves(&render(true, 1, 0))), (true, false), "main port 1");
         assert_eq!(heard(halves(&render(true, 2, 0))), (false, true), "main port 2");
         assert_eq!(heard(halves(&render(true, 3, 0))), (true, true), "main port past the last input");
+    }
+
+    #[test]
+    fn playing_vocodex_uses_updated_selectors_after_engine_rebuild() {
+        use crate::effects::vocoder::{self, CAR, CAR_INPUT, MOD, MOD_HP, MOD_INPUT, WET};
+        let mut p = insert_project();
+        p.patterns[0].notes = vec![Note { channel: 1, ..long_note(0, 192, 0) }];
+        p.channels.push(Channel { index: 1, mixer_track: 2, ..channel() });
+        p.mixer[2].routes = vec![1];
+        p.mixer[2].send_levels = vec![(1, 0.0)];
+        let mut state = vocoder::default_state();
+        let at = vocoder::settings_at(&state).unwrap();
+        let write = |state: &mut [u8], field, value: i32| {
+            state[at + 4 * field..at + 4 * field + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        // The raw auxiliary port is always 1, but its role changes from carrier to modulator.
+        for (field, value) in [(MOD_INPUT, 0), (CAR_INPUT, 1), (MOD, 12800), (MOD_HP, 0), (CAR, 0), (WET, 0)] {
+            write(&mut state, field, value);
+        }
+        p.mixer[1].slots[0] = Some(SlotPlugin { id: os_model::Id::NONE, name: "Vocodex".into(), state });
+        let mut library = SampleLibrary::new(None);
+        let mut playing = Engine::new(&p, &mut library, 44100, PlayMode::Pattern(1));
+        let mut block = Vec::new();
+        playing.render_ticks(20, &mut block);
+        assert!(peak(&block, 0) < 1e-5);
+
+        let state = &mut p.mixer[1].slots[0].as_mut().unwrap().state;
+        write(state, MOD_INPUT, 1);
+        write(state, CAR_INPUT, 0);
+        let mut rebuilt = Engine::new(&p, &mut library, 44100, PlayMode::Pattern(1));
+        rebuilt.continue_from(&mut playing);
+        block.clear();
+        rebuilt.render_ticks(20, &mut block);
+        assert!(peak(&block, 0) > 0.1);
     }
 
     /// A version 7 Fruity Limiter state: `p`, the spare bank, editor bytes, sidechain input `key`, no flags.

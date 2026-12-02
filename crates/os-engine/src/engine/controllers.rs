@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -63,7 +64,7 @@ pub(super) fn links(project: &os_model::Project) -> Vec<CtlLink> {
 fn read(tracks: &[MixTrack], track: usize, slot: usize, k: usize) -> Option<f32> {
     let fx = tracks.get(track)?.effects.iter().find(|f| f.slot == slot)?;
     match &fx.fx {
-        Fx::Own(e) => e.control(k),
+        Fx::Own(e, _) => e.control(k),
         Fx::Hosted(h) => h.try_lock().ok()?.control_fx(k),
     }
 }
@@ -214,7 +215,7 @@ mod tests {
         // Drive the controller directly: a tick with a peak of 0.5, then quiet ticks.
         let mut vols = Vec::new();
         for k in 0..6 {
-            if let super::Fx::Own(fx) = &mut e.tracks[1].effects[0].fx {
+            if let super::Fx::Own(fx, _) = &mut e.tracks[1].effects[0].fx {
                 let mut b = vec![if k == 0 { 0.5 } else { 0.0 }; 2 * 212];
                 fx.process(&mut b);
             }
