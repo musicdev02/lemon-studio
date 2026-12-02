@@ -58,6 +58,8 @@ pub struct Probe {
     pub event_output: AtomicBool,
     pub transport_gate: AtomicBool,
     pub reject_process: AtomicBool,
+    /// Require a successful start and decline the first one for each component.
+    pub strict_start: AtomicBool,
     /// Assigns CC 74 to Gain on this one-based MIDI channel. Zero disables the map.
     pub midi_channel: AtomicU32,
     pub refuse_offline: AtomicBool,
@@ -233,12 +235,17 @@ pub struct Component {
     /// Normalized gain: 0.5 = 0 dB, output = input * 2 * gain.
     gain: Cell<f64>,
     event_output_active: Cell<bool>,
+    refuse_first_start: Cell<bool>,
+    processing: Cell<bool>,
     _live: Live,
 }
 
 impl Component {
     fn new(probe: &Arc<Probe>) -> Box<Component> {
-        Component::allocate(probe.clone(), RefCell::new(None), RefCell::new(None), Cell::new(0.5), Cell::new(false), Live::new(probe))
+        Component::allocate(
+            probe.clone(), RefCell::new(None), RefCell::new(None), Cell::new(0.5), Cell::new(false),
+            Cell::new(probe.strict_start.load(Ordering::Acquire)), Cell::new(false), Live::new(probe),
+        )
     }
 
     /// Tells the controller something through a message the host creates.
@@ -397,11 +404,19 @@ impl IAudioProcessor for Component {
 
     unsafe fn set_processing(&self, state: TBool) -> tresult {
         self.probe.log(format!("comp.set_processing {state}"));
+        if state != 0 && self.refuse_first_start.replace(false) {
+            return kResultFalse;
+        }
+        self.processing.set(state != 0);
         kResultOk
     }
 
     unsafe fn process(&self, data: *mut ProcessData) -> tresult {
         let d = unsafe { &mut *data };
+        if self.probe.strict_start.load(Ordering::Acquire) && !self.processing.get() {
+            self.probe.log("comp.process without start");
+            return kResultFalse;
+        }
         if self.event_output_active.get() {
             unsafe {
                 if let (Some(input), Some(output)) = (d.input_events.upgrade(), d.output_events.upgrade()) {

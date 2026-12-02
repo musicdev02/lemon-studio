@@ -115,30 +115,61 @@ pub fn arr_commit(s: &mut State, extra: Vec<Command>) -> bool {
     true
 }
 
+struct AutoEdit {
+    name: &'static str,
+    channel: u16,
+    points: Vec<AutoPoint>,
+    /// The untrimmed placement whose final point is being dragged, and its preview length.
+    placement: Option<(u32, u32)>,
+}
+
 /// The points of automation channel `ch` (its index) as an edit or a drag of them starts (`auto_commit`).
 pub fn auto_begin(s: &mut State, ch: u16, name: &'static str) {
     if s.session.project.automation(ch).is_some_and(|a| a.points.iter().any(|p| p.id.is_none())) || s.session.project.channels.iter().any(|c| c.id.is_none()) {
         crate::control_ui::settle_ids(s);
     }
-    s.playlist.auto_before = s.session.project.automation(ch).map(|a| (name, ch, a.points.clone()));
+    s.playlist.auto_before = s.session.project.automation(ch).map(|a| AutoEdit {
+        name, channel: ch, points: a.points.clone(), placement: None,
+    });
 }
 
-/// The edit begun by `auto_begin` applied as `set_points`, one undo step (the points put back first, so the step holds
-/// its undo). False when nothing changed (no step).
+/// Commit the preview as one edit of the curve and, when its endpoint moved, the Playlist placement.
 pub fn auto_commit(s: &mut State) -> bool {
-    let Some((name, ch, before)) = s.playlist.auto_before.take() else { return false };
+    let Some(AutoEdit { name, channel: ch, points: before, placement }) = s.playlist.auto_before.take() else { return false };
     let Some(after) = s.session.project.automation(ch).map(|a| a.points.clone()) else { return false };
     let same = before.len() == after.len() && before.iter().zip(&after).all(|(a, b)| a == b && a.id.0 == b.id.0);
     let Some(channel) = s.session.project.channels.iter().find(|c| c.index == ch).map(|c| c.id.0) else { return false };
-    if same {
+    let mut commands = Vec::new();
+    if let Some((id, length)) = placement
+        && clips(&s.session).iter().any(|c| c.id.0 == id && c.length != length)
+    {
+        commands.push(Command::SetClip { clip: id, position: None, track: None, length: Some(length), muted: None });
+    }
+    if !same {
+        crate::edit::playlist::put_points(&mut s.session, ch, before);
+        commands.push(Command::SetPoints { channel, points: after.iter().map(crate::control::command::PointIn::of).collect() });
+    }
+    if commands.is_empty() {
         return false;
     }
-    crate::edit::playlist::put_points(&mut s.session, ch, before);
-    let c = Command::SetPoints { channel, points: after.iter().map(crate::control::command::PointIn::of).collect() };
-    if let Err(e) = crate::control_ui::command(s, name, None, vec![c]) {
+    if let Err(e) = crate::control_ui::command(s, name, None, commands) {
         s.message = Some(e);
     }
     true
+}
+
+/// The placement has its preview length only while drawing the Playlist.
+pub(crate) fn automation_preview(s: &State, mut clip: Clip) -> Clip {
+    if let Some((id, length)) = s.playlist.auto_before.as_ref().and_then(|edit| edit.placement)
+        && clip.id.0 == id
+    {
+        clip.length = length;
+    }
+    clip
+}
+
+fn endpoint_ticks(s: &crate::session::Session, beat: f64) -> u32 {
+    ((beat * f64::from(ppq(s))).round() as u32).max(1)
 }
 
 /// `auto_begin`, `f`, `auto_commit`: an edit of automation channel `ch`'s points as one step.
@@ -647,6 +678,8 @@ pub enum Cmd {
     Messages(crate::messages::Pick),
     /// Settings > Project ▸ Data folder's menus and the forms' lists (`crate::data_folder`).
     DataFolder(crate::data_folder::DCmd),
+    MidiOutReset(u32, u32),
+    MidiOutSendNow(u32),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -825,7 +858,7 @@ pub struct TextEdit {
 
 pub struct PlaylistState {
     /// The automation points' edit or drag under way (`auto_begin`): its step's name, the channel and its points before.
-    pub auto_before: Option<(&'static str, u16, Vec<AutoPoint>)>,
+    auto_before: Option<AutoEdit>,
     /// The edit or drag under way (`arr_begin`): its step's name and the shown arrangement's clips and markers before.
     pub arr_before: Option<(&'static str, Vec<Clip>, Vec<TimeMarker>)>,
     pub tool: PlTool,
@@ -3112,7 +3145,19 @@ pub fn press_grid(app: &mut App, grid: Rect, right: bool) {
                     return;
                 }
                 auto_begin(s, ch, ARRANGER_EDIT);
-                let p = s.session.project.automation(ch).map(|a| a.points[i]).unwrap_or(AutoPoint::new(0.0, 0.0));
+                let a = s.session.project.automation(ch).unwrap();
+                let p = a.points[i];
+                // A natural placement follows the last point. A cropped or resized instance keeps its window.
+                if i > 0 && i + 1 == a.points.len()
+                    && c.window.is_none()
+                    && (c.length == source_len(&s.session, c.source) || c.length == endpoint_ticks(&s.session, p.beat))
+                {
+                    clip_ids(s);
+                    let id = clips(&s.session)[ci].id.0;
+                    if let Some(edit) = &mut s.playlist.auto_before {
+                        edit.placement = Some((id, c.length));
+                    }
+                }
                 app.drag = Some(Drag::Pl(PlDrag::Point { ch, clip: ci, i, x0: x, y0: y, beat0: p.beat, v0: p.value, lock: None }));
                 app.hint = Cow::Owned(value_text(s, ch, p.value));
                 return;
@@ -3574,7 +3619,17 @@ pub fn drag_move(app: &mut App, d: PlDrag, grid: Rect) {
                 None => {}
             }
             move_point(&mut s.session, ch, i, beat, v);
-            let v = s.session.project.automation(ch).and_then(|a| a.points.get(i)).map_or(v, |p| p.value);
+            if let Some((point_beat, point_value)) = s.session.project.automation(ch)
+                .and_then(|a| a.points.get(i)).map(|point| (point.beat, point.value))
+            {
+                let length = if point_beat == beat0 { c.length } else { endpoint_ticks(&s.session, point_beat) };
+                if let Some((id, proposed)) = s.playlist.auto_before.as_mut().and_then(|edit| edit.placement.as_mut())
+                    && *id == c.id.0
+                {
+                    *proposed = length;
+                }
+                v = point_value;
+            }
             app.hint = Cow::Owned(value_text(&app.state, ch, v));
         }
         PlDrag::Tension { ch, i, last_y, tension } => {
@@ -4265,6 +4320,8 @@ pub fn run(app: &mut App, cmd: Cmd) -> Option<String> {
             return m;
         }
         Cmd::Param(c) => return app.params_cmd(c),
+        Cmd::MidiOutReset(owner, option) => return app.midi_out_reset(owner, option),
+        Cmd::MidiOutSendNow(owner) => return app.midi_out_send_now(owner),
         Cmd::OpenAutomationMenu(target, name, value) => {
             let (x, y) = app.mouse;
             app.state.playlist.popup = Some(knob_menu(&app.state, Some((target, name, value)), None, x, y));
@@ -5221,6 +5278,7 @@ pub fn run(app: &mut App, cmd: Cmd) -> Option<String> {
         Cmd::ChopPattern(_) => None,
         Cmd::Messages(_) => None,
         Cmd::DataFolder(_) => None,
+        Cmd::MidiOutReset(..) | Cmd::MidiOutSendNow(_) => None,
     };
     app.invalidate();
     msg
@@ -5752,6 +5810,15 @@ impl App {
 /// Keys while the playlist is focused. Returns true when handled.
 pub fn key(app: &mut App, key: &crate::keys::Key, ctrl: bool, alt: bool) -> bool {
     use crate::keys::{Key, NamedKey};
+    if matches!(key, Key::Named(NamedKey::Escape))
+        && matches!(app.drag, Some(Drag::Pl(PlDrag::Point { .. })))
+        && let Some(edit) = app.state.playlist.auto_before.take()
+    {
+        put_points(&mut app.state.session, edit.channel, edit.points);
+        app.drag = None;
+        app.invalidate();
+        return true;
+    }
     let shift = app.shift;
     // Inline text box first.
     if app.state.playlist.edit.is_some() {
@@ -7487,6 +7554,144 @@ mod tests {
         assert_eq!(clips(&s.session), [existing]);
         assert!(output.is_file());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn dragging_the_final_point_stretches_its_whole_placement_and_keeps_other_trims() {
+        let mut app = app();
+        let end = AutoPoint { mode: AutoMode::Hold, ..AutoPoint::new(1.0, 0.75) };
+        let row = automation_channel(&mut app.state, target::TEMPO, "Ending tempo", vec![AutoPoint::new(0.0, 0.25), end]);
+        let ch = app.state.session.project.channels[row].index;
+        let whole = Clip::new(0, 96, 0, ClipSource::Channel(ch));
+        let mut trimmed = Clip::new(240, 48, 0, ClipSource::Channel(ch));
+        trimmed.window = Some((0.25, 0.75));
+        arr_mut(&mut app.state.session).clips.extend([
+            whole, Clip::new(0, 384, 1, ClipSource::Pattern(1)), trimmed,
+        ]);
+        let render = |p: &os_model::Project| {
+            let mut e = os_engine::Engine::new(p, &mut os_engine::SampleLibrary::default(), 48_000, os_engine::PlayMode::Song);
+            (0..205).map(|_| {
+                let (_, _, start, _, length) = e.next_tick().unwrap();
+                (start, length, e.tempo())
+            }).collect::<Vec<_>>()
+        };
+        let before = render(&app.state.session.project);
+        assert_eq!((before[95].2, before[150].2), (394.0, 394.0));
+
+        app.state.z = vec![crate::app::Win::Playlist];
+        app.state.playlist_bar_w = 192.0;
+        app.state.playlist.snap = crate::snap::EditorSnap::Grid(Snap::Beat);
+        let mut canvas = os_ui::Canvas::new(1920, 1080, 1.0).unwrap();
+        app.paint(&mut canvas, None);
+        let g = PGeom::new(&app.state, app.pl_grid().unwrap());
+        let x = point_x(&app.state.session, &g, &whole, 1.0) - 1.0;
+        let y = value_y(g.body(&whole), 0.75);
+        let steps = app.state.session.history.at();
+        app.mouse_move(x, y);
+        app.mouse_down();
+        assert!(matches!(app.drag, Some(Drag::Pl(PlDrag::Point { i: 1, .. }))));
+        app.mouse_move(x + g.ppt * 96.0, y);
+        app.mouse_up();
+
+        let after = render(&app.state.session.project);
+        assert_eq!((after[150].2, after[191].2), (138.0, 394.0));
+        assert!((76..=77).contains(&after[192].1));
+        let placements = |p: &os_model::Project| p.arrangements[0].clips.iter()
+            .filter(|c| c.source == ClipSource::Channel(ch)).map(|c| (c.position, c.length, c.window)).collect::<Vec<_>>();
+        assert_eq!(placements(&app.state.session.project), [(0, 192, None), (240, 48, trimmed.window)]);
+        assert_eq!(app.state.session.history.at(), steps + 1);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(ARRANGER_EDIT));
+        assert_eq!(placements(&app.state.session.project), [(0, 96, None), (240, 48, trimmed.window)]);
+        assert_eq!(render(&app.state.session.project), before);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(ARRANGER_EDIT));
+
+        let path = std::env::temp_dir().join(format!("lemon-stretch-automation-endpoint-{}.lemon", std::process::id()));
+        assert!(app.save_to_result(path.clone()));
+        app.open(path.clone());
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(placements(&app.state.session.project), [(0, 192, None), (240, 48, trimmed.window)]);
+        assert_eq!(render(&app.state.session.project), after);
+    }
+
+    #[test]
+    fn dragging_a_tempo_endpoint_below_one_beat_releases_the_previous_clip_on_time() {
+        let mut app = app();
+        let flat = automation_channel(&mut app.state, target::TEMPO, "Earlier tempo", vec![
+            AutoPoint::new(0.0, 0.5), AutoPoint::new(2.0, 0.5),
+        ]);
+        let final_point = AutoPoint { mode: AutoMode::Hold, ..AutoPoint::new(1.0, 0.75) };
+        let edit = automation_channel(&mut app.state, target::TEMPO, "Shorter tempo", vec![
+            AutoPoint::new(0.0, 0.25), final_point,
+        ]);
+        let (earlier, edited) = (app.state.session.project.channels[flat].index, app.state.session.project.channels[edit].index);
+        let mut trim = Clip::new(160, 24, 0, ClipSource::Channel(edited));
+        trim.window = Some((0.125, 0.375));
+        arr_mut(&mut app.state.session).clips.extend([
+            Clip::new(0, 128, 0, ClipSource::Channel(earlier)),
+            Clip::new(0, 384, 2, ClipSource::Pattern(1)),
+            Clip::new(12, 96, 1, ClipSource::Channel(edited)),
+            trim,
+        ]);
+        let render = |p: &os_model::Project| {
+            let mut e = os_engine::Engine::new(p, &mut os_engine::SampleLibrary::default(), 48_000, os_engine::PlayMode::Song);
+            (0..185).map(|_| {
+                let (_, _, start, _, len) = e.next_tick().unwrap();
+                (start, len, e.tempo())
+            }).collect::<Vec<_>>()
+        };
+        let placement = |app: &App| clips(&app.state.session).iter().find(|c| c.position == 12).copied().unwrap();
+        let mut canvas = os_ui::Canvas::new(1920, 1080, 1.0).unwrap();
+        let drag = |app: &mut App, canvas: &mut os_ui::Canvas, from, to: f64, cancel| {
+            app.state.z = vec![crate::app::Win::Playlist];
+            app.state.playlist_bar_w = 384.0;
+            app.state.playlist.snap = crate::snap::EditorSnap::Grid(Snap::None);
+            app.paint(canvas, None);
+            let g = PGeom::new(&app.state, app.pl_grid().unwrap());
+            let clip = placement(app);
+            let x = point_x(&app.state.session, &g, &clip, from) - 1.0;
+            let y = value_y(g.body(&clip), 0.75);
+            app.mouse_move(x, y);
+            app.mouse_down();
+            assert!(matches!(app.drag, Some(Drag::Pl(PlDrag::Point { i: 1, .. }))));
+            app.mouse_move(x + ((to - from) * 96.0) as f32 * g.ppt, y);
+            assert_eq!(placement(app).length, clip.length);
+            assert_eq!(automation_preview(&app.state, placement(app)).length, (to * 96.0).round() as u32);
+            if cancel {
+                app.key(&crate::keys::Key::Named(crate::keys::NamedKey::Escape), false, false);
+                assert!(app.drag.is_none());
+                assert_eq!(automation_preview(&app.state, placement(app)).length, clip.length);
+            }
+            app.mouse_up();
+        };
+        let before = render(&app.state.session.project);
+        assert_eq!(before[60].2, 138.0);
+        let step = app.state.session.history.at();
+        drag(&mut app, &mut canvas, 1.0, 0.5, true);
+        assert_eq!(app.state.session.history.at(), step);
+        assert_eq!(render(&app.state.session.project), before);
+        drag(&mut app, &mut canvas, 1.0, 0.5, false);
+        let shortened = render(&app.state.session.project);
+        assert_eq!((shortened[59].2, shortened[60].2), (394.0, 266.0));
+        assert!((112..=113).contains(&shortened[61].1));
+        assert_eq!((placement(&app).length, placement(&app).window), (48, None));
+        assert_eq!(app.state.session.history.at(), step + 1);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(ARRANGER_EDIT));
+        assert_eq!(render(&app.state.session.project), before);
+        assert_eq!(placement(&app).length, 96);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(ARRANGER_EDIT));
+
+        let path = std::env::temp_dir().join(format!("lemon-shrink-automation-endpoint-{}.lemon", std::process::id()));
+        assert!(app.save_to_result(path.clone()));
+        app.open(path.clone());
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(render(&app.state.session.project), shortened);
+        assert_eq!((placement(&app).length, placement(&app).window), (48, None));
+        drag(&mut app, &mut canvas, 0.5, 0.75, false);
+        let regrown = render(&app.state.session.project);
+        assert_eq!((regrown[83].2, regrown[84].2), (394.0, 266.0));
+        assert_eq!((placement(&app).length, placement(&app).window), (72, None));
+        let sibling = clips(&app.state.session).iter().find(|c| c.position == 160).unwrap();
+        assert_eq!((sibling.length, sibling.window), (24, trim.window));
     }
 
     #[test]

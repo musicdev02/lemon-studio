@@ -60,6 +60,7 @@ struct Mock {
     params: [f32; 2],
     sync_param_time: bool,
     program: isize,
+    audible_program: bool,
     rect: Rect,
     chunk: Vec<u8>,
     shell_next: usize,
@@ -123,6 +124,7 @@ fn create(host: HostCallback, id: i32) -> *mut Effect {
         params: [0.5, 0.0],
         sync_param_time: false,
         program: 0,
+        audible_program: false,
         rect: Rect { top: 0, left: 0, bottom: EDITOR.1, right: EDITOR.0 },
         chunk: Vec::new(),
         shell_next: 0,
@@ -168,6 +170,12 @@ pub unsafe extern "C" fn keyed_gain_main(host: HostCallback) -> *mut Effect {
 /// The synth's file.
 pub unsafe extern "C" fn synth_main(host: HostCallback) -> *mut Effect {
     create(host, SYNTH_ID)
+}
+
+pub unsafe extern "C" fn program_synth_main(host: HostCallback) -> *mut Effect {
+    let effect = create(host, SYNTH_ID);
+    unsafe { mock(effect) }.audible_program = true;
+    effect
 }
 
 /// A shell: the plugin the host asks for, else the shell itself.
@@ -367,11 +375,13 @@ unsafe extern "C" fn process(e: *mut Effect, inputs: *const *const f32, outputs:
                     m.pressed = false;
                     if !m.sustain[channel] { level = 0.0; }
                 }
+                0xC0 if m.audible_program => m.program = isize::from(key.min(3)),
                 _ => {}
             }
             next.next();
         }
-        *v = level * m.channel_volume[m.note_channel];
+        let program_gain = if m.audible_program { 1.0 + m.program as f32 * 0.25 } else { 1.0 };
+        *v = level * m.channel_volume[m.note_channel] * program_gain;
     }
     m.level = level;
     for o in out {

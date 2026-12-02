@@ -34,6 +34,8 @@ pub struct Session {
     /// A setting inside a hosted plugin changed since the project was opened or saved (its knobs, its own window): the
     /// project counts as unsaved, as the plugin's state is saved with it.
     pub plugin_edited: bool,
+    /// Advances when the host receives an edit, including edits for which no Undo step is recorded.
+    pub plugin_edit_revision: u64,
     /// Lemon SoundFont Player's resampling choices by stable channel ID.
     pub soundfont_quality: std::collections::BTreeMap<u32, u8>,
     /// Native Vocoder contour settings keyed by an imported Vocodex slot's stable ID.
@@ -202,6 +204,7 @@ impl Session {
             sample_loads: Vec::new(),
             retimed: false,
             plugin_edited: false,
+            plugin_edit_revision: 0,
             soundfont_quality: Default::default(),
             vocoder_contour: Default::default(),
             loop_type: 0,
@@ -272,6 +275,11 @@ impl Session {
 
     pub fn set_tempo(&mut self, bpm: f64) {
         self.project.write_if(|p| p.tempo.replace(bpm) != Some(bpm));
+    }
+
+    pub fn mark_plugin_edited(&mut self) {
+        self.plugin_edited = true;
+        self.plugin_edit_revision = self.plugin_edit_revision.wrapping_add(1);
     }
 
     /// Info ▸ Show info on opening, switched for the project and saved with it. No undo step.

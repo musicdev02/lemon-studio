@@ -22,6 +22,7 @@ use os_host::{Descriptor, Format};
 use os_model::{Channel, ChannelKind, PluginRef, Project, SlotPlugin};
 
 use crate::plugins::{format_name, fx_of, Available, Plugins};
+use crate::vst2_programs::{Owner as ProgramOwner, Programs};
 
 /// A plugin compiled into Lemon Studio (its library is this program).
 pub fn is_builtin(d: &Descriptor) -> bool {
@@ -87,7 +88,7 @@ pub fn plugin_ref(d: &Descriptor, state: Vec<u8>) -> PluginRef {
         name: d.name.clone(),
         vendor: d.vendor.clone(),
         path: path.to_string_lossy().into_owned(),
-        state,
+        state: crate::vst2_programs::fl_state(d.format, state),
     }
 }
 
@@ -96,11 +97,11 @@ pub fn plugin_ref(d: &Descriptor, state: Vec<u8>) -> PluginRef {
 /// plugin keeps the wrapper records Lemon Studio does not edit. A copy in another format that stands in for the plugin
 /// the file names, and that the user has not edited, leaves the file's wrapper as it is ([`untouched_stand_in`]).
 pub fn store_hosted(proj: &mut Project, plugins: &Plugins) {
-    let _ = store_hosted_for_save(proj, plugins);
+    let _ = store_hosted_for_save(proj, plugins, &mut Programs::default());
 }
 
 /// As [`store_hosted`], with the names of plugins whose previous state had to be kept.
-pub(crate) fn store_hosted_for_save(proj: &mut Project, plugins: &Plugins) -> Option<String> {
+pub(crate) fn store_hosted_for_save(proj: &mut Project, plugins: &Plugins, programs: &mut Programs) -> Option<String> {
     // Containers keep their effects' states in their own slot state.
     crate::container::store_members(proj, plugins);
     let mut unavailable = Vec::new();
@@ -124,7 +125,7 @@ pub(crate) fn store_hosted_for_save(proj: &mut Project, plugins: &Plugins) -> Op
             continue;
         }
         let current = plugins.state(key);
-        let encode = |base: Option<&[u8]>| {
+        let encode = |owner, base: Option<&[u8]>| {
             if let (None, Some(raw)) = (&current, base) {
                 // Keep the whole wrapper, including the identity the preserved state belongs to.
                 if wrapper::Records::parse(raw).is_some_and(|r| r.get(wrapper::rec::STATE).is_some_and(|s| !s.is_empty())) {
@@ -132,13 +133,15 @@ pub(crate) fn store_hosted_for_save(proj: &mut Project, plugins: &Plugins) -> Op
                 }
                 return None;
             }
-            Some(wrapper::encode(base, &plugin_ref(&d, current.unwrap_or_default())))
+            let state = current.unwrap_or_default();
+            programs.capture(owner, &d, &state);
+            Some(wrapper::encode(base, &plugin_ref(&d, state)))
         };
         match fx_of(key) {
             None => {
                 let Some(ch) = proj.channels.get_mut(key).filter(|c| c.kind == ChannelKind::Plugin) else { continue };
                 let base = ch.plugin_state.as_deref().filter(|_| ch.plugin.as_deref() == Some(WRAPPER));
-                if let Some(state) = encode(base) {
+                if let Some(state) = encode(ProgramOwner::Channel(ch.id.0), base) {
                     ch.plugin_state = Some(state);
                     ch.plugin = Some(WRAPPER.into());
                 }
@@ -146,7 +149,7 @@ pub(crate) fn store_hosted_for_save(proj: &mut Project, plugins: &Plugins) -> Op
             Some((t, k)) => {
                 let Some(slot) = proj.mixer.iter_mut().find(|m| m.index == t).and_then(|m| m.slots[usize::from(k)].as_mut()) else { continue };
                 let base = (slot.name == WRAPPER).then_some(slot.state.as_slice());
-                if let Some(state) = encode(base) {
+                if let Some(state) = encode(ProgramOwner::Slot(slot.id.0), base) {
                     slot.state = state;
                     slot.name = WRAPPER.into();
                 }
@@ -549,6 +552,8 @@ pub fn sync_wrapped(ses: &mut crate::session::Session) {
     use crate::plugins::fx_key;
     let mut added = (false, false);
     let (mut missing, mut switched) = (Vec::new(), Vec::new());
+    let programs = std::cell::OnceCell::new();
+    let file = ses.file.as_ref();
     for row in 0..ses.project.channels.len() {
         if ses.hosted_rows.contains(&row) || ses.plugins.wrap_failed.contains(&row) {
             continue;
@@ -558,9 +563,11 @@ pub fn sync_wrapped(ses: &mut crate::session::Session) {
             break;
         }
         let made = find(&ses.plugins.available, &r).map(|i| {
-            let other = switched_format(&ses.plugins.available[i].desc, &r);
-            let state = other.is_none().then_some(r.state.as_slice());
-            (other, ses.plugins.create_with(row, i, state))
+            let descriptor = &ses.plugins.available[i].desc;
+            let other = switched_format(descriptor, &r);
+            let owner = ProgramOwner::Channel(ses.project.channels[row].id.0);
+            let state = other.is_none().then(|| programs.get_or_init(|| Programs::read(file)).startup(owner, &r, descriptor));
+            (other, ses.plugins.create_with(row, i, state.as_deref()))
         });
         match made {
             Some((other, Ok(_))) => {
@@ -585,22 +592,23 @@ pub fn sync_wrapped(ses: &mut crate::session::Session) {
             }
         }
     }
-    let slots: Vec<(u16, u8, PluginRef)> = ses.project
+    let slots: Vec<(u16, u8, ProgramOwner, PluginRef)> = ses.project
         .mixer
         .iter()
         .flat_map(|m| m.slots.iter().enumerate().filter_map(move |(k, s)| Some((m.index, k as u8, s.as_ref()?))))
         // Hosted and failed slots first: decoding a slot copies its whole saved state, and this runs every tick.
         .filter(|&(t, k, _)| !ses.plugins.hosted.contains_key(&fx_key(t, k)) && !ses.plugins.wrap_failed.contains(&fx_key(t, k)))
-        .filter_map(|(t, k, s)| Some((t, k, wrapped_slot(s)?)))
+        .filter_map(|(t, k, s)| Some((t, k, ProgramOwner::Slot(s.id.0), wrapped_slot(s)?)))
         .collect();
-    for (t, k, r) in slots {
+    for (t, k, owner, r) in slots {
         if ses.plugins.past_deadline() {
             break;
         }
         let made = find(&ses.plugins.effects, &r).map(|i| {
-            let other = switched_format(&ses.plugins.effects[i].desc, &r);
-            let state = other.is_none().then_some(r.state.as_slice());
-            (other, ses.plugins.create_effect(t, k, i, state))
+            let descriptor = &ses.plugins.effects[i].desc;
+            let other = switched_format(descriptor, &r);
+            let state = other.is_none().then(|| programs.get_or_init(|| Programs::read(file)).startup(owner, &r, descriptor));
+            (other, ses.plugins.create_effect(t, k, i, state.as_deref()))
         });
         match made {
             Some((other, Ok(_))) => {

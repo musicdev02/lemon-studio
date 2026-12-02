@@ -44,7 +44,7 @@ pub fn import(app: &mut App, zip: PathBuf) {
         project: s.piano_dlg.committed_project(&s.session.project).into_owned(),
         tempo: s.tempo(),
         form: crate::lemon_state_ui::saved_form(s, &s.session.plugins),
-        plugin_edited: s.session.plugin_edited,
+        plugin_edit_revision: s.session.plugin_edit_revision,
         history: s.session.history.changes(),
     }));
     let fallback = crate::user_dir::theme_dir().map(|d| d.join(UNZIP_DIR));
@@ -136,7 +136,8 @@ pub fn tick(app: &mut App) {
                 let committed = s.piano_dlg.committed_project(&s.session.project);
                 !crate::projects::same_as_saved(&before.project, &committed) || before.tempo != s.tempo()
                     || before.form != crate::lemon_state_ui::saved_form(s, &s.session.plugins)
-                    || (s.session.plugin_edited && (!before.plugin_edited || before.history != s.session.history.changes()))
+                    || (s.session.plugin_edited && (before.plugin_edit_revision != s.session.plugin_edit_revision
+                        || before.history != s.session.history.changes()))
             });
             if needs_confirmation {
                 app.ask_discard("opening the zipped project", crate::dialog::Next::Open(project));

@@ -312,6 +312,7 @@ impl KnobId {
                     bank2: (k == MoKnob::Bank2).then_some(st.bank[1]),
                     send_levels: (k == MoKnob::SendLevels).then_some(st.send_levels),
                     map_color: (k == MoKnob::MapColor).then_some(st.map_color),
+                    reset_unticked: None,
                 })
             }
             KnobId::Member(t, k, member, wet) => {

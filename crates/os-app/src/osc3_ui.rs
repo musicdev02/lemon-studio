@@ -38,7 +38,7 @@ impl crate::app::App {
                         let cmd = crate::control::command::Command::SetPluginState { owner, state };
                         match crate::control_ui::command(&mut self.state, crate::control::command::PLUGIN_STATE, None, vec![cmd]) {
                             Ok(_) => {
-                                self.state.session.plugin_edited = true;
+                                self.state.session.mark_plugin_edited();
                                 self.osc3_look = None;
                                 format!("Loaded custom shape in {LEMON_TRIO}")
                             }

@@ -218,6 +218,8 @@ pub trait Instrument: Send {
         let _ = levels;
         false
     }
+    /// The channel's normalized volume and pan controls at this tick, before the audio gain law.
+    fn midi_control_levels(&mut self, _volume: f64, _pan: f64) {}
     /// True for a third-party plugin, which FL plays through its plugin wrapper: when the engine applies the channel's
     /// volume and pan to its output (`channel_levels` false), it splits twice the volume (`sqrt(2)` of it on each side
     /// of a centred channel). Measured on FL 12.5.1: a VST 2 plugin that plays a constant 0.25 came out of a channel

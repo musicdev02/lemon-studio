@@ -59,6 +59,26 @@ impl crate::app::App {
     /// current pattern, positions rounded to the project's ticks, as one undo step. An effect's notes (`row` a mixer
     /// slot's key: Tesla's Convert to score) go to the selected channel.
     pub fn notes_from_plugin(&mut self, row: usize, notes: &[os_hostlink::NoteOut]) {
+        self.notes_from_plugin_edit(row, notes, crate::presets::WindowEdit::Nothing);
+    }
+
+    #[cfg(plugin_windows)]
+    pub(crate) fn notes_from_plugin_batch(&mut self, row: usize, batch: os_hostlink::NoteBatch) {
+        if !batch.editor_edit {
+            self.notes_from_plugin(row, &batch.notes);
+            return;
+        }
+        let s = &mut self.state;
+        let edit = s.session.plugins.state(row).map_or(crate::presets::WindowEdit::Unknown, |now| {
+            s.editor_host.take_known(row, &now, s.session.history.changes())
+        });
+        self.notes_from_plugin_edit(row, &batch.notes, edit);
+    }
+
+    /// Apply an automatic dump and the editor change that generated it as one undo step.
+    pub(crate) fn notes_from_plugin_edit(&mut self, row: usize, notes: &[os_hostlink::NoteOut], edit: crate::presets::WindowEdit) {
+        use crate::control::command::{Taken, Thing};
+
         let from_effect = crate::plugins::fx_of(row).is_some();
         let row = if from_effect { self.state.selected_channel } else { row };
         let s = &mut self.state;
@@ -72,11 +92,31 @@ impl crate::app::App {
             let beats = notes.iter().map(|n| n.end).fold(0.0, f64::max);
             (f64::from(start), if beats > 0.0 { f64::from(end - start) / beats } else { ppq })
         });
-        crate::piano::snapshot_as(&mut s.session, "Dump to piano roll");
+        let before = crate::presets::window_edit_side(&mut s.session, row, edit, true);
+        let pattern = s.session.pattern();
+        let combined = before.and_then(|before| {
+            crate::history::settle(&mut s.session);
+            crate::control::settle_in(&mut s.session);
+            let owner = crate::control::command::key_owner(&s.session, row).filter(|&id| id != 0)?;
+            Some((Taken::Plugin(owner, Box::new(before)), s.session.project.pattern(pattern).cloned()))
+        });
+        if combined.is_none() {
+            crate::piano::snapshot_as(&mut s.session, "Dump to piano roll");
+        }
         let p = crate::piano::pattern_mut(&mut s.session);
         p.notes.retain(|n| n.channel != ch || range.is_some_and(|(a, b)| !(a..b).contains(&n.position)));
         p.notes.extend(notes.iter().map(|n| dumped_note(n, ch, offset, scale)));
         crate::piano::finish_edit(s);
+        if let Some((plugin, before_pattern)) = combined {
+            crate::control::settle_in(&mut s.session);
+            let pattern = match before_pattern {
+                Some(before) => Taken::Pattern(Box::new(before)),
+                None => Taken::Gone(Thing::Pattern(s.session.project.pattern(pattern).unwrap().id.0)),
+            };
+            let undo = [pattern, plugin].into_iter().map(|value| Command::Put(Box::new(value))).collect();
+            crate::history::record(&mut s.session, "Slicer edit and auto dump", crate::history::Snap::Commands(undo));
+            crate::history::done_with(&mut s.session);
+        }
         s.session.dirty = true;
         s.message = Some(format!("Dumped {} notes to the piano roll", notes.len()));
         self.invalidate();
@@ -268,6 +308,92 @@ mod tests {
         for p in [first, dropped, bad] {
             let _ = std::fs::remove_file(p);
         }
+    }
+
+    #[cfg(all(plugin_windows, not(windows)))]
+    #[test]
+    fn a_slicer_timing_edit_and_its_auto_dump_are_one_undo() {
+        let source = loop_file("timing-undo");
+        let mut a = App::new(None);
+        a.state.session.project = crate::locked::Locked::new(crate::projects::test_project());
+        a.state.session.project.get_mut().ppq = 96;
+        a.state.session.project.get_mut().tempo = Some(120.0);
+        a.state.session.plugins.available = crate::plugins::builtin();
+        let row = crate::projects::add_plugin_channel(a.state.session.project.get_mut(), LEMON_SLICER);
+        a.sync_slicer();
+        let mut loop_state = State::parse(&state_for(&source)).unwrap();
+        loop_state.set_switch(lemon_slicer::state::T_AUTO_FIT, false);
+        let set_state = |a: &App, loop_state: &State| {
+            let blob = plugin_state(&a.state.session.settings, &loop_state.to_bytes());
+            assert!(a.state.session.plugins.set_state(row, &blob));
+        };
+        let notes = |a: &App| {
+            let channel = a.state.session.project.channels[row].index;
+            crate::piano::notes(&a.state.session).iter().filter(|n| n.channel == channel)
+                .map(|n| (n.key, n.position, n.length)).collect::<Vec<_>>()
+        };
+        set_state(&a, &loop_state);
+        a.notes_from_plugin(row, &lemon_slicer::dump::automatic(&loop_state, 44100));
+        let original_notes = notes(&a);
+        assert_eq!(original_notes, [(60, 0, 96), (61, 96, 96)]);
+        let area = 0x5eed_736c;
+        let peer = os_hostlink::Peer::register(area, vec![os_hostlink::PageIcon::Sample], (100, 100), || {});
+        a.state.editor_host.editors.entry(row).or_default().link = os_hostlink::Link::connect(area as isize);
+        a.state.editor_host.refresh_known(&a.state.session.plugins, a.state.session.history.changes());
+        let previous_raw = loop_state.to_bytes();
+        let onset = |a: &App| {
+            let session = &a.state.session;
+            let mut library = os_engine::SampleLibrary::new(None);
+            let mut engine = os_engine::Engine::with_instruments(
+                &session.project, &mut library, 48000, os_engine::PlayMode::Pattern(session.pattern()), &session.plugins.instruments(),
+            );
+            engine.render_all(480).chunks_exact(2).position(|sample| sample[0].abs() > 0.1).unwrap()
+        };
+        assert!((24000..24100).contains(&onset(&a)));
+
+        loop_state.set_f32(H_BEATS, 4.0);
+        loop_state.set_f32(H_BPM, 240.0);
+        set_state(&a, &loop_state);
+        let next = lemon_slicer::dump::automatic(&loop_state, 44100);
+        let token = os_hostlink::post_note_batch(os_hostlink::NoteBatch { notes: next.clone(), editor_edit: true });
+        a.notes_from_plugin_batch(row, os_hostlink::take_note_batch(token).unwrap());
+        assert_eq!(notes(&a), [(60, 0, 192), (61, 192, 192)]);
+        crate::history_ui::undo(&mut a.state);
+        a.host_commands();
+        assert_eq!(a.state.session.plugins.slicer_file_state(row), Some(previous_raw));
+        assert_eq!(notes(&a), original_notes, "undo restores the score together with the loop timing");
+        let undone = onset(&a);
+        crate::history_ui::redo(&mut a.state);
+        a.host_commands();
+        assert_eq!(a.state.session.plugins.slicer_file_state(row), Some(loop_state.to_bytes()));
+        assert_eq!(notes(&a), [(60, 0, 192), (61, 192, 192)]);
+        let redone = onset(&a);
+        let native = source.with_extension("lemon");
+        a.save_to(native.clone());
+        let mut reopened = App::new(None);
+        reopened.state.session.plugins.available = crate::plugins::builtin();
+        reopened.open(native.clone());
+        reopened.sync_slicer();
+        assert_eq!(reopened.state.session.plugins.slicer_file_state(row), Some(loop_state.to_bytes()));
+        assert_eq!(notes(&reopened), notes(&a));
+        let saved = onset(&reopened);
+        eprintln!("Slicer Auto Dump tone onset: undo {undone}, redo {redone}, reopen {saved}");
+        assert!((24000..24100).contains(&undone));
+        assert!((48000..48100).contains(&redone));
+        assert_eq!(saved, redone);
+
+        // Undo also removes a pattern created solely for the automatic dump.
+        let previous = a.state.session.plugins.state(row).unwrap();
+        a.state.session.set_pattern(7);
+        assert!(a.state.session.project.pattern(7).is_none());
+        a.notes_from_plugin_edit(row, &next, crate::presets::WindowEdit::From(previous));
+        assert!(a.state.session.project.pattern(7).is_some());
+        crate::history_ui::undo(&mut a.state);
+        a.host_commands();
+        assert!(a.state.session.project.pattern(7).is_none());
+        peer.unregister();
+        std::fs::remove_file(native).unwrap();
+        std::fs::remove_file(source).unwrap();
     }
 
     /// The dump replaces the channel's notes in the current pattern (the other channels' stay), in ticks, as one undo

@@ -242,6 +242,7 @@ pub fn paint(ui: &mut Ui, s: &State, r: Rect, f: &FrameInfo) {
     let gliding = s.motion.borrow().clips_gliding();
     let count = pl::clips(&s.session).len();
     for (i, c) in pl::clips(&s.session).iter().enumerate() {
+        let c = &pl::automation_preview(s, *c);
         let glide = if gliding { s.motion.borrow_mut().clip_glide(pl::glide_key(i, count)) } else { None };
         if let Some(at) = glide {
             clip_gliding(ui, s, &g, i, c, at);

@@ -177,7 +177,7 @@ pub enum Act {
     OpenDialog,
     SaveSlice(usize),
     /// Send these notes to the host for the channel's current pattern (host link `Notes`).
-    Notes(Vec<NoteOut>),
+    Notes { notes: Vec<NoteOut>, automatic: bool },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -561,7 +561,7 @@ impl Logic {
                 st.set_i32(H_METHOD, method);
                 self.commit(&st);
             }
-            Cmd::Dump(original) => return self.dump(original).map(Act::Notes).into_iter().collect(),
+            Cmd::Dump(original) => return self.dump(original).map(|notes| Act::Notes { notes, automatic: false }).into_iter().collect(),
             Cmd::AutoDump => {
                 let mut st = self.state();
                 st.set_switch(T_AUTO_DUMP, !st.switch(T_AUTO_DUMP));
@@ -630,7 +630,19 @@ impl Logic {
             return None;
         }
         let notes = dump::automatic(&self.state(), self.frames());
-        (!notes.is_empty()).then_some(Act::Notes(notes))
+        (!notes.is_empty()).then_some(Act::Notes { notes, automatic: true })
+    }
+
+    fn send_notes(&mut self, notes: Vec<NoteOut>, automatic: bool, send: impl Fn(os_hostlink::Cmd, isize) -> isize) {
+        // Consume the edit notification here when the host takes its automatically generated notes.
+        let editor_edit = automatic && self.take_edit();
+        let token = os_hostlink::post_note_batch(os_hostlink::NoteBatch { notes, editor_edit });
+        if token == 0 || send(os_hostlink::Cmd::Notes, token) == 0 {
+            os_hostlink::take_note_batch(token);
+            if editor_edit {
+                send(os_hostlink::Cmd::Edited, 0);
+            }
+        }
     }
 
     /// The value text a type-in box starts with.
@@ -1043,11 +1055,9 @@ mod win32 {
                         }
                         repaint = true;
                     }
-                    Act::Notes(notes) => {
-                        let token = os_hostlink::post_notes(notes);
-                        if os_hostlink::to_host(self.hwnd as isize, os_hostlink::Cmd::Notes, token) == 0 {
-                            os_hostlink::take_notes(token);
-                        }
+                    Act::Notes { notes, automatic } => {
+                        let hwnd = self.hwnd as isize;
+                        self.logic.send_notes(notes, automatic, |cmd, arg| os_hostlink::to_host(hwnd, cmd, arg));
                     }
                 }
             }
@@ -1313,11 +1323,8 @@ mod gui {
                         }
                         self.dirty = true;
                     }
-                    Act::Notes(notes) => {
-                        let token = os_hostlink::post_notes(notes);
-                        if self.link.to_host(Cmd::Notes, token) == 0 {
-                            os_hostlink::take_notes(token);
-                        }
+                    Act::Notes { notes, automatic } => {
+                        self.logic.send_notes(notes, automatic, |cmd, arg| self.link.to_host(cmd, arg));
                     }
                 }
             }
@@ -1412,6 +1419,48 @@ mod tests {
         assert!(l.params.values().to_end);
         assert_eq!(l.hint, "Play to end\ton");
         assert_eq!(l.pick(&MenuReq::Param("toend".into()), Cmd::Automate("toend".into()), 0.0, 0.0), vec![Act::Automate(4)]);
+    }
+
+    #[test]
+    fn built_in_slicing_uses_source_cues_when_playlist_orders_them_differently() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Playlist cues.wav");
+        let mut extra = crate::slicing::tests_support::cue_chunks(&[(0, "Kick"), (32, "Tone")]);
+        // The playlist plays 64 frames from Tone before Kick. The source offsets remain 0 and 32.
+        extra[0][16..20].copy_from_slice(&64u32.to_le_bytes());
+        extra[0][40..44].copy_from_slice(&0u32.to_le_bytes());
+        let mut playlist = b"plst".to_vec();
+        playlist.extend(28u32.to_le_bytes());
+        for value in [2u32, 2, 64, 0, 1, 32, 0] {
+            playlist.extend(value.to_le_bytes());
+        }
+        extra.push(playlist);
+        let mut wav = crate::slicing::tests_support::wav(128, &extra);
+        let data = wav.windows(4).position(|tag| tag == b"data").unwrap() + 8;
+        wav[data..data + 2].copy_from_slice(&8192i16.to_le_bytes());
+        wav[data + 72..data + 74].copy_from_slice(&16384i16.to_le_bytes());
+        std::fs::write(&path, &wav).unwrap();
+
+        let mut l = logic();
+        l.load(path.to_str().unwrap());
+        let cmd = l.menu(&MenuReq::Slicing).find("Use sample built-in slicing").unwrap();
+        l.pick(&MenuReq::Slicing, cmd, 10.0, 10.0);
+        let kit = l.shared.kit.lock().unwrap().clone().unwrap();
+        let render = |key| {
+            let mut engine = crate::dsp::Engine::new(44100.0);
+            let (mut left, mut right) = ([0.0; 16], [0.0; 16]);
+            let settings = crate::dsp::Block { decay_ms: 0.0, declick: false, ..Default::default() };
+            engine.note_on(Some(&kit), Some(0), key, 1.0, None);
+            engine.render(Some(&kit), &mut left, &mut right, &settings);
+            left.into_iter().enumerate().find(|(_, gain)| *gain != 0.0)
+        };
+        let played = [render(60), render(61)];
+        eprintln!("Editor built-in cue playback (first frame, amplitude): {played:?}");
+        assert_eq!(played, [Some((0, 0.25)), Some((4, 0.5))]);
+        let state = l.state();
+        assert_eq!((state.slices[0].start, state.slices[0].name().as_str()), (0, "Kick"));
+        assert_eq!((state.slices[1].start, state.slices[1].name().as_str()), (32, "Tone"));
+        assert_eq!(std::fs::read(path).unwrap(), wav);
     }
 
     #[test]
@@ -1535,12 +1584,12 @@ mod tests {
         l.hosted = true;
         assert_eq!(l.menu(&MenuReq::Dump).find("Normal"), Some(Cmd::Dump(dump::Mode::Normal)));
         let acts = l.pick(&MenuReq::Dump, Cmd::Dump(dump::Mode::Normal), 0.0, 0.0);
-        let Some(Act::Notes(n)) = acts.first() else { panic!("{acts:?}") };
+        let Some(Act::Notes { notes: n, automatic: false }) = acts.first() else { panic!("{acts:?}") };
         let got: Vec<(f64, f64, u8)> = n.iter().map(|n| (n.start, n.end, n.key)).collect();
         assert_eq!(got, [(0.0, 1.0, 60), (1.0, 2.0, 61), (2.0, 3.0, 62), (3.0, 4.0, 63)]);
         // Original length at the host's 60 BPM: the 2 s loop takes 2 beats.
         l.shared.tempo.store(60f64.to_bits(), Ordering::Relaxed);
-        let Some(Act::Notes(n)) = l.pick(&MenuReq::Dump, Cmd::Dump(dump::Mode::Original), 0.0, 0.0).first().cloned() else { panic!() };
+        let Some(Act::Notes { notes: n, automatic: false }) = l.pick(&MenuReq::Dump, Cmd::Dump(dump::Mode::Original), 0.0, 0.0).first().cloned() else { panic!() };
         assert_eq!(n.last().map(|n| n.end), Some(2.0));
         let _ = std::fs::remove_file(p);
     }
@@ -1551,10 +1600,27 @@ mod tests {
         let path = p.to_string_lossy();
         assert_eq!(l.load(&path), None, "a standalone host cannot accept Lemon's notes");
         l.hosted = true;
-        assert!(matches!(l.load(&path), Some(Act::Notes(notes)) if !notes.is_empty()));
-        let Some(Act::Notes(notes)) = l.typed(BEATS_ID, "6") else { panic!("adjusting beats should dump") };
+        assert!(matches!(l.load(&path), Some(Act::Notes { notes, automatic: true }) if !notes.is_empty()));
+        let Some(Act::Notes { notes, automatic: true }) = l.typed(BEATS_ID, "6") else { panic!("adjusting beats should dump") };
         assert_eq!(notes.last().unwrap().end, 6.0);
+        l.send_notes(notes, true, |cmd, token| {
+            assert_eq!(cmd, os_hostlink::Cmd::Notes);
+            let batch = os_hostlink::take_note_batch(token).unwrap();
+            assert!(batch.editor_edit);
+            assert_eq!(batch.notes.last().unwrap().end, 6.0);
+            1
+        });
+        assert!(!l.take_edit(), "the automatic dump carries the edit notification");
         assert_eq!(l.typed(BEATS_ID, "6"), None, "the same beat length leaves the notes alone");
+        let Some(Act::Notes { notes, automatic: true }) = l.typed(BEATS_ID, "7") else { panic!("adjusting beats should dump") };
+        let edited = std::cell::Cell::new(false);
+        l.send_notes(notes, true, |cmd, _| {
+            if cmd == os_hostlink::Cmd::Edited {
+                edited.set(true);
+            }
+            0
+        });
+        assert!(edited.get(), "a host that declines the dump still receives the edit");
 
         let cmd = l.menu(&MenuReq::Dump).find("Auto dump").unwrap();
         l.pick(&MenuReq::Dump, cmd, 0.0, 0.0);

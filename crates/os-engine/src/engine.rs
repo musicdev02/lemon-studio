@@ -72,6 +72,17 @@ fn click_bars(project: &Project, mode: PlayMode) -> Vec<(u64, u32, u16)> {
     project.marker_bars(markers).into_iter().map(|(start, bar, sig)| (u64::from(start), (bar / u32::from(beats(sig))).max(1), beats(sig))).collect()
 }
 
+/// Beat length in ticks and beats per bar at the playback start, using the metronome's time-signature regions.
+pub fn precount_meter(project: &Project, mode: PlayMode, tick: u64) -> (u32, u16) {
+    let (_, beat, beats) = click_bar_at(&click_bars(project, mode), tick);
+    (beat, beats)
+}
+
+fn click_bar_at(bars: &[(u64, u32, u16)], tick: u64) -> (u64, u32, u16) {
+    // The project's default region always starts at tick zero.
+    bars[bars.partition_point(|&(start, _, _)| start <= tick) - 1]
+}
+
 /// The spans of ticks a whole-song render of a song ending at `end` plays, in order (`Engine::follow_markers`; spec:
 /// audio/song-structure.md "Time markers"): from the Start marker (or 0), broken at skip markers.
 pub fn rendered_spans(markers: &[os_model::TimeMarker], end: u64) -> Vec<(u64, u64)> {
@@ -618,8 +629,12 @@ impl ChannelState {
     /// and its output gain's.
     fn levels(&self) -> crate::instrument::ChannelLevels {
         let (mod_x, mod_y) = self.adjust.mods();
-        let (v, p) = self.ramp.map_or((self.vol_v, self.pan), |r| (r.v1, r.p1));
+        let (v, p) = self.level_targets();
         crate::instrument::ChannelLevels { volume: self.vol_gain(v) as f32, pan: self.pan_of(p) as f32, mod_x, mod_y }
+    }
+
+    fn level_targets(&self) -> (f64, f64) {
+        self.ramp.map_or((self.vol_v, self.pan), |r| (r.v1, r.p1))
     }
 
     /// A value for one of the channel's filter knobs or level adjustments from an automation clip (`v` 0..1, spec:
@@ -1440,10 +1455,8 @@ pub struct Engine {
     params: param_auto::ParamAuto,
     /// The project's random generator (random layers; spec: audio/channel-misc.md "FL's random generator").
     rng: layers::Mt19937,
-    /// The metronome of a playback stream (`set_metronome`), and the beats from one accent to the next: the project
-    /// signature's numerator (spec: ui/metronome.md §4).
+    /// The metronome of a playback stream (`set_metronome`, spec: ui/metronome.md §4).
     metronome: Option<crate::metronome::Metronome>,
-    beats_per_accent: u16,
     /// Where the metronome counts from (spec: ui/metronome.md §4, audio/song-structure.md "Time signatures and a
     /// pattern's length"): `(start tick, beat ticks, beats per bar)` per time-signature region, the arrangement's
     /// markers in song mode and the pattern's in pattern mode, the project's bar from 0 until the first one.
@@ -2007,8 +2020,6 @@ impl Engine {
             extra_out: Vec::new(),
             inst_held: Vec::new(),
             metronome: None,
-            // Accent on every numerator-th beat (spec: ui/metronome.md §4): event 17, beats per bar.
-            beats_per_accent: project.bar().0,
             click_bars: click_bars(project, mode),
             tap_clicks: crate::metronome::TapClicks::new(rate),
             sinc_w: SINC_W,
@@ -2032,7 +2043,8 @@ impl Engine {
     /// position holds where it is, the metronome clicks every beat whether it is on or off, live notes and the effects
     /// sound. Needs `set_metronome` for the clicks.
     pub fn set_count_in(&mut self, bars: u32) {
-        let bar = u64::from(self.beat_ticks()) * u64::from(self.beats_per_accent.max(1));
+        let (_, beat, beats) = click_bar_at(&self.click_bars, self.tick);
+        let bar = u64::from(beat) * u64::from(beats);
         self.count_in = bar * u64::from(bars);
         self.count_in_len = self.count_in;
         self.tail_done = false;
@@ -2065,10 +2077,6 @@ impl Engine {
     fn click_track(&self) -> usize {
         let t = self.metronome.as_ref().map_or(0, |m| usize::from(m.switch().track()));
         if t + 1 < self.bus.len() { t } else { 0 }
-    }
-
-    fn beat_ticks(&self) -> u32 {
-        (u32::from(self.ppq) * u32::from(self.steps) / 4).max(1)
     }
 
     /// A click from the next tick, for a tap on the Tempo tapper (spec: ui/tempo-tapper.md §8): the metronome's Tick,
@@ -2969,12 +2977,12 @@ impl Engine {
                 }
             }
         }
-        // The mixer matrix's points and clips share the same cached value. When a point changes it, the active
-        // clip can hand its value on again during that tick, through the last tick before the clip's end.
+        // Pattern events and clips for these targets share the same cached value. When an event changes it,
+        // the active clip can hand on its value again on that tick, through the last tick before the clip ends.
         let point_boundary = |(target, i): (Target, usize)| {
             let clip = &self.autos[i];
             match target {
-                Target::MixerVolume(_) | Target::MixerPan(_) | Target::MixerSeparation(_) => clip.end,
+                Target::MainVolume | Target::MixerVolume(_) | Target::MixerPan(_) | Target::MixerSeparation(_) => clip.end,
                 _ if self.is_surface_target(target) => clip.end,
                 _ => clip.start, // Keep the overlap behavior of other targets.
             }
@@ -3978,7 +3986,7 @@ impl Engine {
         // The metronome's click enters its mixer track (spec: ui/metronome.md §4): live playback only, and no new
         // click once a song is over.
         // Counted from the start of the time-signature region the tick is in, so the accent is on its bar lines.
-        let (from, beat, beats) = self.click_bars.iter().rev().find(|r| r.0 <= tick).copied().unwrap_or((0, self.beat_ticks(), self.beats_per_accent));
+        let (from, beat, beats) = click_bar_at(&self.click_bars, tick);
         let click = self.click_track();
         if let Some(m) = self.metronome.as_mut().filter(|_| !self.exporting && !self.live_only) {
             let start = self.looping || tick < self.end_tick;
@@ -4100,10 +4108,10 @@ impl Engine {
         let (channels, w) = (&self.channels, self.sinc_w);
         let bus = &mut self.bus;
         self.voices.retain_mut(|v| render_voice(v, channels, bus, 0, 0, len, w));
-        let beat = self.beat_ticks();
+        let (_, beat, beats) = click_bar_at(&self.click_bars, self.tick);
         let click = self.click_track();
         if let Some(m) = self.metronome.as_mut() {
-            m.count_in(done, beat, self.beats_per_accent, &mut self.bus[click][..len * 2]);
+            m.count_in(done, beat, beats, &mut self.bus[click][..len * 2]);
         }
         self.pad_voices(len);
         self.render_instruments(len, &song);
@@ -5409,6 +5417,8 @@ fn instrument_job(cx: &InstCx, lane: InstLane, sc: &mut multicore::MixScratch) {
         }
     }
     inst.transport(cx.song);
+    let (volume, pan) = ch.level_targets();
+    inst.midi_control_levels(if ch.enabled { volume } else { 0.0 }, ch.pan_of(pan));
     // Controller messages before this tick's notes.
     for &(_, bytes) in cx.midi.iter().filter(|m| m.0 == c) {
         inst.midi(0, bytes);
@@ -6302,7 +6312,7 @@ fn pattern_plays(project: &Project, clips: &[os_model::Clip]) -> Vec<PatternPlay
 
 /// Control points as (tick, target word, value): a pattern's own, or those of every pattern clip of the playlist
 /// (spec: audio/pattern-controls.md, audio/song-structure.md "Control points").
-fn schedule_controls(project: &Project, mode: PlayMode) -> Vec<(u64, u32, i32)> {
+pub fn schedule_controls(project: &Project, mode: PlayMode) -> Vec<(u64, u32, i32)> {
     let points = |n: u16| project.patterns.iter().find(|p| p.number == n).map(|p| p.controls.as_slice()).unwrap_or(&[]);
     let place = |out: &mut Vec<_>, n: u16| {
         for c in points(n) {
@@ -12175,6 +12185,45 @@ mod tests {
         p.arrangements = vec![os_model::Arrangement { markers: vec![sig(0, 3, 4)], ..Default::default() }];
         let (_, accented) = pattern_clicks(&p, rate);
         assert_eq!(&accented[..5], [true, false, false, false, true]);
+    }
+
+    #[test]
+    fn a_count_in_uses_the_meter_where_recording_starts() {
+        use os_model::{Clip, ClipSource, TimeMarker};
+
+        const RATE: u32 = 48_000;
+        const START: u32 = 384;
+        let mut p = io_project(0, os_model::MONITOR_OFF, true);
+        p.bar = Some((4, 4));
+        p.tempo = Some(120.0);
+        p.mixer[1].rec_source = os_model::REC_EXTERNAL;
+        p.arrangements = vec![os_model::Arrangement {
+            clips: vec![Clip::new(START, 384, 0, ClipSource::Pattern(1))],
+            markers: vec![TimeMarker { kind: TimeMarker::SIGNATURE, numerator: 3, denominator: 8, ..TimeMarker::new(START, "3/8") }],
+            ..Default::default()
+        }];
+        let mut e = Engine::new(&p, &mut SampleLibrary::new(None), RATE, PlayMode::Song);
+        e.seek_tick(u64::from(START));
+        let sw = metronome_on();
+        sw.set_on(false);
+        e.set_metronome(sw);
+        e.set_device(1, Some(Box::new(Held(vec![0.6, 0.2]))));
+        let takes = Arc::new(Takes::default());
+        e.set_record_tap(Some(takes.clone()));
+        e.set_count_in(1);
+
+        let mut count = vec![0.0; 2 * (3 * RATE / 4) as usize];
+        e.process(&mut count);
+        let onsets = click_onsets(&count, RATE);
+        assert_eq!(onsets.len(), 3, "one bar of eighth-note clicks, got {onsets:?}");
+        for ((heard, _), expected) in onsets.iter().zip([0, 12_000, 24_000]) {
+            assert!(heard.abs_diff(expected) <= 3);
+        }
+        assert!(onsets[0].1 > onsets[1].1 * 1.3);
+        assert!(takes.0.lock().unwrap().is_empty());
+        assert_eq!(e.counting_in(), 0);
+        e.process(&mut [0.0; 500]);
+        assert_eq!(takes.0.lock().unwrap()[0].1[..2], [0.6, 0.2], "capture starts on the first frame after the third beat");
     }
 
     // spec: ui/recording.md §3

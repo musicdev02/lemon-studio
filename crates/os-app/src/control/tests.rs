@@ -1,4 +1,5 @@
 // Copyright (C) 2026 thacer13
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -1183,6 +1184,20 @@ fn edits_in_a_plugin_s_window_are_undo_steps() {
     assert_eq!(value(&mut a), [0.5, 0.5], "both back to before the run");
     crate::history_ui::redo(&mut a.state);
     assert_eq!(value(&mut a), [0.15, 0.4]);
+
+    let mut revision = a.state.session.plugin_edit_revision;
+    let history = a.state.session.history.changes();
+    let undo_knobs = crate::prefs::check(&crate::prefs::UNDO_KNOB_TWEAKS);
+    crate::prefs::set_check(&crate::prefs::UNDO_KNOB_TWEAKS, false);
+    for level in [0.25, 0.35] {
+        drag(&mut a, vec![Begin(7), Value(7, level), End(7)]);
+        assert!(a.state.session.plugin_edited);
+        assert_ne!(a.state.session.plugin_edit_revision, revision);
+        assert_eq!(a.state.session.history.changes(), history);
+        assert_eq!(value(&mut a)[0], level);
+        revision = a.state.session.plugin_edit_revision;
+    }
+    crate::prefs::set_check(&crate::prefs::UNDO_KNOB_TWEAKS, undo_knobs);
 }
 
 fn knob_state(v: [f64; 2]) -> Vec<u8> {

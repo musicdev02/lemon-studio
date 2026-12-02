@@ -145,6 +145,8 @@ pub const PROJECT_MIDI_LINKS: u8 = 214;
 pub const PROJECT_EXPRESSIVE_MIDI_LINKS: u8 = 215;
 /// Native Tempo ranges for automation sources, keyed by the same channel number as their links.
 pub const AUTOMATION_TEMPO_RANGES: u8 = 216;
+/// Native active programs of hosted VST2 parameter-only plug-ins.
+pub const VST2_PROGRAMS: u8 = 217;
 /// Native pitch ranges for the channel pitch control, in semitones.
 pub const CHANNEL_PITCH_RANGES: u8 = 218;
 

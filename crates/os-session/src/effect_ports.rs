@@ -750,14 +750,15 @@ mod output_tests {
         for key in [0, fx_key(1, 0)] {
             plugins.hosted.insert(key, Hosted::new(Arc::new(Mutex::new(AuxEffect(current.clone(), None)))));
         }
-        assert_eq!(store_hosted_for_save(&mut project, &plugins).as_deref(), Some("Aux Effect"));
+        let mut programs = crate::vst2_programs::Programs::default();
+        assert_eq!(store_hosted_for_save(&mut project, &plugins, &mut programs).as_deref(), Some("Aux Effect"));
         assert_eq!(project.channels[0].plugin_state.as_deref(), Some(previous.as_slice()));
         assert_eq!(project.mixer[1].slots[0].as_ref().unwrap().state, previous);
 
         for key in [0, fx_key(1, 0)] {
             plugins.hosted.insert(key, Hosted::new(Arc::new(Mutex::new(AuxEffect(current.clone(), Some(Vec::new()))))));
         }
-        assert_eq!(store_hosted_for_save(&mut project, &plugins), None);
+        assert_eq!(store_hosted_for_save(&mut project, &plugins, &mut programs), None);
         for raw in [project.channels[0].plugin_state.as_deref().unwrap(), &project.mixer[1].slots[0].as_ref().unwrap().state] {
             let file = wrapper::decode(raw).unwrap();
             assert_eq!(file.format, "clap");

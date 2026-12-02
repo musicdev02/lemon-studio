@@ -87,6 +87,7 @@ pub mod project_plugins;
 pub mod projects;
 pub mod record;
 mod recording_files;
+mod vst2_programs;
 pub mod remote;
 pub mod replace_file;
 #[cfg(target_os = "linux")]

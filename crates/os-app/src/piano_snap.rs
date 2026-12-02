@@ -112,8 +112,8 @@ impl<'a> Grid<'a> {
         }
     }
 
-    /// Step Input keeps an off-grid start and stops at a meter boundary before advancing in its new meter.
-    pub(crate) fn step_input(self, tick: u32, back: bool) -> u32 {
+    /// A grid step preserves an off-grid offset until reaching a meter boundary.
+    pub(crate) fn step_distance(self, tick: u32, back: bool) -> u32 {
         let (start, end, _) = self.region(tick);
         let size = self.advance(tick, back).unsigned_abs() as u32;
         if !back {

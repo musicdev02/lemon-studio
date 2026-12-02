@@ -64,7 +64,7 @@ pub struct OpenBaseline {
     pub project: os_model::Project,
     pub tempo: f64,
     pub form: Vec<u8>,
-    pub plugin_edited: bool,
+    pub plugin_edit_revision: u64,
     pub history: u64,
 }
 

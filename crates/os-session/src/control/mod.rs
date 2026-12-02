@@ -567,7 +567,7 @@ pub fn record_edit(s: &mut crate::session::Session, name: &'static str, before: 
 /// of the plugin's values just before them, as a knob's wheel notches do; a parameter not in that step yet joins it
 /// with its value before. The step comes from no press of the app's, so no release looks at it.
 pub fn param_edit(s: &mut crate::session::Session, owner: u32, before: &[(u32, f64)], run: bool) {
-    s.plugin_edited = true;
+    s.mark_plugin_edited();
     if !s.settings.check(&crate::prefs::UNDO_KNOB_TWEAKS) {
         return;
     }

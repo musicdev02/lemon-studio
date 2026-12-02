@@ -995,6 +995,10 @@ impl Plugin {
     /// The instance's state ([`state`]): the plugin's chunk, or its parameter values (the program is not kept: FL
     /// Studio's layout for it is not known).
     pub fn save_state(&self) -> Option<Vec<u8>> {
+        self.snapshot(false)
+    }
+
+    fn snapshot(&self, keep_program: bool) -> Option<Vec<u8>> {
         let saved = if self.inst.flags() & flags::CHUNKS != 0 {
             let mut p: *mut c_void = std::ptr::null_mut();
             let size = self.inst.dispatch(op::GET_CHUNK, 0, 0, (&mut p as *mut *mut c_void).cast(), 0.0);
@@ -1004,9 +1008,14 @@ impl Plugin {
             // SAFETY: the plugin's chunk holds `size` bytes until its next call.
             Saved::Chunk(unsafe { std::slice::from_raw_parts(p as *const u8, size as usize) }.to_vec())
         } else {
-            Saved::Params { program: None, values: (0..self.inst.num_params()).map(|i| self.inst.get(i)).collect() }
+            let programs = self.inst.num_programs();
+            let program = (keep_program && programs > 1)
+                .then(|| self.inst.dispatch(op::GET_PROGRAM, 0, 0, std::ptr::null_mut(), 0.0))
+                .and_then(|program| i32::try_from(program).ok())
+                .filter(|program| (0..programs).contains(program));
+            Saved::Params { program, values: (0..self.inst.num_params()).map(|i| self.inst.get(i)).collect() }
         };
-        Some(saved.to_bytes())
+        Some(saved.to_lemon_bytes())
     }
 
     /// Restores an imported FPCh program or a saved project state ([`state`]).
@@ -1022,7 +1031,7 @@ impl Plugin {
             }
             Some(Saved::Params { program, values }) => {
                 if let Some(program) = program.filter(|p| (0..self.inst.num_programs()).contains(p)) {
-                    self.inst.dispatch(op::SET_PROGRAM, 0, program as isize, std::ptr::null_mut(), 0.0);
+                    host::host_edit(|| self.inst.dispatch(op::SET_PROGRAM, 0, program as isize, std::ptr::null_mut(), 0.0));
                 }
                 for (i, v) in (0..self.inst.num_params()).zip(values) {
                     self.inst.set(i, v);
@@ -1097,6 +1106,10 @@ impl os_host::Plugin for Plugin {
 
     fn save_state(&self) -> Option<Vec<u8>> {
         Plugin::save_state(self)
+    }
+
+    fn save_state_now(&mut self) -> Option<Vec<u8>> {
+        self.snapshot(true)
     }
 
     fn load_state(&mut self, data: &[u8]) -> bool {

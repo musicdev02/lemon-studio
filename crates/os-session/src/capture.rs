@@ -433,7 +433,21 @@ where
 
 /// The take's file name: "<project>_<YYYY-MM-DD HH-MM-SS>_REC.wav" (spec §2 The take).
 pub fn file_name(project: &str, now: chrono::NaiveDateTime) -> String {
-    format!("{project}_{}_REC.wav", now.format("%Y-%m-%d %H-%M-%S"))
+    recording_name(project, now, "REC")
+}
+
+/// Keep the timestamp and room for a recognizable label when both names are long.
+pub(crate) fn recording_name(project: &str, now: chrono::NaiveDateTime, label: &str) -> String {
+    use crate::pattern_render::{FILE_NAME_BYTES, filename_prefix};
+    let time = now.format("%Y-%m-%d %H-%M-%S").to_string();
+    let budget = FILE_NAME_BYTES.saturating_sub(time.len() + 2 + ".wav".len());
+    let project = if project.len().saturating_add(label.len()) > budget {
+        filename_prefix(project, budget - label.len().min(budget / 2))
+    } else {
+        project
+    };
+    let label = filename_prefix(label, budget - project.len());
+    format!("{project}_{time}_{label}.wav")
 }
 
 /// The recording state at an arranger tick. A Start marker also identifies its section across loop passes.
@@ -560,7 +574,9 @@ impl Recorder {
         if let Some(d) = file.parent() {
             std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
         }
-        let (part, raw) = create_unique(&file.with_extension("wav.part")).map_err(|e| format!("{}: {e}", file.display()))?;
+        let part = file.with_extension("part");
+        let (part, raw) = create_unique(|collision| suffixed(&part, &format!("{collision}.wav")))
+            .map_err(|e| format!("{}: {e}", file.display()))?;
         let stop = Arc::new(AtomicBool::new(false));
         let head = Arc::new(AtomicI64::new(0));
         let rate = Arc::new(AtomicU32::new(rate));
@@ -675,9 +691,10 @@ impl Drop for Recorder {
 }
 
 /// Acquire the file atomically, including when two tracks or successive recordings use the same base name.
-fn create_unique(path: &Path) -> io::Result<(PathBuf, File)> {
+fn create_unique(candidate: impl Fn(&str) -> PathBuf) -> io::Result<(PathBuf, File)> {
     for n in 1.. {
-        let candidate = if n == 1 { path.to_path_buf() } else { suffixed(path, &format!(" ({n})")) };
+        let collision = if n == 1 { String::new() } else { format!(" ({n})") };
+        let candidate = candidate(&collision);
         match File::options().write(true).create_new(true).open(&candidate) {
             Ok(file) => return Ok((candidate, file)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -688,9 +705,16 @@ fn create_unique(path: &Path) -> io::Result<(PathBuf, File)> {
 }
 
 pub(crate) fn suffixed(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = path.file_stem().unwrap_or_default().to_os_string();
+    use crate::pattern_render::{FILE_NAME_BYTES, filename_prefix};
+    let stem = path.file_stem().unwrap_or_default();
+    let extension = path.extension();
+    let reserved = suffix.len() + extension.map_or(0, |ext| ext.len() + 1);
+    let mut name = stem.to_str().map_or_else(
+        || stem.to_os_string(),
+        |text| filename_prefix(text, FILE_NAME_BYTES.saturating_sub(reserved)).into(),
+    );
     name.push(suffix);
-    if let Some(extension) = path.extension() {
+    if let Some(extension) = extension {
         name.push(".");
         name.push(extension);
     }
@@ -758,8 +782,8 @@ fn finish_takes(
             continue;
         }
         let number = takes.len() + 1;
-        let wav = if number == 1 { name.to_path_buf() } else { suffixed(name, &format!(" - Take {number}")) };
-        let (path, out) = create_unique(&wav)?;
+        let take = if number == 1 { String::new() } else { format!(" - Take {number}") };
+        let (path, out) = create_unique(|collision| suffixed(name, &format!("{take}{collision}")))?;
         let clock = start.tick.zip(timeline_ticks).and_then(|(tick, len)| TakeTiming::of(rate, timing.ppq, start.frame, tick, len, n, timing.points));
         if let Err(e) = write_take(&mut raw, BufWriter::new(out), rate, from, to.max(from), clock.as_ref()) {
             let _ = std::fs::remove_file(&path);
@@ -851,6 +875,43 @@ mod tests {
         assert_eq!(Input::parse(&v[3].key()), Some(v[3].clone()));
         let t = chrono::NaiveDate::from_ymd_opt(2026, 10, 19).unwrap().and_hms_opt(21, 48, 43).unwrap();
         assert_eq!(file_name("untitled", t), "untitled_2026-10-19 21-48-43_REC.wav");
+    }
+
+    #[test]
+    fn long_quick_record_names_keep_colliding_takes_separate() {
+        let dir = tempfile_for_recording("long_quick_record");
+        let time = chrono::NaiveDate::from_ymd_opt(2026, 10, 19).unwrap().and_hms_opt(21, 48, 43).unwrap();
+        let name = file_name(&"夜".repeat(81), time);
+        assert!(name.ends_with("_2026-10-19 21-48-43_REC.wav"));
+        let start = |pcm| Recorder::start_from(dir.join(&name), 48_000, 96, move |out, cuts, _, _, last| {
+            if !last {
+                return None;
+            }
+            out.resize(512, pcm);
+            cuts.extend([
+                TakeStart { tick: Some(0), ..TakeStart::default() },
+                TakeStart { frame: 128, tick: Some(0), previous_end: Some(1), ..TakeStart::default() },
+            ]);
+            Some(1)
+        }).unwrap();
+        let first = start(0.2);
+        let second = start(0.6);
+        let finish = |writer: Recorder| {
+            writer.finish();
+            writer.join_takes().unwrap()
+        };
+        let a = finish(first);
+        let b = finish(second);
+        assert_eq!((a.len(), b.len()), (2, 2));
+        assert!(a[1].path.file_stem().unwrap().to_str().unwrap().ends_with(" - Take 2"));
+        assert!(b[1].path.file_stem().unwrap().to_str().unwrap().ends_with(" - Take 2 (2)"));
+        for (take, value) in a.iter().map(|t| (t, 0.2)).chain(b.iter().map(|t| (t, 0.6))) {
+            let samples = os_engine::sample::load(&take.path).unwrap();
+            assert_eq!(samples.frames(), 128);
+            assert!(samples.left.iter().all(|&sample| sample == value));
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 4, "only finished WAV files remain");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The WAV leaves out the frames before the head, or starts with silence for a negative one.

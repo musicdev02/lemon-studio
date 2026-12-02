@@ -191,14 +191,6 @@ impl App {
     pub fn play_counted_if_armed(&mut self) {
         let bars = if self.state.session.rec.armed && Opt::Precount.on(&self.state.session.settings) { precount_bars(&self.state.session.settings) } else { 0 };
         self.start_playback_counted(bars);
-        if bars > 0 && self.state.session.transport.playing() {
-            let p = &self.state.session.project;
-            let tempo = p.tick_tempo(self.state.tempo().max(1.0));
-            let beat = f64::from(p.beat_ticks()) / f64::from(p.ppq.max(1)) * 60.0 / tempo;
-            let beats = bars * u32::from(p.bar().0.max(1));
-            self.state.session.rec.count = Some(CountIn { from: std::time::Instant::now(), beat, beats });
-            self.state.session.rec.shown = beats;
-        }
     }
 
     /// Stop ends a wait or a count-in.
@@ -1379,6 +1371,32 @@ mod tests {
         assert!(!app.state.session.rec.recording(), "not during the count-in");
         app.act(Action::Stop);
         assert!(app.state.session.rec.count.is_none(), "Stop ends it");
+    }
+
+    #[test]
+    fn precount_shows_the_meter_at_the_selected_recording_start() {
+        use os_model::{Clip, ClipSource, TimeMarker};
+
+        let mut app = app();
+        app.act(Action::PatSong(true));
+        let session = &mut app.state.session;
+        session.project.get_mut().bar = Some((4, 4));
+        session.project.get_mut().tempo = Some(120.0);
+        let start = 384;
+        let arrangement = crate::playlist::arr_mut(session);
+        arrangement.clips.push(Clip::new(start, 384, 0, ClipSource::Pattern(1)));
+        arrangement.markers.push(TimeMarker { kind: TimeMarker::SIGNATURE, numerator: 3, denominator: 8, ..TimeMarker::new(start, "3/8") });
+        app.state.playlist.range = Some((start, start + 144));
+        set_precount_bars(&app.state.session.settings, 1);
+        if !Opt::Precount.on(&app.state.session.settings) {
+            Opt::Precount.toggle(&app.state.session.settings);
+        }
+        app.toggle_record();
+        app.act(Action::Play);
+        let count = app.state.session.rec.count.unwrap();
+        assert_eq!(count.beats, 3);
+        assert!((count.beat - 0.25).abs() < 1e-9);
+        app.act(Action::Stop);
     }
 
     /// Loop record: the flag the engines read is set while armed with Loop record off; each pass of a loop is a take

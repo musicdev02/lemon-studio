@@ -260,6 +260,30 @@ struct Raw {
     track: usize,
 }
 
+struct MidiPitchRange {
+    rpn: [u8; 2],
+    cents: i32,
+}
+
+impl Default for MidiPitchRange {
+    fn default() -> Self {
+        Self { rpn: [127, 127], cents: 200 }
+    }
+}
+
+impl MidiPitchRange {
+    fn control(&mut self, number: u8, value: u8) {
+        match number {
+            101 => self.rpn[0] = value,
+            100 => self.rpn[1] = value,
+            98 | 99 => self.rpn = [127, 127],
+            6 if self.rpn == [0, 0] => self.cents = i32::from(value) * 100 + self.cents % 100,
+            38 if self.rpn == [0, 0] => self.cents = self.cents / 100 * 100 + i32::from(value.min(99)),
+            _ => {}
+        }
+    }
+}
+
 /// File `f` as notes, control points and markers at `ppq` ticks per quarter note, as `o` chooses (spec §3 to §6,
 /// §10.4).
 pub fn convert(f: &Smf, o: &Options, ppq: u16) -> Imported {
@@ -310,12 +334,18 @@ pub fn convert(f: &Smf, o: &Options, ppq: u16) -> Imported {
     }
     // Channel volume, pan and pitch from controllers 7 and 10 and the pitch bend, for the channels made (§3).
     for (ti, t) in f.tracks.iter().enumerate().filter(|(i, _)| chosen(*i)) {
+        let mut ranges: [MidiPitchRange; 16] = std::array::from_fn(|_| MidiPitchRange::default());
         for e in &t.events {
             let Some(ch) = e.kind.channel().filter(|&c| on(c)) else { continue };
+            let range = &mut ranges[usize::from(ch & 15)];
             let (param, value) = match e.kind {
                 Ev::Controller { number: 7, value, .. } => (ControlPoint::VOLUME, i32::from(value) * 100),
                 Ev::Controller { number: 10, value, .. } => (ControlPoint::PAN, i32::from(value) * 100),
-                Ev::PitchBend { value, .. } => (ControlPoint::PITCH, i32::from(value) * 200 / 8192),
+                Ev::Controller { number, value, .. } => {
+                    range.control(number, value);
+                    continue;
+                }
+                Ev::PitchBend { value, .. } => (ControlPoint::PITCH, i32::from(value) * range.cents / 8192),
                 _ => continue,
             };
             if let Some(p) = parts.get_mut(&part_of(ti, ch)) {
@@ -438,6 +468,51 @@ fn midi_out_initialization(out: &MidiOut) -> impl Iterator<Item = Event> {
     })
 }
 
+/// Channels that will receive these notes, in the MIDI file's representation.
+fn sounding_channels(events: &[Event]) -> u16 {
+    events.iter().fold(0, |used, e| match e.kind {
+        Ev::NoteOn { channel, .. } => used | 1 << channel,
+        _ => used,
+    })
+}
+
+/// Write the pattern's channel controls on every MIDI channel playing the track.
+fn control_events(points: &[ControlPoint], channels: u16, out: Option<&MidiOut>) -> Vec<Event> {
+    let mut events = Vec::new();
+    let largest_pitch = points.iter().filter(|p| p.param() == ControlPoint::PITCH)
+        .map(|p| p.value.unsigned_abs()).max().unwrap_or(0);
+    let range = out.map_or(largest_pitch.saturating_add(1).div_ceil(100).clamp(2, 127) as u8, |m| m.bend_range.clamp(1, 127));
+    let scale = i64::from(range) * 100;
+    for channel in (0..16).filter(|&channel| channels & (1 << channel) != 0) {
+        let needs_range = out.is_none_or(|m| {
+            m.settings.unticked & lemon_midi_out::RESET_RANGE == 0 && channel != m.settings.note_channel(None)
+        });
+        if largest_pitch > 0 && range != 2 && needs_range {
+            for (number, value) in [(101, 0), (100, 0), (6, range), (101, 127), (100, 127)] {
+                events.push(Event { tick: 0, kind: Ev::Controller { channel, number, value } });
+            }
+        }
+        for p in points {
+            let kind = match p.param() {
+                param @ (ControlPoint::VOLUME | ControlPoint::PAN) => {
+                    let number = if param == ControlPoint::VOLUME { 7 } else { 10 };
+                    let value = ((p.value.clamp(0, 12800) + 50) / 100).min(127) as u8;
+                    Ev::Controller { channel, number, value }
+                }
+                ControlPoint::PITCH => {
+                    let cents = i64::from(p.value);
+                    let magnitude = (cents.abs() * 8192 + scale - 1) / scale;
+                    let value = (magnitude * cents.signum()).clamp(-8192, 8191) as i16;
+                    Ev::PitchBend { channel, value }
+                }
+                _ => continue,
+            };
+            events.push(Event { tick: p.position, kind });
+        }
+    }
+    events
+}
+
 /// A note's end tick: its length, one step for a step.
 fn end_of(n: &Note, ppq: u16) -> u32 {
     n.position + if n.length == 0 { (u32::from(ppq) / 4).max(1) } else { n.length }
@@ -469,7 +544,10 @@ pub fn pattern_file(p: &Project, n: u16, ch: u16, tempo: f64) -> Smf {
     let out = channel.filter(|c| lemon_midi_out::is_midi_out(c)).map(|c| MidiOut::of(c).settings);
     let midi = notes.iter().find(|x| !x.muted()).map_or(0, |x| midi_channel(x, out));
     let mut events = vec![Event { tick: 0, kind: Ev::TrackName(format!("{name} {}", midi + 1)) }];
-    events.extend(note_events(notes.iter().map(|x| (x.position, end_of(x, p.ppq), *x)), out));
+    let notes = note_events(notes.iter().map(|x| (x.position, end_of(x, p.ppq), *x)), out);
+    let points: Vec<_> = pat.into_iter().flat_map(|p| p.controls.iter()).filter(|p| p.channel() == ch).copied().collect();
+    events.extend(control_events(&points, sounding_channels(&notes), None));
+    events.extend(notes);
     Smf { format: 1, ppq: p.ppq, tracks: vec![Track { events: conductor }, Track { events }] }
 }
 
@@ -496,18 +574,14 @@ pub fn clipboard_file(notes: &[Note], ppq: u16, tempo: f64) -> Smf {
 /// control points, time signatures, markers), then a track per channel with notes. `song`: the current arrangement's
 /// pattern clips, each cut at its end; else pattern `n`.
 pub fn project_file(p: &Project, song: bool, n: u16, tempo: f64) -> Smf {
-    // Notes and tempo points as placed in the song: (start, end, note) per channel index.
+    // Notes as placed in the song: (start, end, note) per channel index.
     let mut by_ch: BTreeMap<u16, Vec<(u32, u32, Note)>> = BTreeMap::new();
-    let mut tempos: Vec<(u32, i32)> = Vec::new();
     let mut conductor: Vec<Event> = start_signature(p).into_iter().collect();
     let mut place = |pat: &os_model::Pattern, at: u32, from: u32, to: Option<u32>| {
         let inside = |t: u32| t >= from && to.is_none_or(|e| t < e);
         for x in pat.notes.iter().filter(|x| inside(x.position)) {
             let end = end_of(x, p.ppq).min(to.unwrap_or(u32::MAX));
             by_ch.entry(x.channel).or_default().push((at + x.position - from, at + end - from, *x));
-        }
-        for c in pat.controls.iter().filter(|c| c.channel() == TEMPO_CHANNEL && c.param() == TEMPO_PARAM && inside(c.position)) {
-            tempos.push((at + c.position - from, c.value));
         }
     };
     if song {
@@ -535,6 +609,18 @@ pub fn project_file(p: &Project, song: bool, n: u16, tempo: f64) -> Smf {
             });
         }
     }
+    let mode = if song { os_engine::PlayMode::Song } else { os_engine::PlayMode::Pattern(n) };
+    let mut tempos = Vec::new();
+    let mut controls: BTreeMap<u16, Vec<ControlPoint>> = BTreeMap::new();
+    for (tick, kind, value) in os_engine::engine::schedule_controls(p, mode) {
+        let Ok(position) = u32::try_from(tick) else { continue };
+        let point = ControlPoint { position, kind, value, id: os_model::Id::NONE };
+        if (point.channel(), point.param()) == (TEMPO_CHANNEL, TEMPO_PARAM) {
+            tempos.push((position, point.value));
+        } else if matches!(point.param(), ControlPoint::VOLUME | ControlPoint::PAN | ControlPoint::PITCH) {
+            controls.entry(point.channel()).or_default().push(point);
+        }
+    }
     tempos.sort_by_key(|t| t.0);
     // The project's tempo opens the song, unless a tempo point does.
     if tempos.first().is_none_or(|t| t.0 > 0) {
@@ -550,7 +636,11 @@ pub fn project_file(p: &Project, song: bool, n: u16, tempo: f64) -> Smf {
         if let Some(out) = &out {
             events.extend(midi_out_initialization(out));
         }
-        events.extend(note_events(notes.iter().map(|(s, e, x)| (*s, *e, x)), out.map(|out| out.settings)));
+        let notes = note_events(notes.iter().map(|(s, e, x)| (*s, *e, x)), out.map(|out| out.settings));
+        if let Some(points) = controls.get(&c.index) {
+            events.extend(control_events(points, sounding_channels(&notes), out.as_ref()));
+        }
+        events.extend(notes);
         tracks.push(Track { events });
     }
     Smf { format: 1, ppq: p.ppq, tracks }
@@ -1398,6 +1488,82 @@ mod tests {
         expected.extend_from_slice(&fixed);
         assert_eq!(pattern.tracks[1].events, expected);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn native_midi_export_retains_pattern_controls_inside_the_song_clip() {
+        use os_model::{Clip, ClipSource};
+
+        let dir = std::env::temp_dir().join(format!("os_midi_control_export_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let native = dir.join("Expression.lemon");
+        let mut app = test_app();
+        let p = app.state.session.project.get_mut();
+        p.patterns[0].notes = vec![Note { length: 48, key: 60, group: 9, velocity: 100, ..Note::step(0, 12) }];
+        p.patterns[0].controls = vec![
+            ControlPoint::new(0, 0, ControlPoint::PAN, 6600),
+            ControlPoint::new(12, 0, ControlPoint::VOLUME, 3200),
+            ControlPoint::new(24, 0, ControlPoint::PAN, 9600),
+            ControlPoint::new(36, 0, ControlPoint::PITCH, 675),
+            ControlPoint::new(48, 0, ControlPoint::PITCH, -625),
+            ControlPoint::new(72, 0, ControlPoint::PITCH, 900),
+        ];
+        let mut clip = Clip::new(108, 48, 0, ClipSource::Pattern(1));
+        clip.window = Some((12.0, 60.0));
+        crate::edit::playlist::arr_mut(&mut app.state.session).clips = vec![clip];
+        assert!(app.save_to_result(native.clone()), "{:?}", app.state.message);
+
+        let mut opened = test_app();
+        opened.open(native.clone());
+        assert_eq!(opened.state.session.path.as_deref(), Some(native.as_path()));
+        opened.state.set_song_mode(true);
+        let song_path = dir.join("Trimmed.mid");
+        crate::dialog::fake::answer(Some(song_path.clone()));
+        opened.export_midi_dialog(false);
+        let song = os_smf::read(&std::fs::read(&song_path).unwrap()).unwrap();
+        let cc = |tick, number, value| ev(tick, Ev::Controller { channel: 9, number, value });
+        let bends = |tick, value| ev(tick, Ev::PitchBend { channel: 9, value });
+        assert_eq!(song.tracks[1].events, [
+            name("Kick"), cc(0, 101, 0), cc(0, 100, 0), cc(0, 6, 7), cc(0, 101, 127), cc(0, 100, 127),
+            cc(108, 7, 32), on(108, 9, 60, 100), cc(120, 10, 96), bends(132, 7900), bends(144, -7315),
+            off(156, 9, 60, opened.state.session.project.patterns[0].notes[0].release),
+        ]);
+        let song_import = convert(&song, &Options { realign: false, ..Options::default() }, 96);
+        assert_eq!(song_import.parts[0].controls, [
+            ControlPoint::new(108, 0, ControlPoint::VOLUME, 3200),
+            ControlPoint::new(120, 0, ControlPoint::PAN, 9600),
+            ControlPoint::new(132, 0, ControlPoint::PITCH, 675),
+            ControlPoint::new(144, 0, ControlPoint::PITCH, -625),
+        ]);
+
+        opened.state.selected_channel = 0;
+        let pattern_path = dir.join("Whole pattern.mid");
+        crate::dialog::fake::answer(Some(pattern_path.clone()));
+        opened.export_midi_dialog(true);
+        let pattern = os_smf::read(&std::fs::read(&pattern_path).unwrap()).unwrap();
+        let pattern_import = convert(&pattern, &Options { realign: false, ..Options::default() }, 96);
+        assert_eq!(pattern_import.parts[0].controls, opened.state.session.project.patterns[0].controls);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn midi_import_reads_pitch_range_per_channel_and_ignores_unrelated_data_entry() {
+        let cc = |tick, channel, number, value| ev(tick, Ev::Controller { channel, number, value });
+        let bend = |tick, channel, value| ev(tick, Ev::PitchBend { channel, value });
+        let file = Smf { format: 1, ppq: 96, tracks: vec![Track { events: vec![
+            cc(0, 2, 101, 0), cc(0, 2, 100, 0), cc(0, 2, 6, 12), cc(0, 2, 38, 50),
+            on(0, 2, 60, 100), on(0, 5, 64, 80),
+            bend(4, 2, 4096), bend(4, 5, -4096),
+            cc(8, 2, 99, 1), cc(8, 2, 6, 24), bend(8, 2, -4096),
+            off(24, 2, 60, 64), off(24, 5, 64, 64),
+        ] }] };
+        let file = os_smf::read(&os_smf::write(&file)).unwrap();
+        let imported = convert(&file, &Options { per_track: false, realign: false, ..Options::default() }, 96);
+        assert_eq!(imported.parts[0].controls, [
+            ControlPoint::new(4, 0, ControlPoint::PITCH, 625),
+            ControlPoint::new(8, 0, ControlPoint::PITCH, -625),
+        ]);
+        assert_eq!(imported.parts[1].controls, [ControlPoint::new(4, 0, ControlPoint::PITCH, -100)]);
     }
 
     /// Export: the piano roll's file follows §9; FILE's export brings back what an import made.

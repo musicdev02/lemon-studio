@@ -31,7 +31,8 @@ pub fn wav_info(b: &[u8]) -> WavInfo {
     if b.len() < 12 || &b[0..4] != b"RIFF" || &b[8..12] != b"WAVE" {
         return info;
     }
-    let mut cues: Vec<(u32, u32)> = Vec::new();
+    let mut cues: Vec<(u32, u32, u32)> = Vec::new();
+    let mut has_playlist = false;
     let mut labels: Vec<(u32, String)> = Vec::new();
     let mut at = 12;
     while at + 8 <= b.len() {
@@ -55,9 +56,10 @@ pub fn wav_info(b: &[u8]) -> WavInfo {
                 for i in 0..n {
                     let r = 4 + 24 * i;
                     let (Some(id), Some(pos), Some(offset)) = (u32_at(body, r), u32_at(body, r + 4), u32_at(body, r + 20)) else { break };
-                    cues.push((id, if offset != 0 { offset } else { pos }));
+                    cues.push((id, pos, offset));
                 }
             }
+            b"plst" if body.len() >= 16 && u32_at(body, 0).is_some_and(|count| count > 0) => has_playlist = true,
             b"LIST" if body.get(0..4) == Some(b"adtl") => {
                 let mut s = 4;
                 while s + 8 <= body.len() {
@@ -76,7 +78,14 @@ pub fn wav_info(b: &[u8]) -> WavInfo {
         }
         at += 8 + size + (size & 1);
     }
-    info.cues = cues.iter().map(|&(id, frame)| (frame, labels.iter().find(|(l, _)| *l == id).map(|(_, s)| s.clone()).unwrap_or_default())).collect();
+    // dwPosition belongs to the playlist. Zero dwSampleOffset is a valid source address.
+    // Keep the older position-only convention for files with no populated offsets or playlist.
+    let use_source_offsets = has_playlist || cues.iter().any(|&(_, _, offset)| offset != 0);
+    info.cues = cues.into_iter().map(|(id, position, offset)| {
+        let frame = if use_source_offsets { offset } else { position };
+        let label = labels.iter().find(|(cue, _)| *cue == id).map(|(_, label)| label.clone()).unwrap_or_default();
+        (frame, label)
+    }).collect();
     info
 }
 
@@ -231,6 +240,23 @@ pub(crate) mod tests_support {
         assert_eq!(got, vec![(0, "Kick".into()), (22050, "Snare".into()), (44100, "HiHat".into())]);
         assert!(builtin(&wav_info(&wav(10, &[])), 10).is_empty());
         assert_eq!(wav_info(b"not a wav"), WavInfo::default());
+    }
+
+    #[test]
+    fn position_only_cues_are_kept_for_legacy_files_without_a_playlist() {
+        let mut extra = cue_chunks(&[(0, "Kick"), (32, "Tone")]);
+        extra[0][56..60].copy_from_slice(&0u32.to_le_bytes());
+        let legacy = wav_info(&wav(128, &extra));
+        assert_eq!(legacy.cues, [(0, "Kick".into()), (32, "Tone".into())]);
+
+        let mut playlist = b"plst".to_vec();
+        playlist.extend(16u32.to_le_bytes());
+        for value in [1u32, 1, 32, 0] {
+            playlist.extend(value.to_le_bytes());
+        }
+        extra.push(playlist);
+        let with_playlist = wav_info(&wav(128, &extra));
+        assert_eq!(with_playlist.cues, [(0, "Kick".into()), (0, "Tone".into())]);
     }
 
     /// The measured counts and names (fruity-slicer.md §3: 8 beats of 352 800 frames).

@@ -476,17 +476,24 @@ pub enum WindowEdit {
 /// `control::param_edit`). A state too big to keep (Tesla holding a long sample, which has its own undo) makes no
 /// step. Lemon Studio's choice: the original has no such plugins.
 pub fn window_edit_in(ses: &mut crate::session::Session, key: usize, edit: WindowEdit) {
-    if edit == WindowEdit::Nothing {
-        return;
-    }
-    ses.plugins.mark_edited(key);
-    ses.plugin_edited = true;
-    crate::effect_ports::refresh_port_state(ses, key);
-    if let (WindowEdit::From(state), true) = (edit, ses.settings.check(&crate::prefs::UNDO_KNOB_TWEAKS)) {
-        let Some(mut before) = side(ses, key) else { return };
-        before.state = state;
+    let undo = ses.settings.check(&crate::prefs::UNDO_KNOB_TWEAKS);
+    if let Some(before) = window_edit_side(ses, key, edit, undo) {
         crate::control::state_edit(ses, key, crate::control::command::PLUGIN_EDIT, before);
     }
+}
+
+/// Mark a live editor change and capture its previous plugin state when the enclosing edit needs undo.
+pub fn window_edit_side(ses: &mut crate::session::Session, key: usize, edit: WindowEdit, undo: bool) -> Option<crate::control::command::PluginSide> {
+    if edit == WindowEdit::Nothing {
+        return None;
+    }
+    ses.plugins.mark_edited(key);
+    ses.mark_plugin_edited();
+    crate::effect_ports::refresh_port_state(ses, key);
+    let (WindowEdit::From(state), true) = (edit, undo) else { return None };
+    let mut before = side(ses, key)?;
+    before.state = state;
+    Some(before)
 }
 
 /// `load_into`; `step`: an undo step for it (none for a preset that goes into an instance just made for it, part of

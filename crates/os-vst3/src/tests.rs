@@ -750,6 +750,44 @@ mod separate {
     }
 
     #[test]
+    fn refused_start_keeps_automation_for_the_first_successful_audio_block() {
+        let probe = Arc::new(Probe::default());
+        probe.strict_start.store(true, Ordering::Release);
+        let path = std::env::var_os("OS_VST3_START_REFUSAL_FIXTURE");
+        let module = if let Some(path) = &path {
+            Module::load(Path::new(path)).unwrap()
+        } else {
+            test_module(&probe)
+        };
+        let mut plugin = Plugin::new(&module, &module.plugins()[0].id).unwrap();
+        assert!(plugin.activate(48_000));
+        plugin.param_fx(17, 0, 0.75);
+
+        let (mut left, mut right) = ones(64);
+        let mut aux = vec![9.0; 128];
+        assert!(!plugin.process_fx_extra(48_000, &mut left, &mut right, None, &mut aux));
+        assert!(left.iter().chain(&right).all(|&sample| sample == 1.0));
+        assert!(aux.iter().all(|&sample| sample == 0.0));
+        let still_requested = plugin.process_requested_fx();
+        let worked = plugin.process_fx_extra(48_000, &mut left, &mut right, None, &mut aux);
+        eprintln!("VST3 after declined start: pending work {still_requested}, next processed {worked}, signal {} → {}", left[16], right[17]);
+        assert!(still_requested && worked);
+        assert_eq!((left[16], right[17], left[63]), (1.0, 1.5, 1.5));
+        assert_eq!(processor_input_points(&plugin), [(GAIN, 17, 0.75)]);
+        if path.is_none() {
+            assert!(probe.logged("comp.process without start").is_empty());
+        }
+
+        // A Save tries to flush manual changes while stopped and must preserve them if startup fails.
+        let mut stopped = Plugin::new(&module, &module.plugins()[0].id).unwrap();
+        assert!(stopped.activate(48_000) && stopped.set_param(GAIN, 0.25));
+        assert!(stopped.save_state_now().is_none());
+        (left, right) = ones(64);
+        stopped.process_fx(48_000, &mut left, &mut right);
+        assert!(left.iter().chain(&right).all(|&sample| sample == 0.5));
+    }
+
+    #[test]
     fn a_refused_idle_flush_keeps_edits_for_the_next_audio_block() {
         let module = if let Some(path) = std::env::var_os("OS_VST3_PROCESS_ERROR_FIXTURE") {
             Module::load(Path::new(&path)).unwrap()

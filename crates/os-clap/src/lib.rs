@@ -798,7 +798,7 @@ pub struct Plugin {
     /// Host parameter changes (id, plain value) for the next process call or flush.
     param_queue: Vec<(u32, f64)>,
     /// Automation values (frame offset, id, plain value) for the next process call (`params.rs`).
-    auto: Vec<(u32, u32, f64)>,
+    auto: Vec<params::AutomationPoint>,
     /// A process call ran since the last `idle`.
     processed: bool,
     /// This chunk's parameter events (sent before the notes, at time 0).
@@ -2934,6 +2934,51 @@ mod tests {
     }
 
     #[test]
+    fn installed_clap_idle_flush_keeps_automation_at_its_audio_offset() {
+        use os_engine::HostedEffect as _;
+        use os_host::Plugin as _;
+        let lib = if let Some(path) = std::env::var_os("OS_CLAP_PRESET_FIXTURE") {
+            Library::load(Path::new(&path)).unwrap()
+        } else {
+            let entry = &lemon_parametric_eq_2::LINKED_CLAP_ENTRY as *const _ as *const c_void;
+            unsafe { Library::from_entry(entry, Path::new("Lemon Parametric EQ.clap")) }.unwrap()
+        };
+        let mut p = Plugin::new(&lib, &lib.plugins[0].id).unwrap();
+        assert!(p.activate(48_000));
+        let (index, gain) = (0..p.param_count()).filter_map(|i| p.param_info(i).map(|p| (i as u32, p)))
+            .find(|(_, p)| matches!(p.name.as_str(), "Gain" | "Main level")).unwrap();
+        let points = |p: &Plugin| p.pvals.iter().map(|point| (point.header.time, point.param_id, point.value)).collect::<Vec<_>>();
+        let one = |frame, normalized| [(frame, gain.id, p.plain(gain.id, normalized))];
+        let (immediate, scheduled, boundary, stopped) = (one(0, 0.25), one(37, 0.75), one(0, 0.5), one(0, 0.875));
+
+        assert!(p.set_param(gain.id, 0.25));
+        p.param_fx(37, index, 0.75);
+        p.idle();
+        let flushed = points(&p);
+        let stopped_value = p.param_value(gain.id).unwrap();
+        p.process_fx(48_000, &mut [0.25; 64], &mut [0.25; 64]);
+        let audio = points(&p);
+        eprintln!("CLAP parameter packets, stopped {flushed:?}, first audio block {audio:?}");
+        assert_eq!(flushed, immediate);
+        assert_eq!(audio, scheduled);
+        assert!((stopped_value - 0.25).abs() < 0.001);
+        assert!((p.param_value(gain.id).unwrap() - 0.75).abs() < 0.001);
+
+        p.param_fx(32, index, 0.5);
+        p.process_fx(48_000, &mut [0.25; 32], &mut [0.25; 32]);
+        assert!(points(&p).is_empty());
+        p.idle();
+        p.idle();
+        p.process_fx(48_000, &mut [0.25; 32], &mut [0.25; 32]);
+        assert_eq!(points(&p), boundary, "a timed point at the next block boundary still waits for audio");
+
+        p.param_fx(0, index, 0.875);
+        p.idle();
+        p.idle();
+        assert_eq!(points(&p), stopped, "originally immediate automation can still flush while stopped");
+    }
+
+    #[test]
     fn a_clap_preset_drops_obsolete_values_and_closes_open_gestures() {
         use os_host::{ParamEvent, Plugin as _};
         let entry = &lemon_parametric_eq_2::LINKED_CLAP_ENTRY as *const _ as *const c_void;
@@ -3565,7 +3610,7 @@ mod tests {
     }
 
     /// Automation reaches the plugin inside `process` by parameter index and normalized value, at its frame offset (a
-    /// stepped parameter gets its nearest step); values no process call took are flushed on `idle`.
+    /// stepped parameter gets its nearest step); immediate values can also reach it on `idle`.
     // spec: plugins/plugin-parameters.md §2
     #[test]
     fn parameter_automation_reaches_the_plugin() {
@@ -3585,11 +3630,13 @@ mod tests {
         assert!(near(&*p, ids[0], 0.5), "not yet");
         p.process_fx(48000, &mut l, &mut r);
         assert!(near(&*p, ids[0], 0.0));
-        // Nothing processes it (a bypassed slot): the next idle hands the newest value over.
+        // Audio is idle: the immediate point can reach the plugin, and the later point still has an audio offset.
         os_host::Plugin::idle(&mut *p);
         p.param_fx(0, 7, 0.1);
         p.param_fx(64, 7, 0.2);
         os_host::Plugin::idle(&mut *p);
+        assert!(near(&*p, ids[7], 0.1), "{:?}", p.param_value(ids[7]));
+        p.process_fx(48000, &mut l, &mut r);
         assert!(near(&*p, ids[7], 0.2), "{:?}", p.param_value(ids[7]));
     }
 
@@ -4269,7 +4316,7 @@ mod tests {
         p.use_param_aliases(&[(FAR, 0)]);
         p.automate(0, FAR, 0.5);
         assert_eq!(p.auto.len(), 1, "reaches parameter 0");
-        assert_eq!(p.auto[0].1, p.ranges[0].0);
+        assert_eq!(p.auto[0].id, p.ranges[0].0);
     }
 
     /// The channel's levels (`use_channel_levels`): Lemon Sampler is sent the volume and pan as the host-link message,

@@ -237,6 +237,7 @@ pub enum Action {
     /// Automation clip settings: show the clip's targets.
     AutomationTargets(u16),
     AutomationClipOptions(u16),
+    MidiOutResetMenu(usize),
     Step(usize, u32),
     /// Channel rack: activity / select slot, mixer track box (drag), add channel, resize edges
     /// (`views::rack::EDGE_*` bits).
@@ -1655,6 +1656,14 @@ pub fn play_in(ses: &mut crate::session::Session, sel: Option<(u32, u32)>, bars:
     crate::track_rec::prepare(ses, ses.song_pos);
     let mode = if song { PlayMode::Song } else { PlayMode::Pattern(ses.pattern()) };
     ses.transport.play_counted(&p, mode, start, bars);
+    if bars > 0 && ses.transport.playing() {
+        let (beat_ticks, beats_per_bar) = os_engine::engine::precount_meter(&p, mode, start as u64);
+        let tempo = p.tick_tempo(ses.tempo().max(1.0));
+        let beat = f64::from(beat_ticks) / f64::from(p.ppq.max(1)) * 60.0 / tempo;
+        let beats = bars * u32::from(beats_per_bar);
+        ses.rec.count = Some(crate::record::CountIn { from: std::time::Instant::now(), beat, beats });
+        ses.rec.shown = beats;
+    }
 }
 
 impl App {
@@ -3118,8 +3127,8 @@ impl App {
                         self.sample_from_plugin(path, to);
                         continue;
                     }
-                    Request::Notes(row, notes) => {
-                        self.notes_from_plugin(row, &notes);
+                    Request::Notes(row, batch) => {
+                        self.notes_from_plugin_batch(row, batch);
                         continue;
                     }
                     Request::Edited(row) => {
@@ -5386,7 +5395,7 @@ impl App {
                 let owner = self.state.session.project.channels[row].id.0;
                 match crate::slicer_ui::apply_dropped_loop(&mut self.state, owner, state, &notes) {
                     Ok(_) => {
-                        self.state.session.plugin_edited = true;
+                        self.state.session.mark_plugin_edited();
                         format!("{stem} loaded in {} ({slices} slices)", crate::slicer::LEMON_SLICER)
                     }
                     Err(e) => e,
@@ -9803,6 +9812,7 @@ impl App {
             }
             Action::AutomationTargets(ch) => self.open_automation_targets(ch),
             Action::AutomationClipOptions(ch) => self.open_automation_clip_options(ch),
+            Action::MidiOutResetMenu(row) => self.midi_out_reset_menu(row),
             Action::Pat(h) => crate::patterns::hit(s, h),
             Action::Dlg(h) => self.dialog_click(h),
             Action::SongInfo => self.close_song_info(),
@@ -21964,6 +21974,96 @@ mod tests {
     /// Ctrl+B with a time selection (spec: ui/piano-roll.md §9, §10): the copies move by the range's length, keeping
     /// the space before the notes, and the range moves on over them; without one, right after the notes' end.
     #[test]
+    fn piano_note_copies_get_fresh_ids_without_replacing_the_originals() {
+        use crate::keys::Key;
+        use crate::playlist::Snap;
+        use crate::snap::EditorSnap;
+        use os_engine::{PlayMode, scheduled_notes};
+        use os_model::{Clip, ClipSource};
+
+        let (mut app, mut canvas) = piano_with_note(64);
+        let pattern = app.state.pattern();
+        let ch = piano::channel(&app.state).unwrap();
+        let ghost = app.state.session.project.channels.iter().find(|c| c.index != ch).unwrap().index;
+        let first = Note { key: 60, length: 72, velocity: 87, release: 41, pan: 49, fine_pitch: 123, mod_x: 84, mod_y: 190,
+            group: 9, unk14: 4, ..Note::step(ch, 144) };
+        let second = Note { key: 64, position: 216, length: 0, velocity: 91, ..first };
+        let other = Note { channel: ghost, position: 180, key: 67, length: 22, ..first };
+        piano::pattern_mut(&mut app.state.session).notes = vec![first, other, second];
+        crate::edit::playlist::arr_mut(&mut app.state.session).clips = vec![Clip::new(500, 384, 0, ClipSource::Pattern(pattern))];
+        app.state.piano.snap = EditorSnap::Grid(Snap::None);
+        app.mark_saved();
+        let rows = |app: &App| app.state.session.project.pattern(pattern).unwrap().notes.iter().map(|n| (*n, n.id.0)).collect::<Vec<_>>();
+        let schedule = |app: &App| scheduled_notes(&app.state.session.project, PlayMode::Song);
+        let original = rows(&app);
+        let original_audio = schedule(&app);
+        let history = app.state.session.history.done;
+        frame(&mut app, &mut canvas, None);
+        let g = app.piano_geom().unwrap();
+        let ruler = hit_rect(&app, &Action::PianoRuler);
+        app.mouse_move(g.x_of(144.0), ruler.cy());
+        app.mouse_down_right();
+        app.mouse_move(g.x_of(288.0), ruler.cy());
+        app.mouse_up();
+        assert_eq!(app.state.piano.selection(pattern, Some(ch)), [0, 2]);
+        app.key(&Key::Character("c".into()), true, false);
+        let x = g.x_of(24.0);
+        click(&mut app, &mut canvas, Rect::new(x - 1.0, ruler.cy() - 1.0, 2.0, 2.0));
+        app.key(&Key::Character("v".into()), true, false);
+        crate::control_ui::settle_ids(&mut app.state);
+        let pasted = rows(&app);
+        assert_eq!(pasted[2..], original, "earlier pasted notes cannot take the originals' IDs");
+        assert_eq!((pasted[0].0, pasted[1].0), (Note { position: 24, ..first }, Note { position: 96, ..second }));
+        assert_eq!(app.state.session.history.done, history + 1);
+        let pasted_audio = schedule(&app);
+
+        app.key(&Key::Character("b".into()), true, false);
+        let duplicated = rows(&app);
+        let ids = duplicated.iter().map(|n| n.1).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(ids.len(), duplicated.len(), "copy IDs are unique before the next App frame");
+        assert!(!ids.contains(&0));
+        assert_eq!((duplicated[2].0, duplicated[5].0), (Note { position: 120, ..first }, Note { position: 192, ..second }));
+        assert_eq!([duplicated[0], duplicated[1], duplicated[3], duplicated[4], duplicated[6]], pasted.as_slice());
+        assert_eq!(app.state.session.history.done, history + 2);
+        let audio = schedule(&app);
+        assert_eq!(audio, [
+            (524, 72, usize::from(ch), 60, 87), (596, 24, usize::from(ch), 64, 91),
+            (620, 72, usize::from(ch), 60, 87), (644, 72, usize::from(ch), 60, 87),
+            (680, 22, usize::from(ghost), 67, 87), (692, 24, usize::from(ch), 64, 91), (716, 24, usize::from(ch), 64, 91),
+        ]);
+        let path = std::env::temp_dir().join(format!("lemon-piano-copy-ids-{}.lemon", std::process::id()));
+        app.save_to(path.clone());
+        let mut reopened = App::new(None);
+        crate::project_io::open_headless(&mut reopened.state.session, &path).unwrap();
+        assert_eq!((rows(&reopened), schedule(&reopened)), (duplicated, audio));
+        std::fs::remove_file(path).unwrap();
+        app.undo_key(false);
+        assert_eq!((rows(&app), schedule(&app), app.state.session.history.done), (pasted, pasted_audio, history + 1));
+        app.undo_key(false);
+        assert_eq!((rows(&app), schedule(&app), app.state.session.history.done), (original.clone(), original_audio.clone(), history));
+
+        app.state.piano.clear_selection();
+        frame(&mut app, &mut canvas, None);
+        let g = app.piano_geom().unwrap();
+        let r = g.note_rect(&first).unwrap();
+        app.shift = true;
+        app.mouse_move(r.cx(), r.cy());
+        app.mouse_down();
+        app.mouse_move(r.cx() - 96.0 * g.ppt, r.cy());
+        app.mouse_up();
+        app.shift = false;
+        crate::control_ui::settle_ids(&mut app.state);
+        let dragged = rows(&app);
+        assert_eq!(dragged[1..], original);
+        assert_eq!(dragged[0].0, Note { position: 48, ..first });
+        assert!(!original.iter().any(|n| n.1 == dragged[0].1));
+        assert_eq!(app.state.session.history.done, history + 1);
+        assert!(schedule(&app).contains(&(548, 72, usize::from(ch), 60, 87)));
+        app.undo_key(false);
+        assert_eq!((rows(&app), schedule(&app)), (original, original_audio));
+    }
+
+    #[test]
     fn piano_duplicate_follows_the_time_selection() {
         let mut app = App::new(None);
         app.state.session.project = crate::locked::Locked::new(test_project());
@@ -27925,6 +28025,88 @@ mod tests {
     }
 
     #[test]
+    fn linked_main_volume_clip_keeps_its_last_heard_value_when_seeking() {
+        use os_model::{target, AutoPoint, Clip, ClipSource};
+
+        let mut app = App::new(None);
+        app.state.session.project = crate::locked::Locked::new(test_project());
+        let dir = std::env::temp_dir().join(format!("lemon-volume-chase-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Constant.wav");
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&path).unwrap(), 48_000, &vec![0.25; 192_000]).unwrap();
+        crate::playlist::add_audio_clip(&mut app.state, path.to_str().unwrap(), 1, 0).unwrap();
+        let first = crate::playlist::automation_channel(&mut app.state, target::MAIN_VOLUME, "Long volume", vec![
+            AutoPoint::new(0.0, 0.60), AutoPoint::new(1.0, 0.60),
+        ]);
+        let second = crate::playlist::automation_channel(&mut app.state, target::MAIN_VOLUME, "Short volume", vec![
+            AutoPoint::new(0.0, 0.85), AutoPoint::new(1.0, 0.85),
+        ]);
+        let first = app.state.session.project.channels[first].index;
+        let second = app.state.session.project.channels[second].index;
+        app.state.session.project.get_mut().automation_mut(second).unwrap().targets.clear();
+        crate::playlist::arr_mut(&mut app.state.session).clips.extend([
+            Clip::new(0, 192, 1, ClipSource::Pattern(1)),
+            Clip::new(32, 80, 2, ClipSource::Channel(first)),
+            Clip::new(56, 32, 3, ClipSource::Channel(second)),
+        ]);
+        let (place, id) = ((target::MAIN_VOLUME >> 16) as u16, target::MAIN_VOLUME as u16);
+        crate::piano::set_control(&mut app.state.session, place, id, 83, 2000);
+        crate::piano::set_control(&mut app.state.session, place, id, 128, 12000);
+        let engine = |p: &os_model::Project| os_engine::Engine::new(p, &mut os_engine::SampleLibrary::default(), 48_000, os_engine::PlayMode::Song);
+        let uninterrupted = |p: &os_model::Project| {
+            let mut e = engine(p);
+            (0..160).map(|_| {
+                let (audio, _, frame, _, length) = e.next_tick().unwrap();
+                (frame, length, audio.to_vec())
+            }).collect::<Vec<_>>()
+        };
+        let before = uninterrupted(&app.state.session.project);
+
+        let mut canvas = Canvas::new(1920, 1080, 1.0).unwrap();
+        frame(&mut app, &mut canvas, None);
+        let knob = hit_rect(&app, &Action::Knob(crate::knobs::KnobId::MasterVol));
+        app.mouse_move(knob.cx(), knob.cy());
+        app.mouse_down_right();
+        app.mouse_up();
+        let menu = app.state.playlist.popup.as_ref().unwrap();
+        let parent = menu.items.iter().position(|p| p.label == "Link automation clips").unwrap();
+        let child = menu.items[parent].children.iter().position(|p| p.label == "Short volume").unwrap();
+        app.act(Action::PlPopup(parent));
+        app.act(Action::PlPopupSub(child));
+        let p = &app.state.session.project;
+        assert_eq!(p.automation(second).unwrap().targets, [target::MAIN_VOLUME]);
+        let linked = uninterrupted(p);
+        assert_ne!(linked[76], before[76], "the late-starting linked clip wins during the overlap");
+        assert_eq!(linked[112], before[112], "the first clip takes back control when the overlap ends");
+        assert!(linked[112].2.iter().any(|&v| v != 0.0), "there is audio at the tested boundary");
+
+        let check_seeks = |p: &os_model::Project| {
+            for tick in [94, 112, 120, 135] {
+                let mut sought = engine(p);
+                sought.seek_tick(tick);
+                let (_, _, frame, _, length) = sought.next_tick().unwrap();
+                assert_eq!((frame, length), (linked[tick as usize].0, linked[tick as usize].1));
+                // A seek into the WAV adds a short declick fade. Compare after it has finished.
+                let _ = sought.next_tick().unwrap();
+                let (audio, _, frame, _, length) = sought.next_tick().unwrap();
+                let (start, frames, expected) = &linked[tick as usize + 2];
+                assert_eq!((frame, length), (*start, *frames));
+                assert!(audio == expected, "audio differs after seeking to {tick} ({} vs {})", audio[0], expected[0]);
+            }
+        };
+        check_seeks(p);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Automation clip targets"));
+        assert_eq!(uninterrupted(&app.state.session.project), before);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some("Automation clip targets"));
+        let save = dir.join("Main Volume.lemon");
+        assert!(app.save_to_result(save.clone()));
+        app.open(save);
+        assert_eq!(uninterrupted(&app.state.session.project), linked);
+        check_seeks(&app.state.session.project);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn automation_link_edits_standalone_clip_targets() {
         use os_model::{target, Clip, ClipSource};
         use views::menus::{item_at, ADD_MENU};
@@ -28672,6 +28854,98 @@ mod tests {
         let four = TimeMarker { kind: TimeMarker::SIGNATURE, ..TimeMarker::new(0, "4/4") };
         assert_eq!(app.state.session.project.pattern(2).unwrap().markers, [four]);
         assert!(start(&app).is_none(), "pattern 1 keeps none");
+    }
+
+    #[test]
+    fn piano_quick_chop_uses_local_beats_across_a_meter_boundary() {
+        use crate::keys::Key;
+        use crate::piano_tools::NCmd;
+        use crate::playlist::{Cmd, Snap};
+        use crate::snap::EditorSnap;
+        use os_engine::{PlayMode, scheduled_notes};
+        use os_model::{Clip, ClipSource, TimeMarker};
+
+        let (mut app, mut canvas) = piano_with_note(64);
+        let pattern = app.state.pattern();
+        let ch = piano::channel(&app.state).unwrap();
+        let ghost = app.state.session.project.channels.iter().find(|c| c.index != ch).unwrap().index;
+        let note = |channel, position, length, key| Note { length, key, velocity: 81, release: 39, pan: 55, fine_pitch: 125,
+            mod_x: 182, mod_y: 80, group: 9, unk14: 6, ..Note::step(channel, position) };
+        let a = note(ch, 96, 236, 60);
+        let b = note(ch, 160, 204, 62);
+        let step = note(ch, 196, 0, 64);
+        let other = note(ghost, 142, 55, 67);
+        let lone = note(ch, 370, 30, 71);
+        let signature = |position, numerator, denominator| TimeMarker {
+            kind: TimeMarker::SIGNATURE, numerator, denominator, ..TimeMarker::new(position, "Meter")
+        };
+        let p = piano::pattern_mut(&mut app.state.session);
+        p.notes = vec![a, other, b, step, lone];
+        p.markers = vec![signature(0, 7, 8), signature(150, 5, 4)];
+        crate::edit::playlist::arr_mut(&mut app.state.session).clips = vec![Clip::new(500, 630, 0, ClipSource::Pattern(pattern))];
+        app.state.piano.snap = EditorSnap::Grid(Snap::None);
+        app.mark_saved();
+        let rows = |app: &App| app.state.session.project.pattern(pattern).unwrap().notes.iter().map(|n| (*n, n.id.0)).collect::<Vec<_>>();
+        let schedule = |app: &App| scheduled_notes(&app.state.session.project, PlayMode::Song);
+        let before = rows(&app);
+        let initial_audio = schedule(&app);
+        let history = app.state.session.history.done;
+        frame(&mut app, &mut canvas, None);
+        let g = app.piano_geom().unwrap();
+        let ruler = hit_rect(&app, &Action::PianoRuler);
+        app.mouse_move(g.x_of(90.0), ruler.cy());
+        app.mouse_down_right();
+        app.mouse_move(g.x_of(220.0), ruler.cy());
+        app.mouse_up();
+        assert_eq!(app.state.piano.selection(pattern, Some(ch)), [0, 2, 3]);
+        frame(&mut app, &mut canvas, None);
+        let snap = hit_rect(&app, &Action::PianoSnapMenu);
+        click(&mut app, &mut canvas, snap);
+        let popup = app.state.playlist.popup.as_ref().unwrap();
+        let i = popup.items.iter().position(|entry| entry.cmd == Cmd::Piano(NCmd::Snap(EditorSnap::Grid(Snap::Beat)))).unwrap();
+        let beat = hit_rect(&app, &Action::PlPopup(i));
+        click(&mut app, &mut canvas, beat);
+        app.key(&Key::Character("u".into()), true, false);
+
+        let chopped = rows(&app);
+        let timing = |key| chopped.iter().filter(|(n, _)| n.key == key).map(|(n, _)| (n.position, n.length)).collect::<Vec<_>>();
+        assert_eq!(timing(60), [(96, 48), (144, 6), (150, 96), (246, 86)], "the seam ends the partial eighth-note beat");
+        assert_eq!(timing(62), [(160, 96), (256, 96), (352, 12)], "each chop starts from its own note's onset");
+        let ids = chopped.iter().map(|n| n.1).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(ids.len(), chopped.len(), "pieces have unique IDs before the next frame");
+        assert!(!ids.contains(&0));
+        assert_eq!(chopped.iter().find(|(n, _)| n.position == a.position).unwrap().1, before[0].1);
+        assert_eq!(chopped.iter().find(|(n, _)| n.position == b.position).unwrap().1, before[2].1);
+        for &(n, id) in &chopped {
+            match n.key {
+                60 => assert_eq!(n, Note { position: n.position, length: n.length, ..a }),
+                62 => assert_eq!(n, Note { position: n.position, length: n.length, ..b }),
+                64 => assert_eq!((n, id), before[3]),
+                67 => assert_eq!((n, id), before[1]),
+                71 => assert_eq!((n, id), before[4]),
+                _ => panic!("unexpected pitch {}", n.key),
+            }
+        }
+        assert_eq!(app.state.session.history.done, history + 1);
+        let audio = schedule(&app);
+        assert_eq!(audio, [
+            (596, 48, usize::from(ch), 60, 81), (642, 55, usize::from(ghost), 67, 81), (644, 6, usize::from(ch), 60, 81),
+            (650, 96, usize::from(ch), 60, 81), (660, 96, usize::from(ch), 62, 81), (696, 24, usize::from(ch), 64, 81),
+            (746, 86, usize::from(ch), 60, 81), (756, 96, usize::from(ch), 62, 81), (852, 12, usize::from(ch), 62, 81),
+            (870, 30, usize::from(ch), 71, 81),
+        ]);
+        frame(&mut app, &mut canvas, None);
+        let x = g.x_of(48.0);
+        click(&mut app, &mut canvas, Rect::new(x - 1.0, ruler.cy() - 1.0, 2.0, 2.0));
+        assert_eq!(rows(&app), chopped, "a later ruler click keeps the fragment IDs");
+        let path = std::env::temp_dir().join(format!("lemon-piano-chop-meter-{}.lemon", std::process::id()));
+        app.save_to(path.clone());
+        let mut reopened = App::new(None);
+        crate::project_io::open_headless(&mut reopened.state.session, &path).unwrap();
+        assert_eq!((rows(&reopened), schedule(&reopened)), (chopped, audio));
+        std::fs::remove_file(path).unwrap();
+        app.undo_key(false);
+        assert_eq!((rows(&app), schedule(&app), app.state.session.history.done), (before, initial_audio, history));
     }
 
     #[test]
