@@ -135,6 +135,9 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut
     if crate::project_files::is_flp(target) && !proj.effect_outputs.is_empty() {
         lost.push("hosted effect output routes");
     }
+    if crate::project_files::is_flp(target) && crate::remote::project_links(ses).next().is_some() {
+        lost.push("project MIDI links");
+    }
     // Added mixer tracks are written before the hidden last track (spec: flp/events/mixer.md "Adding tracks").
     let result = os_flp::project::apply(&proj, &mut file)
         .map_err(|e| e.to_string())
@@ -148,6 +151,7 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut
                 extra.push(crate::lemon_state::clip_timeline_lengths(&proj));
                 extra.push(os_flp::lemon::arp_templates_event(&proj));
                 extra.push(crate::lemon_state::effect_outputs(&proj));
+                extra.push(crate::lemon_state::project_midi_links(ses));
             }
             crate::project_io::lemon_or_flp(&mut file, target, extra)
         })
@@ -245,6 +249,7 @@ pub fn leave_in(ses: &mut Session) {
     ses.pat_pos = 0;
     ses.song_pos = 0;
     ses.history.reset();
+    ses.project_midi_links.clear();
     ses.control.reset();
     ses.soundfont_quality.clear();
     ses.vocoder_contour.clear();

@@ -1901,7 +1901,7 @@ pub(crate) fn value_groups(s: &State, knob: Option<KnobId>, other: Option<crate:
         v.extend(crate::automation_ui::clip_items(s, target));
     }
     // The mixer box and the LED take a controller too (Lemon Studio's design, ui/remote-control.md §1).
-    v.extend(crate::remote_ui::menu_items(knob.map(crate::typein::Target::Knob).or(other)));
+    v.extend(crate::remote_ui::menu_items(s, knob.map(crate::typein::Target::Knob).or(other)));
     if let Some((target, _)) = control {
         v.extend(crate::automation_ui::controller_items(s, target));
     }
@@ -4845,10 +4845,10 @@ mod tests {
             let state_bound = ["Remove start value", "Edit automation clip...", "Paste value"];
             menu(&app, which).items.iter().filter(|i| !i.enabled && !i.label.is_empty() && !state_bound.contains(&i.label.as_ref())).map(|i| i.label.to_string()).collect()
         };
-        assert_eq!(greyed(0), ["Override global mapping..."]);
+        assert!(greyed(0).is_empty());
         assert_eq!(greyed(1), greyed(0));
         for which in 2..=4 {
-            assert_eq!(greyed(which), ["Edit automation in piano roll", "Override global mapping..."], "menu {which}");
+            assert_eq!(greyed(which), ["Edit automation in piano roll"], "menu {which}");
         }
     }
 

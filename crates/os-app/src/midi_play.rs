@@ -519,7 +519,7 @@ mod tests {
         assert!(app.state.link_box.is_some());
         app.midi_notes(vec![cc(21, 5)]);
         assert!(app.state.link_box.is_none(), "auto accepted");
-        assert_eq!(crate::remote::link_of(&crate::settings_file::store(), vol).map(|l| (l.ch, l.cc)), Some((0, 21)));
+        assert_eq!(crate::remote::project_link_of(&app.state.session, vol).map(|l| (l.ch, l.cc)), Some((0, 21)));
         app.midi_notes(vec![cc(21, 127)]);
         assert!((app.state.knob(KnobId::ChanVol(0)) - 1.0).abs() < 1e-4);
         app.midi_notes(vec![cc(21, 0)]);
@@ -545,6 +545,98 @@ mod tests {
         app.remote_cmd(RCmd::Unlink(pan));
         assert!(crate::remote::link_of(&crate::settings_file::store(), pan).is_none());
     }
+    #[test]
+    fn project_midi_learning_overrides_scoped_globals_and_follows_the_channel_on_reopen() {
+        use crate::app::Win;
+        use crate::control::Command;
+        use crate::knobs::KnobId;
+        use crate::remote::Link;
+        use crate::typein::Target;
+
+        let mut app = app();
+        app.state.session.project = crate::locked::Locked::new(crate::app::test_project());
+        let global_mix = Target::Fader(2);
+        let global_rack = Target::Knob(KnobId::ChanPan(0));
+        let scoped_project = Target::Knob(KnobId::ChanVol(0));
+        let s = &app.state.session;
+        for (device, port) in [("Keys", 7), ("Pads", 8)] {
+            cfg::set_input(&s.settings, device, cfg::InCfg { enabled: true, port: Some(port) });
+        }
+        crate::remote::add(&s.settings, Link::new(0, 20, Target::Knob(KnobId::MasterVol)), true);
+        let send = |app: &mut App, device: &str, n, v| {
+            app.midi_events(vec![Ev { dev: std::sync::Arc::from(device), msg: cc(n, v), at: Instant::now() }]);
+        };
+        let choose = |app: &mut App, t, label: &str| {
+            let item = crate::remote_ui::menu_items(&app.state, Some(t)).into_iter()
+                .find(|item| item.label == label && item.enabled).unwrap();
+            crate::playlist::run(app, item.cmd);
+        };
+
+        for target in [global_mix, global_rack] {
+            choose(&mut app, target, "Override global mapping...");
+            send(&mut app, "Keys", 20, 32);
+            assert!(app.state.link_box.is_none());
+        }
+        assert_eq!(crate::remote::global_links(&app.state.session).len(), 2);
+        let v = |app: &App, k| app.state.knob(k);
+        app.state.raise(Win::Mixer);
+        send(&mut app, "Keys", 20, 127);
+        assert_eq!(v(&app, KnobId::MixVol(2)), 1.0);
+        app.state.raise(Win::PianoRoll);
+        send(&mut app, "Keys", 20, 0);
+        assert_eq!(v(&app, KnobId::ChanPan(0)), 0.0);
+        assert_eq!(v(&app, KnobId::MixVol(2)), 1.0);
+
+        choose(&mut app, scoped_project, "MIDI learn...");
+        let owner = app.state.session.project.channels[0].id.0;
+        let movement = Command::MoveChannel { channel: owner, row: 2 };
+        crate::control_ui::command(&mut app.state, movement.name(), None, vec![movement]).unwrap();
+        send(&mut app, "Keys", 20, 127);
+        assert!(crate::remote::project_link_of(&app.state.session, Target::Knob(KnobId::ChanVol(2))).is_some());
+
+        let s = &mut app.state;
+        s.set_knob(KnobId::ChanVol(2), 0.5);
+        s.set_knob(KnobId::MixVol(2), 0.5);
+        s.raise(Win::Mixer);
+        send(&mut app, "Keys", 20, 127);
+        assert_eq!(v(&app, KnobId::ChanVol(2)), 1.0);
+        assert_eq!(v(&app, KnobId::MixVol(2)), 0.5);
+        send(&mut app, "Pads", 20, 0);
+        assert_eq!(v(&app, KnobId::MasterVol), 0.0, "the other port still reaches the legacy link");
+        assert_eq!(v(&app, KnobId::ChanVol(2)), 1.0);
+
+        let moved = Target::Knob(KnobId::ChanVol(2));
+        choose(&mut app, moved, "MIDI learn...");
+        send(&mut app, "Keys", 21, 0);
+        send(&mut app, "Keys", 20, 0);
+        assert_eq!(v(&app, KnobId::MixVol(2)), 0.0, "the reassigned CC releases the old global input");
+        assert_eq!(v(&app, KnobId::ChanVol(2)), 1.0);
+        send(&mut app, "Keys", 21, 0);
+        assert_eq!(v(&app, KnobId::ChanVol(2)), 0.0);
+        assert_eq!(crate::remote::project_links(&app.state.session).count(), 1);
+
+        let path = std::env::temp_dir().join(format!("lemon-project-midi-{}.lemon", std::process::id()));
+        app.save_to(path.clone());
+        app.empty_project();
+        assert!(crate::remote::project_links(&app.state.session).next().is_none());
+        app.open(path.clone());
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(app.state.session.project.channels[2].id.0, owner);
+        app.state.raise(Win::Playlist);
+        send(&mut app, "Keys", 21, 127);
+        assert_eq!(v(&app, KnobId::ChanVol(2)), 1.0, "a project link continues outside the rack");
+        choose(&mut app, moved, "Remove link");
+        assert!(crate::remote::project_links(&app.state.session).next().is_none());
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Project MIDI link"));
+        send(&mut app, "Keys", 21, 0);
+        assert_eq!(v(&app, KnobId::ChanVol(2)), 0.0);
+        choose(&mut app, global_mix, "Remove global mapping");
+        assert!(crate::remote::global_link_of(&app.state.session, global_mix).is_none());
+
+        // Project settings do not rewrite a user's pre-existing global links.
+        assert_eq!(crate::remote::links(&app.state.session.settings), [Link::new(0, 20, Target::Knob(KnobId::MasterVol))]);
+    }
+
     /// Master sync to a real loopback port (loopMIDI's "LemonKeys" here): Start, then clocks at 24 a quarter, then Stop
     /// (needs the port and an audio device): `cargo test -p os-app master_clock_loopback -- --ignored`.
     #[cfg(feature = "midi-io")]

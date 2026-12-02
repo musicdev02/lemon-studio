@@ -54,7 +54,8 @@ const CLIP_CHANNEL: u8 = 1;
 const CONTROL_SURFACE: &str = "Control Surface";
 const CONTROL_SURFACE_LAYOUT: &str = "Control Surface layout";
 const CONTAINER_AUDIO_ROUTING: &str = "Container audio routing";
-pub const FEATURES: &[&str] = &[CONTROL_SURFACE, CONTROL_SURFACE_LAYOUT, CONTAINER_AUDIO_ROUTING];
+const PROJECT_MIDI: &str = "Project MIDI links";
+pub const FEATURES: &[&str] = &[CONTROL_SURFACE, CONTROL_SURFACE_LAYOUT, CONTAINER_AUDIO_ROUTING, PROJECT_MIDI];
 
 /// The features of [`FEATURES`] that `s` uses.
 fn used(s: &crate::session::Session) -> Vec<&'static str> {
@@ -75,6 +76,9 @@ fn used(s: &crate::session::Session) -> Vec<&'static str> {
         .filter_map(|ch| ch.plugin_state.as_deref());
     if slots.chain(channels).any(crate::container::has_audio_routes) {
         features.push(CONTAINER_AUDIO_ROUTING);
+    }
+    if crate::remote::project_links(s).next().is_some() {
+        features.push(PROJECT_MIDI);
     }
     features
 }
@@ -155,7 +159,7 @@ pub fn events_in(s: &crate::session::Session, plugins: &Plugins, looks: &Looks) 
 /// `saved_form` on the session, with the interface's choices `looks`.
 pub fn saved_form_in(s: &crate::session::Session, plugins: &Plugins, looks: &Looks) -> Vec<u8> {
     let mut b = Vec::new();
-    for e in events_in(s, plugins, looks).into_iter().filter(|e| e.id != lemon::KEY_FOCUS) {
+    for e in events_in(s, plugins, looks).into_iter().chain(std::iter::once(project_midi_links(s))).filter(|e| e.id != lemon::KEY_FOCUS) {
         b.push(e.id);
         b.extend_from_slice(e.data().unwrap_or_default());
     }
@@ -236,6 +240,17 @@ pub fn apply_session(s: &mut crate::session::Session, file: &FlpFile) {
     }
     if let Some(d) = read(lemon::RECORDING_TAKES) {
         read_recording_takes(s, &d[1..]);
+    }
+    s.project_midi_links.clear();
+    if let Some(data) = read(lemon::PROJECT_MIDI_LINKS) {
+        let mut input = Reader(&data[1..]);
+        for _ in 0..input.u32().unwrap_or(0) {
+            let Some(len) = input.u16() else { break };
+            let Some(raw) = input.take(usize::from(len)) else { break };
+            if let Some(link) = std::str::from_utf8(raw).ok().and_then(crate::remote::ProjectLink::parse) {
+                s.project_midi_links.push(link);
+            }
+        }
     }
     if let Some(d) = read(lemon::CLIP_TIMELINE_LENGTHS) {
         read_clip_timeline_lengths(s, &d[1..]);
@@ -810,6 +825,16 @@ fn read_object_ids(s: &mut crate::session::Session, d: &[u8]) {
     crate::control::ids::forget(&mut s.control.ids);
     s.control.ids.advance_past(&s.project);
     s.control.settle(s.project.get_mut());
+}
+
+pub(crate) fn project_midi_links(s: &crate::session::Session) -> Event {
+    let links: Vec<_> = s.project_midi_links.iter().filter(|link| link.resolve(s).is_some()).map(|link| link.text()).collect();
+    let mut data = start(links.len());
+    for link in links {
+        data.extend_from_slice(&(link.len() as u16).to_le_bytes());
+        data.extend_from_slice(link.as_bytes());
+    }
+    Event::new(lemon::PROJECT_MIDI_LINKS, Value::var(data))
 }
 
 /// A payload's layout version and entry count.

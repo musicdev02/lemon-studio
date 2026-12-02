@@ -139,6 +139,8 @@ pub const CLIP_TIMELINE_LENGTHS: u8 = 211;
 pub const ARP_TEMPLATES: u8 = 212;
 /// Native output routes for hosted mixer slots, keyed by stable object IDs.
 pub const EFFECT_OUTPUTS: u8 = 213;
+/// MIDI mappings pinned to project objects.
+pub const PROJECT_MIDI_LINKS: u8 = 214;
 
 /// A version byte, u32 count, and then one u16 channel row plus one template ID per entry.
 pub fn arp_templates_event(project: &os_model::Project) -> Event {

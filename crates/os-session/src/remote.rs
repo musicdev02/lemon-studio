@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -12,6 +13,9 @@ use std::time::{Duration, Instant};
 
 use crate::knob_id::KnobId;
 use crate::typein::Target;
+
+mod scoped;
+pub use scoped::*;
 
 /// How a link treats a button's 127 / 0 (spec §3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -282,16 +286,28 @@ pub fn remove(st: &crate::settings_file::SettingsStore, t: Target) {
 pub enum RCmd {
     Link(Target),
     Unlink(Target),
+    Global(Target),
+    UnlinkGlobal(Target),
     /// A plugin window menu's Link all parameters...: hosted instance key (spec §6).
     LinkAll(usize),
     /// Mixer options ▸ Link all parameters...: the mixer track's own controls (`track_targets`).
     LinkTrack(u16),
 }
 
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum Learn {
+    /// The established multi-learn and bulk-link workflows retain their previous settings store.
+    #[default]
+    Legacy,
+    Project(ProjectLink),
+    Global(GlobalLink),
+}
+
 /// The Remote control settings box (spec §2, §3), while open.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LinkBox {
     pub target: Target,
+    pub learn: Learn,
     /// Its top left.
     pub at: (f32, f32),
     pub port: Option<u8>,
@@ -313,43 +329,36 @@ pub struct LinkBox {
 
 impl LinkBox {
     pub fn new(st: &crate::settings_file::SettingsStore, target: Target, at: (f32, f32)) -> LinkBox {
-        let mut b = LinkBox {
-            target,
-            at,
-            port: None,
-            ch: 0,
-            cc: None,
-            auto: true,
-            omni: false,
-            mode: Mode::Default,
-            formula: Formula::Input,
-            smooth: false,
-            time: SMOOTH_DEFAULT,
-            conflicts: true,
-            all: Vec::new(),
-        };
-        // An existing link opens with its settings.
-        if let Some(l) = link_of(st, target) {
-            b.port = l.port;
-            b.ch = l.ch;
-            b.cc = Some(l.cc);
-            b.omni = l.omni;
-            b.mode = l.mode;
-            b.formula = l.formula;
-            b.smooth = l.smooth.is_some();
-            b.time = l.smooth.unwrap_or(SMOOTH_DEFAULT);
-        }
-        b
+        Self::for_link(target, at, Learn::Legacy, link_of(st, target))
     }
 
-    /// Reset: every field back to its default (spec §3).
+    pub fn for_link(target: Target, at: (f32, f32), learn: Learn, existing: Option<Link>) -> LinkBox {
+        let mut box_ = Self { at, learn, ..Self::new_blank(target) };
+        if let Some(link) = existing {
+            box_.port = link.port;
+            box_.ch = link.ch;
+            box_.cc = Some(link.cc);
+            box_.omni = link.omni;
+            box_.mode = link.mode;
+            box_.formula = link.formula;
+            box_.smooth = link.smooth.is_some();
+            box_.time = link.smooth.unwrap_or(SMOOTH_DEFAULT);
+        }
+        box_
+    }
+
+    /// Reset the settings while retaining the target and whether the link is project or global.
     pub fn reset(&mut self) {
-        *self = LinkBox { target: self.target, at: self.at, all: std::mem::take(&mut self.all), ..LinkBox::new_blank(self.target) };
+        *self = LinkBox {
+            at: self.at, all: std::mem::take(&mut self.all), learn: std::mem::take(&mut self.learn),
+            ..LinkBox::new_blank(self.target)
+        };
     }
 
     fn new_blank(target: Target) -> LinkBox {
         LinkBox {
             target,
+            learn: Learn::Legacy,
             at: (0.0, 0.0),
             port: None,
             ch: 0,
@@ -453,23 +462,29 @@ pub struct Live {
     pub glide: Option<(f32, f32, Instant, Duration)>,
 }
 
-/// The links read from `settings.txt` and their live state.
+#[derive(Debug, Clone, Copy, PartialOrd, Ord, PartialEq, Eq)]
+pub enum Priority {
+    Project,
+    PluginGlobal,
+    WindowGlobal,
+    Global,
+    Legacy,
+}
+
+/// The currently active mappings and their gesture state.
 #[derive(Debug, Default)]
 pub struct Remote {
-    pub links: Vec<Link>,
+    pub links: Vec<(Priority, Link)>,
     pub live: Vec<Live>,
-    /// The `midi_links` text `links` was read from.
-    read: Option<String>,
 }
 
 impl Remote {
-    /// The kept links, read again when `settings.txt`'s text changed.
-    pub fn sync(&mut self, st: &crate::settings_file::SettingsStore) {
-        let now = st.get(KEY);
-        if self.read != now {
-            self.links = links(st);
-            self.live = vec![Live::default(); self.links.len()];
-            self.read = now;
+    pub fn sync(&mut self, links: Vec<(Priority, Link)>) {
+        if self.links != links {
+            self.live = links.iter().map(|link| {
+                self.links.iter().position(|l| l == link).map_or_else(Live::default, |i| self.live[i])
+            }).collect();
+            self.links = links;
         }
     }
 

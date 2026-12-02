@@ -2507,7 +2507,10 @@ impl App {
     /// What the interface remembers of the old project goes when another replaces it, so none of it points into the
     /// new one: the selection, the mixer's solo memory, the scrolls, and the windows showing the old project's things.
     pub(crate) fn forget_project_ui(&mut self) {
+        self.remote = Default::default();
         let s = &mut self.state;
+        s.link_box = None;
+        s.multilink = Default::default();
         s.selected_channel = 0;
         s.selected_mixer = 1;
         s.mixer = Default::default();

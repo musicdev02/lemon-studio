@@ -476,7 +476,7 @@ fn project_rows(s: &State, root: &str, cat: u8, out: &mut Vec<Row>) {
                 }
             }
             REMOTE_CONTROL => {
-                for l in crate::remote::links(&s.session.settings) {
+                for l in crate::remote::project_links(&s.session).chain(crate::remote::links(&s.session.settings)) {
                     leaf(out, &parent, crate::remote_ui::label(s, &l), Icon::MidiControl, cat, false, Item::None);
                 }
             }

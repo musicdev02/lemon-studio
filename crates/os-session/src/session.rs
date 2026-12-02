@@ -49,6 +49,7 @@ pub struct Session {
     /// The remote control links the edit under way moved with what they drive (`remote::follow`), as (target before
     /// the edit, target now): its undo step puts them back (`control::edit`).
     pub link_moves: Vec<(crate::typein::Target, crate::typein::Target)>,
+    pub project_midi_links: Vec<crate::remote::ProjectLink>,
     /// The effects inside containers, by hosted key: mixer track, slot and member id (`App::sync_containers`). The
     /// plugin host's, kept here until it is the session's (control-plane step 7): commands find plugins by it.
     pub plugin_members: std::collections::BTreeMap<usize, (u16, u8, u32)>,
@@ -206,6 +207,7 @@ impl Session {
             samples: Default::default(),
             fx_requests: Vec::new(),
             link_moves: Vec::new(),
+            project_midi_links: Vec::new(),
             plugin_members: Default::default(),
             plugins,
             hosted_rows: Vec::new(),

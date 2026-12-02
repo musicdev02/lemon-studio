@@ -77,6 +77,7 @@ pub enum Snap {
     Commands(Vec<crate::control::Command>),
     /// The timebase on one side of its change, with the ticks it holds (`Timebase`).
     Timebase(Box<Timebase>),
+    MidiLinks(Vec<crate::remote::ProjectLink>),
 }
 
 /// The timebase on one side of its change (`timebase`), with the patterns and arrangements at that timebase, so an undo
@@ -668,6 +669,7 @@ impl Snap {
             // What each command would put back, as it is now (`swap` applies them).
             Snap::Commands(v) => Snap::Commands(v.iter().map(|c| c.now(s)).collect()),
             Snap::Timebase(_) => Snap::Timebase(Box::new(Timebase::now(s))),
+            Snap::MidiLinks(_) => Snap::MidiLinks(s.project_midi_links.clone()),
         }
     }
 
@@ -695,7 +697,7 @@ impl Snap {
             Snap::Several(v) => v.iter_mut().for_each(|x| x.rescale(from, to)),
             Snap::Commands(v) => v.iter_mut().for_each(|c| c.rescale(from, to)),
             // A timebase step's ticks are at its own timebase.
-            Snap::Timebase(_) => {}
+            Snap::Timebase(_) | Snap::MidiLinks(_) => {}
         }
     }
 
@@ -714,6 +716,7 @@ impl Snap {
             Snap::Commands(v) => {
                 crate::control::take_back_in(s, v);
             }
+            Snap::MidiLinks(links) => s.project_midi_links = links,
             Snap::Timebase(t) => {
                 let Timebase { ppq, patterns, arrangements } = *t;
                 let from = s.project.ppq.max(1);

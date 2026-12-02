@@ -2657,7 +2657,7 @@ pub fn knob_menu(s: &State, auto: Option<(u32, String, f64)>, typein: Option<cra
         items.extend(crate::automation_ui::clip_items(s, tgt));
     }
     if typein.is_some() {
-        items.extend(crate::remote_ui::menu_items(typein));
+        items.extend(crate::remote_ui::menu_items(s, typein));
     }
     if let Some(tgt) = target {
         items.extend(crate::automation_ui::controller_items(s, tgt));

@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -34,7 +35,13 @@ pub fn paint(ui: &mut Ui, s: &State, b: &LinkBox) {
     let dim = t.text_dim;
     // Title bar.
     let all = !b.all.is_empty();
-    ui.c.text(f.bold(), r.x + 10.0, r.y + 7.0, t.text, if all { "Link all parameters" } else { "Remote control settings" });
+    let title = match &b.learn {
+        crate::remote::Learn::Project(_) => "Project MIDI link",
+        crate::remote::Learn::Global(_) => "Global MIDI mapping",
+        _ if all => "Link all parameters",
+        _ => "Remote control settings",
+    };
+    ui.c.text(f.bold(), r.x + 10.0, r.y + 7.0, t.text, title);
     let x = Rect::new(r.right() - 24.0, r.y + 4.0, 20.0, 20.0);
     let hov = super::close_button(ui, x, x, Action::Remote(RAct::Close), "Close (Esc)");
     ui.c.icon(&os_ui::tabler::X, x.inset(3.0), if hov { t.tx(0xffffff) } else { t.text });

@@ -37,22 +37,33 @@ pub fn label(s: &State, l: &Link) -> String {
     format!("{what}: channel {}, ctrl {}{omni}", l.ch + 1, l.cc)
 }
 
-/// The menu's Remote control part (spec §1): Link to controller..., Override global link... (greyed), and Remove link
-/// for a linked target.
-pub fn menu_items(t: Option<Target>) -> Vec<PItem> {
-    let t = t.filter(|&t| linkable(t));
-    let mut v = vec![
+pub fn linked(s: &State, target: Target) -> bool {
+    project_link_of(&s.session, target).is_some()
+        || global_link_of(&s.session, target).is_some()
+        || link_of(&s.session.settings, canonical(target)).is_some()
+}
+
+/// The current project's direct link and the application-wide mapping have separate settings.
+pub fn menu_items(s: &State, target: Option<Target>) -> Vec<PItem> {
+    let target = target.filter(|&t| linkable(t));
+    let mut items = vec![
         PItem::head("Remote control"),
-        match t {
-            Some(t) => PItem::new("MIDI learn...", Cmd::Remote(RCmd::Link(t))),
-            None => PItem::not_yet("MIDI learn..."),
-        },
-        PItem::new("Override global mapping...", Cmd::Nothing).off(),
+        target.map_or_else(|| PItem::not_yet("MIDI learn..."), |t| PItem::new("MIDI learn...", Cmd::Remote(RCmd::Link(t)))),
+        target.filter(|&t| GlobalLink::new(&s.session, Link::new(0, 0, t)).is_some())
+            .map_or_else(|| PItem::not_yet("Override global mapping..."), |t| PItem::new("Override global mapping...", Cmd::Remote(RCmd::Global(t)))),
     ];
-    if let Some(t) = t.filter(|&t| link_of(&crate::settings_file::store(), t).is_some()) {
-        v.push(PItem::new("Remove link", Cmd::Remote(RCmd::Unlink(t))));
+    if let Some(t) = target {
+        let project = project_link_of(&s.session, t).is_some();
+        let global = global_link_of(&s.session, t).is_some();
+        let legacy = link_of(&s.session.settings, canonical(t)).is_some();
+        if project || legacy {
+            items.push(PItem::new("Remove link", Cmd::Remote(RCmd::Unlink(t))));
+        }
+        if global {
+            items.push(PItem::new("Remove global mapping", Cmd::Remote(RCmd::UnlinkGlobal(t))));
+        }
     }
-    v
+    items
 }
 
 impl App {
@@ -63,6 +74,48 @@ impl App {
             Target::Knob(KnobId::ChanPan(_)) if l.omni => Target::Knob(KnobId::ChanPan(self.state.selected_channel)),
             t => t,
         }
+    }
+
+    fn active_remote_links(&self) -> Vec<(Priority, Link)> {
+        use crate::app::Win;
+        let s = &self.state;
+        let focused = s.z.last().filter(|_| !s.no_focus && !s.settings.open).copied();
+        let globals = global_links(&s.session);
+        let plugin = globals.iter().any(|g| matches!(g.scope, Scope::Plugin(_))).then(|| {
+            let key = match focused {
+                Some(Win::Hosted(key)) => key,
+                Some(Win::Plugin) => s.plugin_channel,
+                _ => return None,
+            };
+            Some((key, s.session.plugins.descriptor(key)?.uid()))
+        }).flatten();
+        let effective = |link: Link| Link { target: canonical(self.remote_target(&link)), ..link };
+        let mut active: Vec<_> = project_links(&s.session).map(|l| (Priority::Project, effective(l))).collect();
+        let globals: Vec<_> = globals.into_iter().filter_map(|g| {
+            let mut l = g.link;
+            let priority = match g.scope {
+                Scope::Toolbar => Priority::Global,
+                Scope::Rack if matches!(focused, Some(Win::ChannelRack | Win::PianoRoll | Win::Plugin)) => Priority::WindowGlobal,
+                Scope::Mixer if focused == Some(Win::Mixer) => Priority::WindowGlobal,
+                Scope::Plugin(uid) => {
+                    let (key, _) = plugin.as_ref().filter(|(_, found)| *found == uid)?;
+                    let Target::Param(_, index) = l.target else { return None };
+                    l.target = crate::params::link_target(&s.session, *key, index);
+                    Priority::PluginGlobal
+                }
+                _ => return None,
+            };
+            Some((priority, effective(l)))
+        }).filter(|(_, global)| !active.iter().any(|(_, p)| p.target == global.target)).collect();
+        active.extend(globals);
+        let legacy: Vec<_> = links(&s.session.settings).into_iter().map(effective)
+            .filter(|legacy| !active.iter().any(|(_, active)| active.target == legacy.target)).collect();
+        active.extend(legacy.into_iter().map(|l| (Priority::Legacy, l)));
+        active
+    }
+
+    fn sync_remote_links(&mut self) {
+        self.remote.sync(self.active_remote_links());
     }
 
     /// A controller message from device `dev` (spec §2-§5): the open box detects it, Multilink links it, the links it
@@ -80,14 +133,19 @@ impl App {
             self.invalidate();
             return true;
         }
-        self.remote.sync(&self.state.session.settings);
-        let hit: Vec<usize> = (0..self.remote.links.len()).filter(|&i| self.remote.links[i].hears(port, ch, cc)).collect();
+        self.sync_remote_links();
+        let matches: Vec<_> = self.remote.links.iter().enumerate().filter_map(|(i, (priority, link))| {
+            (link.hears(port, ch, cc) && crate::typein_ui::get(&self.state, link.target).is_some())
+                .then_some((i, (*priority, *priority != Priority::Legacy && link.port.is_none())))
+        }).collect();
+        let priority = matches.iter().map(|(_, rank)| *rank).min();
+        let hit: Vec<_> = matches.into_iter().filter_map(|(i, rank)| (Some(rank) == priority).then_some(i)).collect();
         if hit.is_empty() && self.state.multilink.on {
             if let Some(t) = self.state.multilink.queue.pop_front() {
                 let mut l = Link::new(ch, cc, t);
                 l.port = port;
                 add(&self.state.session.settings, l, true);
-                self.remote.sync(&self.state.session.settings);
+                self.sync_remote_links();
                 let name = crate::typein_ui::caption(&self.state, t);
                 self.state.message = Some(format!("Linked channel {}, controller {cc} to {}", ch + 1, name.trim_start_matches("Value for ")));
                 if self.state.multilink.queue.is_empty() {
@@ -105,8 +163,8 @@ impl App {
 
     /// Link `i` gets controller value `v` (spec §5).
     fn remote_drive(&mut self, i: usize, v: u8) {
-        let l = self.remote.links[i];
-        let t = self.remote_target(&l);
+        let (_, l) = self.remote.links[i];
+        let t = l.target;
         // A rack box's position over its travel (its track over the last insert, the LED 0 / 1), a knob's value.
         let now = crate::typein_ui::position(&self.state, t).or_else(|| crate::typein_ui::get(&self.state, t));
         let Some(now) = now.map(|x| x as f32) else { return };
@@ -158,6 +216,7 @@ impl App {
         if !self.remote.busy() {
             return;
         }
+        self.sync_remote_links();
         for i in 0..self.remote.live.len() {
             let Some((from, to, since, over)) = self.remote.live[i].glide else { continue };
             let k = (crate::anim::now().duration_since(since).as_secs_f32() / over.as_secs_f32().max(1e-3)).min(1.0);
@@ -166,7 +225,7 @@ impl App {
                 self.remote.live[i].glide = None;
             }
             self.remote.live[i].set = Some(v);
-            let t = self.remote_target(&self.remote.links[i]);
+            let t = self.remote.links[i].1.target;
             self.remote_set(t, v);
         }
     }
@@ -228,16 +287,40 @@ impl App {
     /// A menu's Remote control command.
     pub fn remote_cmd(&mut self, c: RCmd) {
         match c {
-            RCmd::Link(t) => {
+            RCmd::Link(t) | RCmd::Global(t) => {
                 let (w, h) = crate::views::remote_box::SIZE;
                 let (sw, sh) = self.state.screen;
                 let at = ((self.mouse.0 - 20.0).clamp(0.0, (sw - w).max(0.0)), (self.mouse.1 - 20.0).clamp(0.0, (sh - h).max(0.0)));
-                self.state.link_box = Some(LinkBox::new(&self.state.session.settings, t, at));
+                crate::control_ui::settle_ids(&mut self.state);
+                let s = &self.state.session;
+                let wanted = Link::new(0, 0, t);
+                let (learn, old) = if matches!(c, RCmd::Global(_)) {
+                    let Some(key) = GlobalLink::new(s, wanted) else { return };
+                    (Learn::Global(key), global_link_of(s, t))
+                } else {
+                    let Some(key) = ProjectLink::new(s, wanted) else { return };
+                    (Learn::Project(key), project_link_of(s, t).or_else(|| link_of(&s.settings, canonical(t))))
+                };
+                self.state.link_box = Some(LinkBox::for_link(t, at, learn, old));
                 self.state.message = Some("Just move your MIDI controller".into());
             }
             RCmd::Unlink(t) => {
-                remove(&self.state.session.settings, t);
+                let s = &mut self.state.session;
+                if project_link_of(s, t).is_some() {
+                    put_project_link(s, t, None, false);
+                } else {
+                    remove(&s.settings, canonical(t));
+                }
+                self.sync_remote_links();
                 self.state.message = Some("Link removed".into());
+            }
+            RCmd::UnlinkGlobal(t) => {
+                let s = &self.state.session;
+                if let Some(key) = GlobalLink::new(s, Link::new(0, 0, t)) {
+                    put_global_link(s, key, true, false);
+                }
+                self.sync_remote_links();
+                self.state.message = Some("Global mapping removed".into());
             }
             RCmd::LinkAll(key) => {
                 self.params_tick();
@@ -292,8 +375,28 @@ impl App {
         }
         match b.link() {
             Some(l) => {
-                add(&self.state.session.settings, l, b.conflicts);
-                let name = crate::typein_ui::caption(&self.state, b.target);
+                let s = &mut self.state.session;
+                let target = match b.learn {
+                    Learn::Legacy => {
+                        add(&s.settings, l, b.conflicts);
+                        l.target
+                    }
+                    Learn::Project(key) => {
+                        let key = key.configured(l);
+                        let Some(resolved) = key.resolve(s) else {
+                            self.state.message = Some("The target control is gone".into());
+                            return self.invalidate();
+                        };
+                        put_project_link(s, resolved.target, Some(key), b.conflicts);
+                        resolved.target
+                    }
+                    Learn::Global(key) => {
+                        put_global_link(s, key.configured(l), false, b.conflicts);
+                        l.target
+                    }
+                };
+                self.sync_remote_links();
+                let name = crate::typein_ui::caption(&self.state, target);
                 self.state.message = Some(format!("Linked channel {}, controller {} to {}", l.ch + 1, l.cc, name.trim_start_matches("Value for ")));
             }
             None => self.state.message = Some("No controller: nothing linked".into()),

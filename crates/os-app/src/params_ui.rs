@@ -149,8 +149,8 @@ fn parameter_items(s: &State, param: Option<(usize, usize)>, create: Option<(u32
     }
     // spec: ui/remote-control.md §1. Ticked on a parameter an automation clip drives (FL observed) or a controller
     // is linked to.
-    let linked = driven.is_some() || link.is_some_and(|t| crate::remote::link_of(&s.session.settings, t).is_some());
-    let mut remote = crate::remote_ui::menu_items(link);
+    let linked = driven.is_some() || link.is_some_and(|t| crate::remote_ui::linked(s, t));
+    let mut remote = crate::remote_ui::menu_items(s, link);
     if let Some(link) = remote.iter_mut().find(|i| i.label == "MIDI learn...") {
         link.mark = Mark::Check(linked);
     }
@@ -583,6 +583,31 @@ mod tests {
 
     #[test]
     #[cfg(feature = "stock-parametric-eq-2")]
+    fn global_plugin_mapping_applies_to_the_focused_instance_of_the_same_plugin() {
+        use crate::app::Win;
+        let (mut app, first) = eq_app();
+        app.state.session.project.get_mut().mixer[3].slots[1] =
+            app.state.session.project.mixer[2].slots[1].clone();
+        crate::control_ui::settle_ids(&mut app.state);
+        app.sync_effects();
+        let second = fx_key(3, 1);
+        assert_eq!(app.browse_params(second), None);
+        let m = row_menu(&mut app, first, 35);
+        let item = entry(&m, "Override global mapping...");
+        assert!(item.enabled);
+        crate::playlist::run(&mut app, item.cmd);
+        assert!(app.remote_cc("Test", 0, 74, 25));
+        app.state.raise(Win::Mixer);
+        assert!(!app.remote_cc("Test", 0, 74, 127));
+        assert_eq!(param_value(&app.state, first, 35), Some(0.5));
+        app.state.raise(Win::Hosted(second));
+        assert!(app.remote_cc("Test", 0, 74, 127));
+        assert_eq!(param_value(&app.state, second, 35), Some(1.0));
+        assert_eq!(param_value(&app.state, first, 35), Some(0.5));
+    }
+
+    #[test]
+    #[cfg(feature = "stock-parametric-eq-2")]
     fn parameter_menu_set_edit_clip_and_link() {
         let (mut a, key) = eq_app();
         let m = row_menu(&mut a, key, 35);
@@ -595,7 +620,7 @@ mod tests {
         let piano = entry(&m, "Edit automation in piano roll");
         assert!(!piano.enabled && piano.cmd == Cmd::Nothing);
         assert!(!entry(&m, "Edit automation clip...").enabled);
-        assert!(!entry(&m, "Override global mapping...").enabled);
+        assert!(entry(&m, "Override global mapping...").enabled);
         assert_eq!(entry(&m, "MIDI learn...").mark, Mark::Check(false));
 
         // Set... on Main level (continuous, at its default 0.5): default, then the quarters, with the plugin's text.
