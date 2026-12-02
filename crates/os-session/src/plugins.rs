@@ -919,6 +919,11 @@ impl Plugins {
         self.hosted.get(&key).and_then(|h| h.plugin.lock().ok()).map(|p| p.extra_output_names()).unwrap_or_default()
     }
 
+    /// Selectable inputs by the instance's physical auxiliary bus ordinal.
+    pub fn extra_input_names(&self, key: usize) -> Vec<Option<String>> {
+        self.hosted.get(&key).and_then(|h| h.plugin.lock().ok()).map(|p| p.extra_input_names()).unwrap_or_default()
+    }
+
     /// Restores a `state` blob into the instance under `key`.
     pub fn set_state(&self, key: usize, data: &[u8]) -> bool {
         self.hosted.get(&key).and_then(|h| h.plugin.lock().ok()).is_some_and(|mut p| p.load_state(data))

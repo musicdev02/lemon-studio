@@ -1005,6 +1005,18 @@ impl HostedOutput {
     }
 }
 
+/// Higher hosted input buses use the same mixer cable numbering as the first key, with their own pads.
+struct HostedInput {
+    bus: usize,
+    port: usize,
+    source: Option<usize>,
+    pad: pdc::Pad,
+    audio: Vec<f32>,
+}
+
+/// CLAP and VST3 support up to 64 audio buses in the host, including the main input.
+pub const MAX_HOSTED_AUX_INPUTS: usize = 63;
+
 /// One filled mixer slot: Lemon Studio's own effect or a hosted plugin, with the slot's switch and stored mix level
 /// (0..12800) and its dry level as it glides (spec: audio/mixer.md "An effect slot").
 struct FxSlot {
@@ -1033,6 +1045,7 @@ struct FxSlot {
     ports: [usize; 2],
     main: Option<usize>,
     main_pad: pdc::Pad,
+    aux_inputs: Vec<HostedInput>,
     aux_outputs: Vec<HostedOutput>,
 }
 
@@ -1059,6 +1072,7 @@ impl FxSlot {
             ports: [0; 2],
             main: None,
             main_pad: pdc::Pad::default(),
+            aux_inputs: Vec::new(),
             aux_outputs: Vec::new(),
         }
     }
@@ -2100,6 +2114,17 @@ impl Engine {
         }
     }
 
+    /// Configures buses after the first key. Each entry selects a mixer input counted from 1, or silence at zero.
+    pub fn set_effect_aux_inputs(&mut self, track: usize, slot: usize, ports: &[usize]) {
+        let Some(fx) = self.tracks.get_mut(track).and_then(|t| t.effects.iter_mut().find(|e| e.slot == slot)) else { return };
+        if matches!(fx.fx, Fx::Hosted(_)) {
+            fx.aux_inputs = ports.iter().copied().take(MAX_HOSTED_AUX_INPUTS - 1).enumerate().filter_map(|(i, port)| {
+                (port != 0).then(|| HostedInput { bus: i + 1, port, source: None, pad: pdc::Pad::default(), audio: Vec::new() })
+            }).collect();
+            self.pdc.due = true;
+        }
+    }
+
     /// Assigns the first auxiliary output of a hosted effect to one of its track's forward cables.
     /// The ordinary cable may have zero gain. Returns false if the slot or destination cannot carry it.
     pub fn set_effect_output(&mut self, track: usize, slot: usize, dest: Option<usize>) -> bool {
@@ -2708,6 +2733,9 @@ impl Engine {
                 fx.dry_pad.clear();
                 fx.key_pad.clear();
                 fx.main_pad.clear();
+                for input in &mut fx.aux_inputs {
+                    input.pad.clear();
+                }
                 fx.aux_outputs.iter_mut().for_each(HostedOutput::clear);
             }
         }
@@ -3171,6 +3199,11 @@ impl Engine {
                             }
                             if a.main_input() == b.main_input() {
                                 a.main_pad = std::mem::take(&mut b.main_pad);
+                            }
+                            for next in &mut a.aux_inputs {
+                                if let Some(prev) = b.aux_inputs.iter_mut().find(|prev| (prev.bus, prev.port) == (next.bus, next.port)) {
+                                    std::mem::swap(next, prev);
+                                }
                             }
                             for next in &mut a.aux_outputs {
                                 if let Some(prev) = b.aux_outputs.iter_mut().find(|prev| (prev.bus, prev.dest) == (next.bus, next.dest)) {
@@ -4959,6 +4992,18 @@ fn mix_track(lane: Lane, cx: &multicore::MixCx, s: &mut multicore::MixScratch) {
             let feed = |s: Option<usize>| s.and_then(|s| unsafe { cx.keys.get(s) }).filter(|k| k.len() == buf.len());
             let key = feed(fx.key).map(|k| (k, &mut *key_buf));
             let main = feed(fx.main).map(|k| (k, &mut *main_buf));
+            for input in &mut fx.aux_inputs {
+                input.audio.clear();
+                if let Some(samples) = feed(input.source) {
+                    s.aux_input.clear();
+                    s.aux_input.extend_from_slice(samples);
+                    input.pad.run(&mut s.aux_input);
+                    input.audio.extend(s.aux_input.chunks_exact(2).map(|f| f[0]));
+                    input.audio.extend(s.aux_input.chunks_exact(2).map(|f| f[1]));
+                } else {
+                    input.pad.clear();
+                }
+            }
             let extra = (t, &track.routes[..], &mut *out, track.on);
             fx.skipped = run_slot(fx, buf, cx.rate, limit, (cx.song, cx.tick), dry, l, r, (&mut *until, cx.wait, cx.export, &mut *missed), &mut *moved, extra, (key, main), cx.auto_bypass);
         }
@@ -5383,7 +5428,8 @@ fn run_slot(
     // passes its silent input on without running the effect, until sound reaches the effect again (its input, the
     // sidechain or the main bus it takes).
     let smart = fx.smart && auto;
-    let quiet_in = smart && auto_bypass::silent(buf) && key.is_none_or(auto_bypass::silent) && main.is_none_or(auto_bypass::silent);
+    let quiet_in = smart && auto_bypass::silent(buf) && key.is_none_or(auto_bypass::silent) && main.is_none_or(auto_bypass::silent)
+        && fx.aux_inputs.iter().all(|input| auto_bypass::silent(&input.audio));
     if smart {
         let hold = match &fx.fx {
             Fx::Own(e, _) => e.quiet_hold(),
@@ -5482,8 +5528,27 @@ fn run_slot(
             l.resize((2 + count * 2) * n, 0.0);
             let ((il, rest), (ir, kr)) = (l.split_at_mut(n), r.split_at_mut(n));
             let (kl, aux) = rest.split_at_mut(n);
+            let processed = if fx.aux_inputs.is_empty() {
+                if outputs.is_empty() {
+                    h.process_fx_keyed(rate, il, ir, (kl, kr));
+                    true
+                } else {
+                    h.process_fx_extra(rate, il, ir, Some((kl, kr)), aux)
+                }
+            } else {
+                let mut inputs = [None; MAX_HOSTED_AUX_INPUTS];
+                inputs[0] = Some((&kl[..], &kr[..]));
+                let mut end = 1;
+                for route in &fx.aux_inputs {
+                    if route.audio.len() == 2 * n {
+                        inputs[route.bus] = Some(route.audio.split_at(n));
+                        end = route.bus + 1;
+                    }
+                }
+                h.process_fx_buses(rate, il, ir, &inputs[..end], aux)
+            };
             if !outputs.is_empty() {
-                if h.process_fx_extra(rate, il, ir, Some((kl, kr)), aux) {
+                if processed {
                     for route in outputs {
                         let start = usize::from(route.bus) * 2 * n;
                         let (al, ar) = aux[start..start + 2 * n].split_at(n);
@@ -5500,8 +5565,6 @@ fn run_slot(
                 } else {
                     outputs.iter_mut().for_each(HostedOutput::clear);
                 }
-            } else {
-                h.process_fx_keyed(rate, il, ir, (kl, kr));
             }
             for (i, f) in buf.chunks_exact_mut(2).enumerate() {
                 f[0] = l[i];
@@ -11106,6 +11169,68 @@ mod tests {
         }
     }
 
+    struct BusTestDelay(pdc::Pad);
+
+    impl crate::HostedEffect for BusTestDelay {
+        fn process_fx(&mut self, _: u32, l: &mut [f32], r: &mut [f32]) {
+            let mut stereo: Vec<_> = l.iter().zip(r.iter()).flat_map(|(&l, &r)| [l, r]).collect();
+            self.0.run(&mut stereo);
+            for ((l, r), pair) in l.iter_mut().zip(r).zip(stereo.chunks_exact(2)) {
+                (*l, *r) = (pair[0], pair[1]);
+            }
+        }
+        fn reported_delay_fx(&self) -> u32 { self.0.len() as u32 }
+    }
+
+    #[test]
+    fn higher_effect_input_cancels_its_delayed_first_key_when_aligned() {
+        struct Difference;
+        impl crate::HostedEffect for Difference {
+            fn process_fx(&mut self, _: u32, _: &mut [f32], _: &mut [f32]) {}
+            fn process_fx_keyed(&mut self, _: u32, l: &mut [f32], r: &mut [f32], key: crate::EffectInput<'_>) {
+                l.copy_from_slice(key.0);
+                r.copy_from_slice(key.1);
+            }
+            fn process_fx_buses(&mut self, rate: u32, l: &mut [f32], r: &mut [f32], inputs: &[Option<crate::EffectInput<'_>>], _: &mut [f32]) -> bool {
+                self.process_fx_keyed(rate, l, r, inputs[0].unwrap());
+                let (higher_l, higher_r) = inputs[2].unwrap();
+                for (dst, src) in l.iter_mut().zip(higher_l).chain(r.iter_mut().zip(higher_r)) {
+                    *dst -= src;
+                }
+                true
+            }
+        }
+        let mut p = insert_project();
+        p.mixer.push(os_model::MixerTrack::new(3));
+        p.patterns[0].notes = vec![Note { channel: 0, ..long_note(0, 192, 0) }, Note { channel: 1, ..long_note(0, 192, 0) }];
+        p.channels[0].mixer_track = 2;
+        p.channels.push(Channel { index: 1, mixer_track: 3, ..p.channels[0].clone() });
+        for t in [2, 3] {
+            p.mixer[t].routes = vec![1];
+            p.mixer[t].send_levels = vec![(1, 0.0)];
+        }
+        let render = |higher| {
+            let mut engine = Engine::new(&p, &mut SampleLibrary::new(None), 44100, PlayMode::Pattern(1));
+            let mut pad = pdc::Pad::default();
+            pad.set_len(600);
+            engine.set_effect(2, 0, Arc::new(Mutex::new(BusTestDelay(pad))));
+            engine.set_effect(1, 0, Arc::new(Mutex::new(Difference)));
+            engine.set_effect_ports(1, 0, 0, 1);
+            if higher {
+                engine.set_effect_aux_inputs(1, 0, &[0, 2]);
+            }
+            let out = engine.render_all(512);
+            if higher {
+                let fx = &engine.tracks[1].effects[0];
+                assert_eq!(fx.key_pad.len(), 0);
+                assert_eq!(fx.aux_inputs[0].pad.len(), 600);
+            }
+            out
+        };
+        assert!(peak(&render(false), 0) > 0.1);
+        assert!(peak(&render(true), 0) < 1e-6);
+    }
+
     /// spec: audio/sidechain.md "Hosted plugins' input buses": on insert 1, which plays in both beats, a hosted plugin's
     /// auxiliary port N hears the track's N-th input (insert 2 plays in the first beat, insert 3 in the second, both
     /// routed in at level 0), port 0 or one past the last input the track's own audio; a main port takes that input
@@ -11200,18 +11325,6 @@ mod tests {
             }
         }
 
-        struct Delay(pdc::Pad);
-        impl HostedEffect for Delay {
-            fn process_fx(&mut self, _: u32, l: &mut [f32], r: &mut [f32]) {
-                let mut stereo: Vec<_> = l.iter().zip(r.iter()).flat_map(|(&l, &r)| [l, r]).collect();
-                self.0.run(&mut stereo);
-                for ((l, r), pair) in l.iter_mut().zip(r).zip(stereo.chunks_exact(2)) {
-                    (*l, *r) = (pair[0], pair[1]);
-                }
-            }
-            fn reported_delay_fx(&self) -> u32 { self.0.len() as u32 }
-        }
-
         let mut p = insert_project();
         p.mixer = (0..6).map(os_model::MixerTrack::new).collect();
         p.mixer[5].routes.clear();
@@ -11235,10 +11348,10 @@ mod tests {
         engine.set_effect(1, 0, Arc::new(Mutex::new(Aux(working.clone()))));
         let mut pad = pdc::Pad::default();
         pad.set_len(600);
-        engine.set_effect(1, 1, Arc::new(Mutex::new(Delay(pad))));
+        engine.set_effect(1, 1, Arc::new(Mutex::new(BusTestDelay(pad))));
         let mut late = pdc::Pad::default();
         late.set_len(900);
-        engine.set_effect(4, 0, Arc::new(Mutex::new(Delay(late))));
+        engine.set_effect(4, 0, Arc::new(Mutex::new(BusTestDelay(late))));
         assert!(!engine.set_effect_output(1, 0, Some(1)), "a slot cannot feed its own track");
         assert!(!engine.set_effect_output(2, 0, Some(1)), "a missing return path cannot be selected");
         assert!(engine.set_effect_output(1, 0, Some(2)));

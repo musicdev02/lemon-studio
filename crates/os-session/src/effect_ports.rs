@@ -17,18 +17,24 @@ pub const VOCODEX_FILE_NAME: &str = "Vocodex";
 /// of a track's input counted from 1, 0 for none (spec: audio/sidechain.md "Hosted plugins' input buses"). Vocodex
 /// slots use the inputs identified by their modulator and carrier selectors.
 pub fn slot_ports(project: &Project, track: usize, slot: usize) -> (usize, usize) {
+    let (main, key, _) = slot_input_ports(project, track, slot);
+    (main, key)
+}
+
+/// The main, first key, and higher input assignments, in physical bus order. Zero is unassigned.
+pub fn slot_input_ports(project: &Project, track: usize, slot: usize) -> (usize, usize, Vec<usize>) {
     let Some(s) = project.mixer.iter().find(|m| usize::from(m.index) == track).and_then(|m| m.slots.get(slot)?.as_ref()) else {
-        return (0, 0);
+        return (0, 0, Vec::new());
     };
     if s.name.eq_ignore_ascii_case(VOCODEX_FILE_NAME) {
-        return vocoder_ports(&s.state);
+        let (main, key) = vocoder_ports(&s.state);
+        return (main, key, Vec::new());
     }
     if s.name != WRAPPER {
-        return (0, 0);
+        return (0, 0, Vec::new());
     }
-    let ports = wrapper::input_ports(&s.state);
-    let port = |b: usize| ports.get(b).map_or(0, |&p| p.max(0) as usize);
-    (port(0), port(1))
+    let mut ports = wrapper::input_ports(&s.state).into_iter().map(|port| port.max(0) as usize);
+    (ports.next().unwrap_or(0), ports.next().unwrap_or(0), ports.take(os_engine::MAX_HOSTED_AUX_INPUTS - 1).collect())
 }
 
 fn vocoder_ports(raw: &[u8]) -> (usize, usize) {
@@ -173,17 +179,19 @@ pub fn slot_output_routes(project: &Project, track: usize, slot: usize) -> impl 
 pub fn attach_effects(e: &mut os_engine::Engine, project: &Project, fx: impl IntoIterator<Item = (usize, usize, os_engine::SharedEffect)>) {
     for (t, s, f) in fx {
         e.set_effect(t, s, f);
-        let (main, aux) = slot_ports(project, t, s);
-        e.set_effect_ports(t, s, main, aux);
+        let (main, key, aux) = slot_input_ports(project, t, s);
+        e.set_effect_ports(t, s, main, key);
+        e.set_effect_aux_inputs(t, s, &aux);
         for (bus, destination) in slot_output_routes(project, t, s) {
             e.set_effect_output_bus(t, s, bus, Some(destination));
         }
     }
 }
 
-#[cfg(all(test, feature = "stock-vocoder"))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "stock-vocoder")]
     use os_engine::effects::vocoder as dsp;
     use os_engine::{Engine, PlayMode, SampleLibrary};
     use os_model::{Id, Note, SlotPlugin};
@@ -214,6 +222,7 @@ mod tests {
         (dir, project)
     }
 
+    #[cfg(feature = "stock-vocoder")]
     fn vocoder_state(modulator: i32, carrier: i32) -> Vec<u8> {
         let mut raw = dsp::default_state();
         let at = dsp::settings_at(&raw).unwrap();
@@ -238,6 +247,79 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the installed multi-bus CLAP fixture"]
+    fn an_installed_effect_routes_higher_input_buses_through_save_and_reopen() {
+        let path = std::env::var_os("OS_CLAP_AUX_INPUT_FIXTURE").expect("set OS_CLAP_AUX_INPUT_FIXTURE to the installed Multi Input Fixture.clap");
+        use crate::control::{Command, run_in, settle_in, take_back_in};
+        use crate::plugins::{Available, fx_key};
+        let library = crate::plugins::load_file(std::path::Path::new(&path), os_host::Format::Clap).unwrap();
+        let desc = library.plugins().iter().find(|d| d.is_effect()).unwrap().clone();
+        let session = |p| {
+            let mut ses = crate::session::Session::new(p, crate::transport::Transport::new(None), crate::settings_file::SettingsStore::memory());
+            ses.plugins.effects.push(Available { lib: library.clone(), desc: desc.clone() });
+            ses.plugins.set_rate(RATE);
+            ses
+        };
+        let (dir, mut project) = input_wavs("installed-aux-inputs");
+        project.mixer.push(os_model::MixerTrack::new(4));
+        project.mixer[4].routes.clear();
+        project.mixer[1].routes.push(4);
+        project.mixer[1].send_levels.push((4, 0.0));
+        const EXTRA_RECORD: u32 = 128;
+        let opaque = vec![9, 32, 77, 121];
+        let base = wrapper::encode(None, &crate::project_plugins::plugin_ref(&desc, Vec::new()));
+        let mut records = wrapper::Records::parse(&base).unwrap();
+        records.set(EXTRA_RECORD, opaque.clone());
+        let state = wrapper::set_input_port(&records.to_bytes(), 1, 1).unwrap();
+        project.mixer[1].slots[0] = Some(SlotPlugin { id: Id::NONE, name: WRAPPER.into(), state });
+        let mut saved = session(project);
+        settle_in(&mut saved);
+        let track = saved.project.mixer[1].id.0;
+        crate::project_plugins::sync_wrapped(&mut saved);
+        assert_eq!(saved.plugins.descriptor(fx_key(1, 0)).unwrap().name, desc.name);
+        let choose = |bus, port| Command::SetSlotAuxInput { track, slot: 0, bus, port };
+        assert!(run_in(&mut saved, vec![choose(2, 2)]).is_err(), "the middle input is disabled");
+        assert!(run_in(&mut saved, vec![choose(3, 3)]).is_err(), "the cable does not exist");
+        let (_, undo) = run_in(&mut saved, vec![choose(3, 2)]).unwrap();
+        assert_eq!(slot_input_ports(&saved.project, 1, 0), (0, 1, vec![0, 2]));
+        let redo = take_back_in(&mut saved, undo);
+        assert_eq!(slot_input_ports(&saved.project, 1, 0), (0, 1, Vec::new()));
+        take_back_in(&mut saved, redo);
+        let destination = saved.project.mixer[4].id.0;
+        run_in(&mut saved, vec![Command::SetSlotOutput { track, slot: 0, bus: 0, destination: Some(destination) }]).unwrap();
+
+        let render = |ses: &crate::session::Session| {
+            let mut engine = Engine::new(&ses.project, &mut SampleLibrary::new(None), RATE, PlayMode::Pattern(1));
+            attach_effects(&mut engine, &ses.project, ses.plugins.effects());
+            engine
+        };
+        let [own, key, room] = amplitudes(render(&saved));
+        assert!(own > 0.05 && key > 0.02 && room > 1.7 * key, "own {own}, key {key}, room {room}");
+        let file = dir.join("Inputs.lemon");
+        let (result, message) = crate::project_io::save(&mut saved, &file);
+        assert!(result.is_ok(), "{message}");
+        let mut opened = session(Project::default());
+        crate::project_io::open_headless(&mut opened, &file).unwrap();
+        crate::project_plugins::sync_wrapped(&mut opened);
+        assert_eq!(opened.plugins.descriptor(fx_key(1, 0)).unwrap().name, desc.name);
+        assert_eq!(slot_input_ports(&opened.project, 1, 0), (0, 1, vec![0, 2]));
+        let slot = opened.project.mixer[1].slots[0].as_ref().unwrap();
+        assert_eq!(wrapper::Records::parse(&slot.state).unwrap().get(EXTRA_RECORD), Some(opaque.as_slice()));
+        let after = amplitudes(render(&opened));
+        assert!(after.iter().zip([own, key, room]).all(|(a, b)| (a - b).abs() < 1e-5));
+        let mut stems = render(&opened);
+        stems.set_track_capture(true);
+        stems.render_ticks(20, &mut Vec::new());
+        let outs = stems.take_track_audio();
+        assert!(outs[4].chunks_exact(2).any(|f| f[0] > 0.05 && f[1] < -0.05), "extra output survives alongside both inputs");
+        run_in(&mut opened, vec![choose(3, 0)]).unwrap();
+        let [_, still_key, no_room] = amplitudes(render(&opened));
+        assert!((still_key - key).abs() < 1e-5 && no_room < 1e-4);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(feature = "stock-vocoder")]
     fn vocodex_routes_two_external_wavs_without_replacing_the_dry_track() {
         let (dir, project) = input_wavs("dual-vocoder");
 
@@ -271,6 +353,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "stock-vocoder")]
     fn wrapped_vocoder_main_and_sidechain_choices_survive_save_and_reopen() {
         use crate::control::{Command, host::host_commands, run_in, settle_in};
         use crate::plugins::{LEMON_VOCODER, Plugins, fx_key};

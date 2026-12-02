@@ -90,6 +90,7 @@ pub(super) struct MixScratch {
     pub r: Vec<f32>,
     pub key: Vec<f32>,
     pub main: Vec<f32>,
+    pub aux_input: Vec<f32>,
     pub rec: Vec<f32>,
 }
 
@@ -537,7 +538,10 @@ impl Multicore {
             sig.push(m.routes.len() as u32);
             sig.extend(m.routes.iter().map(|r| r.dest as u32));
             sig.push(m.effects.len() as u32);
-            sig.extend(m.effects.iter().flat_map(|f| [f.key.map_or(none, |k| k as u32), f.main.map_or(none, |k| k as u32)]));
+            for f in &m.effects {
+                sig.extend([f.key.map_or(none, |k| k as u32), f.main.map_or(none, |k| k as u32), f.aux_inputs.len() as u32]);
+                sig.extend(f.aux_inputs.iter().map(|input| input.source.map_or(none, |k| k as u32)));
+            }
         }
         if *sig == self.sig {
             return;
@@ -560,7 +564,7 @@ impl Multicore {
                 }
             }
             for f in &m.effects {
-                for k in [f.key, f.main].into_iter().flatten().filter(|&k| k != s && k < n) {
+                for k in [f.key, f.main].into_iter().chain(f.aux_inputs.iter().map(|input| input.source)).flatten().filter(|&k| k != s && k < n) {
                     self.edges.push((pos[k].min(pos[s]), pos[k].max(pos[s])));
                 }
             }

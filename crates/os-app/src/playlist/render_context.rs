@@ -68,7 +68,7 @@ fn effect_inputs(project: &Project) -> (Vec<BTreeSet<usize>>, Vec<BTreeSet<usize
             (i != t && source.routes.contains(&(t as u16))).then_some(i)
         }).collect();
         for (slot, effect) in track.slots.iter().enumerate().filter_map(|(i, s)| Some((i, s.as_ref()?))) {
-            let (main, key) = crate::effect_ports::slot_ports(project, t, slot);
+            let (main, key, aux) = crate::effect_ports::slot_input_ports(project, t, slot);
             let limiter = effect.name == "Fruity Limiter";
             let vocoder = effect.name.eq_ignore_ascii_case(crate::effect_ports::VOCODEX_FILE_NAME);
             let key = if limiter {
@@ -82,6 +82,11 @@ fn effect_inputs(project: &Project) -> (Vec<BTreeSet<usize>>, Vec<BTreeSet<usize
                 incoming.get(index).or_else(|| incoming.last().filter(|_| limiter || vocoder)).copied()
             };
             main_inputs[t].extend(input(main));
+            // Higher auxiliary buses can contribute audio in their own right. Keep unselected donor clips out of
+            // a stem when an assigned cable can send them directly into the effect.
+            main_inputs[t].extend(aux.into_iter().filter_map(input).filter(|&source| {
+                crate::effect_ports::valid_output(project, project.mixer[source].index, track.index)
+            }));
             if let Some(source) = input(key) {
                 // Vocodex can mix the carrier or modulator directly into its output, including from a zero-level send.
                 let wrapped_vocoder = crate::project_plugins::wrapped_slot(effect)

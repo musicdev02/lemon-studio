@@ -395,6 +395,8 @@ pub enum Command {
     },
     /// The input port a wrapped effect processes on its main bus. Zero takes the effect track's own audio.
     SetSlotMainInput { track: u32, slot: u8, port: u32 },
+    /// A wrapper audio bus after the first key, and the incoming mixer cable it uses. Zero disconnects it.
+    SetSlotAuxInput { track: u32, slot: u8, bus: u8, port: u32 },
     /// Assigns a zero-based auxiliary effect output to an existing cable, by destination track ID.
     SetSlotOutput { track: u32, slot: u8, #[serde(default)] bus: u8, destination: Option<u32> },
 
@@ -1612,6 +1614,7 @@ impl Command {
             Command::RemoveEffect { .. } => "Remove effect",
             Command::SetSlot { .. } => "Effect slot",
             Command::SetSlotMainInput { .. } => "Main input",
+            Command::SetSlotAuxInput { .. } => "Effect input",
             Command::SetSlotOutput { .. } => "Effect output",
             Command::AddPattern { .. } => "Add pattern",
             Command::CopyPattern { .. } => "Make unique",
@@ -1781,7 +1784,8 @@ impl Command {
                 Taken::Track(Box::new(p.mixer[track_place_including_current(p, *track)?].clone()))
             }
             Command::SetTrack { track, .. } | Command::ResetTrack { track }
-            | Command::SetSlotMainInput { track, .. } => {
+            | Command::SetSlotMainInput { track, .. }
+            | Command::SetSlotAuxInput { track, .. } => {
                 Taken::Track(Box::new(p.mixer[track_place(p, *track)?].clone()))
             }
             Command::AddEffect { track, .. } | Command::RemoveEffect { track, .. } => {
@@ -2848,6 +2852,21 @@ impl Command {
                 let t = track_number(&s.project, track)?;
                 if !crate::project_plugins::set_slot_main_input(s.project.get_mut(), &s.plugins, t, slot, port as usize) {
                     return Err("This effect does not use the wrapper's main input".into());
+                }
+                none
+            }
+
+            Command::SetSlotAuxInput { track, slot, bus, port } => {
+                let dest = track_number(&s.project, track)?;
+                if let Some(i) = port.checked_sub(1) {
+                    let inputs = crate::edit::mixer::inputs(s, dest);
+                    let source = inputs.get(i as usize).copied().ok_or("That mixer input is unavailable")?;
+                    if !crate::effect_ports::valid_output(&s.project, source, dest) {
+                        return Err("Choose an existing mixer cable without feedback".into());
+                    }
+                }
+                if !crate::project_plugins::set_slot_aux_input(s.project.get_mut(), &s.plugins, dest, slot, usize::from(bus), port as usize) {
+                    return Err("This effect does not have that auxiliary input".into());
                 }
                 none
             }

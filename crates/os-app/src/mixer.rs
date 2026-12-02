@@ -198,6 +198,7 @@ pub enum MCmd {
     SlotSidechain(u8, usize),
     /// Main input ▸ for a wrapped effect. Zero keeps the effect track's input.
     SlotMainInput(u8, usize),
+    SlotAuxInput(u8, u8, usize),
     SlotOutput(u8, u8, Option<u16>),
     /// A track's audio input and output as stored (-1: none), its record source and its monitor mode (spec:
     /// audio/track-io.md §1.6).
@@ -1450,6 +1451,13 @@ pub fn slot_menu(app: &App, slot: u8, x: f32, y: f32) -> Popup {
     if crate::project_plugins::slot_has_main_input(&s.session.project, &s.session.plugins, s.selected_mixer, slot) {
         let main = slot_input_items(s, slot, 0, "Own track", |port| MCmd::SlotMainInput(slot, port));
         items.push(PItem::sub("Main input", main));
+        for (bus, name) in s.session.plugins.extra_input_names(key).into_iter().enumerate().take(os_engine::MAX_HOSTED_AUX_INPUTS).skip(1) {
+            if let Some(name) = name {
+                let bus = bus + 1;
+                let choices = slot_input_items(s, slot, bus, "None", |port| MCmd::SlotAuxInput(slot, bus as u8, port));
+                items.push(PItem::sub(format!("Input ({name})"), choices));
+            }
+        }
     }
     for (bus, name) in s.session.plugins.extra_output_names(key).into_iter().enumerate().take(256) {
         items.push(PItem::sub(format!("Output ({name})"), slot_output_items(s, slot, bus as u8)));
@@ -1527,6 +1535,9 @@ fn slot_input_items(s: &State, slot: u8, bus: usize, default: &'static str, comm
     });
     let mut items = vec![PItem::new(default, Cmd::Mixer(command(0))).mark(Mark::Radio(now == 0))];
     for (i, n) in inputs(&s.session, t).into_iter().enumerate() {
+        if bus >= 2 && !crate::effect_ports::valid_output(&s.session.project, n, t) {
+            continue;
+        }
         items.push(PItem::new(format!("{}. {}", i + 1, name(&s.session, n)), Cmd::Mixer(command(i + 1))).mark(Mark::Radio(now == i + 1)));
     }
     items
@@ -2019,6 +2030,11 @@ fn run_now(app: &mut App, c: MCmd) -> Option<String> {
             track_ids(s);
             let c = id_of(s, s.selected_mixer).map(|track| Command::SetSlotMainInput { track, slot, port: port as u32 });
             c.and_then(|c| apply(s, "Main input", vec![c]))
+        }
+        MCmd::SlotAuxInput(slot, bus, port) => {
+            track_ids(s);
+            let c = id_of(s, s.selected_mixer).map(|track| Command::SetSlotAuxInput { track, slot, bus, port: port as u32 });
+            c.and_then(|c| apply(s, "Effect input", vec![c]))
         }
         MCmd::SlotOutput(slot, bus, dest) => {
             track_ids(s);

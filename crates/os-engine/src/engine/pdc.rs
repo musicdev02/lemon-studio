@@ -391,6 +391,13 @@ impl Engine {
         // Sidechain inputs: the track each slot listens to, its output delayed to be as late as the audio at the slot
         // (spec: audio/sidechain.md "Sidechain input").
         let mut keyed = vec![false; n];
+        let mut order_at = Vec::new();
+        if self.tracks.iter().flat_map(|track| &track.effects).any(|slot| !slot.aux_inputs.is_empty()) {
+            order_at.resize(n, usize::MAX);
+            for (at, &track) in self.order.iter().enumerate() {
+                order_at[track] = at;
+            }
+        }
         for t in 0..n {
             for i in 0..self.tracks[t].effects.len() {
                 let fx = &self.tracks[t].effects[i];
@@ -405,11 +412,26 @@ impl Engine {
                 let (src, main) = (pick(fx.key_input()), pick(fx.main_input()));
                 let late = |s: Option<usize>| s.map_or(0, |s| (self.pdc.slot_late[t][fx.slot] - l.leaving[s]).max(0) as usize);
                 let (len, main_len) = (late(src), late(main));
+                let auxiliary: Vec<_> = fx.aux_inputs.iter().map(|input| {
+                    let source = (1..n).filter(|&s| s != t && self.tracks[s].routes.iter().any(|route| route.dest == t))
+                        .nth(input.port - 1).filter(|&s| order_at[s] < order_at[t]);
+                    (source, late(source))
+                }).collect();
                 let fx = &mut self.tracks[t].effects[i];
                 fx.key = src;
                 fx.key_pad.set_len(len);
                 fx.main = main;
                 fx.main_pad.set_len(main_len);
+                for (input, (source, len)) in fx.aux_inputs.iter_mut().zip(auxiliary) {
+                    if input.source != source {
+                        input.pad.clear();
+                        input.source = source;
+                    }
+                    input.pad.set_len(len);
+                    if let Some(source) = source {
+                        keyed[source] = true;
+                    }
+                }
                 for s in [src, main].into_iter().flatten() {
                     keyed[s] = true;
                 }

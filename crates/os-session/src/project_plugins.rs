@@ -235,6 +235,18 @@ pub fn set_slot_sidechain(proj: &mut Project, plugins: &Plugins, track: u16, slo
     set_slot_port(proj, plugins, track, slot, 1, port)
 }
 
+/// Sets an existing higher auxiliary bus of a hosted effect; zero disconnects it.
+pub fn set_slot_aux_input(proj: &mut Project, plugins: &Plugins, track: u16, slot: u8, bus: usize, port: usize) -> bool {
+    if !(2..=os_engine::MAX_HOSTED_AUX_INPUTS).contains(&bus) || !slot_has_main_input(proj, plugins, track, slot) {
+        return false;
+    }
+    let key = crate::plugins::fx_key(track, slot);
+    if port != 0 && !plugins.extra_input_names(key).get(bus - 1).is_some_and(Option::is_some) {
+        return false;
+    }
+    set_slot_port(proj, plugins, track, slot, bus, port)
+}
+
 fn set_slot_port(proj: &mut Project, plugins: &Plugins, track: u16, slot: u8, bus: usize, port: usize) -> bool {
     let key = crate::plugins::fx_key(track, slot);
     let Some(s) = proj.mixer.iter_mut().find(|m| m.index == track).and_then(|m| m.slots.get_mut(usize::from(slot))?.as_mut()) else {

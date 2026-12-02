@@ -292,6 +292,7 @@ fn op_name(c: &Command) -> &'static str {
         Command::MoveEffect { .. } => "move_effect",
         Command::SetSlot { .. } => "set_slot",
         Command::SetSlotMainInput { .. } => "set_slot_main_input",
+        Command::SetSlotAuxInput { .. } => "set_slot_aux_input",
         Command::SetSlotOutput { .. } => "set_slot_output",
         Command::AddPattern { .. } => "add_pattern",
         Command::CopyPattern { .. } => "copy_pattern",
@@ -779,6 +780,7 @@ pub const COMMAND_OPS: &[(&str, &str)] = &[
     ("move_effect", "mixer"),
     ("set_slot", "mixer"),
     ("set_slot_main_input", "mixer"),
+    ("set_slot_aux_input", "mixer"),
     ("set_slot_output", "mixer"),
     // Patterns & notes
     ("add_pattern", "pattern"),
