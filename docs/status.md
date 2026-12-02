@@ -9,7 +9,7 @@ limits. Disabled controls show their availability in the hint panel. [Project ro
 
 - Arpeggio, echo, gate, time shift, tracking and Full porta apply to playback. Keyboard and MIDI input use the rack's
   processors too. Arpeggiator slide requires instrument pitch support.
-- The graph editor groups each stroke into an undo step. Named pattern picker groups are saved with the project.
+- The graph editor groups each stroke into an undo step. Named pattern picker groups are saved in `.lemon` projects.
   New and cloned channels join the active editable rack group.
 - Layer channels support choosing and showing children, random and sequential selection, and the Fade knob's crossfade.
   Layer gain on a hosted child applies to its channel output when the child also receives direct notes.
@@ -460,9 +460,11 @@ and Touch controller. Kept with the program's settings, not the project. Which w
   conversion preserves opaque source data and writes a separate `.lemon` project.
 - The load report lists missing media and unavailable native or wrapped plugins. Malformed project data and unsupported
   FLP containers report a load error and leave the active project open.
-- Portable ZIP projects include each available source file under its own archive name. Distinct samples with the same
-  name stay distinct, and missing sources stay listed for recovery. A failed save keeps the open project and its
-  existing files available for retry.
+- Portable ZIP projects package channel samples and Trio custom shapes. Standard builds also package loops from
+  recognized Fruity Slicer states, FPC pad layers and SoundFont player fonts. Archive references point to the
+  extracted copies. Same-name files stay distinct and export lists missing recognized sources.
+- Opaque plugin media references stay in their plugin state. A failed save keeps the open project and existing files
+  available for retry.
 - An opened project's samples load behind a progress panel, one file at a time or on up to 4 threads
   (General settings ▸ Advanced ▸ Threaded project sample loading)
 - A save that writes a file over General settings ▸ Hints and warnings ▸ Project data size warning (100 MB
