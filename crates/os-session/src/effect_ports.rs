@@ -153,11 +153,20 @@ pub fn valid_output(project: &Project, source: u16, dest: u16) -> bool {
 
 /// The selected destination of an auxiliary bus, when its cable can still carry it.
 pub fn slot_output(project: &Project, track: usize, slot: usize, bus: u8) -> Option<usize> {
-    let source = project.mixer.iter().find(|m| usize::from(m.index) == track)?;
-    let s = source.slots.get(slot)?.as_ref()?;
-    let route = project.effect_outputs.iter().find(|o| o.slot_id == s.id.0 && o.bus == bus)?;
-    let dest = project.mixer.iter().find(|m| m.id.0 == route.destination_id)?.index;
-    valid_output(project, source.index, dest).then_some(usize::from(dest))
+    slot_output_routes(project, track, slot).find_map(|(k, dest)| (k == bus).then_some(dest))
+}
+
+pub fn slot_output_routes(project: &Project, track: usize, slot: usize) -> impl Iterator<Item = (u8, usize)> + '_ {
+    let source = project.mixer.iter().find(|m| usize::from(m.index) == track)
+        .and_then(|m| Some((m.index, m.slots.get(slot)?.as_ref()?.id.0)));
+    project.effect_outputs.iter().filter_map(move |route| {
+        let (track, slot_id) = source?;
+        if route.slot_id != slot_id {
+            return None;
+        }
+        let dest = project.mixer.iter().find(|m| m.id.0 == route.destination_id)?.index;
+        valid_output(project, track, dest).then_some((route.bus, usize::from(dest)))
+    })
 }
 
 /// Attaches hosted effects to `e` with the input and auxiliary output routes their slots use in `project`.
@@ -166,7 +175,9 @@ pub fn attach_effects(e: &mut os_engine::Engine, project: &Project, fx: impl Int
         e.set_effect(t, s, f);
         let (main, aux) = slot_ports(project, t, s);
         e.set_effect_ports(t, s, main, aux);
-        e.set_effect_output(t, s, slot_output(project, t, s, 0));
+        for (bus, destination) in slot_output_routes(project, t, s) {
+            e.set_effect_output_bus(t, s, bus, Some(destination));
+        }
     }
 }
 
@@ -343,7 +354,7 @@ mod output_tests {
         fn close_editor(&mut self) {}
         fn save_state(&self) -> Option<Vec<u8>> { None }
         fn load_state(&mut self, _: &[u8]) -> bool { false }
-        fn extra_output_names(&self) -> Vec<String> { vec!["Aux".into()] }
+        fn extra_output_names(&self) -> Vec<String> { vec!["First".into(), "Second".into()] }
     }
 
     #[test]
@@ -358,24 +369,33 @@ mod output_tests {
         let mut s = session(p);
         settle_in(&mut s);
         let tracks: Vec<_> = s.project.mixer.iter().map(|m| m.id.0).collect();
-        let cmd = |d| Command::SetSlotOutput { track: tracks[1], slot: 0, destination: d };
-        assert!(run_in(&mut s, vec![cmd(Some(tracks[2]))]).is_err(), "the plugin's capabilities must be known");
+        let cmd = |bus, destination| Command::SetSlotOutput { track: tracks[1], slot: 0, bus, destination };
+        assert!(run_in(&mut s, vec![cmd(0, Some(tracks[2]))]).is_err(), "the plugin's capabilities must be known");
         s.plugins.hosted.insert(fx_key(1, 0), Hosted::new(Arc::new(Mutex::new(AuxEffect(Descriptor {
             format: Format::Clap, id: "aux-effect".into(), name: "Aux Effect".into(), vendor: String::new(),
             version: String::new(), kind: Kind::Effect, features: Vec::new(), path: Default::default(),
         })))));
         for d in [1, 3, 4] {
-            assert!(run_in(&mut s, vec![cmd(Some(tracks[d]))]).is_err());
+            assert!(run_in(&mut s, vec![cmd(0, Some(tracks[d]))]).is_err());
         }
-        let (_, undo) = run_in(&mut s, vec![cmd(Some(tracks[2]))]).unwrap();
+        s.project.get_mut().mixer[1].routes.push(4);
+        assert!(run_in(&mut s, vec![cmd(2, Some(tracks[4]))]).is_err());
+        let first: Command = serde_json::from_value(serde_json::json!({
+            "op":"set_slot_output", "track":tracks[1], "slot":0, "destination":tracks[2]
+        })).unwrap();
+        let (_, undo) = run_in(&mut s, vec![first, cmd(1, Some(tracks[4]))]).unwrap();
         assert_eq!(slot_output(&s.project, 1, 0, 0), Some(2));
+        assert_eq!(slot_output(&s.project, 1, 0, 1), Some(4));
         let redo = crate::control::take_back_in(&mut s, undo);
         assert_eq!(slot_output(&s.project, 1, 0, 0), None);
+        assert_eq!(slot_output(&s.project, 1, 0, 1), None);
         crate::control::take_back_in(&mut s, redo);
         assert_eq!(slot_output(&s.project, 1, 0, 0), Some(2));
+        assert_eq!(slot_output(&s.project, 1, 0, 1), Some(4));
 
         run_in(&mut s, vec![Command::MoveEffect { track: tracks[1], slot: 0, to: 1 }]).unwrap();
         assert_eq!(slot_output(&s.project, 1, 1, 0), Some(2));
+        assert_eq!(slot_output(&s.project, 1, 1, 1), Some(4));
         assert_eq!(slot_output(&s.project, 1, 0, 0), None);
         s.plugins.hosted.clear();
         let dir = std::env::temp_dir().join(format!("lemon-effect-output-state-{}", std::process::id()));
@@ -385,10 +405,15 @@ mod output_tests {
         let mut reopened = session(Project::default());
         crate::project_io::open_headless(&mut reopened, &path).unwrap_or_else(|e| panic!("{message}: {e}"));
         assert_eq!(slot_output(&reopened.project, 1, 1, 0), Some(2));
+        assert_eq!(slot_output(&reopened.project, 1, 1, 1), Some(4));
         assert_eq!(reopened.project.mixer[1].slots[1].as_ref().unwrap().state, opaque);
         let (saved, message) = crate::project_io::save(&mut s, &dir.join("Route.flp"));
         assert!(saved.is_ok() && message.contains("hosted effect output routes"), "{message}");
-        let disconnect = Command::SetSlotOutput { track: tracks[1], slot: 1, destination: None };
+        let disconnect = Command::SetSlotOutput { track: tracks[1], slot: 1, bus: 1, destination: None };
+        assert!(run_in(&mut reopened, vec![disconnect]).is_ok());
+        assert_eq!(slot_output(&reopened.project, 1, 1, 0), Some(2));
+        assert_eq!(slot_output(&reopened.project, 1, 1, 1), None);
+        let disconnect = Command::SetSlotOutput { track: tracks[1], slot: 1, bus: 0, destination: None };
         assert!(run_in(&mut reopened, vec![disconnect]).is_ok());
         assert!(reopened.project.effect_outputs.is_empty());
         std::fs::remove_dir_all(dir).unwrap();

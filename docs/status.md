@@ -251,9 +251,9 @@ limits. Disabled controls show their availability in the hint panel. [Project ro
 - Multi-output instruments (CLAP, VST3, VST2): each extra output plays into a mixer track after the channel's own,
   picked from the plugin window menu's Outputs ▸, or all at once with Auto map outputs. Saved where FL Studio keeps
   output ports, and counted by delay compensation.
-- A supported CLAP or VST3 effect can send its first auxiliary stereo pair over an existing forward mixer cable
-  through the slot's Outputs menu. Its delay compensation is independent of the main send, including a cable
-  whose main level is zero. Native projects keep the assignment.
+- A supported CLAP or VST3 effect can route each named auxiliary stereo pair independently from the slot menu.
+  Choose an existing forward mixer cable, including one at zero send level. Each auxiliary path has its own delay
+  compensation. Native projects keep the assignments.
 - A plugin that crashes is stopped (its slot passes the sound through) instead of closing Lemon Studio. On macOS
   and Linux this is new, and on macOS a crash in a plugin's editor still closes Lemon Studio
 - 32-bit VST2 plugins on Windows, through a bridge: each runs in a 32-bit helper process of its own (carried inside
@@ -588,8 +588,9 @@ and Touch controller. Kept with the program's settings, not the project. Which w
   formula that doesn't compile leaves its targets alone, as in the original. Rand and SeededRand use our own
   generators. Time counts from the program's start, Date is the UTC day and the mouse reads 0. The Comments panel
   displays imported text and preserves its formatting data until the first changed edit. Edited comments save as plain text.
-- The Stereo Shaper's difference output plays in the mixer (added to the track it names, from the first tick, without
-  delay compensation); Lemon Stereo Shaper as a plugin keeps the setting but has no output for it
+- Lemon Stereo Shaper exposes a **Difference** stereo output in CLAP and VST3. It carries the input minus the
+  shaped output and can be routed separately from the plugin's main output. An imported native Stereo Shaper uses
+  the mixer destination stored in its original state.
 - Lemon Parametric EQ plays FL's Parametric EQ 2 in every quality mode, in a project's mixer slots and as a plugin:
   plain, HQ Legacy, HQ+, HQ Enhanced and linear phase (LIN) with its sizes and crossfade speeds. The plugin tells the
   host LIN's and HQ Enhanced's delay, and Lemon Studio compensates it in a project's mixer slots. Band audition,

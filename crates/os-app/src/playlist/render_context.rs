@@ -104,7 +104,7 @@ fn extra_output(track: &os_model::MixerTrack) -> bool {
 
 fn effect_output_to(project: &Project, track: &os_model::MixerTrack, index: usize, dest: u16) -> bool {
     !project.effect_outputs.is_empty() && track.slots.iter().enumerate().any(|(slot, _)| {
-        crate::effect_ports::slot_output(project, index, slot, 0) == Some(usize::from(dest))
+        crate::effect_ports::slot_output_routes(project, index, slot).any(|(_, track)| track == usize::from(dest))
     })
 }
 
@@ -293,7 +293,7 @@ mod tests {
         project.mixer[1].id = Id(11);
         project.mixer[2].slots[0] = Some(SlotPlugin { id: Id(12), name: "Test effect".into(), state: Vec::new() });
         let mut disconnected = project.clone();
-        project.effect_outputs.push(os_model::EffectOutput { slot_id: 12, bus: 0, destination_id: 11 });
+        project.effect_outputs.push(os_model::EffectOutput { slot_id: 12, bus: 1, destination_id: 11 });
         isolate(&mut project, |_| false);
         assert!(project.arrangement().unwrap().clips.is_empty());
 

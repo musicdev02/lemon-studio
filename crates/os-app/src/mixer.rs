@@ -197,7 +197,7 @@ pub enum MCmd {
     SlotSidechain(u8, usize),
     /// Main input ▸ for a wrapped effect. Zero keeps the effect track's input.
     SlotMainInput(u8, usize),
-    SlotOutput(u8, Option<u16>),
+    SlotOutput(u8, u8, Option<u16>),
     /// A track's audio input and output as stored (-1: none), its record source and its monitor mode (spec:
     /// audio/track-io.md §1.6).
     Input(u16, i32),
@@ -1450,8 +1450,8 @@ pub fn slot_menu(app: &App, slot: u8, x: f32, y: f32) -> Popup {
         let main = slot_input_items(s, slot, 0, "Own track", |port| MCmd::SlotMainInput(slot, port));
         items.push(PItem::sub("Main input", main));
     }
-    if let Some(bus) = s.session.plugins.extra_output_names(key).into_iter().next() {
-        items.push(PItem::sub(format!("Output ({bus})"), slot_output_items(s, slot)));
+    for (bus, name) in s.session.plugins.extra_output_names(key).into_iter().enumerate().take(256) {
+        items.push(PItem::sub(format!("Output ({name})"), slot_output_items(s, slot, bus as u8)));
     }
     items.extend([
         PItem::head("CPU"),
@@ -1484,17 +1484,17 @@ pub fn slot_menu(app: &App, slot: u8, x: f32, y: f32) -> Popup {
     menu
 }
 
-fn slot_output_items(s: &State, slot: u8) -> Vec<PItem> {
+fn slot_output_items(s: &State, slot: u8, bus: u8) -> Vec<PItem> {
     let source = s.selected_mixer;
     let project = &s.session.project;
-    let selected = crate::effect_ports::slot_output(project, usize::from(source), usize::from(slot), 0);
-    let mut items = vec![PItem::new("None", Cmd::Mixer(MCmd::SlotOutput(slot, None))).mark(Mark::Radio(selected.is_none()))];
+    let selected = crate::effect_ports::slot_output(project, usize::from(source), usize::from(slot), bus);
+    let mut items = vec![PItem::new("None", Cmd::Mixer(MCmd::SlotOutput(slot, bus, None))).mark(Mark::Radio(selected.is_none()))];
     if let Some(track) = track(&s.session, source) {
         let mut cables = track.routes.clone();
         cables.sort_unstable();
         cables.dedup();
         for dest in cables.into_iter().filter(|&d| crate::effect_ports::valid_output(project, source, d)) {
-            items.push(PItem::new(name(&s.session, dest), Cmd::Mixer(MCmd::SlotOutput(slot, Some(dest))))
+            items.push(PItem::new(name(&s.session, dest), Cmd::Mixer(MCmd::SlotOutput(slot, bus, Some(dest))))
                 .mark(Mark::Radio(selected == Some(usize::from(dest)))));
         }
     }
@@ -2005,7 +2005,7 @@ fn run_now(app: &mut App, c: MCmd) -> Option<String> {
             let c = id_of(s, s.selected_mixer).map(|track| Command::SetSlotMainInput { track, slot, port: port as u32 });
             c.and_then(|c| apply(s, "Main input", vec![c]))
         }
-        MCmd::SlotOutput(slot, dest) => {
+        MCmd::SlotOutput(slot, bus, dest) => {
             track_ids(s);
             let track = id_of(s, s.selected_mixer)?;
             let destination = match dest {
@@ -2015,7 +2015,7 @@ fn run_now(app: &mut App, c: MCmd) -> Option<String> {
                 },
                 None => None,
             };
-            apply(s, "Effect output", vec![Command::SetSlotOutput { track, slot, destination }])
+            apply(s, "Effect output", vec![Command::SetSlotOutput { track, slot, bus, destination }])
         }
     };
     app.invalidate();
@@ -2438,10 +2438,10 @@ mod tests {
             bus: 0,
             destination_id: p.mixer[2].id.0,
         });
-        let entries = slot_output_items(&a.state, 0);
+        let entries = slot_output_items(&a.state, 0, 0);
         assert_eq!(entries.len(), 2);
-        assert_eq!((&entries[0].cmd, entries[0].mark), (&Cmd::Mixer(MCmd::SlotOutput(0, None)), Mark::Radio(false)));
-        assert_eq!((&entries[1].cmd, entries[1].mark), (&Cmd::Mixer(MCmd::SlotOutput(0, Some(2))), Mark::Radio(true)));
+        assert_eq!((&entries[0].cmd, entries[0].mark), (&Cmd::Mixer(MCmd::SlotOutput(0, 0, None)), Mark::Radio(false)));
+        assert_eq!((&entries[1].cmd, entries[1].mark), (&Cmd::Mixer(MCmd::SlotOutput(0, 0, Some(2))), Mark::Radio(true)));
     }
 
     /// The track menu entry `label` (searched in the submenus too): whether it is enabled, its command and its mark.

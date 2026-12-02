@@ -382,7 +382,7 @@ impl Engine {
                     if runs[t] && fx.on {
                         late += i64::from(fx.delay);
                     }
-                    if let Some(out) = &mut fx.aux_output {
+                    for out in &mut fx.aux_outputs {
                         out.pad.set_len((l.arriving[out.dest] - late).max(0) as usize);
                     }
                 }

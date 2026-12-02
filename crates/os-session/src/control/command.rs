@@ -395,8 +395,8 @@ pub enum Command {
     },
     /// The input port a wrapped effect processes on its main bus. Zero takes the effect track's own audio.
     SetSlotMainInput { track: u32, slot: u8, port: u32 },
-    /// Assigns the first auxiliary effect output to an existing cable, by destination track ID; null disconnects it.
-    SetSlotOutput { track: u32, slot: u8, destination: Option<u32> },
+    /// Assigns a zero-based auxiliary effect output to an existing cable, by destination track ID.
+    SetSlotOutput { track: u32, slot: u8, #[serde(default)] bus: u8, destination: Option<u32> },
 
     // ----- Patterns
     /// A copy of pattern number `from` (an empty one when the project holds none with that number) as pattern number
@@ -2851,7 +2851,7 @@ impl Command {
                 none
             }
 
-            Command::SetSlotOutput { track, slot, destination } => {
+            Command::SetSlotOutput { track, slot, bus, destination } => {
                 let place = track_place(&s.project, track)?;
                 let source = &s.project.mixer[place];
                 let plugin = source.slots.get(usize::from(slot)).and_then(Option::as_ref).ok_or("The effect slot is empty")?;
@@ -2861,12 +2861,12 @@ impl Command {
                         return Err("Choose an existing mixer cable without feedback".into());
                     }
                     let key = crate::plugins::fx_key(source.index, slot);
-                    if s.plugins.extra_output_names(key).is_empty() {
-                        return Err("This effect has no auxiliary output".into());
+                    if usize::from(bus) >= s.plugins.extra_output_names(key).len() {
+                        return Err("This effect does not have that auxiliary output".into());
                     }
                 }
                 let slot_id = plugin.id.0;
-                let key = (slot_id, 0);
+                let key = (slot_id, bus);
                 let outputs = &mut s.project.get_mut().effect_outputs;
                 match outputs.binary_search_by_key(&key, |o| (o.slot_id, o.bus)) {
                     Ok(at) => {
@@ -2878,7 +2878,7 @@ impl Command {
                     }
                     Err(at) => {
                         if let Some(destination_id) = destination {
-                            outputs.insert(at, os_model::EffectOutput { slot_id, bus: 0, destination_id });
+                            outputs.insert(at, os_model::EffectOutput { slot_id, bus, destination_id });
                         }
                     }
                 }
