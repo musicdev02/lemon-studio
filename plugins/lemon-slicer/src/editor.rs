@@ -11,6 +11,7 @@
 //!
 // spec: plugins/lemon-slicer.md §3–§5, plugins/host-link.md
 
+use std::hash::BuildHasher;
 use std::any::Any;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::Arc;

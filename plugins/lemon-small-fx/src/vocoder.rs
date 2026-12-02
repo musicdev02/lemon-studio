@@ -106,7 +106,7 @@ const FIELDS: [usize; 24] = [
 // 40 px right of a card's last knob.
 const GAP: f32 = 6.0;
 const KNOB_R: f32 = 18.0;
-const PITCH: f32 = 52.0;
+const KNOB_SPACING: f32 = 52.0;
 const SIDE: f32 = 32.0;
 const LIST: f32 = 76.0;
 /// Row 1: cards from y 28 to 124; row 2 under it with room for its headings.
@@ -124,7 +124,7 @@ const KNOB_DY: f32 = 42.0;
 
 /// The right edge of a card from `x0` holding `knobs` knobs.
 const fn knobs_x1(x0: f32, knobs: f32) -> f32 {
-    x0 + 2.0 * SIDE + (knobs - 1.0) * PITCH - 1.0
+    x0 + 2.0 * SIDE + (knobs - 1.0) * KNOB_SPACING - 1.0
 }
 /// The next card's left edge.
 const fn next(x1: f32) -> f32 {
@@ -143,10 +143,10 @@ const LR_X0: f32 = next(IN_X1);
 const LR_X1: f32 = WIDTH_PX - GAP - 1.0;
 
 const ENV_X0: f32 = GAP;
-const ENV_LIST_X: f32 = ENV_X0 + SIDE + 2.0 * PITCH + 40.0;
+const ENV_LIST_X: f32 = ENV_X0 + SIDE + 2.0 * KNOB_SPACING + 40.0;
 const ENV_X1: f32 = ENV_LIST_X + LIST - 1.0;
 const BAND_X0: f32 = next(ENV_X1);
-const BAND_LIST_X: f32 = BAND_X0 + SIDE + PITCH + 40.0;
+const BAND_LIST_X: f32 = BAND_X0 + SIDE + KNOB_SPACING + 40.0;
 const BAND_X1: f32 = BAND_LIST_X + LIST - 1.0;
 
 /// The hint well and wordmark row under the cards.
@@ -169,7 +169,7 @@ const CARDS: [Card; 8] = [
 ];
 
 const fn knob(id: &'static str, x0: f32, k: f32, top: f32, caption: &'static str) -> Control {
-    Control::Knob { id, cx: x0 + SIDE + k * PITCH, cy: top + KNOB_DY, r: KNOB_R, caption, bipolar: false }
+    Control::Knob { id, cx: x0 + SIDE + k * KNOB_SPACING, cy: top + KNOB_DY, r: KNOB_R, caption, bipolar: false }
 }
 
 const CONTROLS: [Control; 24] = [
