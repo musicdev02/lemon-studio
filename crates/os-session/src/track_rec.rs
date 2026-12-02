@@ -161,7 +161,7 @@ pub struct TrackRec {
 /// name with the characters a file name can't hold replaced.
 pub fn file_name(project: &str, now: chrono::NaiveDateTime, track: &str) -> String {
     let track: String = track.chars().map(|c| if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() { '_' } else { c }).collect();
-    format!("{project}_{}_{track}.wav", now.format("%Y-%m-%d %H-%M-%S"))
+    crate::capture::recording_name(project, now, &track)
 }
 
 pub fn folder(s: &Session) -> std::path::PathBuf {
@@ -935,6 +935,85 @@ mod tests {
         let measured = (clips[0].position, clips[0].end(), clips[0].timeline_length);
         std::fs::remove_dir_all(dir).unwrap();
         assert_eq!(measured, (73, 74, Some(1)));
+    }
+
+    #[test]
+    fn mixer_recording_survives_long_unicode_names_and_reopens() {
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir().join(format!("lemon-long-audio-take-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = crate::settings_file::SettingsStore::memory();
+        if !Opt::Loop.on(&settings) {
+            Opt::Loop.toggle(&settings);
+        }
+        let mut project = crate::projects::default_project(&settings);
+        project.ppq = 96;
+        project.tempo = Some(120.0);
+        project.data_folder = Some(os_model::DataFolder { choice: os_model::DataFolder::RELATIVE, folder: String::new() });
+        project.mixer[1].name = Some(format!("Vocals {}", "🎙".repeat(30)));
+        project.mixer[1].armed = true;
+        let mixer = usize::from(project.mixer[1].index);
+        let mut s = Session::new(project, crate::transport::Transport::new(None), settings);
+        s.set_song_mode(true);
+        let path = dir.join(format!("Session {}.lemon", "夜".repeat(66)));
+        // The project leaf and track name are individually valid.
+        crate::project_io::save(&mut s, &path).0.unwrap();
+        begin(&mut s, 0);
+        let take = s.track_rec.as_ref().unwrap();
+        assert!(take.recs[0].1.is_some(), "Record must open a writer for both names together");
+        for pcm in [0.2, 0.6] {
+            for tick in 0..2 {
+                take.takes.push(mixer, tick, &[pcm; 500]);
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while busy(&s) && Instant::now() < deadline {
+            tick_in(&mut s, 0, None);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!busy(&s));
+        let samples = |s: &Session| {
+            playlist::clips(s).iter().map(|clip| {
+                let ClipSource::Channel(channel) = clip.source else { panic!("audio clip") };
+                let path = s.project.channel(channel).unwrap().sample_path.as_ref().unwrap();
+                let file = std::path::Path::new(path);
+                let name = file.file_name().unwrap().to_str().unwrap();
+                assert!(name.starts_with("Session 夜") && name.contains("Vocals 🎙"));
+                assert!(name.len() <= 255);
+                let sample = os_engine::sample::load(file).unwrap();
+                assert_eq!(sample.left.len(), 500);
+                (file.to_path_buf(), sample.left[0], clip.timeline_length)
+            }).collect::<Vec<_>>()
+        };
+        let captures = samples(&s);
+        assert_eq!(captures.iter().map(|(_, pcm, length)| (*pcm, *length)).collect::<Vec<_>>(), [(0.2, Some(2)), (0.6, Some(2))]);
+        assert_ne!(captures[0].0, captures[1].0);
+        assert!(captures[1].0.file_stem().unwrap().to_str().unwrap().ends_with(" - Take 2"));
+        assert_eq!(crate::history::undo_in(&mut s).as_deref(), Some(crate::one_click::RECORDED));
+        assert!(playlist::clips(&s).is_empty());
+        assert!(!captures[0].0.exists());
+        std::fs::write(&captures[0].0, b"another file").unwrap();
+        assert_eq!(crate::history::redo_in(&mut s).as_deref(), Some(crate::one_click::RECORDED));
+        let restored = samples(&s);
+        assert_ne!(restored[0].0, captures[0].0);
+        assert!(restored[0].0.file_stem().unwrap().to_str().unwrap().ends_with(" (2)"));
+        assert_eq!(std::fs::read(&captures[0].0).unwrap(), b"another file");
+        assert_eq!((restored[0].1, restored[0].2), (0.2, Some(2)));
+        assert_eq!(restored[1], captures[1]);
+        crate::project_io::save(&mut s, &path).0.unwrap();
+        let settings = crate::settings_file::SettingsStore::memory();
+        let project = crate::projects::default_project(&settings);
+        let mut reopened = Session::new(project, crate::transport::Transport::new(None), settings);
+        crate::project_io::open_headless(&mut reopened, &path).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while reopened.loading.is_some() && Instant::now() < deadline {
+            crate::project_io::host_tick(&mut reopened);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(reopened.loading.is_none());
+        assert_eq!(samples(&reopened), restored);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
