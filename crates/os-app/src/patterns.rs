@@ -1,5 +1,6 @@
 // Copyright (C) 2026 ItsAlphaNeon
 // Copyright (C) 2026 thacer13
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -40,6 +41,7 @@ pub enum Cmd {
     ChangeColor,
     RandomColor,
     Transpose,
+    Group,
     InsertOne,
     Clone,
     Delete,
@@ -80,6 +82,8 @@ pub enum Hit {
 pub enum BoxTarget {
     Name(u16),
     Transpose(u16),
+    Group(u16),
+    GroupName,
     /// The channel rack's boxes (spec: ui/channel-rack.md §13, §17, §21).
     Rack(crate::rack::RBox),
 }
@@ -109,6 +113,7 @@ pub struct PatternUi {
     /// Manage messages and Project data size warning (2026-10-16)").
     pub remember: bool,
     pub recent: Vec<String>,
+    pub group_filter: PatternFilter,
     /// Where the PATTERNS menu opens (`None` = under its menu-bar title).
     pub menu_at: Option<(f32, f32)>,
 }
@@ -134,6 +139,66 @@ pub fn listed(s: &State) -> Vec<u16> {
     v
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum PatternFilter {
+    #[default]
+    All,
+    Ungrouped,
+    Group(String),
+}
+
+impl PatternFilter {
+    pub fn label(&self) -> &str {
+        match self {
+            Self::All => "All groups",
+            Self::Ungrouped => "Ungrouped",
+            Self::Group(name) => name,
+        }
+    }
+}
+
+pub fn groups(s: &State) -> std::collections::BTreeSet<&str> {
+    s.session.project.patterns.iter().filter_map(|p| p.group.as_deref()).collect()
+}
+
+pub fn picker_filter(s: &State) -> &PatternFilter {
+    let f = &s.pat_ui.group_filter;
+    match f {
+        PatternFilter::Group(g) if !s.session.project.patterns.iter().any(|p| p.group.as_ref() == Some(g)) => &PatternFilter::All,
+        _ => f,
+    }
+}
+
+pub fn filtered_patterns(s: &State) -> Vec<u16> {
+    let mut patterns = listed(s);
+    let filter = picker_filter(s);
+    patterns.retain(|&n| {
+        let group = s.session.project.pattern(n).and_then(|p| p.group.as_deref());
+        match filter {
+            PatternFilter::All => true,
+            PatternFilter::Ungrouped => group.is_none(),
+            PatternFilter::Group(name) => group == Some(name.as_str()),
+        }
+    });
+    patterns
+}
+
+pub fn group_menu(s: &State, x: f32, y: f32) -> crate::playlist::Popup {
+    use crate::playlist::{Cmd, Mark, PItem, Popup};
+    let cur = picker_filter(s);
+    let item = |filter: PatternFilter| PItem::new(filter.label().to_owned(), Cmd::PickerFilter(filter.clone())).mark(Mark::Radio(cur == &filter));
+    let mut items = vec![item(PatternFilter::All), item(PatternFilter::Ungrouped)];
+    let groups = groups(s);
+    if !groups.is_empty() {
+        items.push(PItem::head("Named groups"));
+        items.extend(groups.into_iter().map(|name| item(PatternFilter::Group(name.to_owned()))));
+    }
+    if matches!(cur, PatternFilter::Group(_)) {
+        items.extend([PItem::sep(), PItem::new("Rename group...", Cmd::RenamePickerGroup), PItem::new("Remove group", Cmd::RemovePickerGroup)]);
+    }
+    Popup { x, y, items, sub: None, scroll: [0; 2] }
+}
+
 /// A new pattern's name box: accepting it lists the pattern and makes it the playlist's clip source.
 fn created_box(s: &mut State) {
     if let Some(b) = s.pat_ui.name_box.as_mut() {
@@ -152,6 +217,8 @@ pub fn open_name_box(s: &mut State, target: BoxTarget, at: (f32, f32)) {
     let text = match target {
         BoxTarget::Name(n) => name_of(&s.session, n),
         BoxTarget::Transpose(_) => String::new(),
+        BoxTarget::Group(n) => s.session.project.pattern(n).and_then(|p| p.group.clone()).unwrap_or_default(),
+        BoxTarget::GroupName => picker_filter(s).label().to_owned(),
         BoxTarget::Rack(b) => crate::rack::box_text(s, b),
     };
     s.pat_ui.name_box = Some(NameBox { target, text, fresh: true, at, suggestions: false, palette: false, created: false });
@@ -255,6 +322,7 @@ fn run_now(s: &mut State, cmd: Cmd, at: (f32, f32)) -> Option<String> {
             return apply(s, "Pattern color", vec![c]);
         }
         Cmd::Transpose => open_name_box(s, BoxTarget::Transpose(cur), at),
+        Cmd::Group => open_name_box(s, BoxTarget::Group(cur), at),
         Cmd::InsertOne => {
             if let Some(e) = apply(s, "Insert pattern", vec![Command::ShiftPatterns { from: cur, by: 1 }]) {
                 return Some(e);
@@ -427,7 +495,59 @@ fn accept_now(s: &mut State) {
                 transpose(&mut s.session, n, v, &[]);
             }
         }
+        BoxTarget::Group(n) => set_group(s, n, &b.text),
+        BoxTarget::GroupName => {
+            if !b.text.trim().is_empty() {
+                edit_picker_group(s, Some(b.text.trim()));
+            }
+        }
         BoxTarget::Rack(rb) => crate::rack::box_accept(s, rb, &b.text),
+    }
+}
+
+fn set_group(s: &mut State, number: u16, name: &str) {
+    pattern_ids(s);
+    let name = name.trim();
+    let group = (!name.is_empty()).then(|| name.to_owned());
+    let filter = group.clone().map_or(PatternFilter::Ungrouped, PatternFilter::Group);
+    let was_filtered = *picker_filter(s) != PatternFilter::All;
+    let set = move |pattern| Command::SetPatternGroup { pattern, group };
+    let edit = if let Some(pattern) = pat_id(s, number) {
+        crate::control_ui::command(s, "Pattern group", None, vec![set(pattern)]).map(drop)
+    } else if name.is_empty() {
+        return;
+    } else {
+        crate::control_ui::command_then(s, "Pattern group", vec![Command::AddPattern { name: None, color: None, number: Some(number) }], |_, result| {
+            result.first().and_then(|v| v["pattern"].as_u64()).map(|id| set(id as u32)).into_iter().collect()
+        }).map(drop)
+    };
+    match edit {
+        Err(e) => s.message = Some(e),
+        Ok(()) => {
+            if was_filtered {
+                s.pat_ui.group_filter = filter;
+            }
+            s.playlist.pick_scroll = 0.0;
+        }
+    }
+}
+
+/// Rename a whole group, or take its patterns out of it. The filter never affects notes, clips or pattern numbers.
+pub fn edit_picker_group(s: &mut State, renamed: Option<&str>) {
+    let PatternFilter::Group(name) = picker_filter(s).clone() else { return };
+    if renamed == Some(name.as_str()) {
+        return;
+    }
+    pattern_ids(s);
+    let commands = s.session.project.patterns.iter().filter(|p| p.group.as_ref() == Some(&name)).map(|p| {
+        Command::SetPatternGroup { pattern: p.id.0, group: renamed.map(str::to_owned) }
+    }).collect();
+    let step = if renamed.is_some() { "Rename pattern group" } else { "Remove pattern group" };
+    if let Some(e) = apply(s, step, commands) {
+        s.message = Some(e);
+    } else {
+        s.pat_ui.group_filter = renamed.map_or(PatternFilter::Ungrouped, |name| PatternFilter::Group(name.to_owned()));
+        s.playlist.pick_scroll = 0.0;
     }
 }
 
@@ -551,6 +671,33 @@ mod tests {
 
     fn clip_pats(s: &State) -> Vec<u16> {
         crate::edit::playlist::clips(&s.session).iter().filter_map(|c| if let ClipSource::Pattern(n) = c.source { Some(n) } else { None }).collect()
+    }
+
+    #[test]
+    fn named_pattern_filters_can_be_edited_and_undone() {
+        let mut app = app();
+        let s = &mut app.state;
+        set_group(s, 2, "Drums");
+        set_group(s, 3, "Drums");
+        set_group(s, 5, "Keys");
+        assert_eq!(groups(s), ["Drums", "Keys"].into());
+        s.pat_ui.group_filter = PatternFilter::Group("Drums".into());
+        assert_eq!(filtered_patterns(s), [2, 3]);
+        assert_eq!(clip_pats(s), [1, 3], "the filter leaves placed clips visible");
+        edit_picker_group(s, Some("Rhythm"));
+        assert_eq!(filtered_patterns(s), [2, 3]);
+        assert_eq!(groups(s), ["Keys", "Rhythm"].into());
+        edit_picker_group(s, None);
+        assert_eq!(filtered_patterns(s), [1, 2, 3]);
+        assert!(crate::history_ui::undo(s).is_some());
+        s.pat_ui.group_filter = PatternFilter::Group("Rhythm".into());
+        assert_eq!(filtered_patterns(s), [2, 3]);
+
+        s.pat_ui.group_filter = PatternFilter::All;
+        s.set_pattern(2);
+        run(s, Cmd::Clone, (0.0, 0.0));
+        assert_eq!(s.session.project.pattern(3).and_then(|p| p.group.as_deref()), Some("Rhythm"));
+        assert_eq!(s.session.project.pattern(4).and_then(|p| p.group.as_deref()), Some("Rhythm"));
     }
 
     /// Patterns are the project's, not one arrangement's: moving or deleting one renumbers the clips of every

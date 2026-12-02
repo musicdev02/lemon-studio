@@ -333,6 +333,7 @@ pub enum Action {
     /// Stretch mode switch in the playlist title (Shift+M, spec: ui/playlist.md §9b).
     PlStretch,
     PlPickTab(crate::playlist::PickKind),
+    PlPatternGroups,
     PlPick(os_model::ClipSource),
     /// Picker list background / footer "+".
     PlPickList,
@@ -8714,7 +8715,17 @@ impl App {
                 self.state.playlist.arr_anchor = (r.x - 4.0, r.y);
                 self.state.playlist.popup = Some(pl::arrangement_menu(&self.state, r.x, r.bottom() + 2.0));
             }
-            Action::PlPickTab(k) => self.state.playlist.picker = k,
+            Action::PlPickTab(k) => {
+                self.state.playlist.picker = k;
+                if right && k == pl::PickKind::Pattern {
+                    let (x, y) = self.mouse;
+                    self.state.playlist.popup = Some(crate::patterns::group_menu(&self.state, x, y));
+                }
+            }
+            Action::PlPatternGroups => {
+                let (x, y) = self.mouse;
+                self.state.playlist.popup = Some(crate::patterns::group_menu(&self.state, x, y));
+            }
             Action::PlPick(src) => {
                 pl::pick_source(&mut self.state, src);
                 if right {
@@ -9277,6 +9288,7 @@ impl App {
             | Action::PlArrangement
             | Action::PlStretch
             | Action::PlPickTab(_)
+            | Action::PlPatternGroups
             | Action::PlPick(_)
             | Action::PlPopup(_)
             | Action::PlPopupSub(_) => {}

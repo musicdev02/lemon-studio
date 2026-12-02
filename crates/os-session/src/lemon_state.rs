@@ -125,6 +125,7 @@ pub fn events_in(s: &crate::session::Session, plugins: &Plugins, looks: &Looks) 
     v.push(note_locks(looks));
     v.push(features(s));
     v.push(lemon::full_porta_event(&s.project));
+    v.push(lemon::pattern_groups_event(&s.project));
     v
 }
 

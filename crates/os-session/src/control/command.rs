@@ -413,6 +413,8 @@ pub enum Command {
         #[serde(default)]
         length: Option<u32>,
     },
+    /// Assign a pattern to a named picker group, or clear the group.
+    SetPatternGroup { pattern: u32, group: Option<String> },
     /// The pattern's notes for `channel` (or all its notes, without one) become `notes`.
     SetNotes {
         pattern: u32,
@@ -1536,6 +1538,7 @@ impl Command {
             Command::SetPatternMarkers { .. } => "Pattern time markers",
             Command::DeletePattern { .. } => "Delete pattern",
             Command::SetPattern { .. } => "Pattern settings",
+            Command::SetPatternGroup { .. } => "Pattern group",
             Command::SetNotes { .. } | Command::AddNotes { .. } => "Edit notes",
             Command::SetStep { .. } => crate::history::STEP_SEQ_EDIT,
             Command::SetControls { .. } => "Edit events",
@@ -1688,7 +1691,7 @@ impl Command {
             Command::ShiftPatterns { .. } | Command::MovePattern { .. } | Command::ClonePattern { .. } | Command::SplitPattern { .. } | Command::SetPatternSignature { .. } | Command::SetPatternMarkers { .. } => {
                 Taken::Project(Box::new(Side::of(s)))
             }
-            Command::SetPattern { pattern, .. } | Command::SetNotes { pattern, .. } | Command::AddNotes { pattern, .. } | Command::SetStep { pattern, .. } | Command::SetLoops { pattern, .. } | Command::SetControls { pattern, .. } | Command::TransposePattern { pattern, .. } => {
+            Command::SetPattern { pattern, .. } | Command::SetPatternGroup { pattern, .. } | Command::SetNotes { pattern, .. } | Command::AddNotes { pattern, .. } | Command::SetStep { pattern, .. } | Command::SetLoops { pattern, .. } | Command::SetControls { pattern, .. } | Command::TransposePattern { pattern, .. } => {
                 Taken::Pattern(Box::new(p.patterns[pattern_place(p, *pattern)?].clone()))
             }
             Command::AddClip { .. }
@@ -2829,6 +2832,11 @@ impl Command {
             Command::DeletePattern { pattern } => {
                 let n = s.project.patterns[pattern_place(&s.project, pattern)?].number;
                 crate::edit::patterns::renumber_in(s, |m| if m == n { None } else if m > n { Some(m - 1) } else { Some(m) });
+                none
+            }
+            Command::SetPatternGroup { pattern, group } => {
+                let place = pattern_place(&s.project, pattern)?;
+                s.project.get_mut().patterns[place].group = group.as_deref().map(str::trim).and_then(text);
                 none
             }
             Command::SetPattern { pattern, name, color, length } => {

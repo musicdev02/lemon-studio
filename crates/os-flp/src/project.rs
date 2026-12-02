@@ -897,6 +897,7 @@ pub fn load(file: &FlpFile) -> Result<Project, ProjectError> {
             id: os_model::Id::NONE,
             number,
             name: text(loc.name),
+            group: None,
             color: loc.color.map(|i| int(&events[i])).filter(|v| v >> 24 == 0xFF).map(rgb_from_bgr),
             notes: loc.notes.and_then(|i| events[i].data()).map(decode_notes).unwrap_or_default(),
             controls: loc.controls.and_then(|i| events[i].data()).map(decode_controls).unwrap_or_default(),
@@ -915,6 +916,7 @@ pub fn load(file: &FlpFile) -> Result<Project, ProjectError> {
                 .then(|| loc.loop_mode.iter().find(|&&i| events[i].id == id::LOOP_TYPE).map_or(LOOP_TYPE_STEP, |&i| int(&events[i]))),
         });
     }
+    crate::lemon::load_pattern_groups(file, &mut p.patterns);
     for loc in &l.arrangements {
         p.arrangements.push(Arrangement {
             number: int(&events[loc.start]) as u16,
@@ -4860,6 +4862,24 @@ mod tests {
         p.channels[1].misc.full_porta = true;
         crate::lemon::to_lemon(&mut file, &[crate::lemon::full_porta_event(&p)]).unwrap();
         assert_eq!(porta(&file), [true, true]);
+    }
+
+    #[test]
+    fn native_pattern_groups_keep_empty_patterns_and_unknown_extension_events() {
+        use crate::lemon;
+        let mut p = new_project();
+        p.patterns.iter_mut().find(|p| p.number == 2).unwrap().group = Some("低音".into());
+        p.patterns.push(Pattern { number: 9, group: Some("Chorus".into()), ..Default::default() });
+        let mut file = create(&p).unwrap();
+        let unknown = Event::new(241, Value::var([0x55, 0xaa]));
+        lemon::to_lemon(&mut file, &[lemon::pattern_groups_event(&p), unknown]).unwrap();
+        let mut reopened = load(&FlpFile::parse(&file.to_bytes().unwrap()).unwrap()).unwrap();
+        assert_eq!(reopened.pattern(2).and_then(|p| p.group.as_deref()), Some("低音"));
+        assert_eq!(reopened.pattern(9).and_then(|p| p.group.as_deref()), Some("Chorus"));
+        reopened.patterns.retain(|p| p.number != 9);
+        lemon::to_lemon(&mut file, &[lemon::pattern_groups_event(&reopened)]).unwrap();
+        assert!(load(&file).unwrap().pattern(9).and_then(|p| p.group.as_ref()).is_none());
+        assert_eq!(lemon::data(&file, 241).as_deref(), Some(&[0x55, 0xaa][..]));
     }
 
     /// A Misc tab with every value away from its default (values the file's units hold exactly).

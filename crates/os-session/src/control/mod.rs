@@ -302,6 +302,7 @@ fn op_name(c: &Command) -> &'static str {
         Command::SetPatternMarkers { .. } => "set_pattern_markers",
         Command::DeletePattern { .. } => "delete_pattern",
         Command::SetPattern { .. } => "set_pattern",
+        Command::SetPatternGroup { .. } => "set_pattern_group",
         Command::SetNotes { .. } => "set_notes",
         Command::AddNotes { .. } => "add_notes",
         Command::SetStep { .. } => "set_step",

@@ -1318,6 +1318,8 @@ pub struct Pattern {
     /// 1-based.
     pub number: u16,
     pub name: Option<String>,
+    /// A named group in the Pattern picker. Stored in Lemon Studio projects.
+    pub group: Option<String>,
     /// `None` = default color.
     pub color: Option<Rgb>,
     /// Sorted by position.

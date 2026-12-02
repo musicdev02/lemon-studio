@@ -80,6 +80,55 @@ pub(crate) fn load_full_porta(file: &FlpFile, channels: &mut [os_model::Channel]
     }
 }
 
+/// `LMex` event: named Pattern picker groups.
+pub const PATTERN_GROUPS: u8 = 208;
+
+/// A version byte, u32 count, then each pattern number and group-name byte count (u16) and its UTF-8 name.
+pub fn pattern_groups_event(project: &os_model::Project) -> Event {
+    let mut payload = vec![1, 0, 0, 0, 0];
+    let mut count = 0u32;
+    for pat in &project.patterns {
+        let Some(name) = pat.group.as_deref().filter(|name| !name.is_empty()) else { continue };
+        let mut n = name.len().min(usize::from(u16::MAX));
+        while !name.is_char_boundary(n) {
+            n -= 1;
+        }
+        payload.extend_from_slice(&pat.number.to_le_bytes());
+        payload.extend_from_slice(&(n as u16).to_le_bytes());
+        payload.extend_from_slice(&name.as_bytes()[..n]);
+        count += 1;
+    }
+    payload[1..5].copy_from_slice(&count.to_le_bytes());
+    Event::new(PATTERN_GROUPS, Value::var(payload))
+}
+
+pub(crate) fn load_pattern_groups(file: &FlpFile, patterns: &mut Vec<os_model::Pattern>) {
+    if !is_lemon(file) {
+        return;
+    }
+    let Some(bytes) = data(file, PATTERN_GROUPS) else { return };
+    let [1, a, b, c, d, rest @ ..] = bytes.as_slice() else { return };
+    let mut rest = rest;
+    let count = u32::from_le_bytes([*a, *b, *c, *d]);
+    for _ in 0..count {
+        let [a, b, c, d, data @ ..] = rest else { break };
+        let pattern = u16::from_le_bytes([*a, *b]);
+        let len = usize::from(u16::from_le_bytes([*c, *d]));
+        let Some((name, remaining)) = data.split_at_checked(len) else { break };
+        rest = remaining;
+        let Ok(name) = std::str::from_utf8(name) else { continue };
+        if pattern == 0 || name.is_empty() {
+            continue;
+        }
+        if let Some(pat) = patterns.iter_mut().find(|p| p.number == pattern) {
+            pat.group = Some(name.to_owned());
+        } else {
+            patterns.push(os_model::Pattern { number: pattern, group: Some(name.to_owned()), ..Default::default() });
+        }
+    }
+    patterns.sort_by_key(|p| p.number);
+}
+
 /// Whether `file` is a `.lemon` file (its first chunk is `LMhd`).
 pub fn is_lemon(file: &FlpFile) -> bool {
     file.chunks.first().is_some_and(|c| c.tag == HEADER)

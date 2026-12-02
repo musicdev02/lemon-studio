@@ -166,9 +166,9 @@ pub fn set_signature(s: &mut crate::session::Session, n: u16, sig: Option<(u8, u
 /// Highest pattern number (§1).
 pub const MAX: u16 = 999;
 
-/// A pattern with notes, control points or its own name (listed in menus, §2).
+/// A pattern with notes, control points, its own name or a picker group (listed in menus, §2).
 pub fn used(p: &Pattern) -> bool {
-    !p.notes.is_empty() || !p.controls.is_empty() || p.name.is_some()
+    !p.notes.is_empty() || !p.controls.is_empty() || p.name.is_some() || p.group.is_some()
 }
 
 pub fn random_color(seed: u64) -> Rgb {

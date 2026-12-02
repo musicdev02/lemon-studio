@@ -392,7 +392,7 @@ fn source_icon(s: &State, src: ClipSource, kind: PickKind) -> Icon {
 fn picker(ui: &mut Ui, s: &State, p: Rect) {
     let t = ui.t;
     ui.c.fill_rect(p, t.picker);
-    for (i, (kind, hint)) in [(PickKind::Pattern, "Patterns"), (PickKind::Audio, "Audio clips"), (PickKind::Automation, "Automation clips")].into_iter().enumerate() {
+    for (i, (kind, hint)) in [(PickKind::Pattern, "Patterns (right-click for groups)"), (PickKind::Audio, "Audio clips"), (PickKind::Automation, "Automation clips")].into_iter().enumerate() {
         let icon = kind_icon(kind);
         let cx = p.x + 23.0 + 47.0 * i as f32;
         let b = Rect::new(cx - 14.0, p.y + 11.0, 28.0, 28.0);
@@ -404,7 +404,19 @@ fn picker(ui: &mut Ui, s: &State, p: Rect) {
     let cur = pl::source(s);
     // spec: ui/playlist.md §1a (picker panel, measured from FL): framed list + 15 px scroll bar, 19 px footer with "+".
     let bottom = p.bottom() - FOOT_H;
-    let bx = Rect::span(p.x, p.right() - 6.0, p.y + 44.0, bottom);
+    let mut top = p.y + 44.0;
+    if s.playlist.picker == PickKind::Pattern {
+        let filter = crate::patterns::picker_filter(s);
+        if *filter != crate::patterns::PatternFilter::All || !crate::patterns::groups(s).is_empty() {
+            let field = Rect::span(p.x + 2.0, p.right() - 8.0, top, top + 21.0);
+            let hot = ui.hit(field, Action::PlPatternGroups, "Filter patterns by group");
+            os_ui::kit::button(ui.c, t, field, os_ui::kit::State::hover(hot));
+            ui.c.text_clip(Font::new(13), field.x + 7.0, field.y + 2.0, field.w - 23.0, t.text, filter.label());
+            ui.c.text_mid(Font::new(13), field.right() - 14.0, field.cy(), t.text_dim, "▾");
+            top = field.bottom() + 3.0;
+        }
+    }
+    let bx = Rect::span(p.x, p.right() - 6.0, top, bottom);
     if bx.h < 8.0 {
         return;
     }
@@ -532,8 +544,12 @@ const FOOT_H: f32 = 19.0;
 pub fn pick_items(s: &State) -> Vec<ClipSource> {
     match s.playlist.picker {
         PickKind::Pattern => {
-            let v = crate::patterns::listed(s);
-            if v.is_empty() { vec![ClipSource::Pattern(1)] } else { v.into_iter().map(ClipSource::Pattern).collect() }
+            let v = crate::patterns::filtered_patterns(s);
+            if v.is_empty() && *crate::patterns::picker_filter(s) == crate::patterns::PatternFilter::All {
+                vec![ClipSource::Pattern(1)]
+            } else {
+                v.into_iter().map(ClipSource::Pattern).collect()
+            }
         }
         PickKind::Audio => s
             .session.project
