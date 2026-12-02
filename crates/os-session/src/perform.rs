@@ -17,9 +17,8 @@ use crate::edit::playlist::{clips, clip_to_src, start_marker, track_info, window
 use crate::session::Session;
 use crate::transport::LoopTraversal;
 
-/// How far ahead of its start a launched clip's copies are placed, in bars of 4 beats (Lemon Studio's design: the
-/// engine plays what it is given; a trigger, a stop or an edit places them again).
-pub const AHEAD_BARS: u32 = 256;
+/// Prepare sixteen beats at launch, then refill once half of that lead remains. The transport rebuilds asynchronously.
+pub const AHEAD_BEATS: u32 = 16;
 
 /// What the zone is playing.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -92,9 +91,47 @@ pub struct Live {
     pub end: Option<u32>,
     /// Triggered while stopped: it starts with playback (§3).
     pub armed: bool,
+    next: Option<Plan>,
 }
 
 impl Live {
+    pub fn launched(
+        s: &Session, passes: Vec<Clip>, col: usize, first: Clip, at: u32, skip: u32, motion: u8,
+        armed: bool, slots: BTreeMap<usize, Clip>,
+    ) -> Self {
+        let track = first.track;
+        let occupied = slots.keys().copied().collect();
+        let plan = Plan { at, col, clip: first, skip: skip.min(first.length.saturating_sub(1)), motion, slots, occupied, rng: rng(at, track) };
+        let mut live = Self { passes, column: col, end: None, armed, next: Some(plan) };
+        live.fill(s, at, at.saturating_add(lead(s)));
+        live
+    }
+
+    pub fn stop_at(&mut self, at: u32, passes: Vec<Clip>) {
+        self.passes = passes;
+        self.end = Some(at);
+        self.next = None;
+    }
+
+    fn fill(&mut self, s: &Session, now: u32, limit: u32) {
+        let Some(mut plan) = self.next.take() else { return };
+        while plan.at < limit {
+            let len = plan.clip.length - plan.skip;
+            // A transport jump can skip many identical repetitions. Jump by whole passes without building them.
+            if plan.motion == 0 && plan.skip == 0 && len > 0 && now > plan.at {
+                plan.at += (now - plan.at) / len * len;
+            }
+            let end = plan.at.saturating_add(len);
+            if end > now {
+                self.passes.push(place(s, &plan.clip, plan.at, plan.skip, end));
+            }
+            if !plan.advance(end) {
+                return;
+            }
+        }
+        self.next = Some(plan);
+    }
+
     pub fn start(&self) -> u32 {
         self.passes.first().map_or(0, |c| c.position)
     }
@@ -107,8 +144,89 @@ impl Live {
 
     /// The pass sounding at `tick`, if any.
     pub fn pass_at(&self, tick: u32) -> Option<&Clip> {
-        self.passes.iter().find(|c| c.position <= tick && tick < c.end()).filter(|_| tick < self.until())
+        let at = self.passes.partition_point(|c| c.end() <= tick);
+        self.passes.get(at).filter(|c| c.position <= tick && tick < self.until())
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Plan {
+    at: u32,
+    col: usize,
+    clip: Clip,
+    skip: u32,
+    motion: u8,
+    slots: BTreeMap<usize, Clip>,
+    occupied: Vec<usize>,
+    rng: Rng,
+}
+
+impl Plan {
+    fn advance(&mut self, end: u32) -> bool {
+        if end <= self.at || end == u32::MAX {
+            return false;
+        }
+        self.at = end;
+        self.skip = 0;
+        if self.motion == 0 {
+            return true;
+        }
+        let Some(col) = step(self.motion, self.col, &self.occupied, &mut self.rng) else { return false };
+        let Some(&clip) = self.slots.get(&col) else { return false };
+        self.col = col;
+        self.clip = clip;
+        true
+    }
+}
+
+/// A pad's first clip in each occupied slot, sorted by column. Motion uses these clips without cycling sub-clips.
+pub fn first_slots(s: &Session, cols: &[u32], track: u16) -> BTreeMap<usize, Clip> {
+    let Some(z) = zone_in(s) else { return BTreeMap::new() };
+    let mut slots = BTreeMap::new();
+    for &clip in clips(s).iter().filter(|c| c.track == track && c.position < z) {
+        let col = column_of(cols, clip.position);
+        let first: &mut Clip = slots.entry(col).or_insert(clip);
+        if clip.position < first.position {
+            *first = clip;
+        }
+    }
+    slots
+}
+
+fn place(s: &Session, clip: &Clip, at: u32, skip: u32, end: u32) -> Clip {
+    let from = clip.position + skip;
+    let mut copy = section(s, *clip, from, from + (end - at));
+    copy.position = at;
+    copy.muted = false;
+    copy.set_id(0);
+    copy
+}
+
+fn lead(s: &Session) -> u32 {
+    AHEAD_BEATS * u32::from(s.project.ppq.max(4))
+}
+
+/// Keep the transport ahead of the playhead. Checkpoint a recording before discarding past passes, and keep passes
+/// inside a time selection because they will sound again at its next wrap.
+pub fn replenish(s: &mut Session, now: u32) {
+    let lead = lead(s);
+    let refill = now.saturating_add(lead / 2);
+    if !s.perform.live.values().any(|l| !l.armed && l.next.as_ref().is_some_and(|next| next.at <= refill)) {
+        return;
+    }
+    observe(s, now, true);
+    let recent = now.saturating_sub(lead / 4);
+    let keep_from = s.transport.loop_range().map_or(recent, |(start, _)| recent.min(start));
+    let mut live = std::mem::take(&mut s.perform.live);
+    for l in live.values_mut().filter(|l| !l.armed) {
+        let old = l.passes.partition_point(|c| c.end() <= keep_from);
+        l.passes.drain(..old);
+        if l.next.as_ref().is_some_and(|next| next.at <= refill) {
+            l.fill(s, now, now.saturating_add(lead));
+        }
+    }
+    s.perform.live = live;
+    s.dirty = true;
 }
 
 /// `zone` on the session.
@@ -131,6 +249,7 @@ pub fn sync_point(now: u32, z: u32, unit: u32, tolerant: bool) -> u32 {
 }
 
 /// A small generator for Random and Exclusive random, seeded by the trigger.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Rng(pub u64);
 
 impl Rng {

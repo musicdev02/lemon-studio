@@ -447,6 +447,7 @@ pub fn tick_in(s: &mut Session, sel: Option<(u32, u32)>) -> bool {
     let now = s.transport.tick();
     if live && s.transport.song() {
         crate::perform::observe(s, now.max(0.0) as u32, false);
+        crate::perform::replenish(s, now.max(0.0) as u32);
     }
     if live && s.rec.last.is_some_and(|l| now < l) && s.rec.take.is_some() {
         let held = std::mem::take(&mut s.rec.held);

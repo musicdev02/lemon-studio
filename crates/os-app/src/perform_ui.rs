@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use os_model::{Clip, PerfSettings, Project, TimeMarker};
 use crate::app::State;
 use crate::app::App;
-use crate::playlist::{Bars, arr_mut, clips, markers, start_marker, to_src, track_info, window};
+use crate::playlist::{Bars, arr_mut, clips, markers, start_marker, track_info};
 #[allow(unused_imports)]
 use crate::perform::*;
 
@@ -79,54 +79,6 @@ fn position_offset(sync: u8, at: u32, z: u32, len: u32, ppq: u32) -> u32 {
     (rel.rem_euclid(i64::from(unit.max(1))) as u32) % len.max(1)
 }
 
-/// Clip `c` placed on `track` at `at`, its first `skip` ticks cut off (its window moved by as much).
-fn placed(s: &State, c: &Clip, track: u16, at: u32, skip: u32) -> Clip {
-    let mut k = *c;
-    let (w0, w1) = window(&s.session, c);
-    let d = to_src(&s.session, c.source, f64::from(skip));
-    k.position = at;
-    k.length = c.length - skip;
-    k.track = track;
-    k.muted = false;
-    if skip > 0 {
-        k.window = Some((w0 + d, w1.max(w0 + d)));
-    }
-    k.set_id(0);
-    k
-}
-
-/// The columns of `track` that hold clips.
-fn used(s: &State, cols: &[u32], track: u16) -> Vec<usize> {
-    (0..cols.len()).filter(|&k| !slot_clips(s, cols, track, k).is_empty()).collect()
-}
-
-/// The passes a track plays from `at`, starting with `first` (of column `col`) `skip` ticks in, on by `motion` (§4):
-/// Stay repeats `first`, the others take each column's next clip.
-fn passes(s: &mut State, track: u16, col: usize, first: Clip, at: u32, skip: u32, motion: u8) -> Vec<Clip> {
-    let cols = columns(s);
-    let used = used(s, &cols, track);
-    let limit = at.saturating_add(AHEAD_BARS * 4 * ppq(s));
-    let mut rng = rng(at, track);
-    let (mut out, mut t, mut col, mut clip, mut skip) = (Vec::new(), at, col, first, skip.min(first.length.saturating_sub(1)));
-    loop {
-        out.push(placed(s, &clip, track, t, skip));
-        t += clip.length - skip;
-        skip = 0;
-        if t >= limit || clip.length == 0 {
-            break;
-        }
-        let Some(k) = step(motion, col, &used, &mut rng) else { break };
-        if motion != 0 {
-            col = k;
-            match first_in_slot(s, &cols, track, col) {
-                Some(c) => clip = c,
-                None => break,
-            }
-        }
-    }
-    out
-}
-
 /// The slot's next clip by round robin (§2), and the turn moved on. A MIDI note's velocity (`Perform::vel`, with the
 /// ▸ menu's Velocity picks sub-clips on) picks it instead: the velocity range split evenly over the slot's clips
 /// (§3a), and the turn goes on from there.
@@ -141,11 +93,6 @@ fn next_in_slot(s: &mut State, cols: &[u32], track: u16, col: usize) -> Option<C
     let i = by_vel.unwrap_or(*turn % n);
     *turn = (i + 1) % n;
     Some(list[i])
-}
-
-/// The slot's first clip: Motion moving on plays no sub-clips (§3a, §4).
-fn first_in_slot(s: &State, cols: &[u32], track: u16, col: usize) -> Option<Clip> {
-    slot_clips(s, cols, track, col).first().copied()
 }
 
 /// Left click on zone clip `i` (§3): its slot plays on its track, from the next Trigger sync point after `now` (the
@@ -202,11 +149,11 @@ fn trigger_slot(s: &mut State, track: u16, col: usize, now: Option<u32>, instant
     let skip = position_offset(set.position_sync, at, z, first.length, p);
     // Hold & motion stays on the slot while held, then moves on (`release`).
     let motion = if set.press == 2 { 0 } else { set.motion };
-    let mut list = passes(s, track, col, first, at, skip, motion);
     // A queued or synced start keeps what plays until then.
-    let mut kept: Vec<Clip> = s.session.perform.live.get(&track).filter(|_| now.is_some()).map_or(Vec::new(), |l| cut_at(&s.session, l, at));
-    kept.append(&mut list);
-    s.session.perform.live.insert(track, Live { passes: kept, column: col, end: None, armed: now.is_none() });
+    let kept = s.session.perform.live.get(&track).filter(|_| now.is_some()).map_or_else(Vec::new, |l| cut_at(&s.session, l, at));
+    let slots = if motion > 1 { first_slots(&s.session, &cols, track) } else { BTreeMap::new() };
+    let live = Live::launched(&s.session, kept, col, first, at, skip, motion, now.is_none(), slots);
+    s.session.perform.live.insert(track, live);
     if matches!(set.press, 1 | 2) {
         match launch {
             Launch::Mouse => s.session.perform.held = Some(track),
@@ -347,7 +294,7 @@ pub fn stop(s: &mut State, track: u16, now: Option<u32>, instant: bool) -> bool 
     if passes.is_empty() || at <= t {
         s.session.perform.live.remove(&track);
     } else if let Some(l) = s.session.perform.live.get_mut(&track) {
-        (l.passes, l.end) = (passes, Some(at));
+        l.stop_at(at, passes);
     }
     s.session.dirty = true;
     true
@@ -462,15 +409,18 @@ fn release_track(s: &mut State, track: u16, now: Option<u32>) {
             let Some(cur) = l.pass_at(t).copied() else { return };
             // The pass playing finishes; Motion picks what follows it.
             let cols = columns(s);
-            let mut kept = cut_at(&s.session, &l, cur.end());
-            let mut column = l.column;
-            if let Some(col) = step(set.motion, l.column, &used(s, &cols, track), &mut rng(t, track)) {
-                if let Some(c) = first_in_slot(s, &cols, track, col) {
-                    kept.extend(passes(s, track, col, c, cur.end(), 0, set.motion));
-                    column = col;
-                }
-            }
-            s.session.perform.live.insert(track, Live { passes: kept, column, end: None, ..l });
+            let kept = cut_at(&s.session, &l, cur.end());
+            let slots = first_slots(&s.session, &cols, track);
+            let occupied = slots.keys().copied().collect::<Vec<_>>();
+            let next = step(set.motion, l.column, &occupied, &mut rng(t, track));
+            let live = if let Some((col, first)) = next.and_then(|col| slots.get(&col).map(|&clip| (col, clip))) {
+                Live::launched(&s.session, kept, col, first, cur.end(), 0, set.motion, false, slots)
+            } else {
+                let mut live = l;
+                live.stop_at(cur.end(), kept);
+                live
+            };
+            s.session.perform.live.insert(track, live);
             s.session.dirty = true;
         }
         _ => {}
@@ -610,6 +560,117 @@ mod tests {
         a.markers = vec![TimeMarker::new(0, ""), TimeMarker::new(1536, ""), TimeMarker { kind: TimeMarker::START, ..TimeMarker::new(3072, "Start") }];
         s.session.project.get_mut().performance = Some(true);
         app
+    }
+
+    #[test]
+    fn dense_scene_refills_without_an_audio_gap_and_records_as_one_edit() {
+        const RATE: u32 = 48_000;
+        const START: u32 = 3072;
+        const LEAD: u32 = AHEAD_BEATS * 96;
+        let dir = std::env::temp_dir().join(format!("lemon-performance-window-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = app();
+        let s = &mut app.state;
+        s.set_song_mode(true);
+        s.set_tempo(120.0);
+        arr_mut(&mut s.session).clips.clear();
+        for track in 0..8 {
+            let path = dir.join(format!("Pad {track}.wav"));
+            let mut file = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+            os_engine::wav::write_f32_stereo(&mut file, RATE, &vec![0.04; RATE as usize * 2]).unwrap();
+            std::io::Write::flush(&mut file).unwrap();
+            let index = crate::playlist::add_audio_clip(s, &path.to_string_lossy(), track, 0).unwrap();
+            let pad = &mut arr_mut(&mut s.session).clips[index];
+            pad.window = Some((0.0, 62.5));
+            pad.length = 12;
+        }
+        crate::control_ui::settle_ids(&mut app.state);
+        let before = clips(&app.state.session).to_vec();
+        let before_steps = app.state.session.history.done();
+        app.state.session.rec.armed = true;
+        app.state.session.transport.pretend_at(f64::from(START), true);
+        app.record_tick();
+        let begin = std::time::Instant::now();
+        trigger_scene(&mut app.state, 0, Some(START), true, false).unwrap();
+        let launch = begin.elapsed();
+        let planned: usize = app.state.session.perform.live.values().map(|l| l.passes.len()).sum();
+        assert_eq!(planned, (8 * LEAD / 12) as usize);
+        let begin = std::time::Instant::now();
+        let played = crate::rack::play_project(&app.state);
+        let project = begin.elapsed();
+        assert_eq!(played.arrangement().unwrap().clips.len(), planned + before.len());
+        let begin = std::time::Instant::now();
+        let mut library = os_engine::SampleLibrary::default();
+        let mut engine = os_engine::Engine::new(&played, &mut library, RATE, os_engine::PlayMode::Song);
+        engine.set_span(u64::from(START), u64::from(START + LEAD));
+        let prepare = begin.elapsed();
+        eprintln!("{planned} clips in {launch:?}, playback project {project:?}, engine {prepare:?}");
+        for _ in 0..LEAD / 2 {
+            assert!((engine.next_tick().unwrap().0[0] - 0.32).abs() < 0.001);
+        }
+        let refill_at = START + LEAD / 2;
+        app.state.session.transport.pretend_at(f64::from(refill_at), true);
+        app.record_tick();
+        let live = &app.state.session.perform.live;
+        let bounds = live.values().map(|l| (l.start(), l.until())).collect::<Vec<_>>();
+        assert_eq!(bounds, vec![(refill_at - LEAD / 4, refill_at + LEAD); 8]);
+        assert!(crate::rack::sync_playback(&mut app.state.session));
+        let payload = app.state.session.transport.sent_for_tests().unwrap();
+        let mut continued = os_engine::Engine::new(&payload, &mut library, RATE, os_engine::PlayMode::Song);
+        continued.continue_from(&mut engine);
+        let stop_at = START + LEAD + 24;
+        for _ in refill_at..stop_at {
+            assert!((continued.next_tick().unwrap().0[0] - 0.32).abs() < 0.001);
+        }
+        app.state.session.transport.pretend_at(f64::from(stop_at), true);
+        app.act(crate::app::Action::Stop);
+        app.record_tick();
+        let after = clips(&app.state.session).to_vec();
+        assert_eq!(app.state.session.history.done(), before_steps + 1);
+        for track in 0..8 {
+            let actual = after.iter().filter(|c| c.track == track && c.position >= START)
+                .map(|c| (c.position, c.length, c.source)).collect::<Vec<_>>();
+            let expected = (START..stop_at).step_by(12)
+                .map(|tick| (tick, 12, before[usize::from(track)].source)).collect::<Vec<_>>();
+            assert_eq!(actual, expected);
+        }
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(crate::record::RECORDED));
+        assert_eq!(clips(&app.state.session), before);
+        assert!(clips(&app.state.session).iter().zip(&before).all(|(a, b)| a.id.0 == b.id.0));
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(crate::record::RECORDED));
+        assert_eq!(clips(&app.state.session), after);
+        assert!(clips(&app.state.session).iter().zip(&after).all(|(a, b)| a.id.0 == b.id.0));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn motion_refill_keeps_its_sequence_and_the_selected_loop() {
+        const START: u32 = 3072;
+        let mut app = app();
+        let s = &mut app.state;
+        s.set_song_mode(true);
+        s.playlist.range = Some((START + 96, START + 2500));
+        arr_mut(&mut s.session).tracks[0].perf = PerfSettings { motion: 5, trigger_sync: 3, tolerant: false, ..PerfSettings::default() };
+        trigger(s, 0, Some(START), true, false).unwrap();
+        for offset in [96, 768, 1536, 2304, 110] {
+            app.state.session.transport.pretend_at(f64::from(START + offset), true);
+            app.record_tick();
+        }
+        let live = &app.state.session.perform.live[&0];
+        assert!(live.until() > START + AHEAD_BEATS * 96);
+        let mut random = rng(START, 0);
+        let (mut tick, mut col) = (START, 0);
+        for pass in &live.passes {
+            assert_eq!((pass.position, pass.source), (tick, ClipSource::Pattern(col as u16 + 1)));
+            tick += [384, 768][col];
+            col = step(5, col, &[0, 1], &mut random).unwrap();
+        }
+        assert_eq!(live.pass_at(START + 110).unwrap().source, ClipSource::Pattern(1));
+        stop(&mut app.state, 0, Some(START + 110), false);
+        assert_eq!(app.state.session.perform.live[&0].until(), START + 192);
+        app.state.session.transport.pretend_at(f64::from(START + 2048), true);
+        app.record_tick();
+        assert_eq!(app.state.session.perform.live[&0].until(), START + 192);
     }
 
     /// §3: the Performance mode MIDI channel's notes trigger slots; their release ends Hold & stop.
@@ -989,8 +1050,8 @@ mod tests {
         // March & wrap: each column's first clip, never a sub-clip.
         arr_mut(&mut s.session).tracks[0].perf.motion = 2;
         midi_note(s, 0, 127, true, Some(z));
-        let pats: Vec<ClipSource> = s.session.perform.live[&0].passes.iter().take(4).map(|c| c.source).collect();
-        assert_eq!(pats, vec![ClipSource::Pattern(1), ClipSource::Pattern(2), ClipSource::Pattern(1), ClipSource::Pattern(2)]);
+        let pats: Vec<ClipSource> = s.session.perform.live[&0].passes.iter().take(3).map(|c| c.source).collect();
+        assert_eq!(pats, vec![ClipSource::Pattern(1), ClipSource::Pattern(2), ClipSource::Pattern(1)]);
     }
 
     /// §3: the typing keyboard's Performance mode layout, key by key.
@@ -1070,7 +1131,7 @@ mod tests {
         let hint = trigger(s, 0, Some(3102), false, false).unwrap();
         assert!(hint.contains("Retrigger"), "{hint}");
         let l = &s.session.perform.live[&0];
-        assert_eq!((l.start(), l.passes[1].position, l.passes.len() as u32), (3456, 3840, AHEAD_BARS));
+        assert_eq!((l.start(), l.passes[1].position, l.passes.len() as u32), (3456, 3840, AHEAD_BEATS / 4));
         let mut p = s.session.project.clone();
         apply(&s.session, &mut p);
         let a = p.arrangement().unwrap();
@@ -1103,8 +1164,8 @@ mod tests {
         arr_mut(&mut s.session).tracks[0].perf = PerfSettings { motion: 2, trigger_sync: 0, ..PerfSettings::default() };
         trigger(s, 0, Some(3072), false, false);
         let l = &s.session.perform.live[&0];
-        let srcs: Vec<ClipSource> = l.passes.iter().take(4).map(|c| c.source).collect();
-        assert_eq!(srcs, [1, 2, 1, 2].map(ClipSource::Pattern));
+        let srcs: Vec<ClipSource> = l.passes.iter().take(3).map(|c| c.source).collect();
+        assert_eq!(srcs, [1, 2, 1].map(ClipSource::Pattern));
         assert_eq!(l.passes[1].position, 3072 + 384);
         // One shot: one pass.
         arr_mut(&mut s.session).tracks[0].perf.motion = 1;
