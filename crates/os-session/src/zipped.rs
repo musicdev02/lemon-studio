@@ -309,6 +309,9 @@ fn portable_name(name: &str) -> bool {
 pub fn write_zip(zip: &Path, flp: &[u8], pack: &Pack, done: &AtomicU64, total: &AtomicU64) -> Result<(), String> {
     use zip::write::SimpleFileOptions;
     use zip::CompressionMethod;
+    if let Some((_, name)) = pack.files.iter().find(|(_, name)| is_project(Path::new(name))) {
+        return Err(format!("Cannot store sample {name:?} with a project filename"));
+    }
     let mut names = std::collections::HashSet::new();
     for name in std::iter::once(&pack.project).chain(pack.files.iter().map(|(_, name)| name)) {
         if !portable_name(name) || !names.insert(name.to_lowercase()) {
@@ -417,6 +420,12 @@ mod tests {
             assert!(!part.exists());
         }
         std::fs::write(&part, b"already here").unwrap();
+        let sample_as_project = Pack {
+            project: "Song.lemon".into(),
+            files: vec![(part.clone(), "Another.lemon".into())],
+            ..Default::default()
+        };
+        assert!(write_zip(&zip, b"song", &sample_as_project, &done, &total).is_err());
         let pack = Pack { project: "Song.lemon".into(), ..Default::default() };
         write_zip(&zip, b"song", &pack, &done, &total).unwrap();
         assert_eq!(std::fs::read(&part).unwrap(), b"already here");
