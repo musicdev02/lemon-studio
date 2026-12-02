@@ -197,7 +197,7 @@ mod tests {
         want.extend([
             lemon::TRACK_LOCKS, lemon::NOTE_LOCKS, lemon::FEATURES, lemon::OBJECT_IDS,
             lemon::RECORDING_TAKES, lemon::FULL_PORTA_OFF, lemon::PLAYLIST_HEIGHTS, lemon::PATTERN_GROUPS,
-            lemon::SOUNDFONT_QUALITY, lemon::VOCODER_CONTOUR,
+            lemon::SOUNDFONT_QUALITY, lemon::VOCODER_CONTOUR, lemon::CLIP_TIMELINE_LENGTHS,
         ]);
         assert_eq!(ids, want);
         let mut back = App::new(None);

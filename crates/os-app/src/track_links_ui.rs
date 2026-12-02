@@ -206,10 +206,10 @@ mod tests {
     use crate::mixer::MCmd;
     use crate::playlist::Cmd;
     use crate::rack::RCmd;
-    use os_model::{Clip, Id};
+    use os_model::Clip;
 
     fn clip(track: u16, position: u32, source: ClipSource) -> Clip {
-        Clip { id: Id::NONE, position, length: 96, track, source, muted: false, window: None, recording: None, raw: Clip::TEMPLATE }
+        Clip::new(position, 96, track, source)
     }
 
     /// Kick, Clap, Hat, Snare and Pluck on Inserts 1-5.

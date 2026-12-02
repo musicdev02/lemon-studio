@@ -360,8 +360,8 @@ pub fn audio_fits(s: &crate::session::Session) -> Option<Fits> {
             let fit = (source_kind(s, c.source) == PickKind::Audio)
                 .then(|| channel_of(s, ch))
                 .flatten()
-                .map(|x| (audio_ticks(s, x), sample_secs(s, x) * 1000.0))
-                .filter(|&(t, ms)| ms > 0.0 && t > 0.0 && t.is_finite());
+                .map(|x| AudioFit { ticks: audio_ticks(s, x), ms: sample_secs(s, x) * 1000.0, natural_rate: natural_audio_rate(s, x) })
+                .filter(|fit| fit.ms > 0.0 && fit.ticks > 0.0 && fit.ticks.is_finite());
             per.insert(ch, fit);
         }
     }
@@ -442,7 +442,40 @@ pub fn refit_pattern_clips(s: &mut crate::session::Session, n: u16, old: u32) {
 
 /// A clip's window in its source's unit (pattern ticks, audio ms, automation beats), filled in when unset.
 pub fn window(s: &crate::session::Session, c: &Clip) -> (f64, f64) {
-    c.window.unwrap_or_else(|| (0.0, to_src(s, c.source, f64::from(c.length))))
+    c.window.unwrap_or_else(|| (0.0, clip_to_src(s, c, f64::from(c.length))))
+}
+
+fn natural_audio_rate(s: &crate::session::Session, channel: &os_model::Channel) -> bool {
+    channel.sound.stretch_time().is_none() && (audio_speed(s, ClipSource::Channel(channel.index)) - 1.0).abs() < 1e-9
+}
+
+/// Source units per clip tick. A measured, whole-sample placement uses its actual sample length for display.
+pub fn clip_to_src(s: &crate::session::Session, c: &Clip, ticks: f64) -> f64 {
+    if let (Some(length), None, ClipSource::Channel(ch)) = (c.timeline_length, c.window, c.source)
+        && let Some(channel) = channel_of(s, ch).filter(|ch| natural_audio_rate(s, ch))
+    {
+        let secs = sample_secs(s, channel);
+        if secs > 0.0 {
+            return ticks * secs * 1000.0 / f64::from(length.max(1));
+        }
+    }
+    to_src(s, c.source, ticks)
+}
+
+/// Places a newly generated whole audio file over its measured timeline span without changing its playback rate.
+/// Call within the edit that created the clip so its placement and span undo together.
+pub fn preserve_timeline_length(s: &mut crate::session::Session, index: usize, length: u32) -> bool {
+    let Some(clip) = clips(s).get(index) else { return false };
+    if length == 0 || source_kind(s, clip.source) != PickKind::Audio {
+        return false;
+    }
+    let clip = &mut arr_mut(s).clips[index];
+    clip.length = length;
+    clip.window = None;
+    clip.timeline_length = Some(length);
+    s.touched.clips = true;
+    s.dirty = true;
+    true
 }
 
 /// Ticks to the source's unit.
@@ -562,11 +595,13 @@ pub fn split(s: &mut crate::session::Session, i: usize, tick: u32) -> Option<usi
     }
     let (w0, w1) = window(s, &c);
     let left_len = tick - c.position;
-    let cut = to_src(s, c.source, f64::from(left_len));
+    let cut = clip_to_src(s, &c, f64::from(left_len));
     let mut left = c;
+    left.timeline_length = None;
     left.length = left_len;
     left.window = Some((w0, w0 + cut));
     let mut right = c;
+    right.timeline_length = None;
     right.position = tick;
     right.length = c.end() - tick;
     right.window = Some((w0 + cut, w1.max(w0 + cut)));
@@ -589,14 +624,15 @@ pub fn slice(s: &mut crate::session::Session, tick: u32, t0: u16, t1: u16) -> us
 /// Move the content of a clip by `dt` ticks inside it (Slip tool).
 pub fn slip(s: &mut crate::session::Session, i: usize, orig: &Clip, dt: i64) {
     let (w0, w1) = window(s, orig);
-    let d = to_src(s, orig.source, -dt as f64);
+    let d = clip_to_src(s, orig, -dt as f64);
     let (mut a, mut b) = (w0 + d, w1 + d);
     if a < 0.0 {
         b -= a;
         a = 0.0;
     }
     if let Some(c) = arr_mut(s).clips.get_mut(i) {
-        c.window = Some((a, b));
+        c.timeline_length = orig.timeline_length.filter(|_| dt == 0);
+        c.window = if c.timeline_length.is_some() { orig.window } else { Some((a, b)) };
     }
     s.dirty = true;
 }
@@ -604,7 +640,7 @@ pub fn slip(s: &mut crate::session::Session, i: usize, orig: &Clip, dt: i64) {
 /// Resize from the right: the window end follows the length.
 pub fn resize_right(s: &mut crate::session::Session, i: usize, orig: &Clip, len: u32) {
     let (w0, _) = window(s, orig);
-    let end = w0 + to_src(s, orig.source, f64::from(len));
+    let end = w0 + clip_to_src(s, orig, f64::from(len));
     // An audio clip without trims plays its whole sample (`fit_audio`), and an uncut pattern clip its whole pattern
     // whatever its length (spec: audio/song-structure.md): resized, either gets a window and plays only that. An
     // unset automation window already means "from the start for the clip's length".
@@ -614,7 +650,10 @@ pub fn resize_right(s: &mut crate::session::Session, i: usize, orig: &Clip, len:
     };
     if let Some(c) = arr_mut(s).clips.get_mut(i) {
         c.length = len.max(1);
-        if orig.window.is_some() || cuts {
+        c.timeline_length = orig.timeline_length.filter(|_| c.length == orig.length);
+        if c.timeline_length.is_some() {
+            c.window = orig.window;
+        } else if orig.window.is_some() || cuts {
             c.window = Some((w0, end));
         }
     }
@@ -625,13 +664,14 @@ pub fn resize_right(s: &mut crate::session::Session, i: usize, orig: &Clip, len:
 pub fn resize_left(s: &mut crate::session::Session, i: usize, orig: &Clip, dt: i64) {
     let (w0, w1) = window(s, orig);
     // The window start may not go below the source start.
-    let min_dt = -(w0 / to_src(s, orig.source, 1.0)).floor() as i64;
+    let min_dt = -(w0 / clip_to_src(s, orig, 1.0)).floor() as i64;
     let dt = dt.max(min_dt).max(-i64::from(orig.position)).min(i64::from(orig.length) - 1);
-    let d = to_src(s, orig.source, dt as f64);
+    let d = clip_to_src(s, orig, dt as f64);
     if let Some(c) = arr_mut(s).clips.get_mut(i) {
         c.position = (i64::from(orig.position) + dt) as u32;
         c.length = (i64::from(orig.length) - dt) as u32;
-        c.window = Some(((w0 + d).max(0.0), w1));
+        c.timeline_length = orig.timeline_length.filter(|_| dt == 0);
+        c.window = if c.timeline_length.is_some() { orig.window } else { Some(((w0 + d).max(0.0), w1)) };
     }
     s.dirty = true;
 }
@@ -949,7 +989,14 @@ pub fn pastel(seed: &str) -> Rgb {
 }
 
 /// Per audio channel, the whole sample in ticks and in ms; `None` for a channel whose sample is not loaded.
-pub type Fits = HashMap<u16, Option<(f64, f64)>>;
+pub type Fits = HashMap<u16, Option<AudioFit>>;
+
+#[derive(Clone, Copy)]
+pub struct AudioFit {
+    pub ticks: f64,
+    ms: f64,
+    natural_rate: bool,
+}
 
 /// The number a new group gets: the lowest from 1 up that none of `used` holds (§3a, checked in FL).
 pub fn free_group(used: &[u16]) -> u16 {
@@ -991,11 +1038,16 @@ pub fn fit_clips(arrangements: &mut [os_model::Arrangement], fits: &Fits) -> boo
     for a in arrangements {
         for c in &mut a.clips {
             let ClipSource::Channel(ch) = c.source else { continue };
-            let Some(&Some((t, ms))) = fits.get(&ch) else { continue };
-            let (w0, w1) = c.window.unwrap_or((0.0, ms));
-            // Scaled from the whole length, so a point that falls on half a tick stays a tie and rounds up as in FL.
-            let tick = |w: f64| (w * t / ms).round();
-            let len = (tick(w1) - tick(w0)).max(1.0) as u32;
+            let Some(&Some(fit)) = fits.get(&ch) else { continue };
+            let len = match (c.timeline_length, c.window, fit.natural_rate) {
+                (Some(length), None, true) => length,
+                _ => {
+                    let (w0, w1) = c.window.unwrap_or((0.0, fit.ms));
+                    // Scale from the whole length so a point at half a tick rounds up.
+                    let tick = |w: f64| (w * fit.ticks / fit.ms).round();
+                    (tick(w1) - tick(w0)).max(1.0) as u32
+                }
+            };
             if c.length != len {
                 c.length = len;
                 changed = true;

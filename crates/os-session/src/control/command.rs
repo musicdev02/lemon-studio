@@ -880,6 +880,9 @@ pub struct ClipIn {
     /// Used internally for split pieces that belong to the same recorded pass.
     #[serde(skip)]
     recording: Option<os_model::RecordingTake>,
+    /// Set by a generated audio edit carrying an exact measured musical span.
+    #[serde(skip)]
+    timeline_length: Option<u32>,
 }
 
 impl ClipIn {
@@ -900,7 +903,14 @@ impl ClipIn {
             record: Some(c.raw.to_vec()),
             id: (c.id.0 != 0).then_some(c.id.0),
             recording: c.recording,
+            timeline_length: None,
         }
+    }
+
+    pub fn preserve_timeline_length(&mut self, length: u32) {
+        self.length = length;
+        self.window = Some(Vec::new());
+        self.timeline_length = Some(length);
     }
 
     /// The clip, starting from the one of `held` its id names, else from a new clip's record.
@@ -928,6 +938,9 @@ impl ClipIn {
         if self.recording.is_some() {
             c.recording = self.recording;
         }
+        if c.source != source || c.length != self.length {
+            c.timeline_length = None;
+        }
         (c.position, c.length, c.track, c.source) = (self.position, self.length, self.track - 1, source);
         if was.is_none() {
             c.id = Id::NONE;
@@ -936,11 +949,18 @@ impl ClipIn {
             c.muted = m;
         }
         if let Some(w) = &self.window {
-            c.window = match w.as_slice() {
+            let window = match w.as_slice() {
                 [] => None,
                 [a, b] => Some((*a, *b)),
                 _ => return Err("a clip's window is [start, end], or [] for none".into()),
             };
+            if c.window != window {
+                c.timeline_length = None;
+            }
+            c.window = window;
+        }
+        if let Some(length) = self.timeline_length {
+            c.timeline_length = Some(length);
         }
         if let Some(r) = &self.record {
             if r.len() != c.raw.len() {
@@ -3000,6 +3020,9 @@ impl Command {
                 let mut c = a.clips.remove(i);
                 c.position = position.unwrap_or(c.position);
                 c.track = track.map_or(c.track, |t| t - 1);
+                if length.is_some_and(|length| length != c.length) {
+                    c.timeline_length = None;
+                }
                 c.length = length.unwrap_or(c.length);
                 c.muted = muted.unwrap_or(c.muted);
                 let at = a.clips.partition_point(|x| x.position <= c.position);

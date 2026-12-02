@@ -1207,7 +1207,7 @@ fn waveform(ui: &mut Ui, s: &State, g: &PGeom, c: &Clip, ch: u16, body: Body, co
     let reversed = channel.sound.fx.flags & os_model::SampleFx::REVERSE != 0;
     let Some(area) = ui.c.paint_bounds() else { return };
     let (w0, _) = pl::window(&s.session, c);
-    let ms_per_tick = pl::to_src(&s.session, c.source, 1.0);
+    let ms_per_tick = pl::clip_to_src(&s.session, c, 1.0);
     let frames_per_ms = f64::from(w.rate) / 1000.0;
     let br = body.r;
     let mid = f64::from(br.y) + f64::from(br.h) / 2.0;

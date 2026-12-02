@@ -191,10 +191,10 @@ pub fn tracks_routed_to(s: &crate::session::Session, mixers: &[u16]) -> Vec<u16>
 #[cfg(any(test, feature = "test-util"))]
 mod tests {
     use super::*;
-    use os_model::{Clip, Id};
+    use os_model::Clip;
 
     fn clip(track: u16, position: u32, source: ClipSource) -> Clip {
-        Clip { id: Id::NONE, position, length: 96, track, source, muted: false, window: None, recording: None, raw: Clip::TEMPLATE }
+        Clip::new(position, 96, track, source)
     }
 
 }

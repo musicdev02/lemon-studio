@@ -2450,7 +2450,7 @@ fn pick(app: &mut App, c: PickCmd, ch: u16) -> Option<String> {
     match c {
         PickCmd::Preview => {
             // The source as one clip of its own length (the fitted length, else that of a clip of it).
-            let fit = audio_fits(&s.session).and_then(|f| f.get(&ch).copied().flatten()).map(|(t, _)| t.round().max(1.0) as u32);
+            let fit = audio_fits(&s.session).and_then(|f| f.get(&ch).copied().flatten()).map(|fit| fit.ticks.round().max(1.0) as u32);
             let len = fit.or_else(|| clips(&s.session).iter().find(|c| c.source == src).map(|c| c.length))?;
             app.preview_clip(&Clip::new(0, len, 0, src));
         }
@@ -3208,7 +3208,7 @@ pub fn press_grid(app: &mut App, grid: Rect, right: bool) {
                                 // stays under the mouse).
                                 let x = channel_of(&s.session, ch)?;
                                 let secs = sample_secs(&s.session, x);
-                                let k = to_src(&s.session, c.source, 1.0);
+                                let k = clip_to_src(&s.session, c, 1.0);
                                 (secs > 0.0 && k > 0.0).then(|| (ch, secs * 1000.0 / k / f64::from(ppq(&s.session))))
                             }
                             _ => None,
@@ -5133,7 +5133,7 @@ fn chop_clips(s: &mut State, clicked: Option<usize>) -> String {
         total += points.len() - 1;
         points.push(end);
         let (w0, w1) = window(&s.session, clip);
-        let offset = |tick| w0 + to_src(&s.session, clip.source, f64::from(tick - clip.position));
+        let offset = |tick| w0 + clip_to_src(&s.session, clip, f64::from(tick - clip.position));
         for pair in points.windows(2) {
             let (a, b) = (pair[0], pair[1]);
             let mut part = *clip;
@@ -5578,7 +5578,7 @@ fn consolidate_place(s: &mut State, a: u32, b: u32, used: &[u32], file: &Path) -
         let p = &s.session.project;
         if let Some(x) = clips(&s.session).iter().find(|x| x.id.0 == clip) {
             let mut c = crate::control::command::ClipIn::of(x, p);
-            c.length = b - a;
+            c.preserve_timeline_length(b - a);
             muted.push(c);
         }
         let values = std::collections::BTreeMap::from([("main_pitch".to_string(), 0.0)]);
@@ -5946,10 +5946,11 @@ pub fn with_edges(s: &crate::session::Session, g: &PGeom, c: &Clip, left: f32, r
     let mut drawn = *c;
     drawn.position = pos as u32;
     drawn.length = (end - pos) as u32;
-    if c.window.is_some() || dl != 0 {
+    if c.window.is_some() || dl != 0 || (dr != 0 && c.timeline_length.is_some()) {
         let (w0, w1) = window(s, c);
-        let from = (w0 + to_src(s, c.source, (pos - i64::from(c.position)) as f64)).max(0.0);
-        drawn.window = Some((from, w1 + to_src(s, c.source, dr as f64)));
+        let from = (w0 + clip_to_src(s, c, (pos - i64::from(c.position)) as f64)).max(0.0);
+        drawn.window = Some((from, w1 + clip_to_src(s, c, dr as f64)));
+        drawn.timeline_length = None;
     }
     drawn
 }

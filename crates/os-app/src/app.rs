@@ -21274,6 +21274,66 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn playlist_consolidate_preserves_a_measured_span_through_refit_history_move_and_reopen() {
+        use crate::{control::command::Command, playlist as pl};
+        use os_model::{Automation, AutoPoint, ChannelKind, Clip, ClipSource, TimeMarker};
+
+        let mut app = App::new(None);
+        let dir = std::env::temp_dir().join(format!("lemon-consolidate-tempo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("Source.wav");
+        let path = dir.join("Tempo.lemon");
+        let mut file = std::fs::File::create(&source).unwrap();
+        os_engine::wav::write_f32_stereo(&mut file, 44_100, &vec![0.25; 88_200]).unwrap();
+        drop(file);
+        app.state.session.path = Some(path.clone());
+        app.state.session.project = crate::locked::Locked::new(test_project());
+        app.state.set_tempo(120.0);
+        pl::add_audio_clip_in(&mut app.state, &source.to_string_lossy(), 0, 96, Some(1)).unwrap();
+        let p = app.state.session.project.get_mut();
+        let channel = p.channels.len() as u16;
+        p.channels.push(os_model::Channel { index: channel, kind: ChannelKind::Automation, pan: -1.0, volume: 1.0, ..p.channels[0].clone() });
+        let value = (240_000.0 - 10_000.0) / 512_000.0;
+        p.automations.push(Automation { channel, targets: vec![os_model::target::TEMPO], points: vec![AutoPoint::new(0.0, value), AutoPoint::new(2.0, value)], header: vec![0; 21], tail: vec![], lfo: Default::default() });
+        let a = p.arrangement_mut().unwrap();
+        a.markers.push(TimeMarker { kind: TimeMarker::SIGNATURE, numerator: 7, denominator: 8, ..TimeMarker::new(0, "7/8") });
+        a.clips.push(Clip::new(96, 192, 1, ClipSource::Channel(channel)));
+        app.state.playlist.range = Some((120, 192));
+        pl::run(&mut app, pl::Cmd::Consolidate).unwrap();
+        let message = finish_playlist_render(&mut app);
+        assert!(message.starts_with("Consolidated to"), "{message}");
+        let stored = |app: &App| *pl::clips(&app.state.session).last().unwrap();
+        let clip = stored(&app);
+        assert_eq!((clip.position, clip.length, clip.timeline_length), (96, 192, Some(192)));
+        pl::fit_audio(&mut app.state.session);
+        assert_eq!(stored(&app).length, 192);
+        let (start_ms, end_ms) = pl::window(&app.state.session, &clip);
+        assert!(start_ms == 0.0 && (500.0..505.0).contains(&end_ms), "actual sample window {start_ms}..{end_ms}");
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Consolidate"));
+        assert_eq!(pl::clips(&app.state.session).len(), 2);
+        assert!(!pl::clips(&app.state.session)[0].muted);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some("Consolidate"));
+        assert_eq!(stored(&app).timeline_length, Some(192));
+
+        crate::control_ui::command(&mut app.state, "Move clip", None, vec![Command::SetClip { clip: clip.id.0, position: Some(384), track: None, length: None, muted: None }]).unwrap();
+        app.save_to(path.clone());
+        assert!(path.is_file());
+        app.open(path);
+        pl::fit_audio(&mut app.state.session);
+        let moved = stored(&app);
+        assert_eq!((moved.position, moved.length, moved.timeline_length), (384, 192, Some(192)));
+        let ClipSource::Channel(channel) = moved.source else { panic!("audio clip") };
+        pl::set_stretch_time(&mut app.state.session, channel, 0.5);
+        pl::fit_audio(&mut app.state.session);
+        assert_eq!(stored(&app).length, 48, "explicit stretch uses the requested length");
+        let stretched = stored(&app);
+        let index = pl::clips(&app.state.session).len() - 1;
+        pl::resize_right(&mut app.state.session, index, &stretched, 24);
+        assert_eq!((stored(&app).length, stored(&app).timeline_length), (24, None));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Tools menu (spec: ui/playlist.md §10): quick quantize moves clip starts onto the snap grid (one undo step);
     /// export renders every playing track to its own file, all as long as the song.
     #[test]

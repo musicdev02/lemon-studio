@@ -133,6 +133,8 @@ pub(crate) fn load_pattern_groups(file: &FlpFile, patterns: &mut Vec<os_model::P
 pub const SOUNDFONT_QUALITY: u8 = 209;
 /// Lemon Vocoder's contour settings for slots that retain an original Vocodex state.
 pub const VOCODER_CONTOUR: u8 = 210;
+/// `LMex` event: the measured musical length of rendered or recorded audio clips.
+pub const CLIP_TIMELINE_LENGTHS: u8 = 211;
 
 /// Whether `file` is a `.lemon` file (its first chunk is `LMhd`).
 pub fn is_lemon(file: &FlpFile) -> bool {

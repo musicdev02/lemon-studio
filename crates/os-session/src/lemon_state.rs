@@ -185,6 +185,9 @@ pub fn apply_session(s: &mut crate::session::Session, file: &FlpFile) {
     if let Some(d) = read(lemon::RECORDING_TAKES) {
         read_recording_takes(s, &d[1..]);
     }
+    if let Some(d) = read(lemon::CLIP_TIMELINE_LENGTHS) {
+        read_clip_timeline_lengths(s, &d[1..]);
+    }
     if let Some(data) = read(lemon::SOUNDFONT_QUALITY) {
         let mut input = Reader(&data[1..]);
         for _ in 0..input.u32().unwrap_or(0) {
@@ -289,6 +292,43 @@ pub(crate) fn recording_takes(project: &os_model::Project) -> Event {
         }
     }
     Event::new(lemon::RECORDING_TAKES, Value::var(data))
+}
+
+/// Stable clip ID and its measured duration in project ticks.
+pub(crate) fn clip_timeline_lengths(project: &os_model::Project) -> Event {
+    let records: Vec<_> = project.arrangements.iter().flat_map(|a| &a.clips).filter_map(|clip| {
+        let length = clip.timeline_length.filter(|&length| length > 0)?;
+        (!clip.id.is_none()).then_some((clip.id.0, length))
+    }).collect();
+    let mut data = start(records.len());
+    for (id, length) in records {
+        data.extend_from_slice(&id.to_le_bytes());
+        data.extend_from_slice(&length.to_le_bytes());
+    }
+    Event::new(lemon::CLIP_TIMELINE_LENGTHS, Value::var(data))
+}
+
+fn read_clip_timeline_lengths(s: &mut crate::session::Session, data: &[u8]) {
+    let mut r = Reader(data);
+    let mut lengths = std::collections::HashMap::new();
+    for _ in 0..r.u32().unwrap_or(0) {
+        let (Some(id), Some(length)) = (r.u32(), r.u32()) else { break };
+        if id > 0 && length > 0 {
+            lengths.insert(id, length);
+        }
+    }
+    if lengths.is_empty() {
+        return;
+    }
+    let project = s.project.get_mut();
+    let channels: BTreeSet<_> = project.channels.iter().filter(|c| c.kind == os_model::ChannelKind::AudioClip).map(|c| c.index).collect();
+    for clip in project.arrangements.iter_mut().flat_map(|a| &mut a.clips) {
+        if let os_model::ClipSource::Channel(channel) = clip.source
+            && channels.contains(&channel)
+        {
+            clip.timeline_length = lengths.get(&clip.id.0).copied();
+        }
+    }
 }
 
 fn read_recording_takes(s: &mut crate::session::Session, data: &[u8]) {
