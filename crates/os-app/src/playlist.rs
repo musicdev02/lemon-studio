@@ -5323,6 +5323,8 @@ fn merge_clips(app: &mut App) -> String {
 
     let mut merged = first;
     merged.length = last.end() - first.position;
+    merged.timeline_length = (kind == PickKind::Audio
+        && parts.iter().all(|clip| clip.timeline_length == Some(clip.length))).then_some(merged.length);
     merged.window = Some((window(&s.session, &first).0, window(&s.session, &last).1));
     if kind == PickKind::Audio {
         merged.set_fade_out(last.fade_out());
@@ -5333,7 +5335,9 @@ fn merge_clips(app: &mut App) -> String {
     }
     let list = clips(&s.session).iter().filter_map(|c| {
         if c.id.0 == first.id.0 {
-            Some(ClipIn::of(&merged, &s.session.project))
+            let mut input = ClipIn::of(&merged, &s.session.project);
+            input.copy_timeline_length(&merged);
+            Some(input)
         } else if parts.iter().any(|p| p.id.0 == c.id.0) {
             None
         } else {
@@ -7926,14 +7930,18 @@ mod tests {
 
         let path = dir.join("Chopped takes.lemon");
         crate::project_io::save(&mut app.state.session, &path).0.unwrap();
-        let mut reopened = self::app();
-        crate::project_io::open_headless(&mut reopened.state.session, &path).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while reopened.state.session.loading.is_some() && std::time::Instant::now() < deadline {
-            crate::project_io::host_tick(&mut reopened.state.session);
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        assert!(reopened.state.session.loading.is_none());
+        let reopen = |path: &Path| {
+            let mut opened = self::app();
+            crate::project_io::open_headless(&mut opened.state.session, path).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while opened.state.session.loading.is_some() && std::time::Instant::now() < deadline {
+                crate::project_io::host_tick(&mut opened.state.session);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert!(opened.state.session.loading.is_none());
+            opened
+        };
+        let mut reopened = reopen(&path);
         let saved = clips(&reopened.state.session);
         for piece in &pieces {
             let retained = saved.iter().find(|clip| clip.id.0 == piece.id.0).unwrap();
@@ -7946,6 +7954,47 @@ mod tests {
             assert_eq!(name(&reopened, retained), name(&app, piece));
         }
         assert_eq!(render(&reopened), chopped);
+        let saved_pieces = saved.to_vec();
+        let merge = |app: &mut App, source| {
+            app.state.playlist.sel = clips(&app.state.session).iter().enumerate()
+                .filter_map(|(index, clip)| (clip.source == source).then_some(index)).collect();
+            let options = options_menu(&app.state, 0.0, 0.0);
+            let command = options.items.iter().flat_map(|item| &item.children)
+                .find(|item| item.label == "Merge selected clips").unwrap().cmd.clone();
+            assert_eq!(run(app, command).as_deref(), Some("Merged 2 clips"));
+        };
+
+        let merge_step = reopened.state.session.history.done();
+        merge(&mut reopened, before[0].source);
+        fit_audio(&mut reopened.state.session);
+        let joined = clips(&reopened.state.session)[reopened.state.playlist.sel[0]];
+        assert_eq!(geometry(&joined), (96, 192, Some(192), Some((0.0, 750.0))), "Merge restores the full captured musical span");
+        assert_eq!((joined.id.0, joined.source, joined.recording), (before[0].id.0, before[0].source, before[0].recording));
+        assert_eq!((joined.fade_in(), joined.fade_out()), (before[0].fade_in(), before[0].fade_out()));
+        let grid = Rect::new(0.0, 0.0, 800.0, 400.0);
+        let geom = PGeom::new(&reopened.state, grid);
+        assert_eq!(geom.body(&joined), geom.body(&before[0]));
+        assert_eq!(clip_to_src(&reopened.state.session, &joined, 1.0), clip_to_src(&app.state.session, &before[0], 1.0));
+        assert_eq!(reopened.state.session.history.done(), merge_step + 1);
+        assert_eq!(render(&reopened), original);
+        assert_eq!(crate::history_ui::undo(&mut reopened.state).as_deref(), Some("Merge clips"));
+        assert_eq!(clips(&reopened.state.session), saved_pieces);
+        assert_eq!(render(&reopened), chopped);
+        assert_eq!(crate::history_ui::redo(&mut reopened.state).as_deref(), Some("Merge clips"));
+        assert_eq!(render(&reopened), original);
+        merge(&mut reopened, before[1].source);
+        fit_audio(&mut reopened.state.session);
+        let unmeasured = clips(&reopened.state.session)[reopened.state.playlist.sel[0]];
+        assert_eq!(geometry(&unmeasured), (384, 192, None, Some((0.0, 1000.0))));
+        assert_eq!(render(&reopened), original);
+        let joined_project = dir.join("Rejoined takes.lemon");
+        crate::project_io::save(&mut reopened.state.session, &joined_project).0.unwrap();
+        let mut saved_join = reopen(&joined_project);
+        fit_audio(&mut saved_join.state.session);
+        let retained = clips(&saved_join.state.session).iter().find(|clip| clip.id.0 == joined.id.0).unwrap();
+        assert_eq!(geometry(retained), geometry(&joined));
+        assert_eq!(retained.recording, joined.recording);
+        assert_eq!(render(&saved_join), original);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
