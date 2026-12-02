@@ -376,7 +376,7 @@ struct ChannelState {
     outputs: Vec<usize>,
     /// Polyphony, mono, portamento and cut group rules for the instrument's notes (spec: audio/channel-voices.md).
     rules: notes::Rules,
-    tracking: [os_model::Tracking; 2],
+    misc: os_model::ChannelMisc,
     /// Trim positions (source frames) times this are positions in what the channel plays: the stretch factor when
     /// that is a stretched copy.
     from_scale: f64,
@@ -743,6 +743,8 @@ struct Voice {
     serial: u32,
     /// Key of a live note (`note_on`), which `note_off` releases.
     live: Option<u16>,
+    /// The rack's keyboard/MIDI note processors started this voice.
+    live_processed: Option<(u32, u32)>,
     /// Release fade after a live note off: (frames left, fade length).
     release: Option<(u32, u32)>,
     /// Frames played so far, and the age at which the note ended (the channel envelopes' clock).
@@ -1237,6 +1239,10 @@ pub struct Engine {
     /// Live notes for instrument channels waiting for the next tick (channel, key, velocity or -1 for an end, MIDI
     /// channel).
     inst_live: Vec<(usize, u8, f32, u8)>,
+    rack_live: channel_notes::LiveNotes,
+    rack_events: Vec<channel_notes::LiveEvent>,
+    /// The children that received a live layer note (layer, source ID, start tick and sounding key).
+    rack_live_children: HashMap<(usize, u32, u32, u16), Vec<(usize, f64)>>,
     /// Live notes due later (`notes_for`): start tick, channel, key, velocity 0..=1, end tick.
     inst_later: Vec<(u64, usize, u8, f32, u64)>,
     /// Controller messages for instrument channels waiting for the next tick (channel, message; `Engine::midi`).
@@ -1473,7 +1479,7 @@ impl Engine {
                     instrument: Slot::default(),
                     outputs: Vec::new(),
                     rules: notes::Rules::new(&ch.misc, ppq),
-                    tracking: ch.misc.tracking,
+                    misc: ch.misc,
                     from_scale,
                     realtime,
                     keyed: Vec::new(),
@@ -1599,7 +1605,7 @@ impl Engine {
                 };
                 let mut levels = crate::NoteLevels::of_bytes(n.pan, n.mod_x, n.mod_y);
                 if n.cut.is_none() {
-                    levels = channel_notes::tracked_levels(&state.tracking, n.key, n.velocity, levels);
+                    levels = channel_notes::tracked_levels(&state.misc.tracking, n.key, n.velocity, levels);
                 }
                 Some(Trigger {
                     tick: n.tick,
@@ -1811,6 +1817,9 @@ impl Engine {
             inst_shape_channels: Vec::new(),
             next_voice: 0,
             inst_live: Vec::with_capacity(64),
+            rack_live: channel_notes::LiveNotes::default(),
+            rack_events: Vec::new(),
+            rack_live_children: HashMap::new(),
             inst_later: Vec::new(),
             inst_midi: Vec::with_capacity(64),
             inst_events: Vec::with_capacity(64),
@@ -2247,7 +2256,7 @@ impl Engine {
 
     /// A note played live is held: its key has not been let go of.
     pub fn live_notes_held(&self) -> bool {
-        self.sounding.iter().any(|s| s.2 == u64::MAX) || self.voices.iter().any(|v| v.live.is_some() && v.release.is_none() && v.off.is_none())
+        self.rack_live.active() || self.sounding.iter().any(|s| s.2 == u64::MAX) || self.voices.iter().any(|v| v.live.is_some() && v.release.is_none() && v.off.is_none())
     }
 
     /// Start a live note on channel `channel` (rack position) at the next tick; it rings until
@@ -2268,6 +2277,12 @@ impl Engine {
         self.note_off(channel, key);
         let Some(ch) = self.channels.get(channel) else { return };
         self.tail_done = false;
+        let note = os_model::Note { key, velocity, group: midi & 15, ..os_model::Note::step(channel as u16, 0) };
+        let is_layer = ch.layer.is_some();
+        if (is_layer || ch.instrument.0.is_some() || ch.sample.is_some())
+            && self.rack_live.start(channel, note, &ch.misc, ch.pan as f32, self.ppq, is_layer) {
+            return;
+        }
         if ch.instrument.0.is_some() {
             self.inst_live.push((channel, key.min(127) as u8, f32::from(velocity) / 128.0, midi & 15));
             self.sounding.push((channel, key, u64::MAX));
@@ -2276,14 +2291,22 @@ impl Engine {
         if ch.sample.is_none() {
             return;
         }
-        let levels = channel_notes::tracked_levels(&ch.tracking, key, velocity, crate::NoteLevels::default());
+        self.start_live_sample(channel, note, false, None);
+        self.sounding.push((channel, key, u64::MAX));
+    }
+
+    fn start_live_sample(&mut self, channel: usize, note: os_model::Note, processed: bool, via: Option<Via>) {
+        let ch = &self.channels[channel];
+        let os_model::Note { key, velocity, fine_pitch, .. } = note;
+        let levels = channel_notes::tracked_levels(&ch.misc.tracking, key, velocity, crate::NoteLevels::of_bytes(note.pan, note.mod_x, note.mod_y));
         let (vel, pan) = (laws::velocity_gain(velocity), f64::from(levels.pan));
-        let gain = ch.start_gain(vel, pan);
+        let layer = via.and_then(|via| self.channels.get(via.layer).map(|c| (c.layer_adds(), via.gain)));
+        let gain = ch.start_gain_via(vel, pan, layer);
         let serial = ch.serial;
         // A realtime stretch copy made for this key plays as it is.
         let (buf, step) = match ch.keyed.iter().position(|k| k.0 == key) {
             Some(i) => ((i + 1) as u16, 1.0),
-            None => (0, laws::playback_rate(key, 0)),
+            None => (0, laws::playback_rate(key, laws::fine_pitch_cents(fine_pitch))),
         };
         self.voices.push(Voice {
             channel,
@@ -2300,6 +2323,7 @@ impl Engine {
             ramp_left: 0,
             serial,
             live: Some(key),
+            live_processed: processed.then_some((note.id.0, note.position)),
             release: None,
             age: 0,
             off: None,
@@ -2307,22 +2331,22 @@ impl Engine {
             buf,
             key,
             slide: VoiceSlide::new(step, velocity, pan),
-            colour: 0,
-            via: None,
+            colour: note.colour(),
+            via,
             origin: None,
         });
-        self.sounding.push((channel, key, u64::MAX));
     }
 
     /// Release a live note with a short fade.
     pub fn note_off(&mut self, channel: usize, key: u16) {
+        self.rack_live.release(channel, key);
         if self.has_instrument(channel) && self.sounding.iter().any(|&(c, k, end)| c == channel && k == key && end == u64::MAX) {
             self.inst_live.push((channel, key.min(127) as u8, -1.0, 0));
         }
         let fade = (f64::from(self.rate) * RELEASE_SECONDS) as u32;
         let vol_env = self.channels.get(channel).is_some_and(|c| c.vol_env.is_some());
         for v in &mut self.voices {
-            if v.channel == channel && v.live == Some(key) && v.release.is_none() && v.off.is_none() {
+            if v.channel == channel && v.live == Some(key) && v.live_processed.is_none() && v.release.is_none() && v.off.is_none() {
                 if vol_env {
                     // The volume envelope's release ends the note.
                     v.off = Some(v.age);
@@ -2414,6 +2438,7 @@ impl Engine {
                 && self.voices.is_empty()
                 && self.inst_tail == 0
                 && self.inst_live.is_empty()
+                && !self.rack_live.active()
                 && self.inst_later.is_empty()
                 && self.inst_midi.is_empty()
                 && !self.tap_clicks.sounding()
@@ -2696,6 +2721,10 @@ impl Engine {
         }
         self.sounding = std::mem::take(&mut old.sounding);
         self.inst_live = std::mem::take(&mut old.inst_live);
+        self.rack_live = std::mem::take(&mut old.rack_live);
+        self.rack_live.retain_channels(self.channels.len());
+        self.rack_live_children = std::mem::take(&mut old.rack_live_children);
+        self.rack_live_children.retain(|&(layer, _, _, _), _| layer < self.channels.len());
         self.inst_midi = std::mem::take(&mut old.inst_midi);
         // A controller's pitch bend stays on its channel.
         for (new, o) in self.channels.iter_mut().zip(&old.channels) {
@@ -3289,9 +3318,81 @@ impl Engine {
         self.multicore.note_tick(t0.elapsed().as_secs_f32(), length, self.exporting);
     }
 
+    /// Sends the keyboard and MIDI note processors' events to the same instruments as ordinary notes.
+    fn advance_rack_live(&mut self) {
+        if !self.rack_live.active() {
+            return;
+        }
+        let mut events = std::mem::take(&mut self.rack_events);
+        self.rack_live.advance(&mut events);
+        for event in events.drain(..) {
+            let channel = event.channel;
+            let note = event.note;
+            let playing = event.started;
+            if let Some(layer) = self.channels.get_mut(channel).and_then(|ch| ch.layer.as_mut()) {
+                let id = (channel, note.id.0, note.position, note.key);
+                if playing {
+                    let mut picked = layer.places(&mut self.rng).map(|i| (layer.children[i], layer.gain(i))).collect::<Vec<_>>();
+                    picked.retain(|&(i, _)| self.channels.get(i).is_some_and(|ch|
+                        ch.enabled && ch.layer.is_none() && (ch.instrument.0.is_some() || ch.sample.is_some())));
+                    for &(child, gain) in &picked {
+                        self.rack_live_event(child, note, true, Some(Via { layer: channel, gain }));
+                    }
+                    self.rack_live_children.entry(id).or_default().extend(picked);
+                } else if let Some(children) = self.rack_live_children.remove(&id) {
+                    for (child, gain) in children {
+                        self.rack_live_event(child, note, false, Some(Via { layer: channel, gain }));
+                    }
+                }
+            } else {
+                self.rack_live_event(channel, note, playing, None);
+            }
+        }
+        self.rack_events = events;
+    }
+
+    fn rack_live_event(&mut self, channel: usize, note: os_model::Note, playing: bool, via: Option<Via>) {
+        let layer_cents = via.and_then(|v| self.channels.get(v.layer)).map_or(0.0, |ch| ch.layer_adds().cents / 100.0);
+        let Some(ch) = self.channels.get_mut(channel) else { return };
+        if ch.layer.is_some() {
+            return;
+        }
+        if ch.instrument.0.is_some() {
+            let key = note.key.min(127) as u8;
+            let mut event = if playing {
+                notes::Event::on(channel, 0, key, f32::from(note.velocity) / 128.0)
+            } else {
+                notes::Event::off(channel, 0, key)
+            };
+            event.layer = via.map(|v| v.layer);
+            if playing {
+                ch.via = via;
+                event.levels = channel_notes::tracked_levels(&ch.misc.tracking, note.key, note.velocity, crate::NoteLevels::of_bytes(note.pan, note.mod_x, note.mod_y));
+                event.levels.channel = note.colour();
+                event.colour = note.colour();
+                event.fine = laws::fine_pitch_cents(note.fine_pitch) as f32 / 100.0 + layer_cents as f32;
+            }
+            self.inst_events.push(event);
+        } else if ch.sample.is_some() {
+            if playing {
+                self.start_live_sample(channel, note, true, via);
+            } else if let Some(voice) = self.voices.iter_mut().find(|v|
+                v.channel == channel && v.live == Some(note.key) && v.live_processed == Some((note.id.0, note.position))
+                    && v.release.is_none() && v.off.is_none()) {
+                if ch.vol_env.is_some() {
+                    voice.off = Some(voice.age);
+                } else {
+                    let fade = ((f64::from(self.rate) * RELEASE_SECONDS) as u32).max(1);
+                    voice.release = Some((fade, fade));
+                }
+            }
+        }
+    }
+
     fn render_tick_now(&mut self) {
         // Plugins that ask are told they are on the audio thread (CLAP's thread-check), here as on the workers.
         let _audio = crate::parallel::AudioScope::enter();
+        self.advance_rack_live();
         if self.held {
             return self.render_held();
         }
@@ -3795,6 +3896,7 @@ impl Engine {
             ramp_left: 0,
             serial,
             live: None,
+            live_processed: None,
             release: None,
             age: 0,
             off: None,
@@ -3874,7 +3976,7 @@ impl Engine {
                 notes::Event::off(ch, 0, key)
             } else {
                 let on = notes::Event::on(ch, 0, key, vel);
-                let levels = channel_notes::tracked_levels(&self.channels[ch].tracking, u16::from(key), (vel * 128.0).round() as u8, on.levels);
+                let levels = channel_notes::tracked_levels(&self.channels[ch].misc.tracking, u16::from(key), (vel * 128.0).round() as u8, on.levels);
                 notes::Event { levels: crate::NoteLevels { channel: midi, ..levels }, ..on }
             });
         }
@@ -3884,6 +3986,7 @@ impl Engine {
         self.note_voices.resize(self.channels.len(), notes::Voices::default());
         notes::apply(&self.inst_events, &self.note_rules, &mut self.note_voices, n as u32, &mut self.inst_notes);
         let held = !self.inst_offs.is_empty()
+            || self.rack_live.active()
             || self.sounding.iter().any(|&(c, _, end)| end == u64::MAX && self.channels.get(c).is_some_and(|ch| ch.instrument.0.is_some()));
         if held || !self.inst_events.is_empty() {
             self.inst_tail = u64::from(self.rate) * INSTRUMENT_TAIL_SECONDS;
@@ -3893,7 +3996,10 @@ impl Engine {
         let c = self.channels.len();
         self.inst_held.clear();
         self.inst_held.resize(c, false);
-        for ch in self.sounding.iter().map(|s| s.0).chain(self.inst_offs.iter().map(|o| o.channel)) {
+        let live_children = self.rack_live_children.values().flatten().map(|&(child, _)| child);
+        let live = self.rack_live.channels().chain(live_children);
+        let scheduled = self.sounding.iter().map(|s| s.0).chain(self.inst_offs.iter().map(|o| o.channel));
+        for ch in scheduled.chain(live) {
             if let Some(h) = self.inst_held.get_mut(ch) {
                 *h = true;
             }
@@ -9778,6 +9884,107 @@ mod tests {
         p.channels[0].misc.full_porta = true;
         p.channels[0].misc.porta = true;
         assert_eq!(durations(&p), [24, 96], "a note's porta switch inverts its channel's setting");
+    }
+
+    #[test]
+    fn live_keyboard_notes_shift_echo_and_release_on_the_tick_clock() {
+        let mut p = project(Vec::new(), Vec::new());
+        p.tempo = Some(120.0);
+        p.channels[0].kind = ChannelKind::Plugin;
+        let misc = &mut p.channels[0].misc;
+        misc.shift = 1.0;
+        misc.echo.feed = 0.25;
+        misc.echo.echoes = 2;
+        misc.echo.pitch = 0.25;
+        misc.echo.time = 0.125;
+        let trace = Arc::new(Mutex::new(Probe { log: Vec::new(), held: Vec::new(), at: 0 }));
+        let mut e = Engine::with_instruments(&p, &mut SampleLibrary::default(), 48000, PlayMode::Pattern(1), &[(0, trace.clone())]);
+        e.clear_schedule();
+        e.note_on_midi(0, 60, 100, 2);
+        for _ in 0..6 {
+            e.render_tick();
+        }
+        assert!(trace.lock().unwrap().log.is_empty(), "the input was released before its shifted start");
+        e.note_off(0, 60);
+        for _ in 6..80 {
+            e.render_tick();
+        }
+        let trace = trace.lock().unwrap();
+        let events: Vec<_> = trace.log.iter().map(|&(frame, on, key, _)| (frame / 250, on, key)).collect();
+        assert_eq!(events, [(24, true, 60), (30, false, 60), (48, true, 63), (54, false, 63), (72, true, 66), (78, false, 66)]);
+        assert!(trace.held.is_empty());
+    }
+
+    #[test]
+    fn live_gate_releases_a_note_while_its_key_stays_down() {
+        let mut p = project(Vec::new(), Vec::new());
+        p.tempo = Some(120.0);
+        p.channels[0].kind = ChannelKind::Plugin;
+        p.channels[0].misc.gate = 0.0;
+        let trace = Arc::new(Mutex::new(Probe { log: Vec::new(), held: Vec::new(), at: 0 }));
+        let mut e = Engine::with_instruments(&p, &mut SampleLibrary::default(), 48000, PlayMode::Pattern(1), &[(0, trace.clone())]);
+        e.clear_schedule();
+        e.note_on(0, 60, 100);
+        for _ in 0..6 {
+            e.render_tick();
+        }
+        let trace = trace.lock().unwrap();
+        assert_eq!(trace.log.iter().map(|&(frame, on, _, _)| (frame / 250, on)).collect::<Vec<_>>(), [(0, true), (3, false)]);
+        assert!(trace.held.is_empty());
+    }
+
+    #[test]
+    fn live_layer_notes_release_on_the_same_child_that_started_them() {
+        let mut p = project(Vec::new(), Vec::new());
+        let mut layer = channel();
+        layer.kind = ChannelKind::Layer;
+        layer.layer_children = vec![1, 2];
+        layer.misc.layer.flags = os_model::LayerSettings::IN_TURN;
+        let plugin = |index| Channel { kind: ChannelKind::Plugin, index, ..channel() };
+        p.channels = vec![layer, plugin(1), plugin(2)];
+        let probe = || Arc::new(Mutex::new(Probe { log: Vec::new(), held: Vec::new(), at: 0 }));
+        let (a, b) = (probe(), probe());
+        let mut e = Engine::with_instruments(&p, &mut SampleLibrary::default(), 48000, PlayMode::Pattern(1), &[(1, a.clone()), (2, b.clone())]);
+        e.clear_schedule();
+        for key in [60, 67, 64] {
+            e.note_on(0, key, 96);
+            e.render_tick();
+            e.note_off(0, key);
+            e.render_tick();
+        }
+        let got = |log: &Mutex<Probe>| {
+            let log = log.lock().unwrap();
+            assert!(log.held.is_empty());
+            log.log.iter().map(|&(_, on, key, _)| (on, key)).collect::<Vec<_>>()
+        };
+        assert_eq!(got(&a), [(true, 60), (false, 60), (true, 64), (false, 64)]);
+        assert_eq!(got(&b), [(true, 67), (false, 67)]);
+    }
+
+    #[test]
+    fn live_midi_arpeggios_follow_held_keys_and_stop_when_released() {
+        let mut p = project(Vec::new(), Vec::new());
+        p.tempo = Some(120.0);
+        p.channels[0].kind = ChannelKind::Plugin;
+        p.channels[0].misc.arp.direction = 1;
+        p.channels[0].misc.arp.gate = 0.5;
+        let trace = Arc::new(Mutex::new(Probe { log: Vec::new(), held: Vec::new(), at: 0 }));
+        let mut e = Engine::with_instruments(&p, &mut SampleLibrary::default(), 48000, PlayMode::Pattern(1), &[(0, trace.clone())]);
+        e.clear_schedule();
+        e.note_on_midi(0, 67, 96, 3);
+        e.note_on_midi(0, 60, 100, 3);
+        for _ in 0..32 {
+            e.render_tick();
+        }
+        e.note_off(0, 60);
+        e.note_off(0, 67);
+        for _ in 32..72 {
+            e.render_tick();
+        }
+        let trace = trace.lock().unwrap();
+        let sequence = trace.log.iter().map(|&(frame, on, key, _)| (frame / 250, on, key)).collect::<Vec<_>>();
+        assert_eq!(sequence, [(0, true, 60), (12, false, 60), (24, true, 67), (32, false, 67)]);
+        assert!(trace.held.is_empty());
     }
 
     #[test]

@@ -5,6 +5,8 @@
 
 //! The shared pattern-note transformations for channel playback and Burn MIDI.
 
+use std::collections::BTreeMap;
+
 use os_model::{Channel, ChannelMisc, Note};
 
 /// The time law: a stored gate, time shift or arpeggio time `v` (1024 = one step) in ticks (spec:
@@ -102,6 +104,10 @@ impl Play {
         }
     }
 
+    fn playable(&self) -> bool {
+        (0.0..=131.0).contains(&(self.pitch / 100.0).round())
+    }
+
     /// The note written for it; the velocity, pan and mods of a note whose levels did not change stay its bytes.
     pub fn note(&self) -> Note {
         let n = &self.src;
@@ -187,10 +193,10 @@ pub(crate) fn transform(ch: &Channel, notes: &[Note], ppq: u16, before: u32) -> 
             p.step = false;
         }
     }
-    let plays = echoes(ch, plays, ppq);
-    let mut out = if m.arp.direction != 0 { Arps::new(ch, ppq, gate).run(plays, before) } else { plays };
+    let plays = echoes(m, ch.pan as f32, plays, ppq);
+    let mut out = if m.arp.direction != 0 { Arps::new(m, ppq, gate).run(plays, before) } else { plays };
     out.sort_by_key(|p| p.start);
-    let mut notes: Vec<Note> = out.iter().filter(|p| p.start < before).map(Play::note).collect();
+    let mut notes: Vec<Note> = out.iter().filter(|p| p.start < before && p.playable()).map(Play::note).collect();
     notes.append(&mut kept);
     notes.sort_by_key(|n| n.position);
     notes
@@ -198,10 +204,10 @@ pub(crate) fn transform(ch: &Channel, notes: &[Note], ppq: u16, before: u32) -> 
 
 /// The echo delay (spec: audio/channel-misc.md "Echo delay"): each note followed by its echoes. A mono channel has
 /// none.
-fn echoes(ch: &Channel, plays: Vec<Play>, ppq: u16) -> Vec<Play> {
-    let e = &ch.misc.echo;
+fn echoes(misc: &ChannelMisc, pan: f32, plays: Vec<Play>, ppq: u16) -> Vec<Play> {
+    let e = &misc.echo;
     let feed = (e.feed.clamp(0.0, 1.0) * 25600.0).round();
-    if feed <= 0.0 || ch.misc.mono {
+    if feed <= 0.0 || misc.mono {
         return plays;
     }
     let s = feed * (1.0f32 / 12800.0);
@@ -210,7 +216,7 @@ fn echoes(ch: &Channel, plays: Vec<Play>, ppq: u16) -> Vec<Play> {
     let pitch = (e.pitch.clamp(-1.0, 1.0) * 1200.0).round();
     let time = (e.time.clamp(0.0, 1.0) * 384.0).round() as u64;
     let mods = [e.mod_x, e.mod_y].map(|m| (128.0 + m.clamp(-1.0, 1.0) * 128.0).round());
-    let chan_pan = (ch.pan as f32 + ch.misc.levels[0]).clamp(-2.0, 2.0);
+    let chan_pan = (pan + misc.levels[0]).clamp(-2.0, 2.0);
     let delay = |k: u32| (u64::from(k) * time * u64::from(ppq / 4) / 48) as u32;
     let moved = |v: f32, m: f32| {
         if m < 128.0 {
@@ -316,8 +322,8 @@ struct Arps {
 }
 
 impl Arps {
-    fn new(ch: &Channel, ppq: u16, gate: Option<u32>) -> Arps {
-        let a = &ch.misc.arp;
+    fn new(misc: &ChannelMisc, ppq: u16, gate: Option<u32>) -> Arps {
+        let a = &misc.arp;
         let time = time_stored(a.time);
         let t = law_ticks(time.min(TIME_OFF - 1), ppq).max(1);
         let gate_stored = (a.gate.clamp(0.0, 1.0) * 48.0).round() as u32;
@@ -331,7 +337,7 @@ impl Arps {
             hold: time >= TIME_OFF,
             slide: a.slide,
             gate,
-            full_porta: ch.misc.full_porta.then_some(ch.misc.porta),
+            full_porta: misc.full_porta.then_some(misc.porta),
             rng: crate::engine::Mt19937::for_playback(),
         }
     }
@@ -467,95 +473,92 @@ impl Arps {
         Some(if self.slide || lead.sounding.is_none() { lead.next } else { lead.release })
     }
 
+    /// Update the held chords, then advance each playing arpeggio. New notes are already ordered by onset.
+    fn advance(&mut self, state: &mut ArpState, tick: u32, arrivals: impl IntoIterator<Item = Play>, out: &mut Vec<Play>) {
+        let ArpState { leads, held } = state;
+        if self.chord < 0 {
+            for (&colour, list) in held.iter_mut() {
+                let before = list.len();
+                list.retain(|p| p.end > tick);
+                if list.len() != before {
+                    for lead in leads.iter_mut().filter(|l| l.colour == Some(colour)) {
+                        lead.marked = true;
+                    }
+                }
+            }
+        }
+        leads.retain_mut(|lead| {
+            let playing = match lead.colour {
+                Some(colour) => held.get(&colour).is_some_and(|notes| !notes.is_empty()),
+                None => lead.play.end > tick,
+            };
+            if !playing {
+                self.close(lead, tick, out);
+            }
+            playing
+        });
+        for play in arrivals {
+            if self.chord < 0 {
+                let colour = play.src.colour();
+                let list = held.entry(colour).or_default();
+                let first = list.is_empty();
+                let at = list.partition_point(|h| h.pitch < play.pitch);
+                list.insert(at, play);
+                if first {
+                    leads.push(Lead::new(play, Some(colour)));
+                } else {
+                    for lead in leads.iter_mut().filter(|l| l.colour == Some(colour)) {
+                        lead.marked = true;
+                    }
+                }
+            } else {
+                leads.push(Lead::new(play, None));
+            }
+        }
+        for lead in leads {
+            if lead.list.is_empty() || (self.chord < 0 && lead.marked) {
+                let held = lead.colour.map(|c| held.get(&c).map_or(&[][..], Vec::as_slice));
+                lead.list = self.list(self.chord_notes(held));
+            }
+            if !lead.list.is_empty() {
+                self.work(lead, tick, out);
+            }
+        }
+    }
+
     /// The notes the arpeggiator plays over `plays`, with the notes that lead no arpeggio as they are.
     fn run(mut self, plays: Vec<Play>, before: u32) -> Vec<Play> {
         let mut out = Vec::new();
-        let Some(first) = plays.iter().map(|p| p.start).min() else { return out };
-        let held_mode = self.chord < 0;
-        let mut leads: Vec<Lead> = Vec::new();
-        // Chord -1: the held notes of each colour, in order of pitch.
-        let mut held: std::collections::BTreeMap<u8, Vec<Play>> = std::collections::BTreeMap::new();
+        let Some(first) = plays.first().map(|p| p.start) else { return out };
+        let mut state = ArpState::default();
         let mut at = 0;
         let mut tick = first;
         while tick < before {
-            // 1. Note ends.
-            if held_mode {
-                for (&colour, list) in held.iter_mut() {
-                    let before = list.len();
-                    list.retain(|p| p.end > tick);
-                    if list.len() != before {
-                        for l in leads.iter_mut().filter(|l| l.colour == Some(colour)) {
-                            l.marked = true;
-                        }
-                    }
-                }
-                let mut i = 0;
-                while i < leads.len() {
-                    let colour = leads[i].colour.unwrap_or(0);
-                    if held.get(&colour).is_none_or(Vec::is_empty) {
-                        let mut l = leads.remove(i);
-                        self.close(&mut l, tick, &mut out);
-                    } else {
-                        i += 1;
-                    }
-                }
-            } else {
-                let mut i = 0;
-                while i < leads.len() {
-                    if leads[i].play.end <= tick {
-                        let mut l = leads.remove(i);
-                        self.close(&mut l, tick, &mut out);
-                    } else {
-                        i += 1;
-                    }
-                }
-            }
-            // 2, 3. The notes that start.
-            while at < plays.len() && plays[at].start == tick {
-                let p = plays[at];
-                at += 1;
-                if held_mode {
-                    let colour = p.src.group & 0x0F;
-                    let list = held.entry(colour).or_default();
-                    let lead_now = list.is_empty();
-                    let i = list.partition_point(|h| h.pitch < p.pitch);
-                    list.insert(i, p);
-                    if lead_now {
-                        leads.push(Lead::new(p, Some(colour)));
-                    } else {
-                        for l in leads.iter_mut().filter(|l| l.colour == Some(colour)) {
-                            l.marked = true;
-                        }
-                    }
-                } else {
-                    leads.push(Lead::new(p, None));
-                }
-            }
-            // 4. The arpeggios' work, in pool order; a marked list is built again first.
-            for lead in &mut leads {
-                if lead.list.is_empty() || (held_mode && lead.marked) {
-                    let held = lead.colour.map(|c| held.get(&c).map_or(&[][..], Vec::as_slice));
-                    lead.list = self.list(self.chord_notes(held));
-                }
-                if !lead.list.is_empty() {
-                    self.work(lead, tick, &mut out);
-                }
-            }
-            // Nothing changes between new starts, ends, and the next arpeggio choice or gate release.
+            let count = plays[at..].partition_point(|p| p.start <= tick);
+            self.advance(&mut state, tick, plays[at..at + count].iter().copied(), &mut out);
+            at += count;
+            // Nothing changes between new starts, input ends, and the next arpeggio choice or gate release.
             let starts = plays.get(at).map(|p| p.start);
-            let ends = if held_mode {
-                held.values().flatten().map(|p| p.end).min()
+            let ends = if self.chord < 0 {
+                state.held.values().flatten().map(|p| p.end).min()
             } else {
-                leads.iter().map(|l| l.play.end).min()
+                state.leads.iter().map(|l| l.play.end).min()
             };
-            let work = leads.iter().filter_map(|l| self.next_work(l)).min();
+            let work = state.leads.iter().filter_map(|l| self.next_work(l)).min();
             tick = [starts, ends, work].into_iter().flatten().filter(|&next| next > tick).min().unwrap_or(before);
         }
-        for mut lead in leads {
+        for mut lead in state.leads {
             self.close(&mut lead, before, &mut out);
         }
         out
     }
+}
+
+#[derive(Default)]
+struct ArpState {
+    leads: Vec<Lead>,
+    /// Chord -1 uses the held notes of each colour or MIDI channel, in order of pitch.
+    held: BTreeMap<u8, Vec<Play>>,
 }
 
 impl Lead {
@@ -599,4 +602,129 @@ fn anchor(list: &[Entry], last: f32, upcoming: Option<f32>) -> i32 {
         }
     }
     a as i32
+}
+
+/// A live output note. Its raw key is only used to find the notes started by an input release; arpeggios and echoes
+/// deliver their own keys and MIDI channel to the instrument.
+pub(crate) struct LiveEvent {
+    pub(crate) channel: usize,
+    pub(crate) note: Note,
+    pub(crate) started: bool,
+}
+
+/// The keyboard and MIDI side of the note processors. Its tick advances even when the song is paused or jumps.
+#[derive(Default)]
+pub(crate) struct LiveNotes {
+    tick: u32,
+    next_id: u32,
+    channels: BTreeMap<usize, LiveChannel>,
+}
+
+struct LiveChannel {
+    input: BTreeMap<u16, (u32, u32)>,
+    pending: Vec<Play>,
+    plain: Vec<Play>,
+    arp: Option<(Arps, ArpState)>,
+    ended: Vec<Play>,
+}
+
+impl LiveNotes {
+    /// Returns true when the rack processors own this key, including a key excluded by the channel's zone.
+    pub(crate) fn start(&mut self, channel: usize, mut note: Note, misc: &ChannelMisc, pan: f32, ppq: u16, is_layer: bool) -> bool {
+        let gate = gate_ticks(misc, ppq);
+        let shift = shift_ticks(misc, ppq);
+        let echo = !misc.mono && misc.echo.feed > 0.0 && (misc.echo.echoes > 0 || misc.echo.fat);
+        if !is_layer && gate.is_none() && shift == 0 && !echo && misc.arp.direction == 0 {
+            return false;
+        }
+        if !(misc.key_range[0]..=misc.key_range[1]).contains(&i32::from(note.key)) {
+            return true;
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        let now = self.tick;
+        let lane = self.channels.entry(channel).or_insert_with(|| LiveChannel {
+            input: BTreeMap::new(),
+            pending: Vec::new(),
+            plain: Vec::new(),
+            arp: (misc.arp.direction != 0).then(|| (Arps::new(misc, ppq, gate), ArpState::default())),
+            ended: Vec::new(),
+        });
+        lane.input.insert(note.key, (id, now));
+        note.id = os_model::Id(id);
+        note.position = now.saturating_add(shift);
+        let end = match gate {
+            Some(g) if !misc.full_porta || !misc.porta => note.position.saturating_add(g),
+            _ => u32::MAX,
+        };
+        let play = Play { end, ..Play::of(&note, 1) };
+        if echo {
+            lane.pending.extend(echoes(misc, pan, vec![play], ppq));
+        } else {
+            lane.pending.push(play);
+        }
+        lane.pending.sort_by_key(|p| p.start);
+        true
+    }
+
+    pub(crate) fn release(&mut self, channel: usize, key: u16) {
+        let Some(lane) = self.channels.get_mut(&channel) else { return };
+        let Some((id, start)) = lane.input.remove(&key) else { return };
+        let length = self.tick.saturating_sub(start).max(1);
+        let release = |play: &mut Play| {
+            if play.src.id.0 == id {
+                play.end = play.end.min(play.start.saturating_add(length));
+            }
+        };
+        lane.pending.iter_mut().chain(&mut lane.plain).for_each(release);
+        if let Some((_, arp)) = &mut lane.arp {
+            arp.held.values_mut().flatten().for_each(release);
+            arp.leads.iter_mut().for_each(|lead| release(&mut lead.play));
+        }
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        !self.channels.is_empty()
+    }
+
+    pub(crate) fn channels(&self) -> impl Iterator<Item = usize> + '_ {
+        self.channels.keys().copied()
+    }
+
+    pub(crate) fn retain_channels(&mut self, channels: usize) {
+        self.channels.retain(|&ch, _| ch < channels);
+    }
+
+    pub(crate) fn advance(&mut self, out: &mut Vec<LiveEvent>) {
+        let tick = self.tick;
+        self.channels.retain(|&channel, lane| {
+            let count = lane.pending.partition_point(|p| p.start <= tick);
+            let starts = lane.pending.drain(..count);
+            let event = |play: &Play, started| {
+                let note = play.note();
+                LiveEvent { channel, note, started }
+            };
+            if let Some((arp, state)) = &mut lane.arp {
+                arp.advance(state, tick, starts, &mut lane.ended);
+                out.extend(lane.ended.drain(..).filter(Play::playable).map(|p| event(&p, false)));
+                out.extend(state.leads.iter().filter_map(|l| l.sounding.as_ref().filter(|p| p.start == tick && p.playable())).map(|p| event(p, true)));
+                return !lane.pending.is_empty() || !state.leads.is_empty();
+            }
+            lane.plain.retain(|p| {
+                if p.end <= tick {
+                    if p.playable() {
+                        out.push(event(p, false));
+                    }
+                    return false;
+                }
+                true
+            });
+            for p in starts.filter(Play::playable) {
+                out.push(event(&p, true));
+                lane.plain.push(p);
+            }
+            !lane.pending.is_empty() || !lane.plain.is_empty()
+        });
+        self.tick = if self.channels.is_empty() { 0 } else { self.tick.saturating_add(1) };
+    }
 }
