@@ -28541,6 +28541,126 @@ mod tests {
     }
 
     #[test]
+    fn piano_insert_space_moves_pattern_events_and_can_split_a_held_note() {
+        use crate::keys::{Key, NamedKey};
+        use crate::piano_tools::NCmd;
+        use crate::playlist::{Cmd, Snap};
+        use crate::snap::EditorSnap;
+        use os_engine::{PlayMode, scheduled_notes};
+        use os_model::{Arrangement, Clip, ClipSource, ControlPoint, TimeMarker};
+
+        let (mut app, mut canvas) = piano_with_note(64);
+        let pattern = app.state.pattern();
+        let ch = piano::channel(&app.state).unwrap();
+        let other = app.state.session.project.channels.iter().find(|c| c.index != ch).unwrap().index;
+        let note = |channel, position, length, key| Note {
+            length, key, fine_pitch: 127, pan: 53, release: 32, velocity: 82, mod_x: 171, group: 6, unk14: 4,
+            ..Note::step(channel, position)
+        };
+        let marker = |position, numerator, denominator| TimeMarker {
+            kind: TimeMarker::SIGNATURE, numerator, denominator, ..TimeMarker::new(position, "Meter")
+        };
+        let p = piano::pattern_mut(&mut app.state.session);
+        p.notes = vec![note(ch, 96, 96, 60), note(other, 130, 14, 62), note(ch, 144, 24, 64), note(other, 191, 30, 67), note(ch, 276, 42, 71)];
+        p.controls = vec![ControlPoint::new(143, ch, ControlPoint::PAN, 5700), ControlPoint::new(144, ch, ControlPoint::PAN, 7300), ControlPoint::new(192, other, ControlPoint::PITCH, 150)];
+        p.markers = vec![marker(0, 7, 8), marker(192, 5, 4)];
+        p.length = Some(336);
+        let natural = |pos| Clip::new(pos, 336, 0, ClipSource::Pattern(pattern));
+        let mut trim = Clip::new(1200, 64, 0, ClipSource::Pattern(pattern));
+        trim.window = Some((224.0, 288.0));
+        crate::edit::playlist::arr_mut(&mut app.state.session).clips = vec![natural(500), trim];
+        app.state.session.project.get_mut().arrangements.push(Arrangement {
+            number: 1, name: Some("Alternate".into()), clips: vec![natural(30)], ..Default::default()
+        });
+        app.state.piano.snap = EditorSnap::Grid(Snap::Beat);
+        app.mark_saved();
+
+        let data = |app: &App| {
+            let p = app.state.session.project.pattern(pattern).unwrap();
+            let notes = p.notes.iter().map(|n| (*n, n.id.0)).collect::<Vec<_>>();
+            let points = p.controls.iter().map(|c| (*c, c.id.0)).collect::<Vec<_>>();
+            (notes, points, p.markers.clone(), p.length)
+        };
+        let clips = |app: &App| app.state.session.project.arrangements.iter().map(|a| {
+            a.clips.iter().map(|c| (c.id.0, c.position, c.length, c.window)).collect::<Vec<_>>()
+        }).collect::<Vec<_>>();
+        let schedule = |app: &App| scheduled_notes(&app.state.session.project, PlayMode::Song);
+        let before = data(&app);
+        let original_clips = clips(&app);
+        let original_audio = schedule(&app);
+        let history = app.state.session.history.done;
+        let select = |app: &mut App, canvas: &mut Canvas| {
+            frame(app, canvas, None);
+            let g = app.piano_geom().unwrap();
+            let ruler = hit_rect(app, &Action::PianoRuler);
+            app.mouse_move(g.x_of(144.0), ruler.cy());
+            app.mouse_down_right();
+            app.mouse_move(g.x_of(192.0), ruler.cy());
+            app.mouse_up();
+            assert_eq!(app.state.piano.range, Some((144, 192)));
+        };
+
+        app.key(&Key::Named(NamedKey::Insert), true, false);
+        assert_eq!((data(&app), app.state.session.history.done), (before.clone(), history));
+        select(&mut app, &mut canvas);
+        app.key(&Key::Named(NamedKey::Insert), true, false);
+        let mut plain = before.clone();
+        for i in [2, 3, 4] {
+            plain.0[i].0.position += 48;
+        }
+        for i in [1, 2] {
+            plain.1[i].0.position += 48;
+        }
+        plain.3 = Some(384);
+        let mut resized_clips = original_clips.clone();
+        resized_clips[0][0].2 = 384;
+        resized_clips[1][0].2 = 384;
+        assert_eq!((data(&app), clips(&app)), (plain.clone(), resized_clips.clone()));
+        assert!(schedule(&app).contains(&(596, 96, usize::from(ch), 60, 82)), "plain insertion keeps a held note intact");
+        assert_eq!(app.state.session.history.done, history + 1);
+        app.undo_key(false);
+        assert_eq!((data(&app), clips(&app), schedule(&app)), (before.clone(), original_clips.clone(), original_audio.clone()));
+
+        select(&mut app, &mut canvas);
+        frame(&mut app, &mut canvas, None);
+        let b = hit_rect(&app, &Action::PianoOptionsMenu);
+        click(&mut app, &mut canvas, b);
+        let popup = app.state.playlist.popup.as_ref().unwrap();
+        let i = popup.items.iter().position(|it| it.cmd == Cmd::Piano(NCmd::InsertSpace { slice: true })).unwrap();
+        assert!(popup.items[i].enabled);
+        let b = hit_rect(&app, &Action::PlPopup(i));
+        click(&mut app, &mut canvas, b);
+
+        let after = data(&app);
+        let right = after.0.iter().find(|(n, _)| n.key == 60 && n.position == 192).copied().unwrap();
+        assert_ne!(right.1, 0);
+        assert!(!before.0.iter().any(|(_, id)| *id == right.1));
+        plain.0[0].0.length = 48;
+        plain.0.insert(2, (Note { position: 192, length: 48, ..before.0[0].0 }, right.1));
+        assert_eq!((after.clone(), clips(&app)), (plain, resized_clips.clone()));
+        assert_eq!(app.state.session.history.done, history + 1);
+        let audio = schedule(&app);
+        assert_eq!(audio, [
+            (596, 48, usize::from(ch), 60, 82), (630, 14, usize::from(other), 62, 82),
+            (692, 48, usize::from(ch), 60, 82), (692, 24, usize::from(ch), 64, 82),
+            (739, 30, usize::from(other), 67, 82), (824, 42, usize::from(ch), 71, 82),
+            (1200, 16, usize::from(ch), 60, 82), (1215, 30, usize::from(other), 67, 82),
+        ]);
+        let path = std::env::temp_dir().join(format!("lemon-piano-insert-space-{}.lemon", std::process::id()));
+        app.save_to(path.clone());
+        let mut reopened = App::new(None);
+        crate::project_io::open_headless(&mut reopened.state.session, &path).unwrap();
+        assert_eq!((data(&reopened), clips(&reopened), schedule(&reopened)), (after.clone(), resized_clips.clone(), audio.clone()));
+        std::fs::remove_file(path).unwrap();
+        app.undo_key(false);
+        assert_eq!((data(&app), clips(&app), schedule(&app), app.state.session.history.done), (before, original_clips, original_audio, history));
+        app.shift = true;
+        app.key(&Key::Character("z".into()), true, false);
+        app.shift = false;
+        assert_eq!((data(&app), clips(&app), schedule(&app)), (after, resized_clips, audio));
+    }
+
+    #[test]
     fn piano_shift_draw_keeps_the_onset_and_draws_the_note_length() {
         use crate::playlist::Snap;
         use crate::prefs::{MONO_PAINTING, check, set_check};

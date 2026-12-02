@@ -835,6 +835,81 @@ pub fn select_range(s: &mut State, a: u32, b: u32) {
     s.piano.range = if b > a { Some((a, b)) } else { None };
 }
 
+/// Make room in the current pattern. A sliced note keeps its identity on the left and gets a new attack on the right.
+pub(crate) fn insert_space(s: &mut State, start: u32, end: u32, slice: bool) -> Result<bool, &'static str> {
+    use crate::control::command::{Command, Taken};
+    use crate::history::Snap;
+    use os_model::ClipSource;
+
+    crate::history::settle(&mut s.session);
+    crate::control_ui::settle_ids(s);
+    let number = s.pattern();
+    let project = &s.session.project;
+    let Some(pattern) = project.pattern(number) else { return Ok(false) };
+    let before_length = project.pattern_length(number);
+    let added = end - start;
+    let limit = "The inserted space would move pattern content past the last tick";
+    let shift = |tick: u32| tick.checked_add(added).ok_or(limit);
+    let mut notes = Vec::with_capacity(pattern.notes.len());
+    for &note in &pattern.notes {
+        if note.position >= start {
+            let position = shift(note.position)?;
+            position.checked_add(note.length.max(1)).ok_or(limit)?;
+            notes.push(Note { position, ..note });
+        } else if slice && note.length > start - note.position {
+            let left = start - note.position;
+            let length = note.length - left;
+            end.checked_add(length).ok_or(limit)?;
+            notes.push(Note { length: left, ..note });
+            notes.push(Note { position: end, length, id: os_model::Id::NONE, ..note });
+        } else {
+            notes.push(note);
+        }
+    }
+    let mut controls = pattern.controls.clone();
+    let mut control_end = 0;
+    for point in controls.iter_mut().filter(|p| p.position >= start) {
+        let audible = point.position < before_length;
+        point.position = shift(point.position)?;
+        if audible {
+            control_end = control_end.max(point.position.checked_add(1).ok_or(limit)?);
+        }
+    }
+    let length = pattern.length.map(|l| if start <= l && l > 0 { shift(l) } else { Ok(l) }).transpose()?;
+    if notes == pattern.notes && controls == pattern.controls && length == pattern.length {
+        return Ok(false);
+    }
+
+    let before = Snap::pattern(&s.session, number);
+    let pattern = pattern_mut(&mut s.session);
+    (pattern.notes, pattern.controls, pattern.length) = (notes, controls, length);
+    s.piano.clear_selection();
+    s.piano.range = Some((start, end));
+    finish_edit(s);
+    let project = &s.session.project;
+    // Auto length ordinarily follows notes. Keep moved control-only material audible if it used to fit the pattern.
+    if length.unwrap_or(0) == 0 && control_end > project.pattern_length(number) {
+        let length = project.pattern_bar_end(number, control_end);
+        pattern_mut(&mut s.session).length = Some(length);
+    }
+
+    let after_length = s.session.project.pattern_length(number);
+    let arrangements: Vec<_> = if after_length == before_length {
+        Vec::new()
+    } else {
+        s.session.project.arrangements.iter().filter(|a| a.clips.iter().any(|c| {
+            c.source == ClipSource::Pattern(number) && c.window.is_none() && c.length == before_length
+        })).map(|a| Command::Put(Box::new(Taken::Arrangement(Box::new(a.clone()))))).collect()
+    };
+    let before = if arrangements.is_empty() { before } else { Snap::Several(vec![before, Snap::Commands(arrangements)]) };
+    crate::edit::playlist::refit_pattern_clips(&mut s.session, number, before_length);
+    crate::control_ui::settle_ids(s);
+    let title = if slice { "Slice and insert Piano Roll space" } else { "Insert Piano Roll space" };
+    crate::history::record(&mut s.session, title, before);
+    crate::history::done_with(&mut s.session);
+    Ok(true)
+}
+
 /// The first onset and last visible end of a phrase that can be stretched with the ruler handle.
 pub(crate) fn stretch_span(s: &crate::session::Session, selection: &[usize]) -> Option<(u32, u32)> {
     let notes = notes(s);
