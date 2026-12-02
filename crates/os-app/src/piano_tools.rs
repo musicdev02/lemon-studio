@@ -39,6 +39,7 @@ pub enum NCmd {
     Ghosts,
     EditableGhosts,
     PreviewDuringPlayback,
+    ResizeFromLeft,
     AddMarker,
     TimeSignature,
     /// The magnet button's menus (spec: ui/piano-snap.md): the snap setting, a stock length for new notes.
@@ -151,6 +152,8 @@ pub fn options_menu(s: &State, x: f32, y: f32) -> Popup {
         PItem::head("Edit"),
         item("Note properties...", Properties),
         item("Duplicate", Duplicate).key("Ctrl+B"),
+        item(crate::prefs::PIANO_RESIZE_FROM_LEFT.label, ResizeFromLeft).key("Ctrl+Alt+Home")
+            .mark(Mark::Check(s.session.settings.check(&crate::prefs::PIANO_RESIZE_FROM_LEFT))),
         if s.song_mode() { signature.off() } else { signature },
         item("Group selected notes", Group(true)),
         item("Ungroup selected notes", Group(false)),
@@ -287,6 +290,7 @@ pub fn key(app: &mut App, key: &crate::keys::Key, ctrl: bool, alt: bool) -> bool
             app.invalidate();
             return true;
         }
+        Key::Named(NamedKey::Home) if ctrl && alt && !shift => NCmd::ResizeFromLeft,
         // Channel cycling (§11): Ctrl+K and (typing keyboard off) G / K = previous / next channel, H / J = previous / next
         // channel with notes in the pattern; Shift+K / Shift+H = next channel / next with notes, also with the typing
         // keyboard on (spec: ui/piano-keys.md §4 rule 13).
@@ -494,6 +498,10 @@ pub fn run(app: &mut App, cmd: NCmd) -> Option<String> {
         }
         NCmd::PreviewDuringPlayback => {
             s.session.settings.toggle(&crate::prefs::PIANO_PREVIEW_DURING_PLAYBACK);
+            return None;
+        }
+        NCmd::ResizeFromLeft => {
+            s.session.settings.toggle(&crate::prefs::PIANO_RESIZE_FROM_LEFT);
             return None;
         }
         NCmd::AddMarker => {

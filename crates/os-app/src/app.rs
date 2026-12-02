@@ -629,9 +629,16 @@ fn hover_is_visible(a: &Action) -> bool {
     )
 }
 
-/// Pixels from a note's right end that grab the end for resizing (spec: ui/piano-roll.md §8).
-fn resize_zone(note_w: f32) -> f32 {
-    (note_w / 3.0).clamp(2.0, 8.0)
+/// The note edge under a pointer. Its real bounds keep a clipped note from acquiring a new edge.
+fn note_edge(s: &State, note: Rect, x: f32) -> Option<NoteEdge> {
+    let width = (note.w / 3.0).clamp(2.0, 8.0);
+    if x >= note.right() - width {
+        Some(NoteEdge::End)
+    } else if x <= note.x + width && s.session.settings.check(&crate::prefs::PIANO_RESIZE_FROM_LEFT) {
+        Some(NoteEdge::Start)
+    } else {
+        None
+    }
 }
 
 pub struct Hit {
@@ -943,6 +950,12 @@ pub fn plugin_windows_off() -> String {
 #[cfg(all(plugin_windows, not(windows)))]
 const PLUGIN_POPUPS: &str = "Menus of detached plugin windows on Linux (dock the window)";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoteEdge {
+    Start,
+    End,
+}
+
 #[derive(Debug, Clone)]
 pub enum Drag {
     /// Settings > MIDI: a handle of the mapping curve window (0 start, 1 middle, 2 end).
@@ -1000,9 +1013,9 @@ pub enum Drag {
     CableParam(usize),
     /// Piano roll: move notes (originals by index), resize their ends, erase, draw velocities.
     NoteMove { x0: f32, y0: f32, orig: Vec<(usize, Note)> },
-    NoteResize { x0: f32, orig: Vec<(usize, Note)> },
+    NoteResize { x0: f32, orig: Vec<(usize, Note)>, edge: NoteEdge },
     NoteStretch { pattern: u16, history: usize, x0: f32, span: (u32, u32), orig: Vec<(usize, Note)> },
-    GhostNote { pattern: u16, history: usize, x0: f32, y0: f32, index: usize, original: Note, resize: bool },
+    GhostNote { pattern: u16, history: usize, x0: f32, y0: f32, index: usize, original: Note, resize: Option<NoteEdge> },
     NoteErase,
     /// Mute tool swipe: every note touched gets `on` (the first note's new state, §9).
     NoteMute { on: bool },
@@ -6255,12 +6268,12 @@ impl App {
                     if std::mem::take(&mut self.shift_clone) {
                         self.pick_up_notes(false);
                     } else {
-                        self.drag_notes(x0, y0, &orig, false);
+                        self.drag_notes(x0, y0, &orig, None);
                     }
                     self.state.session.dirty = true;
                 }
-                Drag::NoteResize { x0, orig } => {
-                    self.drag_notes(x0, 0.0, &orig, true);
+                Drag::NoteResize { x0, orig, edge } => {
+                    self.drag_notes(x0, 0.0, &orig, Some(edge));
                     self.state.session.dirty = true;
                 }
                 Drag::NoteStretch { pattern, history, x0, span, orig } => {
@@ -6628,17 +6641,25 @@ impl App {
         if let (Some(Action::Mix(crate::mixer::MHit::EqGraph)), Some(g)) = (&hover, rect) {
             hint = Cow::Owned(crate::mixer::eq_graph_hint(&self.state, g, x));
         }
-        let resize = matches!(hover, Some(Action::PianoNote(_)))
+        let mut edge = None;
+        if let Some(Action::PianoNote(i)) = hover
             && matches!(self.state.piano.tool, Tool::Draw | Tool::Paint | Tool::Select)
-            && rect.is_some_and(|r| x >= r.right() - resize_zone(r.w));
+            && let (Some(g), Some(n)) = (self.piano_geom(), piano::notes(&self.state.session).get(i))
+        {
+            edge = g.note_rect(n).and_then(|r| note_edge(&self.state, r, x));
+        }
         let ghost = (hover == Some(Action::PianoGrid)).then(|| self.editable_ghost(x, y)).flatten();
         if let Some((_, nr, row)) = ghost {
             let name = crate::piano_tools::channel_name(&self.state, row);
             hint = Cow::Owned(format!("{name} ghost note. Drag to move it or drag its end to resize"));
             rect = Some(nr);
+            edge = note_edge(&self.state, nr, x);
+        }
+        if edge == Some(NoteEdge::Start) {
+            hint = Cow::Borrowed("Drag the start while keeping the note's end fixed");
         }
         // Playlist: the clip under the mouse (automation clips show their points) and the resize cursor on clip edges.
-        let mut resize = resize || hover == Some(Action::PianoStretch) || ghost.is_some_and(|(_, nr, _)| x >= nr.right() - resize_zone(nr.w));
+        let mut resize = edge.is_some() || hover == Some(Action::PianoStretch);
         // The ends of the Playlist's and Piano roll's horizontal thumbs zoom (spec: ui/scroll-bars.md §4).
         if let Some(b) = hover.as_ref().and_then(|a| if let Action::Scrollbar(t) = a { self.bar(*t) } else { None }) {
             let along = if b.vertical { y - b.track.y } else { x - b.track.x };
@@ -7651,9 +7672,8 @@ impl App {
         self.damage_piano();
     }
 
-    /// Move (`resize == false`) or resize the dragged notes from their originals; the distance follows the snap
-    /// (spec: ui/piano-snap.md §5, §8), measured from the grabbed note's start, or its end for a resize.
-    pub fn drag_notes(&mut self, x0: f32, y0: f32, orig: &[(usize, Note)], resize: bool) {
+    /// Move or resize the dragged notes from their originals, snapping relative to the edge under the pointer.
+    pub fn drag_notes(&mut self, x0: f32, y0: f32, orig: &[(usize, Note)], resize: Option<NoteEdge>) {
         let Some(g) = self.piano_geom() else { return };
         let (x, y) = self.mouse;
         let grid = crate::piano_snap::Grid::new(&self.state, &g.bars);
@@ -7662,10 +7682,19 @@ impl App {
             (hi - lo).max(1)
         });
         let from = orig.first().map_or(0, |&(_, note)| {
-            if resize { note.position.saturating_add(note.length.max(min_len(note.position))) } else { note.position }
+            if resize == Some(NoteEdge::End) { note.position.saturating_add(note.length.max(min_len(note.position))) } else { note.position }
         });
         let skip: Vec<usize> = orig.iter().map(|&(i, _)| i).collect();
         let mut dt = crate::piano_snap::delta(&self.state, &g, from, (x - x0) / g.ppt, self.alt, &skip);
+        let note_end = |n: Note| n.position.saturating_add(if n.length == 0 { g.step } else { n.length });
+        if resize == Some(NoteEdge::Start) {
+            let earliest = orig.iter().map(|(_, n)| n.position).min().unwrap_or(0);
+            let remaining = orig.iter().map(|&(_, n)| {
+                let minimum = if self.alt { 1 } else { min_len(n.position) };
+                (note_end(n) - n.position).saturating_sub(minimum)
+            }).min().unwrap_or(0);
+            dt = dt.clamp(-i64::from(earliest), i64::from(remaining));
+        }
         let mut held = None;
         let was_held = self.state.piano.held;
         let channel = orig.first().map(|(_, note)| note.channel);
@@ -7677,13 +7706,21 @@ impl App {
         let mut dirty = rects(&self.state);
         let s = &mut self.state;
         let p = piano::pattern_mut(&mut s.session);
-        if resize {
+        if let Some(edge) = resize {
             for &(i, o) in orig {
                 if let Some(n) = p.notes.get_mut(i) {
-                    // The shortest note a resize leaves is one unit (spec: ui/piano-snap.md §8).
-                    let minimum = i64::from(min_len(o.position));
-                    let len = i64::from(o.length).max(minimum) + dt;
-                    n.length = len.clamp(minimum, i64::from(u32::MAX)) as u32;
+                    match edge {
+                        NoteEdge::End => {
+                            // The shortest note a resize leaves is one unit (spec: ui/piano-snap.md §8).
+                            let minimum = i64::from(min_len(o.position));
+                            let len = i64::from(o.length).max(minimum) + dt;
+                            n.length = len.clamp(minimum, i64::from(u32::MAX)) as u32;
+                        }
+                        NoteEdge::Start => {
+                            n.position = (i64::from(o.position) + dt) as u32;
+                            n.length = if dt == 0 { o.length } else { note_end(o) - n.position };
+                        }
+                    }
                 }
             }
             let first = orig.first().and_then(|&(i, _)| p.notes.get(i)).map(|n| n.length);
@@ -9090,12 +9127,12 @@ impl App {
         }
         crate::control_ui::settle_ids(&mut self.state);
         let original = piano::notes(&self.state.session)[index];
-        let resize = x >= rect.right() - resize_zone(rect.w);
+        let resize = note_edge(&self.state, rect, x);
         piano::snapshot_as(&mut self.state.session, "Edit Piano roll ghost note");
         self.drag = Some(Drag::GhostNote {
             pattern: self.state.pattern(), history: self.state.session.history.done, x0: x, y0: y, index, original, resize,
         });
-        if resize {
+        if resize.is_some() {
             self.resize_cursor = true;
         } else {
             self.key_velocity = original.velocity;
@@ -9119,7 +9156,7 @@ impl App {
             && tool == Tool::Draw && !self.ctrl && !self.alt && !self.shift
             && let Some(&note) = piano::notes(&self.state.session).get(i)
             && let Some(rect) = g.note_rect(&note)
-            && x < rect.right() - resize_zone(rect.w)
+            && note_edge(&self.state, rect, x).is_none()
         {
             let pattern = self.state.pattern();
             self.state.piano.begin_note_click(pattern, i, note, self.mouse);
@@ -9266,9 +9303,9 @@ impl App {
                 s.piano.last_len = n.length.max(g.step);
                 s.piano.last_controls = Some(n);
                 let nr = g.note_rect(&n).unwrap_or_default();
-                self.drag = Some(if x >= nr.right() - resize_zone(nr.w) {
+                self.drag = Some(if let Some(edge) = note_edge(s, nr, x) {
                     self.resize_cursor = true;
-                    Drag::NoteResize { x0: x, orig }
+                    Drag::NoteResize { x0: x, orig, edge }
                 } else {
                     self.key_velocity = n.velocity;
                     let play = self.audition_note(&n);
@@ -28423,6 +28460,120 @@ mod tests {
         let four = TimeMarker { kind: TimeMarker::SIGNATURE, ..TimeMarker::new(0, "4/4") };
         assert_eq!(app.state.session.project.pattern(2).unwrap().markers, [four]);
         assert!(start(&app).is_none(), "pattern 1 keeps none");
+    }
+
+    #[test]
+    fn piano_left_resize_preserves_note_ends_across_a_meter_boundary() {
+        use crate::keys::{Key, NamedKey};
+        use crate::piano_tools::NCmd;
+        use crate::playlist::{Cmd, Mark, Snap};
+        use crate::snap::EditorSnap;
+        use os_engine::{PlayMode, scheduled_notes};
+        use os_model::{Clip, ClipSource, TimeMarker};
+
+        let (mut app, mut canvas) = piano_with_note(64);
+        let pattern = app.state.pattern();
+        let channel = piano::channel(&app.state).unwrap();
+        let ghost = app.state.session.project.channels.iter().find(|c| c.index != channel).unwrap().index;
+        let note = |position, length, key| Note {
+            length, key, fine_pitch: 125, release: 29, pan: 53, velocity: 79, group: 5, unk14: 7,
+            ..Note::step(channel, position)
+        };
+        let marker = |position, numerator, denominator| TimeMarker {
+            kind: TimeMarker::SIGNATURE, numerator, denominator, ..TimeMarker::new(position, "Meter")
+        };
+        let p = piano::pattern_mut(&mut app.state.session);
+        p.notes = vec![note(126, 216, 56), note(144, 156, 60), Note { channel: ghost, ..note(160, 76, 65) }, note(186, 150, 67), note(204, 144, 71)];
+        p.markers = vec![marker(0, 7, 8), marker(192, 5, 4)];
+        crate::edit::playlist::arr_mut(&mut app.state.session).clips = vec![Clip::new(500, 672, 0, ClipSource::Pattern(pattern))];
+        app.mark_saved();
+        let rows = |app: &App| app.state.session.project.pattern(pattern).unwrap().notes.iter().map(|n| (*n, n.id.0)).collect::<Vec<_>>();
+        let schedule = |app: &App| scheduled_notes(&app.state.session.project, PlayMode::Song);
+        let history = app.state.session.history.done;
+        let before = rows(&app);
+        let initial_audio = schedule(&app);
+        let ends = |rows: &[(Note, u32)]| rows.iter().map(|(n, id)| (*id, n.position + n.length)).collect::<std::collections::BTreeMap<_, _>>();
+        let trim = |app: &mut App, canvas: &mut Canvas, n: &Note, ticks, starts| {
+            frame(app, canvas, None);
+            let g = app.piano_geom().unwrap();
+            let r = g.note_rect(n).unwrap();
+            app.mouse_move(r.x + 1.0, r.cy());
+            assert_eq!(app.resize_cursor, starts);
+            app.mouse_down();
+            app.mouse_move(r.x + 1.0 + ticks * g.ppt, r.cy());
+            app.mouse_up();
+        };
+
+        app.state.piano.snap = EditorSnap::Grid(Snap::Beat);
+        trim(&mut app, &mut canvas, &before[1].0, 59.0, false);
+        let moved = rows(&app).into_iter().find(|(_, id)| *id == before[1].1).unwrap().0;
+        assert_eq!((moved.position, moved.length), (192, 156), "the default left side moves the whole note");
+        app.undo_key(false);
+        assert_eq!(rows(&app), before);
+
+        let button = |app: &mut App, canvas: &mut Canvas, a: Action| {
+            frame(app, canvas, None);
+            let r = hit_rect(app, &a);
+            click(app, canvas, r);
+        };
+        button(&mut app, &mut canvas, Action::PianoOptionsMenu);
+        let menu = app.state.playlist.popup.as_ref().unwrap();
+        let i = menu.items.iter().position(|it| it.cmd == Cmd::Piano(NCmd::ResizeFromLeft)).unwrap();
+        assert_eq!(menu.items[i].mark, Mark::Check(false));
+        button(&mut app, &mut canvas, Action::PlPopup(i));
+        assert!(app.state.session.settings.check(&crate::prefs::PIANO_RESIZE_FROM_LEFT));
+
+        app.state.piano.snap = EditorSnap::Grid(Snap::None);
+        frame(&mut app, &mut canvas, None);
+        let ruler = hit_rect(&app, &Action::PianoRuler);
+        let geom = app.piano_geom().unwrap();
+        app.mouse_move(geom.x_of(144.0), ruler.cy());
+        app.mouse_down_right();
+        app.mouse_move(geom.x_of(222.0), ruler.cy());
+        app.mouse_up();
+        assert_eq!(app.state.piano.selection(pattern, Some(channel)), [1, 3, 4]);
+        app.state.piano.snap = EditorSnap::Grid(Snap::Beat);
+        trim(&mut app, &mut canvas, &before[1].0, 59.0, true);
+        let mut want = before.clone();
+        for i in [1, 3, 4] {
+            want[i].0.position += 48;
+            want[i].0.length -= 48;
+        }
+        want.sort_by_key(|(n, _)| (n.position, n.channel));
+        assert_eq!(rows(&app), want);
+        assert_eq!(ends(&want), ends(&before));
+        assert_eq!(app.state.session.history.done, history + 1);
+        let sound = schedule(&app);
+        assert!(sound.contains(&(692, 108, usize::from(channel), 60, 79)));
+        assert!(sound.contains(&(734, 102, usize::from(channel), 67, 79)));
+        assert!(sound.contains(&(752, 96, usize::from(channel), 71, 79)));
+        assert!(sound.contains(&(626, 216, usize::from(channel), 56, 79)));
+        assert!(sound.contains(&(660, 76, usize::from(ghost), 65, 79)));
+
+        let path = std::env::temp_dir().join(format!("lemon-left-note-resize-{}.lemon", std::process::id()));
+        app.save_to(path.clone());
+        let mut reopened = App::new(None);
+        crate::project_io::open_headless(&mut reopened.state.session, &path).unwrap();
+        assert_eq!((rows(&reopened), schedule(&reopened)), (want, sound));
+        std::fs::remove_file(path).unwrap();
+        app.undo_key(false);
+        assert_eq!((rows(&app), schedule(&app), app.state.session.history.done), (before.clone(), initial_audio, history));
+
+        app.state.piano.ghosts = true;
+        app.state.piano.editable_ghosts = true;
+        app.alt = true;
+        trim(&mut app, &mut canvas, &before[2].0, -13.0, true);
+        app.alt = false;
+        let mut ghost_trim = before.clone();
+        ghost_trim[2].0.position -= 13;
+        ghost_trim[2].0.length += 13;
+        assert_eq!(rows(&app), ghost_trim);
+        assert_eq!(app.state.session.history.done, history + 1);
+        app.undo_key(false);
+        assert_eq!(rows(&app), before);
+        app.key(&Key::Named(NamedKey::Home), true, true);
+        assert!(!app.state.session.settings.check(&crate::prefs::PIANO_RESIZE_FROM_LEFT));
+        assert_eq!(app.state.session.history.done, history);
     }
 
     #[test]

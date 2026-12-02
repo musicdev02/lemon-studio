@@ -180,6 +180,9 @@ pub const MONO_PAINTING: Check = Check { key: "monophonic_painting", label: "Mon
 /// Piano Roll Options: audition notes placed or edited while the transport plays.
 pub const PIANO_PREVIEW_DURING_PLAYBACK: Check = Check { key: "piano_preview_during_playback", label: "Preview notes during playback", default: false };
 
+/// Piano Roll Options: the left edge changes the note's start while its end stays in place.
+pub const PIANO_RESIZE_FROM_LEFT: Check = Check { key: "piano_resize_from_left", label: "Allow resizing from left", default: false };
+
 /// Project ▸ Playlist: a new project's "Automatic crossfades" (event 44) takes this value, whatever FL's template file
 /// holds (`app::default_project`); opening a file keeps the file's. A program setting, on by default. Spec:
 /// ui/settings-choices.md "Project" (the storage table).
@@ -584,6 +587,7 @@ pub const CHECKS: &[&Check] = &[
     &AUTO_ZIP_EMPTY,
     &MONO_PAINTING,
     &PIANO_PREVIEW_DURING_PLAYBACK,
+    &PIANO_RESIZE_FROM_LEFT,
     &AUTO_CROSSFADES_NEW,
     &PLAY_TRUNCATED_ON_TRANSPORT,
     &RESET_PLUGINS_ON_TRANSPORT,
