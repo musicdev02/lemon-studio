@@ -1983,6 +1983,67 @@ mod slot_tests {
         assert_eq!(sample_path_of(json.as_bytes()), Some(path));
     }
 
+    #[test]
+    fn reopened_sampler_host_release_keeps_the_other_voice_in_its_saved_loop() {
+        use crate::{project_io, session::Session};
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("Loop and zones.wav");
+        let pcm: Vec<_> = (0..512).flat_map(|frame| {
+            if (96..128).contains(&frame) { [0.25, -0.125] } else { [0.0, 0.0] }
+        }).collect();
+        let mut wav = Vec::new();
+        os_engine::wav::write_f32_stereo(&mut wav, 48000, &pcm).unwrap();
+        std::fs::write(&source, &wav).unwrap();
+
+        let mut model = crate::projects::test_project();
+        let channel = &mut model.channels[0];
+        channel.sample_path = Some(source.to_string_lossy().into_owned());
+        channel.misc.root = 69;
+        channel.misc.key_range = [69, 69];
+        channel.sound.loop_points = Some([96, 127]);
+        channel.sound.start_offset_bits = 0.25f64.to_bits();
+        channel.sound.sampler_flags = Some(os_model::ChannelSound::USE_LOOP);
+        let mut saved = Session::new(model, crate::transport::Transport::new(None), crate::settings_file::SettingsStore::memory());
+        let project = dir.path().join("Loop and zones.lemon");
+        let snapshot = saved.project.clone();
+        project_io::write_in(&mut saved, &project, snapshot, Vec::new(), project_io::WriteKind::Project, &mut |_| {}).0.unwrap();
+        let (_, reopened, _) = project_io::read(&project).unwrap();
+        let channel = &reopened.channels[0];
+        assert_eq!((channel.misc.root, channel.misc.key_range, channel.sound.loop_points), (69, [69, 69], Some([96, 127])));
+        assert_eq!(channel.sound.start_offset(), 0.25);
+
+        let mut plugins = Plugins::builtins();
+        plugins.set_rate(48000);
+        let index = plugins.index_of(LEMON_SAMPLER).unwrap();
+        let state = sampler_state(&saved.settings, channel);
+        plugins.create_with(0, index, Some(&state)).unwrap();
+        let phases = {
+            let mut player = plugins.hosted[&0].plugin.lock().unwrap();
+            let render = |player: &mut dyn os_engine::Instrument| {
+                let (mut left, mut right) = ([0.0; 4096], [0.0; 4096]);
+                player.process(48000, &mut left, &mut right);
+                (left[4095], right[4095])
+            };
+            player.scheduled_note_start(0, 68, 100.0 / 128.0, 0.0, Default::default(), 10);
+            let outside = render(&mut *player);
+            for id in [21, 22] {
+                player.scheduled_note_start(0, 69, 100.0 / 128.0, 0.0, Default::default(), id);
+            }
+            let both = render(&mut *player);
+            player.scheduled_note_off(17, 69, Some(64), 21);
+            let held = render(&mut *player);
+            player.scheduled_note_off(23, 69, Some(64), 22);
+            let released = render(&mut *player);
+            [outside, both, held, released]
+        };
+        drop(plugins);
+        sweep_retired();
+        eprintln!("Reopened sampler stereo, outside zone/two voices/one voice/released: {phases:?}");
+        assert_eq!(phases, [(0.0, 0.0), (0.5, -0.25), (0.25, -0.125), (0.0, 0.0)]);
+        assert_eq!(std::fs::read(source).unwrap(), wav);
+    }
+
     /// An instance whose holds are short is taken at once, or skipped; those with long holds wait, all of them together
     /// no longer than the budget: a project with many instances keeps its frame rate during playback.
     #[test]

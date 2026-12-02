@@ -3141,6 +3141,50 @@ mod tests {
     }
 
     #[test]
+    fn a_waveform_preview_and_a_host_note_release_independently() {
+        let mut editor = logic(0);
+        let (x, y) = centre(&editor, &Target::Wave(view::wave_area()));
+        let mut engine = crate::dsp::Engine::new(48000.0);
+        engine.sample = Some(Arc::new(os_engine::Sample { rate: 48000, left: vec![0.25; 512], right: vec![-0.125; 512] }));
+        engine.looped = Some((96, 127));
+        let block = crate::dsp::Block { loop_on: true, ..Default::default() };
+        let apply_preview = |engine: &mut crate::dsp::Engine, actions| {
+            for action in actions {
+                match action {
+                    Act::Note(key, velocity, true) => engine.note_on(key, f32::from(velocity) / 127.0, &block),
+                    Act::Note(key, _, false) => engine.note_off(key, &block),
+                    _ => {}
+                }
+            }
+        };
+        let render = |engine: &mut crate::dsp::Engine| {
+            let (mut left, mut right) = ([0.0; 4096], [0.0; 4096]);
+            engine.render(&mut left, &mut right, &block);
+            (left[4095], right[4095])
+        };
+
+        engine.note_on_id(60, 100.0 / 128.0, Some(42), &block);
+        let single = render(&mut engine);
+        apply_preview(&mut engine, editor.down(x, y, Btn::Left, Mods::default(), false));
+        let both = render(&mut engine);
+        apply_preview(&mut engine, editor.up(Btn::Left));
+        let after_preview = render(&mut engine);
+        eprintln!("Held host, both, after preview release: {single:?}, {both:?}, {after_preview:?}");
+        assert!(single.0 > 0.2 && both.0 > single.0 * 1.8);
+        assert_eq!(after_preview, single);
+        assert!(engine.take_ended().next().is_none());
+
+        apply_preview(&mut engine, editor.down(x, y, Btn::Left, Mods::default(), false));
+        assert_eq!(render(&mut engine), both);
+        engine.note_release(60, None, 0.5, &block);
+        assert!(render(&mut engine).0 > 0.2, "a key-only host note-off leaves the preview intact");
+        assert_eq!(engine.take_ended().collect::<Vec<_>>(), [(60, Some(42))]);
+        apply_preview(&mut engine, editor.up(Btn::Left));
+        assert_eq!(render(&mut engine), (0.0, 0.0));
+        assert!(engine.take_ended().next().is_none());
+    }
+
+    #[test]
     fn envelope_graph_follows_the_measured_law() {
         let l = logic(1);
         // Defaults: nodes at x 19, 47, 75, 100, 127 (measured, spec §3).

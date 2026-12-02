@@ -918,16 +918,21 @@ impl Engine {
         });
     }
 
+    /// Releases a note played by the editor's own preview.
     pub fn note_off(&mut self, key: u8, b: &Block) {
-        self.note_release(key, None, 0.5, b);
+        self.release_notes(false, key, None, 0.5, b);
     }
 
     pub fn note_release(&mut self, key: u8, id: Option<i32>, velocity: f32, b: &Block) {
+        self.release_notes(true, key, id, velocity, b);
+    }
+
+    fn release_notes(&mut self, host: bool, key: u8, id: Option<i32>, velocity: f32, b: &Block) {
         self.retime(&b.records);
         let close = Close::new(&declick(b.declick), f64::from(self.rate));
         let vol_env = b.records[VOL].on;
         let looped = self.shape().is_some_and(|(n, _)| self.loop_frames(b, n).1.is_some());
-        let matches = |v: &Voice| id.map_or(v.key == key, |id| v.id == Some(id));
+        let matches = |v: &Voice| v.host == host && id.map_or(v.key == key, |id| v.id == Some(id));
         for v in self.voices.iter_mut().filter(|v| matches(v) && !v.released) {
             v.released = true;
             // With the volume envelope on, the envelopes go into their release and the voice closes when it has run
