@@ -217,12 +217,22 @@ mod tests {
         assert_eq!(archived.channels[rows[0]].sample_path.as_deref(), Some("./Kick_2.wav"));
         assert_eq!(archived.channels[rows[1]].sample_path.as_deref(), Some("./Kick_3.wav"));
         assert_eq!(archived.channels[rows[2]].sample_path.as_deref(), sources[2].to_str());
-        let (done, total) = (AtomicU64::new(0), AtomicU64::new(0));
-        write_zip(&zip, &flp, &pack, &done, &total).unwrap();
+        let wait = |app: &mut App| {
+            let limit = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while app.state.session.zipping.is_some() {
+                assert!(std::time::Instant::now() < limit, "the ZIP worker should finish");
+                tick(app);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        export(&mut app, zip.clone());
+        wait(&mut app);
+        assert!(app.state.message.as_deref().is_some_and(|message| message.starts_with("Exported ")));
+        app.dialog_click(crate::dialog::DHit::Button(0));
         assert_eq!(names(&zip), vec!["Song.lemon", "Kick_2.wav", "Kick_3.wav"]);
         assert!(!d.join("out").join("Song.zip.part").exists());
-        let project = unzip(&zip, None, &done, &total).unwrap();
-        app.open(project);
+        app.open(zip);
+        wait(&mut app);
         let resolved = |row: usize| PathBuf::from(crate::plugins::resolve_sample(&settings, app.state.session.project.channels[row].sample_path.as_deref().unwrap()));
         let unzipped = d.join("out").join("Song");
         assert_eq!(resolved(rows[0]), unzipped.join("Kick_2.wav"));
