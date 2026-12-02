@@ -32,6 +32,10 @@ on:
         description: "Dry run: build, package and sign, but publish nothing (the files are the run's artifacts)"
         type: boolean
         default: false
+      branch_preview:
+        description: "Package codex-dex previews without the release updater"
+        type: boolean
+        default: false
       rehearse_tag:
         description: "With dry run: rehearse this release tag (e.g. v0.1.0) instead of a nightly"
         type: string
@@ -66,7 +70,12 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Check preview scope
+        if: inputs.branch_preview
+        run: test "$GITHUB_REF" = refs/heads/codex-dex
+
       - name: Check the signing key is set up
+        if: ${{ !inputs.branch_preview }}
         env:
           SECRET: ${{ secrets.MINISIGN_SECRET_KEY }}
           PUBLIC: ${{ vars.MINISIGN_PUBLIC_KEY }}
@@ -80,7 +89,7 @@ jobs:
         id: plan
         env:
           FORCE: ${{ inputs.force }}
-          DRY_RUN: ${{ inputs.dry_run }}
+          DRY_RUN: ${{ inputs.dry_run || inputs.branch_preview }}
           REHEARSE_TAG: ${{ inputs.rehearse_tag }}
         run: bash tools/package/plan.sh
 
@@ -90,7 +99,7 @@ jobs:
     if: needs.plan.outputs.skip != 'true'
     runs-on: ${{ matrix.os }}
     strategy:
-      fail-fast: true
+      fail-fast: ${{ !inputs.branch_preview }}
       matrix:
         include:
           - name: Windows
@@ -128,6 +137,7 @@ jobs:
 
       # First, so that Lemon Studio is built carrying it (crates/os-app/build.rs reads LEMON_UPDATER).
       - name: Build the updater
+        if: ${{ !inputs.branch_preview }}
         run: cargo build --release --locked -p updater
 
       # Windows: the 32-bit bridge's helper, built for 32-bit Windows, which Lemon Studio carries to run 32-bit
@@ -141,8 +151,12 @@ jobs:
       - name: Build Lemon Studio
         run: |
           set -euo pipefail
-          ext=""; [ "$RUNNER_OS" = Windows ] && ext=.exe
-          export LEMON_UPDATER="$GITHUB_WORKSPACE/target/release/lemonstudio-updater$ext"
+          if [ "${{ inputs.branch_preview }}" = true ]; then
+            unset LEMON_CHANNEL LEMON_VERSION LEMON_UPDATE_KEY
+          else
+            ext=""; [ "$RUNNER_OS" = Windows ] && ext=.exe
+            export LEMON_UPDATER="$GITHUB_WORKSPACE/target/release/lemonstudio-updater$ext"
+          fi
           if [ "$RUNNER_OS" = Windows ]; then
             export LEMON_BRIDGE32="$GITHUB_WORKSPACE/target/i686-pc-windows-msvc/release/lemonstudio-bridge32.exe"
           fi
@@ -160,7 +174,9 @@ jobs:
           set -euo pipefail
           v=$LEMON_VERSION
           # No version in the program's name: an update replaces the file in place, so shortcuts to it never break.
-          program=LemonStudio; [ "$LEMON_CHANNEL" = nightly ] && program=LemonStudioNightly
+          channel=$LEMON_CHANNEL
+          if [ "${{ inputs.branch_preview }}" = true ]; then channel=preview; fi
+          program=LemonStudio; [ "$channel" = nightly ] && program=LemonStudioNightly
           mkdir -p dist "plugins/LemonStudio-Plugins-$v/VST3" "plugins/LemonStudio-Plugins-$v/CLAP"
           case "$RUNNER_OS" in
             Windows)
@@ -173,10 +189,10 @@ jobs:
               echo "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  $RUNNER_TEMP/appimagetool" | sha256sum -c -
               chmod +x "$RUNNER_TEMP/appimagetool"
               APPIMAGE_EXTRACT_AND_RUN=1 APPIMAGETOOL="$RUNNER_TEMP/appimagetool" \
-                bash tools/package/appimage.sh target/release/lemonstudio "$v" "dist/$program.AppImage" "$LEMON_CHANNEL"
+                bash tools/package/appimage.sh target/release/lemonstudio "$v" "dist/$program.AppImage" "$channel"
               ;;
             macOS)
-              app="Lemon Studio"; [ "$LEMON_CHANNEL" = nightly ] && app="Lemon Studio Nightly"
+              app="Lemon Studio"; [ "$channel" = nightly ] && app="Lemon Studio Nightly"
               ditto -c -k --keepParent "target/bundled/$app.app" "dist/LemonStudio-$v-$PLATFORM.zip"
               ;;
           esac
@@ -200,6 +216,7 @@ jobs:
 
   publish:
     name: Publish
+    if: ${{ !inputs.branch_preview }}
     needs: [plan, build]
     runs-on: ubuntu-latest
     env:
