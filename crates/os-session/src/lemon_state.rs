@@ -712,7 +712,7 @@ mod tests {
             p.patterns[0].notes[0].id = os_model::Id(crate::control::ids::PARTS + 99);
             p.patterns[0].notes[1].id = os_model::Id(crate::control::ids::PARTS + 42);
         }
-        let clips: Vec<_> = s.project.arrangements[0].clips.iter().map(|c| c.id).collect();
+        let clips: Vec<_> = s.project.arrangements[0].clips.iter().map(|c| c.id.0).collect();
         let (res, msg) = crate::project_io::save(&mut s, &path);
         assert!(res.is_ok(), "{msg}");
 
@@ -728,7 +728,7 @@ mod tests {
         assert_eq!(reopened.project.mixer[0].id.0, 456);
         assert_eq!(reopened.project.patterns[0].notes[0].id.0, crate::control::ids::PARTS + 42);
         assert_eq!(reopened.project.patterns[0].notes[1].id.0, crate::control::ids::PARTS + 99);
-        assert_eq!(reopened.project.arrangements[0].clips.iter().map(|c| (c.position, c.track, c.id)).collect::<Vec<_>>(),
+        assert_eq!(reopened.project.arrangements[0].clips.iter().map(|c| (c.position, c.track, c.id.0)).collect::<Vec<_>>(),
             [(0, 0, clips[1]), (0, 1, clips[2]), (192, 2, clips[0])]);
         // Newly allocated ids after reopen must sit strictly above all restored ids.
         assert!(reopened.control.ids.fresh().0 > 456);
@@ -762,5 +762,14 @@ mod tests {
         assert_eq!(clips[1].recording, later.recording);
         assert!(clips[0].muted && !clips[1].muted);
         std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn object_id_lists_keep_the_order_of_unedited_legacy_records() {
+        let source = [(192, 17), (0, 18), (0, 19)];
+        let mut bytes = Vec::new();
+        super::write_ordered_ids(&mut bytes, &source, &source, |p| p.0, |p| os_model::Id(p.1));
+        let mut reader = super::Reader(&bytes);
+        assert_eq!([reader.u32(), reader.u32(), reader.u32(), reader.u32()], [Some(3), Some(17), Some(18), Some(19)]);
     }
 }
