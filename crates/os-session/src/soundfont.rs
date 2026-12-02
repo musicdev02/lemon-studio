@@ -192,7 +192,10 @@ mod tests {
             raw.extend(source);
             let suffix: Vec<_> = (1..=suffix_len).collect();
             raw.extend(&suffix);
-            let mut ch = Channel { kind: ChannelKind::Plugin, plugin: Some(id.into()), plugin_state: Some(raw.clone()), ..Default::default() };
+            let mut ch = crate::projects::sampler_channel(0, id, 0);
+            ch.kind = ChannelKind::Plugin;
+            ch.plugin = Some(id.into());
+            ch.plugin_state = Some(raw.clone());
             map_media(&mut ch, |path| {
                 assert_eq!(path.as_bytes(), source);
                 None
