@@ -484,6 +484,8 @@ pub struct Voice {
     loop_start: i64,
     loop_end: i64,
     loop_mode: i32,
+    /// Source frames skipped by cursor wraps, for taps that look into earlier passes.
+    loop_history: i64,
     exclusive: i32,
     pos: f64,
     /// Source frames per output frame, unmodulated.
@@ -613,6 +615,7 @@ impl Voice {
             loop_start,
             loop_end,
             loop_mode,
+            loop_history: 0,
             exclusive: spec.gens[g::EXCLUSIVE_CLASS],
             // Classic reads from the first frame; modern half a frame earlier.
             pos: match mode {
@@ -652,17 +655,30 @@ impl Voice {
         v
     }
 
-    /// The frames `lo..=hi` are all inside the sample and before any loop wrap: they can be read directly.
+    fn repeats(&self) -> bool {
+        self.loop_mode != 0 && (self.loop_mode == 1 || !self.released)
+    }
+
+    /// The frames `lo..=hi` don't reach across a loop splice and can be read directly.
     fn plain(&self, lo: i64, hi: i64) -> bool {
-        let wraps = self.loop_mode != 0 && (self.loop_mode == 1 || !self.released);
-        lo >= self.start && hi < if wraps { self.loop_end.min(self.end) } else { self.end }
+        let start = if self.loop_history != 0 { self.loop_start } else { self.start };
+        let end = if self.repeats() { self.loop_end } else { self.end };
+        lo >= start && hi < end
     }
 
     fn sample(&self, k: i64) -> f32 {
         let mut k = k;
-        if self.loop_mode != 0 && (self.loop_mode == 1 || !self.released) && k >= self.loop_end {
-            let len = self.loop_end - self.loop_start;
-            k = self.loop_start + (k - self.loop_start) % len;
+        // A sustain note-off stops wrapping future frames. Its past still comes from the previous pass.
+        let lookbehind = self.loop_history != 0 && k < self.loop_start;
+        if lookbehind || (k >= self.loop_end && self.repeats()) {
+            let original = k.saturating_add(self.loop_history);
+            k = if lookbehind && original < self.loop_start {
+                // A kernel wider than the loop can reach the attack until enough passes have played.
+                original
+            } else {
+                let len = self.loop_end - self.loop_start;
+                self.loop_start + (k - self.loop_start).rem_euclid(len)
+            };
         }
         if k < self.start || k >= self.end { 0.0 } else { f32::from(self.data[k as usize]) / 32768.0 }
     }
@@ -792,10 +808,11 @@ impl Voice {
             r[i] += (y * self.pan.1) as f32;
             self.pos += step;
             // Looping: wrap once the loop's end is passed (until release in mode 3).
-            if self.loop_mode != 0 && (self.loop_mode == 1 || !self.released) {
-                let len = (self.loop_end - self.loop_start) as f64;
+            if self.repeats() {
+                let len = self.loop_end - self.loop_start;
                 while self.pos >= self.loop_end as f64 {
-                    self.pos -= len;
+                    self.pos -= len as f64;
+                    self.loop_history = self.loop_history.saturating_add(len);
                 }
             } else if self.pos >= self.end as f64 + interpolation_tail(self.mode, quality, step, self.transposed(step)) {
                 return false;
@@ -1116,6 +1133,53 @@ mod tests {
             assert_eq!(e.voices[0].tuning, 60.0, "a key-sourced modulator uses the substituted key");
             assert!(soft == loud, "the substituted values give both voices the same pitch and amplitude");
         }
+    }
+
+    #[test]
+    fn loop_interpolation_uses_the_previous_pass_after_wrapping() {
+        let source = |attack| -> Vec<i16> {
+            (0..1024).map(|frame| match frame {
+                0..124 => attack,
+                124..196 => (8192.0 * ((frame as f64 - 128.0) * 2.0 * PI / 64.0).sin()) as i16,
+                _ => -4096,
+            }).collect()
+        };
+        for mode in [Mode::Classic, Mode::Modern] {
+            let render = |attack| {
+                let font = Arc::new(Font::parse(&font_bytes(&source(attack), 44100, (128, 192), &[(g::SAMPLE_MODES as u16, 3)], 0)).unwrap());
+                let mut e = Engine::new(44100.0);
+                e.mode = mode;
+                e.quality = Quality::High;
+                e.set_patch(Some(Arc::new(Patch { font, preset: Some(0), overrides: Overrides::default() })));
+                e.note_on(65, 100.0 / 128.0, Some(1));
+                let first = run(&mut e, 512).0;
+                let held = run(&mut e, 1550).0;
+                e.note_off(65, Some(1));
+                let released = run(&mut e, 512).0;
+                (first, held, released)
+            };
+            let a = render(23000);
+            let b = render(-23000);
+            assert!(a.0.iter().zip(&b.0).any(|(x, y)| (x - y).abs() > 0.25), "the different attacks are audible on the first pass");
+            let seam = a.1.iter().zip(b.1).fold(0.0f32, |p, (x, y)| p.max((x - y).abs()));
+            assert!(seam < 1e-7, "{mode:?} loop should not read from either attack, peak difference {seam}");
+            assert!(a.2.iter().zip(b.2).all(|(x, y)| (x - y).abs() < 1e-7), "releasing should not bring back the attack");
+        }
+    }
+
+    #[test]
+    fn short_loop_interpolation_keeps_the_actual_first_pass_history() {
+        let data: Vec<i16> = (0..256).collect();
+        let font = Arc::new(Font::parse(&font_bytes(&data, 44100, (128, 160), &[(g::SAMPLE_MODES as u16, 1)], 0)).unwrap());
+        let mut e = Engine::new(44100.0);
+        e.mode = Mode::Classic;
+        e.set_patch(Some(Arc::new(Patch { font, preset: Some(0), overrides: Overrides::default() })));
+        e.note_on(60, 100.0 / 128.0, Some(1));
+        run(&mut e, 161);
+        assert_eq!(e.voices[0].sample(80), 112.0 / 32768.0, "past the first loop, a wide tap still reaches the original attack");
+        assert_eq!(e.voices[0].sample(120), 152.0 / 32768.0, "the nearer tap already reads the previous loop");
+        run(&mut e, 32);
+        assert_eq!(e.voices[0].sample(80), 144.0 / 32768.0, "two passes now supply the full interpolation window");
     }
 
     #[test]

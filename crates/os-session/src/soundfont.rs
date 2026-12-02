@@ -298,4 +298,72 @@ mod tests {
         assert_eq!(soft.1, loud.1);
         assert!(soft.0 > 0.01 && (loud.0 - soft.0).abs() < 1e-6, "fixed velocity should hold the level: {soft:?}, {loud:?}");
     }
+
+    #[cfg(feature = "stock-soundfont")]
+    #[test]
+    fn a_reopened_soundfont_loop_does_not_repeat_the_attack() {
+        use crate::capture_font::{self, Zone};
+        use crate::{project_io, session::Session};
+        use lemon_soundfont::state::State;
+
+        let dir = std::env::temp_dir().join(format!("lemon-sf2-loop-history-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Sustain with guards.sf2");
+        let zone = |key, attack: f32| {
+            // Give the SF2 loop equivalent four-frame guards. The next 28 taps of an HQ kernel are
+            // outside those guards, and should see the previous pass once the voice has looped.
+            let signal: Vec<_> = (0..1600).map(|i| match i {
+                0..124 => attack,
+                124..196 => 0.25 * ((i as f32 - 128.0) * std::f32::consts::TAU / 64.0).sin(),
+                _ => -0.3,
+            }).collect();
+            Zone { low: key, high: key, root: key - 5, rate: 48000, loop_frames: Some([128, 192]), velocity: [0, 127],
+                cycle_group: 0, tone: Default::default(), left: signal.clone(), right: signal }
+        };
+        let bank = capture_font::encode("Sustain with guards", &[zone(65, 0.75), zone(67, -0.75)]).unwrap();
+        std::fs::write(&path, bank).unwrap();
+        let session = |project| {
+            let mut s = Session::new(project, crate::transport::Transport::new(None), crate::settings_file::SettingsStore::memory());
+            s.plugins = Plugins::builtins();
+            s.plugins.set_rate(48000);
+            s
+        };
+        let mut state = State::default();
+        state.set_path(path.to_str().unwrap());
+        let mut s = session(crate::projects::test_project());
+        let row = crate::projects::add_plugin_channel_in(&mut s, FILE_NAME, "Sustain with guards".into(), state.to_bytes());
+        let native = dir.join("Sustain with guards.lemon");
+        let snapshot = s.project.clone();
+        project_io::write_in(&mut s, &native, snapshot, Vec::new(), project_io::WriteKind::Project, &mut |_| {}).0.unwrap();
+        let (_, reopened, _) = project_io::read(&native).unwrap();
+        let mut loaded = session(reopened);
+        sync_soundfont(&mut loaded);
+        let render = |key| {
+            let mut p = loaded.plugins.hosted[&row].plugin.lock().unwrap();
+            let (mut held, mut release, mut right) = (vec![0.0f32; 4130], vec![0.0f32; 4096], vec![0.0f32; 4130]);
+            // Both zones play five semitones above their root: Classic uses its 32-tap-per-side sinc here.
+            p.scheduled_note_start(0, key, 100.0 / 128.0, 0.0, Default::default(), 1);
+            p.process(48000, &mut held, &mut right);
+            // Release just after a wrap so the interpolation still needs the preceding loop pass.
+            p.scheduled_note_off(0, key, None, 1);
+            p.process(48000, &mut release, &mut right[..4096]);
+            p.reset();
+            (held, release)
+        };
+        let (a, a_released) = render(65);
+        let (b, b_released) = render(67);
+        let difference = |a: &[f32], b: &[f32]| a.iter().zip(b).fold(0.0f32, |p, (x, y)| p.max((x - y).abs()));
+        let attack = difference(&a[..256], &b[..256]);
+        let hold = difference(&a[1024..], &b[1024..]);
+        let release = difference(&a_released, &b_released);
+        drop(loaded);
+        drop(s);
+        crate::plugins::sweep_retired();
+        std::fs::remove_dir_all(dir).unwrap();
+        eprintln!("Loop waveform difference between two attacks: onset {attack}, sustain {hold}, release {release}");
+        assert!(attack > 0.1 && a[1024..].iter().any(|v| v.abs() > 0.03));
+        assert!(hold < 1e-7, "sustain should not borrow from either attack: {hold}");
+        assert!(release < 1e-7 && a_released[..768].iter().any(|v| *v < -0.03), "the same sample tail should play after release");
+        assert!(a_released[2048..].iter().all(|v| v.abs() < 1e-7), "release should end");
+    }
 }
