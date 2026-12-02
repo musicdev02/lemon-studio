@@ -381,7 +381,7 @@ impl App {
                 let base = format!("{name} copy");
                 let new = std::iter::once(base.clone()).chain((2..).map(|k| format!("{base} {k}"))).find(|n| !taken.contains(&n.to_lowercase()))?;
                 // The Lemon and Citrus themes stay the skins' own colours as copies too.
-                Some(match self.write_user_theme(&new, &text) {
+                Some(match self.write_user_theme(&new, &text, false) {
                     Ok(()) => {
                         self.reload_themes();
                         format!("Theme duplicated: {new}")
@@ -464,10 +464,12 @@ impl App {
                     }
                     _ => {
                         let text = crate::theme_adjust::applied_text(&self.state, self.design());
-                        let replaced = themes[user_from.min(themes.len())..].iter().any(|(n, _)| n.eq_ignore_ascii_case(&name));
-                        self.state.settings.name_edit = None;
-                        match self.write_user_theme(&name, &text) {
+                        let existing = themes[user_from.min(themes.len())..].iter().find(|(n, _)| n.eq_ignore_ascii_case(&name));
+                        let name = existing.map_or(name.as_str(), |(n, _)| n.as_str());
+                        let replaced = existing.is_some();
+                        match self.write_user_theme(name, &text, replaced) {
                             Ok(()) => {
+                                self.state.settings.name_edit = None;
                                 // The saved theme is now the chosen one, so its tile is framed.
                                 self.state.theme_base = Some(text);
                                 self.reload_themes();
@@ -514,10 +516,22 @@ impl App {
         self.state.settings.name_edit.as_ref().is_some_and(|e| e.target.typed())
     }
 
-    fn write_user_theme(&self, name: &str, text: &str) -> std::io::Result<()> {
+    fn write_user_theme(&self, name: &str, text: &str, replace: bool) -> std::io::Result<()> {
+        use std::io::{Error, ErrorKind};
+
         let d = user_dir().ok_or_else(|| std::io::Error::other("no user folder"))?;
         std::fs::create_dir_all(&d)?;
-        std::fs::write(d.join(format!("{name}.flstheme")), text)
+        let mut existing = d.read_dir()?.flatten().map(|e| e.path()).filter(|path| {
+            path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("flstheme"))
+                && path.file_stem().is_some_and(|stem| stem.eq_ignore_ascii_case(name))
+        });
+        match (replace, existing.next()) {
+            (false, None) => os_session::replace_file::create_new(&d.join(format!("{name}.flstheme")), text.as_bytes()),
+            (false, Some(_)) => Err(Error::new(ErrorKind::AlreadyExists, "a theme with that name already exists")),
+            (true, Some(path)) if existing.next().is_none() => os_session::replace_file::replace(&path, text.as_bytes()),
+            (true, Some(_)) => Err(Error::new(ErrorKind::AlreadyExists, "more than one theme has that name")),
+            (true, None) => Err(Error::new(ErrorKind::NotFound, "the theme to replace is no longer there")),
+        }
     }
 
     /// The Themes list again (the user's themes may have changed), with the chosen tile and previews.
@@ -564,6 +578,51 @@ mod tests {
         assert_eq!(clean_name("  My: theme?. ").as_deref(), Some("My theme"));
         assert_eq!(clean_name(" .. "), None);
         assert_eq!(clean_name("a/b\\c").as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn save_preset_preserves_a_newly_occupied_name_and_reuses_the_existing_spelling() {
+        use crate::keys::{Key, NamedKey};
+        use crate::views::settings::SAVE_PRESET;
+
+        let dir = std::env::temp_dir().join(format!("lemon-theme-library-name-{}", std::process::id()));
+        let themes = dir.join("themes");
+        std::fs::create_dir_all(&themes).unwrap();
+        crate::user_dir::THEME_DIR.with(|d| *d.borrow_mut() = Some(dir.clone()));
+        let listed = themes.join("Stage.FLSTheme");
+        std::fs::write(&listed, "Option=255\n").unwrap();
+        let mut app = App::new(None);
+        app.open_settings(THEME);
+        app.settings_act(SAct::Preset(3));
+        app.theme_knob_wheel(0, 2);
+        let chosen = app.state.fl_text.clone().unwrap();
+        let enter_name = |app: &mut App, name: &str| {
+            app.state.settings.name_edit.as_mut().unwrap().text.set(name);
+            app.key(&Key::Named(NamedKey::Enter), false, false);
+        };
+        app.settings_act(SAct::Button(SAVE_PRESET));
+        let arrived = themes.join("Arrived.flstheme");
+        let other = "Option=16711680\n";
+        std::fs::write(&arrived, other).unwrap();
+        enter_name(&mut app, "Arrived");
+        assert_eq!(std::fs::read_to_string(&arrived).unwrap(), other);
+        assert!(app.state.message.as_deref().is_some_and(|msg| msg.starts_with("Could not save the theme")));
+        assert_eq!(app.state.settings.name_edit.as_ref().unwrap().text.text.as_str(), "Arrived");
+        enter_name(&mut app, "Take");
+        assert!(app.state.settings.name_edit.is_none());
+        assert_eq!(std::fs::read_to_string(themes.join("Take.flstheme")).unwrap(), chosen);
+
+        app.settings_act(SAct::Button(SAVE_PRESET));
+        enter_name(&mut app, "stage");
+        assert_eq!(std::fs::read_to_string(&listed).unwrap(), chosen);
+        let mut restarted = App::new(None);
+        restarted.open_settings(THEME);
+        let names = &restarted.state.settings.themes;
+        assert_eq!(names.iter().filter(|(name, _)| name.eq_ignore_ascii_case("stage")).count(), 1);
+        assert!(names.iter().any(|(name, text)| name == "Stage" && text == &chosen));
+        assert_eq!(std::fs::read_to_string(arrived).unwrap(), other);
+        crate::user_dir::THEME_DIR.with(|d| *d.borrow_mut() = None);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The fix makes a theme with text the colour of its surfaces readable, keeping the rest of the file.

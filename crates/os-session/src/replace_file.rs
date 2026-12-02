@@ -22,6 +22,11 @@ pub fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     staged_write(&target, permissions, |f| f.write_all(bytes))
 }
 
+/// Publishes `bytes` at a new pathname, leaving any existing entry intact.
+pub fn create_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_new(path, |file| file.write_all(bytes))
+}
+
 /// Copies a file through the same durable staging used by a native save, without holding its bytes in memory.
 pub(crate) fn copy(source: &Path, target: &Path) -> io::Result<()> {
     let mut source = File::open(source)?;
