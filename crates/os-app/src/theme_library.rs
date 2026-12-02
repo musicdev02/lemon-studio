@@ -322,9 +322,10 @@ impl App {
         let text = self.theme_text();
         match fix_text(&text, self.design()) {
             Some(t) => {
-                self.theme_mark(Step::Other);
+                if !self.save_theme_change(Some(&t)) {
+                    return;
+                }
                 self.theme_edit(t);
-                self.theme_store();
                 self.state.message = Some("Text colour changed so the text reads (Ctrl+Z undoes)".into());
             }
             None => self.state.message = Some("No text colour reads on these surfaces: try the Brightness or Contrast knob".into()),
@@ -570,6 +571,46 @@ mod tests {
         let fixed = fix_text(&bad, d).expect("a fix");
         assert!(readability(&os_theme::design::palette(d, Some(&FlTheme::parse(&fixed)))) >= READABLE);
         assert_eq!(fl::remove_key(&fixed, "TextColor"), fl::remove_key(&bad, "TextColor"));
+    }
+
+    #[test]
+    fn fix_text_is_applied_only_after_saving_and_undo_survives_restart() {
+        use crate::views::settings::{FIX_TEXT, THEME_UNDO};
+
+        let dir = std::env::temp_dir().join(format!("lemon-theme-fix-text-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::user_dir::THEME_DIR.with(|d| *d.borrow_mut() = Some(dir.clone()));
+        let current = dir.join("current.flstheme");
+        let prior = dir.join("previous.flstheme");
+        let faint = fl::set_key(fl::DARK_TEXT, "TextColor", &fl::colour_value("TextColor", Color::rgb(0x2a2e30)).to_string());
+        std::fs::write(&current, &faint).unwrap();
+        let mut app = App::new(None);
+        app.set_design(os_theme::Design::Citrus, true);
+        app.open_settings(THEME);
+        let before = app.theme.colors.clone();
+        assert!(app.state.settings.unreadable.is_some());
+
+        std::fs::rename(&current, &prior).unwrap();
+        std::fs::create_dir(&current).unwrap();
+        app.settings_act(SAct::Button(FIX_TEXT));
+        assert_eq!(app.theme.colors, before, "a failed save leaves the applied colors alone");
+        assert!(app.state.settings.unreadable.is_some());
+        assert!(app.state.settings.history.undo.is_empty());
+        assert!(app.state.message.as_deref().is_some_and(|m| m.starts_with("Could not save theme")));
+        assert_eq!(std::fs::read_to_string(&prior).unwrap(), faint);
+        std::fs::remove_dir(&current).unwrap();
+        std::fs::rename(&prior, &current).unwrap();
+
+        app.settings_act(SAct::Button(FIX_TEXT));
+        assert!(app.state.settings.unreadable.is_none());
+        assert_eq!(app.state.settings.history.undo.len(), 1);
+        assert_eq!(App::new(None).theme.colors, app.theme.colors);
+        app.settings_act(SAct::Button(THEME_UNDO));
+        assert_eq!(app.theme.colors, before);
+        assert_eq!(App::new(None).theme.colors, before);
+        assert_eq!(std::fs::read_to_string(current).unwrap(), faint);
+        crate::user_dir::THEME_DIR.with(|d| *d.borrow_mut() = None);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Every built-in theme reads on both skins (no warning on a shipped theme).
