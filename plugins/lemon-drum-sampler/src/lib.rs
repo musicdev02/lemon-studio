@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -149,6 +150,20 @@ impl LemonDrumSampler {
     }
 }
 
+impl LemonDrumSampler {
+    fn render_span(&mut self, main: &mut [&mut [f32]], aux: &mut [Buffer<'_>], at: usize, end: usize) {
+        self.engine.render_outputs(|output, voice, block| {
+            if let Some(port) = output.checked_sub(1).and_then(|port| aux.get_mut(port))
+                && let [left, right, ..] = port.as_slice()
+            {
+                voice.render(&mut left[at..end], &mut right[at..end], block);
+            } else if let [left, right, ..] = main {
+                voice.render(&mut left[at..end], &mut right[at..end], block);
+            }
+        });
+    }
+}
+
 impl Plugin for LemonDrumSampler {
     const NAME: &'static str = "Lemon Drum Sampler";
     const VENDOR: &'static str = "Lemon Studio";
@@ -159,6 +174,7 @@ impl Plugin for LemonDrumSampler {
     const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[AudioIOLayout {
         main_input_channels: None,
         main_output_channels: NonZeroU32::new(2),
+        aux_output_ports: &[new_nonzero_u32(2); state::OUTPUT_OFFSETS],
         ..AudioIOLayout::const_default()
     }];
     const MIDI_INPUT: MidiConfig = MidiConfig::MidiCCs;
@@ -188,7 +204,7 @@ impl Plugin for LemonDrumSampler {
         self.engine.reset();
     }
 
-    fn process(&mut self, buffer: &mut Buffer, _aux: &mut AuxiliaryBuffers, ctx: &mut impl ProcessContext<Self>) -> ProcessStatus {
+    fn process(&mut self, buffer: &mut Buffer, aux: &mut AuxiliaryBuffers, ctx: &mut impl ProcessContext<Self>) -> ProcessStatus {
         self.take_kit();
         if let Ok(mut q) = self.shared.previews.try_lock() {
             for (key, vel) in q.drain(..) {
@@ -205,13 +221,17 @@ impl Plugin for LemonDrumSampler {
         if out.len() < 2 {
             return ProcessStatus::Normal;
         }
+        for port in aux.outputs.iter_mut() {
+            for channel in port.as_slice() {
+                channel.fill(0.0);
+            }
+        }
         let mut at = 0;
         let mut ended = Vec::new();
         while let Some(ev) = ctx.next_event() {
             let t = (ev.timing() as usize).min(len);
             if t > at {
-                let (left, right) = out.split_at_mut(1);
-                self.engine.render(&mut left[0][at..t], &mut right[0][at..t]);
+                self.render_span(out, aux.outputs, at, t);
                 at = t;
             }
             match ev {
@@ -222,8 +242,7 @@ impl Plugin for LemonDrumSampler {
             ended.extend(self.engine.take_ended());
         }
         if at < len {
-            let (left, right) = out.split_at_mut(1);
-            self.engine.render(&mut left[0][at..len], &mut right[0][at..len]);
+            self.render_span(out, aux.outputs, at, len);
         }
         ended.extend(self.engine.take_ended());
         // Voice ends go back to the host, at the end of the block (spec: audio/voices.md §4).

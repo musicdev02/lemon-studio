@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -49,7 +50,17 @@ pub fn channel_outputs(ch: &os_model::Channel) -> Vec<usize> {
 
 /// Gives `e` every channel's output ports from `project` (`channel_outputs`).
 pub fn attach_outputs(e: &mut os_engine::Engine, project: &Project) {
+    #[cfg(feature = "stock-drum-sampler")]
+    let highest_track = project.mixer.iter().map(|t| usize::from(t.index)).max().unwrap_or(0);
     for (c, ch) in project.channels.iter().enumerate() {
+        #[cfg(feature = "stock-drum-sampler")]
+        if crate::drums::is_fpc(ch) && !crate::project_plugins::native_first() {
+            // Each stock pad chooses the bus matching its offset. Route the existing mixer tracks so an editor
+            // can change the pad's offset at once, without a project or transport rebuild.
+            let max = highest_track.min(lemon_drum_sampler::state::OUTPUT_OFFSETS);
+            e.set_channel_outputs(c, (1..=max).collect());
+            continue;
+        }
         let ports = channel_outputs(ch);
         if !ports.is_empty() {
             e.set_channel_outputs(c, ports);

@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -166,6 +167,34 @@ mod tests {
         let (mut l, mut r) = (vec![0.0f32; 2400], vec![0.0f32; 2400]);
         i.process(48000, &mut l, &mut r);
         l.iter().chain(&r).fold(0.0f32, |m, v| m.max(v.abs()))
+    }
+
+    #[test]
+    fn a_hosted_pad_plays_into_its_offset_bus() {
+        const FRAMES: usize = 2400;
+        let path = wav("output-offset");
+        let mut state = State::parse(&state_for(&path)).unwrap();
+        state.set_pad(1, lemon_drum_sampler::state::PAD_OUTPUT, 2);
+        let file_state = state.to_bytes();
+        let mut plugins = Plugins::default();
+        plugins.available = crate::plugins::builtin();
+        plugins.set_rate(48000);
+        let index = plugins.index_of(LEMON_DRUMS).unwrap();
+        let settings = crate::settings_file::SettingsStore::memory();
+        plugins.create_with(0, index, Some(&plugin_state(&settings, &file_state))).unwrap();
+        let shared = plugins.hosted[&0].plugin.clone() as SharedInstrument;
+        let mut instrument = shared.lock().unwrap();
+        assert!(instrument.extra_outputs() >= 2);
+        instrument.note_on(0, 36, 100.0 / 128.0);
+        let (mut left, mut right) = (vec![0.0; FRAMES], vec![0.0; FRAMES]);
+        let mut extra = vec![0.0; 4 * FRAMES];
+        instrument.process_extra(48000, &mut left, &mut right, &mut extra);
+        assert!(left.iter().chain(&right).all(|v| *v == 0.0));
+        assert!(extra[..2 * FRAMES].iter().all(|v| *v == 0.0));
+        assert!(extra[2 * FRAMES..].iter().any(|v| v.abs() > 0.2));
+        drop(instrument);
+        assert_eq!(plugins.drums_file_state(0), Some(file_state));
+        let _ = std::fs::remove_file(path);
     }
 
     /// The built-in Lemon Drum Sampler starts from a channel's state, opens its pad's sample, plays it on the pad's key

@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -71,6 +72,7 @@ pub enum Field {
     Key,
     Cut,
     CutBy,
+    PadOutput,
     PadVolume,
     PadPan,
     PadTune,
@@ -87,6 +89,7 @@ impl Field {
         match self {
             Field::Key | Field::VelLo | Field::VelHi => (0, 127),
             Field::Cut | Field::CutBy => (-1, 15),
+            Field::PadOutput => (0, crate::state::OUTPUT_OFFSETS as i32),
             Field::PadVolume | Field::LayerVolume => (0, 128),
             Field::PadPan | Field::LayerPan | Field::PadTune | Field::LayerTune => (-128, 128),
         }
@@ -102,6 +105,7 @@ impl Field {
             Field::Key => "Pad key",
             Field::Cut => "Cut group",
             Field::CutBy => "Cut by group",
+            Field::PadOutput => "Mixer track offset",
             Field::PadVolume => "Pad volume",
             Field::PadPan => "Pad panning",
             Field::PadTune => "Pad tune",
@@ -131,6 +135,7 @@ impl Field {
                 if c == 0.0 { "0 cents".into() } else { format!("{c:+.0} cents") }
             }
             Field::VelLo | Field::VelHi => v.to_string(),
+            Field::PadOutput => if v <= 0 { "Main".into() } else { format!("+{v}") },
         }
     }
 }
@@ -214,6 +219,7 @@ pub fn value(p: &Pad, layer: usize, f: Field) -> Option<i32> {
         Field::Key => p.key,
         Field::Cut => p.cut,
         Field::CutBy => p.cut_by,
+        Field::PadOutput => p.output,
         Field::PadVolume => p.volume,
         Field::PadPan => p.pan,
         Field::PadTune => p.tune,
@@ -376,9 +382,9 @@ fn pad_card(ui: &mut Ui, pad: Option<&Pad>, n: usize) {
     let name = pad.map(|p| p.name.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| "(no name)".into());
     ui.c.text_center(LABEL, NAME, if pad.is_some_and(|p| !p.name.is_empty()) { brand::TEXT } else { plug::FAINT }, &name);
     let v = |f: Field| pad.and_then(|p| value(p, 0, f));
-    value_box(ui, BOX_X[0], PAD_BOX_Y, Field::Key, v(Field::Key), "KEY");
-    value_box(ui, BOX_X[1], PAD_BOX_Y, Field::Cut, v(Field::Cut), "CUT");
-    value_box(ui, BOX_X[2], PAD_BOX_Y, Field::CutBy, v(Field::CutBy), "CUT BY");
+    for (x, field, label) in [(376.0, Field::Key, "KEY"), (442.0, Field::Cut, "CUT"), (508.0, Field::CutBy, "CUT BY"), (574.0, Field::PadOutput, "OUTPUT")] {
+        value_box(ui, x, PAD_BOX_Y, field, v(field), label);
+    }
     knob(ui, KNOB_X[0], PAD_KNOB_Y, Field::PadVolume, v(Field::PadVolume), "VOLUME");
     knob(ui, KNOB_X[1], PAD_KNOB_Y, Field::PadPan, v(Field::PadPan), "PAN");
     knob(ui, KNOB_X[2], PAD_KNOB_Y, Field::PadTune, v(Field::PadTune), "TUNE");

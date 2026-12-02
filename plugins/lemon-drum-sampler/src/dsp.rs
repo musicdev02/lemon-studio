@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -17,7 +18,7 @@ use std::sync::Arc;
 use lemon_sampler::dsp::{Block, Engine as Voices};
 use os_engine::sample::Sample;
 
-use crate::state::{Pad, State, SW_MUTE, SW_SOLO, SW_TAKE_TURNS};
+use crate::state::{Pad, State, OUTPUT_OFFSETS, SW_MUTE, SW_SOLO, SW_TAKE_TURNS};
 
 /// The key every layer's voices are started on (their root): a layer plays its sample at its own pitch plus its tune.
 const ROOT: u8 = 60;
@@ -88,6 +89,7 @@ pub struct PadKit {
     pub pan: f64,
     pub cents: f64,
     pub cut: i32,
+    pub output: usize,
     pub cut_by: i32,
     pub mute: bool,
     pub solo: bool,
@@ -148,6 +150,7 @@ fn pad_kit(i: usize, p: &Pad, open: &mut dyn FnMut(usize, usize, &str) -> Option
         pan: pan_of(p.pan),
         cents: tune_cents(p.tune),
         cut: p.cut,
+        output: usize::try_from(p.output).ok().filter(|&n| n <= OUTPUT_OFFSETS).unwrap_or(0),
         cut_by: p.cut_by,
         mute: p.switches & SW_MUTE != 0,
         solo: p.switches & SW_SOLO != 0,
@@ -311,10 +314,17 @@ impl Engine {
 
     /// Adds the voices into `left` / `right`.
     pub fn render(&mut self, left: &mut [f32], right: &mut [f32]) {
-        for (vs, bs) in self.voices.iter_mut().zip(&self.blocks) {
+        self.render_outputs(|_, voice, block| voice.render(left, right, block));
+    }
+
+    /// Renders each active layer into the stereo output selected by its pad.
+    pub fn render_outputs(&mut self, mut render: impl FnMut(usize, &mut Voices, &Block)) {
+        let Some(kit) = &self.kit else { return };
+        for (pad, (vs, bs)) in self.voices.iter_mut().zip(&self.blocks).enumerate() {
+            let output = kit.pads[pad].output;
             for (v, b) in vs.iter_mut().zip(bs) {
                 if v.has_voices() {
-                    v.render(left, right, b);
+                    render(output, v, b);
                 }
                 for (_, id) in v.take_ended() {
                     let Some(id) = id else { continue };
@@ -369,6 +379,24 @@ mod tests {
         }
         assert!(!e.has_voices());
         assert_eq!(e.take_ended(), [(36, Some(8))]);
+    }
+
+    #[test]
+    fn pad_outputs_keep_the_main_and_offset_layers_separate() {
+        let mut st = state::tests::kit("kick.wav", "soft.wav", "hard.wav");
+        st.set_pad(1, state::PAD_OUTPUT, 2);
+        let kit = Arc::new(Kit::new(&st, &mut |_, _, _| Some(tone(44100, 4410, 0.5))));
+        let mut e = Engine::new(44100.0);
+        e.set_kit(Some(kit));
+        e.note_on(36, 1.0, Some(7));
+        let mut outputs = [[[0.0; 512]; 2]; 3];
+        e.render_outputs(|port, voice, block| {
+            let [l, r] = &mut outputs[port];
+            voice.render(l, r, block);
+        });
+        assert!(outputs[0].iter().flatten().all(|&s| s == 0.0));
+        assert!(outputs[1].iter().flatten().all(|&s| s == 0.0));
+        assert!(outputs[2].iter().flatten().any(|s| s.abs() > 0.1));
     }
 
     #[test]

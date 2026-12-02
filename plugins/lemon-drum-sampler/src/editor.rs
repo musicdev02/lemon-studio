@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -201,6 +202,7 @@ impl Logic {
             Field::Key => st.set_pad(p, state::PAD_KEY, v),
             Field::Cut => st.set_pad(p, state::PAD_CUT, v),
             Field::CutBy => st.set_pad(p, state::PAD_CUT_BY, v),
+            Field::PadOutput => st.set_pad(p, state::PAD_OUTPUT, v),
             Field::PadVolume => st.set_pad(p, state::PAD_VOLUME, v),
             Field::PadPan => st.set_pad(p, state::PAD_PAN, v),
             Field::PadTune => st.set_pad(p, state::PAD_TUNE, v),
@@ -218,6 +220,7 @@ impl Logic {
         match f {
             Field::Key => 60,
             Field::Cut | Field::CutBy => -1,
+            Field::PadOutput => 0,
             Field::PadVolume => state::NEW_PAD_VOLUME,
             Field::LayerVolume => state::NEW_LAYER_VOLUME,
             Field::VelHi => 127,
@@ -489,7 +492,8 @@ pub fn parse_value(f: Field, s: &str) -> Option<i32> {
             if lower.contains("left") { -x.abs() } else { x }
         }
         Field::PadTune | Field::LayerTune => num()? * 128.0 / 1200.0,
-        Field::VelLo | Field::VelHi => num()?,
+        Field::PadOutput if lower == "main" => return Some(0),
+        Field::VelLo | Field::VelHi | Field::PadOutput => num()?,
     };
     x.is_finite().then(|| x.round() as i32)
 }

@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -55,6 +56,8 @@ pub const SW_TAKE_TURNS: i32 = 8;
 
 /// Pads in a state: banks A and B of 16.
 pub const PADS: usize = 32;
+/// Stereo buses after the plugin's main output, indexed by the pad's mixer offset.
+pub const OUTPUT_OFFSETS: usize = PADS;
 /// The keys a new instance's pads play, bank A from the bottom left (pad 1) to the top right, then bank B.
 pub const NEW_KEYS: [i32; PADS] = [
     37, 36, 42, 54, 40, 38, 46, 44, 48, 47, 45, 43, 49, 55, 51, 53, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75,
