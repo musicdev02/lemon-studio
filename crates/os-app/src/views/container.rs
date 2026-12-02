@@ -13,7 +13,7 @@ use os_ui::{Font, Rect};
 
 use super::{FrameInfo, Look};
 use crate::app::{Action, State, Ui, Win};
-use crate::container::{level_text, member_count, members, AudioEndpoint, CAct, Member};
+use crate::container::{level_text, member_count, members, AudioEndpoint, CAct, Member, Panel};
 use crate::icons::{self, Icon};
 use crate::knobs::KnobId;
 
@@ -39,7 +39,7 @@ fn height(n: usize) -> f32 {
 pub fn rect(s: &State) -> Rect {
     let (t, k) = s.container.at;
     let n = member_count(&s.session, t, k).unwrap_or(0);
-    if s.container.routing {
+    if s.container.panel != Panel::Members {
         return Rect::new(s.container.pos.0, s.container.pos.1, ROUTING_W, TOP + NODE_H * (n + 2) as f32 + FOOT);
     }
     Rect::new(s.container.pos.0, s.container.pos.1, W, height(n))
@@ -71,9 +71,10 @@ pub fn paint(ui: &mut Ui, s: &State, _f: &FrameInfo) {
     icons::draw(ui.c, Icon::Close, close.outset(1.0), if hov { t.tx(0xffffff) } else { t.glyph });
 
     let list = members(&s.session, track, slot).unwrap_or_default();
-    if s.container.routing {
-        routing(ui, s, win, &list);
-        return;
+    match s.container.panel {
+        Panel::Audio => return routing(ui, s, win, &list),
+        Panel::Notes => return note_inputs(ui, s, win, &list),
+        Panel::Members => {}
     }
     let small = Font::new(9);
     let lf = Font::new(15);
@@ -135,7 +136,11 @@ pub fn paint(ui: &mut Ui, s: &State, _f: &FrameInfo) {
     let ink = if full { t.text_faint } else if hov { t.tx(0xffffff) } else { t.text };
     icons::draw(ui.c, Icon::Plus, Rect::new(add.x + 6.0, add.cy() - 6.0, 12.0, 12.0), ink);
     super::strum::label(ui, lf, add.x + 22.0, add.cy(), -1, ink, if channel { "Add plugin" } else { "Add effect" });
-    routing_button(ui, Rect::new(add.right() + 8.0, add.y, 110.0, add.h), CAct::Routing, "Audio routing", true);
+    let audio = Rect::new(add.right() + 8.0, add.y, 98.0, add.h);
+    routing_button(ui, audio, CAct::Panel(Panel::Audio), "Audio routing", true);
+    if channel {
+        routing_button(ui, Rect::new(audio.right() + 8.0, add.y, 82.0, add.h), CAct::Panel(Panel::Notes), "Note inputs", true);
+    }
 }
 
 fn routing_button(ui: &mut Ui, rect: Rect, action: CAct, label: &str, enabled: bool) {
@@ -200,7 +205,34 @@ fn routing(ui: &mut Ui, s: &State, win: Rect, list: &[Member]) {
         }
     }
     let y = win.bottom() - 30.0;
-    routing_button(ui, Rect::new(win.x + 10.0, y, 90.0, 24.0), CAct::Routing, "Members", true);
+    routing_button(ui, Rect::new(win.x + 10.0, y, 90.0, 24.0), CAct::Panel(Panel::Members), "Members", true);
     let explicit = crate::container::audio_routes(&s.session, t, k).is_some();
     routing_button(ui, Rect::new(win.right() - 145.0, y, 135.0, 24.0), CAct::RestoreSerial, "Restore serial chain", explicit);
+}
+
+fn note_inputs(ui: &mut Ui, s: &State, win: Rect, list: &[Member]) {
+    let selected = crate::container::note_inputs(&s.session, s.container.at.0);
+    let source = Rect::new(win.x + 14.0, win.y + TOP, 128.0, 24.0);
+    ui.c.fill_rrect(source, 4.0, ui.t.button_hi);
+    ui.c.text_center(Font::new(15), source, ui.t.text, "Channel notes");
+    let line = (source.right() + 15.0, source.cy());
+    for (row, member) in list.iter().filter(|m| m.instrument).enumerate() {
+        let r = Rect::new(win.x + 190.0, source.y + row as f32 * NODE_H, win.w - 206.0, source.h);
+        let connected = selected.as_ref().is_none_or(|ids| ids.contains(&member.id));
+        let hint = if connected { "Disconnect notes from" } else { "Send notes to" };
+        let hover = ui.hit(r, Action::Container(CAct::ToggleNoteInput(member.id)), format!("{hint} {}", member.shown()));
+        let ink = if connected { ui.t.accent } else { ui.t.text_faint };
+        if connected {
+            ui.c.polyline(&[(source.right(), source.cy()), line, (line.0, r.cy()), (r.x, r.cy())], 1.5, ink);
+        }
+        ui.c.fill_rrect(r, 4.0, if hover { ui.t.button_hi } else { ui.t.button });
+        ui.c.fill_circle(r.x + 9.0, r.cy(), 3.0, ink);
+        ui.c.text_clip(Font::new(15), r.x + 17.0, r.y + 3.0, r.w - 24.0, ui.t.text, member.shown());
+    }
+    if !list.iter().any(|m| m.instrument) {
+        ui.c.text(Font::new(14), win.x + 190.0, source.y + 3.0, ui.t.text_dim, "Add an instrument to send it notes.");
+    }
+    let y = win.bottom() - 30.0;
+    routing_button(ui, Rect::new(win.x + 10.0, y, 90.0, 24.0), CAct::Panel(Panel::Members), "Members", true);
+    routing_button(ui, Rect::new(win.right() - 145.0, y, 135.0, 24.0), CAct::RestoreNoteInputs, "All instruments", selected.is_some());
 }

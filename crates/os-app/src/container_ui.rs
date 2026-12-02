@@ -23,6 +23,7 @@ use crate::container::*;
 pub fn show(s: &mut State, t: u16, slot: u8) {
     if s.container.at != (t, slot) {
         s.container.live.clear();
+        s.container.panel = Panel::Members;
         s.container.route_from = None;
     }
     s.container.at = (t, slot);
@@ -391,8 +392,8 @@ impl App {
         let (x, y) = self.mouse;
         let s = &self.state;
         let mut items = match a {
-            CAct::Routing => {
-                self.state.container.routing = !self.state.container.routing;
+            CAct::Panel(panel) => {
+                self.state.container.panel = panel;
                 self.state.container.route_from = None;
                 self.invalidate();
                 return;
@@ -421,6 +422,30 @@ impl App {
                 self.invalidate();
                 return;
             }
+            CAct::ToggleNoteInput(_) | CAct::RestoreNoteInputs if k == CHANNEL => {
+                let members = match a {
+                    CAct::ToggleNoteInput(member) => {
+                        let mut inputs = note_inputs(&s.session, t).unwrap_or_else(|| {
+                            list.iter().filter(|m| m.instrument).map(|m| m.id).collect()
+                        });
+                        if let Some(index) = inputs.iter().position(|&id| id == member) {
+                            inputs.remove(index);
+                        } else {
+                            inputs.push(member);
+                        }
+                        Some(inputs)
+                    }
+                    _ => None,
+                };
+                if let Some(container) = container_id(&mut self.state, t, k) {
+                    use crate::control::command::Command;
+                    self.state.message = member_edit(&mut self.state, "Container note inputs", None, false,
+                        Command::SetContainerNoteInputs { container, members });
+                }
+                self.invalidate();
+                return;
+            }
+            CAct::ToggleNoteInput(_) | CAct::RestoreNoteInputs => return,
             CAct::Open(i) => {
                 let Some(id) = list.get(i).map(|m| m.id) else { return };
                 if let Some(msg) = self.open_member(t, k, id) {
@@ -699,7 +724,7 @@ mod tests {
             app.mouse_down();
             app.mouse_up();
         };
-        click(&mut a, &mut canvas, CAct::Routing);
+        click(&mut a, &mut canvas, CAct::Panel(Panel::Audio));
         let before = a.state.session.plugins.containers[&fx_key(2, 0)].keys.clone();
         a.paint(&mut canvas, None);
         let hit = |a: &App, control| a.hits.iter().rev().find(|h| h.action == Action::Container(control)).unwrap().rect;
@@ -996,6 +1021,78 @@ mod tests {
 
     fn ticks(a: &mut App) {
         (0..3).for_each(|_| a.plugin_tick());
+    }
+
+    #[test]
+    fn route_channel_container_notes_through_the_window_and_reopen() {
+        use crate::app::Action;
+        use os_engine::Instrument;
+
+        let mut a = trio_channel();
+        a.wrap_channel(0);
+        ticks(&mut a);
+        a.state.selected_mixer = 0;
+        let trio = a.state.session.plugins.index_of(crate::osc3::LEMON_TRIO).unwrap();
+        a.add_member(CHANNEL, trio, true);
+        ticks(&mut a);
+        let routed = [
+            AudioRoute { from: AudioEndpoint::Member(1), to: AudioEndpoint::Output, gain: 1.0 },
+            AudioRoute { from: AudioEndpoint::Member(2), to: AudioEndpoint::Output, gain: 1.0 },
+        ];
+        set_audio_routes(&mut a.state.session, 0, CHANNEL, Some(&routed)).unwrap();
+        ticks(&mut a);
+        let chain = a.state.session.plugins.containers[&0].fx.clone();
+        let mut canvas = os_ui::Canvas::new(1920, 1080, 1.0).unwrap();
+        let click = |a: &mut App, canvas: &mut os_ui::Canvas, action| {
+            a.paint(canvas, None);
+            let r = a.hits.iter().rev().find(|h| h.action == Action::Container(action)).unwrap().rect;
+            a.mouse_move(r.cx(), r.cy());
+            a.mouse_down();
+            a.mouse_up();
+            ticks(a);
+        };
+        let peak = |a: &App| {
+            let mut c = a.state.session.plugins.containers[&0].fx.lock().unwrap();
+            Instrument::reset(&mut *c);
+            c.note_on(0, 69, 0.8);
+            let (mut l, mut r) = ([0.0; 512], [0.0; 512]);
+            let mut peak = 0.0f32;
+            for _ in 0..4 {
+                Instrument::process(&mut *c, 48_000, &mut l, &mut r);
+                peak = l.iter().chain(&r).fold(peak, |p, v| p.max(v.abs()));
+            }
+            Instrument::reset(&mut *c);
+            peak
+        };
+
+        a.state.session.history.reset();
+        show(&mut a.state, 0, CHANNEL);
+        click(&mut a, &mut canvas, CAct::Panel(Panel::Notes));
+        click(&mut a, &mut canvas, CAct::ToggleNoteInput(1));
+        assert_eq!(note_inputs(&a.state.session, 0), Some(vec![2]));
+        assert!(Arc::ptr_eq(&chain, &a.state.session.plugins.containers[&0].fx));
+        assert!(peak(&a) > 0.01);
+        click(&mut a, &mut canvas, CAct::ToggleNoteInput(2));
+        assert_eq!(note_inputs(&a.state.session, 0), Some(Vec::new()));
+        assert_eq!(peak(&a), 0.0);
+        assert_eq!(crate::history_ui::undo(&mut a.state).as_deref(), Some("Container note inputs"));
+        ticks(&mut a);
+        assert_eq!(note_inputs(&a.state.session, 0), Some(vec![2]));
+        assert_eq!(audio_routes(&a.state.session, 0, CHANNEL), Some(routed.to_vec()));
+        assert!(peak(&a) > 0.01);
+
+        let d = std::env::temp_dir().join(format!("lemon-container-notes-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let path = d.join("Note inputs.lemon");
+        a.save_to(path.clone());
+        let mut back = App::new(None);
+        back.state.session.plugins.available = crate::plugins::builtin();
+        back.open(path);
+        ticks(&mut back);
+        assert_eq!(note_inputs(&back.state.session, 0), Some(vec![2]));
+        assert_eq!(audio_routes(&back.state.session, 0, CHANNEL), Some(routed.to_vec()));
+        assert!(peak(&back) > 0.01);
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     /// The channel menu's Wrap in container (spec plugins/patcher/README.md §4.4): the channel's instrument goes into a

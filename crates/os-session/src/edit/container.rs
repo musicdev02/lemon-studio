@@ -38,38 +38,71 @@ pub fn member_count(s: &crate::session::Session, t: u16, k: u8) -> Option<usize>
 /// Writes `list` as the state of the container at place (`t`, `k`).
 pub fn set_members(s: &mut crate::session::Session, t: u16, k: u8, list: &[Member]) {
     if let Some(b) = state_in_mut(s.project.get_mut(), t, k) {
-        let mut routes = if has_audio_routes(b) { decode_routed(b).and_then(|(_, routes)| routes) } else { None };
-        if let Some(routes) = routes.as_mut() {
+        let mut wiring = if has_note_inputs(b) || has_audio_routes(b) {
+            decode_routed(b).map(|(_, wiring)| wiring).unwrap_or_default()
+        } else {
+            Wiring::default()
+        };
+        if let Some(routes) = wiring.audio.as_mut() {
             let present = |end| match end {
                 AudioEndpoint::Member(id) => list.iter().any(|m| m.id == id),
                 _ => true,
             };
             routes.retain(|r| present(r.from) && present(r.to));
         }
-        *b = encode_routed(list, routes.as_deref());
+        if let Some(notes) = wiring.notes.as_mut() {
+            notes.retain(|&id| list.iter().any(|m| m.instrument && m.id == id));
+        }
+        *b = encode_wired(list, wiring.audio.as_deref(), wiring.notes.as_deref());
     }
 }
 
 /// The stereo audio wiring at a container. A serial container has no explicit routes.
 pub fn audio_routes(s: &crate::session::Session, t: u16, k: u8) -> Option<Vec<AudioRoute>> {
     let bytes = state_in(&s.project, t, k)?;
-    if !has_audio_routes(bytes) {
-        return None;
-    }
-    decode_routed(bytes)?.1
+    decode_routed(bytes)?.1.audio
 }
 
 /// Replaces the routing only after it has been validated against the current members.
 pub fn set_audio_routes(s: &mut crate::session::Session, t: u16, k: u8, routes: Option<&[AudioRoute]>) -> Result<(), String> {
     let b = state_in(&s.project, t, k).ok_or("Container not found")?;
-    let (list, previous) = decode_routed(b).ok_or("Unable to read this container")?;
+    let (list, wiring) = decode_routed(b).ok_or("Unable to read this container")?;
     if let Some(routes) = routes {
         let ids = list.iter().map(|m| m.id).collect::<Vec<_>>();
         chain::validate_audio_routes(&ids, routes).map_err(str::to_owned)?;
     }
-    if previous.as_deref() != routes {
+    if wiring.audio.as_deref() != routes {
         let b = state_in_mut(s.project.get_mut(), t, k).ok_or("Container not found")?;
-        *b = encode_routed(&list, routes);
+        *b = encode_wired(&list, routes, wiring.notes.as_deref());
+    }
+    Ok(())
+}
+
+/// Instrument IDs receiving the channel's notes, or none for the default fan-out.
+pub fn note_inputs(s: &crate::session::Session, row: u16) -> Option<Vec<u32>> {
+    let bytes = state_in(&s.project, row, CHANNEL)?;
+    if !has_note_inputs(bytes) {
+        return None;
+    }
+    decode_routed(bytes)?.1.notes
+}
+
+pub fn set_note_inputs(s: &mut crate::session::Session, row: u16, mut ids: Option<Vec<u32>>) -> Result<(), String> {
+    let bytes = state_in(&s.project, row, CHANNEL).ok_or("Channel container not found")?;
+    let (list, wiring) = if bytes.is_empty() {
+        (Vec::new(), Wiring::default())
+    } else {
+        decode_routed(bytes).ok_or("Unable to read this container")?
+    };
+    if let Some(ids) = &mut ids {
+        if !valid_note_inputs(&list, ids) {
+            return Err("Each note input must name a different instrument in this container".into());
+        }
+        ids.sort_unstable();
+    }
+    if wiring.notes != ids {
+        let bytes = state_in_mut(s.project.get_mut(), row, CHANNEL).ok_or("Channel container not found")?;
+        *bytes = encode_wired(&list, wiring.audio.as_deref(), ids.as_deref());
     }
     Ok(())
 }

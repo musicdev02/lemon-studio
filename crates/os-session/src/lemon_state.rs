@@ -55,8 +55,12 @@ const CONTROL_SURFACE: &str = "Control Surface";
 const CONTROL_SURFACE_LAYOUT: &str = "Control Surface layout";
 const CONTROL_SURFACE_TYPES: &str = "Control Surface control types";
 const CONTAINER_AUDIO_ROUTING: &str = "Container audio routing";
+const CONTAINER_NOTE_INPUTS: &str = "Container note inputs";
 const PROJECT_MIDI: &str = "Project MIDI links";
-pub const FEATURES: &[&str] = &[CONTROL_SURFACE, CONTROL_SURFACE_LAYOUT, CONTROL_SURFACE_TYPES, CONTAINER_AUDIO_ROUTING, PROJECT_MIDI];
+pub const FEATURES: &[&str] = &[
+    CONTROL_SURFACE, CONTROL_SURFACE_LAYOUT, CONTROL_SURFACE_TYPES,
+    CONTAINER_AUDIO_ROUTING, CONTAINER_NOTE_INPUTS, PROJECT_MIDI,
+];
 
 /// The features of [`FEATURES`] that `s` uses.
 fn used(s: &crate::session::Session) -> Vec<&'static str> {
@@ -80,6 +84,11 @@ fn used(s: &crate::session::Session) -> Vec<&'static str> {
         .filter_map(|ch| ch.plugin_state.as_deref());
     if slots.chain(channels).any(crate::container::has_audio_routes) {
         features.push(CONTAINER_AUDIO_ROUTING);
+    }
+    if p.channels.iter().filter(|ch| crate::container::is_container_channel(ch))
+        .filter_map(|ch| ch.plugin_state.as_deref()).any(crate::container::has_note_inputs)
+    {
+        features.push(CONTAINER_NOTE_INPUTS);
     }
     if crate::remote::project_links(s).next().is_some() {
         features.push(PROJECT_MIDI);

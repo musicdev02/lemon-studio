@@ -706,6 +706,8 @@ pub enum Command {
     RemoveMember { container: u32, member: u32 },
     /// Explicit stereo routes of a container; null restores the serial chain.
     SetContainerAudioRoutes { container: u32, routes: Option<Vec<ContainerAudioRouteIn>> },
+    /// Instruments receiving this channel's notes. Null restores the default fan-out.
+    SetContainerNoteInputs { container: u32, members: Option<Vec<u32>> },
     /// Plugin `plugin` (its identity, else its name; an instrument with `instrument`, in a channel's container only)
     /// at the end of the container, from its defaults: an effect wet only, an instrument at the container's instrument
     /// levels. The result names its member id.
@@ -1658,6 +1660,7 @@ impl Command {
             Command::MoveMember { .. } => crate::container::MOVE,
             Command::RemoveMember { .. } => crate::container::REMOVE,
             Command::SetContainerAudioRoutes { .. } => "Container audio routing",
+            Command::SetContainerNoteInputs { .. } => "Container note inputs",
             Command::AddMember { instrument: false, .. } => crate::container::ADD,
             Command::AddMember { instrument: true, .. } => crate::container::ADD_INSTRUMENT,
             Command::ReplaceMember { .. } => crate::container::REPLACE,
@@ -1837,6 +1840,7 @@ impl Command {
             | Command::MoveMember { container, .. }
             | Command::RemoveMember { container, .. }
             | Command::SetContainerAudioRoutes { container, .. }
+            | Command::SetContainerNoteInputs { container, .. }
             | Command::AddMember { container, .. }
             | Command::ReplaceMember { container, .. } => match crate::edit::container::id_place(s, *container).ok_or_else(|| format!("no container {container}"))? {
                 (row, crate::container::CHANNEL) => Taken::Channel(Box::new(p.channels[usize::from(row)].clone())),
@@ -3608,6 +3612,15 @@ impl Command {
                 let (t, k) = crate::edit::container::id_place(s, container).ok_or_else(|| format!("no container {container}"))?;
                 let routes = routes.map(|routes| routes.into_iter().map(crate::container::AudioRoute::from).collect::<Vec<_>>());
                 crate::edit::container::set_audio_routes(s, t, k, routes.as_deref())?;
+                s.touched.repaint = true;
+                none
+            }
+            Command::SetContainerNoteInputs { container, members } => {
+                let (row, place) = crate::edit::container::id_place(s, container).ok_or_else(|| format!("no container {container}"))?;
+                if place != crate::container::CHANNEL {
+                    return Err("A channel container can receive notes from its channel".into());
+                }
+                crate::edit::container::set_note_inputs(s, row, members)?;
                 s.touched.repaint = true;
                 none
             }

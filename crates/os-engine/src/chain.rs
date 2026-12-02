@@ -206,6 +206,7 @@ pub struct Chain {
     pub members: Vec<Member>,
     dry: [Vec<f32>; 2],
     graph: Option<graph::Graph>,
+    note_inputs: Option<Vec<u32>>,
     sounding: bool,
 }
 
@@ -235,6 +236,12 @@ impl Chain {
         Ok(())
     }
 
+    /// Select the stable member IDs that receive new notes. A missing list uses the serial stack's
+    /// default of triggering every instrument. Note releases still reach previously triggered voices.
+    pub fn set_note_inputs(&mut self, members: Option<&[u32]>) {
+        self.note_inputs = members.map(<[u32]>::to_vec);
+    }
+
     /// Member `i`'s levels (a change in the container's list).
     pub fn set_levels(&mut self, i: usize, wet: f32, dry: f32) {
         if let Some(m) = self.members.get_mut(i) {
@@ -257,8 +264,11 @@ impl Chain {
     }
 
     /// The instrument members' plugins that are not busy elsewhere, for the channel's notes and settings.
-    fn instruments(&self, mut f: impl FnMut(&mut dyn Instrument)) {
+    fn instruments(&self, selection: Option<&[u32]>, mut f: impl FnMut(&mut dyn Instrument)) {
         for m in &self.members {
+            if selection.is_some_and(|ids| !ids.contains(&m.id)) {
+                continue;
+            }
             if let Node::Inst(inst) = &m.node {
                 if let Ok(mut i) = inst.try_lock() {
                     f(&mut *i);
@@ -392,65 +402,65 @@ impl HostedEffect for Chain {
 /// silence; the instrument members' sound goes through the effects after them.
 impl Instrument for Chain {
     fn note_on(&mut self, offset: u32, key: u8, velocity: f32) {
-        self.instruments(|i| i.note_on(offset, key, velocity));
+        self.instruments(self.note_inputs.as_deref(), |i| i.note_on(offset, key, velocity));
     }
 
     fn note_off(&mut self, offset: u32, key: u8) {
-        self.instruments(|i| i.note_off(offset, key));
+        self.instruments(None, |i| i.note_off(offset, key));
     }
 
     fn note_release(&mut self, offset: u32, key: u8, velocity: u8) {
-        self.instruments(|i| i.note_release(offset, key, velocity));
+        self.instruments(None, |i| i.note_release(offset, key, velocity));
     }
     fn scheduled_note_off(&mut self, offset: u32, key: u8, velocity: Option<u8>, id: u32) {
-        self.instruments(|i| i.scheduled_note_off(offset, key, velocity, id));
+        self.instruments(None, |i| i.scheduled_note_off(offset, key, velocity, id));
     }
 
     fn note_on_from(&mut self, offset: u32, key: u8, velocity: f32, start: f32) {
-        self.instruments(|i| i.note_on_from(offset, key, velocity, start));
+        self.instruments(self.note_inputs.as_deref(), |i| i.note_on_from(offset, key, velocity, start));
     }
 
     fn note_start(&mut self, offset: u32, key: u8, velocity: f32, start: f32, levels: NoteLevels) {
-        self.instruments(|i| i.note_start(offset, key, velocity, start, levels));
+        self.instruments(self.note_inputs.as_deref(), |i| i.note_start(offset, key, velocity, start, levels));
     }
     fn scheduled_note_start(&mut self, offset: u32, key: u8, velocity: f32, start: f32, levels: NoteLevels, id: u32) {
-        self.instruments(|i| i.scheduled_note_start(offset, key, velocity, start, levels, id));
+        self.instruments(self.note_inputs.as_deref(), |i| i.scheduled_note_start(offset, key, velocity, start, levels, id));
     }
 
     fn choke(&mut self, offset: u32, key: u8) {
-        self.instruments(|i| i.choke(offset, key));
+        self.instruments(None, |i| i.choke(offset, key));
     }
 
     fn tune(&mut self, offset: u32, key: u8, semitones: f32) {
-        self.instruments(|i| i.tune(offset, key, semitones));
+        self.instruments(None, |i| i.tune(offset, key, semitones));
     }
 
     fn tunes_scheduled(&self) -> bool {
         let mut all = None;
-        self.instruments(|i| all = Some(all.unwrap_or(true) && i.tunes_scheduled()));
+        self.instruments(self.note_inputs.as_deref(), |i| all = Some(all.unwrap_or(true) && i.tunes_scheduled()));
         all.unwrap_or(false)
     }
 
     fn tune_scheduled(&mut self, offset: u32, key: u8, semitones: f32, id: u32) {
-        self.instruments(|i| i.tune_scheduled(offset, key, semitones, id));
+        self.instruments(None, |i| i.tune_scheduled(offset, key, semitones, id));
     }
 
     fn set_bend_range(&mut self, semitones: u32) {
-        self.instruments(|i| i.set_bend_range(semitones));
+        self.instruments(None, |i| i.set_bend_range(semitones));
     }
 
     /// Only when every instrument inside plays a note's tuning: otherwise the engine moves the keys by whole semitones,
     /// which every instrument plays right.
     fn takes_tuning(&self) -> bool {
         let mut all = None;
-        self.instruments(|i| all = Some(all.unwrap_or(true) && i.takes_tuning()));
+        self.instruments(self.note_inputs.as_deref(), |i| all = Some(all.unwrap_or(true) && i.takes_tuning()));
         all.unwrap_or(false)
     }
 
     /// Only when every instrument inside bends: otherwise the keys move.
     fn tunes_by_bend(&self) -> bool {
         let mut all = None;
-        self.instruments(|i| all = Some(all.unwrap_or(true) && i.tunes_by_bend()));
+        self.instruments(self.note_inputs.as_deref(), |i| all = Some(all.unwrap_or(true) && i.tunes_by_bend()));
         all.unwrap_or(false)
     }
 
@@ -464,13 +474,13 @@ impl Instrument for Chain {
     /// While an instrument inside rings, or the chain's last block was not silent (an effect's tail).
     fn active(&self) -> bool {
         let mut any = self.sounding;
-        self.instruments(|i| any |= i.active());
+        self.instruments(None, |i| any |= i.active());
         any
     }
 
     fn voices(&self) -> usize {
         let mut n = 0;
-        self.instruments(|i| n += i.voices());
+        self.instruments(None, |i| n += i.voices());
         n
     }
 
@@ -496,14 +506,14 @@ impl Instrument for Chain {
     /// when centred.
     fn channel_levels(&mut self, levels: ChannelLevels) -> bool {
         let inner = ChannelLevels { volume: os_dsp::level::unity_at_centre(1.0), pan: 0.0, ..levels };
-        self.instruments(|i| {
+        self.instruments(None, |i| {
             i.channel_levels(inner);
         });
         false
     }
 
     fn channel_voicing(&mut self, voicing: &ChannelVoicing) {
-        self.instruments(|i| i.channel_voicing(voicing));
+        self.instruments(None, |i| i.channel_voicing(voicing));
     }
 
     fn transport(&mut self, info: &TransportInfo) {
@@ -511,7 +521,9 @@ impl Instrument for Chain {
     }
 
     fn midi(&mut self, offset: u32, bytes: [u8; 3]) {
-        self.instruments(|i| i.midi(offset, bytes));
+        let note_on = (bytes[0] & 0xF0) == 0x90 && bytes[2] != 0;
+        let selection = if note_on { self.note_inputs.as_deref() } else { None };
+        self.instruments(selection, |i| i.midi(offset, bytes));
     }
 
     fn reported_delay(&self) -> u32 {
@@ -773,6 +785,36 @@ mod tests {
         fn reported_delay(&self) -> u32 {
             self.late
         }
+    }
+
+    #[test]
+    fn note_inputs_change_while_a_voice_is_held() {
+        let (a, b) = (Tone::shared(1.0, 0, true), Tone::shared(0.25, 0, false));
+        let mut c = Chain::new(vec![
+            Member::instrument(1, a.clone(), 1.0, 1.0),
+            Member::instrument(4, b.clone(), 1.0, 1.0),
+        ]);
+        c.set_note_inputs(Some(&[1]));
+        assert!(c.takes_tuning());
+        c.scheduled_note_start(0, 60, 0.5, 0.0, NoteLevels::default(), 12);
+        assert_eq!(a.lock().unwrap().held, [(60, 0.5)]);
+        assert!(b.lock().unwrap().held.is_empty());
+        c.set_note_inputs(Some(&[4]));
+        c.scheduled_note_off(0, 60, Some(31), 12);
+        assert!(a.lock().unwrap().held.is_empty());
+        assert!(!c.takes_tuning());
+        c.note_on(0, 62, 0.75);
+        let (mut l, mut r) = ([0.0; 8], [0.0; 8]);
+        Instrument::process(&mut c, 48_000, &mut l, &mut r);
+        assert_eq!(l, [0.1875; 8]);
+        assert_eq!(l, r);
+        c.set_note_inputs(Some(&[]));
+        c.note_off(0, 62);
+        c.note_on(0, 65, 0.75);
+        assert_eq!(c.voices(), 0);
+        c.set_note_inputs(None);
+        c.note_on(0, 65, 0.75);
+        assert_eq!(c.voices(), 2);
     }
 
     /// A channel's container: the channel's notes reach every instrument inside, whose sound goes through the effects
