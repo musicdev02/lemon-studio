@@ -219,11 +219,8 @@ fn rebase_package_media(
         let previous = channel.sample_path.clone();
         let mut non_unicode = false;
         crate::project_files::visit_media(channel, |stored, _| {
-            let name = stored.strip_prefix("./").or_else(|| stored.strip_prefix(".\\"))?;
-            if name.is_empty() || name.contains(['/', '\\']) || name == "." || name == ".." {
-                return None;
-            }
-            let sibling = source.join(name);
+            let relative = os_engine::sample::project_relative_path(stored)?;
+            let sibling = source.join(relative);
             let actual = if sibling.is_file() {
                 sibling
             } else {
@@ -649,6 +646,64 @@ mod tests {
         assert_eq!(contents(&backup), b"original recording");
         assert_eq!(std::fs::read(&first).unwrap(), bytes);
         assert_eq!(std::fs::read(&duplicate).unwrap(), b"unrelated audio");
+        os_engine::sample::set_thread_search_folders(Vec::new());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn open_save_as_and_backup_keep_nested_project_audio_with_same_name() {
+        let root = std::env::temp_dir().join(format!("lemon-nested-media-{}", std::process::id()));
+        let source = root.join("source");
+        let destination = root.join("destination");
+        let backups = source.join("Backup");
+        for folder in [source.join("Audio"), destination.join("Audio"), backups.clone()] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let original = source.join("Audio").join("Take.wav");
+        let sibling = source.join("Take.wav");
+        let other_take = destination.join("Audio").join("Take.wav");
+        for (path, signal) in [(&original, 0.25), (&sibling, -0.25), (&other_take, -0.5)] {
+            os_engine::wav::write_f32_stereo(&mut std::fs::File::create(path).unwrap(), 44100, &[signal; 512]).unwrap();
+        }
+        let first = source.join("Take.lemon");
+        let backup = backups.join("Take.lemon");
+        let moved = destination.join("Take.lemon");
+        let fresh = || {
+            let st = crate::settings_file::SettingsStore::memory();
+            Session::new(crate::projects::default_project(&st), crate::transport::Transport::new(None), st)
+        };
+        let mut ses = fresh();
+        let reference = ".\\Audio\\Take.wav";
+        ses.project.get_mut().channels[0].sample_path = Some(reference.into());
+        assert!(save(&mut ses, &first).0.is_ok());
+        let first_bytes = std::fs::read(&first).unwrap();
+
+        let assert_audio = |ses: &Session| {
+            let path = ses.project.channels[0].sample_path.as_deref().unwrap();
+            let resolved = crate::plugins::resolve_sample(&ses.settings, path);
+            let decoded = os_engine::sample::load_shared(Path::new(&resolved)).unwrap();
+            assert_eq!(decoded.left[0], 0.25, "{path} resolved to {resolved}");
+        };
+        open_headless(&mut ses, &first).unwrap();
+        assert_audio(&ses);
+        copy(&mut ses, &backup).unwrap();
+        assert_eq!(ses.project.channels[0].sample_path.as_deref(), Some(reference));
+        assert!(save(&mut ses, &moved).0.is_ok());
+        assert_eq!(ses.project.channels[0].sample_path.as_deref(), original.to_str());
+        for file in [&moved, &backup] {
+            let mut reopened = fresh();
+            open_headless(&mut reopened, file).unwrap();
+            assert_audio(&reopened);
+        }
+        assert_eq!(std::fs::read(&first).unwrap(), first_bytes);
+
+        std::fs::remove_file(&original).unwrap();
+        open_headless(&mut ses, &first).unwrap();
+        let stored = ses.project.channels[0].sample_path.as_deref().unwrap();
+        let resolved = crate::plugins::resolve_sample(&ses.settings, stored);
+        assert_eq!(Path::new(&resolved), original);
+        assert!(os_engine::sample::load_shared(Path::new(&resolved)).is_err());
+
         os_engine::sample::set_thread_search_folders(Vec::new());
         std::fs::remove_dir_all(root).unwrap();
     }
