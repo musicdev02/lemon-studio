@@ -168,6 +168,9 @@ limits. Disabled controls show their availability in the hint panel. [Project ro
   each track and the fixed master. Open an effect or its menu directly from its strip. The choice is saved in settings.
 - Projects support up to 500 mixer inserts. Send levels and automation targets retain their destinations on save,
   reopen and track moves, including destinations above track 255.
+- The **C** header opens the Current utility track, whose effects and EQ process the selected track's live output.
+  Selection changes redirect the utility track. Its effects are saved in the project and offline renders use the
+  arrangement's regular mixer graph.
 - Several tracks selected (Ctrl+click, or Ctrl+Shift+drag across strips, which adds to the selection) move their
   faders together, each by the same number of dB; Shift+wheel over a strip moves its track
 - Polarity and stereo swap, main volume and main pitch
@@ -230,8 +233,8 @@ limits. Disabled controls show their availability in the hint panel. [Project ro
   instrument starts at wet and dry 100 %, so a second one layers over the first, and an effect after them works on
   both. Members are automated, linked, typed in and undone as a slot container's are, named by the channel, listed in
   the browser's Generators after their channel, and saved in Lemon projects. Wrapping moves the instrument's clips
-  and links onto its member; those on the channel's own knobs stay the channel's. Not yet: the graph editor's several
-  outputs and note processors
+  and links onto its member. **Note inputs** chooses which instrument members receive new channel notes. A held note
+  can still be released after its input is disconnected in the panel.
 
 ## ✅ Plugin hosting
 
@@ -450,7 +453,7 @@ and Touch controller. Kept with the program's settings, not the project. Which w
   with the knob's value there (one undo step). Mixer and toolbar knobs have a shorter menu without them
 - Edit clip destinations in the clip's panel. Start with a control's menu or create a free clip from ADD and assign
   one or more targets. Internal controller links to Peak and Formula outputs can be edited and persist in native saves.
-- **Control Surface** hosts up to eight named faders, knobs and latching switches with stable controller routes.
+- **Control Surface** hosts up to eight named faders, knobs and latching or momentary switches with stable controller routes.
   Add, reorder or remove controls from the editor. Undo restores control state and removed links.
 - Single-control **MIDI Learn** pins a device input to a control in the project. **Override global mapping** stores
   a focus-following mapping in application settings. Matching project links take precedence.
@@ -499,6 +502,8 @@ and Touch controller. Kept with the program's settings, not the project. Which w
   saving over a file keeps a copy of the old one there
 - Backup histories are scoped to each named project's path. Revert offers the next readable backup for confirmation
   when the newest copy is damaged. Media paths resolve from the original project's location during recovery.
+- After an interrupted session, startup can recover an autosave from that session. Recovery opens it as an unsaved
+  project with its captured state. Other running instances keep their own autosaves.
 - FILE ▸ Revert to last backup opens the project's newest backup (asking about unsaved changes first, as Open
   does); Save as template... keeps a copy in the user folder's `Templates`, and New from template ▸ starts an
   untitled project from one (or Empty); Save to new project folder... saves into a folder named after the project,
