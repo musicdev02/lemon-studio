@@ -53,9 +53,10 @@ const CLIP_CHANNEL: u8 = 1;
 /// (`unknown_features`).
 const CONTROL_SURFACE: &str = "Control Surface";
 const CONTROL_SURFACE_LAYOUT: &str = "Control Surface layout";
+const CONTROL_SURFACE_TYPES: &str = "Control Surface control types";
 const CONTAINER_AUDIO_ROUTING: &str = "Container audio routing";
 const PROJECT_MIDI: &str = "Project MIDI links";
-pub const FEATURES: &[&str] = &[CONTROL_SURFACE, CONTROL_SURFACE_LAYOUT, CONTAINER_AUDIO_ROUTING, PROJECT_MIDI];
+pub const FEATURES: &[&str] = &[CONTROL_SURFACE, CONTROL_SURFACE_LAYOUT, CONTROL_SURFACE_TYPES, CONTAINER_AUDIO_ROUTING, PROJECT_MIDI];
 
 /// The features of [`FEATURES`] that `s` uses.
 fn used(s: &crate::session::Session) -> Vec<&'static str> {
@@ -68,6 +69,9 @@ fn used(s: &crate::session::Session) -> Vec<&'static str> {
     }
     if surfaces().any(|s| has_dynamic_layout(&s.state)) {
         features.push(CONTROL_SURFACE_LAYOUT);
+    }
+    if surfaces().any(|s| control_surface::has_typed_controls(&s.state)) {
+        features.push(CONTROL_SURFACE_TYPES);
     }
     let p = &s.project;
     let slots = p.mixer.iter().flat_map(|track| track.slots.iter().flatten())

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
-use os_engine::effects::control_surface;
+use os_engine::effects::control_surface::{self, ControlKind};
 use os_ui::kit::{self, inst};
 use os_ui::{Font, Rect};
 
@@ -71,16 +71,28 @@ pub fn paint(ui: &mut Ui, s: &State) {
         let y = y_of(row, ui.c.line_height(label));
         ui.c.text_clip(label, row.x + 7.0, y, 108.0, t.text, &control.name);
         let act = Action::ControlSurface(Act::Level(owner, output));
-        let hint = format!("{}: drag to adjust. Right-click for value and layout options.", control.name);
-        let hover = ui.hit(track.outset(6.0), act.clone(), hint);
-        let state = kit::State::new(hover, ui.down(track.outset(6.0), &act), false);
-        inst::hslider(ui.c, t, track.x - 6.0, track.right() + 6.0, track.cy(), f32::from(control.level) / 10_000.0, state);
+        let (hit, gesture) = match control.kind {
+            ControlKind::Fader => (track.outset(6.0), "Drag to adjust"),
+            ControlKind::Knob => (Rect::new(track.cx() - 18.0, track.cy() - 16.0, 36.0, 32.0), "Drag up or down to adjust"),
+            ControlKind::Switch => (Rect::new(track.cx() - 22.0, track.cy() - 14.0, 44.0, 28.0), "Click to toggle"),
+        };
+        let hint = format!("{}. {gesture}. Right-click for control options.", control.name);
+        let hover = ui.hit(hit, act.clone(), hint);
+        let state = kit::State::new(hover, ui.down(hit, &act), false);
+        let level = f32::from(control.level) / 10_000.0;
+        match control.kind {
+            ControlKind::Fader => {
+                inst::hslider(ui.c, t, track.x - 6.0, track.right() + 6.0, track.cy(), level, state);
+            }
+            ControlKind::Knob => inst::dial(ui.c, t, track.cx(), track.cy(), 13.0, 2.0, level, false, t.glyph, state),
+            ControlKind::Switch => kit::lemon::toggle(ui.c, track.cx(), track.cy(), control.level != 0, state),
+        }
         let value = Rect::new(track.right() + 15.0, row.y + 3.0, row.right() - track.right() - 20.0, row.h - 6.0);
         let menu = Action::ControlSurface(Act::Menu(owner, output));
         let hover = ui.hit(value, menu.clone(), "Value and layout options");
         let state = kit::State::new(hover, ui.down(value, &menu), false);
         kit::button(ui.c, t, value, state);
-        let text = format!("{:.2}%", f32::from(control.level) / 100.0);
+        let text = control_surface_ui::level_text(control);
         let x = value.cx() - ui.c.text_width(label, &text) / 2.0;
         ui.c.text(label, x.round(), y, t.text, &text);
     }

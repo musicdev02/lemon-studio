@@ -562,7 +562,7 @@ pub enum Command {
         #[serde(default)]
         source: Option<crate::edit::automation::ControllerSource>,
     },
-    /// Edit a Control Surface output by its mixer-slot owner and zero-based output index.
+    /// Edit a Control Surface output by its mixer-slot owner and stable output ID. Kind is fader, knob, or switch.
     SetSurfaceControl {
         owner: u32,
         output: usize,
@@ -570,6 +570,8 @@ pub enum Command {
         name: Option<String>,
         #[serde(default)]
         level: Option<u16>,
+        #[serde(default)]
+        kind: Option<String>,
     },
     /// Change a surface's layout without renumbering its outputs. Removing a control also disconnects its routes.
     EditSurfaceLayout { owner: u32, edit: crate::edit::automation::SurfaceLayout },
@@ -3291,12 +3293,15 @@ impl Command {
                 s.touched.repaint = true;
                 none
             }
-            Command::SetSurfaceControl { owner, output, name, level } => {
-                use os_engine::effects::control_surface::{valid_name, Surface, MAX_NAME_BYTES};
+            Command::SetSurfaceControl { owner, output, name, level, kind } => {
+                use os_engine::effects::control_surface::{valid_name, ControlKind, Surface, MAX_NAME_BYTES};
 
                 let (track, slot) = crate::edit::automation::surface_slot(&s.project, owner).ok_or("the Control Surface slot is gone")?;
                 let effect = s.project.mixer[track].slots[slot].as_ref().unwrap();
                 let mut surface = Surface::from_state(&effect.state).ok_or("unsupported Control Surface state")?;
+                if let Some(kind) = kind {
+                    surface.set_kind(output, ControlKind::parse(&kind).ok_or("unknown Control Surface control type")?)?;
+                }
                 let control = surface.get_mut(output).ok_or("no such surface control")?;
                 if let Some(name) = name {
                     let name = name.trim();
@@ -3309,7 +3314,7 @@ impl Command {
                     if level > 10_000 {
                         return Err("Enter a control value from 0% to 100%".into());
                     }
-                    control.level = level;
+                    control.level = control.kind.adjust_level(level);
                 }
                 let state = surface.state();
                 if effect.state != state {

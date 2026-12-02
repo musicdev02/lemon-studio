@@ -5691,13 +5691,10 @@ pub fn live_edits(sent: &mut Project, new: &Project) -> Option<Vec<LiveEdit>> {
                 continue;
             }
             let (before, after) = (Surface::from_state(&a.state)?, Surface::from_state(&b.state)?);
-            if before.controls().len() != after.controls().len() {
+            if !before.same_layout(&after) {
                 return None;
             }
             for (before, after) in before.controls().iter().zip(after.controls()) {
-                if before.id != after.id || before.name != after.name {
-                    return None;
-                }
                 if before.level != after.level {
                     edits.push(LiveEdit::SurfaceLevel(t, k, b.id.0, usize::from(after.id), after.level));
                 }

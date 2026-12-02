@@ -181,6 +181,7 @@ pub enum MCmd {
     AddContainer(u8),
     AddControlSurface,
     EditSurfaceControl(u32, usize, crate::control_surface_ui::Field),
+    SetSurfaceKind(u32, usize, os_engine::effects::control_surface::ControlKind),
     EditSurfaceLayout(u32, crate::edit::automation::SurfaceLayout),
     SlotDelete(u8),
     SlotMove(u8, i8),
@@ -1912,6 +1913,7 @@ fn run_now(app: &mut App, c: MCmd) -> Option<String> {
             c.and_then(|c| apply(s, "Add effect", vec![c]))
         }
         MCmd::AddControlSurface => crate::control_surface_ui::add(s),
+        MCmd::SetSurfaceKind(owner, output, kind) => crate::control_surface_ui::set_kind(s, owner, output, kind),
         MCmd::EditSurfaceLayout(owner, edit) => crate::control_surface_ui::layout(s, owner, edit),
         MCmd::EditSurfaceControl(owner, output, field) => {
             crate::control_surface_ui::edit(s, owner, output, field, at);

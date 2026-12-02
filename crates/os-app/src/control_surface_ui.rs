@@ -2,13 +2,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
-use os_engine::effects::control_surface::{self, Surface};
+use os_engine::effects::control_surface::{self, Control, ControlKind, Surface};
 
 use crate::app::{App, Drag, State, Win};
 use crate::control::command::Command;
 use crate::edit::automation::{surface_slot, surface_output_links, SurfaceLayout};
 use crate::mixer::MCmd;
-use crate::playlist::{Cmd, EditTarget, PItem, Popup};
+use crate::playlist::{Cmd, EditTarget, Mark, PItem, Popup};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Field {
@@ -97,7 +97,11 @@ fn menu(s: &mut State, owner: u32, output: usize, (x, y): (f32, f32)) {
     s.raise(Win::ControlSurface);
     let edit = |field| Cmd::Mixer(MCmd::EditSurfaceControl(owner, output, field));
     let layout = |edit| Cmd::Mixer(MCmd::EditSurfaceLayout(owner, edit));
-    let output = surface.controls()[row].id;
+    let control = &surface.controls()[row];
+    let types = ControlKind::ALL.into_iter().map(|kind|
+        PItem::new(kind.label(), Cmd::Mixer(MCmd::SetSurfaceKind(owner, output, kind))).mark(Mark::Radio(kind == control.kind))
+    ).collect();
+    let output = control.id;
     let links = surface_output_links(&s.session.project, owner, output);
     let remove = match links {
         0 => "Remove control".into(),
@@ -111,6 +115,7 @@ fn menu(s: &mut State, owner: u32, output: usize, (x, y): (f32, f32)) {
     let items = vec![
         PItem::new("Set value...", edit(Field::Level)),
         PItem::new("Rename...", edit(Field::Name)).key("F2"),
+        PItem::sub("Control type", types),
         PItem::sep(),
         up,
         down,
@@ -123,6 +128,14 @@ pub fn context(s: &mut State, act: Act, at: (f32, f32)) {
     if let Act::Level(owner, output) | Act::Menu(owner, output) = act {
         menu(s, owner, output, at);
     }
+}
+
+pub fn set_kind(s: &mut State, owner: u32, output: usize, kind: ControlKind) -> Option<String> {
+    if !current(s, owner) {
+        return None;
+    }
+    let command = Command::SetSurfaceControl { owner, output, name: None, level: None, kind: Some(kind.key().into()) };
+    crate::control_ui::command(s, "Change surface control type", None, vec![command]).err()
 }
 
 pub fn layout(s: &mut State, owner: u32, edit: SurfaceLayout) -> Option<String> {
@@ -158,26 +171,48 @@ impl App {
             Act::Add(owner) => insert(&mut self.state, owner),
             Act::Level(owner, output) => {
                 self.finish_surface_drag();
-                if !current(&self.state, owner) {
-                    return;
-                }
+                let Some(surface) = read(&self.state, owner).filter(|_| current(&self.state, owner)) else { return };
+                let Some(control) = surface.get(output) else { return };
                 self.state.control_surface.focus = output;
                 self.state.raise(Win::ControlSurface);
-                self.drag = Some(Drag::SurfaceLevel(owner, output));
-                self.surface_drag(owner, output, self.mouse.0);
+                match control.kind {
+                    ControlKind::Fader => {
+                        self.drag = Some(Drag::SurfaceLevel(owner, output));
+                        self.surface_drag(self.mouse.0, self.mouse.1);
+                    }
+                    ControlKind::Knob => {
+                        self.drag = Some(Drag::SurfaceKnob { owner, output, y0: self.mouse.1, level: control.level });
+                    }
+                    ControlKind::Switch => {
+                        self.state.message = set_level(&mut self.state, owner, control, 10_000 - control.level, None).err();
+                    }
+                }
             }
         }
         self.invalidate();
     }
 
-    pub fn surface_drag(&mut self, owner: u32, output: usize, x: f32) {
-        let Some(row) = read(&self.state, owner).filter(|_| current(&self.state, owner)).and_then(|surface| surface.row(output)) else {
+    pub fn surface_drag(&mut self, x: f32, y: f32) {
+        let (owner, output, kind) = match self.drag {
+            Some(Drag::SurfaceLevel(owner, output)) => (owner, output, ControlKind::Fader),
+            Some(Drag::SurfaceKnob { owner, output, .. }) => (owner, output, ControlKind::Knob),
+            _ => return,
+        };
+        let Some(surface) = read(&self.state, owner).filter(|_| current(&self.state, owner)) else {
             self.finish_surface_drag();
             return;
         };
-        let track = crate::views::control_surface::slider(&self.state, row);
-        let level = (((x - track.x) / track.w).clamp(0.0, 1.0) * 10_000.0).round() as u16;
-        if let Err(message) = set_level(&mut self.state, owner, output, level, Some(crate::history::Run::Surface(owner, output))) {
+        let Some(row) = surface.row(output).filter(|&row| surface.controls()[row].kind == kind) else {
+            self.finish_surface_drag();
+            return;
+        };
+        let level = if let Some(Drag::SurfaceKnob { y0, level, .. }) = self.drag {
+            (f32::from(level) + (y0 - y) * 100.0).clamp(0.0, 10_000.0).round() as u16
+        } else {
+            let track = crate::views::control_surface::slider(&self.state, row);
+            (((x - track.x) / track.w).clamp(0.0, 1.0) * 10_000.0).round() as u16
+        };
+        if let Err(message) = set_level(&mut self.state, owner, &surface.controls()[row], level, Some(crate::history::Run::Surface(owner, output))) {
             self.finish_surface_drag();
             self.say(message);
         }
@@ -185,20 +220,19 @@ impl App {
     }
 
     pub fn finish_surface_drag(&mut self) {
-        if let Some(Drag::SurfaceLevel(owner, output)) = self.drag {
+        if let Some(Drag::SurfaceLevel(owner, output) | Drag::SurfaceKnob { owner, output, .. }) = self.drag {
             self.drag = None;
             self.state.session.history.end_run_of(crate::history::Run::Surface(owner, output));
         }
     }
 }
 
-fn set_level(s: &mut State, owner: u32, output: usize, level: u16, run: Option<crate::history::Run>) -> Result<(), String> {
-    let surface = read(s, owner).ok_or("the Control Surface slot is gone")?;
-    let control = surface.get(output).ok_or("no such surface control")?;
+fn set_level(s: &mut State, owner: u32, control: &Control, level: u16, run: Option<crate::history::Run>) -> Result<(), String> {
+    let level = control.kind.adjust_level(level);
     if level == control.level {
         return Ok(());
     }
-    let command = Command::SetSurfaceControl { owner, output, name: None, level: Some(level) };
+    let command = Command::SetSurfaceControl { owner, output: usize::from(control.id), name: None, level: Some(level), kind: None };
     crate::control_ui::command(s, command.name(), run, vec![command]).map(|_| ())
 }
 
@@ -230,9 +264,14 @@ pub fn key(s: &mut State, key: &crate::keys::Key, shift: bool) -> bool {
             edit(s, owner, output, field, (r.x, r.y));
         }
         Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight) => {
-            let step = if *key == Key::Named(NamedKey::ArrowLeft) { -100 } else { 100 };
-            let level = (i32::from(control.level) + step).clamp(0, 10_000) as u16;
-            s.message = set_level(s, owner, output, level, None).err();
+            let right = *key == Key::Named(NamedKey::ArrowRight);
+            let level = if control.kind == ControlKind::Switch {
+                if right { 10_000 } else { 0 }
+            } else {
+                let step = if right { 100 } else { -100 };
+                (i32::from(control.level) + step).clamp(0, 10_000) as u16
+            };
+            s.message = set_level(s, owner, control, level, None).err();
         }
         _ => return false,
     }
@@ -249,26 +288,39 @@ pub fn edit(s: &mut State, owner: u32, output: usize, field: Field, at: (f32, f3
     }
 }
 
+pub fn level_text(control: &Control) -> String {
+    if control.kind == ControlKind::Switch {
+        return String::from(if control.level == 0 { "Off" } else { "On" });
+    }
+    format!("{:.2}%", f32::from(control.level) / 100.0)
+}
+
 pub fn edit_text(s: &State, owner: u32, output: usize, field: Field) -> String {
     let Some(surface) = read(s, owner) else { return String::new() };
     let Some(control) = surface.get(output) else { return String::new() };
     match field {
         Field::Name => control.name.clone(),
-        Field::Level => format!("{:.2}%", f32::from(control.level) / 100.0),
+        Field::Level => level_text(control),
     }
 }
 
 pub fn accept(s: &mut State, owner: u32, output: usize, field: Field, text: &str) -> Result<(), String> {
-    let (name, level) = match field {
-        Field::Name => (Some(text.into()), None),
-        Field::Level => {
-            let value = text.trim().trim_end_matches('%').trim().parse::<f64>()
-                .ok().filter(|v| (0.0..=100.0).contains(v)).ok_or("Enter a control value from 0% to 100%")?;
-            (None, Some((value * 100.0).round() as u16))
-        }
+    if field == Field::Name {
+        let command = Command::SetSurfaceControl { owner, output, name: Some(text.into()), level: None, kind: None };
+        return crate::control_ui::command(s, command.name(), None, vec![command]).map(|_| ());
+    }
+    let text = text.trim();
+    let surface = read(s, owner).ok_or("the Control Surface slot is gone")?;
+    let control = surface.get(output).ok_or("no such surface control")?;
+    let level = if control.kind == ControlKind::Switch {
+        if text.eq_ignore_ascii_case("on") { 10_000 } else if text.eq_ignore_ascii_case("off") { 0 }
+        else { return Err("Enter On or Off".into()); }
+    } else {
+        let value = text.trim_end_matches('%').trim().parse::<f64>()
+            .ok().filter(|v| (0.0..=100.0).contains(v)).ok_or("Enter a control value from 0% to 100%")?;
+        (value * 100.0).round() as u16
     };
-    let command = Command::SetSurfaceControl { owner, output, name, level };
-    crate::control_ui::command(s, command.name(), None, vec![command]).map(|_| ())
+    set_level(s, owner, control, level, None)
 }
 
 #[cfg(test)]
@@ -484,6 +536,121 @@ mod tests {
         assert!(crate::edit::automation::controller_output(&reopened.state.session.project, source(1)).is_none());
         assert_eq!(crate::edit::automation::controller_output(&reopened.state.session.project, source(2)).as_deref(), Some("Control 3"));
         assert_eq!(crate::edit::automation::controller_output(&reopened.state.session.project, source(5)).as_deref(), Some("Control 6"));
+    }
+
+    #[test]
+    fn knob_and_switch_gestures_keep_output_ids_across_undo_and_reopen() {
+        let mut app = App::new(None);
+        app.state.session.project = crate::locked::Locked::new(test_project());
+        app.state.selected_mixer = 2;
+        app.act(Action::Mix(MHit::Options));
+        let add = app.state.playlist.popup.as_ref().unwrap().items.iter()
+            .position(|item| item.label == "Add Control Surface").unwrap();
+        app.act(Action::PlPopup(add));
+        let owner = app.state.control_surface.owner;
+
+        let link = |app: &mut App, label: &str| {
+            let choices = crate::automation_ui::controller_items(&app.state, TEMPO);
+            let command = choices[0].children.iter().find(|item| item.label.ends_with(label)).unwrap().cmd.clone();
+            crate::playlist::run(app, command);
+        };
+        let set_type = |app: &mut App, output, kind: ControlKind| {
+            app.act(Action::ControlSurface(Act::Menu(owner, output)));
+            let menu = app.state.playlist.popup.as_ref().unwrap().items.iter()
+                .position(|item| item.label == "Control type").unwrap();
+            app.act(Action::PlPopup(menu));
+            let popup = app.state.playlist.popup.as_ref().unwrap();
+            let item = popup.items[popup.sub.unwrap()].children.iter()
+                .position(|item| item.label == kind.label()).unwrap();
+            app.act(Action::PlPopupSub(item));
+        };
+        let engine = |app: &App| {
+            let mut engine = os_engine::Engine::new(
+                &app.state.session.project, &mut os_engine::SampleLibrary::new(None), 44100, os_engine::PlayMode::Song,
+            );
+            engine.set_looping(true);
+            engine.process(&mut [0.0; 512]);
+            engine
+        };
+        let bytes = |app: &App| app.state.session.project.mixer[2].slots[0].as_ref().unwrap().state.clone();
+        let saved_output = |app: &App| app.state.session.project.controller_links[0].output();
+
+        accept(&mut app.state, owner, 0, Field::Level, "25%").unwrap();
+        accept(&mut app.state, owner, 1, Field::Level, "60%").unwrap();
+        link(&mut app, "Lemon Control Surface / Control 1");
+        let old = bytes(&app);
+        assert_eq!(saved_output(&app), 0);
+        set_type(&mut app, 0, ControlKind::Knob);
+        let typed = bytes(&app);
+        assert!(control_surface::has_typed_controls(&typed));
+        assert_eq!(saved_output(&app), 0);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Change surface control type"));
+        assert_eq!(bytes(&app), old);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some("Change surface control type"));
+        assert_eq!(bytes(&app), typed);
+
+        let mut canvas = os_ui::Canvas::new(1920, 1080, 1.0).unwrap();
+        app.paint(&mut canvas, None);
+        let knob = crate::views::control_surface::slider(&app.state, 0);
+        let mut sent = app.state.session.project.clone();
+        let mut playing = engine(&app);
+        assert_eq!(playing.tempo(), 138.0);
+        let count = app.state.session.history.done();
+        app.mouse_move(knob.cx(), knob.cy());
+        app.mouse_down();
+        assert!(matches!(app.drag, Some(Drag::SurfaceKnob { owner: id, output: 0, .. }) if id == owner));
+        assert_eq!(bytes(&app), typed, "pressing a knob alone keeps its value");
+        for (dy, expected, bpm) in [(25.0, 5000, 266.0), (50.0, 7500, 394.0)] {
+            app.mouse_move(knob.cx(), knob.cy() - dy);
+            let edits = os_engine::live_edits(&mut sent, &app.state.session.project).unwrap();
+            assert_eq!(edits, [os_engine::LiveEdit::SurfaceLevel(2, 0, owner, 0, expected)]);
+            playing.apply_edit(edits[0]);
+            playing.process(&mut [0.0; 512]);
+            assert_eq!(playing.tempo(), bpm);
+        }
+        app.mouse_up();
+        assert_eq!(app.state.session.history.done(), count + 1);
+        app.undo_key(false);
+        assert_eq!(engine(&app).tempo(), 138.0);
+        crate::history_ui::redo(&mut app.state).unwrap();
+
+        link(&mut app, "Lemon Control Surface / Control 2");
+        assert_eq!(saved_output(&app), 1);
+        set_type(&mut app, 1, ControlKind::Switch);
+        assert_eq!(saved_output(&app), 1);
+        assert_eq!(edit_text(&app.state, owner, 1, Field::Level), "On");
+        assert_eq!(engine(&app).tempo(), 522.0);
+        app.paint(&mut canvas, None);
+        let switch = crate::views::control_surface::slider(&app.state, 1);
+        let mut playing = engine(&app);
+        let mut sent = app.state.session.project.clone();
+        app.mouse_move(switch.cx(), switch.cy());
+        app.mouse_down();
+        app.mouse_up();
+        assert_eq!(edit_text(&app.state, owner, 1, Field::Level), "Off");
+        let edits = os_engine::live_edits(&mut sent, &app.state.session.project).unwrap();
+        assert_eq!(edits, [os_engine::LiveEdit::SurfaceLevel(2, 0, owner, 1, 0)]);
+        playing.apply_edit(edits[0]);
+        playing.process(&mut [0.0; 512]);
+        assert_eq!(playing.tempo(), 10.0);
+        app.undo_key(false);
+        assert_eq!(engine(&app).tempo(), 522.0);
+        crate::history_ui::redo(&mut app.state).unwrap();
+        app.key(&Key::Named(NamedKey::ArrowRight), false, false);
+        assert_eq!(engine(&app).tempo(), 522.0);
+
+        let path = std::env::temp_dir().join(format!("lemon-control-surface-types-{}.lemon", std::process::id()));
+        app.save_to(path.clone());
+        let mut reopened = App::new(None);
+        let opened = crate::project_io::open_headless(&mut reopened.state.session, &path);
+        std::fs::remove_file(&path).unwrap();
+        opened.unwrap();
+        assert_eq!(bytes(&reopened), bytes(&app));
+        assert_eq!(saved_output(&reopened), 1);
+        let surface = read(&reopened.state, owner).unwrap();
+        assert_eq!((surface.get(0).unwrap().kind, surface.get(0).unwrap().level), (ControlKind::Knob, 7500));
+        assert_eq!((surface.get(1).unwrap().kind, surface.get(1).unwrap().level), (ControlKind::Switch, 10_000));
+        assert_eq!(engine(&reopened).tempo(), 522.0);
     }
 
 }
