@@ -23404,6 +23404,12 @@ mod tests {
         assert!(app.state.session.project.controller_links.is_empty());
         assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Internal controller link"));
         assert_eq!(app.state.session.project.controller_links[0].source_slot(), Some((1, 3)));
+        // Deleting the source removes its route. Undo restores the route with the effect.
+        app.state.selected_mixer = 1;
+        crate::mixer::run(&mut app, crate::mixer::MCmd::SlotDelete(3));
+        assert!(app.state.session.project.controller_links.is_empty());
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Remove effect"));
+        assert_eq!(app.state.session.project.controller_links[0].source_slot(), Some((1, 3)));
     }
 
     /// An automation clip's channel window (spec: audio/automation.md "Range", "The LFO"): a new clip's range is 0..1

@@ -80,3 +80,9 @@ pub fn set_controller_link(links: &mut Vec<ControllerLink>, target: u32, source:
         retain
     });
 }
+
+/// Remove routes that belonged to the effect being deleted or replaced. A loaded mixer track
+/// state replaces all of its effect sources. Routes driven from elsewhere are left in order.
+pub fn remove_controller_sources(p: &mut Project, track: u16, slot: Option<u8>) {
+    p.controller_links.retain(|link| !link.source_slot().is_some_and(|(t, s)| t == track && slot.is_none_or(|k| s == k)));
+}

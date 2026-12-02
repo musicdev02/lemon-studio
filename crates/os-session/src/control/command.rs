@@ -1077,6 +1077,8 @@ pub enum Taken {
     Channel(Box<os_model::Channel>),
     /// One mixer track, by its place.
     Track(Box<MixerTrack>),
+    /// A track whose effect hosts changed and the project controller links they may drive.
+    EffectTrack(Box<MixerTrack>, Vec<os_model::ControllerLink>),
     /// One pattern.
     Pattern(Box<Pattern>),
     /// The LFO of an automation clip, by its channel's id.
@@ -1276,6 +1278,7 @@ impl Taken {
             Taken::Settings(_)
                 | Taken::Channel(_)
                 | Taken::Track(_)
+                | Taken::EffectTrack(..)
                 | Taken::Pattern(_)
                 | Taken::Lfo(..)
                 | Taken::Arrangement(_)
@@ -1665,8 +1668,11 @@ impl Command {
             Command::SetTrack { track, name: None, color: None, volume: None, pan: None, stereo: None, enabled: Some(_), polarity: None, swap: None, effects_enabled: None, separator: None, dock: None, threaded: None, latency_in: None, latency_out: None, audio_in: None, audio_out: None, rec_source: None, monitor: None, armed: None } => {
                 Taken::Track(Box::new(p.mixer[track_place_muted(p, *track)?].clone()))
             }
-            Command::SetTrack { track, .. } | Command::ResetTrack { track } | Command::SetEq { track, .. } | Command::SetSlot { track, .. } | Command::AddEffect { track, .. } | Command::RemoveEffect { track, .. } => {
+            Command::SetTrack { track, .. } | Command::ResetTrack { track } | Command::SetEq { track, .. } | Command::SetSlot { track, .. } => {
                 Taken::Track(Box::new(p.mixer[track_place(p, *track)?].clone()))
+            }
+            Command::AddEffect { track, .. } | Command::RemoveEffect { track, .. } | Command::LoadTrackState { track, .. } => {
+                Taken::EffectTrack(Box::new(p.mixer[track_place(p, *track)?].clone()), p.controller_links.clone())
             }
             Command::SetSend { from, .. } => Taken::Track(Box::new(p.mixer[track_place(p, *from)?].clone())),
             Command::ShiftPatterns { .. } | Command::MovePattern { .. } | Command::ClonePattern { .. } | Command::SplitPattern { .. } | Command::SetPatternSignature { .. } | Command::SetPatternMarkers { .. } => {
@@ -1707,7 +1713,6 @@ impl Command {
             Command::SetControllerLink { .. } => Taken::ControllerLinks(p.controller_links.clone()),
             // A wrap moves plugins and what names them across the project.
             Command::WrapEffects { .. } | Command::WrapInstrument { .. } => Taken::Project(Box::new(Side::of(s))),
-            Command::LoadTrackState { track, .. } => Taken::Track(Box::new(p.mixer[track_place(p, *track)?].clone())),
             Command::SetClipLfo { channel, .. } => Taken::Lfo(*channel, Box::new(clip_lfo(p, *channel)?.clone())),
             Command::SetMidiOut { channel, .. } => Taken::Channel(Box::new(p.channels[channel_row(p, *channel)?].clone())),
             Command::SetMember { container, .. }
@@ -1735,6 +1740,7 @@ impl Command {
                 Taken::Settings(_) => Taken::Settings(Box::new(Settings::of(s))),
                 Taken::Channel(c) => Taken::Channel(Box::new(p.channels[channel_row(p, c.id.0)?].clone())),
                 Taken::Track(m) => Taken::Track(Box::new(p.mixer[track_place_muted(p, m.id.0)?].clone())),
+                Taken::EffectTrack(m, _) => Taken::EffectTrack(Box::new(p.mixer[track_place_muted(p, m.id.0)?].clone()), p.controller_links.clone()),
                 Taken::Pattern(q) => Taken::Pattern(Box::new(p.patterns[pattern_place(p, q.id.0)?].clone())),
                 Taken::Lfo(id, _) => Taken::Lfo(*id, Box::new(clip_lfo(p, *id)?.clone())),
                 Taken::Arrangement(a) => {
@@ -1825,6 +1831,7 @@ impl Command {
             | Taken::Lfo(..)
             | Taken::Channel(_)
             | Taken::Track(_)
+            | Taken::EffectTrack(..)
             | Taken::Param(..)
             | Taken::Plugin(..)
             | Taken::Mutes(_)
@@ -2562,6 +2569,7 @@ impl Command {
                     return Err(format!("couldn't read the mixer track state {}", path.display()));
                 }
                 crate::edit::mixer::open_state(s, n, &path, named);
+                crate::edit::automation::remove_controller_sources(s.project.get_mut(), n, None);
                 none
             }
             Command::ResetTrack { track } => {
@@ -2629,7 +2637,10 @@ impl Command {
                     None => m.slots.iter().position(Option::is_none).ok_or("the track has no empty slot")?,
                 };
                 let container = plugin == crate::container::CONTAINER;
-                let m = &mut s.project.get_mut().mixer[place];
+                let p = s.project.get_mut();
+                let number = p.mixer[place].index;
+                crate::edit::automation::remove_controller_sources(p, number, Some(k as u8));
+                let m = &mut p.mixer[place];
                 m.slots[k] = Some(crate::plugins::new_slot(&plugin));
                 // A container plays its members from the next tick (`sync_containers`): nothing to host.
                 if container {
@@ -2648,7 +2659,9 @@ impl Command {
                 if s.project.mixer[place].slots.get(usize::from(slot)).is_none_or(Option::is_none) {
                     return Err(format!("slot {slot} is empty"));
                 }
-                crate::edit::mixer::clear_slot(s, s.project.mixer[place].index, slot);
+                let track = s.project.mixer[place].index;
+                crate::edit::mixer::clear_slot(s, track, slot);
+                crate::edit::automation::remove_controller_sources(s.project.get_mut(), track, Some(slot));
                 none
             }
             Command::MoveEffect { track, slot, to } => {
@@ -3467,6 +3480,10 @@ fn put(s: &mut crate::session::Session, t: Taken) {
             if let Some(a) = channel_row(&s.project, id).ok().map(|row| s.project.channels[row].index).and_then(|ch| s.project.get_mut().automation_mut(ch)) {
                 a.lfo = *l;
             }
+        }
+        Taken::EffectTrack(track, links) => {
+            put(s, Taken::Track(track));
+            put(s, Taken::ControllerLinks(links));
         }
         Taken::Arrangement(a) => {
             if let Some(cur) = s.project.get_mut().arrangements.iter_mut().find(|x| x.id.0 == a.id.0) {

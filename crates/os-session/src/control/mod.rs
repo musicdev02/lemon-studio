@@ -523,14 +523,13 @@ fn region_key(c: &Command) -> Option<(u8, u32, u32)> {
         Taken::Mutes(_) => (7, 0, 0),
         Taken::Points(ch, _) => (14, *ch, 0),
         Taken::AutomationTargets(ch, _) => (16, *ch, 0),
-        Taken::ControllerLinks(_) => (17, 0, 0),
         Taken::Locks(_) => (11, 0, 0),
         Taken::Zips(_) => (12, 0, 0),
         Taken::Start(t, _) => (15, *t, 0),
         Taken::Groups(_) => (13, 0, 0),
         Taken::TracksOn(_) => (9, 0, 0),
         Taken::Row(id, _) => (8, *id, 0),
-        Taken::Project(_) | Taken::Links(_) | Taken::Gone(_) | Taken::Back(_) | Taken::Removed(_) | Taken::Deleted(..) | Taken::WithOn(..) | Taken::Swap(..) => return None,
+        Taken::Project(_) | Taken::Links(_) | Taken::ControllerLinks(_) | Taken::EffectTrack(..) | Taken::Gone(_) | Taken::Back(_) | Taken::Removed(_) | Taken::Deleted(..) | Taken::WithOn(..) | Taken::Swap(..) => return None,
     })
 }
 
