@@ -55,28 +55,29 @@ pub fn capture(p: &mut dyn os_host::Plugin, notes: &[Note], ppq: u16, tempo: f64
     let per_tick = f64::from(rate) * 60.0 / (tempo.max(1.0) * f64::from(ppq_));
     // The input as the engine sends it: ons and offs by tick.
     let mut events: Vec<(u32, bool, &Note)> = Vec::with_capacity(notes.len() * 2);
-    for n in notes.iter().filter(|n| !n.muted() && !n.slide()) {
-        events.push((n.position, true, n));
-        events.push((n.position + if n.length > 0 { n.length } else { step }, false, n));
+    for (i, n) in notes.iter().enumerate().filter(|(_, n)| !n.muted() && !n.slide()) {
+        events.push((n.position, true, n, i as u32));
+        events.push((n.position + if n.length > 0 { n.length } else { step }, false, n, i as u32));
     }
     // Offs before ons on one tick.
-    events.sort_by_key(|&(t, on, _)| (t, on));
+    events.sort_by_key(|&(t, on, _, _)| (t, on));
     os_engine::Instrument::reset(p);
     p.capture_notes(true);
     let (mut l, mut r) = (vec![0.0f32; PASS_BLOCK], vec![0.0f32; PASS_BLOCK]);
-    let mut open: Vec<(u32, u8, u8, u8)> = Vec::new();
+    let mut open: Vec<(u32, os_host::NoteOut, u8)> = Vec::new();
     let mut out = Vec::new();
     let mut ev = 0;
     let mut frame = 0u64;
     let beats_per_bar = f64::from(sig.0.max(1)) * 4.0 / f64::from(sig.1.max(1));
     for tick in 0..stop {
         while ev < events.len() && events[ev].0 == tick {
-            let (_, on, n) = events[ev];
+            let (_, on, n, id) = events[ev];
             let key = n.key.min(127) as u8;
             if on {
-                p.note_start(0, key, f32::from(n.velocity) / 128.0, 0.0, os_engine::NoteLevels::of_bytes(n.pan, n.mod_x, n.mod_y));
+                let levels = os_engine::NoteLevels::of_bytes(n.pan, n.mod_x, n.mod_y);
+                p.scheduled_note_start(0, key, f32::from(n.velocity) / 128.0, 0.0, levels, id);
             } else {
-                p.note_off(0, key);
+                p.scheduled_note_off(0, key, Some(n.release), id);
             }
             ev += 1;
         }
@@ -103,19 +104,19 @@ pub fn capture(p: &mut dyn os_host::Plugin, notes: &[Note], ppq: u16, tempo: f64
                 if o.on && o.velocity > 0.0 {
                     if at < end {
                         let vel = (o.velocity * 128.0).round().clamp(1.0, 128.0) as u8;
-                        open.push((at, o.key, o.channel, vel));
+                        open.push((at, o, vel));
                     }
-                } else if let Some(i) = open.iter().position(|x| x.1 == o.key && x.2 == o.channel) {
-                    let (start, key, _, vel) = open.remove(i);
-                    out.push(Note { position: start, length: (at - start).max(1), key: u16::from(key), velocity: vel, ..Note::step(channel, start) });
+                } else if let Some(i) = open.iter().position(|x| o.releases(&x.1)) {
+                    let (start, note, vel) = open.remove(i);
+                    out.push(Note { position: start, length: (at - start).max(1), key: u16::from(note.key), velocity: vel, ..Note::step(channel, start) });
                 }
             }
             done += k as u64;
         }
         frame += done;
     }
-    for (start, key, _, vel) in open {
-        out.push(Note { position: start, length: (stop - start).max(1), key: u16::from(key), velocity: vel, ..Note::step(channel, start) });
+    for (start, note, vel) in open {
+        out.push(Note { position: start, length: (stop - start).max(1), key: u16::from(note.key), velocity: vel, ..Note::step(channel, start) });
     }
     p.capture_notes(false);
     os_engine::Instrument::reset(p);
@@ -485,7 +486,7 @@ mod tests {
     impl Fifths {
         fn put(&mut self, key: u8, velocity: f32, on: bool) {
             if self.capture {
-                self.out.push(os_host::NoteOut { offset: 0, key: key + 7, channel: 0, velocity, on });
+                self.out.push(os_host::NoteOut { key: key + 7, velocity, on, ..os_host::NoteOut::default() });
             }
         }
     }
@@ -631,6 +632,17 @@ mod tests {
                 assert!(burnt.iter().all(|note| note.velocity == 28), "{format:?}: {burnt:?}");
                 crate::history_ui::undo(&mut app.state);
                 assert_eq!(keys(&notes_of(&app, cur, row)), [(0, 48, 60), (48, 0, 62)]);
+
+                crate::edit::patterns::pat_mut(&mut app.state.session, cur).notes = vec![
+                    Note { channel: ch, velocity: 32, ..note(0, 48, 60) },
+                    Note { channel: ch, velocity: 96, ..note(12, 12, 60) },
+                ];
+                assert!(app.burn_midi(row, false).unwrap().starts_with("2 notes"));
+                let overlap = notes_of(&app, cur, row);
+                assert_eq!(keys(&overlap), [(0, 48, 67), (12, 12, 67)], "{format:?} retained both same-key gates");
+                assert_eq!(overlap.iter().map(|note| note.velocity).collect::<Vec<_>>(), [96, 32]);
+                crate::history_ui::undo(&mut app.state);
+                assert_eq!(keys(&notes_of(&app, cur, row)), [(0, 48, 60), (12, 12, 60)]);
             }
         }
     }

@@ -1335,7 +1335,8 @@ impl Plugin {
         unsafe { self.processor.process(&mut data) };
         if self.capture {
             let room = MAX_NOTES_OUT.saturating_sub(self.notes_out.len());
-            self.notes_out.extend(notes_of(&self.events_out.get().take()).take(room));
+            let notes = &mut self.notes_out;
+            self.events_out.get().drain(|events| notes.extend(notes_of(events).take(room)));
         }
         if self.outs.first() == Some(&1) {
             right.copy_from_slice(left);
@@ -1443,18 +1444,26 @@ fn notes_of(events: &[Event]) -> impl Iterator<Item = os_host::NoteOut> + '_ {
     events.iter().filter_map(|e| {
         let offset = e.sample_offset.max(0) as u32;
         // SAFETY: the union member read is the one the event's type names.
-        let (on, key, channel, velocity) = match e.type_ {
+        let (on, key, channel, velocity, voice) = match e.type_ {
             NOTE_ON_EVENT => {
                 let n = unsafe { e.event.note_on };
-                (n.velocity > 0.0, n.pitch, n.channel, n.velocity)
+                (n.velocity > 0.0, n.pitch, n.channel, n.velocity, n.note_id)
             }
             NOTE_OFF_EVENT => {
                 let n = unsafe { e.event.note_off };
-                (false, n.pitch, n.channel, n.velocity)
+                (false, n.pitch, n.channel, n.velocity, n.note_id)
             }
             _ => return None,
         };
-        Some(os_host::NoteOut { offset, key: key.clamp(0, 127) as u8, channel: channel.clamp(0, 15) as u8, velocity, on })
+        Some(os_host::NoteOut {
+            offset,
+            key: key.clamp(0, 127) as u8,
+            channel: channel.clamp(0, 15) as u8,
+            velocity,
+            on,
+            port: e.bus_index.max(0) as u32,
+            voice: (voice != -1).then_some(voice),
+        })
     })
 }
 
@@ -1466,6 +1475,10 @@ impl os_host::Plugin for Plugin {
     fn capture_notes(&mut self, on: bool) {
         self.capture = on;
         self.notes_out.clear();
+        if on {
+            self.events_out.get().reserve(MAX_NOTES_OUT);
+            self.notes_out.reserve(MAX_NOTES_OUT);
+        }
         self.events_out.get().clear();
     }
 
@@ -1737,9 +1750,6 @@ impl os_engine::Instrument for Plugin {
     }
 
     fn capture_note_output(&mut self, enabled: bool) -> bool {
-        if self.note_outputs && enabled {
-            self.notes_out.reserve(MAX_NOTES_OUT);
-        }
         os_host::Plugin::capture_notes(self, enabled && self.note_outputs);
         self.note_outputs
     }

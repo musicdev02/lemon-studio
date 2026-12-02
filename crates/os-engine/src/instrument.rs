@@ -17,13 +17,25 @@ use std::sync::{Arc, Mutex};
 pub const VOICE_GAIN_FRAMES: u32 = 32;
 
 /// A note emitted by a plugin after processing a block, with a frame offset and normalized velocity.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct NoteOutput {
     pub offset: u32,
     pub key: u8,
     pub channel: u8,
     pub velocity: f32,
     pub on: bool,
+    pub port: u32,
+    /// A plugin's own note ID. MIDI 1 note messages only identify a key and channel.
+    pub voice: Option<i32>,
+}
+
+impl NoteOutput {
+    pub fn releases(&self, start: &NoteOutput) -> bool {
+        self.port == start.port && match self.voice {
+            Some(voice) => start.voice == Some(voice),
+            None => (self.channel, self.key) == (start.channel, start.key),
+        }
+    }
 }
 
 /// A note-driven stereo generator.

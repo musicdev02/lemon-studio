@@ -636,7 +636,21 @@ impl EventList {
         self.discard.set(discard);
     }
 
+    pub fn reserve(&self, capacity: usize) {
+        let mut events = self.events.borrow_mut();
+        let additional = capacity.saturating_sub(events.len());
+        events.reserve(additional);
+    }
+
+    /// Reuse the event queue storage across audio blocks.
+    pub fn drain(&self, use_events: impl FnOnce(&[Event])) {
+        let mut events = self.events.borrow_mut();
+        use_events(&events);
+        events.clear();
+    }
+
     /// The events added since the last call (a processor's output events), oldest first.
+    #[cfg(test)]
     pub fn take(&self) -> Vec<Event> {
         std::mem::take(&mut *self.events.borrow_mut())
     }
@@ -662,7 +676,11 @@ impl IEventList for EventList {
             return kInvalidArgument;
         }
         if !self.discard.get() {
-            self.events.borrow_mut().push(unsafe { *e });
+            let mut events = self.events.borrow_mut();
+            if events.len() >= crate::MAX_NOTES_OUT {
+                return kResultFalse;
+            }
+            events.push(unsafe { *e });
         }
         kResultOk
     }

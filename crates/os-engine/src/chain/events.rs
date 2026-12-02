@@ -22,8 +22,7 @@ const MAX_HELD: usize = os_model::target::MEMBER_IDS as usize * crate::voices::M
 struct Voice {
     route: NoteRoute,
     id: u32,
-    channel: u8,
-    key: u8,
+    note: NoteOutput,
     pending_release: Option<u8>,
 }
 
@@ -102,14 +101,14 @@ impl Events {
                     self.next_id = self.next_id.wrapping_add(1) & !ROUTED_NOTE_ID;
                     let levels = NoteLevels { channel: e.channel, ..NoteLevels::default() };
                     receiver.scheduled_note_start(e.offset, e.key, e.velocity.clamp(0.0, 1.0), 0.0, levels, id);
-                    self.held.push(Voice { route, id, channel: e.channel, key: e.key, pending_release: None });
+                    self.held.push(Voice { route, id, note: *e, pending_release: None });
                 } else if let Some(at) = self.held.iter().position(|v|
-                    v.route == route && v.key == e.key && v.channel == e.channel && v.pending_release.is_none()
+                    v.route == route && e.releases(&v.note) && v.pending_release.is_none()
                 ) {
                     let velocity = (e.velocity.clamp(0.0, 1.0) * 128.0).round() as u8;
                     if let Some(receiver) = receiver.as_mut() {
                         let voice = self.held.remove(at);
-                        receiver.scheduled_note_off(e.offset, voice.key, Some(velocity), voice.id);
+                        receiver.scheduled_note_off(e.offset, voice.note.key, Some(velocity), voice.id);
                     } else {
                         self.held[at].pending_release = Some(velocity);
                     }
@@ -123,7 +122,7 @@ impl Events {
             let Some(velocity) = voice.pending_release else { return true };
             let Some(receiver) = Self::instrument(members, voice.route.to) else { return false };
             let Ok(mut receiver) = receiver.try_lock() else { return true };
-            receiver.scheduled_note_off(0, voice.key, Some(velocity), voice.id);
+            receiver.scheduled_note_off(0, voice.note.key, Some(velocity), voice.id);
             false
         });
     }
@@ -150,7 +149,7 @@ impl Events {
             if let Some(receiver) = Self::instrument(members, voice.route.to)
                 && let Ok(mut receiver) = receiver.lock()
             {
-                receiver.scheduled_note_off(0, voice.key, voice.pending_release, voice.id);
+                receiver.scheduled_note_off(0, voice.note.key, voice.pending_release, voice.id);
             }
         }
     }

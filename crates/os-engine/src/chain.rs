@@ -950,12 +950,22 @@ mod tests {
         impl Instrument for Transpose {
             fn note_on(&mut self, offset: u32, key: u8, velocity: f32) {
                 if self.capture {
-                    self.outgoing.push(NoteOutput { offset, key: key + 12, channel: 9, velocity, on: true });
+                    self.outgoing.push(NoteOutput { offset, key: key + 12, channel: 9, velocity, on: true, ..NoteOutput::default() });
                 }
             }
             fn note_off(&mut self, offset: u32, key: u8) {
                 if self.capture {
-                    self.outgoing.push(NoteOutput { offset, key: key + 12, channel: 9, velocity: 0.4, on: false });
+                    self.outgoing.push(NoteOutput { offset, key: key + 12, channel: 9, velocity: 0.4, on: false, ..NoteOutput::default() });
+                }
+            }
+            fn scheduled_note_start(&mut self, offset: u32, key: u8, velocity: f32, _: f32, _: NoteLevels, id: u32) {
+                if self.capture {
+                    self.outgoing.push(NoteOutput { offset, key: key + 12, channel: 9, velocity, on: true, voice: Some(id as i32), port: 1 });
+                }
+            }
+            fn scheduled_note_off(&mut self, offset: u32, key: u8, _: Option<u8>, id: u32) {
+                if self.capture {
+                    self.outgoing.push(NoteOutput { offset, key: key + 12, channel: 9, velocity: 0.4, on: false, voice: Some(id as i32), port: 1 });
                 }
             }
             fn process(&mut self, _: u32, left: &mut [f32], right: &mut [f32]) {
@@ -1041,6 +1051,15 @@ mod tests {
         assert_eq!(block(&mut chain), [0.25; 8]);
         source.lock().unwrap().capture = false;
         assert_eq!(block(&mut chain), [0.0; 8], "the target releases when its source stops supplying events");
+
+        chain.set_graph(Some(&[bus]), &[]).unwrap();
+        chain.set_graph(Some(&[bus]), &[note]).unwrap();
+        chain.scheduled_note_start(1, 60, 0.25, 0.0, NoteLevels::default(), 11);
+        chain.scheduled_note_start(3, 60, 0.5, 0.0, NoteLevels::default(), 12);
+        chain.scheduled_note_off(5, 60, None, 12);
+        assert_eq!(block(&mut chain), [0.0, 0.25, 0.25, 0.75, 0.75, 0.25, 0.25, 0.25]);
+        chain.retire_note_routes();
+        assert_eq!(block(&mut chain), [0.0; 8]);
     }
 
     impl Tone {

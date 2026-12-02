@@ -825,8 +825,8 @@ enum OutEv {
     /// A controller output as MIDI (channel = output): a pitch bend's 14 bits, or the 7 bits below them as CC 63.
     Bend(u8, u16),
     Fine(u8, u8),
-    /// A note the plugin put out (CLAP note on / off, or MIDI): on, key, MIDI channel, velocity, frame in the call.
-    Note(bool, u8, u8, f32, u32),
+    /// A note the plugin put out in the CLAP or MIDI dialect.
+    Note(os_host::NoteOut),
 }
 
 /// The CC number that carries a controller output's 7 bits below its pitch bend (spec: plugins/lemon-peak-controller.md
@@ -875,21 +875,37 @@ unsafe extern "C" fn push_out(l: *const clap_output_events, e: *const clap_event
         if (*e).type_ == CLAP_EVENT_NOTE_ON || (*e).type_ == CLAP_EVENT_NOTE_OFF {
             if v.len() < MAX_OUT + MAX_ENDS {
                 let n = &*(e as *const clap_event_note);
-                let on = (*e).type_ == CLAP_EVENT_NOTE_ON;
-                v.push(OutEv::Note(on, n.key.clamp(0, 127) as u8, n.channel.clamp(0, 15) as u8, n.velocity as f32, (*e).time));
+                v.push(OutEv::Note(os_host::NoteOut {
+                    on: (*e).type_ == CLAP_EVENT_NOTE_ON,
+                    key: n.key.clamp(0, 127) as u8,
+                    channel: n.channel.clamp(0, 15) as u8,
+                    velocity: n.velocity as f32,
+                    offset: (*e).time,
+                    port: n.port_index.max(0) as u32,
+                    voice: (n.note_id >= 0).then_some(n.note_id),
+                }));
             }
             return true;
         }
         // Controller outputs (taken right after the call, as voice ends).
         if (*e).type_ == CLAP_EVENT_MIDI {
-            let d = (*(e as *const clap_event_midi)).data;
+            let midi = &*(e as *const clap_event_midi);
+            let d = midi.data;
             if v.len() < MAX_OUT + MAX_ENDS {
                 match d[0] & 0xF0 {
                     0xE0 => v.push(OutEv::Bend(d[0] & 0x0F, u16::from(d[1] & 0x7F) | u16::from(d[2] & 0x7F) << 7)),
                     0xB0 if d[1] == CONTROL_FINE_CC => v.push(OutEv::Fine(d[0] & 0x0F, d[2] & 0x7F)),
                     s @ (0x80 | 0x90) => {
                         let on = s == 0x90 && d[2] & 0x7F > 0;
-                        v.push(OutEv::Note(on, d[1] & 0x7F, d[0] & 0x0F, f32::from(d[2] & 0x7F) / 127.0, (*e).time));
+                        v.push(OutEv::Note(os_host::NoteOut {
+                            on,
+                            key: d[1] & 0x7F,
+                            channel: d[0] & 0x0F,
+                            velocity: f32::from(d[2] & 0x7F) / 127.0,
+                            offset: (*e).time,
+                            port: u32::from(midi.port_index),
+                            voice: None,
+                        }));
                     }
                     _ => {}
                 }
@@ -1307,9 +1323,9 @@ impl Plugin {
                         c.1 = Some(bits);
                     }
                 }
-                OutEv::Note(on, key, channel, velocity, offset) => {
+                OutEv::Note(note) => {
                     if self.capture && self.notes_out.len() < MAX_OUT {
-                        self.notes_out.push(os_host::NoteOut { offset, key, channel, velocity, on });
+                        self.notes_out.push(note);
                     }
                 }
                 e => {
