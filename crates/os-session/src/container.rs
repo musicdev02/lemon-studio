@@ -34,7 +34,7 @@ use std::sync::{Arc, Mutex};
 pub use crate::edit::container::*;
 
 use os_engine::chain::{self, Chain};
-pub use os_engine::chain::{AudioEndpoint, AudioRoute};
+pub use os_engine::chain::{AudioEndpoint, AudioRoute, MACRO_COUNT, MAX_MACRO_LINKS, MacroControl, MacroLink};
 use os_model::target::{self, Target as Auto, MEMBER_IDS, MEMBER_WET};
 use os_model::{Id, Project};
 
@@ -45,16 +45,19 @@ use crate::plugins::{fx_key, fx_of, Hosted, Plugins, FX_KEY, MEMBER_KEY};
 pub const CONTAINER: &str = "Lemon Container";
 
 /// The state's first bytes and version (1: without the members' ids; 2: without their kinds; 3: without their CPU
-/// switches, names, colours and icons; 4: without explicit stereo audio routes; 5: without note inputs).
+/// switches, names, colours and icons; 4: without explicit stereo audio routes; 5: without note inputs;
+/// 6: without macros).
 pub const MAGIC: &[u8; 4] = b"LCNT";
 const AUDIO_ROUTES: u32 = 5;
-pub const VERSION: u32 = 6;
+const NOTE_INPUTS: u32 = 6;
+pub const VERSION: u32 = 7;
 
 /// Optional routing layers. A missing layer keeps the serial stack's original defaults.
 #[derive(Default)]
 pub(crate) struct Wiring {
     pub audio: Option<Vec<AudioRoute>>,
     pub notes: Option<Vec<u32>>,
+    pub macros: Vec<MacroControl>,
 }
 
 /// A member's kind in the state (version 3): bit 0 set for an instrument.
@@ -109,12 +112,14 @@ pub fn encode(members: &[Member]) -> Vec<u8> {
 }
 
 pub(crate) fn encode_routed(members: &[Member], routes: Option<&[AudioRoute]>) -> Vec<u8> {
-    encode_wired(members, routes, None)
+    encode_wired(members, routes, None, &[])
 }
 
-pub(crate) fn encode_wired(members: &[Member], routes: Option<&[AudioRoute]>, notes: Option<&[u32]>) -> Vec<u8> {
+pub(crate) fn encode_wired(
+    members: &[Member], routes: Option<&[AudioRoute]>, notes: Option<&[u32]>, macros: &[MacroControl],
+) -> Vec<u8> {
     let mut b = MAGIC.to_vec();
-    let version = if notes.is_some() { VERSION } else if routes.is_some() { AUDIO_ROUTES } else { 4 };
+    let version = if !macros.is_empty() { VERSION } else if notes.is_some() { NOTE_INPUTS } else if routes.is_some() { AUDIO_ROUTES } else { 4 };
     b.extend(version.to_le_bytes());
     b.extend((members.len() as u32).to_le_bytes());
     let bytes = |b: &mut Vec<u8>, v: &[u8]| {
@@ -149,13 +154,31 @@ pub(crate) fn encode_wired(members: &[Member], routes: Option<&[AudioRoute]>, no
             b.extend(port(route.to).to_le_bytes());
             b.extend(route.gain.to_le_bytes());
         }
-    } else if notes.is_some() {
+    } else if version >= NOTE_INPUTS {
         b.extend(u32::MAX.to_le_bytes());
     }
     if let Some(notes) = notes {
         b.extend((notes.len() as u32).to_le_bytes());
         for id in notes {
             b.extend(id.to_le_bytes());
+        }
+    } else if version == VERSION {
+        b.extend(u32::MAX.to_le_bytes());
+    }
+    if version == VERSION {
+        b.extend((macros.len() as u32).to_le_bytes());
+        for m in macros {
+            b.extend(u32::from(m.id).to_le_bytes());
+            bytes(&mut b, m.name.as_bytes());
+            b.extend(m.value.to_le_bytes());
+            b.extend((m.links.len() as u32).to_le_bytes());
+            for link in &m.links {
+                b.extend(link.member.to_le_bytes());
+                b.extend(u32::from(link.item).to_le_bytes());
+                b.extend(link.low.to_le_bytes());
+                b.extend(link.high.to_le_bytes());
+                b.extend(link.restore.to_le_bytes());
+            }
         }
     }
     b
@@ -177,12 +200,24 @@ pub fn decode(b: &[u8]) -> Option<Vec<Member>> {
 }
 
 pub fn has_audio_routes(b: &[u8]) -> bool {
-    (b.starts_with(MAGIC) && b.get(4..8) == Some(&AUDIO_ROUTES.to_le_bytes()))
-        || (has_note_inputs(b) && decode_routed(b).is_some_and(|(_, wiring)| wiring.audio.is_some()))
+    version(b) == Some(AUDIO_ROUTES)
+        || (version(b).is_some_and(|v| v >= NOTE_INPUTS) && decode_routed(b).is_some_and(|(_, w)| w.audio.is_some()))
 }
 
 pub fn has_note_inputs(b: &[u8]) -> bool {
-    b.starts_with(MAGIC) && b.get(4..8) == Some(&VERSION.to_le_bytes())
+    version(b) == Some(NOTE_INPUTS)
+        || (has_macros(b) && decode_routed(b).is_some_and(|(_, w)| w.notes.is_some()))
+}
+
+pub fn has_macros(b: &[u8]) -> bool {
+    version(b) == Some(VERSION)
+}
+
+pub(crate) fn version(b: &[u8]) -> Option<u32> {
+    if !b.starts_with(MAGIC) {
+        return None;
+    }
+    Some(u32::from_le_bytes(b.get(4..8)?.try_into().ok()?))
 }
 
 pub(crate) fn valid_note_inputs(list: &[Member], ids: &[u32]) -> bool {
@@ -252,16 +287,45 @@ pub(crate) fn decode_routed(b: &[u8]) -> Option<(Vec<Member>, Wiring)> {
             chain::validate_audio_routes(&v.iter().map(|m| m.id).collect::<Vec<_>>(), &edges).ok()?;
             wiring.audio = Some(edges);
         }
+        if version >= NOTE_INPUTS {
+            let count = word(&mut at)?;
+            if version == NOTE_INPUTS || count != u32::MAX {
+                let count = usize::try_from(count).ok()?;
+                if count > v.len() || b.len().checked_sub(at)? < count.checked_mul(4)? {
+                    return None;
+                }
+                let ids = (0..count).map(|_| word(&mut at)).collect::<Option<Vec<_>>>()?;
+                if !valid_note_inputs(&v, &ids) {
+                    return None;
+                }
+                wiring.notes = Some(ids);
+            }
+        }
         if version == VERSION {
             let count = usize::try_from(word(&mut at)?).ok()?;
-            if count > v.len() || b.len().checked_sub(at)? != count.checked_mul(4)? {
+            if !(1..=MACRO_COUNT).contains(&count) {
                 return None;
             }
-            let ids = (0..count).map(|_| word(&mut at)).collect::<Option<Vec<_>>>()?;
-            if !valid_note_inputs(&v, &ids) {
-                return None;
+            let mut remaining_links = MAX_MACRO_LINKS;
+            for _ in 0..count {
+                let id = u8::try_from(word(&mut at)?).ok()?;
+                let name = String::from_utf8(bytes(&mut at)?).ok()?;
+                let value = f32::from_bits(word(&mut at)?);
+                let n = usize::try_from(word(&mut at)?).ok()?;
+                remaining_links = remaining_links.checked_sub(n)?;
+                let mut links = Vec::with_capacity(n);
+                for _ in 0..n {
+                    links.push(MacroLink {
+                        member: word(&mut at)?,
+                        item: u16::try_from(word(&mut at)?).ok()?,
+                        low: f32::from_bits(word(&mut at)?),
+                        high: f32::from_bits(word(&mut at)?),
+                        restore: f32::from_bits(word(&mut at)?),
+                    });
+                }
+                wiring.macros.push(MacroControl { id, name, value, links });
             }
-            wiring.notes = Some(ids);
+            chain::validate_macros(&v.iter().map(|m| m.id).collect::<Vec<_>>(), &wiring.macros).ok()?;
         }
         if at != b.len() {
             return None;
@@ -402,6 +466,7 @@ pub enum Panel {
     Members,
     Audio,
     Notes,
+    Macros,
 }
 
 /// What the window's controls do.
@@ -420,6 +485,8 @@ pub enum CAct {
     AudioSource(AudioEndpoint),
     AudioDestination(AudioEndpoint),
     RestoreSerial,
+    AddMacro,
+    MacroMenu(u8),
 }
 
 /// What the container's list does to a member.
@@ -457,7 +524,7 @@ pub fn each_member_cpu(p: &mut Project, mut f: impl FnMut(&mut os_model::PluginC
         let before = list.clone();
         list.iter_mut().for_each(|m| f(&mut m.cpu));
         if list != before {
-            *b = encode_wired(&list, wiring.audio.as_deref(), wiring.notes.as_deref());
+            *b = encode_wired(&list, wiring.audio.as_deref(), wiring.notes.as_deref(), &wiring.macros);
         }
     }
 }
@@ -510,8 +577,8 @@ fn capture_live_members(bytes: &[u8], plugins: &Plugins, key: usize) -> Option<V
     let mut changed = false;
     for m in &mut list {
         let Some(at) = live.shape.iter().position(|s| (s.0, s.1.as_str()) == (m.id, m.uid.as_str())) else { continue };
-        let Some(h) = live.keys[at].and_then(|k| plugins.hosted.get(&k)) else { continue };
-        if let Some(state) = h.plugin.lock().ok().and_then(|p| p.save_state()).filter(|st| *st != m.state) {
+        let Some(key) = live.keys[at] else { continue };
+        if let Some(state) = plugins.state(key).filter(|st| *st != m.state) {
             m.state = state;
             changed = true;
         }
@@ -520,7 +587,7 @@ fn capture_live_members(bytes: &[u8], plugins: &Plugins, key: usize) -> Option<V
 }
 
 fn encode_with_wiring(list: &[Member], wiring: &Wiring) -> Vec<u8> {
-    encode_wired(list, wiring.audio.as_deref(), wiring.notes.as_deref())
+    encode_wired(list, wiring.audio.as_deref(), wiring.notes.as_deref(), &wiring.macros)
 }
 
 /// A plugin a wrap moved into a container (Lemon Studio's design, spec: plugins/patcher/README.md §4.5): where it was,
@@ -780,6 +847,9 @@ pub fn sync_containers_in(ses: &mut crate::session::Session) -> Option<String> {
                 if live.wiring.notes != wiring.notes {
                     c.set_note_inputs(wiring.notes.as_deref());
                 }
+                if live.wiring.macros != wiring.macros {
+                    c.set_macros(&wiring.macros);
+                }
                 live.wiring = wiring;
             }
             live.src = src;
@@ -839,6 +909,7 @@ pub fn sync_containers_in(ses: &mut crate::session::Session) -> Option<String> {
         // The serialized graph was validated against the same member IDs.
         let _ = fx.set_audio_routes(wiring.audio.as_deref());
         fx.set_note_inputs(wiring.notes.as_deref());
+        fx.set_macros(&wiring.macros);
         let live = Live { id, src, wiring, shape, channel, keys, fx: Arc::new(Mutex::new(fx)) };
         ses.plugins.containers.insert(key, live);
         channels |= channel;

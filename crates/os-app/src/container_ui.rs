@@ -155,6 +155,86 @@ fn member_edit(s: &mut State, name: &'static str, run: Option<crate::history::Ru
     r.err()
 }
 
+pub(crate) fn apply_macro(s: &mut State, container: u32, edit: MacroEdit) -> Option<String> {
+    use crate::control::command::Command;
+    member_edit(s, edit.label(), None, false, Command::EditContainerMacros { container, edit })
+}
+
+pub(crate) fn macro_control(s: &State, owner: u32, id: u8) -> Option<MacroControl> {
+    let (t, k) = id_place(&s.session, owner)?;
+    macros(&s.session, t, k).into_iter().find(|m| m.id == id)
+}
+
+pub(crate) fn macro_automation(s: &State, t: u16, k: u8, id: u8) -> Option<(u32, String, f64)> {
+    let control = macros(&s.session, t, k).into_iter().find(|m| m.id == id)?;
+    let name = format!("{} - {}", place_name(&s.session, t, k), control.name);
+    let target = item_target(&s.session, t, k, u16::from(id))?;
+    Some((target, name, f64::from(s.knob(KnobId::Macro(t, k, id)))))
+}
+
+pub(crate) fn set_macro_range(s: &mut State, owner: u32, id: u8, member: u32, item: u16, text: &str) -> Option<String> {
+    let percent = |text: &str| text.trim().trim_end_matches('%').trim().parse::<f32>().ok()
+        .filter(|x| (0.0..=100.0).contains(x)).map(|x| x / 100.0);
+    let Some((low, high)) = text.split_once("..").and_then(|(a, b)| Some((percent(a)?, percent(b)?))) else {
+        return Some("Enter the lower and upper percentages, such as 20..80".into());
+    };
+    apply_macro(s, owner, MacroEdit::SetRange { id, member, item, low, high })
+}
+
+fn macro_parameter_items(s: &State, t: u16, k: u8, member: u32) -> Vec<(u16, String)> {
+    let mut params = vec![(target::MEMBER_WET, "Wet level".into()), (target::MEMBER_DRY, "Dry level".into())];
+    if let Some(p) = member_key(&s.session, place_key(t, k), member).and_then(|key| s.session.plugins.hosted.get(&key))
+        && let Ok(p) = p.plugin.try_lock()
+    {
+        params.extend((0..p.param_count().min(usize::from(MEMBER_WET))).filter_map(|i| {
+            let info = p.param_info(i).filter(|p| p.automatable && !p.read_only && !p.hidden)?;
+            Some((i as u16, info.name))
+        }));
+    }
+    params
+}
+
+fn macro_items(s: &State, owner: u32, t: u16, k: u8, id: u8, list: &[Member]) -> Option<Vec<PItem>> {
+    use crate::{mixer::MCmd, playlist::EditTarget};
+    let controls = macros(&s.session, t, k);
+    let control = controls.iter().find(|m| m.id == id)?;
+    let edit = |edit| Cmd::Mixer(MCmd::EditMacro(owner, edit));
+    let text = |target| Cmd::Mixer(MCmd::MacroText(target));
+    let knob = KnobId::Macro(t, k, id);
+    let mut items = vec![PItem::new("Reset", Cmd::Reset(crate::knobs::Control::Knob(knob)))];
+    items.extend(crate::params_ui::level_items(s, macro_automation(s, t, k, id), knob.target()));
+    items.push(PItem::new("Rename...", text(EditTarget::MacroName(owner, id))));
+    let mut available = Vec::new();
+    let mut connected = Vec::new();
+    for member in list {
+        let params = macro_parameter_items(s, t, k, member.id);
+        let free: Vec<_> = params.iter().filter(|(item, _)| !controls.iter().flat_map(|m| &m.links)
+            .any(|l| (l.member, l.item) == (member.id, *item))).map(|(item, name)| {
+            PItem::new(name.clone(), edit(MacroEdit::Connect { id, member: member.id, item: *item, low: 0.0, high: 1.0 }))
+        }).collect();
+        if !free.is_empty() {
+            available.push(PItem::sub(member.shown().to_owned(), free));
+        }
+        for link in control.links.iter().filter(|l| l.member == member.id) {
+            let param = params.iter().find(|(item, _)| *item == link.item).map(|p| p.1.as_str());
+            let title = format!("{} · {}  {}–{}%", member.shown(), param.unwrap_or("Parameter"), pct(link.low), pct(link.high));
+            connected.push(PItem::sub(title, vec![
+                PItem::new("Edit range...", text(EditTarget::MacroRange(owner, id, member.id, link.item))),
+                PItem::new("Disconnect", edit(MacroEdit::Disconnect { id, member: member.id, item: link.item })),
+            ]));
+        }
+    }
+    if !available.is_empty() {
+        items.push(PItem::sub("Connect to", available));
+    }
+    if !connected.is_empty() {
+        items.push(PItem::sub("Connections", connected));
+    }
+    items.push(PItem::sep());
+    items.push(PItem::new("Delete macro", edit(MacroEdit::Delete { id })));
+    Some(items)
+}
+
 /// `set_level` from a controller (a remote link): one undo step while the same level keeps moving, none while Undo
 /// knob tweaks is off, as a knob's.
 pub fn set_level_run(s: &mut State, t: u16, k: u8, id: u32, wet: bool, v: f32) {
@@ -424,6 +504,23 @@ impl App {
                 self.invalidate();
                 return;
             }
+            CAct::AddMacro => {
+                let existing = macros(&s.session, t, k);
+                let name = (1..=MACRO_COUNT + 1).map(|i| format!("Macro {i}"))
+                    .find(|name| !existing.iter().any(|m| m.name == *name)).unwrap_or_else(|| "Macro".into());
+                if let Some(owner) = container_id(&mut self.state, t, k) {
+                    self.state.message = apply_macro(&mut self.state, owner, MacroEdit::Add { name });
+                }
+                self.invalidate();
+                return;
+            }
+            CAct::MacroMenu(id) => {
+                let Some(owner) = container_id(&mut self.state, t, k) else { return };
+                if let Some(items) = macro_items(&self.state, owner, t, k, id, &list) {
+                    self.state.playlist.popup = Some(Popup { x, y, items, sub: None, scroll: [0; 2] });
+                }
+                return;
+            }
             CAct::ToggleNoteInput(_) | CAct::RestoreNoteInputs if k == CHANNEL => {
                 let members = match a {
                     CAct::ToggleNoteInput(member) => {
@@ -476,6 +573,7 @@ impl App {
         match *a {
             Action::Container(CAct::Open(i) | CAct::Menu(i)) => self.container_act(CAct::Menu(i)),
             Action::Container(CAct::AudioDestination(to)) => self.container_audio_menu(to),
+            Action::Container(CAct::MacroMenu(id)) | Action::Knob(KnobId::Macro(_, _, id)) => self.container_act(CAct::MacroMenu(id)),
             Action::Knob(id @ KnobId::Member(..)) => self.state.playlist.popup = knob_menu(&self.state, id, x, y),
             _ => return false,
         }
@@ -705,6 +803,108 @@ mod tests {
 
     fn names(a: &App, slot: u8) -> Vec<String> {
         members(&a.state.session, 2, slot).unwrap_or_default().into_iter().map(|m| m.name).collect()
+    }
+
+    #[cfg(all(feature = "stock-limiter", feature = "stock-delay"))]
+    #[test]
+    fn macro_panel_connects_two_members_preserves_audio_and_reopens() {
+        use crate::{app::Action, playlist::EditTarget};
+        use os_engine::HostedEffect;
+        let (mut a, first, second) = two_effects();
+        crate::playlist::run(&mut a, Cmd::Mixer(MCmd::Wrap(0, true)));
+        tick(&mut a);
+        for member in [1, 2] {
+            set_level(&mut a.state, 2, 0, member, true, 0.0);
+            set_level(&mut a.state, 2, 0, member, false, 1.0);
+        }
+        tick(&mut a);
+        a.state.session.history.reset();
+        show(&mut a.state, 2, 0);
+        let mut canvas = os_ui::Canvas::new(1280, 720, 1.0).unwrap();
+        let click = |a: &mut App, canvas: &mut os_ui::Canvas, control| {
+            a.paint(canvas, None);
+            let hit = a.hits.iter().rev().find(|h| h.action == Action::Container(control)).unwrap().rect;
+            a.mouse_move(hit.cx(), hit.cy());
+            a.mouse_down();
+            a.mouse_up();
+        };
+        click(&mut a, &mut canvas, CAct::Panel(Panel::Macros));
+        click(&mut a, &mut canvas, CAct::AddMacro);
+        let owner = container_id(&mut a.state, 2, 0).unwrap();
+        let edit_menu = |a: &mut App| {
+            a.container_act(CAct::MacroMenu(0));
+            a.state.playlist.popup.take().unwrap().items
+        };
+        let mapping_item = |items: &[PItem], name: &str| {
+            let connect = items.iter().find(|i| i.label == "Connect to").unwrap();
+            let plugin = connect.children.iter().find(|i| i.label == name).unwrap();
+            cmd_of(&plugin.children, "Dry level")
+        };
+        let cmd = mapping_item(&edit_menu(&mut a), &first);
+        crate::playlist::run(&mut a, cmd);
+        let cmd = mapping_item(&edit_menu(&mut a), &second);
+        crate::playlist::run(&mut a, cmd);
+        assert!(set_macro_range(&mut a.state, owner, 0, 2, target::MEMBER_DRY, "100..50").is_none());
+
+        let knob = KnobId::Macro(2, 0, 0);
+        a.paint(&mut canvas, None);
+        assert!(a.hits.iter().any(|h| h.action == Action::Knob(knob)));
+        crate::history::knob(&mut a.state.session, knob, false);
+        a.state.set_knob(knob, 0.5);
+        tick(&mut a);
+        let audio = |a: &App| {
+            let mut chain = a.state.session.plugins.containers[&fx_key(2, 0)].fx.lock().unwrap();
+            let mut pair = (0.0, 0.0);
+            for _ in 0..12 {
+                let (mut left, mut right) = ([0.25; 512], [0.5; 512]);
+                chain.process_fx(48_000, &mut left, &mut right);
+                pair = (left[511], right[511]);
+            }
+            pair
+        };
+        let heard = (0.09375, 0.1875);
+        assert_eq!(audio(&a), heard);
+        assert_eq!(crate::history_ui::undo(&mut a.state).as_deref(), Some("Turn container macro"));
+        tick(&mut a);
+        assert_eq!(audio(&a), (0.0, 0.0));
+        assert_eq!(crate::history_ui::redo(&mut a.state).as_deref(), Some("Turn container macro"));
+        tick(&mut a);
+        assert_eq!(audio(&a), heard);
+
+        crate::playlist::start_edit(&mut a.state, EditTarget::MacroName(owner, 0), (20.0, 40.0));
+        assert_eq!(a.state.playlist.edit.take().unwrap().text, "Macro 1");
+        assert!(apply_macro(&mut a.state, owner, MacroEdit::Rename { id: 0, name: "Crossfade".into() }).is_none());
+        tick(&mut a);
+        assert_eq!(audio(&a), heard);
+        let items = edit_menu(&mut a);
+        let automation = cmd_of(&items, "Create automation clip");
+        let macro_target = item_target(&a.state.session, 2, 0, 0).unwrap();
+        assert!(matches!(&automation, Cmd::CreateAutomation(id, label, value)
+            if *id == macro_target && label.ends_with("Crossfade") && *value == 0.5));
+        crate::playlist::run(&mut a, automation);
+        assert!(a.state.session.project.automations.iter().any(|clip| clip.targets.contains(&macro_target)));
+
+        let path = std::env::temp_dir().join(format!("lemon-container-macro-{}.lemon", std::process::id()));
+        a.save_to(path.clone());
+        let saved = macros(&a.state.session, 2, 0);
+        let mut reopened = App::new(None);
+        reopened.state.session.plugins.effects = crate::plugins::builtin_effects();
+        reopened.open(path.clone());
+        tick(&mut reopened);
+        assert_eq!(reopened.state.session.path.as_deref(), Some(path.as_path()));
+        assert_eq!(macros(&reopened.state.session, 2, 0), saved);
+        assert!(reopened.state.session.plugins.containers[&fx_key(2, 0)].keys.iter().all(Option::is_some));
+        assert_eq!(audio(&reopened), heard);
+        let owner = container_id(&mut reopened.state, 2, 0).unwrap();
+        assert!(apply_macro(&mut reopened.state, owner, MacroEdit::Delete { id: 0 }).is_none());
+        tick(&mut reopened);
+        assert!(reopened.state.session.project.automations.iter().all(|clip| !clip.targets.contains(&macro_target)));
+        assert_eq!(audio(&reopened), (0.25, 0.5));
+        assert_eq!(crate::history_ui::undo(&mut reopened.state).as_deref(), Some("Delete container macro"));
+        tick(&mut reopened);
+        assert!(reopened.state.session.project.automations.iter().any(|clip| clip.targets.contains(&macro_target)));
+        assert_eq!(audio(&reopened), heard);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

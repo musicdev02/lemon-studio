@@ -21,6 +21,8 @@ use std::collections::VecDeque;
 
 mod graph;
 pub use graph::{AudioEndpoint, AudioRoute, validate_audio_routes};
+mod macros;
+pub use macros::{MACRO_COUNT, MAX_MACRO_LINKS, MacroControl, MacroLink, validate_macros};
 
 use os_model::target::{member_of, MEMBER_DRY, MEMBER_WET};
 
@@ -169,18 +171,10 @@ impl Member {
     }
 
     /// A parameter value for the member's plugin (a busy plugin misses it, as a busy slot's does).
-    fn param(&self, offset: u32, index: u32, value: f64) {
+    fn param(&self, offset: u32, index: u32, value: f64) -> bool {
         match &self.node {
-            Node::Fx(fx) => {
-                if let Ok(mut fx) = fx.try_lock() {
-                    fx.param_fx(offset, index, value);
-                }
-            }
-            Node::Inst(inst) => {
-                if let Ok(mut inst) = inst.try_lock() {
-                    inst.param(offset, index, value);
-                }
-            }
+            Node::Fx(fx) => fx.try_lock().map(|mut fx| fx.param_fx(offset, index, value)).is_ok(),
+            Node::Inst(inst) => inst.try_lock().map(|mut inst| inst.param(offset, index, value)).is_ok(),
         }
     }
 
@@ -207,6 +201,9 @@ pub struct Chain {
     dry: [Vec<f32>; 2],
     graph: Option<graph::Graph>,
     note_inputs: Option<Vec<u32>>,
+    macros: Vec<MacroControl>,
+    macro_levels: [f32; MACRO_COUNT],
+    macro_pending: Vec<(u16, f64)>,
     sounding: bool,
 }
 
@@ -242,10 +239,70 @@ impl Chain {
         self.note_inputs = members.map(<[u32]>::to_vec);
     }
 
+    /// Change the macro layout, keeping unchanged controls at their playing values.
+    pub fn set_macros(&mut self, controls: &[MacroControl]) {
+        if self.macros == controls {
+            return;
+        }
+        // The session validates against the saved members, some of which may be unavailable on this machine.
+        let saved_members: Vec<_> = controls.iter().flat_map(|m| m.links.iter().map(|l| l.member)).collect();
+        if validate_macros(&saved_members, controls).is_err() {
+            return;
+        }
+        self.macro_pending.reserve(MAX_MACRO_LINKS * 2);
+        let before = std::mem::take(&mut self.macros);
+        for link in before.iter().flat_map(|m| &m.links) {
+            let still_connected = controls.iter().flat_map(|m| &m.links)
+                .any(|l| (l.member, l.item) == (link.member, link.item));
+            if !still_connected {
+                Self::queue_macro_value(&mut self.macro_pending, link.index(), f64::from(link.restore));
+            }
+        }
+        for control in controls {
+            let old = before.iter().find(|m| m.id == control.id);
+            let level = &mut self.macro_levels[usize::from(control.id)];
+            let moved = old.is_none_or(|m| m.value != control.value);
+            if moved {
+                *level = control.value;
+            }
+            let level = *level;
+            for &link in &control.links {
+                if moved || old.is_none_or(|m| !m.links.contains(&link)) {
+                    Self::queue_macro_value(&mut self.macro_pending, link.index(), link.value(level));
+                }
+            }
+        }
+        self.macros = controls.to_vec();
+        self.apply_macro_pending();
+    }
+
+    pub fn macro_level(&self, id: u8) -> Option<f32> {
+        self.macros.iter().any(|m| m.id == id).then(|| self.macro_levels[usize::from(id)])
+    }
+
+    fn queue_macro_value(pending: &mut Vec<(u16, f64)>, index: u16, value: f64) {
+        if let Some(write) = pending.iter_mut().find(|w| w.0 == index) {
+            write.1 = value;
+        } else {
+            pending.push((index, value));
+        }
+    }
+
+    fn apply_macro_pending(&mut self) {
+        self.macro_pending.retain(|&(target, value)| !Self::set_member_param(&mut self.members, 0, target, value));
+    }
+
     /// Member `i`'s levels (a change in the container's list).
     pub fn set_levels(&mut self, i: usize, wet: f32, dry: f32) {
         if let Some(m) = self.members.get_mut(i) {
-            (m.wet, m.dry) = (wet, dry);
+            let driven = |item| self.macros.iter().flat_map(|macro_control| &macro_control.links)
+                .any(|link| (link.member, link.item) == (m.id, item));
+            if !driven(MEMBER_WET) {
+                m.wet = wet;
+            }
+            if !driven(MEMBER_DRY) {
+                m.dry = dry;
+            }
         }
     }
 
@@ -278,6 +335,7 @@ impl Chain {
     }
 
     fn run(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], mut key: Option<(&[f32], &[f32])>) {
+        self.apply_macro_pending();
         if let Some(graph) = self.graph.as_mut() {
             return graph.run(&mut self.members, &mut self.dry, rate, left, right, key);
         }
@@ -291,18 +349,41 @@ impl Chain {
 
     /// A member's parameter goes to its plugin; its wet and dry levels are set here, for the whole of the next block.
     fn set_param(&mut self, offset: u32, index: u32, value: f64) {
-        let Some((id, item)) = u16::try_from(index).ok().and_then(member_of) else { return };
-        let Some(m) = self.members.iter_mut().find(|m| m.id == id) else { return };
+        let Ok(index) = u16::try_from(index) else { return };
+        if let Some(control) = self.macros.iter().find(|m| u16::from(m.id) == index) {
+            let level = value.clamp(0.0, 1.0) as f32;
+            self.macro_levels[usize::from(control.id)] = level;
+            for &link in &control.links {
+                let index = link.index();
+                let value = link.value(level);
+                let sent = Self::set_member_param(&mut self.members, offset, index, value);
+                self.macro_pending.retain(|w| w.0 != index);
+                if !sent {
+                    self.macro_pending.push((index, value));
+                }
+            }
+            return;
+        }
+        Self::set_member_param(&mut self.members, offset, index, value);
+    }
+
+    fn set_member_param(members: &mut [Member], offset: u32, index: u16, value: f64) -> bool {
+        let Some((id, item)) = member_of(index) else { return true };
+        let Some(m) = members.iter_mut().find(|m| m.id == id) else { return true };
         let level = value.clamp(0.0, 1.0) as f32;
         match item {
             MEMBER_WET => m.wet = level,
             MEMBER_DRY => m.dry = level,
-            k => m.param(offset, u32::from(k), value),
+            k => return m.param(offset, u32::from(k), value),
         }
+        true
     }
 
     /// Each member's plugin takes its parameters as it would in a slot or channel; the levels take events.
     fn ticks_at(&self, index: u32) -> bool {
+        if let Some(control) = self.macros.iter().find(|m| u32::from(m.id) == index) {
+            return control.links.iter().any(|link| self.ticks_at(u32::from(link.index())));
+        }
         match self.item(index) {
             Some((m, k)) if k < MEMBER_WET => m.tick_params(),
             _ => false,
@@ -310,6 +391,9 @@ impl Chain {
     }
 
     fn range(&self, index: usize) -> Option<(f64, f64)> {
+        if self.macros.iter().any(|m| usize::from(m.id) == index) {
+            return Some((0.0, 1.0));
+        }
         let (m, k) = self.item(u32::try_from(index).ok()?)?;
         if k >= MEMBER_WET {
             return Some((0.0, 1.0));
@@ -337,6 +421,12 @@ impl Chain {
         }
         if let Some(graph) = self.graph.as_mut() {
             graph.reset();
+        }
+        for control in &self.macros {
+            let level = self.macro_levels[usize::from(control.id)];
+            for &link in &control.links {
+                Self::queue_macro_value(&mut self.macro_pending, link.index(), link.value(level));
+            }
         }
         self.sounding = false;
     }
@@ -583,6 +673,52 @@ mod tests {
         fn reported_delay_fx(&self) -> u32 {
             self.late as u32
         }
+    }
+
+    #[test]
+    fn a_macro_drives_two_normalized_parameters_and_restores_disconnected_values() {
+        let first = Arc::new(Mutex::new(Late::new(0.75, 0)));
+        let second = Arc::new(Mutex::new(Late::new(1.25, 0)));
+        first.lock().unwrap().ticks = true;
+        let mut chain = Chain::new(vec![
+            Member::new(1, first.clone(), 1.0, 0.0),
+            Member::new(2, second.clone(), 1.0, 0.0),
+        ]);
+        let mut control = MacroControl {
+            id: 1, name: "Sweep".into(), value: 0.0,
+            links: vec![
+                MacroLink { member: 1, item: 0, low: 0.25, high: 0.125, restore: 0.1875 },
+                MacroLink { member: 2, item: 0, low: 0.5, high: 0.75, restore: 0.3125 },
+            ],
+        };
+        chain.set_macros(&[control.clone()]);
+        assert_eq!(chain.param_range_fx(1), Some((0.0, 1.0)));
+        assert!(HostedEffect::tick_params_at(&chain, 1));
+        let audio = |chain: &mut Chain| {
+            let mut left = [0.25; 16];
+            let mut right = [0.5; 16];
+            chain.process_fx(48_000, &mut left, &mut right);
+            (left[15], right[15])
+        };
+        assert_eq!(audio(&mut chain), (0.5, 1.0));
+
+        let busy = first.lock().unwrap();
+        chain.param_fx(7, 1, 0.5);
+        assert_eq!(second.lock().unwrap().got.last(), Some(&(7, 0, 0.625)));
+        drop(busy);
+        assert_eq!(audio(&mut chain), (0.46875, 0.9375));
+        assert_eq!(first.lock().unwrap().got.last(), Some(&(0, 0, 0.1875)));
+        assert_eq!(chain.macro_level(1), Some(0.5));
+
+        control.name = "Tilt".into();
+        chain.set_macros(&[control.clone()]);
+        assert_eq!(audio(&mut chain), (0.46875, 0.9375), "renaming keeps the automated position");
+        control.value = 1.0;
+        chain.set_macros(&[control]);
+        assert_eq!(audio(&mut chain), (0.375, 0.75));
+        chain.set_macros(&[]);
+        assert_eq!(audio(&mut chain), (0.234375, 0.46875));
+        assert_eq!(chain.macro_level(1), None);
     }
 
     fn impulse(chain: &mut Chain, len: usize) -> Vec<f32> {

@@ -739,6 +739,8 @@ pub enum EditTarget {
     /// The name of member `.2` (its id) of the container at place (`.0`, `.1`): a track and slot, or a rack row and
     /// `container::CHANNEL` (Lemon Studio's design, `crate::container_ui::rename`).
     MemberName(u16, u8, u32),
+    MacroName(u32, u8),
+    MacroRange(u32, u8, u32, u16),
     SurfaceControl(u32, usize, crate::control_surface_ui::Field),
     /// The mixer track menu's Insert multiple...: how many tracks to insert in front of this one.
     MixerInsert(u16),
@@ -3944,6 +3946,10 @@ pub fn start_edit(s: &mut State, target: EditTarget, at: (f32, f32)) {
         EditTarget::MixerName(n) => crate::edit::mixer::name(&s.session, n),
         EditTarget::SlotName(t, k) => crate::edit::mixer::slot_name(&s.session, t, k).unwrap_or_default(),
         EditTarget::MemberName(t, k, id) => crate::edit::container::member(&s.session, t, k, id).map(|m| m.shown().to_string()).unwrap_or_default(),
+        EditTarget::MacroName(owner, id) => crate::container_ui::macro_control(s, owner, id).map(|m| m.name).unwrap_or_default(),
+        EditTarget::MacroRange(owner, id, member, item) => crate::container_ui::macro_control(s, owner, id)
+            .and_then(|m| m.links.into_iter().find(|l| (l.member, l.item) == (member, item)))
+            .map(|l| format!("{}..{}", l.low * 100.0, l.high * 100.0)).unwrap_or_default(),
         EditTarget::SurfaceControl(owner, output, field) => crate::control_surface_ui::edit_text(s, owner, output, field),
         EditTarget::MixerInsert(_) => "2".into(),
         EditTarget::MixerGroup(_) => String::new(),
@@ -4073,6 +4079,12 @@ pub fn commit_edit(s: &mut State) {
             }
         }
         EditTarget::MemberName(t, k, id) => crate::container_ui::rename(s, t, k, id, &text),
+        EditTarget::MacroName(owner, id) => {
+            s.message = crate::container_ui::apply_macro(s, owner, crate::container::MacroEdit::Rename { id, name: text });
+        }
+        EditTarget::MacroRange(owner, id, member, item) => {
+            s.message = crate::container_ui::set_macro_range(s, owner, id, member, item, &text);
+        }
         EditTarget::SurfaceControl(owner, output, field) => {
             s.message = crate::control_surface_ui::accept(s, owner, output, field, &text).err();
         }

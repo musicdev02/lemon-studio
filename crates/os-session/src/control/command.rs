@@ -719,6 +719,8 @@ pub enum Command {
     SetContainerAudioRoutes { container: u32, routes: Option<Vec<ContainerAudioRouteIn>> },
     /// Instruments receiving this channel's notes. Null restores the default fan-out.
     SetContainerNoteInputs { container: u32, members: Option<Vec<u32>> },
+    /// Edit a macro control or one of its mapped member parameters.
+    EditContainerMacros { container: u32, edit: crate::edit::container::MacroEdit },
     /// Plugin `plugin` (its identity, else its name; an instrument with `instrument`, in a channel's container only)
     /// at the end of the container, from its defaults: an effect wet only, an instrument at the container's instrument
     /// levels. The result names its member id.
@@ -1675,6 +1677,7 @@ impl Command {
             Command::RemoveMember { .. } => crate::container::REMOVE,
             Command::SetContainerAudioRoutes { .. } => "Container audio routing",
             Command::SetContainerNoteInputs { .. } => "Container note inputs",
+            Command::EditContainerMacros { edit, .. } => edit.label(),
             Command::AddMember { instrument: false, .. } => crate::container::ADD,
             Command::AddMember { instrument: true, .. } => crate::container::ADD_INSTRUMENT,
             Command::ReplaceMember { .. } => crate::container::REPLACE,
@@ -1856,6 +1859,7 @@ impl Command {
             Command::SetSlotOutput { .. } => Taken::EffectOutputs(p.effect_outputs.clone()),
             // A wrap moves plugins and what names them across the project.
             Command::WrapEffects { .. } | Command::WrapInstrument { .. } => Taken::Project(Box::new(Side::of(s))),
+            Command::EditContainerMacros { edit: crate::container::MacroEdit::Delete { .. }, .. } => Taken::Project(Box::new(Side::of(s))),
             Command::SetClipLfo { channel, .. } => Taken::Lfo(*channel, Box::new(clip_lfo(p, *channel)?.clone())),
             Command::SetMidiOut { channel, .. } => Taken::Channel(Box::new(p.channels[channel_row(p, *channel)?].clone())),
             Command::SetMember { container, .. }
@@ -1863,6 +1867,7 @@ impl Command {
             | Command::RemoveMember { container, .. }
             | Command::SetContainerAudioRoutes { container, .. }
             | Command::SetContainerNoteInputs { container, .. }
+            | Command::EditContainerMacros { container, .. }
             | Command::AddMember { container, .. }
             | Command::ReplaceMember { container, .. } => match crate::edit::container::id_place(s, *container).ok_or_else(|| format!("no container {container}"))? {
                 (row, crate::container::CHANNEL) => Taken::Channel(Box::new(p.channels[usize::from(row)].clone())),
@@ -3713,6 +3718,15 @@ impl Command {
                 crate::edit::container::set_note_inputs(s, row, members)?;
                 s.touched.repaint = true;
                 none
+            }
+            Command::EditContainerMacros { container, edit } => {
+                let (t, k) = crate::edit::container::id_place(s, container).ok_or_else(|| format!("no container {container}"))?;
+                let added = crate::edit::container::edit_macros(s, t, k, edit)?;
+                s.touched.repaint = true;
+                match added {
+                    Some(id) => Ok(serde_json::json!({ "macro": id })),
+                    None => none,
+                }
             }
             Command::AddMember { container, plugin, instrument } => {
                 let (t, k) = crate::edit::container::id_place(s, container).ok_or_else(|| format!("no container {container}"))?;

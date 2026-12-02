@@ -45,6 +45,12 @@ pub fn name(s: &State, t: u32) -> String {
     if let Some((m, k, id, wet)) = crate::edit::container::level_of(&s.session, target::decode(t)) {
         return crate::edit::container::level_name(&s.session, m, k, id, wet);
     }
+    if let Some((m, k, id)) = crate::container::target_place(&s.session, target::decode(t))
+        && let Ok(id) = u8::try_from(id)
+        && let Some((_, name, _)) = crate::container_ui::macro_automation(s, m, k, id)
+    {
+        return name;
+    }
     match target::decode(t) {
         Target::Tempo => "Tempo".into(),
         Target::MainVolume => "Main volume".into(),

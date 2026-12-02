@@ -45,6 +45,8 @@ pub enum KnobId {
     /// window, `crate::container`; Lemon Studio's design: spec plugins/patcher/README.md §4.3). It shows the level the
     /// chain plays, an automated one included.
     Member(u16, u8, u32, bool),
+    /// A container's macro position, by patch place and stable control ID.
+    Macro(u16, u8, u8),
 }
 
 /// The controls of an automation clip's LFO, each over its stored range: switch (off, on), mode (multiply, add),
@@ -317,6 +319,10 @@ impl KnobId {
                 let level = Some(f64::from(v));
                 Some(Command::SetMember { container, member, wet: level.filter(|_| wet), dry: level.filter(|_| !wet), name: None, color: None, icon: None, auto_bypass: None, threaded: None })
             }
+            KnobId::Macro(t, k, id) => {
+                let container = crate::edit::container::place_id(s, t, k)?.0;
+                Some(Command::EditContainerMacros { container, edit: crate::container::MacroEdit::Set { id, value: v } })
+            }
             KnobId::Strum(_) | KnobId::Arp(_) | KnobId::PianoDlg(_) => None,
         }
     }
@@ -354,6 +360,7 @@ impl crate::session::Session {
             KnobId::AutoLfo(row, k) => k.pos(self.clip_lfo(row).unwrap_or(&os_model::clip_lfo::ClipLfo::default())),
             KnobId::MidiOut(row, k) => k.pos(&crate::lemon_midi_out::row_settings(&self.project, row).unwrap_or_default()),
             KnobId::Member(t, k, id, wet) => crate::edit::container::level(self, t, k, id, wet).unwrap_or(0.0),
+            KnobId::Macro(t, k, id) => crate::container::macros(self, t, k).into_iter().find(|m| m.id == id)?.value,
         })
     }
 

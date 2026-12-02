@@ -231,6 +231,10 @@ limits. Disabled controls show their availability in the hint panel. [Project ro
   saved with the container. **Audio routing** opens a stereo graph where cables connect member outputs to inputs.
   Parallel paths mix at each destination with aligned latency. Right-click a destination to adjust cable gain or
   disconnect a cable. The graph is saved in `.lemon` and each change has an Undo step.
+- In a Container's **Macros** panel, one named knob can control several member parameters. Choose **Connect to**
+  and pick each destination. Edit the percentages at the two ends of the knob's travel to narrow or reverse the
+  range. Macros can drive member wet and dry levels, record pattern events, or follow automation clips. Native
+  projects keep the controls and their connections. Removing a connection restores its previous value.
 - Imported Patcher slots open as containers when their linked effects form a serial chain or a supported
   single-bus stereo graph. Patches with sidechains, event links or multiple audio buses retain their original state.
 - Instrument containers: the channel rack menu's Wrap in container (the original's Patcherize) moves a plugin
@@ -468,7 +472,7 @@ and Touch controller. Kept with the program's settings, not the project. Which w
 - Edit clip destinations in the clip's panel. Start with a control's menu or create a free clip from ADD and assign
   one or more targets. Internal controller links to Peak and Formula outputs can be edited and persist in native saves.
 - **Control Surface** hosts named faders, knobs, latching or momentary switches, and X/Y pads with two separately
-  linkable outputs. A layout supports up to 32 output IDs.
+  linkable outputs. A layout supports up to 32 controls.
   Save and apply reusable layout presets from the editor or mixer slot. A preset keeps the output IDs of unique
   controls with matching names and types. Undo restores the previous controls and their routes together.
 - Single-control **MIDI Learn** pins a device input to a control in the project. **Override global mapping** stores

@@ -59,12 +59,13 @@ const CONTROL_SURFACE_XY: &str = "X/Y Control Surface pads";
 const CONTROL_SURFACE_EXPANDED: &str = "Expanded Control Surface layouts";
 const CONTAINER_AUDIO_ROUTING: &str = "Container audio routing";
 const CONTAINER_NOTE_INPUTS: &str = "Container note inputs";
+const CONTAINER_MACROS: &str = "Container macros";
 const PROJECT_MIDI: &str = "Project MIDI links";
 const PROJECT_EXPRESSIVE_MIDI: &str = "Project expressive MIDI links";
 const PROJECT_NRPN: &str = "Project NRPN links";
 pub const FEATURES: &[&str] = &[
     CONTROL_SURFACE, CONTROL_SURFACE_LAYOUT, CONTROL_SURFACE_TYPES, CONTROL_SURFACE_MOMENTARY, CONTROL_SURFACE_EXPANDED, CONTROL_SURFACE_XY,
-    CONTAINER_AUDIO_ROUTING, CONTAINER_NOTE_INPUTS, PROJECT_MIDI, PROJECT_EXPRESSIVE_MIDI, PROJECT_NRPN,
+    CONTAINER_AUDIO_ROUTING, CONTAINER_NOTE_INPUTS, CONTAINER_MACROS, PROJECT_MIDI, PROJECT_EXPRESSIVE_MIDI, PROJECT_NRPN,
 ];
 
 /// The features of [`FEATURES`] that `s` uses.
@@ -98,13 +99,15 @@ fn used(s: &crate::session::Session) -> Vec<&'static str> {
         .filter(|slot| slot.name == crate::container::CONTAINER).map(|slot| slot.state.as_slice());
     let channels = p.channels.iter().filter(|ch| crate::container::is_container_channel(ch))
         .filter_map(|ch| ch.plugin_state.as_deref());
-    if slots.chain(channels).any(crate::container::has_audio_routes) {
+    let mut containers = slots.chain(channels);
+    if containers.clone().any(crate::container::has_audio_routes) {
         features.push(CONTAINER_AUDIO_ROUTING);
     }
-    if p.channels.iter().filter(|ch| crate::container::is_container_channel(ch))
-        .filter_map(|ch| ch.plugin_state.as_deref()).any(crate::container::has_note_inputs)
-    {
+    if containers.clone().any(crate::container::has_note_inputs) {
         features.push(CONTAINER_NOTE_INPUTS);
+    }
+    if containers.any(crate::container::has_macros) {
+        features.push(CONTAINER_MACROS);
     }
     if crate::remote::project_links(s).next().is_some() {
         features.push(PROJECT_MIDI);

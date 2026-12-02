@@ -76,7 +76,7 @@ impl KnobUi for KnobId {
             KnobId::MasterVol | KnobId::Send(..) => 0.8,
             KnobId::ChanVol(_) => 0.78125,
             KnobId::SlotMix(..) => 1.0,
-            KnobId::Swing => 0.0,
+            KnobId::Swing | KnobId::Macro(..) => 0.0,
             // A member's levels as Add effect starts them: wet only.
             KnobId::Member(.., wet) => f32::from(u8::from(wet)),
             KnobId::Arp(k) => crate::arpeggiate::Settings::default().get(k),
@@ -156,6 +156,8 @@ impl State {
             KnobId::PianoDlg(k) => self.piano_dlg.get(k),
             // What the chain plays while its list is open (`container::shown_level`).
             KnobId::Member(t, k, id, wet) => crate::container_ui::shown_level(self, t, k, id, wet),
+            KnobId::Macro(t, k, n) => crate::container::live_macro_value(&self.session, t, k, n)
+                .or_else(|| self.session.knob(id)).unwrap_or(0.0),
             _ => self.session.knob(id).unwrap_or(0.0),
         }
     }
@@ -262,6 +264,11 @@ impl State {
             KnobId::Member(t, k, id, wet) => {
                 let name = crate::edit::container::members(&self.session, t, k).and_then(|l| l.into_iter().find(|m| m.id == id)).map_or_else(|| "Effect".into(), |m| m.shown().to_string());
                 crate::container::level_text(&name, wet, n)
+            }
+            KnobId::Macro(t, k, id) => {
+                let name = crate::container::macros(&self.session, t, k).into_iter()
+                    .find(|m| m.id == id).map_or_else(|| "Macro".to_owned(), |m| m.name);
+                format!("{name}: {:.0}%", n * 100.0)
             }
             // "EQ band 1 (low shelf) level: 0.0dB", "... freq: 90Hz", "... width: 0.27" (spec: ui/mixer.md §8).
             KnobId::Eq(_, b, f) => {

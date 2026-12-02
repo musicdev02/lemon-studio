@@ -5976,6 +5976,7 @@ impl App {
             s.session.project.mixer.iter().find(|m| m.index == t).and_then(|m| m.name.clone()).unwrap_or_else(|| if t == 0 { "Master".into() } else { format!("Bus {t}") })
         };
         Some(match *a {
+            Action::Knob(crate::knobs::KnobId::Macro(t, k, id)) => return crate::container_ui::macro_automation(s, t, k, id),
             Action::Knob(crate::knobs::KnobId::ChanVol(row)) => {
                 let ch = chan(row).filter(|ch| ch.kind != ChannelKind::Automation)?;
                 (target::channel(ch.index, target::CHANNEL_VOLUME), format!("{} - Channel volume", chan_name(row)), ch.volume)

@@ -250,6 +250,8 @@ pub enum MCmd {
     /// container in the current track's slot `.0`, as `Member` addresses it: the member's own name and colour, one undo
     /// step each (`crate::container_ui::edit_own`).
     MemberRename(u8, usize),
+    EditMacro(u32, crate::container::MacroEdit),
+    MacroText(crate::playlist::EditTarget),
     MemberColor(u8, usize, Option<Rgb>),
     MemberRandomColor(u8, usize),
     /// The slot menu's Scaling ▸: the hosted plugin's window at this percent, `None` = Main (`Plugins::editor_scales`).
@@ -1984,6 +1986,11 @@ fn run_now(app: &mut App, c: MCmd) -> Option<String> {
             if let Some(m) = crate::edit::container::members(&s.session, t, slot).and_then(|l| l.get(i).cloned()) {
                 crate::playlist::start_edit(s, EditTarget::MemberName(t, slot, m.id), at);
             }
+            None
+        }
+        MCmd::EditMacro(owner, edit) => crate::container_ui::apply_macro(s, owner, edit),
+        MCmd::MacroText(target) => {
+            crate::playlist::start_edit(s, target, at);
             None
         }
         MCmd::MemberColor(slot, i, c) => {

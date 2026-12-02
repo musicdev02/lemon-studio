@@ -340,6 +340,7 @@ fn op_name(c: &Command) -> &'static str {
         Command::SetMember { .. } => "set_member",
         Command::SetContainerAudioRoutes { .. } => "set_container_audio_routes",
         Command::SetContainerNoteInputs { .. } => "set_container_note_inputs",
+        Command::EditContainerMacros { .. } => "edit_container_macros",
         Command::WrapEffects { .. } => "wrap_effects",
         Command::WrapInstrument { .. } => "wrap_instrument",
         Command::MoveMember { .. } => "move_member",
