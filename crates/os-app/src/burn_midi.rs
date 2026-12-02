@@ -352,6 +352,24 @@ mod tests {
         assert_eq!(app.state.session.project.channels[0].misc.arp.direction, 1);
     }
 
+    #[test]
+    fn burning_a_sequence_template_is_one_undoable_edit() {
+        use os_model::arp_templates::Template;
+        let mut app = app_with(&[note(0, 96, 60)]);
+        let cur = app.state.pattern();
+        let a = &mut app.state.session.project.get_mut().channels[0].misc.arp;
+        a.template = Some(Template::RootPulse);
+        a.direction = 1;
+        crate::rack::run(&mut app, crate::rack::RCmd::BurnMidi(0, false));
+        assert_eq!(keys(&notes_of(&app, cur, 0)), [(0, 24, 60), (24, 24, 72), (48, 24, 60), (72, 24, 67)]);
+        assert_eq!(notes_of(&app, cur, 1).len(), 1);
+        assert_eq!(app.state.session.project.channels[0].misc.arp.direction, 0);
+        crate::history_ui::undo(&mut app.state);
+        assert_eq!(keys(&notes_of(&app, cur, 0)), [(0, 96, 60)]);
+        let a = &app.state.session.project.channels[0].misc.arp;
+        assert_eq!((a.direction, a.template), (1, Some(Template::RootPulse)));
+    }
+
     /// New pattern: the echoes go into the next empty pattern, which becomes the current one; the pattern burnt from
     /// keeps its notes. One undo step.
     #[test]

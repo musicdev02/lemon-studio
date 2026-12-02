@@ -12,7 +12,8 @@
 //! same frame of reference as Lemon Sampler's pages: the page's top-left is FL (4, 72).
 // spec: ui/plugin-window.md (Misc tab), plugins/lemon-sampler.md §9 (Misc page layout)
 
-pub use crate::misc::{default_of, range_of, MiscVals, CHORD_ENTRIES, M};
+pub use crate::misc::{default_of, range_of, MiscVals, ARP_CHOICE_MAX, CHORD_ENTRIES, M};
+use os_model::{arp_templates::Template, chords};
 use os_theme::design::lemon as brand;
 use os_theme::{Color, Palette};
 use os_ui::kit::lemon::{self as lk, plug};
@@ -27,18 +28,16 @@ const OY: f32 = 72.0;
 pub const PAGE_W: f32 = 560.0;
 pub const PAGE_H: f32 = 390.0;
 
-/// The name of arpeggio chord `k` (`M::ArpChord`): -1 = the held notes, 0 = the note alone, `k >= 1` = entry `k` of
-/// the chords file. Only entries 1, 7, 10 and 72 are known (their intervals 4,3 / 4,4 / 4,3,2 / 3,2,2,3); the others
-/// show their number.
+/// The name of a chord, scale, or original rack arpeggio sequence.
 pub fn chord_name(k: i32) -> String {
     match k {
-        -1 => "Held notes".into(),
+        -1 => "Held notes (sustain)".into(),
         0 => "Note alone".into(),
-        1 => "Major".into(),
-        7 => "Augmented".into(),
-        10 => "Major 6".into(),
-        72 => "Minor pentatonic".into(),
-        k => format!("Chord {k}"),
+        k if (1..=CHORD_ENTRIES).contains(&k) => {
+            let entry = &chords::ENTRIES[k as usize - 1];
+            if k as usize >= chords::FIRST_SCALE { format!("{} scale", entry.name) } else { entry.name.into() }
+        }
+        k => Template::from_choice(k).map_or_else(|| format!("Chord {k}"), |template| template.name().into()),
     }
 }
 
@@ -433,7 +432,7 @@ pub fn list_on_right(m: M) -> bool {
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn list_entries(m: M) -> Vec<(String, f32)> {
     match m {
-        M::ArpChord => (-1..=CHORD_ENTRIES).map(|k| (chord_name(k), k as f32)).collect(),
+        M::ArpChord => (-1..=ARP_CHOICE_MAX).map(|k| (chord_name(k), k as f32)).collect(),
         _ => {
             let (lo, hi) = range_of(m);
             let dash = matches!(kind(m), Kind::Spin { dash: true });
@@ -1026,9 +1025,10 @@ mod tests {
         // The arpeggiator's values as the file stores them (spec: audio/channel-misc.md "Settings").
         assert_eq!(value_text(M::ArpDir, 3.0), "up and down (bounce)");
         assert_eq!(value_text(M::ArpDir, 4.0), "up and down (sticky)");
-        assert_eq!((value_text(M::ArpChord, -1.0), value_text(M::ArpChord, 0.0), value_text(M::ArpChord, 1.0)), ("Held notes".into(), "Note alone".into(), "Major".into()));
+        assert_eq!((value_text(M::ArpChord, -1.0), value_text(M::ArpChord, 0.0), value_text(M::ArpChord, 1.0)), ("Held notes (sustain)".into(), "Note alone".into(), "Major".into()));
+        assert_eq!((chord_name(35), chord_name(chords::FIRST_SCALE as i32)), ("Minor Seventh add 11th".into(), "Major scale".into()));
         let chords = list_entries(M::ArpChord);
-        assert_eq!((chords.len(), chords[0].1, chords[chords.len() - 1].1), (90, -1.0, 88.0));
+        assert_eq!((chords.len(), chords[0].1, chords[chords.len() - 1].1), (ARP_CHOICE_MAX as usize + 2, -1.0, ARP_CHOICE_MAX as f32));
         assert_eq!((value_text(M::ArpRepeat, 1.0), list_entries(M::ArpRepeat).len()), ("1".into(), 6));
         assert_eq!(value_text(M::VolMid, 100.0), "100");
     }

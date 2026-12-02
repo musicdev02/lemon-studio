@@ -880,6 +880,7 @@ pub fn load(file: &FlpFile) -> Result<Project, ProjectError> {
         p.channels.push(ch);
     }
     crate::lemon::load_full_porta(file, &mut p.channels);
+    crate::lemon::load_arp_templates(file, &mut p.channels);
     for &i in &l.links {
         let d = events[i].data().unwrap_or(&[]);
         let ch = u16::from_le_bytes([d[2], d[3]]);
@@ -4924,7 +4925,7 @@ mod tests {
                 os_model::Tracking { mid: 80, pan: 0.5, mod_x: -0.25, mod_y: 1.0 },
                 os_model::Tracking { mid: 72, pan: -1.0, mod_x: 0.0, mod_y: 0.5 },
             ],
-            arp: os_model::Arpeggio { direction: 4, time: 600.0 / 997.0, gate: 0.625, range: 0, repeat: 3, slide: true, chord: 7 },
+            arp: os_model::Arpeggio { direction: 4, time: 600.0 / 997.0, gate: 0.625, range: 0, repeat: 3, slide: true, chord: 7, template: None },
             echo: os_model::Echo {
                 feed: 0.375,
                 time: 0.125,

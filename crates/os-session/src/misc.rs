@@ -7,7 +7,7 @@
 // spec: ui/plugin-window.md (Misc tab)
 
 #![allow(deprecated)] // writes the project directly (`crate::locked`; control-plane step 14 removes this)
-use os_model::{Channel, ChannelMisc};
+use os_model::{Channel, ChannelMisc, arp_templates::Template};
 
 fn bi_in(v: f32) -> f32 {
     ((v - 0.5) * 2.0).clamp(-1.0, 1.0)
@@ -80,7 +80,9 @@ pub fn get(misc: &ChannelMisc, m: M) -> f32 {
         M::ArpRange => a.range as f32,
         M::ArpRepeat => a.repeat as f32,
         M::ArpSlide => flag(a.slide),
-        M::ArpChord => a.chord as f32,
+        M::ArpChord => a.template.map_or_else(|| {
+            if a.chord > CHORD_ENTRIES { 0 } else { a.chord.max(-1) }
+        }, Template::choice) as f32,
         M::EchoFeed => e.feed,
         M::EchoPan => bi_out(e.pan),
         M::EchoModX => bi_out(e.mod_x),
@@ -131,7 +133,13 @@ pub fn put(misc: &mut ChannelMisc, m: M, v: f32) {
         M::ArpRange => misc.arp.range = whole(v),
         M::ArpRepeat => misc.arp.repeat = whole(v),
         M::ArpSlide => misc.arp.slide = on(v),
-        M::ArpChord => misc.arp.chord = v.round() as i32,
+        M::ArpChord => {
+            let choice = v.round() as i32;
+            misc.arp.template = Template::from_choice(choice);
+            if misc.arp.template.is_none() {
+                misc.arp.chord = choice;
+            }
+        }
         M::EchoFeed => misc.echo.feed = v,
         M::EchoPan => misc.echo.pan = bi_in(v),
         M::EchoModX => misc.echo.mod_x = bi_in(v),
@@ -396,7 +404,7 @@ pub fn range_of(m: M) -> (f32, f32) {
         M::ArpRepeat => (1.0, 6.0),
         M::Echoes => (0.0, 10.0),
         M::ArpDir => (0.0, 5.0),
-        M::ArpChord => (-1.0, CHORD_ENTRIES as f32),
+        M::ArpChord => (-1.0, ARP_CHOICE_MAX as f32),
         M::Root | M::VolMid | M::KeyMid => (0.0, 131.0),
         M::Fine => (-100.0, 100.0),
         _ => (0.0, 1.0),
@@ -405,7 +413,8 @@ pub fn range_of(m: M) -> (f32, f32) {
 
 /// Entries of FL 24.1's chords file, which the stored arpeggio chord `k >= 1` names (spec: audio/channel-misc.md
 /// "Settings", "The chords file").
-pub const CHORD_ENTRIES: i32 = 88;
+pub const CHORD_ENTRIES: i32 = os_model::chords::ENTRIES.len() as i32;
+pub const ARP_CHOICE_MAX: i32 = Template::LowHigh.choice();
 
 #[cfg(test)]
 mod tests {

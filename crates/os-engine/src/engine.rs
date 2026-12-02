@@ -10339,6 +10339,45 @@ mod tests {
     }
 
     #[test]
+    fn rack_arpeggio_template_agrees_in_pattern_song_burn_and_live() {
+        use os_model::{Clip, arp_templates::Template};
+        let note = long_note(0, 96, 0);
+        let mut p = song(vec![note], vec![Clip::new(192, 384, 0, ClipSource::Pattern(1))]);
+        p.tempo = Some(120.0);
+        p.channels[0].kind = ChannelKind::Plugin;
+        p.channels[0].misc.arp.direction = 1;
+        let scheduled = |p: &Project, mode, offset| scheduled_notes(p, mode).into_iter()
+            .map(|(tick, len, _, key, _)| (tick - offset, len, key)).collect::<Vec<_>>();
+        assert_eq!(scheduled(&p, PlayMode::Pattern(1), 0), [(0, 96, 60)], "default held notes sustain");
+
+        for (template, pitches) in [(Template::RootPulse, [60, 72, 60, 67]), (Template::RetriggerHeld, [60; 4])] {
+            p.channels[0].misc.arp.template = Some(template);
+            let expected: Vec<_> = [0, 24, 48, 72].into_iter().zip(pitches).map(|(tick, key)| (tick, 24, key)).collect();
+            assert_eq!(scheduled(&p, PlayMode::Pattern(1), 0), expected);
+            assert_eq!(scheduled(&p, PlayMode::Song, 192), expected);
+            let burn = crate::channel_notes::generate_before(&p.channels[0], &[note], p.ppq, 96).unwrap();
+            assert_eq!(burn.iter().map(|n| (u64::from(n.position), u64::from(n.length), n.key)).collect::<Vec<_>>(), expected);
+
+            let trace = Arc::new(Mutex::new(Probe { log: Vec::new(), held: Vec::new(), at: 0 }));
+            let mut e = Engine::with_instruments(&p, &mut SampleLibrary::default(), 48000, PlayMode::Pattern(1), &[(0, trace.clone())]);
+            e.clear_schedule();
+            e.note_on_midi(0, 60, 100, 2);
+            for _ in 0..96 {
+                e.render_tick();
+            }
+            e.note_off(0, 60);
+            e.render_tick();
+            let trace = trace.lock().unwrap();
+            let events: Vec<_> = trace.log.iter().map(|&(frame, on, key, _)| (frame, on, u16::from(key))).collect();
+            let expected: Vec<_> = expected.into_iter().flat_map(|(tick, length, key)| {
+                [(tick * 250, true, key), ((tick + length) * 250, false, key)]
+            }).collect();
+            assert_eq!(events, expected);
+            assert!(trace.held.is_empty());
+        }
+    }
+
+    #[test]
     fn delayed_notes_respect_the_pattern_window_and_gate_repeated_steps() {
         use os_model::Clip;
         let step = Note { repeat: 14, ..Note::step(0, 0) };

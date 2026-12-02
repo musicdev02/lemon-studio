@@ -135,6 +135,37 @@ pub const SOUNDFONT_QUALITY: u8 = 209;
 pub const VOCODER_CONTOUR: u8 = 210;
 /// `LMex` event: the measured musical length of rendered or recorded audio clips.
 pub const CLIP_TIMELINE_LENGTHS: u8 = 211;
+/// `LMex` event: the native arpeggiator template for each channel that uses one.
+pub const ARP_TEMPLATES: u8 = 212;
+
+/// A version byte, u32 count, and then one u16 channel row plus one template ID per entry.
+pub fn arp_templates_event(project: &os_model::Project) -> Event {
+    let mut payload = vec![1, 0, 0, 0, 0];
+    let mut count = 0u32;
+    for (row, channel) in project.channels.iter().enumerate() {
+        let (Ok(row), Some(template)) = (u16::try_from(row), channel.misc.arp.template) else { continue };
+        payload.extend_from_slice(&row.to_le_bytes());
+        payload.push(template as u8);
+        count += 1;
+    }
+    payload[1..5].copy_from_slice(&count.to_le_bytes());
+    Event::new(ARP_TEMPLATES, Value::var(payload))
+}
+
+pub(crate) fn load_arp_templates(file: &FlpFile, channels: &mut [os_model::Channel]) {
+    if !is_lemon(file) {
+        return;
+    }
+    let Some(bytes) = data(file, ARP_TEMPLATES) else { return };
+    let [1, a, b, c, d, rows @ ..] = bytes.as_slice() else { return };
+    let count = u32::from_le_bytes([*a, *b, *c, *d]) as usize;
+    for entry in rows.chunks_exact(3).take(count) {
+        let row = usize::from(u16::from_le_bytes([entry[0], entry[1]]));
+        if let (Some(channel), Some(template)) = (channels.get_mut(row), os_model::arp_templates::Template::from_id(entry[2])) {
+            channel.misc.arp.template = Some(template);
+        }
+    }
+}
 
 /// Whether `file` is a `.lemon` file (its first chunk is `LMhd`).
 pub fn is_lemon(file: &FlpFile) -> bool {
@@ -246,5 +277,30 @@ mod tests {
         assert_eq!(again.chunks.iter().filter(|c| c.tag == EXTRA).count(), 1);
         to_flp(&mut again);
         assert_eq!(again.to_bytes().unwrap(), plain.to_bytes().unwrap());
+    }
+
+    #[test]
+    fn arpeggio_sequences_round_trip_over_legacy_chords() {
+        use os_model::arp_templates::Template;
+        let mut project = crate::project::load(&flp()).unwrap();
+        project.channels[0].kind = os_model::ChannelKind::Sampler;
+        let arp = &mut project.channels[0].misc.arp;
+        arp.chord = 7;
+        arp.template = Some(Template::MinorTurn);
+        let mut file = crate::project::create(&project).unwrap();
+        let unknown = Event::new(230, Value::var([3, 5, 8]));
+        to_lemon(&mut file, &[unknown, arp_templates_event(&project)]).unwrap();
+        let mut file = FlpFile::parse(&file.to_bytes().unwrap()).unwrap();
+        let arp = crate::project::load(&file).unwrap().channels[0].misc.arp;
+        assert_eq!((arp.chord, arp.template), (7, Some(Template::MinorTurn)));
+
+        project.channels[0].misc.arp.template = None;
+        to_lemon(&mut file, &[arp_templates_event(&project)]).unwrap();
+        assert_eq!(data(&file, 230), Some(vec![3, 5, 8]));
+        let arp = crate::project::load(&file).unwrap().channels[0].misc.arp;
+        assert_eq!((arp.chord, arp.template), (7, None));
+        to_flp(&mut file);
+        let arp = crate::project::load(&file).unwrap().channels[0].misc.arp;
+        assert_eq!((arp.chord, arp.template), (7, None));
     }
 }

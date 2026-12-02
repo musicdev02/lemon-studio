@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 
 use os_model::{Channel, ChannelMisc, Note};
+use os_model::arp_templates::Template;
 
 /// The time law: a stored gate, time shift or arpeggio time `v` (1024 = one step) in ticks (spec:
 /// audio/channel-misc.md "The time law").
@@ -322,6 +323,7 @@ struct Arps {
     range: u32,
     repeat: u32,
     chord: i32,
+    template: Option<Template>,
     /// Arpeggio time in ticks, the note length (gate) in ticks; hold; slide.
     t: u32,
     g: u32,
@@ -344,7 +346,12 @@ impl Arps {
             direction: a.direction,
             range: a.range.min(6),
             repeat: a.repeat.clamp(1, 6),
-            chord: a.chord,
+            chord: match a.template {
+                Some(Template::RetriggerHeld) => -1,
+                Some(_) => 0,
+                None => a.chord,
+            },
+            template: a.template,
             t,
             g: (t * gate_stored / 48).max(1),
             hold: time >= TIME_OFF,
@@ -356,8 +363,11 @@ impl Arps {
         }
     }
 
-    /// The chord's notes: offsets in cents from the note (chord 0 or more), or the held notes (chord -1).
+    /// The template or chord's offsets in cents from the input note, or the pitches of the held notes.
     fn chord_notes(&self, held: Option<&[Play]>) -> Vec<Entry> {
+        if let Some(offsets) = self.template.and_then(Template::offsets) {
+            return offsets.iter().map(|&offset| Entry { pitch: f32::from(offset) * 100.0, held: None }).collect();
+        }
         if let Some(h) = held.filter(|h| !h.is_empty()) {
             return h.iter().map(|p| Entry { pitch: p.pitch, held: Some(*p) }).collect();
         }
@@ -482,7 +492,8 @@ impl Arps {
     }
 
     fn holds_only_sounding_key(&self, lead: &Lead) -> bool {
-        lead.colour.is_some() && lead.list.len() == 1 && lead.sounding.is_some_and(|s| lead.list[0].held.is_some_and(|h| h.pitch == s.pitch))
+        self.template != Some(Template::RetriggerHeld) && lead.colour.is_some() && lead.list.len() == 1
+            && lead.sounding.is_some_and(|s| lead.list[0].held.is_some_and(|h| h.pitch == s.pitch))
     }
 
     fn next_work(&self, lead: &Lead) -> Option<u32> {

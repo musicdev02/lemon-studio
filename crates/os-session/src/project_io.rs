@@ -128,7 +128,10 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut
     if let Err(e) = os_flp::project::complete_layout(&proj, &mut file) {
         return (Err(e.to_string()), format!("Save failed: {e}"));
     }
-    let lost = os_flp::project::unsaved_parts(&proj, &file);
+    let mut lost = os_flp::project::unsaved_parts(&proj, &file);
+    if crate::project_files::is_flp(target) && proj.channels.iter().any(|channel| channel.misc.arp.template.is_some()) {
+        lost.push("arpeggiator sequence templates");
+    }
     // Added mixer tracks are written before the hidden last track (spec: flp/events/mixer.md "Adding tracks").
     let result = os_flp::project::apply(&proj, &mut file)
         .map_err(|e| e.to_string())
@@ -140,6 +143,7 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut
                 extra.insert(at, ids);
                 extra.insert(at + 1, crate::lemon_state::recording_takes(&proj));
                 extra.push(crate::lemon_state::clip_timeline_lengths(&proj));
+                extra.push(os_flp::lemon::arp_templates_event(&proj));
             }
             crate::project_io::lemon_or_flp(&mut file, target, extra)
         })

@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -11,13 +12,18 @@ use os_model::{Channel, ChannelMisc};
 use crate::misc::*;
 
 /// A Misc tab edit of rack row `row`: the channel model, its hosted Lemon Sampler (root / fine), then playback.
-/// No undo step, as in FL (measured 2026-10-28).
+/// The arpeggio source is one undo step. Other Misc tweaks follow the existing no-step behavior.
 pub fn set(app: &mut crate::app::App, row: usize, m: M, v: f32) {
     let s = &mut app.state;
     crate::mixer::track_ids(s);
     let Some(channel) = s.session.project.channels.get(row).map(|c| c.id.0) else { return };
     let c = crate::control::command::Command::SetMisc { channel, values: [(m.key(), v)].into() };
-    if let Err(e) = crate::control_ui::run(s, vec![c]) {
+    let result = if m == M::ArpChord {
+        crate::control_ui::command(s, "Arpeggiator template", None, vec![c]).map(drop)
+    } else {
+        crate::control_ui::run(s, vec![c]).map(drop)
+    };
+    if let Err(e) = result {
         s.message = Some(e);
     }
     s.session.dirty = true;
@@ -38,10 +44,28 @@ pub fn menu(app: &crate::app::App, row: usize, m: M, x: f32, y: f32) -> crate::p
         return Popup { x, y, items: vec![PItem::new("Reset", Cmd::Misc(row, m, mp::default_of(m)))], sub: None, scroll: [0; 2] };
     }
     let cur = app.state.session.project.channels.get(row).map_or(mp::default_of(m), |ch| get(&ch.misc, m));
-    let items = mp::list_entries(m)
-        .into_iter()
-        .map(|(label, v)| PItem::new(label, Cmd::Misc(row, m, v)).mark(Mark::Radio((v - cur).abs() < 0.5)))
-        .collect();
+    let entries = mp::list_entries(m);
+    let item = |label, v: f32| PItem::new(label, Cmd::Misc(row, m, v)).mark(Mark::Radio((v - cur).abs() < 0.5));
+    let items = if m == M::ArpChord {
+        use os_model::{arp_templates::Template, chords::FIRST_SCALE};
+        let retrigger = Template::RetriggerHeld.choice();
+        let mut base = Vec::new();
+        let mut chords = Vec::new();
+        let mut scales = Vec::new();
+        let mut sequences = Vec::new();
+        for (label, value) in entries {
+            let choice = value as i32;
+            let group = if choice <= 0 || choice == retrigger { &mut base }
+                else if choice < FIRST_SCALE as i32 { &mut chords }
+                else if choice <= CHORD_ENTRIES { &mut scales }
+                else { &mut sequences };
+            group.push(item(label, value));
+        }
+        base.extend([PItem::sub("Chords", chords), PItem::sub("Scales", scales), PItem::sub("Sequences", sequences)]);
+        base
+    } else {
+        entries.into_iter().map(|(label, value)| item(label, value)).collect()
+    };
     Popup { x, y, items, sub: None, scroll: [0; 2] }
 }
 
@@ -65,4 +89,24 @@ mod tests {
         assert!(menu(&app, 0, M::ArpChord, 0.0, 0.0).items.len() > 1, "the chord list");
     }
 
+    #[cfg(plugin_windows)]
+    #[test]
+    fn template_picker_groups_named_entries_and_checks_its_choice() {
+        use crate::playlist::{Cmd, Mark};
+        let mut app = crate::app::App::new(None);
+        app.state.session.project = crate::locked::Locked::new(crate::projects::test_project());
+        let picker = |app: &crate::app::App| menu(app, 0, M::ArpChord, 0.0, 0.0);
+        let groups = picker(&app);
+        let labels: Vec<_> = groups.items.iter().map(|item| item.label.as_ref()).collect();
+        assert_eq!(labels, ["Held notes (sustain)", "Note alone", "Held notes (retrigger)", "Chords", "Scales", "Sequences"]);
+        assert_eq!(groups.items[3].children[0].label, "Major");
+        assert_eq!(groups.items[4].children[0].label, "Major scale");
+        let item = &groups.items[5].children[0];
+        assert_eq!(item.label, "Root Pulse");
+        let &Cmd::Misc(row, target, value) = &item.cmd else { panic!("sequence choice is not actionable") };
+        set(&mut app, row, target, value);
+        assert_eq!(picker(&app).items[5].children[0].mark, Mark::Radio(true));
+        crate::history_ui::undo(&mut app.state);
+        assert_eq!(picker(&app).items[0].mark, Mark::Radio(true));
+    }
 }

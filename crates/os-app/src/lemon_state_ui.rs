@@ -186,6 +186,8 @@ mod tests {
         let d = dir("round");
         let path = d.join("State.lemon");
         let mut app = with_state();
+        let template = os_model::arp_templates::Template::LowHigh;
+        crate::misc_ui::set(&mut app, 1, crate::misc::M::ArpChord, template.choice() as f32);
         app.save_to(path.clone());
         assert!(!app.unsaved());
         let file = os_flp::FlpFile::parse(&std::fs::read(&path).unwrap()).unwrap();
@@ -197,13 +199,14 @@ mod tests {
         want.extend([
             lemon::TRACK_LOCKS, lemon::NOTE_LOCKS, lemon::FEATURES, lemon::OBJECT_IDS,
             lemon::RECORDING_TAKES, lemon::FULL_PORTA_OFF, lemon::PLAYLIST_HEIGHTS, lemon::PATTERN_GROUPS,
-            lemon::SOUNDFONT_QUALITY, lemon::VOCODER_CONTOUR, lemon::CLIP_TIMELINE_LENGTHS,
+            lemon::SOUNDFONT_QUALITY, lemon::VOCODER_CONTOUR, lemon::CLIP_TIMELINE_LENGTHS, lemon::ARP_TEMPLATES,
         ]);
         assert_eq!(ids, want);
         let mut back = App::new(None);
         back.open(path.clone());
         assert!(!back.unsaved(), "the state read back is the saved state");
         let s = &back.state;
+        assert_eq!(s.session.project.channels[1].misc.arp.template, Some(template));
         let ch = s.session.project.channels[1].id.0;
         assert_eq!(crate::playlist::icons(&s.session.project).get(&IconOwner::Channel(ch)), Some(&Icon::Mic));
         assert_eq!(crate::playlist::icons(&s.session.project).get(&IconOwner::Track(2)), Some(&Icon::Star));

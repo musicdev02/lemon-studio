@@ -11,6 +11,7 @@
 //! Units are the project's own: positions and lengths in ticks (see [`Project::ppq`]),
 //! levels as normalized `f64`s. File encodings live in `os-flp`, not here.
 
+pub mod arp_templates;
 pub mod chords;
 pub mod clip_lfo;
 pub mod crossfade;
@@ -1159,6 +1160,8 @@ pub struct Arpeggio {
     pub slide: bool,
     /// -1 = the held notes, 0 = the note alone, k >= 1 = entry k of the chords file.
     pub chord: i32,
+    /// A native rack template. `chord` stays available for projects exported to FLP.
+    pub template: Option<arp_templates::Template>,
 }
 
 impl Arpeggio {
@@ -1168,7 +1171,7 @@ impl Arpeggio {
 
 impl Default for Arpeggio {
     fn default() -> Self {
-        Arpeggio { direction: 0, time: Arpeggio::TIME_DEFAULT, gate: 1.0, range: 1, repeat: 1, slide: false, chord: -1 }
+        Arpeggio { direction: 0, time: Arpeggio::TIME_DEFAULT, gate: 1.0, range: 1, repeat: 1, slide: false, chord: -1, template: None }
     }
 }
 
