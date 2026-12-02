@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
 use std::thread::JoinHandle;
 
-use lemon_soundfont::{sf2::Font, state::State};
+use lemon_soundfont::{sf2::{Font, MAX_ROUND_ROBIN}, state::State};
 use os_engine::{Instrument, TransportInfo};
 use os_host::SharedPlugin;
 use os_model::ChannelKind;
@@ -43,6 +43,7 @@ pub struct Mapping {
     pub velocity: [u8; 2],
     /// A forward sustain loop as a half-open frame range.
     pub loop_frames: Option<[u32; 2]>,
+    pub cycle: bool,
     embedded: Option<EmbeddedSource>,
 }
 
@@ -76,7 +77,7 @@ impl Mapping {
             let end = end.checked_add(1)?;
             (end.saturating_sub(start) >= MIN_LOOP_FRAMES).then_some([start, end])
         });
-        Self { path, low: root, high: root, root, velocity: [0, 127], loop_frames, embedded: None }
+        Self { path, low: root, high: root, root, velocity: [0, 127], loop_frames, cycle: false, embedded: None }
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -99,11 +100,22 @@ impl Mapping {
     }
 }
 
-fn validate_mappings(mappings: &[Mapping]) -> Result<(), String> {
+pub fn validate_mappings(mappings: &[Mapping]) -> Result<(), String> {
     if !(1..=MAX_MAPPED_ZONES).contains(&mappings.len()) {
         return Err(format!("Add 1–{MAX_MAPPED_ZONES} sample zones"));
     }
-    mappings.iter().try_for_each(Mapping::validate)
+    mappings.iter().try_for_each(Mapping::validate)?;
+    let mut cycle = mappings.iter().filter(|zone| zone.cycle);
+    if let Some(first) = cycle.next() {
+        let count = cycle.clone().count() + 1;
+        if !(2..=MAX_ROUND_ROBIN).contains(&count) {
+            return Err(format!("Mark 2–{MAX_ROUND_ROBIN} zones to cycle"));
+        }
+        if cycle.any(|zone| (zone.low, zone.high, zone.velocity) != (first.low, first.high, first.velocity)) {
+            return Err("Cycling zones must share the same key and velocity ranges".into());
+        }
+    }
+    Ok(())
 }
 
 /// Audition the same bank representation and note-off behavior the exported instrument uses.
@@ -121,12 +133,17 @@ pub fn preview(mappings: &[Mapping], key: u8, velocity: u8) -> Result<os_engine:
     use lemon_soundfont::dsp::{Engine, Patch};
     let mut engine = Engine::new(RATE as f32);
     engine.set_patch(Some(Arc::new(Patch { font: Arc::new(font), preset: Some(0), overrides: Default::default() })));
-    let mut left = vec![0.0; PREVIEW_HOLD + PREVIEW_RELEASE];
+    let count = zones.iter().filter(|zone| zone.cycle).count();
+    let (notes, hold, tail) = if count > 1 { (count, RATE as usize / 8, RATE as usize / 8) }
+        else { (1, PREVIEW_HOLD, PREVIEW_RELEASE) };
+    let mut left = vec![0.0; notes * (hold + tail)];
     let mut right = vec![0.0; left.len()];
-    engine.note_on(key, f32::from(velocity) / 127.0, None);
-    engine.render(&mut left[..PREVIEW_HOLD], &mut right[..PREVIEW_HOLD]);
-    engine.note_off(key, None);
-    engine.render(&mut left[PREVIEW_HOLD..], &mut right[PREVIEW_HOLD..]);
+    for (l, r) in left.chunks_mut(hold + tail).zip(right.chunks_mut(hold + tail)) {
+        engine.note_on(key, f32::from(velocity) / 128.0, None);
+        engine.render(&mut l[..hold], &mut r[..hold]);
+        engine.note_off(key, None);
+        engine.render(&mut l[hold..], &mut r[hold..]);
+    }
     Ok(os_engine::sample::Sample { rate: RATE, left, right })
 }
 
@@ -394,7 +411,7 @@ fn mapped_zones(mappings: Vec<Mapping>, signals: &Signals) -> Result<Vec<Zone>, 
         }
         zones.push(Zone {
             low: mapping.low, high: mapping.high, root: mapping.root, rate: sample.rate,
-            velocity: mapping.velocity, loop_frames: mapping.loop_frames, left: sample.left, right: sample.right,
+            velocity: mapping.velocity, loop_frames: mapping.loop_frames, cycle: mapping.cycle, left: sample.left, right: sample.right,
         });
         signals.completed.fetch_add(1, Ordering::Relaxed);
     }
@@ -477,7 +494,7 @@ fn capture(source: &SharedPlugin, settings: Settings, plan: &[CaptureNote], temp
                 *sample *= i as f32 / fade as f32;
             }
         }
-        zones.push(Zone { low, high, root, rate: RATE, loop_frames: None, velocity: velocity_range, left, right });
+        zones.push(Zone { low, high, root, rate: RATE, loop_frames: None, velocity: velocity_range, cycle: false, left, right });
         signals.completed.fetch_add(1, Ordering::Relaxed);
     }
     if !zones.iter().any(|z| z.left.iter().chain(&z.right).any(|sample| sample.abs() > 1.0 / 32_767.0)) {
@@ -520,6 +537,67 @@ mod tests {
         s.plugins = crate::plugins::Plugins::builtins();
         s.plugins.set_rate(RATE);
         s
+    }
+
+    #[test]
+    fn mapped_round_robin_repeats_abc_after_reopen_and_exports_fixed_programs() {
+        let (dir, mut s) = fixture("cycle");
+        let zones: Vec<_> = [440.0, 660.0, 880.0, 220.0].into_iter().enumerate().map(|(i, hz)| {
+            let path = dir.join(format!("Take {}.wav", i + 1));
+            let frames: Vec<_> = (0..4096).flat_map(|frame| {
+                let sample = (frame as f32 * std::f32::consts::TAU * hz / RATE as f32).sin() * 0.6;
+                [sample, sample * 0.5]
+            }).collect();
+            os_engine::wav::write_f32_stereo(&mut File::create(&path).unwrap(), RATE, &frames).unwrap();
+            let velocity = if i == 3 { [0, 127] } else { [32, 112] };
+            Mapping { cycle: i != 3, velocity, ..Mapping::from_sample(path, if i == 3 { 61 } else { 60 }) }
+        }).collect();
+        let freq = |frames: &[f32]| {
+            assert!(frames.iter().any(|n| n.abs() > 0.03));
+            let count = frames.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
+            count as f32 * RATE as f32 / frames.len() as f32
+        };
+        assert!(preview(&zones, 60, 113).is_err());
+        let preview = preview(&zones, 60, 112).unwrap();
+        let interval = RATE as usize / 4;
+        for (at, hz) in [440.0, 660.0, 880.0].into_iter().enumerate() {
+            assert!((freq(&preview.left[at * interval..at * interval + 2048]) - hz).abs() < 25.0);
+        }
+        assert!(validate_mappings(&zones[..1]).is_err());
+        let mut mismatch = zones.clone();
+        mismatch[1].high += 1;
+        assert!(validate_mappings(&mismatch).is_err());
+        let file = dir.join("Cycle.sf2");
+        let state = Job::map("Cycle", &file, zones).unwrap().finish().unwrap().unwrap().publish().unwrap();
+        let font = Font::open(&file).unwrap();
+        assert_eq!(font.round_robin.as_ref().unwrap().zones, [0, 1, 2]);
+        for program in 0..3 {
+            assert_eq!(font.voices(program, 60, 112).iter().map(|v| v.sample).collect::<Vec<_>>(), [program * 2, program * 2 + 1]);
+            assert_eq!(font.voices(program, 61, 127).iter().map(|v| v.sample).collect::<Vec<_>>(), [6, 7]);
+        }
+        assert_eq!(read_map(&file).unwrap().iter().map(|m| m.cycle).collect::<Vec<_>>(), [true, true, true, false]);
+
+        let row = crate::projects::add_plugin_channel_in(&mut s, crate::soundfont::FILE_NAME, "Cycle".into(), state);
+        let project = dir.join("Cycle.lemon");
+        let before = s.project.clone();
+        crate::project_io::write_in(&mut s, &project, before, Vec::new(), crate::project_io::WriteKind::Project, &mut |_| {}).0.unwrap();
+        let (_, reopened, _) = crate::project_io::read(&project).unwrap();
+        let mut back = session(reopened);
+        crate::soundfont::sync_soundfont(&mut back);
+        let mut plugin = back.plugins.hosted[&row].plugin.lock().unwrap();
+        for (key, hz) in [(60, 440.0), (60, 660.0), (61, 220.0), (60, 880.0), (60, 440.0)] {
+            let (mut left, mut right) = ([0.0; 2048], [0.0; 2048]);
+            plugin.note_on(0, key, 112.0 / 128.0);
+            Instrument::process(&mut *plugin, RATE, &mut left, &mut right);
+            assert!((freq(&left) - hz).abs() < 25.0, "key {key}: wanted {hz}, got {}", freq(&left));
+            plugin.note_off(0, key);
+            Instrument::process(&mut *plugin, RATE, &mut left, &mut right);
+        }
+        drop(plugin);
+        drop(back);
+        drop(s);
+        crate::plugins::sweep_retired();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

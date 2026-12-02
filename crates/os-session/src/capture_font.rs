@@ -4,7 +4,7 @@
 
 //! The SoundFont produced by Create instrument. One preset with rooted key and velocity zones.
 
-use lemon_soundfont::sf2::g;
+use lemon_soundfont::sf2::{ROUND_ROBIN_PREFIX, g};
 
 pub(super) struct Zone {
     pub low: u8,
@@ -13,6 +13,7 @@ pub(super) struct Zone {
     pub rate: u32,
     pub loop_frames: Option<[u32; 2]>,
     pub velocity: [u8; 2],
+    pub cycle: bool,
     pub left: Vec<f32>,
     pub right: Vec<f32>,
 }
@@ -32,23 +33,19 @@ pub(super) fn encode(name: &str, zones: &[Zone]) -> Vec<u8> {
     }
     chunk(&mut info, b"INAM", &bank_name);
 
+    let cycle: Vec<_> = zones.iter().enumerate().filter_map(|(i, zone)| zone.cycle.then_some(i)).collect();
+    if !cycle.is_empty() {
+        let indices = cycle.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
+        let mut comment = format!("{ROUND_ROBIN_PREFIX}{indices}").into_bytes();
+        comment.push(0);
+        if comment.len() % 2 != 0 { comment.push(0); }
+        chunk(&mut info, b"ICMT", &comment);
+    }
+
     let mut sample_data = Vec::new();
     let mut headers = Vec::new();
-    let mut bags = Vec::new();
-    let mut generators = Vec::new();
-    let mut modulators = Vec::new();
+    let mut local_generators = Vec::with_capacity(zones.len() * 2);
     let layered = zones.iter().any(|zone| zone.velocity != [0, 127]);
-    if layered {
-        // Globally replace the standard velocity-dependent attenuation and filter modulators.
-        // The source's captured layers already contain these changes in level and timbre.
-        word(&mut bags, 0, 0);
-        for (source, target) in [(0x0502, g::ATTENUATION), (0x0102, g::FILTER_FC)] {
-            word(&mut modulators, source, target as u16);
-            modulators.extend([0; 6]);
-        }
-    }
-    let mod_count = (modulators.len() / 10) as u16;
-    modulators.extend([0; 10]);
     let mut offset = 0;
     for (n, zone) in zones.iter().enumerate() {
         for (side, samples) in [&zone.left, &zone.right].into_iter().enumerate() {
@@ -69,7 +66,7 @@ pub(super) fn encode(name: &str, zones: &[Zone]) -> Vec<u8> {
             sample_data.extend([0; 92]);
             offset = end + 46;
 
-            word(&mut bags, (generators.len() / 4) as u16, mod_count);
+            let mut generators = Vec::new();
             let range = u16::from_le_bytes([zone.low, zone.high]);
             word(&mut generators, g::KEY_RANGE as u16, range);
             if layered {
@@ -84,34 +81,70 @@ pub(super) fn encode(name: &str, zones: &[Zone]) -> Vec<u8> {
                 word(&mut generators, g::SAMPLE_MODES as u16, 3);
             }
             word(&mut generators, g::SAMPLE_ID as u16, index);
+            local_generators.push(generators);
         }
     }
-    let terminal_bag = (bags.len() / 4) as u16;
-    word(&mut bags, (generators.len() / 4) as u16, mod_count);
-    word(&mut generators, 0, 0);
     headers.extend(label("EOS"));
     headers.extend([0; 26]);
-
     let mut sample_list = b"sdta".to_vec();
     chunk(&mut sample_list, b"smpl", &sample_data);
-    let mut instrument = label(name).to_vec();
-    instrument.extend(0u16.to_le_bytes());
-    instrument.extend(label("EOI"));
-    instrument.extend(terminal_bag.to_le_bytes());
-    let mut preset = Vec::new();
-    for (name, bag) in [(name, 0u16), ("EOP", 1)] {
-        preset.extend(label(name));
-        word(&mut preset, 0, 0); // program and bank
-        preset.extend(bag.to_le_bytes());
-        preset.extend([0; 12]);
+
+    let mut instrument = Vec::new();
+    let mut bags = Vec::new();
+    let mut generators = Vec::new();
+    let mut modulators = Vec::new();
+    // Instrument 0 holds every authored zone for reopening the editor. Public programs use
+    // ordinary instruments that link just one member of the cycle.
+    for selected in std::iter::once(None).chain(cycle.iter().copied().map(Some)) {
+        instrument.extend(label(name));
+        instrument.extend(((bags.len() / 4) as u16).to_le_bytes());
+        if layered {
+            // Captured layers already carry any velocity-dependent level and timbre.
+            word(&mut bags, (generators.len() / 4) as u16, (modulators.len() / 10) as u16);
+            for (source, target) in [(0x0502, g::ATTENUATION), (0x0102, g::FILTER_FC)] {
+                word(&mut modulators, source, target as u16);
+                modulators.extend([0; 6]);
+            }
+        }
+        for (index, local) in local_generators.iter().enumerate() {
+            if selected.is_none_or(|active| index / 2 == active || cycle.binary_search(&(index / 2)).is_err()) {
+                word(&mut bags, (generators.len() / 4) as u16, (modulators.len() / 10) as u16);
+                generators.extend_from_slice(local);
+            }
+        }
     }
+    instrument.extend(label("EOI"));
+    instrument.extend(((bags.len() / 4) as u16).to_le_bytes());
+    word(&mut bags, (generators.len() / 4) as u16, (modulators.len() / 10) as u16);
+    word(&mut generators, 0, 0);
+    modulators.extend([0; 10]);
+
+    let mut preset = Vec::new();
+    let mut preset_bags = Vec::new();
     let mut preset_generators = Vec::new();
-    word(&mut preset_generators, g::INSTRUMENT as u16, 0);
+    let programs = cycle.len().max(1) as u16;
+    for program in 0..=programs {
+        let terminal = program == programs;
+        let preset_name = match program {
+            0 => name.to_owned(),
+            _ if terminal => "EOP".into(),
+            _ => format!("Alternative {}", program + 1),
+        };
+        preset.extend(label(&preset_name));
+        word(&mut preset, if terminal { 0 } else { program }, 0);
+        preset.extend(program.to_le_bytes());
+        preset.extend([0; 12]);
+        word(&mut preset_bags, program, 0);
+        let selected_instrument = if cycle.is_empty() { 0 } else { program + 1 };
+        if !terminal {
+            word(&mut preset_generators, g::INSTRUMENT as u16, selected_instrument);
+        }
+    }
     word(&mut preset_generators, 0, 0);
 
     let mut tables = b"pdta".to_vec();
     for (tag, data) in [
-        (b"phdr", preset.as_slice()), (b"pbag", &[0, 0, 0, 0, 1, 0, 0, 0]), (b"pmod", &[0; 10]),
+        (b"phdr", preset.as_slice()), (b"pbag", &preset_bags), (b"pmod", &[0; 10]),
         (b"pgen", &preset_generators), (b"inst", &instrument), (b"ibag", &bags), (b"imod", &modulators),
         (b"igen", &generators), (b"shdr", &headers),
     ] {

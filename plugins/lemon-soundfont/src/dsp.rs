@@ -829,6 +829,7 @@ pub struct Engine {
     reverb: Option<crate::effects::Reverb>,
     /// Frames the effects' tails still ring after the last voice.
     tail: usize,
+    next_round_robin: usize,
 }
 
 impl Engine {
@@ -847,6 +848,7 @@ impl Engine {
             chorus: None,
             reverb: None,
             tail: 0,
+            next_round_robin: 0,
         }
     }
 
@@ -864,6 +866,12 @@ impl Engine {
     }
 
     pub fn set_patch(&mut self, p: Option<Arc<Patch>>) {
+        let same_program = self.patch.as_ref().zip(p.as_ref()).is_some_and(|(old, new)| {
+            Arc::ptr_eq(&old.font, &new.font) && old.preset == new.preset
+        });
+        if !same_program {
+            self.next_round_robin = 0;
+        }
         let ov = p.as_ref().map(|p| p.overrides).unwrap_or_default();
         self.overrides = ov;
         self.controls.cc[1] = ov.mod_wheel.clamp(0, 127) as f32 / 128.0;
@@ -871,6 +879,7 @@ impl Engine {
     }
 
     pub fn reset(&mut self) {
+        self.next_round_robin = 0;
         for v in self.voices.drain(..) {
             self.ended.push((v.key, v.id));
         }
@@ -890,7 +899,7 @@ impl Engine {
             self.ended.push((key, id));
             return;
         };
-        let Some(p) = patch.preset else {
+        let Some(mut p) = patch.preset else {
             self.ended.push((key, id));
             return;
         };
@@ -898,6 +907,10 @@ impl Engine {
         if midi_vel == 0 {
             self.ended.push((key, id));
             return;
+        }
+        if p == 0 && let Some(cycle) = patch.font.round_robin.as_ref().filter(|cycle| cycle.matches(key, midi_vel)) {
+            p = self.next_round_robin;
+            self.next_round_robin = (p + 1) % cycle.zones.len();
         }
         let specs = patch.font.voices(p, key, midi_vel);
         if specs.is_empty() {

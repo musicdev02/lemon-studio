@@ -162,6 +162,7 @@ impl App {
                 FHit::Folder => crate::sample_map_ui::browse(self),
                 FHit::Auto => crate::sample_map_ui::audition(self),
                 FHit::Check(0) => draft.remove(),
+                FHit::Check(1) => draft.toggle_cycle(),
                 FHit::Tile(i) => draft.select(usize::from(i)),
                 FHit::Field(i) => draft.focus(usize::from(i)),
                 FHit::Main => return self.form_accept(),

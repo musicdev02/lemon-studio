@@ -24,14 +24,17 @@ pub fn read_map(path: &Path) -> Result<Vec<Mapping>, String> {
 }
 
 fn compatible_map(path: &Path, font: &Font) -> Option<Vec<Mapping>> {
-    let [preset] = font.presets.as_slice() else { return None };
-    let [instrument] = font.instruments.as_slice() else { return None };
-    let [preset_zone] = preset.zones.as_slice() else { return None };
-    if preset.bank != 0 || preset.program != 0 || preset.global.is_some() || !preset_zone.mods.is_empty()
-        || preset_zone.gens != [(g::INSTRUMENT as u16, 0)]
-    {
-        return None;
+    let cycle = font.round_robin.as_ref().map(|cycle| cycle.zones.as_slice()).unwrap_or(&[]);
+    if cycle.is_empty() {
+        let [preset] = font.presets.as_slice() else { return None };
+        let [preset_zone] = preset.zones.as_slice() else { return None };
+        if font.instruments.len() != 1 || preset.bank != 0 || preset.program != 0 || preset.global.is_some()
+            || !preset_zone.mods.is_empty() || preset_zone.gens != [(g::INSTRUMENT as u16, 0)]
+        {
+            return None;
+        }
     }
+    let instrument = font.instruments.first()?;
 
     let layered = instrument.global.is_some();
     if let Some(global) = &instrument.global {
@@ -108,7 +111,7 @@ fn compatible_map(path: &Path, font: &Font) -> Option<Vec<Mapping>> {
         let embedded = EmbeddedSource {
             pcm: Arc::clone(&font.data), starts: [left.start as usize, right.start as usize], frames: length, rate, zone: i,
         };
-        let mapping = Mapping { path: path.into(), low, high, root, velocity, loop_frames, embedded: Some(embedded) };
+        let mapping = Mapping { path: path.into(), low, high, root, velocity, loop_frames, cycle: cycle.binary_search(&i).is_ok(), embedded: Some(embedded) };
         mapping.validate().ok()?;
         result.push(mapping);
     }

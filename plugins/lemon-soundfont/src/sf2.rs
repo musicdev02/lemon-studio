@@ -158,7 +158,7 @@ pub fn default_modulators() -> Vec<Modulator> {
     ]
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Zone {
     /// Generators the zone sets (operator, raw amount).
     pub gens: Vec<(u16, i16)>,
@@ -209,6 +209,23 @@ pub struct SampleHeader {
     pub kind: u16,
 }
 
+pub const ROUND_ROBIN_PREFIX: &str = "Lemon Studio round-robin v1 ";
+pub const MAX_ROUND_ROBIN: usize = 8;
+
+/// Programs 0 through N−1 are playable fixed alternatives. Instrument 0 retains the editable zone order.
+#[derive(Debug)]
+pub struct RoundRobin {
+    pub zones: Vec<usize>,
+    key: (u8, u8),
+    velocity: (u8, u8),
+}
+
+impl RoundRobin {
+    pub fn matches(&self, key: u8, velocity: u8) -> bool {
+        (self.key.0..=self.key.1).contains(&key) && (self.velocity.0..=self.velocity.1).contains(&velocity)
+    }
+}
+
 /// A whole SoundFont: its presets (sorted by bank, then program), instruments, sample headers and sample data
 /// (16-bit, as floats in −1..1).
 #[derive(Debug, Default)]
@@ -219,6 +236,7 @@ pub struct Font {
     pub samples: Vec<SampleHeader>,
     /// The sample data as stored (16-bit); a voice scales it by 1 / 32768 as it reads.
     pub data: Arc<Vec<i16>>,
+    pub round_robin: Option<RoundRobin>,
 }
 
 /// What one zone pair plays for a note: the sample, every generator's final value, and the modulators.
@@ -267,6 +285,7 @@ impl Font {
         }
         let mut font = Font::default();
         let (mut smpl, mut pdta): (&[u8], Vec<(&[u8], &[u8])>) = (&[], Vec::new());
+        let mut round_robin = None;
         for (id, body) in chunks(&b[12..]) {
             if id != b"LIST" || body.len() < 4 {
                 continue;
@@ -276,6 +295,9 @@ impl Font {
                 b"INFO" => {
                     if let Some((_, n)) = sub.iter().find(|(i, _)| *i == b"INAM") {
                         font.name = name20(n);
+                    }
+                    if let Some((_, comment)) = sub.iter().find(|(id, _)| *id == b"ICMT").filter(|(_, body)| body.len() <= 128) {
+                        round_robin = std::str::from_utf8(comment).ok().and_then(|text| text.trim_end_matches('\0').strip_prefix(ROUND_ROBIN_PREFIX));
                     }
                 }
                 b"sdta" => {
@@ -359,7 +381,44 @@ impl Font {
                 kind: u16_at(shdr, o + 44),
             });
         }
+        font.round_robin = round_robin.and_then(|text| font.parse_round_robin(text));
         Ok(font)
+    }
+
+    fn parse_round_robin(&self, text: &str) -> Option<RoundRobin> {
+        let zones: Vec<usize> = text.split(',').map(str::parse).collect::<Result<_, _>>().ok()?;
+        if !(2..=MAX_ROUND_ROBIN).contains(&zones.len()) || !zones.windows(2).all(|pair| pair[0] < pair[1])
+            || self.presets.len() != zones.len() || self.instruments.len() != zones.len() + 1
+        {
+            return None;
+        }
+        let origin = &self.instruments[0];
+        if origin.zones.len() % 2 != 0 || *zones.last()? >= origin.zones.len() / 2 {
+            return None;
+        }
+        let first = &origin.zones[zones[0] * 2];
+        let key = first.range(g::KEY_RANGE);
+        let velocity = first.range(g::VEL_RANGE);
+        if key.0 > key.1 || key.1 > 127 || velocity.0 > velocity.1 || velocity.1 > 127
+            || zones.iter().any(|&i| origin.zones[i * 2..i * 2 + 2].iter().any(|z| z.range(g::KEY_RANGE) != key || z.range(g::VEL_RANGE) != velocity))
+        {
+            return None;
+        }
+        for (program, (&selected, alternate)) in zones.iter().zip(self.instruments[1..].iter()).enumerate() {
+            let preset = &self.presets[program];
+            let [zone] = preset.zones.as_slice() else { return None };
+            if preset.program as usize != program || preset.bank != 0 || preset.global.is_some()
+                || !zone.mods.is_empty() || zone.gens != [(g::INSTRUMENT as u16, (program + 1) as i16)]
+                || alternate.global != origin.global
+            {
+                return None;
+            }
+            let expected = origin.zones.iter().enumerate().filter(|(i, _)| i / 2 == selected || zones.binary_search(&(i / 2)).is_err()).map(|(_, zone)| zone);
+            if !alternate.zones.iter().eq(expected) {
+                return None;
+            }
+        }
+        Some(RoundRobin { zones, key, velocity })
     }
 
     /// The preset at (bank, program), if the font has one.

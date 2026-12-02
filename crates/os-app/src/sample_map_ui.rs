@@ -17,7 +17,6 @@ pub const LABELS: [&str; 9] = [
     "Loop start frame", "Loop end (exclusive)",
 ];
 pub const ROWS: usize = 5;
-const PREVIEW_TIME: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Draft {
@@ -66,6 +65,7 @@ impl Draft {
         let edited = self.edited()?;
         let mut zones = self.zones.clone();
         zones[self.selected] = edited;
+        capture::validate_mappings(&zones)?;
         Ok(zones)
     }
 
@@ -108,6 +108,13 @@ impl Draft {
             self.zones.remove(self.selected);
             self.selected = self.selected.min(self.zones.len().saturating_sub(1));
             self.load_fields();
+            self.status = None;
+        }
+    }
+
+    pub fn toggle_cycle(&mut self) {
+        if let Some(zone) = self.zones.get_mut(self.selected) {
+            zone.cycle = !zone.cycle;
             self.status = None;
         }
     }
@@ -225,10 +232,11 @@ pub fn audition(app: &mut App) {
     let result = params.and_then(|(zones, key, velocity)| capture::preview(&zones, key, velocity));
     match result {
         Ok(sample) => {
+            let duration = Duration::from_secs_f64(sample.frames() as f64 / f64::from(sample.rate));
             app.state.browser_play = None;
             app.state.session.transport.preview_sample(sample);
             if let Some(draft) = top(app) {
-                draft.auditioning = Some(Instant::now() + PREVIEW_TIME);
+                draft.auditioning = Some(Instant::now() + duration);
                 draft.status = None;
             }
         }
@@ -275,6 +283,43 @@ mod tests {
             crate::instrument_capture_ui::tick(app);
             std::thread::yield_now();
         }
+    }
+
+    #[test]
+    fn rack_sample_map_cycles_marked_zones_and_reopens_the_published_group() {
+        let dir = std::env::temp_dir().join(format!("lemon-rack-cycle-editor-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::new(None);
+        app.state.session.plugins = crate::plugins::Plugins::builtins();
+        app.state.session.plugins.set_rate(48000);
+        let channels = app.state.session.project.channels.len();
+        crate::rack::run(&mut app, RCmd::MapSamples);
+        for i in 0..3 {
+            let file = dir.join(format!("Take {i}.wav"));
+            let frames: Vec<_> = (0..2000).flat_map(|frame| [(frame as f32 * (0.04 + i as f32 * 0.03)).sin() * 0.4; 2]).collect();
+            os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&file).unwrap(), 48000, &frames).unwrap();
+            app.dialog_drop(file);
+            for field in &mut top(&mut app).unwrap().fields[..3] {
+                field.set("60");
+            }
+            app.form_click(crate::project_forms::FHit::Check(1));
+        }
+        let bank = dir.join("Cycle.sf2");
+        crate::dialog::fake::answer(Some(bank.clone()));
+        app.dialog_key(&Key::Named(NamedKey::Enter), false, false);
+        finish(&mut app);
+        assert_eq!(app.state.session.project.channels.len(), channels + 1);
+        crate::dialog::fake::answer(Some(bank));
+        crate::rack::run(&mut app, RCmd::OpenSampleMap);
+        let draft = top(&mut app).unwrap();
+        assert_eq!(draft.zones.len(), 3);
+        assert!(draft.zones.iter().all(|zone| zone.cycle && zone.low == 60 && zone.high == 60));
+        app.dialog_key(&Key::Named(NamedKey::Escape), false, false);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(crate::instrument_capture_ui::TITLE));
+        assert_eq!(app.state.session.project.channels.len(), channels);
+        drop(app);
+        crate::plugins::sweep_retired();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

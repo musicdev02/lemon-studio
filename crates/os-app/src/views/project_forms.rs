@@ -35,7 +35,7 @@ pub fn paint(ui: &mut Ui, s: &State, m: &Modal, f: &Form) {
 #[cfg(feature = "stock-soundfont")]
 fn sample_map(ui: &mut Ui, s: &State, m: &Modal, draft: &crate::sample_map_ui::Draft) {
     use crate::sample_map_ui::{LABELS, ROWS, TITLE};
-    let r = place(s, m, 480.0, 352.0);
+    let r = place(s, m, 480.0, 380.0);
     frame(ui, r, TITLE);
     let list = Rect::new(r.x + 12.0, r.y + 34.0, r.w - 24.0, 104.0);
     panel(ui, list);
@@ -48,7 +48,7 @@ fn sample_map(ui: &mut Ui, s: &State, m: &Modal, draft: &crate::sample_map_ui::D
         if i == draft.selected || hovered {
             ui.c.fill_rect(row, ui.t.button_hi);
         }
-        let name = zone.label();
+        let name = if zone.cycle { format!("{} · cycle", zone.label()) } else { zone.label() };
         ui.c.push_clip(Rect::new(row.x + 6.0, row.y, row.w - 104.0, row.h));
         label(ui, row.x + 6.0, row.y + 2.0, &name, true);
         ui.c.pop_clip();
@@ -79,6 +79,9 @@ fn sample_map(ui: &mut Ui, s: &State, m: &Modal, draft: &crate::sample_map_ui::D
         } else {
             field(ui, rect, &draft.fields[i], draft.focus == Some(i), DHit::Form(FHit::Field(i as u8)), caption);
         }
+    }
+    if let Some(zone) = draft.zones.get(draft.selected) {
+        check(ui, list.x, r.y + 316.0, "Cycle this zone", zone.cycle, true, FHit::Check(1), "Cycle 2–8 marked zones with matching key and velocity ranges");
     }
     if let Some(status) = &draft.status {
         ui.c.push_clip(Rect::new(list.x, r.bottom() - 36.0, 210.0, 22.0));
