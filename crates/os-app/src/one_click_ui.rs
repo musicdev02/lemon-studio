@@ -392,6 +392,79 @@ mod tests {
     }
 
     #[test]
+    fn quick_record_keeps_the_partial_block_at_stop_and_record_off() {
+        use std::time::{Duration, Instant};
+
+        let _one = RECORDING.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("lemon-quick-immediate-stop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Two inputs.lemon");
+        let mut app = app();
+        app.state.set_song_mode(true);
+        let session = &mut app.state.session;
+        session.path = Some(path.clone());
+        session.project.get_mut().ppq = 96;
+        session.project.get_mut().tempo = Some(120.0);
+        session.project.get_mut().data_folder = Some(os_model::DataFolder { choice: os_model::DataFolder::RELATIVE, folder: String::new() });
+        let input = Input { device: "Test ASIO".into(), asio: true, first: 0, stereo: true };
+        for (tick, value, stop) in [(0, 0.2, true), (96, 0.6, false)] {
+            app.one_click_begin(input.clone(), None, false).unwrap();
+            app.state.session.transport.pretend_at(tick as f64, true);
+            app.state.session.rec.armed = true;
+            capture().push(17, |_, _| 0.99);
+            app.state.session.transport.pretend_input_tick(tick, 0, 48_000);
+            capture().push(250, |_, _| value);
+            app.state.session.transport.pretend_input_tick(tick + 1, 250, 48_000);
+            capture().push(137, |channel, _| if channel == 0 { value } else { -value });
+            if stop {
+                app.act(Action::Stop);
+            } else {
+                app.toggle_record();
+            }
+            // The input driver can deliver another block before the next UI update.
+            capture().push(211, |_, _| 0.9);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while crate::one_click::busy(&app.state.session) && Instant::now() < deadline {
+                app.one_click_tick();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(!crate::one_click::busy(&app.state.session));
+        }
+        app.act(Action::Stop);
+        let recordings = |app: &App| {
+            let session = &app.state.session;
+            crate::playlist::clips(session).iter().map(|clip| {
+                let os_model::ClipSource::Channel(channel) = clip.source else { panic!("audio clip") };
+                let source = session.project.channel(channel).unwrap().sample_path.as_ref().unwrap();
+                let audio = os_engine::sample::load(std::path::Path::new(source)).unwrap();
+                (clip.position, clip.timeline_length, audio.left.clone(), audio.right.clone())
+            }).collect::<Vec<_>>()
+        };
+        let takes = recordings(&app);
+        assert_eq!(takes.iter().map(|(tick, span, left, _)| (*tick, *span, left.len())).collect::<Vec<_>>(),
+            [(0, Some(2), 387), (96, Some(2), 387)], "each take ends in the partial block that was captured before the action");
+        for (take, value) in takes.iter().zip([0.2, 0.6]) {
+            assert!(take.2.iter().all(|&sample| sample == value));
+            assert!(take.3[..250].iter().all(|&sample| sample == value));
+            assert!(take.3[250..].iter().all(|&sample| sample == -value));
+        }
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(RECORDED));
+        assert_eq!(recordings(&app), takes[..1]);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(RECORDED));
+        crate::project_io::save(&mut app.state.session, &path).0.unwrap();
+        let mut reopened = self::app();
+        crate::project_io::open_headless(&mut reopened.state.session, &path).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while reopened.state.session.loading.is_some() && Instant::now() < deadline {
+            crate::project_io::host_tick(&mut reopened.state.session);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(reopened.state.session.loading.is_none());
+        assert_eq!(recordings(&reopened), takes);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn closing_finishes_quick_record_before_asking_to_save() {
         let _one = RECORDING.lock().unwrap_or_else(|e| e.into_inner());
         let mut app = app();
