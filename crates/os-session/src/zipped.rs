@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
+use sha2::{Digest, Sha256};
 
 
 /// Where a zip is unzipped when its own folder cannot be written to (a read-only drive, say): this folder in the user
@@ -81,6 +82,7 @@ fn unzip_with_limits(
     }
     let mut entries: Vec<Entry> = Vec::new();
     let mut declared_total: u64 = 0;
+    let mut signature = Sha256::new();
     for i in 0..a.len() {
         let f = a.by_index_raw(i).map_err(|e| e.to_string())?;
         if f.is_dir() {
@@ -92,6 +94,11 @@ fn unzip_with_limits(
             if declared_total > max_bytes {
                 return Err("the zip is too large to unzip".to_string());
             }
+            let name = rel.as_os_str().as_encoded_bytes();
+            signature.update((name.len() as u64).to_le_bytes());
+            signature.update(name);
+            signature.update(size.to_le_bytes());
+            signature.update(f.crc32().to_le_bytes());
             entries.push((i, rel, size));
         }
     }
@@ -101,16 +108,28 @@ fn unzip_with_limits(
         .min_by_key(|e| (e.1.components().count(), e.1.to_string_lossy().to_lowercase()))
         .map(|e| e.1.clone())
         .ok_or_else(|| "it holds no FLP project".to_string())?;
+    // Unfinished extraction folders may contain verified media, but the project is the last entry published.
+    entries.sort_by_key(|(_, path, _)| u8::from(is_project(path)) + u8::from(path == &project));
+    let signature = format!("{:x}", signature.finalize());
     total.store(declared_total, Ordering::Relaxed);
     let name = zip.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
     let stem = if portable_name(name) { name } else { "Project" };
     let beside = zip.parent().map(|d| if d.as_os_str().is_empty() { Path::new(".") } else { d });
     let mut first_error = None;
     for base in beside.into_iter().chain(fallback) {
-        let Some(dest) = folder_for(&mut a, base, stem, &entries, &project) else { continue };
+        let Some((dest, fresh)) = folder_for(&mut a, base, stem, &entries, &project, &signature) else { continue };
+        if fresh && let Err(error) = begin_extraction(base, &dest, &signature) {
+            first_error.get_or_insert_with(|| format!("{}: {error}", dest.display()));
+            continue;
+        }
         done.store(0, Ordering::Relaxed);
         match unzip_into(&mut a, &entries, &dest, done, max_bytes) {
-            Ok(()) => return Ok(dest.join(&project)),
+            Ok(()) => {
+                if pending_matches(&dest, &signature) {
+                    let _ = std::fs::remove_file(pending_marker(&dest));
+                }
+                return Ok(dest.join(&project));
+            }
             Err(e) => {
                 first_error.get_or_insert(e);
             }
@@ -119,24 +138,53 @@ fn unzip_with_limits(
     Err(first_error.unwrap_or_else(|| "no folder to unzip it into".into()))
 }
 
-/// The folder under `base` the zip goes into: `<stem>`, else `<stem> (2)` and on. One that exists is used again when
-/// it has this project and all its existing files match the archive byte for byte.
-fn folder_for<R: Read + io::Seek>(archive: &mut zip::ZipArchive<R>, base: &Path, stem: &str, entries: &[Entry], project: &Path) -> Option<PathBuf> {
-    (1..100).map(|n| if n == 1 { base.join(stem) } else { base.join(format!("{stem} ({n})")) }).find(|d| {
-        match std::fs::symlink_metadata(d) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return true,
+/// An existing directory can be reused if its files match the archive byte for byte and it either already has the
+/// project or was reserved by an earlier extraction of this archive.
+fn folder_for<R: Read + io::Seek>(archive: &mut zip::ZipArchive<R>, base: &Path, stem: &str, entries: &[Entry], project: &Path, signature: &str) -> Option<(PathBuf, bool)> {
+    for n in 1..100 {
+        let dir = if n == 1 { base.join(stem) } else { base.join(format!("{stem} ({n})")) };
+        match std::fs::symlink_metadata(&dir) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Some((dir, true)),
             Ok(m) if m.is_dir() => {}
-            _ => return false,
+            _ => continue,
         }
-        entries.iter().all(|entry| {
-            let Some(out) = destination(d, &entry.1) else { return false };
+        let resuming = pending_matches(&dir, signature);
+        if entries.iter().all(|entry| {
+            let Some(out) = destination(&dir, &entry.1) else { return false };
             match std::fs::symlink_metadata(&out) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => entry.1 != project,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => resuming || entry.1 != project,
                 Ok(m) if m.is_file() && m.len() == entry.2 => same_entry(archive, entry.0, &out),
                 _ => false,
             }
-        })
-    })
+        }) {
+            return Some((dir, false));
+        }
+    }
+    None
+}
+
+fn pending_marker(dest: &Path) -> PathBuf {
+    let name = dest.file_name().unwrap_or(dest.as_os_str());
+    let key = Sha256::digest(name.as_encoded_bytes());
+    dest.with_file_name(format!(".lemon-unzip-{key:x}"))
+}
+
+fn pending_matches(dest: &Path, signature: &str) -> bool {
+    let marker = pending_marker(dest);
+    std::fs::symlink_metadata(&marker).is_ok_and(|m| m.is_file() && m.len() == signature.len() as u64)
+        && std::fs::read_to_string(marker).is_ok_and(|key| key == signature)
+}
+
+fn begin_extraction(base: &Path, dest: &Path, signature: &str) -> io::Result<()> {
+    std::fs::create_dir_all(base)?;
+    std::fs::create_dir(dest)?;
+    if !pending_matches(dest, signature) {
+        if let Err(error) = crate::replace_file::write_new(&pending_marker(dest), |file| file.write_all(signature.as_bytes())) {
+            let _ = std::fs::remove_dir(dest);
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 /// Archive components are relative. An existing symlink in the destination may point outside it.
@@ -168,7 +216,6 @@ fn unzip_into<R: Read + io::Seek>(
     max_bytes: u64,
 ) -> Result<(), String> {
     let err = |p: &Path, e: &dyn std::fmt::Display| format!("{}: {e}", p.display());
-    std::fs::create_dir_all(dest).map_err(|e| err(dest, &e))?;
     let mut extracted: u64 = 0;
     for (i, rel, size) in entries {
         let out = destination(dest, rel).ok_or_else(|| err(rel, &"unsafe extraction destination"))?;
@@ -184,19 +231,16 @@ fn unzip_into<R: Read + io::Seek>(
         if let Some(d) = out.parent() {
             std::fs::create_dir_all(d).map_err(|e| err(d, &e))?;
         }
-        let part = crate::replace_file::beside(&out);
         let remaining = max_bytes.saturating_sub(extracted);
         let mut f = a.by_index(*i).map_err(|e| err(rel, &e))?;
-        let part_file = File::create_new(&part).map_err(|e| err(&part, &e))?;
-        let written = copy_limited(&mut f, io::BufWriter::new(part_file), done, remaining)
-            .and_then(|n| std::fs::rename(&part, &out).map(|()| n));
-        match written {
-            Ok(n) => extracted = extracted.saturating_add(n),
-            Err(e) => {
-                let _ = std::fs::remove_file(&part);
-                return Err(err(&out, &e));
+        let copied = crate::replace_file::write_new(&out, |file| {
+            let copied = copy_limited(&mut f, io::BufWriter::new(file), done, remaining.min(*size))?;
+            if copied != *size {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "archive entry is shorter than its declared size"));
             }
-        }
+            Ok(copied)
+        }).map_err(|e| err(&out, &e))?;
+        extracted = extracted.saturating_add(copied);
     }
     Ok(())
 }
@@ -355,26 +399,19 @@ pub fn write_zip(zip: &Path, flp: &[u8], pack: &Pack, done: &AtomicU64, total: &
             .compression_method(if stored { CompressionMethod::Stored } else { CompressionMethod::Deflated })
             .large_file(size >= u64::from(u32::MAX))
     };
-    let part = crate::replace_file::beside(zip);
-    let part_file = File::create_new(&part).map_err(|e| format!("{}: {e}", part.display()))?;
-    let write = || -> Result<(), String> {
-        let mut w = zip::ZipWriter::new(io::BufWriter::new(part_file));
-        w.start_file(pack.project.as_str(), options(&pack.project, flp.len() as u64)).map_err(|e| e.to_string())?;
-        w.write_all(flp).map_err(|e| e.to_string())?;
+    crate::replace_file::staged_write(zip, None, |file| {
+        let mut w = zip::ZipWriter::new(io::BufWriter::new(file));
+        w.start_file(pack.project.as_str(), options(&pack.project, flp.len() as u64))?;
+        w.write_all(flp)?;
         done.fetch_add(flp.len() as u64, Ordering::Relaxed);
         for ((file, name), size) in pack.files.iter().zip(&sizes) {
-            let mut r = File::open(file).map_err(|e| format!("{}: {e}", file.display()))?;
-            w.start_file(name.as_str(), options(name, *size)).map_err(|e| e.to_string())?;
-            copy(&mut r, &mut w, done).map_err(|e| format!("{}: {e}", file.display()))?;
+            let with_path = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", file.display()));
+            let mut r = File::open(file).map_err(with_path)?;
+            w.start_file(name.as_str(), options(name, *size))?;
+            copy(&mut r, &mut w, done).map_err(with_path)?;
         }
-        w.finish().map_err(|e| e.to_string())?.flush().map_err(|e| e.to_string())?;
-        std::fs::rename(&part, zip).map_err(|e| e.to_string())
-    };
-    let r = write();
-    if r.is_err() {
-        let _ = std::fs::remove_file(&part);
-    }
-    r
+        w.finish()?.flush()
+    }).map_err(|e| format!("{}: {e}", zip.display()))
 }
 
 // --- Both ---
@@ -425,6 +462,102 @@ mod tests {
         make_zip(&d.join("empty.zip"), &[("a.wav", b"a")]);
         assert!(unzip(&d.join("empty.zip"), None, &done, &total).is_err());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn interrupted_extract_hides_the_project_and_reuses_verified_media_on_retry() {
+        let d = temp("interrupted");
+        let zip = d.join("Song.zip");
+        let settings = crate::settings_file::SettingsStore::memory();
+        let mut session = crate::session::Session::new(crate::projects::default_project(&settings), crate::transport::Transport::new(None), settings.clone());
+        session.project.get_mut().channels[0].sample_path = Some("./First.wav".into());
+        let second = crate::projects::add_channel(session.project.get_mut());
+        session.project.get_mut().channels[second].sample_path = Some("./Second.wav".into());
+        let seed = d.join("Seed.lemon");
+        assert!(crate::project_io::save(&mut session, &seed).0.is_ok());
+        let bytes = std::fs::read(&seed).unwrap();
+        let wave = |level| {
+            let mut bytes = Vec::new();
+            os_engine::wav::write_f32_stereo(&mut bytes, 44_100, &[level; 882]).unwrap();
+            bytes
+        };
+        let first_media = wave(0.25);
+        let second_media = wave(-0.5);
+        let mut writer = zip::ZipWriter::new(File::create(&zip).unwrap());
+        let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        for (name, bytes) in [("Song.lemon", &bytes), ("First.wav", &first_media), ("Second.wav", &second_media)] {
+            writer.start_file(name, options).unwrap();
+            writer.write_all(bytes).unwrap();
+        }
+        writer.finish().unwrap();
+        let pristine = std::fs::read(&zip).unwrap();
+        let mut corrupt = pristine.clone();
+        let at = corrupt.windows(second_media.len()).position(|bytes| bytes == second_media).unwrap();
+        corrupt[at + second_media.len() - 1] ^= 1;
+        std::fs::write(&zip, corrupt).unwrap();
+
+        let (done, total) = (AtomicU64::new(0), AtomicU64::new(0));
+        let dest = d.join("Song");
+        let project = dest.join("Song.lemon");
+        assert!(unzip(&zip, None, &done, &total).is_err());
+        assert!(!project.exists(), "the project is published only after its media");
+        assert_eq!(Sha256::digest(std::fs::read(dest.join("First.wav")).unwrap()), Sha256::digest(&first_media));
+        assert!(!dest.join("Second.wav").exists());
+
+        std::fs::write(&zip, pristine).unwrap();
+        assert_eq!(unzip(&zip, None, &done, &total).unwrap(), project);
+        assert_eq!(std::fs::read(&project).unwrap(), bytes);
+        for (file, content) in [("First.wav", &first_media), ("Second.wav", &second_media)] {
+            assert_eq!(Sha256::digest(std::fs::read(dest.join(file)).unwrap()), Sha256::digest(content));
+        }
+        crate::project_io::open_headless(&mut session, &project).unwrap();
+        let moved = d.join("Moved.lemon");
+        session.set_tempo(146.0);
+        assert!(crate::project_io::save(&mut session, &moved).0.is_ok());
+        crate::project_io::open_headless(&mut session, &moved).unwrap();
+        assert_eq!(session.tempo(), 146.0);
+        for (row, content) in [&first_media, &second_media].into_iter().enumerate() {
+            let stored = session.project.channels[row].sample_path.as_deref().unwrap();
+            let actual = crate::plugins::resolve_sample(&settings, stored);
+            assert_eq!(Sha256::digest(std::fs::read(actual).unwrap()), Sha256::digest(content));
+        }
+        assert_eq!(std::fs::read_dir(dest).unwrap().count(), 3);
+        assert!(!pending_marker(&d.join("Song")).exists());
+        assert!(!d.join("Song (2)").exists());
+        os_engine::sample::set_thread_search_folders(Vec::new());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn failed_export_preserves_the_destination_and_retry_replaces_it_whole() {
+        let d = temp("export-interrupted");
+        let zip = d.join("Prior.zip");
+        make_zip(&zip, &[("Previous.lemon", b"original project")]);
+        let original = std::fs::read(&zip).unwrap();
+        #[cfg(unix)]
+        let mut old_reader = {
+            let reader = File::open(&zip).unwrap();
+            reader.lock_shared().unwrap();
+            reader
+        };
+        let media = d.join("Kick.wav");
+        let pack = Pack { project: "Next.lemon".into(), files: vec![(media.clone(), "Kick.wav".into())], ..Default::default() };
+        let (done, total) = (AtomicU64::new(0), AtomicU64::new(0));
+        assert!(write_zip(&zip, b"edited", &pack, &done, &total).is_err());
+        assert_eq!(std::fs::read(&zip).unwrap(), original);
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+        std::fs::write(&media, b"audio").unwrap();
+        write_zip(&zip, b"edited", &pack, &done, &total).unwrap();
+        assert_eq!(names(&zip), ["Next.lemon", "Kick.wav"]);
+        assert_eq!(std::fs::read(&media).unwrap(), b"audio");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2);
+        #[cfg(unix)]
+        {
+            let mut held_bytes = Vec::new();
+            old_reader.read_to_end(&mut held_bytes).unwrap();
+            assert_eq!(held_bytes, original);
+        }
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     /// Two samples of one name: the second is renamed, in the zip and in its project file.

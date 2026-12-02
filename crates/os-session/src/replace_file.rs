@@ -29,7 +29,7 @@ pub(crate) fn copy(source: &Path, target: &Path) -> io::Result<()> {
     staged_write(target, Some(permissions), |out| io::copy(&mut source, out).map(|_| ()))
 }
 
-fn staged_write(target: &Path, permissions: Option<Permissions>, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+pub(crate) fn staged_write(target: &Path, permissions: Option<Permissions>, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
     let tmp = beside(target);
     let mut f = File::create_new(&tmp)?;
     let written = (|| {
