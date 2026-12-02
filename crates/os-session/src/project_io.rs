@@ -1,4 +1,5 @@
 // Copyright (C) 2026 thacer13
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -81,11 +82,10 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, ext
     if ses.project != before {
         ses.dirty = true;
     }
-    // A file Lemon Studio made before the project had a playlist has no arrangement block (FL's files always have
-    // one): build it again from the model, which holds everything that file stored.
-    let lacks_playlist = ses.file.as_ref().and_then(|f| os_flp::project::load(f).ok()).is_some_and(|p| p.arrangements.is_empty()) && !ses.project.arrangements.is_empty();
     // A project that was not opened from a file gets a new FLP built from the model.
-    let mut file = if ses.file.is_none() || lacks_playlist {
+    let mut file = if let Some(file) = &ses.file {
+        file.clone()
+    } else {
         // The new file's blocks are the model's channels and mixer tracks in order.
         crate::project_io::settle_origins(ses.project.get_mut());
         // FL's files always have a playlist, and the mixer is stored after it (spec: flp/events/mixer.md).
@@ -99,17 +99,18 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, ext
             Ok(f) => f,
             Err(e) => return (Err(e.to_string()), format!("Save failed: {e}")),
         }
-    } else {
-        ses.file.clone().expect("checked")
     };
     // Deleted, cloned and moved channels are written by `apply` (os-flp `restructure`); it edits a copy so a failed
     // save leaves the loaded file as it was.
-    let lost = os_flp::project::unsaved_parts(&ses.project, &file);
     // Hosted CLAP / VST3 plugins are written as wrapped plugins with their current state (spec: flp/events/plugins.md).
     let mut proj = ses.project.clone();
     crate::edit::rack::as_saved(&mut proj);
     crate::project_plugins::store_hosted(&mut proj, &ses.plugins);
     edit(&mut proj);
+    if let Err(e) = os_flp::project::complete_layout(&proj, &mut file) {
+        return (Err(e.to_string()), format!("Save failed: {e}"));
+    }
+    let lost = os_flp::project::unsaved_parts(&proj, &file);
     // Added mixer tracks are written before the hidden last track (spec: flp/events/mixer.md "Adding tracks").
     let result = os_flp::project::apply(&proj, &mut file)
         .map_err(|e| e.to_string())
@@ -141,6 +142,7 @@ pub fn reset_hosted(ses: &mut Session) {
     ses.plugins.fx_failed.clear();
     ses.plugins.wrap_failed.clear();
     ses.plugins.native_failed.clear();
+    ses.plugins.not_found.clear();
     ses.transport.set_instruments(Vec::new());
     ses.transport.set_effects(Vec::new());
 }
@@ -194,6 +196,14 @@ pub fn start_loading(ses: &mut Session) {
 /// conversion cannot handle is refused with the version it was saved by (the second part of the error).
 pub fn read(path: &Path) -> Result<(os_flp::FlpFile, os_model::Project, bool), (String, Option<String>)> {
     let mut f = std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| os_flp::FlpFile::parse(&b).map_err(|e| e.to_string())).map_err(|e| (e, None))?;
+    // The raw parser keeps Lemon Studio's extension chunks opaque. Reject a malformed extension
+    // here so the session never opens with missing settings or discovers the error on save.
+    if os_flp::lemon::is_lemon(&f) {
+        if os_flp::lemon::version(&f).is_none() {
+            return Err(("truncated LMhd project header".into(), None));
+        }
+        os_flp::lemon::events(&f).map_err(|e| (format!("invalid Lemon Studio project data: {e}"), None))?;
+    }
     match os_flp::project::upgrade(&mut f).and_then(|converted| Ok((os_flp::project::load(&f)?, converted))) {
         Ok((p, converted)) => Ok((f, p, converted)),
         Err(os_flp::project::ProjectError::LegacyLayout(v)) => Err((os_flp::project::ProjectError::LegacyLayout(v.clone()).to_string(), Some(v))),
@@ -208,7 +218,9 @@ pub fn host_tick(ses: &mut Session) {
     // Instances follow their channels and slots by id (a client's move, an undo), as the window's tick does first.
     let plan = crate::control::host::follow_plan(ses, true, true);
     crate::control::host::follow_apply(ses, plan);
-    crate::loading::tick(ses, false);
+    if crate::loading::tick(ses, false) == Some(true) && !ses.plugins.not_found.is_empty() {
+        eprintln!("Unavailable plugins (kept in the project): {}", ses.plugins.not_found.join(", "));
+    }
     crate::lemon_midi_out::sync_midi_outs(ses);
     let _ = crate::edit::mixer::fx_requests_in(ses);
     let _ = crate::container::sync_containers_in(ses);

@@ -1,5 +1,6 @@
 // Copyright (C) 2026 ItsAlphaNeon
 // Copyright (C) 2026 thacer13
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -312,6 +313,38 @@ pub fn slot_title(s: &SlotPlugin) -> String {
         Some(n) => n,
         None => crate::plugins::slot_label(&s.name).to_string(),
     }
+}
+
+/// Lists unavailable FL plugins after the regular hosts have started. The experimental native host
+/// reports recognized native plugin IDs itself when it is enabled.
+pub(crate) fn report_unavailable(ses: &mut crate::session::Session, native_host: bool) {
+    let mut names = Vec::new();
+    for (row, ch) in ses.project.channels.iter().enumerate() {
+        let Some(name) = ch.plugin.as_deref().filter(|n| !n.is_empty() && ch.kind == ChannelKind::Plugin) else { continue };
+        if ses.hosted_rows.contains(&row) || crate::lemon_midi_out::is_midi_out(ch) || crate::container::is_container_channel(ch) {
+            continue;
+        }
+        if (name == WRAPPER && wrapped_channel(ch).is_none()) || (name != WRAPPER && !native_host) {
+            names.push(name.to_string());
+        }
+    }
+    for m in &ses.project.mixer {
+        for (k, s) in m.slots.iter().enumerate() {
+            let Some(s) = s else { continue };
+            if s.name.is_empty() || s.name == crate::container::CONTAINER || ses.plugins.hosted.contains_key(&crate::plugins::fx_key(m.index, k as u8)) {
+                continue;
+            }
+            let missing = if s.name == WRAPPER {
+                wrapped_slot(s).is_none()
+            } else {
+                !native_host && os_engine::effects::from_slot(&s.name, &s.state, 44_100).is_none()
+            };
+            if missing {
+                names.push(s.name.clone());
+            }
+        }
+    }
+    ses.plugins.add_not_found(&names);
 }
 
 /// `App::host_native` in the session; `scanning`: a plugin scan is running.
@@ -644,6 +677,24 @@ pub fn plugin_paste_in(s: &mut crate::session::Session, row: usize, index: usize
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unavailable_fl_plugins_are_reported_even_without_native_hosting() {
+        use crate::{session::Session, settings_file::SettingsStore, transport::Transport};
+        let mut p = crate::projects::test_project();
+        p.channels[0].kind = ChannelKind::Plugin;
+        p.channels[0].plugin = Some("Example FL instrument".into());
+        p.channels[0].plugin_state = Some(vec![0xaa, 0xbb]);
+        p.channels[1].kind = ChannelKind::Plugin;
+        p.channels[1].plugin = Some(crate::lemon_midi_out::FILE_NAME.into());
+        p.mixer[0].slots[0] = Some(SlotPlugin { id: os_model::Id::NONE, name: "Example FL effect".into(), state: vec![0xcc] });
+        p.mixer[0].slots[1] = p.mixer[0].slots[0].clone();
+
+        let mut ses = Session::new(p.clone(), Transport::new(None), SettingsStore::memory());
+        report_unavailable(&mut ses, false);
+        assert_eq!(ses.plugins.not_found, ["Example FL instrument", "Example FL effect"]);
+        assert_eq!(*ses.project, p);
+    }
 
 
     /// Every Lemon effect is compiled in: `FILE_MAPPED`, then `LINKED_EFFECTS` in that order, each an effect from this program.

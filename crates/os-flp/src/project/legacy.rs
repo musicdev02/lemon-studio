@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -90,13 +91,14 @@ pub fn is_legacy(events: &[Event]) -> bool {
 /// 0x7000 with the last track as track 501, send levels and link ids in the current form, and a 105-track mixer grown to
 /// 127 tracks.
 pub fn upgrade(file: &mut FlpFile) -> Result<bool, ProjectError> {
-    let ppq = file.header().and_then(Header::ppq).unwrap_or(96);
+    let ppq = validated_ppq(file)?;
     let events = events_of_mut(file)?;
     if !is_legacy(events) {
         return Ok(false);
     }
     let version = saved_by(events);
-    let mut ev = std::mem::take(events);
+    // Leave the source stream intact if a legacy record cannot be converted.
+    let mut ev = events.clone();
     if version.0 <= 11 {
         text_to_utf16(&mut ev);
     }
@@ -106,11 +108,10 @@ pub fn upgrade(file: &mut FlpFile) -> Result<bool, ProjectError> {
     if version < (21, 0) {
         three_osc(&mut ev);
     }
-    playlist(&mut ev, version);
+    playlist(&mut ev, version)?;
     mixer(&mut ev, version);
-    let events = events_of_mut(file)?;
+    scan(&ev)?;
     *events = ev;
-    scan(events)?;
     Ok(true)
 }
 
@@ -352,12 +353,12 @@ fn three_osc(ev: &mut [Event]) {
 const OLD_TRACK_COLOR: u32 = 0x0056_5148;
 
 /// Events that end an arrangement: the globals after the playlist and the mixer.
-const ARRANGEMENT_END: [u8; 14] = [100, 242, 29, 31, 38, 39, 40, 103, 149, 42, 27, 236, 204, 95];
+pub(super) const ARRANGEMENT_END: [u8; 14] = [100, 242, 29, 31, 38, 39, 40, 103, 149, 42, 27, 236, 204, 95];
 
 /// The playlist: an arrangement block (99, 241, 36, 233) around it where the file has none, clip records at 88 bytes,
 /// track records at 70 bytes and 500 of them, and the current arrangement (100) (spec: flp/events/playlist.md,
 /// flp/layouts.md "Playlist clip records").
-fn playlist(ev: &mut Vec<Event>, version: (u32, u32)) {
+fn playlist(ev: &mut Vec<Event>, version: (u32, u32)) -> Result<(), ProjectError> {
     let channels_end = ev.iter().rposition(|e| e.id == id::CH_END).map_or(0, |i| i + 1);
     if !ev.iter().any(|e| e.id == id::ARR_START) {
         let at = (channels_end..ev.len())
@@ -376,8 +377,8 @@ fn playlist(ev: &mut Vec<Event>, version: (u32, u32)) {
     // Track counted from the bottom: 198 - track up to FL 12.5, 499 - track later.
     let old_tracks = version < (12, 9);
     for e in ev.iter_mut().filter(|e| e.id == id::ARR_CLIPS) {
-        let Some(d) = e.data() else { continue };
-        let Some(len) = list_clip_len(d) else { continue };
+        let Some(d) = e.data().filter(|d| !d.is_empty()) else { continue };
+        let len = list_clip_len(d).ok_or_else(|| ProjectError::Structure("unrecognized legacy playlist clip records (event 233)".into()))?;
         if len == CLIP_LEN && !old_tracks {
             continue;
         }
@@ -405,7 +406,11 @@ fn playlist(ev: &mut Vec<Event>, version: (u32, u32)) {
     }
     // Track records: the shorter ones are the first bytes of the current one; the rest as a new track has it.
     for e in ev.iter_mut().filter(|e| e.id == id::PL_TRACK) {
-        let Some(d) = e.data().filter(|d| d.len() >= 4 && d.len() < 70) else { continue };
+        let d = e.data().filter(|d| d.len() >= 4)
+            .ok_or_else(|| ProjectError::Structure("truncated legacy playlist track record (event 238)".into()))?;
+        if d.len() >= 70 {
+            continue;
+        }
         let number = u32::from_le_bytes(d[0..4].try_into().expect("four bytes"));
         let mut r = d.to_vec();
         r.extend_from_slice(&track_record(&PlaylistTrack::new(number))[d.len()..]);
@@ -434,7 +439,7 @@ fn playlist(ev: &mut Vec<Event>, version: (u32, u32)) {
         while ev.get(at).is_some_and(|e| matches!(e.id, id::PL_COLOR_FLAG | id::PL_NAME)) && at < end {
             at += 1;
         }
-        let more: Vec<Event> = (have + 1..=PLAYLIST_TRACKS)
+        let more: Vec<Event> = (have.saturating_add(1)..=PLAYLIST_TRACKS)
             .flat_map(|n| [Event::new(id::PL_TRACK, Value::var(track_record(&PlaylistTrack::new(n)))), Event::new(id::PL_COLOR_FLAG, Value::U8(0))])
             .collect();
         ev.splice(at..at, more);
@@ -444,6 +449,7 @@ fn playlist(ev: &mut Vec<Event>, version: (u32, u32)) {
         let at = (last + 1..ev.len()).find(|&k| ARRANGEMENT_END.contains(&ev[k].id)).unwrap_or(ev.len());
         ev.insert(at, Event::new(id::CURRENT_ARRANGEMENT, Value::U16(0)));
     }
+    Ok(())
 }
 
 /// Where a track's header starts: its 236 and the header events right before it.
@@ -813,7 +819,7 @@ mod tests {
             Event::new(id::CH_END, Value::U8(0)),
             Event::new(id::ARR_CLIPS, Value::var([clip_32(0, 0x5001, 198), clip_32(96, 0x5002, 196)].concat())),
         ];
-        playlist(&mut ev, (12, 3));
+        playlist(&mut ev, (12, 3)).unwrap();
         assert_eq!(ids(&ev)[..6], [64, 51, 99, 241, 36, 233]);
         let clips = ev[5].data().unwrap();
         assert_eq!(clips.len(), 2 * CLIP_LEN);

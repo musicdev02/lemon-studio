@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // Copyright (C) 2026 thacer13
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
@@ -478,6 +479,27 @@ fn events_of_mut(file: &mut FlpFile) -> Result<&mut Vec<Event>, ProjectError> {
         .ok_or(ProjectError::NoEvents)
 }
 
+/// Validates the project container before interpreting its events. The raw container reader also
+/// accepts incomplete or ambiguous files so tools can inspect them without discarding any chunks.
+fn validated_ppq(file: &FlpFile) -> Result<u16, ProjectError> {
+    let mut headers = file.chunks.iter().filter_map(|c| match &c.body {
+        ChunkBody::Header(h) => Some(h),
+        _ => None,
+    });
+    let header = headers.next().ok_or(ProjectError::NoHeader)?;
+    if headers.next().is_some() {
+        return Err(ProjectError::Structure("project has multiple FLhd headers".into()));
+    }
+    if file.chunks.iter().filter(|c| matches!(c.body, ChunkBody::Events(_))).take(2).count() > 1 {
+        return Err(ProjectError::Structure("project has multiple FLdt event chunks".into()));
+    }
+    match header.ppq() {
+        None => Err(ProjectError::Structure("project FLhd header is shorter than 6 bytes".into())),
+        Some(0) => Err(ProjectError::Structure("project FLhd header has a timebase of zero".into())),
+        Some(ppq) => Ok(ppq),
+    }
+}
+
 /// The region the scanner is in. The file is: prelude (project info, note blocks) →
 /// channel blocks (with pattern metadata between them) → arrangements → globals → mixer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -566,6 +588,10 @@ fn scan(events: &[Event]) -> Result<Layout, ProjectError> {
                 i = k;
                 continue;
             }
+            (Region::Prelude | Region::Channels | Region::Arrangements, id::ARR_START) => {
+                region = Region::Arrangements;
+                l.arrangements.push(ArrangementLoc { start: i, ..ArrangementLoc::default() });
+            }
             (Region::Prelude, _) => match e.id {
                 id::AUTO_LINK if e.data().is_some_and(|d| d.len() >= 20 && d[0] == 0 && d[1] == 0) => l.links.push(i),
                 id::AUTO_LINK if e.data().and_then(os_model::ControllerLink::from_bytes).is_some() => l.ctl_links.push((i, None)),
@@ -605,10 +631,6 @@ fn scan(events: &[Event]) -> Result<Layout, ProjectError> {
                 id::INIT_CONTROLS if l.init_controls.is_none() => l.init_controls = Some(i),
                 _ => {}
             },
-            (Region::Channels | Region::Arrangements, id::ARR_START) => {
-                region = Region::Arrangements;
-                l.arrangements.push(ArrangementLoc { start: i, ..ArrangementLoc::default() });
-            }
             (Region::Arrangements, id::ARR_NAME) => {
                 if let Some(a) = l.arrangements.last_mut().filter(|a| a.name.is_none() && a.clips.is_none()) {
                     a.name = Some(i);
@@ -776,6 +798,7 @@ fn clip_len(events: &[Event], version: Option<usize>) -> usize {
 /// Reads the typed project from a parsed file.
 pub fn load(file: &FlpFile) -> Result<Project, ProjectError> {
     let events = events_of(file)?;
+    let ppq = validated_ppq(file)?;
     // A file of an older generation is read as its conversion to the current layout (spec: flp/layouts.md); [`apply`]
     // needs the converted file itself ([`upgrade`]).
     if is_legacy(events) {
@@ -783,7 +806,6 @@ pub fn load(file: &FlpFile) -> Result<Project, ProjectError> {
         upgrade(&mut current)?;
         return load(&current);
     }
-    let header = file.header().ok_or(ProjectError::NoHeader)?;
     let mut l = scan(events)?;
     let enc = text_enc(events, l.version);
     l.enc = Some(enc);
@@ -799,7 +821,7 @@ pub fn load(file: &FlpFile) -> Result<Project, ProjectError> {
             .and_then(|i| events[i].data())
             .map(|d| decode_text(d, TextEnc::Ansi))
             .unwrap_or_default(),
-        ppq: header.ppq().unwrap_or(96),
+        ppq,
         // The stored tempo. The initial values' tempo record is not read into it: the app sets the initial values on
         // opening in song mode, as FL does (spec: flp/engine-events.md "Event 216").
         tempo: l.tempo.map(|i| f64::from(int(&events[i])) / 1000.0),
@@ -891,26 +913,15 @@ pub fn load(file: &FlpFile) -> Result<Project, ProjectError> {
                 .then(|| loc.loop_mode.iter().find(|&&i| events[i].id == id::LOOP_TYPE).map_or(LOOP_TYPE_STEP, |&i| int(&events[i]))),
         });
     }
-    let mut a_index = 0;
-    for (n, e) in events.iter().enumerate() {
-        if e.id == id::ARR_START {
-            let mut arr = Arrangement { number: int(e) as u16, ..Default::default() };
-            // Name and clips follow the start event, before the first track record.
-            for f in &events[n + 1..] {
-                match f.id {
-                    id::ARR_NAME => arr.name = f.data().map(|d| decode_text(d, enc)),
-                    id::ARR_CLIPS => arr.clips = f.data().map(|d| decode_clips(d, clen)).unwrap_or_default(),
-                    id::PL_TRACK | id::ARR_START => break,
-                    _ => {}
-                }
-            }
-            if let Some(loc) = l.arrangements.get(a_index) {
-                arr.tracks = loc.tracks.iter().map(|t| load_pl_track(events, t, enc)).collect();
-                arr.markers = decode_markers(events, &loc.markers, enc);
-            }
-            a_index += 1;
-            p.arrangements.push(arr);
-        }
+    for loc in &l.arrangements {
+        p.arrangements.push(Arrangement {
+            number: int(&events[loc.start]) as u16,
+            name: loc.name.and_then(|i| events[i].data()).map(|d| decode_text(d, enc)),
+            clips: loc.clips.and_then(|i| events[i].data()).map(|d| decode_clips(d, clen)).unwrap_or_default(),
+            tracks: loc.tracks.iter().map(|t| load_pl_track(events, t, enc)).collect(),
+            markers: decode_markers(events, &loc.markers, enc),
+            ..Default::default()
+        });
     }
     p.mixer = load_mixer(events, &l, enc);
     // A channel in no group: the "Unsorted" entry, or an index past the list.
@@ -2638,8 +2649,16 @@ pub fn apply(project: &Project, file: &mut FlpFile) -> Result<(), ProjectError> 
     let mut removals: Vec<usize> = Vec::new();
 
     // Project info.
-    if let (Some(i), Some(t)) = (l.tempo, project.tempo.filter(|&t| Some(t) != current.tempo)) {
-        set_int(&mut events[i], (t * 1000.0).round() as u32);
+    if let Some(t) = project.tempo.filter(|&t| Some(t) != current.tempo) {
+        let value = (t * 1000.0).round() as u32;
+        if let Some(i) = l.tempo {
+            set_int(&mut events[i], value);
+        } else {
+            let at = l.version.map_or(0, |i| {
+                i + 1 + events[i + 1..].iter().take_while(|e| matches!(e.id, 159 | 169)).count()
+            });
+            inserts.push((at, Event::new(id::TEMPO, Value::U32(value))));
+        }
     }
     // Title, genre, author, comments, URL (spec: flp/events/project-info.md). A changed text is patched in place. A
     // cleared one keeps its event, written empty, as FL 26 writes 194, 206, 207 and 195 when they are empty; a cleared
@@ -4123,27 +4142,12 @@ pub fn create(project: &Project) -> Result<FlpFile, ProjectError> {
             }
         }
     }
-    for arr in &project.arrangements {
-        ev.extend(arrangement_events(arr, enc, CLIP_LEN));
-    }
-    // The playlist view and the arrangement shown, right after the last one's tracks as FL writes them
-    // (spec: flp/events/playlist.md, events 242 and 100).
-    if let Some(v) = project.playlist_view.filter(|_| !project.arrangements.is_empty()) {
-        ev.push(Event::new(id::PLAYLIST_VIEW, Value::var(v.raw.to_vec())));
-    }
-    if let Some(n) = project.current_arrangement.filter(|_| !project.arrangements.is_empty()) {
-        ev.push(Event::new(id::CURRENT_ARRANGEMENT, Value::U16(n)));
-        // Fast declick for cut groups stands after event 100 (spec: flp/engine-events.md "Project").
-        if let Some(on) = project.fast_declick {
-            ev.push(Event::new(id::FAST_DECLICK, Value::U8(u8::from(on))));
-        }
-        if let Some(on) = project.performance {
-            ev.push(Event::new(id::PERFORMANCE, Value::U8(u8::from(on))));
-        }
-    }
     // The mixer follows the arrangements (spec: flp/events/mixer.md "Where the mixer sits").
-    if !project.arrangements.is_empty() && !project.mixer.is_empty() {
-        ev.extend(mixer_events(&project.mixer, project.main_volume, enc));
+    if !project.arrangements.is_empty() {
+        ev.extend(playlist_events(project, enc));
+        if !project.mixer.is_empty() {
+            ev.extend(mixer_events(&project.mixer, project.main_volume, enc));
+        }
     }
     let mut header = Vec::with_capacity(6);
     header.extend(0u16.to_le_bytes()); // format
@@ -4156,6 +4160,55 @@ pub fn create(project: &Project) -> Result<FlpFile, ProjectError> {
         ],
         trailing: Vec::new(),
     })
+}
+
+/// Adds a playlist or mixer omitted by early Lemon Studio saves, keeping the loaded file's other
+/// events and chunks. A mixer already in the stream follows the inserted playlist.
+pub fn complete_layout(project: &Project, file: &mut FlpFile) -> Result<(), ProjectError> {
+    if project.arrangements.is_empty() {
+        return Ok(());
+    }
+    upgrade(file)?;
+    let events = events_of_mut(file)?;
+    let layout = scan(events)?;
+    let enc = text_enc(events, layout.version);
+    if layout.arrangements.is_empty() {
+        let after_channels = layout.channels.last().map_or(0, |ch| ch.end + 1);
+        let at = (after_channels..events.len())
+            .find(|&i| legacy::ARRANGEMENT_END.contains(&events[i].id) || events[i].id == id::MX_PARAMS)
+            .unwrap_or(events.len());
+        let mut playlist = playlist_events(project, enc);
+        // The existing playlist footer, if any, remains in place. apply updates its modeled fields.
+        let footer = &events[at..];
+        playlist.retain(|e| !matches!(e.id, id::PLAYLIST_VIEW | id::CURRENT_ARRANGEMENT | id::FAST_DECLICK | id::PERFORMANCE)
+            || !footer.iter().any(|old| old.id == e.id));
+        events.splice(at..at, playlist);
+    }
+    // Look for an existing mixer header or records even if this file had no arrangement before.
+    let layout = scan(events)?;
+    if layout.mixer.is_empty() && layout.mixer_params.is_none() && !project.mixer.is_empty() {
+        events.extend(mixer_events(&project.mixer, project.main_volume, enc));
+    }
+    Ok(())
+}
+
+fn playlist_events(project: &Project, enc: TextEnc) -> Vec<Event> {
+    let mut ev: Vec<_> = project.arrangements.iter().flat_map(|arr| arrangement_events(arr, enc, CLIP_LEN)).collect();
+    // The playlist view and the arrangement shown follow the last track (events 242 and 100).
+    if let Some(v) = project.playlist_view {
+        ev.push(Event::new(id::PLAYLIST_VIEW, Value::var(v.raw.to_vec())));
+    }
+    if let Some(n) = project.current_arrangement {
+        ev.push(Event::new(id::CURRENT_ARRANGEMENT, Value::U16(n)));
+        // Fast declick and performance mode follow event 100 (spec: flp/engine-events.md "Project").
+        if let Some(on) = project.fast_declick {
+            ev.push(Event::new(id::FAST_DECLICK, Value::U8(u8::from(on))));
+        }
+        if let Some(on) = project.performance {
+            ev.push(Event::new(id::PERFORMANCE, Value::U8(u8::from(on))));
+        }
+    }
+    ev
 }
 
 /// Number of playlist tracks an arrangement stores (spec: flp/events/playlist.md).

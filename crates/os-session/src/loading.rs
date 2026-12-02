@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -169,6 +170,7 @@ pub fn tick(ses: &mut crate::session::Session, scanning: bool) -> Option<bool> {
     let deadline = std::time::Instant::now() + HOST_BUDGET;
     // Then the plugin channels and mixer effects, under the same budget, then the samplers' played samples.
     if decoded && sync_samplers(ses, Some(deadline)) && host_plugins(ses, deadline, scanning) && ses.loading.as_mut().is_some_and(|l| l.builds_done()) {
+        crate::project_plugins::report_unavailable(ses, crate::native::enabled());
         ses.loading = None;
         ses.samples.wait = false;
         return Some(true);
