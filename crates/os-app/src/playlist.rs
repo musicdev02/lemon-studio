@@ -2229,7 +2229,7 @@ pub fn options_menu(s: &State, x: f32, y: f32) -> Popup {
             vec![
                 PItem::new("Deselect", Cmd::Deselect).key("Ctrl+D"),
                 PItem::new("Select all", Cmd::SelectAll).key("Ctrl+A"),
-                PItem::new("Select by selected source", Cmd::SelectSource).key("Shift+C"),
+                PItem::new("Select by selected source", Cmd::SelectSource),
                 PItem::new("Select muted", Cmd::SelectMuted),
                 PItem::new("Invert selection", Cmd::InvertSelection).key("Shift+I"),
                 PItem::sep(),
@@ -5560,7 +5560,6 @@ pub fn key(app: &mut App, key: &crate::keys::Key, ctrl: bool, alt: bool) -> bool
         Key::Character(c) if shift && !ctrl && !alt && c.eq_ignore_ascii_case("t") => Cmd::PlaceLoop,
         Key::Character(c) if shift && !ctrl && !alt && c.eq_ignore_ascii_case("z") => Cmd::ZoomSelection,
         Key::Character(c) if shift && !ctrl && !alt && c.eq_ignore_ascii_case("m") => Cmd::StretchMode,
-        Key::Character(c) if shift && !ctrl && !alt && c.eq_ignore_ascii_case("c") => Cmd::SelectSource,
         Key::Named(NamedKey::Enter) if ctrl && !alt && !shift => Cmd::SelectTime,
         Key::Character(c) if shift && !ctrl && !alt && c.eq_ignore_ascii_case("i") => Cmd::InvertSelection,
         Key::Character(c) if shift && !ctrl && !alt && c.eq_ignore_ascii_case("g") => Cmd::GroupClips,
@@ -6291,10 +6290,8 @@ mod tests {
             Clip::new(70, 50, 2, ClipSource::Pattern(1)),
         ];
         app.state.playlist.source = Some(ClipSource::Pattern(1));
-        app.shift = true;
-        assert!(key(&mut app, &Key::Character("C".into()), false, false));
+        run(&mut app, Cmd::SelectSource);
         assert_eq!(app.state.playlist.sel, [0, 2]);
-        app.shift = false;
         assert!(key(&mut app, &Key::Named(NamedKey::Enter), true, false));
         assert_eq!(app.state.playlist.range, Some((20, 120)));
         assert!(!app.state.session.transport.playing());
