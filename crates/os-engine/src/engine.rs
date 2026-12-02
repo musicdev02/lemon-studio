@@ -4402,7 +4402,10 @@ impl Engine {
         // Voices whose notes have not ended (a mono voice sounds under its first key).
         let mut voices: Vec<(usize, u8)> = Vec::new();
         for (c, v) in self.note_voices.iter().enumerate() {
-            for (key, scheduled) in v.held_notes() {
+            // Keep the same shutdown order for keys whether their end is named or uses a plain note off.
+            let mut held: Vec<_> = v.held_notes().collect();
+            held.sort_by_key(|&(key, _)| key);
+            for (key, scheduled) in held {
                 if let Some(id) = scheduled {
                     if let Some(Ok(mut inst)) = self.channels.get(c).and_then(|ch| ch.instrument.0.as_ref()).map(|i| i.lock()) {
                         inst.scheduled_note_off(0, sent(c, key), None, id);
