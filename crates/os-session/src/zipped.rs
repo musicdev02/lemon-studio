@@ -12,6 +12,7 @@
 // spec: ui/zipped-projects.md
 
 #![allow(deprecated)] // writes the project directly (`crate::locked`; control-plane step 14 removes this)
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -257,25 +258,43 @@ impl Pack {
     /// names of missing sources so opening the archive cannot replace a missing source with a packaged namesake.
     pub fn gather(&mut self, st: &crate::settings_file::SettingsStore, p: &mut os_model::Project) {
         let mut available = Vec::new();
-        for (row, ch) in p.channels.iter().enumerate() {
-            let Some(stored) = ch.sample_path.as_deref().filter(|s| !s.trim().is_empty()) else { continue };
-            let real = PathBuf::from(crate::plugins::resolve_sample(st, stored));
-            if real.is_file() {
-                available.push((row, real));
-            } else {
-                self.missing.push(file_name(stored).to_string());
-            }
+        for ch in &mut p.channels {
+            visit_media(ch, |stored| {
+                if !stored.trim().is_empty() {
+                    let real = PathBuf::from(crate::plugins::resolve_sample(st, stored));
+                    if real.is_file() {
+                        available.push((stored.to_owned(), real));
+                    } else {
+                        self.missing.push(file_name(stored).to_owned());
+                    }
+                }
+                None
+            });
         }
-        for (row, real) in available {
+        let mut paths = HashMap::new();
+        for (stored, real) in available {
             let name = match self.files.iter().find(|(f, _)| *f == real) {
                 Some((_, n)) => n.clone(),
                 None => {
-                    let n = self.free_name(&real.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()));
-                    self.files.push((real, n.clone()));
-                    n
+                    let original = real.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                    let name = self.free_name(&original);
+                    // A stock sampler may store its path in a single-byte length field.
+                    let name = if name.len() > 253 {
+                        let (stem, ext) = original.rsplit_once('.').unwrap_or((&original, ""));
+                        let stem = &stem[..stem.floor_char_boundary(180)];
+                        let ext = &ext[..ext.floor_char_boundary(48)];
+                        self.free_name(&if ext.is_empty() { stem.to_owned() } else { format!("{stem}.{ext}") })
+                    } else {
+                        name
+                    };
+                    self.files.push((real, name.clone()));
+                    name
                 }
             };
-            p.channels[row].sample_path = Some(format!("./{name}"));
+            paths.insert(stored, format!("./{name}"));
+        }
+        for ch in &mut p.channels {
+            visit_media(ch, |stored| paths.get(stored).cloned());
         }
     }
 
@@ -295,6 +314,25 @@ impl Pack {
             _ => (name, String::new()),
         };
         (2..).map(|n| format!("{stem}_{n}{ext}")).find(|n| !taken(n)).expect("a free name")
+    }
+}
+
+/// Visits paths understood by the writer. A callback returning no replacement leaves the original bytes in place.
+fn visit_media(ch: &mut os_model::Channel, mut map: impl FnMut(&str) -> Option<String>) {
+    if let Some(path) = &mut ch.sample_path
+        && let Some(replacement) = map(path)
+    {
+        *path = replacement;
+    }
+    #[cfg(feature = "stock-slicer")]
+    if crate::slicer::is_slicer(ch)
+        && let Some(raw) = &mut ch.plugin_state
+        && raw.starts_with(&lemon_slicer::state::VERSION.to_le_bytes())
+        && let Some(mut state) = lemon_slicer::state::State::parse(raw)
+        && let Some(replacement) = map(&state.path())
+    {
+        state.set_path(&replacement);
+        *raw = state.to_bytes();
     }
 }
 
@@ -406,6 +444,54 @@ mod tests {
         assert_eq!(p.free_name("kick.WAV"), "kick_2.WAV");
         assert_eq!(p.free_name("Song.flp"), "Song_2.flp");
         assert_eq!(p.free_name("Snare.wav"), "Snare.wav");
+    }
+
+    #[cfg(feature = "stock-slicer")]
+    #[test]
+    fn archived_slicer_loads_the_packaged_loop_and_keeps_its_settings() {
+        use lemon_slicer::state::{Slice, State};
+
+        let dir = temp("slicer");
+        let source = dir.join("Loop.wav");
+        let audio = vec![0.25; 882];
+        os_engine::wav::write_f32_stereo(&mut File::create(&source).unwrap(), 44_100, &audio).unwrap();
+        let mut state = State::default();
+        state.set_path(source.to_str().unwrap());
+        state.slices.push(Slice { flags: 1, ..Slice::at(220) });
+        state.tail.extend([91, 0, 37]);
+        let mut project = crate::projects::test_project();
+        let ch = &mut project.channels[0];
+        ch.kind = os_model::ChannelKind::Plugin;
+        ch.plugin = Some(crate::slicer::FILE_NAME.into());
+        ch.plugin_state = Some(state.to_bytes());
+        project.channels.truncate(1);
+
+        let archive = archive_project(&dir, project, |pack| {
+            assert_eq!(pack.files, [(source.clone(), "Loop.wav".into())]);
+            std::fs::remove_file(&source).unwrap();
+        });
+        let settings = crate::settings_file::SettingsStore::memory();
+        os_engine::sample::set_thread_search_folders(vec![archive.parent().unwrap().to_owned()]);
+        let (_, reopened, _) = crate::project_io::read(&archive).unwrap();
+        let reopened = reopened.channels[0].plugin_state.as_deref().unwrap();
+        state.set_path("./Loop.wav");
+        assert_eq!(reopened, state.to_bytes());
+        let loaded = crate::slicer::plugin_state(&settings, reopened);
+        let path = crate::plugins::sample_path_of(&loaded).unwrap();
+        assert_eq!(PathBuf::from(path), archive.with_file_name("Loop.wav"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "stock-slicer")]
+    fn archive_project(dir: &Path, mut project: os_model::Project, after_write: impl FnOnce(&Pack)) -> PathBuf {
+        let mut pack = Pack { project: "Song.lemon".into(), ..Pack::default() };
+        pack.gather(&crate::settings_file::SettingsStore::memory(), &mut project);
+        let bytes = os_flp::project::create(&project).unwrap().to_bytes().unwrap();
+        let zip = dir.join("Song.zip");
+        let (done, total) = (AtomicU64::new(0), AtomicU64::new(0));
+        write_zip(&zip, &bytes, &pack, &done, &total).unwrap();
+        after_write(&pack);
+        unzip(&zip, None, &done, &total).unwrap()
     }
 
     #[test]
