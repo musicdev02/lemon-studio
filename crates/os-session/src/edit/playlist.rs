@@ -608,6 +608,11 @@ pub fn split(s: &mut crate::session::Session, i: usize, tick: u32) -> Option<usi
     right.window = Some((w0 + cut, w1.max(w0 + cut)));
     right.id = os_model::Id::NONE;
     right.set_id(0);
+    // The fades belong to the original outside edges, as with the grid Chop edit.
+    if source_kind(s, c.source) == PickKind::Audio {
+        left.set_fade_out(None);
+        right.set_fade_in(None);
+    }
     let a = arr_mut(s);
     a.clips[i] = left;
     a.clips.push(right);

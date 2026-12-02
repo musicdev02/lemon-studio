@@ -21420,6 +21420,92 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn playlist_trim_move_slice_and_undo_a_reopened_consolidation() {
+        use crate::{control::command::Command, playlist as pl};
+
+        let mut app = App::new(None);
+        let dir = std::env::temp_dir().join(format!("lemon-consolidate-slice-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("Source.wav");
+        let path = dir.join("Slice.lemon");
+        let mut file = std::fs::File::create(&source).unwrap();
+        os_engine::wav::write_f32_stereo(&mut file, 44_100, &vec![0.25; 176_400]).unwrap();
+        drop(file);
+        app.state.session.path = Some(path.clone());
+        app.state.session.project = crate::locked::Locked::new(test_project());
+        app.state.set_tempo(120.0);
+        pl::add_audio_clip_in(&mut app.state, &source.to_string_lossy(), 0, 0, Some(1)).unwrap();
+        app.state.playlist.sel = vec![0];
+        pl::run(&mut app, pl::Cmd::Consolidate).unwrap();
+        let message = finish_playlist_render(&mut app);
+        let sample = std::path::Path::new(message.strip_prefix("Consolidated to ").expect(&message));
+
+        let fade_in = (50.0, 0.25);
+        let fade_out = (75.0, -0.25);
+        pl::arr_edit(&mut app.state, "Clip fades and gain", |s| {
+            let clip = pl::arr_mut(&mut s.session).clips.last_mut().unwrap();
+            clip.set_gain(0.6);
+            clip.set_fade_in(Some(fade_in));
+            clip.set_fade_out(Some(fade_out));
+        });
+        let placed = *pl::clips(&app.state.session).last().unwrap();
+        assert_eq!(placed.timeline_length, Some(384));
+        assert!(!placed.id.is_none());
+        app.save_to(path.clone());
+        app.open(path);
+        let opening = std::time::Instant::now();
+        while app.state.session.samples.wait {
+            assert!(opening.elapsed().as_secs() < 20, "reopened samples did not load");
+            app.loading_tick();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let index = pl::clips(&app.state.session).iter().position(|c| c.id.0 == placed.id.0).unwrap();
+        let reopened = pl::clips(&app.state.session)[index];
+        assert_eq!((reopened.source, reopened.position, reopened.track, reopened.length, reopened.timeline_length), (placed.source, placed.position, placed.track, placed.length, Some(384)));
+        assert_eq!((reopened.gain(), reopened.fade_in(), reopened.fade_out()), (0.6, Some(fade_in), Some(fade_out)));
+        pl::arr_edit(&mut app.state, "Trim clip", |s| {
+            pl::resize_left(&mut s.session, index, &reopened, 48);
+            let left = pl::clips(&s.session)[index];
+            pl::resize_right(&mut s.session, index, &left, 288);
+        });
+        crate::control_ui::command(&mut app.state, "Move clip", None, vec![Command::SetClip { clip: placed.id.0, position: Some(480), track: None, length: None, muted: None }]).unwrap();
+        pl::fit_audio(&mut app.state.session);
+        let moved = *pl::clips(&app.state.session).iter().find(|c| c.id.0 == placed.id.0).unwrap();
+        assert_eq!((moved.position, moved.length, moved.window, moved.timeline_length), (480, 288, Some((250.0, 1750.0)), None));
+        assert_eq!((moved.gain(), moved.fade_in(), moved.fade_out()), (0.6, Some(fade_in), Some(fade_out)));
+
+        let before = pl::clips(&app.state.session).to_vec();
+        let play = |app: &App| {
+            let project = crate::rack::play_project(&app.state);
+            let mut library = os_engine::SampleLibrary::default();
+            os_engine::Engine::new(&project, &mut library, 44_100, PlayMode::Song).render_all(512)
+        };
+        let uncut_audio = play(&app);
+        assert_eq!(pl::arr_edit(&mut app.state, pl::ARRANGER_EDIT, |s| pl::slice(&mut s.session, 624, moved.track, moved.track)), 1);
+        pl::fit_audio(&mut app.state.session);
+        let clips = pl::clips(&app.state.session);
+        let left = *clips.iter().find(|c| c.id.0 == placed.id.0).unwrap();
+        let right = *clips.iter().find(|c| c.position == 624).unwrap();
+        assert_eq!((left.length, left.window, right.length, right.window), (144, Some((250.0, 1000.0)), 144, Some((1000.0, 1750.0))));
+        assert_ne!(right.id.0, left.id.0);
+        assert!(!right.id.is_none());
+        assert_eq!((left.gain(), right.gain()), (0.6, 0.6));
+        assert_eq!((left.fade_in(), left.fade_out(), right.fade_in(), right.fade_out()), (Some(fade_in), None, None, Some(fade_out)));
+        let sliced_audio = play(&app);
+        assert_eq!(sliced_audio.len(), uncut_audio.len());
+        assert!(sliced_audio.iter().zip(uncut_audio).all(|(sliced, uncut)| (sliced - uncut).abs() < 1e-5));
+
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(pl::ARRANGER_EDIT));
+        assert_eq!(pl::clips(&app.state.session), before);
+        assert!(pl::clips(&app.state.session).iter().any(|c| c.id.0 == moved.id.0 && *c == moved));
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(pl::ARRANGER_EDIT));
+        assert!(pl::clips(&app.state.session).iter().any(|c| c.id.0 == right.id.0 && *c == right));
+        let rendered = os_engine::sample::load(sample).unwrap();
+        assert_eq!(rendered.left.len(), 2 * rendered.rate as usize);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Tools menu (spec: ui/playlist.md §10): quick quantize moves clip starts onto the snap grid (one undo step);
     /// export renders every playing track to its own file, all as long as the song.
     #[test]
