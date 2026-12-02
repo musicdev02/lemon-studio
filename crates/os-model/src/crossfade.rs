@@ -1,5 +1,6 @@
 // Copyright (C) 2026 ItsAlphaNeon
 // Copyright (C) 2026 thacer13
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -51,8 +52,11 @@ pub fn is_audio(channels: &[Channel], c: &Clip) -> bool {
 
 /// The overlap two clips of one track make, `a` the earlier: `a` starts first, `b` starts before `a` ends and ends
 /// after it; the overlap is `a`'s end − `b`'s start, in ticks. A clip lying wholly inside the other, or one that only
-/// touches it, makes none (spec: "Lemon Studio" rules).
+/// touches it, makes none (spec: "Lemon Studio" rules). Only active recording takes participate.
 fn overlap(a: &Clip, b: &Clip) -> Option<u32> {
+    if (a.muted && a.recording.is_some()) || (b.muted && b.recording.is_some()) {
+        return None;
+    }
     (a.track == b.track && a.position < b.position && b.position < a.end() && b.end() > a.end()).then(|| a.end() - b.position)
 }
 

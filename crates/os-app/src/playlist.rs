@@ -6364,6 +6364,92 @@ mod tests {
     }
 
     #[test]
+    fn automatic_crossfades_follow_the_active_recording_take() {
+        const RATE: u32 = 48_000;
+        let dir = std::env::temp_dir().join(format!("lemon-take-crossfade-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = app();
+        app.state.set_tempo(120.0);
+        app.state.session.project.get_mut().ppq = 96;
+        app.state.session.project.get_mut().auto_crossfades = Some(true);
+        for (i, (name, position, level)) in [("Earlier", 0, 0.2), ("Alternate", 96, 0.6), ("Active", 192, 0.8)].into_iter().enumerate() {
+            let path = dir.join(format!("{name}.wav"));
+            os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&path).unwrap(), RATE, &vec![level; 2 * RATE as usize]).unwrap();
+            let index = add_audio_clip(&mut app.state, path.to_str().unwrap(), 0, position).unwrap();
+            let clip = &mut arr_mut(&mut app.state.session).clips[index];
+            assert_eq!(clip.length, 192);
+            if i > 0 {
+                clip.recording = Some(os_model::RecordingTake { group: 11, lane: (3 - i) as u32 });
+                clip.muted = i == 1;
+            }
+        }
+        crate::control_ui::settle_ids(&mut app.state);
+        follow_audio(&mut app.state.session);
+        let play = |project: &os_model::Project| {
+            let mut engine = os_engine::Engine::new(project, &mut os_engine::SampleLibrary::default(), RATE, os_engine::PlayMode::Song);
+            engine.set_span(0, 384);
+            engine.render_all(512)
+        };
+        let render = |app: &App| play(&crate::rack::play_project(&app.state));
+        let assert_level = |samples: &[f32], tick: usize, expected: f32| {
+            let left = samples[2 * 250 * tick];
+            assert!((left - expected).abs() < 1e-5, "tick {tick}: heard {left}, expected {expected}");
+        };
+        let before = render(&app);
+        assert_level(&before, 48, 0.2);
+        assert_level(&before, 144, 0.2);
+        assert_level(&before, 240, 0.8);
+        let before_clips = clips(&app.state.session).to_vec();
+        assert!(before_clips[0].stored_fade_out().is_none() && before_clips[2].stored_fade_in().is_none());
+
+        let mut ordinary = crate::rack::play_project(&app.state);
+        ordinary.arrangement_mut().unwrap().clips[1].recording = None;
+        assert_level(&play(&ordinary), 144, 0.1);
+        let mut manual = crate::rack::play_project(&app.state);
+        manual.arrangement_mut().unwrap().clips[0].set_fade_out(Some((500.0, 0.0)));
+        assert_level(&play(&manual), 144, 0.1);
+
+        let steps = app.state.session.history.done();
+        let menu = clip_menu(&app.state, 1, 0.0, 0.0);
+        let takes = menu.items.iter().find(|item| item.label == "Recording takes").unwrap();
+        run(&mut app, takes.children.iter().find(|item| item.label == "Take 2").unwrap().cmd.clone());
+        follow_audio(&mut app.state.session);
+        let switched = render(&app);
+        assert_level(&switched, 48, 0.2);
+        assert_level(&switched, 96, 0.2);
+        assert_level(&switched, 144, 0.4);
+        assert_level(&switched, 192, 0.6);
+        assert_level(&switched, 240, 0.6);
+        let current = clips(&app.state.session);
+        assert_eq!(current[0].stored_fade_out(), Some((500.0, 0.0)));
+        assert_eq!(current[1].stored_fade_in(), Some((500.0, 0.0)));
+        assert!(current[1].stored_fade_out().is_none());
+        let grid = PGeom::new(&app.state, Rect::new(0.0, 0.0, 800.0, 400.0));
+        let cross = crossfade(&app.state.session, &grid, 1).unwrap();
+        assert_eq!((cross.a, cross.b), (0, 1));
+        assert!(crossfade(&app.state.session, &grid, 2).is_none());
+        assert_eq!(app.state.session.history.done(), steps + 1);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Choose recording take"));
+        follow_audio(&mut app.state.session);
+        assert_eq!(clips(&app.state.session), before_clips);
+        assert_eq!(render(&app), before);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some("Choose recording take"));
+
+        let file = dir.join("Crossfading takes.lemon");
+        crate::project_io::save(&mut app.state.session, &file).0.unwrap();
+        let mut reopened = self::app();
+        crate::project_io::open_headless(&mut reopened.state.session, &file).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while reopened.state.session.loading.is_some() && std::time::Instant::now() < deadline {
+            crate::project_io::host_tick(&mut reopened.state.session);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(reopened.state.session.loading.is_none());
+        assert_eq!(render(&reopened), switched);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn duplicated_recording_takes_switch_independently_and_reopen() {
         const RATE: u32 = 48_000;
         let dir = std::env::temp_dir().join(format!("lemon-duplicate-takes-{}", std::process::id()));
