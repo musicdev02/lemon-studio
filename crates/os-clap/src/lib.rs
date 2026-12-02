@@ -43,7 +43,7 @@ use clap_sys::ext::voice_info::{clap_host_voice_info, clap_plugin_voice_info, cl
 use clap_sys::factory::plugin_factory::{clap_plugin_factory, CLAP_PLUGIN_FACTORY_ID};
 use clap_sys::host::clap_host;
 use clap_sys::plugin::clap_plugin;
-use clap_sys::process::{clap_process, CLAP_PROCESS_CONTINUE, CLAP_PROCESS_CONTINUE_IF_NOT_QUIET, CLAP_PROCESS_TAIL};
+use clap_sys::process::{clap_process, CLAP_PROCESS_CONTINUE, CLAP_PROCESS_CONTINUE_IF_NOT_QUIET, CLAP_PROCESS_ERROR, CLAP_PROCESS_TAIL};
 use clap_sys::stream::{clap_istream, clap_ostream};
 use clap_sys::version::{clap_version_is_compatible, CLAP_VERSION};
 use os_engine::voices::VoiceLedger;
@@ -1691,11 +1691,6 @@ impl Plugin {
         }
     }
 
-    /// Processes `n` frames (≤ max) with the queued events whose time falls inside them.
-    fn process_chunk(&mut self, left: &mut [f32], right: &mut [f32]) {
-        self.process_chunk_in(left, right, None, &[], 0);
-    }
-
     /// The plugin reported that it is done (no CONTINUE / TAIL, and quiet output with CONTINUE_IF_NOT_QUIET) and
     /// nothing is queued for it: no notes, no parameter changes, no automation, no request to be processed. CLAP lets
     /// the host stop calling such an instance until something arrives (or, for an effect, until its input is not
@@ -1709,9 +1704,9 @@ impl Plugin {
             && self.midi_queue.is_empty() && self.levels_due.is_none()
     }
 
-    /// `process_chunk` with an audio input (effects): `input` holds the frames to process, `left` / `right` receive
-    /// the output. `aux` holds each auxiliary bus for the whole block and `at` is this chunk's start in it.
-    fn process_chunk_in(&mut self, left: &mut [f32], right: &mut [f32], input: Option<(&mut [f32], &mut [f32])>, aux: &[Option<os_engine::EffectInput<'_>>], at: usize) {
+    /// Processes a chunk with its queued events and optional audio input. `aux` holds each auxiliary bus for the
+    /// whole block and `at` is this chunk's start in it. Returns whether this chunk's outputs are valid.
+    fn process_chunk_in(&mut self, left: &mut [f32], right: &mut [f32], input: Option<(&mut [f32], &mut [f32])>, aux: &[Option<os_engine::EffectInput<'_>>], at: usize) -> bool {
         let n = left.len() as u32;
         // This block answers a request to be processed; one made while it runs asks for the next.
         self.host_data.process.store(false, Ordering::Release);
@@ -2067,22 +2062,30 @@ impl Plugin {
         };
         let before = self.param_out.len();
         let status = unsafe { (*self.plugin).process.map_or(CLAP_PROCESS_CONTINUE, |f| f(self.plugin, &p)) };
-        // A mono output is heard on both sides.
-        if self.outs == 1 {
-            right.copy_from_slice(left);
+        let valid = status != CLAP_PROCESS_ERROR;
+        if valid {
+            // A mono output is heard on both sides.
+            if self.outs == 1 {
+                right.copy_from_slice(left);
+            }
+            // Sound on an extra output port counts too (a drum's own output).
+            let extra = (aux_out_at..aux_out_at + self.aux_outs.iter().sum::<usize>())
+                .any(|c| self.scratch[c * max..c * max + frames].iter().any(|v| v.abs() > QUIET));
+            let loud = extra || left.iter().chain(right.iter()).any(|v| v.abs() > QUIET);
+            self.sounding = status == CLAP_PROCESS_CONTINUE || status == CLAP_PROCESS_TAIL
+                || (status == CLAP_PROCESS_CONTINUE_IF_NOT_QUIET && loud);
+            self.take_note_ends(before);
+        } else {
+            // A failed process call has no usable output. Leave the events from earlier, successful chunks alone.
+            self.param_out.truncate(before);
+            self.sounding = false;
         }
-        // CONTINUE / TAIL: the plugin says it is still going; CONTINUE_IF_NOT_QUIET: while its output is not silent.
-        // Sound on an extra output port counts too (a drum's own output).
-        let extra = (aux_out_at..aux_out_at + self.aux_outs.iter().sum::<usize>()).any(|c| self.scratch[c * max..c * max + frames].iter().any(|v| v.abs() > QUIET));
-        let loud = extra || left.iter().chain(right.iter()).any(|v| v.abs() > QUIET);
-        self.sounding = status == CLAP_PROCESS_CONTINUE || status == CLAP_PROCESS_TAIL || (status == CLAP_PROCESS_CONTINUE_IF_NOT_QUIET && loud);
         self.steady += i64::from(n);
-        // Voices: the ends it reported, none once it sleeps, released voices ringing out (spec: audio/voices.md §2).
-        self.take_note_ends(before);
         if !self.sounding {
             self.ledger.quiet(true);
         }
         self.ledger.advance(f64::from(n) / f64::from(self.rate.max(1)));
+        valid
     }
 }
 
@@ -2547,8 +2550,12 @@ impl Plugin {
             let n = (left.len() - at).min(max);
             self.chunk_song = song.map(|s| s.advanced(at as u64, rate));
             let (l, r) = (&mut left[at..at + n], &mut right[at..at + n]);
-            self.process_chunk(l, r);
-            self.take_extra(extra, left.len(), at, n);
+            if self.process_chunk_in(l, r, None, &[], 0) {
+                self.take_extra(extra, left.len(), at, n);
+            } else {
+                l.fill(0.0);
+                r.fill(0.0);
+            }
             at += n;
         }
         if debug() {
@@ -2649,6 +2656,7 @@ impl Plugin {
         let song = self.song.take();
         let max = self.max_frames as usize;
         let mut at = 0;
+        let mut processed = left.is_empty();
         if !left.is_empty() {
             self.needs_effect_block = false;
         }
@@ -2659,12 +2667,18 @@ impl Plugin {
             ir.clear();
             il.extend_from_slice(&left[at..at + n]);
             ir.extend_from_slice(&right[at..at + n]);
-            self.process_chunk_in(&mut left[at..at + n], &mut right[at..at + n], Some((&mut il[..], &mut ir[..])), aux, at);
-            self.take_extra(extra, left.len(), at, n);
+            let (l, r) = (&mut left[at..at + n], &mut right[at..at + n]);
+            if self.process_chunk_in(l, r, Some((&mut il, &mut ir)), aux, at) {
+                processed = true;
+                self.take_extra(extra, left.len(), at, n);
+            } else {
+                l.copy_from_slice(&il);
+                r.copy_from_slice(&ir);
+            }
             at += n;
         }
         self.fx_in = (il, ir);
-        true
+        processed
     }
 }
 
@@ -2865,6 +2879,40 @@ mod tests {
         assert!(l.iter().all(|&v| v == 0.5) && r.iter().all(|&v| v == -0.25));
         p.process_fx(48000, &mut l, &mut r);
         assert!(l.iter().all(|&v| v == 1.0) && r.iter().all(|&v| v == -0.5));
+    }
+
+    #[test]
+    fn a_failed_process_chunk_never_publishes_audio_or_controller_output() {
+        use os_host::Library as _;
+        let lib = match std::env::var_os("OS_CLAP_PROCESS_ERROR_FIXTURE") {
+            Some(path) => Library::load(Path::new(&path)),
+            None => unsafe {
+                Library::from_entry((&multi_mock::ENTRY as *const clap_plugin_entry).cast(), Path::new("Process Error Test.clap"))
+            },
+        }.unwrap();
+        let shared = lib.create(multi_mock::ERROR_ID.to_str().unwrap()).unwrap();
+        let mut plugin = shared.lock().unwrap();
+        assert!(plugin.activate(48_000));
+        let split = MAX_FRAMES as usize;
+        let frames = split + 17;
+        let (mut left, mut right) = (vec![0.25; frames], vec![-0.125; frames]);
+        let mut aux = vec![9.0; 2 * frames];
+        assert!(plugin.process_fx_extra(48_000, &mut left, &mut right, None, &mut aux));
+        assert_eq!((left[split - 1], right[split - 1], aux[split - 1], aux[frames + split - 1]),
+            (0.5, -0.25, 0.5, -0.5));
+        assert_eq!((left[split], right[split], aux[split], aux[frames + split]), (0.25, -0.125, 0.0, 0.0));
+        assert_eq!(plugin.control_fx(0), None);
+
+        assert!(!plugin.process_fx_extra(48_000, &mut left[split..], &mut right[split..], None, &mut aux[..34]));
+        assert!(aux[..34].iter().all(|&v| v == 0.0));
+
+        // The same failed callback also has to be silent on an instrument path, which has no dry input.
+        plugin.note_on(0, 60, 1.0);
+        plugin.process_extra(48_000, &mut left, &mut right, &mut aux);
+        assert_eq!((left[split - 1], right[split - 1], aux[split - 1], aux[frames + split - 1]),
+            (0.25, 0.25, 0.5, -0.5));
+        assert_eq!((left[split], right[split], aux[split], aux[frames + split]), (0.0, 0.0, 0.0, 0.0));
+        assert_eq!(plugin.control_fx(0), None);
     }
 
     #[test]

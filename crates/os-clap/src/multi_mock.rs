@@ -11,17 +11,19 @@ use std::ffi::{c_char, c_void, CStr};
 use std::ptr;
 
 use clap_sys::entry::clap_plugin_entry;
+use clap_sys::events::{clap_event_header, clap_event_midi, CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI};
 use clap_sys::ext::audio_ports::{clap_audio_port_info, clap_plugin_audio_ports, CLAP_AUDIO_PORT_IS_MAIN, CLAP_EXT_AUDIO_PORTS, CLAP_PORT_MONO, CLAP_PORT_STEREO};
 use clap_sys::factory::plugin_factory::{clap_plugin_factory, CLAP_PLUGIN_FACTORY_ID};
 use clap_sys::host::clap_host;
 use clap_sys::id::CLAP_INVALID_ID;
 use clap_sys::plugin::{clap_plugin, clap_plugin_descriptor};
-use clap_sys::process::{clap_process, clap_process_status, CLAP_PROCESS_CONTINUE};
+use clap_sys::process::{clap_process, clap_process_status, CLAP_PROCESS_CONTINUE, CLAP_PROCESS_ERROR};
 use clap_sys::version::CLAP_VERSION;
 
 pub const ID: &CStr = c"org.lemonstudio.test.multi";
 pub const EFFECT_ID: &CStr = c"org.lemonstudio.test.multi-effect";
 pub const AUX_ONLY_ID: &CStr = c"org.lemonstudio.test.aux-only";
+pub const ERROR_ID: &CStr = c"org.lemonstudio.test.process-error";
 
 struct Shared<T>(T);
 // SAFETY: read-only tables of static strings.
@@ -56,10 +58,16 @@ static AUX_ONLY_DESC: Shared<clap_plugin_descriptor> = Shared(clap_plugin_descri
     ..EFFECT_DESC.0
 });
 
+static ERROR_DESC: Shared<clap_plugin_descriptor> = Shared(clap_plugin_descriptor {
+    id: ERROR_ID.as_ptr(),
+    name: c"Process Error Test".as_ptr(),
+    ..EFFECT_DESC.0
+});
+
 unsafe extern "C" fn port_count(p: *const clap_plugin, is_input: bool) -> u32 {
     match (is_input, unsafe { (*p).desc }) {
         (false, _) => 2,
-        (true, d) if std::ptr::eq(d, &EFFECT_DESC.0) => 4,
+        (true, d) if std::ptr::eq(d, &EFFECT_DESC.0) || std::ptr::eq(d, &ERROR_DESC.0) => 4,
         (true, d) if std::ptr::eq(d, &AUX_ONLY_DESC.0) => 2,
         _ => 0,
     }
@@ -108,7 +116,7 @@ unsafe extern "C" fn activate(_: *const clap_plugin, _rate: f64, _min: u32, _max
     true
 }
 
-unsafe extern "C" fn process(_: *const clap_plugin, p: *const clap_process) -> clap_process_status {
+unsafe extern "C" fn process(plugin: *const clap_plugin, p: *const clap_process) -> clap_process_status {
     let p = unsafe { &*p };
     let n = p.frames_count as usize;
     let outs = unsafe { std::slice::from_raw_parts(p.audio_outputs, p.audio_outputs_count as usize) };
@@ -142,6 +150,25 @@ unsafe extern "C" fn process(_: *const clap_plugin, p: *const clap_process) -> c
             }
         }
     }
+    if n == 17 && std::ptr::eq(unsafe { (*plugin).desc }, &ERROR_DESC.0) {
+        let event = clap_event_midi {
+            header: clap_event_header {
+                size: std::mem::size_of::<clap_event_midi>() as u32,
+                time: 0,
+                space_id: CLAP_CORE_EVENT_SPACE_ID,
+                type_: CLAP_EVENT_MIDI,
+                flags: 0,
+            },
+            port_index: 0,
+            data: [0xe0, 0, 32],
+        };
+        unsafe {
+            if let Some(push) = (*p.out_events).try_push {
+                push(p.out_events, &event.header);
+            }
+        }
+        return CLAP_PROCESS_ERROR;
+    }
     CLAP_PROCESS_CONTINUE
 }
 
@@ -154,7 +181,7 @@ unsafe extern "C" fn get_extension(_: *const clap_plugin, id: *const c_char) -> 
 }
 
 unsafe extern "C" fn count(_: *const clap_plugin_factory) -> u32 {
-    3
+    4
 }
 
 unsafe extern "C" fn descriptor(_: *const clap_plugin_factory, i: u32) -> *const clap_plugin_descriptor {
@@ -162,6 +189,7 @@ unsafe extern "C" fn descriptor(_: *const clap_plugin_factory, i: u32) -> *const
         0 => &DESC.0,
         1 => &EFFECT_DESC.0,
         2 => &AUX_ONLY_DESC.0,
+        3 => &ERROR_DESC.0,
         _ => ptr::null(),
     }
 }
@@ -171,6 +199,7 @@ unsafe extern "C" fn create(_: *const clap_plugin_factory, _host: *const clap_ho
         id if id == ID => &DESC.0,
         id if id == EFFECT_ID => &EFFECT_DESC.0,
         id if id == AUX_ONLY_ID => &AUX_ONLY_DESC.0,
+        id if id == ERROR_ID => &ERROR_DESC.0,
         _ => return ptr::null(),
     };
     Box::into_raw(Box::new(clap_plugin {
