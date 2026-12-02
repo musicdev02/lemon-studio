@@ -321,21 +321,26 @@ pub(crate) fn report_unavailable(ses: &mut crate::session::Session, native_host:
     let mut names = Vec::new();
     for (row, ch) in ses.project.channels.iter().enumerate() {
         let Some(name) = ch.plugin.as_deref().filter(|n| !n.is_empty() && ch.kind == ChannelKind::Plugin) else { continue };
-        if ses.hosted_rows.contains(&row) || crate::lemon_midi_out::is_midi_out(ch) || crate::container::is_container_channel(ch) {
+        if ses.hosted_rows.contains(&row) || ses.plugins.wrap_failed.contains(&row)
+            || crate::lemon_midi_out::is_midi_out(ch) || crate::container::is_container_channel(ch)
+        {
             continue;
         }
-        if (name == WRAPPER && wrapped_channel(ch).is_none()) || (name != WRAPPER && !native_host) {
+        if name == WRAPPER || !native_host {
             names.push(name.to_string());
         }
     }
     for m in &ses.project.mixer {
         for (k, s) in m.slots.iter().enumerate() {
             let Some(s) = s else { continue };
-            if s.name.is_empty() || s.name == crate::container::CONTAINER || ses.plugins.hosted.contains_key(&crate::plugins::fx_key(m.index, k as u8)) {
+            let key = crate::plugins::fx_key(m.index, k as u8);
+            if s.name.is_empty() || s.name == crate::container::CONTAINER
+                || ses.plugins.hosted.contains_key(&key) || ses.plugins.wrap_failed.contains(&key)
+            {
                 continue;
             }
             let missing = if s.name == WRAPPER {
-                wrapped_slot(s).is_none()
+                true
             } else {
                 !native_host && os_engine::effects::from_slot(&s.name, &s.state, 44_100).is_none()
             };
@@ -345,6 +350,13 @@ pub(crate) fn report_unavailable(ses: &mut crate::session::Session, native_host:
         }
     }
     ses.plugins.add_not_found(&names);
+}
+
+fn wrapped_label(r: &PluginRef) -> &str {
+    if !r.name.trim().is_empty() {
+        return &r.name;
+    }
+    r.path.rsplit(['/', '\\']).find(|n| !n.trim().is_empty()).unwrap_or(WRAPPER)
 }
 
 /// `App::host_native` in the session; `scanning`: a plugin scan is running.
@@ -500,11 +512,11 @@ pub fn sync_wrapped(ses: &mut crate::session::Session) {
             }
             Some((_, Err(e))) => {
                 ses.plugins.wrap_failed.push(row);
-                missing.push(format!("{} ({e})", r.name));
+                missing.push(format!("{} ({e})", wrapped_label(&r)));
             }
             None => {
                 ses.plugins.wrap_failed.push(row);
-                missing.push(r.name);
+                missing.push(wrapped_label(&r).to_string());
             }
         }
     }
@@ -535,11 +547,11 @@ pub fn sync_wrapped(ses: &mut crate::session::Session) {
             }
             Some((_, Err(e))) => {
                 ses.plugins.wrap_failed.push(fx_key(t, k));
-                missing.push(format!("{} ({e})", r.name));
+                missing.push(format!("{} ({e})", wrapped_label(&r)));
             }
             None => {
                 ses.plugins.wrap_failed.push(fx_key(t, k));
-                missing.push(r.name);
+                missing.push(wrapped_label(&r).to_string());
             }
         }
     }
@@ -687,12 +699,15 @@ mod tests {
         p.channels[0].plugin_state = Some(vec![0xaa, 0xbb]);
         p.channels[1].kind = ChannelKind::Plugin;
         p.channels[1].plugin = Some(crate::lemon_midi_out::FILE_NAME.into());
+        p.channels[2].kind = ChannelKind::Plugin;
+        p.channels[2].plugin = Some(WRAPPER.into());
+        p.channels[2].plugin_state = Some(vec![0xaa]);
         p.mixer[0].slots[0] = Some(SlotPlugin { id: os_model::Id::NONE, name: "Example FL effect".into(), state: vec![0xcc] });
         p.mixer[0].slots[1] = p.mixer[0].slots[0].clone();
 
         let mut ses = Session::new(p.clone(), Transport::new(None), SettingsStore::memory());
         report_unavailable(&mut ses, false);
-        assert_eq!(ses.plugins.not_found, ["Example FL instrument", "Example FL effect"]);
+        assert_eq!(ses.plugins.not_found, ["Example FL instrument", WRAPPER, "Example FL effect"]);
         assert_eq!(*ses.project, p);
     }
 
