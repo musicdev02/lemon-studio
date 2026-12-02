@@ -247,11 +247,19 @@ pub fn host_commands(ses: &mut crate::session::Session) {
     }
 }
 
-/// Samples loaded into channels (`Session::sample_loads`) reach their hosted Lemon Sampler, with the root note and
-/// stretch settings the load may have read from the file (`rack::read_tags`).
+/// Changes to sample paths reach hosted Samplers and Trio custom shapes. Sampler loads also receive any tags read by
+/// the editor.
 pub fn sample_loads(ses: &mut crate::session::Session) {
     for (row, path) in std::mem::take(&mut ses.sample_loads) {
         if !ses.hosted_rows.contains(&row) {
+            continue;
+        }
+        let path = crate::plugins::resolve_sample(&ses.settings, &path);
+        if ses.project.channels.get(row).is_some_and(crate::osc3::is_osc3) {
+            if ses.plugins.osc3_sample(row, true).is_some_and(|old| old != path) && !ses.plugins.load_sample(row, &path) {
+                ses.touched.views.push(crate::session::View::Message(format!("Lemon Trio did not take {path}")));
+                ses.touched.repaint = true;
+            }
             continue;
         }
         let set = ses.project.channels.get(row).map(crate::plugins::tag_params).unwrap_or_default();

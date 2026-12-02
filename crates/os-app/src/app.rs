@@ -2787,7 +2787,6 @@ impl App {
             self.sync_effects();
             self.sync_wrapped();
             self.sync_osc3();
-            self.follow_osc3_samples();
             self.sync_citrus();
             self.sync_smith();
             self.sync_slicer();
@@ -2796,6 +2795,9 @@ impl App {
             self.sync_native();
         }
         self.host(crate::control::host::sample_loads);
+        if self.state.session.loading.is_none() {
+            self.follow_osc3_samples();
+        }
         // A native generator waits for its first check in a child process (`Plugins::instrument_ready`).
         if let Some(index) = self.host(crate::control::host::pending_plugin) {
             let name = self.state.session.plugins.available.get(index).map(|a| a.desc.name.clone()).unwrap_or_default();

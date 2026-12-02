@@ -244,6 +244,8 @@ pub enum Command {
     },
     /// A sample file into a sampler channel (empty: none).
     LoadSample { channel: u32, path: String },
+    /// Reattach a located sample while keeping the channel sound and name.
+    RelinkSample { channel: u32, path: String },
     /// The sampler channel's playback direction.
     SetSampleReverse {
         channel: u32,
@@ -1608,6 +1610,7 @@ impl Command {
             Command::SetChannel { .. } => "Channel settings",
             Command::SetSampleReverse { .. } => "Reverse sample",
             Command::LoadSample { .. } => crate::history::LOAD_SAMPLE,
+            Command::RelinkSample { .. } => "Relink missing samples",
             Command::LoadChannelState { .. } => "Load channel state",
             Command::InsertContainerPreset { .. } => "Add Container preset",
             Command::SetMisc { .. } => "Channel settings",
@@ -1794,6 +1797,7 @@ impl Command {
             | Command::SetProject { .. } => Taken::Settings(Box::new(Settings::of(s))),
             Command::SetChannel { channel, .. }
             | Command::LoadSample { channel, .. }
+            | Command::RelinkSample { channel, .. }
             | Command::SetSampleReverse { channel, .. }
             | Command::SetMisc { channel, .. }
             | Command::SetLayer { channel, .. } => Taken::Channel(Box::new(p.channels[channel_row(p, *channel)?].clone())),
@@ -2516,6 +2520,18 @@ impl Command {
                     ch.sample_path = Some(path.clone());
                 }
                 s.sample_loads.push((row, path));
+                none
+            }
+            Command::RelinkSample { channel, path } => {
+                let row = channel_row(&s.project, channel)?;
+                let old = &s.project.channels[row];
+                if old.sample_path.is_none() || !std::path::Path::new(&path).is_file() {
+                    return Err(format!("Could not relink channel {channel} to {path}"));
+                }
+                if old.kind.is_sampler() || crate::osc3::is_osc3(old) {
+                    s.sample_loads.push((row, path.clone()));
+                }
+                s.project.get_mut().channels[row].sample_path = Some(path);
                 none
             }
 
@@ -3830,8 +3846,8 @@ fn put(s: &mut crate::session::Session, t: Taken) {
         Taken::Channel(c) => {
             if let Ok(row) = channel_row(&s.project, c.id.0) {
                 let ch = &mut s.project.get_mut().channels[row];
-                // A sampler's sample: its Lemon Sampler follows.
-                if ch.sample_path != c.sample_path && c.kind.is_sampler() {
+                // A sample or custom oscillator shape follows its saved path.
+                if ch.sample_path != c.sample_path && (c.kind.is_sampler() || crate::osc3::is_osc3(&c)) {
                     s.sample_loads.push((row, c.sample_path.clone().unwrap_or_default()));
                 }
                 // And its Misc values it plays.

@@ -1,13 +1,14 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
 //! The interface's side of `crate::missing` (step 9: the session's side stays there).
 
 #![allow(unused_imports)]
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::mpsc::{channel, TryRecvError};
 use std::time::{Duration, Instant};
 use crate::app::{App, State};
 use crate::dialog::{spans, Answer, Kind, Msg, Then};
@@ -15,13 +16,13 @@ use crate::dialog::{spans, Answer, Kind, Msg, Then};
 use crate::missing::*;
 
 /// The folders a missing sample of the open project is looked for in by its name, in order: the project file's folder,
-/// its data folder and that folder's Samples folder, then the folders picked in the missing files box (`picked`).
-pub fn search_folders(s: &State, picked: &[PathBuf]) -> Vec<PathBuf> {
+/// its data folder and that folder's Samples folder.
+pub fn search_folders(s: &State) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     let project = s.session.path.as_deref().and_then(|p| p.parent()).filter(|d| !d.as_os_str().is_empty()).map(PathBuf::from);
     let data = crate::data_folder_ui::folder(s);
     let samples = data.as_ref().map(|d| d.join(crate::data_folder::SAMPLES_DIR));
-    for d in project.into_iter().chain(data).chain(samples).chain(picked.iter().cloned()) {
+    for d in project.into_iter().chain(data).chain(samples) {
         if !dirs.contains(&d) {
             dirs.push(d);
         }
@@ -32,16 +33,15 @@ pub fn search_folders(s: &State, picked: &[PathBuf]) -> Vec<PathBuf> {
 /// A project was opened: its samples are looked for in its own folders, and what the last project picked or missed is
 /// forgotten.
 pub fn opened(app: &mut App) {
-    app.state.session.missing.picked.clear();
     app.state.session.plugins.not_found.clear();
     app.state.session.missing.search = None;
     app.state.session.missing.pending = true;
     apply(app);
 }
 
-/// The search folders take the open project's folders and the picked ones.
+/// The automatic name fallback is restricted to the open project's folders.
 pub fn apply(app: &App) {
-    os_engine::sample::set_search_folders(search_folders(&app.state, &app.state.session.missing.picked));
+    os_engine::sample::set_search_folders(search_folders(&app.state));
 }
 
 /// The channels whose sample is not found (sampler and audio clip channels, and a 3x Osc's custom shape): row and the
@@ -80,66 +80,60 @@ pub fn pick_folder(app: &mut App) {
 /// Looks for the missing samples by name in `folder` and its subfolders, on a thread of its own (`tick` takes the
 /// result).
 pub fn search(app: &mut App, folder: PathBuf) {
-    let wanted: HashSet<String> = missing_samples(&app.state).iter().map(|(_, p)| file_name(p).to_lowercase()).collect();
-    if wanted.is_empty() {
+    crate::control_ui::settle_ids(&mut app.state);
+    let requested: HashMap<u32, String> = missing_samples(&app.state).into_iter()
+        .map(|(row, path)| (app.state.session.project.channels[row].id.0, path)).collect();
+    if requested.is_empty() {
         return;
     }
+    let wanted = requested.values().map(|p| file_name(p).to_lowercase()).collect();
     let (tx, rx) = channel();
     let root = folder.clone();
     std::thread::spawn(move || {
         let _ = tx.send(find_in(&root, wanted, Instant::now() + SEARCH_TIME));
     });
-    app.state.session.missing.search = Some(Search { rx, folder, started: Instant::now() });
+    app.state.session.missing.search = Some(Search { rx, requested, folder, started: Instant::now() });
     app.invalidate();
 }
 
-/// Follows a running search: when it is over, the folders it found samples in are searched from now on, and the
-/// channels whose sample is found there take it.
+const RELINK: &str = "Relink missing samples";
+
+/// Follow a search and apply its still-current paths as one undoable edit.
 pub fn tick(app: &mut App) {
     let Some(s) = &app.state.session.missing.search else { return };
-    let dirs = match s.rx.try_recv() {
-        Ok(d) => d,
+    let found_files = match s.rx.try_recv() {
+        Ok(files) => files,
         Err(TryRecvError::Empty) => {
             app.damage_rect(crate::loading_ui::panel_rect(app.state.screen).outset(4.0));
             return;
         }
-        Err(TryRecvError::Disconnected) => Vec::new(),
+        Err(TryRecvError::Disconnected) => HashMap::new(),
     };
-    let folder = app.state.session.missing.search.take().map(|s| s.folder).unwrap_or_default();
+    let Search { folder, requested, .. } = app.state.session.missing.search.take().unwrap();
     let before = missing_samples(&app.state);
-    for d in dirs {
-        if !app.state.session.missing.picked.contains(&d) {
-            app.state.session.missing.picked.push(d);
+    let commands: Vec<_> = before.iter().filter_map(|(row, old)| {
+        let channel = app.state.session.project.channels[*row].id.0;
+        if requested.get(&channel) != Some(old) {
+            return None;
         }
-    }
-    apply(app);
-    let found = relink(app, &before);
+        let path = found_files.get(&file_name(old).to_lowercase())?.to_str()?.to_owned();
+        Some(crate::control::command::Command::RelinkSample { channel, path })
+    }).collect();
+    let found = commands.len();
     let left = before.len() - found;
+    if found > 0 {
+        if let Err(e) = crate::control_ui::command(&mut app.state, RELINK, None, commands) {
+            app.state.message = Some(format!("Could not relink samples: {e}"));
+            return app.invalidate();
+        }
+        app.host(crate::control::host::sample_loads);
+    }
     app.state.message = Some(match (found, left) {
         (0, _) => format!("No missing samples found in {}", folder.display()),
         (n, 0) => format!("Found all {n} missing samples in {}", folder.display()),
         (n, l) => format!("Found {n} missing samples in {} ({l} still missing)", folder.display()),
     });
     app.invalidate();
-}
-
-/// The channels of `before` (missing samples) whose sample is found now take the file found: its path goes into the
-/// project (a change to save), and a hosted Lemon Sampler loads it. Returns how many were found.
-fn relink(app: &mut App, before: &[(usize, String)]) -> usize {
-    let mut found = 0;
-    for (row, old) in before {
-        let now = crate::plugins::resolve_sample(&app.state.session.settings, old);
-        if !Path::new(&now).is_file() {
-            continue;
-        }
-        found += 1;
-        let Some(sampler) = app.state.session.project.channels.get(*row).map(|c| c.kind.is_sampler()) else { continue };
-        crate::data_folder_ui::put_sample_path(&mut app.state, *row, &now);
-        if sampler {
-            app.state.session.sample_loads.push((*row, now));
-        }
-    }
-    found
 }
 
 /// The search's progress panel: the folder searched and the time so far.
@@ -172,21 +166,23 @@ pub mod tests {
         b
     }
 
-    /// A search finds the folders, at any depth, that hold the wanted names (case does not count), and stops looking
-    /// once every name is found.
+    /// A search resolves actual paths at any depth. Case does not count and unreadable files are skipped.
     #[test]
-    fn search_finds_folders_by_name() {
+    fn search_finds_readable_samples_by_name() {
         let root = std::env::temp_dir().join(format!("os_missing_search_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("a/b/c")).unwrap();
         std::fs::create_dir_all(root.join("d")).unwrap();
-        std::fs::write(root.join("a/b/c/Kick.WAV"), b"").unwrap();
-        std::fs::write(root.join("d/snare.wav"), b"").unwrap();
+        std::fs::write(root.join("a/b/c/Kick.WAV"), wav(64)).unwrap();
+        std::fs::write(root.join("d/snare.wav"), wav(64)).unwrap();
+        std::fs::write(root.join("gone.wav"), b"unreadable").unwrap();
         std::fs::write(root.join("d/other.wav"), b"").unwrap();
         let wanted: HashSet<String> = ["kick.wav", "snare.wav", "gone.wav"].iter().map(|s| s.to_string()).collect();
-        let mut found = find_in(&root, wanted, Instant::now() + Duration::from_secs(10));
-        found.sort();
-        assert_eq!(found, vec![root.join("a/b/c"), root.join("d")]);
+        let found = find_in(&root, wanted, Instant::now() + Duration::from_secs(10));
+        assert_eq!(found, HashMap::from([
+            ("kick.wav".into(), root.join("a/b/c/Kick.WAV")),
+            ("snare.wav".into(), root.join("d/snare.wav")),
+        ]));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -250,6 +246,105 @@ pub mod tests {
         assert!(app.unsaved(), "a relinked sample is a change to save");
         os_engine::sample::set_search_folders(Vec::new());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(feature = "stock-trio")]
+    fn find_samples_relinks_sampler_and_trio_in_one_undoable_step() {
+        let root = std::env::temp_dir().join(format!("lemon-relink-samples-{}", std::process::id()));
+        let source = root.join("Recovered/Nested");
+        std::fs::create_dir_all(&source).unwrap();
+        let sample = source.join("SAMPLE.wav");
+        let shape = source.join("Shape.wav");
+        let unchanged = root.join("Still playing.wav");
+        for (i, path) in [&sample, &shape, &unchanged].into_iter().enumerate() {
+            let wave = vec![0.15 * (i + 1) as f32; 512 + 128 * i];
+            os_engine::wav::write_f32_stereo(&mut std::fs::File::create(path).unwrap(), 44_100, &wave).unwrap();
+        }
+        let saved = root.join("Song.lemon");
+        let mut app = App::new(None);
+        let project = app.state.session.project.get_mut();
+        let sampler = crate::projects::add_channel(project);
+        let live = crate::projects::add_channel(project);
+        let trio = crate::projects::add_plugin_channel(project, crate::osc3::FILE_NAME);
+        let old_sample = root.join("Lost/Sample.wav").to_str().unwrap().to_owned();
+        let old_shape = root.join("Lost/Shape.wav").to_str().unwrap().to_owned();
+        project.channels[sampler].sample_path = Some(old_sample.clone());
+        project.channels[sampler].name = Some("Keep my sampler name".into());
+        project.channels[trio].sample_path = Some(old_shape.clone());
+        project.channels[live].sample_path = Some(unchanged.to_str().unwrap().into());
+        app.save_to(saved.clone());
+
+        let mut app = App::new(Some(saved.clone()));
+        app.state.session.plugins.available = crate::plugins::builtin();
+        let wait = |app: &mut App| {
+            let start = Instant::now();
+            while app.loading() {
+                assert!(start.elapsed().as_secs() < 10, "project or sample search did not finish");
+                app.plugin_tick();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            app.plugin_tick();
+        };
+        wait(&mut app);
+        assert_eq!(missing_samples(&app.state).len(), 2);
+        assert!(app.state.session.hosted_rows.contains(&sampler));
+        assert!(app.state.session.hosted_rows.contains(&trio));
+        let rows = [sampler, trio, live];
+        let stored = |app: &App, row: usize| app.state.session.project.channels[row].sample_path.clone().unwrap();
+        let paths = |app: &App| rows.map(|row| stored(app, row));
+        let original = paths(&app);
+        let originally_hosted = app.state.session.plugins.sampler_path(sampler);
+        let recovered = root.join("Recovered");
+        let requested = [sampler, trio].map(|row| (app.state.session.project.channels[row].id.0, stored(&app, row))).into_iter().collect();
+        let wanted = HashSet::from(["sample.wav".into(), "shape.wav".into()]);
+        let found = find_in(&recovered, wanted, Instant::now() + Duration::from_secs(2));
+        assert_eq!(found.len(), 2);
+        let held_shape = root.join("Moved during search.wav");
+        std::fs::rename(&shape, &held_shape).unwrap();
+        let (tx, rx) = channel();
+        tx.send(found).unwrap();
+        app.state.session.missing.search = Some(Search { rx, requested, folder: recovered.clone(), started: Instant::now() });
+        tick(&mut app);
+        assert!(app.state.message.as_deref().unwrap().contains("Could not relink samples"));
+        assert_eq!(paths(&app), original);
+        assert_eq!(app.state.session.history.done, 0);
+        assert_eq!(app.state.session.plugins.sampler_path(sampler), originally_hosted);
+        std::fs::rename(held_shape, &shape).unwrap();
+
+        crate::dialog::fake::answer(Some(recovered));
+        app.dialog_click(crate::dialog::DHit::Button(0));
+        wait(&mut app);
+        let expected = [&sample, &shape, &unchanged].map(|p| p.to_str().unwrap().to_owned());
+        assert_eq!(paths(&app), expected);
+        assert_eq!(app.state.session.plugins.sampler_path(sampler).as_deref(), sample.to_str());
+        assert_eq!(app.state.session.plugins.osc3_sample(trio, true).as_deref(), shape.to_str());
+        assert_eq!(app.state.session.plugins.sampler_path(live).as_deref(), unchanged.to_str());
+        assert_eq!(app.state.session.project.channels[sampler].name.as_deref(), Some("Keep my sampler name"));
+        assert_eq!(app.state.session.history.done, 1);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Relink missing samples"));
+        assert_eq!(paths(&app), original);
+        assert_eq!(missing_samples(&app.state).len(), 2);
+
+        let undone = root.join("Undone.lemon");
+        app.save_to(undone.clone());
+        let mut earlier = App::new(Some(undone));
+        earlier.state.session.plugins.available = crate::plugins::builtin();
+        wait(&mut earlier);
+        assert_eq!(paths(&earlier), original);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some("Relink missing samples"));
+        app.save_to(saved.clone());
+        let mut reopened = App::new(Some(saved));
+        reopened.state.session.plugins.available = crate::plugins::builtin();
+        wait(&mut reopened);
+        assert_eq!(paths(&reopened), expected);
+        assert!(missing_samples(&reopened.state).is_empty());
+        for (row, path) in rows.into_iter().zip([sample, shape, unchanged]) {
+            let reopened_media = os_engine::sample::load(Path::new(&stored(&reopened, row))).unwrap();
+            assert_eq!(reopened_media, os_engine::sample::load(&path).unwrap());
+        }
+        os_engine::sample::set_search_folders(Vec::new());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
 
