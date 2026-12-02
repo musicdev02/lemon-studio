@@ -37,13 +37,14 @@ on:
         type: boolean
         default: false
       preview_source_run:
-        description: "Reuse Windows and Linux packages from this codex-dex preview run and build only macOS"
+        description: "Use the source revision from this codex-dex preview run"
         type: string
         default: ""
-      preview_publish_only:
-        description: "Publish existing preview packages without starting another macOS runner"
-        type: boolean
-        default: false
+      preview_platforms:
+        description: Platforms to build for a public codex-dex preview
+        type: choice
+        options: [windows-linux, macos]
+        default: windows-linux
       rehearse_tag:
         description: "With dry run: rehearse this release tag (e.g. v0.1.0) instead of a nightly"
         type: string
@@ -53,7 +54,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: ${{ inputs.preview_publish_only && 'codex-dex-preview-publish' || inputs.preview_source_run != '' && 'codex-dex-preview-recovery' || 'release' }}
+  group: ${{ inputs.preview_source_run != '' && format('codex-dex-preview-{0}', inputs.preview_platforms) || 'release' }}
   cancel-in-progress: false
 
 env:
@@ -123,12 +124,12 @@ jobs:
   build:
     name: ${{ matrix.name }}
     needs: plan
-    if: needs.plan.outputs.skip != 'true' && !inputs.preview_publish_only
+    if: needs.plan.outputs.skip != 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: ${{ !inputs.branch_preview }}
       matrix:
-        include: ${{ fromJSON(inputs.preview_source_run != '' && '[{"name":"macOS","os":"macos-15","platform":"macos-aarch64"}]' || '[{"name":"Windows","os":"windows-latest","platform":"windows-x86_64"},{"name":"Linux","os":"ubuntu-22.04","platform":"linux-x86_64"},{"name":"macOS","os":"macos-latest","platform":"macos-aarch64"}]') }}
+        include: ${{ fromJSON(inputs.preview_source_run != '' && inputs.preview_platforms == 'macos' && '[{"name":"macOS","os":"macos-15","platform":"macos-aarch64"}]' || inputs.preview_source_run != '' && '[{"name":"Windows","os":"windows-latest","platform":"windows-x86_64"},{"name":"Linux","os":"ubuntu-22.04","platform":"linux-x86_64"}]' || '[{"name":"Windows","os":"windows-latest","platform":"windows-x86_64"},{"name":"Linux","os":"ubuntu-22.04","platform":"linux-x86_64"},{"name":"macOS","os":"macos-latest","platform":"macos-aarch64"}]') }}
     env:
       LEMON_CHANNEL: ${{ needs.plan.outputs.channel }}
       LEMON_VERSION: ${{ needs.plan.outputs.version }}
@@ -184,6 +185,7 @@ jobs:
           fi
 
       - name: Build the plugins
+        if: inputs.preview_source_run == ''
         run: cargo run --release --locked -p bundle-plugins
 
       - name: Package
@@ -213,6 +215,7 @@ jobs:
               ditto -c -k --keepParent "target/bundled/$app.app" "dist/LemonStudio-$v-$PLATFORM.zip"
               ;;
           esac
+          if [ -n "${{ needs.plan.outputs.source_sha }}" ]; then exit 0; fi
           p="plugins/LemonStudio-Plugins-$v"
           for b in target/bundled/*.vst3; do cp -R "$b" "$p/VST3/"; done
           for b in target/bundled/*.clap; do cp -R "$b" "$p/CLAP/"; done
@@ -231,67 +234,26 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  publish-preview-downloads:
-    name: Publish public Windows and Linux downloads
-    if: inputs.branch_preview && inputs.preview_source_run != ''
-    needs: plan
-    runs-on: ubuntu-latest
-    permissions:
-      actions: read
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          github-token: ${{ github.token }}
-          run-id: ${{ inputs.preview_source_run }}
-          name: windows-x86_64
-          path: dist/windows
-      - uses: actions/download-artifact@v4
-        with:
-          github-token: ${{ github.token }}
-          run-id: ${{ inputs.preview_source_run }}
-          name: linux-x86_64
-          path: dist/linux
-      - name: Publish preview release
+      - name: Upload application to the public preview
+        if: inputs.branch_preview && inputs.preview_source_run != ''
         env:
           GH_TOKEN: ${{ github.token }}
           SOURCE_SHA: ${{ needs.plan.outputs.source_sha }}
         run: |
           set -euo pipefail
-          windows=$(find dist/windows -type f -name LemonStudio.exe)
-          linux=$(find dist/linux -type f -name LemonStudio.AppImage)
-          if [ ! -s "$windows" ] || [ ! -s "$linux" ]; then
-            echo "::error::The reused artifacts did not contain both expected application packages"
-            find dist -type f
-            exit 1
-          fi
-          tag="codex-dex-preview-${SOURCE_SHA:0:8}"
-          gh release create "$tag" "$windows" "$linux" --repo "$GITHUB_REPOSITORY" \
-            --target "$SOURCE_SHA" --prerelease --latest=false --title "Lemon Studio codex-dex preview" \
-            --notes "Manual-install branch preview. Automatic updates are disabled."
-
-  publish-preview-macos:
-    name: Publish public macOS download
-    if: inputs.branch_preview && inputs.preview_source_run != ''
-    needs: [plan, build, publish-preview-downloads]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: macos-aarch64
-          path: dist
-      - name: Upload macOS package
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SOURCE_SHA: ${{ needs.plan.outputs.source_sha }}
-        run: |
-          set -euo pipefail
-          packages=(dist/LemonStudio-*-macos-aarch64.zip)
-          test "${#packages[@]}" -eq 1
-          test -s "${packages[0]}"
-          unzip -tq "${packages[0]}"
+          case "$RUNNER_OS" in
+            Windows) package=dist/LemonStudio.exe ;;
+            Linux) package=dist/LemonStudio.AppImage ;;
+            macOS)
+              packages=(dist/LemonStudio-*-macos-aarch64.zip)
+              test "${#packages[@]}" -eq 1
+              package=${packages[0]}
+              unzip -tq "$package"
+              ;;
+          esac
+          test -s "$package"
           gh release upload "codex-dex-preview-${SOURCE_SHA:0:8}" \
-            "${packages[0]}#macOS Apple silicon" --repo "$GITHUB_REPOSITORY"
+            "$package" --repo "$GITHUB_REPOSITORY"
 
   publish:
     name: Publish
