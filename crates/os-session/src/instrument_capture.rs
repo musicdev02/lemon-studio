@@ -17,13 +17,19 @@ use os_model::ChannelKind;
 
 use crate::{capture_font::{self, Zone}, session::Session};
 
+mod mapped_font;
+pub use mapped_font::read_map;
+
 const RATE: u32 = 48_000;
 const BLOCK: usize = 512;
 const MAX_ZONES: usize = 24;
 const MAX_LAYERS: u8 = 8;
 const MAX_CAPTURE_MS: u32 = MAX_ZONES as u32 * 8000;
 
-pub const MAX_MAPPED_ZONES: usize = MAX_ZONES;
+pub const MAX_MAPPED_ZONES: usize = MAX_ZONES * MAX_LAYERS as usize;
+const MAX_MAPPED_FRAMES: usize = (MAX_CAPTURE_MS / 1000 * RATE) as usize;
+// Allow two i16 channels and the SoundFont tables, even for the maximum-sized map.
+const MAX_BANK_BYTES: usize = MAX_MAPPED_FRAMES * 4 + 1_000_000;
 pub const PREVIEW_HOLD: usize = RATE as usize;
 pub const PREVIEW_RELEASE: usize = RATE as usize / 2;
 const MIN_LOOP_FRAMES: u32 = 32;
@@ -37,7 +43,31 @@ pub struct Mapping {
     pub velocity: [u8; 2],
     /// A forward sustain loop as a half-open frame range.
     pub loop_frames: Option<[u32; 2]>,
+    embedded: Option<EmbeddedSource>,
 }
+
+#[derive(Clone)]
+struct EmbeddedSource {
+    pcm: Arc<Vec<i16>>,
+    starts: [usize; 2],
+    frames: usize,
+    rate: u32,
+    zone: usize,
+}
+
+impl std::fmt::Debug for EmbeddedSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EmbeddedSource").field("zone", &self.zone).field("frames", &self.frames).field("rate", &self.rate).finish()
+    }
+}
+
+impl PartialEq for EmbeddedSource {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.pcm, &other.pcm) && self.starts == other.starts && self.frames == other.frames
+            && self.rate == other.rate && self.zone == other.zone
+    }
+}
+impl Eq for EmbeddedSource {}
 
 impl Mapping {
     pub fn from_sample(path: PathBuf, default_root: u8) -> Self {
@@ -46,7 +76,7 @@ impl Mapping {
             let end = end.checked_add(1)?;
             (end.saturating_sub(start) >= MIN_LOOP_FRAMES).then_some([start, end])
         });
-        Self { path, low: root, high: root, root, velocity: [0, 127], loop_frames }
+        Self { path, low: root, high: root, root, velocity: [0, 127], loop_frames, embedded: None }
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -57,10 +87,15 @@ impl Mapping {
         if self.loop_frames.is_some_and(|[start, end]| end.saturating_sub(start) < MIN_LOOP_FRAMES) {
             return Err(format!("The loop end must be at least {MIN_LOOP_FRAMES} frames after the start"));
         }
-        if !self.path.is_file() {
+        if self.embedded.is_none() && !self.path.is_file() {
             return Err(format!("Could not find {}", self.path.display()));
         }
         Ok(())
+    }
+
+    pub fn label(&self) -> String {
+        let name = self.path.file_name().unwrap_or(self.path.as_os_str()).to_string_lossy();
+        self.embedded.as_ref().map_or_else(|| name.to_string(), |source| format!("{name} · sample {}", source.zone + 1))
     }
 }
 
@@ -340,9 +375,15 @@ fn mapped_zones(mappings: Vec<Mapping>, signals: &Signals) -> Result<Vec<Zone>, 
     let mut frames = 0;
     for mapping in mappings {
         signals.check()?;
-        let sample = os_engine::sample::load_shared(&mapping.path).map_err(|e| e.to_string())?;
+        let sample = if let Some(source) = mapping.embedded {
+            let [left, right] = source.starts.map(|start| source.pcm[start..start + source.frames].iter()
+                .map(|&value| f32::from(value) / f32::from(i16::MAX)).collect());
+            os_engine::sample::Sample { rate: source.rate, left, right }
+        } else {
+            (*os_engine::sample::load_shared(&mapping.path).map_err(|e| e.to_string())?).clone()
+        };
         frames += sample.frames();
-        if frames > (MAX_CAPTURE_MS / 1000 * RATE) as usize {
+        if frames > MAX_MAPPED_FRAMES {
             return Err("Shorten the audio or use fewer mapped zones".into());
         }
         if sample.frames() == 0 || sample.rate == 0 {
@@ -353,7 +394,7 @@ fn mapped_zones(mappings: Vec<Mapping>, signals: &Signals) -> Result<Vec<Zone>, 
         }
         zones.push(Zone {
             low: mapping.low, high: mapping.high, root: mapping.root, rate: sample.rate,
-            velocity: mapping.velocity, loop_frames: mapping.loop_frames, left: sample.left.clone(), right: sample.right.clone(),
+            velocity: mapping.velocity, loop_frames: mapping.loop_frames, left: sample.left, right: sample.right,
         });
         signals.completed.fetch_add(1, Ordering::Relaxed);
     }
@@ -556,7 +597,7 @@ mod tests {
         wav[4..8].copy_from_slice(&size.to_le_bytes());
         std::fs::write(&source, wav).unwrap();
 
-        let mut map = Mapping::from_sample(source, 50);
+        let mut map = Mapping::from_sample(source.clone(), 50);
         assert_eq!((map.root, map.loop_frames), (60, Some([480, 1440])));
         map.loop_frames = Some([576, 1536]);
         let check = |sound: &[f32]| {
@@ -580,10 +621,24 @@ mod tests {
         let outside = Mapping { loop_frames: Some([576, 8000]), ..map.clone() };
         assert!(Job::map("Outside", &bank, vec![outside]).unwrap().finish().err().unwrap().contains("exceeds its 6000 frames"));
         assert!(!bank.exists());
-        let state = Job::map("Loop", &bank, vec![map]).unwrap().finish().unwrap().unwrap().publish().unwrap();
+        Job::map("Loop", &bank, vec![map]).unwrap().finish().unwrap().unwrap().publish().unwrap();
         let font = Font::open(&bank).unwrap();
         assert!(font.samples.iter().all(|s| [s.loop_start - s.start, s.loop_end - s.start] == [576, 1536]));
         assert!(font.voices(0, 60, 127).iter().all(|voice| voice.gens[g::SAMPLE_MODES] == 3));
+        let original = std::fs::read(&bank).unwrap();
+        std::fs::remove_file(source).unwrap();
+        let mut mappings = read_map(&bank).unwrap();
+        let authored = &mut mappings[0];
+        assert_eq!((authored.low, authored.high, authored.root, authored.velocity, authored.loop_frames), (60, 60, 60, [0, 127], Some([576, 1536])));
+        authored.high = 64;
+        check(&preview(&mappings, 60, 127).unwrap().left);
+        let edited = dir.join("Loop Edit.sf2");
+        let state = Job::map("Loop Edit", &edited, mappings).unwrap().finish().unwrap().unwrap().publish().unwrap();
+        let back_font = Font::open(&edited).unwrap();
+        assert_eq!(font.data, back_font.data);
+        assert_eq!(back_font.voices(0, 64, 127).len(), 2);
+        assert!(back_font.voices(0, 65, 127).is_empty());
+        assert_eq!(std::fs::read(&bank).unwrap(), original);
         let row = crate::projects::add_plugin_channel_in(&mut s, crate::soundfont::FILE_NAME, "Loop".into(), state);
         let project = dir.join("Loop.lemon");
         let before = s.project.clone();
@@ -626,6 +681,9 @@ mod tests {
         assert!(Arc::ptr_eq(&s.plugins.hosted[&0].plugin, &live));
         assert_eq!(s.plugins.state(0).unwrap(), live_state);
         let font = Font::open(&sf2).unwrap();
+        let captured = read_map(&sf2).unwrap();
+        assert_eq!(captured.iter().map(|m| (m.low, m.high, m.root, m.velocity)).collect::<Vec<_>>(),
+            [(48, 59, 53, [0, 50]), (48, 59, 53, [51, 127]), (60, 71, 65, [0, 50]), (60, 71, 65, [51, 127])]);
         for (key, root) in [(48, 53), (59, 53), (60, 65), (71, 65)] {
             let quiet = font.voices(0, key, 50);
             let loud = font.voices(0, key, 51);

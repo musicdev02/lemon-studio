@@ -79,9 +79,7 @@ pub(super) fn encode(name: &str, zones: &[Zone]) -> Vec<u8> {
             if let Some([start, _]) = zone.loop_frames {
                 // The remainder of the sample plays past the loop end after note-off. SF2's release time
                 // is a 96 dB fall, so leave enough time for the tail to be heard at the lowest key.
-                let pitch = 2.0f64.powf((f64::from(zone.low) - f64::from(zone.root)) / 12.0);
-                let seconds = (samples.len() as f64 - f64::from(start)) / (f64::from(zone.rate) * pitch);
-                let release = (1200.0 * (seconds * 8.0).log2()).round().clamp(-12000.0, 8000.0) as i16;
+                let release = loop_release(zone.low, zone.root, zone.rate, samples.len() as u32, start);
                 word(&mut generators, g::VOLENV_RELEASE as u16, release as u16);
                 word(&mut generators, g::SAMPLE_MODES as u16, 3);
             }
@@ -126,6 +124,12 @@ pub(super) fn encode(name: &str, zones: &[Zone]) -> Vec<u8> {
     let mut font = Vec::new();
     chunk(&mut font, b"RIFF", &contents);
     font
+}
+
+pub(super) fn loop_release(low: u8, root: u8, rate: u32, frames: u32, start: u32) -> i16 {
+    let pitch = 2.0f64.powf((f64::from(low) - f64::from(root)) / 12.0);
+    let seconds = f64::from(frames - start) / (f64::from(rate) * pitch);
+    (1200.0 * (seconds * 8.0).log2()).round().clamp(-12000.0, 8000.0) as i16
 }
 
 fn word(buffer: &mut Vec<u8>, first: u16, second: u16) {

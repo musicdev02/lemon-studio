@@ -110,6 +110,8 @@ pub enum Then {
     #[cfg(feature = "stock-soundfont")]
     MapSample,
     #[cfg(feature = "stock-soundfont")]
+    OpenSampleMap,
+    #[cfg(feature = "stock-soundfont")]
     SaveSampleMap(crate::sample_map_ui::Draft),
     /// The replace question of the Save dialog under it: Yes answers that dialog with this path.
     Replace(PathBuf),

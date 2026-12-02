@@ -2441,6 +2441,12 @@ impl App {
                 }
             }
             #[cfg(feature = "stock-soundfont")]
+            Then::OpenSampleMap => {
+                if let Some(path) = file {
+                    crate::sample_map_ui::read_bank(self, &path);
+                }
+            }
+            #[cfg(feature = "stock-soundfont")]
             Then::SaveSampleMap(draft) => {
                 if let Some(path) = file {
                     crate::sample_map_ui::save(self, draft, path);

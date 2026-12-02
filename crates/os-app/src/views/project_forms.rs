@@ -48,7 +48,7 @@ fn sample_map(ui: &mut Ui, s: &State, m: &Modal, draft: &crate::sample_map_ui::D
         if i == draft.selected || hovered {
             ui.c.fill_rect(row, ui.t.button_hi);
         }
-        let name = zone.path.file_name().unwrap_or(zone.path.as_os_str()).to_string_lossy();
+        let name = zone.label();
         ui.c.push_clip(Rect::new(row.x + 6.0, row.y, row.w - 104.0, row.h));
         label(ui, row.x + 6.0, row.y + 2.0, &name, true);
         ui.c.pop_clip();

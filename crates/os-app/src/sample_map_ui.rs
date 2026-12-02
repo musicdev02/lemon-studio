@@ -22,6 +22,7 @@ const PREVIEW_TIME: Duration = Duration::from_millis(1500);
 #[derive(Debug, Clone, PartialEq)]
 pub struct Draft {
     pub zones: Vec<Mapping>,
+    bank_name: Option<String>,
     pub selected: usize,
     pub fields: [Field; LABELS.len()],
     pub focus: Option<usize>,
@@ -34,7 +35,7 @@ impl Default for Draft {
         let mut fields = std::array::from_fn(|_| Field::default());
         fields[5].set("60");
         fields[6].set("100");
-        Self { zones: Vec::new(), selected: 0, fields, focus: None, status: None, auditioning: None }
+        Self { zones: Vec::new(), bank_name: None, selected: 0, fields, focus: None, status: None, auditioning: None }
     }
 }
 
@@ -154,6 +155,29 @@ pub fn open(app: &mut App) {
     app.show_form(Body::Project(Form::SampleMap(draft)));
 }
 
+pub fn open_bank(app: &mut App) {
+    if app.instrument_capture.is_some() {
+        app.say("Finishing the current instrument".into());
+        return;
+    }
+    let dir = app.state.session.path.as_deref().and_then(Path::parent);
+    let dialog = crate::filedlg::FileDlg::new(crate::filedlg::Mode::Open, "Edit SoundFont bank", "mapped instrument", Then::OpenSampleMap)
+        .filter("SoundFont bank", &["sf2"]).start(dir);
+    app.file_dialog(dialog);
+}
+
+pub fn read_bank(app: &mut App, path: &Path) {
+    match capture::read_map(path) {
+        Ok(zones) => {
+            let bank_name = path.file_stem().map(|name| format!("{} Edit.sf2", name.to_string_lossy()));
+            let mut draft = Draft { zones, bank_name, ..Draft::default() };
+            draft.load_fields();
+            app.show_form(Body::Project(Form::SampleMap(draft)));
+        }
+        Err(error) => app.tell(crate::dialog::Kind::Warning, "Edit SoundFont bank", crate::dialog::spans(&[&error])),
+    }
+}
+
 fn top(app: &mut App) -> Option<&mut Draft> {
     match &mut app.state.dialogs.last_mut()?.body {
         Body::Project(Form::SampleMap(draft)) => Some(draft),
@@ -163,7 +187,8 @@ fn top(app: &mut App) -> Option<&mut Draft> {
 
 pub fn add_path(app: &mut App, path: PathBuf) -> bool {
     let Some(draft) = top(app) else { return false };
-    draft.status = draft.add(Mapping::from_sample(path, 60 + draft.zones.len() as u8)).err();
+    let key = (60 + draft.zones.len()).min(127) as u8;
+    draft.status = draft.add(Mapping::from_sample(path, key)).err();
     app.invalidate();
     true
 }
@@ -214,8 +239,9 @@ pub fn audition(app: &mut App) {
 
 pub fn choose_bank(app: &mut App, draft: Draft) {
     let dir = app.state.session.path.as_deref().and_then(Path::parent);
+    let name = draft.bank_name.clone().unwrap_or_else(|| "Mapped Instrument.sf2".into());
     let dlg = crate::filedlg::FileDlg::new(crate::filedlg::Mode::Save, "Save mapped SoundFont", "mapped instrument", Then::SaveSampleMap(draft))
-        .filter("SoundFont bank", &["sf2"]).new_file().start(dir).name("Mapped Instrument.sf2");
+        .filter("SoundFont bank", &["sf2"]).new_file().start(dir).name(&name);
     app.file_dialog(dlg);
 }
 
@@ -241,6 +267,15 @@ pub fn save(app: &mut App, draft: Draft, target: PathBuf) {
 mod tests {
     use super::*;
     use crate::{keys::{Key, NamedKey}, rack::RCmd};
+
+    fn finish(app: &mut App) {
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.instrument_capture.is_some() {
+            assert!(std::time::Instant::now() < limit, "zone export did not finish");
+            crate::instrument_capture_ui::tick(app);
+            std::thread::yield_now();
+        }
+    }
 
     #[test]
     fn rack_zone_editor_keeps_edits_through_save_cancel_and_inserts_one_undo_step() {
@@ -275,18 +310,34 @@ mod tests {
         let target = dir.join("Mapped.sf2");
         crate::dialog::fake::answer(Some(target.clone()));
         app.dialog_key(&enter, false, false);
-        let limit = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while app.instrument_capture.is_some() {
-            assert!(std::time::Instant::now() < limit, "zone export did not finish");
-            crate::instrument_capture_ui::tick(&mut app);
-            std::thread::yield_now();
-        }
+        finish(&mut app);
         assert!(target.is_file());
         assert_eq!(app.state.session.history.done, history + 1);
         assert_eq!(app.state.session.project.channels.len(), original + 1);
         assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(crate::instrument_capture_ui::TITLE));
         assert_eq!(app.state.session.project.channels.len(), original);
         assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(crate::instrument_capture_ui::TITLE));
+        assert_eq!(app.state.session.project.channels.len(), original + 1);
+        crate::dialog::fake::answer(Some(target.clone()));
+        crate::rack::run(&mut app, RCmd::OpenSampleMap);
+        let draft = top(&mut app).unwrap();
+        assert_eq!(draft.zones.len(), 2);
+        draft.select(1);
+        assert_eq!((draft.fields[7].text.as_str(), draft.fields[8].text.as_str()), ("32", "96"));
+        assert_eq!(draft.fields[3].text, "64");
+        app.dialog_key(&Key::Named(NamedKey::Escape), false, false);
+        assert_eq!(app.state.session.history.done, history + 1);
+        crate::dialog::fake::answer(Some(target.clone()));
+        crate::rack::run(&mut app, RCmd::OpenSampleMap);
+        top(&mut app).unwrap().fields[1].set("64");
+        let edited = dir.join("Mapped Edit.sf2");
+        crate::dialog::fake::answer(Some(edited.clone()));
+        app.dialog_key(&enter, false, false);
+        finish(&mut app);
+        assert_eq!(capture::read_map(&target).unwrap()[0].high, 60);
+        assert_eq!(capture::read_map(&edited).unwrap()[0].high, 64);
+        assert_eq!(app.state.session.project.channels.len(), original + 2);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(crate::instrument_capture_ui::TITLE));
         assert_eq!(app.state.session.project.channels.len(), original + 1);
         drop(app);
         crate::plugins::sweep_retired();
