@@ -3,7 +3,7 @@
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
 use os_model::target::{self, Target};
-use os_model::{ChannelKind, ControllerLink, Project};
+use os_model::{ChannelKind, ControllerLink, Project, SlotPlugin};
 use serde::{Deserialize, Serialize};
 
 pub use target::same as same_target;
@@ -41,10 +41,16 @@ impl ControllerSource {
     }
 }
 
-/// The stock controllers publish these outputs to the host. The file names for imported equivalents
-/// work through the same slots and output numbers.
-pub fn controller_outputs(name: &str) -> &'static [&'static str] {
-    match crate::plugins::slot_label(name) {
+/// The outputs of a stock controller, including the file names for imported equivalents. Project
+/// saves can store a stock controller in a CLAP wrapper, whose plugin name identifies it to the host.
+pub fn controller_outputs(plugin: &SlotPlugin) -> &'static [&'static str] {
+    let wrapped = crate::project_plugins::wrapped_slot(plugin);
+    let name = match &wrapped {
+        Some(reference) if os_host::Format::parse(&reference.format) == Some(os_host::Format::Clap) => reference.name.as_str(),
+        Some(_) => return &[],
+        None => crate::plugins::slot_label(&plugin.name),
+    };
+    match name {
         crate::plugins::LEMON_PEAK_CONTROLLER => &["Peak + LFO", "Peak", "LFO"],
         crate::plugins::LEMON_FORMULA_CONTROLLER => &["Formula"],
         _ => &[],
@@ -56,7 +62,7 @@ pub fn controller_output(p: &Project, source: ControllerSource) -> Option<&'stat
         return None;
     }
     let plugin = p.mixer.iter().find(|m| m.index == source.track)?.slots.get(usize::from(source.slot))?.as_ref()?;
-    controller_outputs(&plugin.name).get(usize::from(source.output)).copied()
+    controller_outputs(plugin).get(usize::from(source.output)).copied()
 }
 
 /// Change only links for this destination. Keep a link's formula, smoothing and opaque fields on

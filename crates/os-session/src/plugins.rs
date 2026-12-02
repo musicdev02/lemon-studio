@@ -703,11 +703,13 @@ impl Plugins {
         }
     }
 
-    /// Creates effect `index` (of `effects`) in mixer track `track`'s slot `slot`, replacing what was there.
+    /// Creates effect `index` in the mixer slot, keeping the replaced instance's state for undo.
     pub fn create_effect(&mut self, track: u16, slot: u8, index: usize, state: Option<&[u8]>) -> Result<String, String> {
-        self.drop_key(fx_key(track, slot));
         let (plugin, name) = self.instantiate_effect(index, state)?;
-        self.hosted.insert(fx_key(track, slot), Hosted::new(plugin));
+        let key = fx_key(track, slot);
+        self.keep(key);
+        self.drop_key(key);
+        self.hosted.insert(key, Hosted::new(plugin));
         Ok(name)
     }
 

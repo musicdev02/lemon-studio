@@ -235,14 +235,17 @@ pub fn read(path: &Path) -> Result<(os_flp::FlpFile, os_model::Project, bool), (
 /// stock plugins kept in step with the project, the mixer's effects and containers, the commands' plugins, samples into
 /// the samplers, and the instances' housekeeping. What it would show is dropped.
 pub fn host_tick(ses: &mut Session) {
-    // Instances follow their channels and slots by id (a client's move, an undo), as the window's tick does first.
-    let plan = crate::control::host::follow_plan(ses, true, true);
+    // Follow channel IDs before loading. Mixer requests move their instances before slot IDs reconcile
+    // the result, in the same order as the window's tick.
+    let plan = crate::control::host::follow_plan(ses, true, false);
     crate::control::host::follow_apply(ses, plan);
     if crate::loading::tick(ses, false) == Some(true) && !ses.plugins.not_found.is_empty() {
         eprintln!("Unavailable plugins (kept in the project): {}", ses.plugins.not_found.join(", "));
     }
     crate::lemon_midi_out::sync_midi_outs(ses);
     let _ = crate::edit::mixer::fx_requests_in(ses);
+    let plan = crate::control::host::follow_plan(ses, false, true);
+    crate::control::host::follow_apply(ses, plan);
     let _ = crate::container::sync_containers_in(ses);
     if ses.loading.is_none() {
         crate::project_plugins::sync_effects(ses);
@@ -391,6 +394,145 @@ pub fn settle_origins(p: &mut Project) {
 mod tests {
     use super::*;
     use os_flp::{Chunk, ChunkBody, Event, Tag, Value, lemon};
+
+    #[cfg(feature = "stock-formula-controller")]
+    #[test]
+    fn hosted_controller_and_automation_survive_save_move_copy_and_replace() {
+        use crate::control::command::{Command, PointIn};
+        use crate::edit::automation::{controller_output, ControllerSource};
+        use crate::edit::mixer::FxReq;
+        use crate::plugins::{fx_key, Plugins, LEMON_FORMULA_CONTROLLER};
+        use crate::transport::Export;
+        use os_engine::PlayMode;
+        use os_model::{target, AutoMode, AutoPoint};
+
+        const RATE: u32 = 8000;
+        let dir = std::env::temp_dir().join(format!("lemon-controller-reopen-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sample = dir.join("tone.wav");
+        let tone: Vec<f32> = (0..RATE * 2).flat_map(|i| {
+            let v = (i as f32 * 0.25).sin() * 0.5;
+            [v, v]
+        }).collect();
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&sample).unwrap(), RATE, &tone).unwrap();
+
+        let new_session = || {
+            let st = crate::settings_file::SettingsStore::memory();
+            let mut ses = Session::new(crate::projects::empty_project(&st), crate::transport::Transport::new(None), st);
+            ses.plugins = Plugins::builtins();
+            ses.plugins.set_rate(RATE);
+            ses
+        };
+        let mut ses = new_session();
+        ses.control.settle(ses.project.get_mut());
+        let mixer = ses.project.mixer[1].id.0;
+        let master = target::mixer(0, target::MIXER_VOLUME);
+        Command::AddAudioClip { path: sample.display().to_string(), track: 1, position: 0, mixer: Some(mixer) }.apply(&mut ses).unwrap();
+        let hold = |beat, value| PointIn::of(&AutoPoint { mode: AutoMode::Hold, ..AutoPoint::new(beat, value) });
+        let auto = Command::AddChannel {
+            name: Some("Master fader".into()), plugin: None, sample: None, track: None, kind: Some("automation".into()), color: None,
+            target: Some(master), points: vec![hold(0.0, 0.8), hold(2.0, 0.2), hold(4.0, 0.2)], children: Vec::new(),
+        }.apply(&mut ses).unwrap().result["channel"].as_u64().unwrap() as u32;
+        let auto_index = ses.project.channels.iter().find(|ch| ch.id.0 == auto).unwrap().index;
+        Command::AddClip { track: 2, position: 0, length: Some(384), pattern: None, channel: Some(auto) }.apply(&mut ses).unwrap();
+
+        let add = |slot| Command::AddEffect { track: mixer, slot: Some(slot), plugin: LEMON_FORMULA_CONTROLLER.into() };
+        let original = add(0).apply(&mut ses).unwrap().result["slot"].as_u64().unwrap() as u32;
+        host_tick(&mut ses);
+        let settings = os_engine::effects::formula_ctrl::Settings { formula: "0.4".into(), ..Default::default() };
+        let state = crate::plugins::recreation_state_from_fl(LEMON_FORMULA_CONTROLLER, &settings.to_state()).unwrap();
+        assert!(ses.plugins.set_state(fx_key(1, 0), &state));
+        let source = |slot| ControllerSource { track: 1, slot, output: 0 };
+        let target = target::mixer(1, target::MIXER_VOLUME);
+        let link = |slot| Command::SetControllerLink { target, source: Some(source(slot)) };
+        link(0).apply(&mut ses).unwrap();
+
+        let path = dir.join("controller.lemon");
+        let reopen = |ses: &mut Session| {
+            let (saved, message) = save(ses, &path);
+            assert!(saved.is_ok(), "{message}");
+            let mut reopened = new_session();
+            open_headless(&mut reopened, &path).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while reopened.loading.is_some() && std::time::Instant::now() < deadline {
+                host_tick(&mut reopened);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert!(reopened.loading.is_none());
+            host_tick(&mut reopened);
+            reopened
+        };
+        let mut ses = reopen(&mut ses);
+        let key = |slot| fx_key(1, slot);
+        let owner = |ses: &Session, slot| ses.plugins.hosted.get(&key(slot)).map(|h| h.owner.0);
+        assert_eq!(owner(&ses, 0), Some(original));
+        assert_eq!(ses.project.mixer[1].slots[0].as_ref().unwrap().name, os_flp::wrapper::WRAPPER);
+        assert_eq!(ses.project.automation(auto_index).unwrap().targets, [master]);
+        assert_eq!(ses.project.controller_links[0].source_slot(), Some((1, 0)));
+        assert_eq!(controller_output(&ses.project, source(0)), Some("Formula"));
+        link(0).apply(&mut ses).unwrap();
+
+        let render = |ses: &mut Session| {
+            let output = dir.join("render.wav");
+            ses.plugins.set_offline(true);
+            let project = crate::edit::rack::play_project_in(ses);
+            ses.transport.export(&project, PlayMode::Song, RATE, crate::export::Job::wav(&output));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let result = loop {
+                if let Export::Done(result) = ses.transport.export_status() {
+                    break result;
+                }
+                assert!(std::time::Instant::now() < deadline, "export did not finish");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            };
+            ses.plugins.set_offline(false);
+            result.unwrap();
+            let audio = os_engine::sample::load(&output).unwrap();
+            let peak = |from, to| audio.left[from..to].iter().fold(0.0f32, |peak, n| peak.max(n.abs()));
+            (peak(1000, 3000), peak(9000, 11000))
+        };
+        let (quiet, automated) = render(&mut ses);
+        assert!(quiet > 0.01 && (automated / quiet - os_dsp::level::curve(0.25)).abs() < 0.01, "{quiet} -> {automated}");
+
+        let index = ses.plugins.effect_index(LEMON_FORMULA_CONTROLLER).unwrap();
+        let copy_state = ses.plugins.state(key(0)).unwrap();
+        // The UI's effect-preset path uses an AddEffect command and loads the captured state when hosting.
+        let create_from_state = |ses: &mut Session, slot, state| {
+            let done = add(slot).apply(ses).unwrap();
+            let id = done.result["slot"].as_u64().unwrap() as u32;
+            ses.control.host.retain(|r| !matches!(r, crate::control::HostReq::Effect { slot, .. } if slot.0 == id));
+            ses.fx_requests.push(FxReq::Create { track: 1, slot, index, state: Some(state) });
+            host_tick(ses);
+            (id, done.undo)
+        };
+        let (copy, _) = create_from_state(&mut ses, 1, copy_state);
+        assert_ne!(copy, original);
+        assert_eq!(ses.project.controller_links[0].source_slot(), Some((1, 0)));
+        let settings = os_engine::effects::formula_ctrl::Settings { formula: "0.8".into(), ..Default::default() };
+        let louder = crate::plugins::recreation_state_from_fl(LEMON_FORMULA_CONTROLLER, &settings.to_state()).unwrap();
+        assert!(ses.plugins.set_state(key(1), &louder));
+        Command::MoveEffect { track: mixer, slot: 0, to: 1 }.apply(&mut ses).unwrap();
+        host_tick(&mut ses);
+        assert_eq!((owner(&ses, 0), owner(&ses, 1)), (Some(copy), Some(original)));
+        assert_eq!(ses.project.controller_links[0].source_slot(), Some((1, 1)));
+        assert!((render(&mut ses).0 - quiet).abs() < 0.001);
+
+        let (replacement, undo) = create_from_state(&mut ses, 1, louder);
+        assert_ne!(replacement, original);
+        assert_eq!(owner(&ses, 1), Some(replacement));
+        assert!(ses.project.controller_links.is_empty());
+        assert!(render(&mut ses).0 > quiet * 1.5);
+        undo.apply(&mut ses).unwrap();
+        host_tick(&mut ses);
+        assert_eq!(owner(&ses, 1), Some(original));
+        assert_eq!(ses.project.controller_links[0].source_slot(), Some((1, 1)));
+        assert!((render(&mut ses).0 - quiet).abs() < 0.001);
+        let mut ses = reopen(&mut ses);
+        assert_eq!((owner(&ses, 0), owner(&ses, 1)), (Some(copy), Some(original)));
+        assert_eq!(ses.project.controller_links[0].source_slot(), Some((1, 1)));
+        assert!((render(&mut ses).0 - quiet).abs() < 0.001);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn imported_project_keeps_unknown_data_through_session_save_and_failed_open() {
