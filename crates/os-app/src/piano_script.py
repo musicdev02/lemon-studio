@@ -1,6 +1,7 @@
 # Copyright (C) 2026 OpenAI
 # SPDX-License-Identifier: GPL-3.0-or-later
 # This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
+
 """Lemon Studio's detached Piano Roll script API."""
 
 import contextlib
