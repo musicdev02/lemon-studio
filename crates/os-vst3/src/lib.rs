@@ -25,7 +25,7 @@ use std::time::Instant;
 pub use os_host::{set_waker, wake, Descriptor};
 
 use host::{from_utf16, null_shared, null_static, Com, EventList, Frame, Handler, HostApp, ParamChanges, Shared, Stream};
-use vst3_sys::base::{kResultOk, kResultTrue, IPluginBase, IPluginFactory, IPluginFactory2, IPluginFactory3, PClassInfo, PClassInfo2, PClassInfoW, PFactoryInfo};
+use vst3_sys::base::{kNotImplemented, kResultOk, kResultTrue, IPluginBase, IPluginFactory, IPluginFactory2, IPluginFactory3, PClassInfo, PClassInfo2, PClassInfoW, PFactoryInfo};
 use vst3_sys::gui::{IPlugView, IPlugViewContentScaleSupport, ViewRect};
 use vst3_sys::utils::SharedVstPtr;
 use vst3_sys::vst::{
@@ -968,12 +968,16 @@ impl Plugin {
     }
 
     /// Starts processing before the first block after activation or a reset (spec §4.6).
-    fn start_processing(&mut self) {
+    fn start_processing(&mut self) -> bool {
         if !self.processing {
             // Plug-ins without anything to do here answer kNotImplemented: processing starts all the same.
-            unsafe { self.processor.set_processing(1) };
-            self.processing = true;
+            let result = unsafe { self.processor.set_processing(1) };
+            self.processing = matches!(result, kResultOk | kNotImplemented);
+            if !self.processing {
+                self.sounding = false;
+            }
         }
+        self.processing
     }
 
     /// UI-thread housekeeping: restart requests, rate changes, the processor's parameter output, edits waiting for a
@@ -1072,7 +1076,9 @@ impl Plugin {
 
     /// Apply the prepared parameter packet without advancing the song, notes or automation.
     fn process_param_flush(&mut self) -> bool {
-        self.start_processing();
+        if !self.start_processing() {
+            return false;
+        }
         self.params_out.get().clear();
         let mut data = ProcessData {
             process_mode: self.process_mode,
@@ -1998,7 +2004,9 @@ impl Plugin {
             os_host::wake();
             return;
         }
-        self.start_processing();
+        if !self.start_processing() {
+            return;
+        }
         // Stable sort: notes at the same time keep their order (a note off before the next note on).
         self.queue.sort_by_key(|e| e.time);
         let song = self.song.take();
@@ -2093,7 +2101,9 @@ impl Plugin {
             os_host::wake();
             return false;
         }
-        self.start_processing();
+        if !self.start_processing() {
+            return false;
+        }
         let (mut il, mut ir) = std::mem::take(&mut self.fx_in);
         let song = self.song.take();
         let max = self.max_frames as usize;
