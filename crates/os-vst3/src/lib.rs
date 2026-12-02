@@ -529,6 +529,8 @@ pub struct Plugin {
     from_processor: Vec<(u32, f64)>,
     /// Host / editor edits have waited for a `process` call since then (a flush is due without a stream).
     pending_since: Option<Instant>,
+    /// A parameter-only block was refused. Keep its edits queued without polling until accepted audio or activation.
+    idle_flush_refused: bool,
     /// A parameter-only flush that still needs a block with audio frames to apply DSP changes.
     needs_effect_block: bool,
     /// (id, step count) of each parameter in list order: the position is the automation index. A parameter whose
@@ -648,6 +650,7 @@ impl Plugin {
                 fx_in: (Vec::new(), Vec::new()),
                 from_processor: Vec::with_capacity(256),
                 pending_since: None,
+                idle_flush_refused: false,
                 needs_effect_block: false,
                 param_ids: Vec::new(),
                 known_ids: Vec::new(),
@@ -896,6 +899,7 @@ impl Plugin {
             self.tail = self.processor.get_tail_samples();
         }
         self.rate = rate;
+        self.idle_flush_refused = false;
         self.ledger.clear();
         self.ledger.set_tail(match self.tail {
             0 | INFINITE_TAIL => None,
@@ -970,13 +974,13 @@ impl Plugin {
         // Edits only reach a processor in `process`: without a stream, flush them with an empty block so the sound
         // and the saved state follow (spec §5).
         let waiting = !self.auto.is_empty() || self.shared.to_processor.lock().is_ok_and(|q| !q.is_empty());
-        if !waiting {
+        if !waiting || self.idle_flush_refused {
             self.pending_since = None;
         } else if self.rate != 0 {
             match self.pending_since {
                 None => self.pending_since = Some(Instant::now()),
                 Some(t) if t.elapsed().as_millis() >= 50 => {
-                    self.flush();
+                    self.flush_pending_parameters(true);
                     self.needs_effect_block = true;
                     self.pending_since = None;
                 }
@@ -989,15 +993,42 @@ impl Plugin {
         }
     }
 
-    /// A `process` call without audio, carrying the waiting parameter changes.
-    fn flush(&mut self) {
-        self.fill_params();
-        // Automation that waited: the newest value of each parameter, now.
-        for &(_, id, v) in &self.auto {
-            self.params_in.get().add(id, 0, v);
+    /// Sends a snapshot of pending edits without audio. An idle flush can include waiting automation; a save only
+    /// requests manual edits. Remove the snapshot only after the processor accepts it.
+    fn flush_pending_parameters(&mut self, include_automation: bool) -> bool {
+        let waiting = match self.shared.to_processor.lock() {
+            Ok(q) => q.clone(),
+            Err(_) => return false,
+        };
+        if waiting.is_empty() && (!include_automation || self.auto.is_empty()) {
+            return true;
         }
-        self.auto.clear();
-        self.process_param_flush();
+        if self.rate == 0 {
+            return false;
+        }
+        let params = self.params_in.get();
+        params.clear();
+        for &(id, value) in &waiting {
+            params.add(id, 0, value);
+        }
+        if include_automation {
+            for &(_, id, value) in &self.auto {
+                params.add(id, 0, value);
+            }
+        }
+        let applied = self.process_param_flush();
+        self.idle_flush_refused = !applied;
+        if !applied {
+            return false;
+        }
+        if include_automation {
+            self.auto.clear();
+        }
+        // Newer values arriving during the callback still belong to the next audio block.
+        self.shared.to_processor.lock().is_ok_and(|mut queue| {
+            queue.retain(|edit| !waiting.contains(edit));
+            true
+        })
     }
 
     /// Apply the prepared parameter packet without advancing the song, notes or automation.
@@ -1391,6 +1422,7 @@ impl Plugin {
         let valid = unsafe { self.processor.process(&mut data) } == kResultOk;
         self.advance_auto(n as u32, valid);
         if valid {
+            self.idle_flush_refused = false;
             if self.capture {
                 let room = MAX_NOTES_OUT.saturating_sub(self.notes_out.len());
                 let notes = &mut self.notes_out;
@@ -1611,21 +1643,8 @@ impl os_host::Plugin for Plugin {
     }
 
     fn save_state_now(&mut self) -> Option<Vec<u8>> {
-        let waiting = self.shared.to_processor.lock().ok()?.clone();
-        if !waiting.is_empty() {
-            if self.rate == 0 {
-                return None;
-            }
-            let params = self.params_in.get();
-            params.clear();
-            for &(id, value) in &waiting {
-                params.add(id, 0, value);
-            }
-            if !self.process_param_flush() {
-                return None;
-            }
-            // A newer value arriving during the callback is still due for the next audio block.
-            self.shared.to_processor.lock().ok()?.retain(|edit| !waiting.contains(edit));
+        if !self.flush_pending_parameters(false) {
+            return None;
         }
         self.save_state()
     }

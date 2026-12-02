@@ -588,6 +588,26 @@ fn installed_eq_restore_supersedes_an_unsent_parameter_edit() {
 }
 
 #[test]
+fn an_installed_vst3_effect_accepts_and_saves_a_stopped_edit() {
+    use os_host::Plugin as _;
+    let Some(path) = std::env::var_os("OS_VST3_IDLE_SAVE_FIXTURE") else { return };
+    let module = Module::load(Path::new(&path)).unwrap();
+    let mut plugin = Plugin::new(&module, &module.plugins()[0].id).unwrap();
+    assert!(plugin.activate(48000));
+    let gain = (0..plugin.param_count()).filter_map(|i| plugin.param_info(i))
+        .find(|p| p.name == "Gain").unwrap();
+    assert!(plugin.set_param(gain.id, 0.25));
+    plugin.pending_since = Some(Instant::now() - std::time::Duration::from_millis(60));
+    plugin.idle();
+    assert!(plugin.shared.to_processor.lock().unwrap().is_empty());
+    let state = plugin.save_state().unwrap();
+    let mut reopened = Plugin::new(&module, &module.plugins()[0].id).unwrap();
+    assert!(reopened.activate(48000) && reopened.load_state(&state));
+    let restored = reopened.param_value(gain.id).unwrap();
+    assert!((restored - 0.25).abs() < 0.002, "restored idle edit {restored}");
+}
+
+#[test]
 fn installed_eq_saves_a_queued_edit_without_advancing_automation() {
     use os_host::Plugin as _;
     let Some(path) = std::env::var_os("OS_VST3_PLUGIN") else { return };
@@ -656,6 +676,35 @@ mod separate {
         assert!(aux.iter().all(|&v| v == 0.0));
         p.process_fx(48000, &mut l, &mut r);
         assert!(l.iter().chain(&r).any(|&v| v != 0.0));
+    }
+
+    #[test]
+    fn a_refused_idle_flush_keeps_edits_for_the_next_audio_block() {
+        let module = if let Some(path) = std::env::var_os("OS_VST3_PROCESS_ERROR_FIXTURE") {
+            Module::load(Path::new(&path)).unwrap()
+        } else {
+            let probe = Arc::new(Probe::default());
+            probe.reject_process.store(true, Ordering::Release);
+            test_module(&probe)
+        };
+        let mut plugin = Plugin::new(&module, &module.plugins()[0].id).unwrap();
+        assert!(plugin.activate(48000) && plugin.set_param(GAIN, 0.75));
+        plugin.param_fx(31, 0, 0.875);
+        plugin.pending_since = Some(Instant::now() - std::time::Duration::from_millis(60));
+        plugin.idle();
+        let attention = plugin.shared.attention.count();
+        plugin.idle();
+        assert_eq!(plugin.shared.attention.count(), attention, "a refusing plugin does not keep waking the UI");
+        let saved = plugin.save_state_now();
+        let (mut left, mut right) = ones(64);
+        plugin.process_fx(48000, &mut left, &mut right);
+        let before = left[30];
+        let after = right[31];
+        eprintln!("after the refused idle flush: stale save {}, audio before/after automation {before}/{after}", saved.is_some());
+        assert_eq!((before, after), (1.5, 1.75));
+        assert!(saved.is_none(), "an unapplied edit must not serialize as if it succeeded");
+        plugin.idle();
+        assert_eq!(plugin.param_value(GAIN), Some(0.875));
     }
 
     #[test]
