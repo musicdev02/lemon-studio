@@ -1417,6 +1417,7 @@ pub(crate) enum ProjectOrigin {
 
 pub struct App {
     pub state: State,
+    pub(crate) piano_script: Option<crate::piano_script::Pending>,
     pub theme: Theme,
     /// The dropout log's watch (`crate::dropout_log`), and whether the transport played at the last tick: a start is
     /// logged.
@@ -1722,6 +1723,7 @@ impl App {
                 drag_on: None,
                 drop_on: None,
             },
+            piano_script: None,
             theme: load_theme(),
             hits: Vec::new(),
             keep: Keep::default(),
@@ -2475,6 +2477,11 @@ impl App {
                     self.midi_file_chosen(p, piano);
                 }
             }
+            Then::PianoScript(target) => {
+                if let Some(path) = file {
+                    crate::piano_script::start(self, target, path);
+                }
+            }
             Then::NoteBatch(target) => {
                 if let Some(path) = file {
                     let result = crate::note_batch::apply_file(&mut self.state, target, &path);
@@ -2518,6 +2525,7 @@ impl App {
     /// new one: the selection, the mixer's solo memory, the scrolls, and the windows showing the old project's things.
     pub(crate) fn forget_project_ui(&mut self) {
         self.remote = Default::default();
+        self.piano_script = None;
         let s = &mut self.state;
         s.link_box = None;
         s.multilink = Default::default();
@@ -2674,6 +2682,7 @@ impl App {
         self.export_tick();
         crate::missing_ui::tick(self);
         crate::zipped_ui::tick(self);
+        crate::piano_script::tick(self);
         self.midi_tick();
         self.sync_midi_outs();
         self.mixer_tick();

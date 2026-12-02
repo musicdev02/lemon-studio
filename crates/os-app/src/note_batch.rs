@@ -16,8 +16,8 @@ use crate::control::command::Command;
 pub struct Target {
     number: u16,
     pattern: Option<u32>,
-    channel: u32,
-    channel_index: u16,
+    pub(crate) channel: u32,
+    pub(crate) channel_index: u16,
 }
 
 impl Target {
@@ -30,18 +30,23 @@ impl Target {
     }
 }
 
-pub fn choose(app: &mut App) {
-    use crate::dialog::Then;
-    use crate::filedlg::{FileDlg, Mode};
+pub(crate) fn prepare(app: &mut App) -> Option<Target> {
     for win in [Win::PianoDlg, Win::Strum, Win::Arp] {
         if app.state.shown(win) {
             app.act(Action::CloseWin(win));
         }
     }
-    let Some(target) = Target::current(&mut app.state) else {
+    let target = Target::current(&mut app.state);
+    if target.is_none() {
         app.say("Select a piano roll channel first".into());
-        return;
-    };
+    }
+    target
+}
+
+pub fn choose(app: &mut App) {
+    use crate::dialog::Then;
+    use crate::filedlg::{FileDlg, Mode};
+    let Some(target) = prepare(app) else { return };
     let dialog = FileDlg::new(Mode::Open, "Apply note commands", "note-commands", Then::NoteBatch(target)).filter("JSON", &["json"]);
     app.file_dialog(dialog);
 }
@@ -61,9 +66,21 @@ fn apply(s: &mut State, target: Target, bytes: &[u8]) -> Result<usize, String> {
     if commands.is_empty() {
         return Ok(0);
     }
-    let step = "Apply piano note commands";
+    commit(s, target, "Apply piano note commands", commands)?;
+    s.piano.clear_selection();
+    Ok(count)
+}
+
+pub(crate) fn replace(s: &mut State, target: Target, notes: Vec<crate::control::command::NoteIn>) -> Result<Vec<u32>, String> {
+    let command = Command::SetNotes { pattern: target.pattern.unwrap_or_default(), channel: Some(target.channel), notes };
+    let results = commit(s, target, "Run piano roll script", vec![command])?;
+    let ids = results.last().and_then(|result| result.get("notes")).expect("SetNotes returns note IDs");
+    Ok(serde_json::from_value(ids.clone()).expect("SetNotes returns a list of note IDs"))
+}
+
+fn commit(s: &mut State, target: Target, step: &'static str, commands: Vec<Command>) -> Result<Vec<Value>, String> {
     if target.pattern.is_some() {
-        crate::control_ui::command(s, step, None, commands)?;
+        crate::control_ui::command(s, step, None, commands)
     } else {
         let add = Command::AddPattern { name: None, color: None, number: Some(target.number) };
         crate::control_ui::command_then(s, step, vec![add], |s, _| {
@@ -73,10 +90,8 @@ fn apply(s: &mut State, target: Target, bytes: &[u8]) -> Result<usize, String> {
                 Command::SetNotes { channel, notes, .. } => Command::SetNotes { pattern, channel, notes },
                 _ => c,
             }).collect()
-        })?;
+        })
     }
-    s.piano.clear_selection();
-    Ok(count)
 }
 
 fn parse(bytes: &[u8], target: Target, mut known: HashSet<u32>) -> Result<Vec<Command>, String> {

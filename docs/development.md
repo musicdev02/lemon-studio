@@ -74,6 +74,8 @@ fx_null`); a new file goes there, not beside it. The crates have no doc tests (`
 
 ## Scripting and assistants
 
+The Piano Roll can run [local Python scripts](piano-roll-scripting.md) against its notes.
+
 `--control <socket>` lets scripts, tests and AI assistants read and change the open project over a local socket (JSON-RPC
 2.0), and `--serve <socket> [project]` does the same without a window. Each change is an undo step named after the
 client; clients can be limited to reading or to proposing changes the user accepts. The protocol and its commands are in

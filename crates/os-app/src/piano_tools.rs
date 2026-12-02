@@ -62,6 +62,7 @@ pub enum NCmd {
     ArticulateGate(u8),
     RiffChange(crate::piano_phrasing::RiffChange),
     ImportNoteBatch,
+    RunScript,
 }
 
 fn item(label: &'static str, c: NCmd) -> PItem {
@@ -157,6 +158,7 @@ pub fn tools_menu(s: &State, x: f32, y: f32) -> Popup {
         PItem::head("File"),
         PItem::new("Import MIDI file...", Cmd::MidiImport(true)),
         PItem::new("Export as MIDI file...", Cmd::MidiExport(true)),
+        item("Run Python script...", RunScript),
         item("Apply note commands (JSON)...", ImportNoteBatch),
         PItem::head("Edit"),
         item("Duplicate", Duplicate).key("Ctrl+B"),
@@ -559,6 +561,10 @@ pub fn run(app: &mut App, cmd: NCmd) -> Option<String> {
                 s.piano_dlg.riff.change(change);
                 crate::piano_dlg::preview(s);
             }
+            return None;
+        }
+        NCmd::RunScript => {
+            crate::piano_script::choose(app);
             return None;
         }
         NCmd::ImportNoteBatch => {
