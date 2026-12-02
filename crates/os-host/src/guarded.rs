@@ -187,6 +187,9 @@ impl<P: Plugin> Instrument for Guarded<P> {
     fn active(&self) -> bool {
         self.look(false, |p| p.active())
     }
+    fn note_only(&self) -> bool {
+        self.inner.note_only()
+    }
     fn voices(&self) -> usize {
         self.look(0, |p| p.voices())
     }

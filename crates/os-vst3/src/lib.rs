@@ -1642,6 +1642,10 @@ impl Plugin {
 }
 
 impl os_engine::Instrument for Plugin {
+    fn note_only(&self) -> bool {
+        self.note_outputs && self.ins.iter().chain(&self.outs).all(|&width| width == 0)
+    }
+
     fn active(&self) -> bool {
         self.sounding
     }

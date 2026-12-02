@@ -158,6 +158,10 @@ pub trait Instrument: Send {
         extra.fill(0.0);
         self.process(rate, left, right);
     }
+    /// A processor with note output and no audio ports. Valid after activation.
+    fn note_only(&self) -> bool {
+        false
+    }
     /// True while the instrument still has sound to deliver (ringing voices, a long sample): the engine keeps
     /// processing it instead of stopping after its idle tail. Valid after `process`.
     fn active(&self) -> bool {

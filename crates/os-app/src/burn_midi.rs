@@ -609,7 +609,7 @@ mod tests {
                 assert_eq!(app.state.session.pending_plugin, Some((row, index)));
                 os_session::control::host::pending_plugin(&mut app.state.session);
                 let synth = app.state.session.plugins.hosted[&row].plugin.clone();
-                assert!(synth.lock().unwrap().puts_out_notes());
+                assert!(synth.lock().unwrap().note_only(), "{format:?} declares note output and no audio ports");
 
                 let cur = app.state.pattern();
                 let ch = app.state.session.project.channels[row].index;

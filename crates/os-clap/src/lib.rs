@@ -2273,6 +2273,11 @@ impl os_host::Plugin for Plugin {
 }
 
 impl os_engine::Instrument for Plugin {
+    fn note_only(&self) -> bool {
+        self.note_outputs && self.ins == 0 && self.outs == 0
+            && self.aux_ins.iter().chain(&self.aux_outs).all(|&width| width == 0)
+    }
+
     fn active(&self) -> bool {
         self.sounding
     }
