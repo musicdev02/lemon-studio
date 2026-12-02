@@ -1403,7 +1403,7 @@ fn sidechain_items(s: &State, slot: u8) -> Vec<PItem> {
     slot_input_items(s, slot, 1, "None", |port| MCmd::SlotSidechain(slot, port))
 }
 
-fn slot_input_items(s: &State, slot: u8, bus: usize, default: &str, command: impl Fn(usize) -> MCmd) -> Vec<PItem> {
+fn slot_input_items(s: &State, slot: u8, bus: usize, default: &'static str, command: impl Fn(usize) -> MCmd) -> Vec<PItem> {
     let t = s.selected_mixer;
     let now = track(&s.session, t).and_then(|m| m.slots.get(usize::from(slot))?.as_ref()).filter(|p| p.name == os_flp::wrapper::WRAPPER).map_or(0, |p| {
         os_flp::wrapper::input_ports(&p.state).get(bus).map_or(0, |&p| p.max(0) as usize)
