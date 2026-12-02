@@ -3083,6 +3083,23 @@ pub fn press_grid(app: &mut App, grid: Rect, right: bool) {
         let auto_clip = matches!(c.source, ClipSource::Channel(ch) if s.session.project.automation(ch).is_some());
         if auto_clip && matches!(tool, PlTool::Draw | PlTool::Paint | PlTool::Select) && g.body(&c).contains(x, y) {
             let ClipSource::Channel(ch) = c.source else { return };
+            if right && app.shift && !app.ctrl {
+                // Shift+right-click takes the envelope level at the insertion position, independently of pointer y.
+                let at = if alt { tick } else { snap_round(s, &g, tick, false) as f32 };
+                let (from, to) = window(&s.session, &c);
+                let beat = from + f64::from(at - c.position as f32) / f64::from(g.ppq);
+                if (from..to).contains(&beat)
+                    && let Some(a) = s.session.project.automation(ch)
+                    && !a.points.iter().any(|point| point.beat == beat)
+                    && let Some(value) = a.value_at(beat)
+                {
+                    auto_edit(s, ch, |s| {
+                        add_point(&mut s.session, ch, beat, value);
+                    });
+                    app.hint = Cow::Owned(value_text(s, ch, value));
+                }
+                return app.invalidate();
+            }
             if !app.ctrl && let Some(i) = point_near(&s.session, &g, ci, x, y) {
                 if right {
                     s.playlist.popup = Some(point_menu(s, ch, i, x, y));
@@ -7060,6 +7077,77 @@ mod tests {
         assert_eq!(clips(&s.session), [existing]);
         assert!(output.is_file());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn shift_right_click_inserts_the_playing_level_in_a_trimmed_automation_clip() {
+        let mut app = app();
+        let dir = std::env::temp_dir().join(format!("lemon-neutral-automation-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wave = dir.join("Signal.wav");
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&wave).unwrap(), 48_000, &vec![0.25; 96_000]).unwrap();
+        add_audio_clip(&mut app.state, wave.to_str().unwrap(), 1, 0).unwrap();
+
+        let end = AutoPoint { mode: AutoMode::Hold, ..AutoPoint::new(2.0, 0.75) };
+        let row = automation_channel(&mut app.state, target::TEMPO, "Tempo and volume", vec![AutoPoint::new(0.0, 0.25), end]);
+        let ch = app.state.session.project.channels[row].index;
+        app.state.session.project.get_mut().automation_mut(ch).unwrap().targets.push(target::MAIN_VOLUME);
+        let mut clip = Clip::new(96, 192, 0, ClipSource::Channel(ch));
+        clip.window = Some((0.5, 2.5));
+        arr_mut(&mut app.state.session).clips.push(clip);
+        clip_ids(&mut app.state);
+        let arranged = clips(&app.state.session).to_vec();
+        let original = app.state.session.project.automation(ch).unwrap().clone();
+        let render = |s: &State| {
+            let mut engine = os_engine::Engine::new(&s.session.project, &mut os_engine::SampleLibrary::default(), 48_000, os_engine::PlayMode::Song);
+            engine.set_span(0, 288);
+            (0..288).map(|_| {
+                let (audio, _, start, _, length) = engine.next_tick().unwrap();
+                let peak = audio.iter().fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+                (start, length, peak, engine.tempo())
+            }).collect::<Vec<_>>()
+        };
+        let before = render(&app.state);
+        assert_eq!((before[120].3, before[250].3), (138.0, 394.0));
+        assert!(before[95].2 > before[120].2 && before[120].2 > 0.0);
+
+        app.state.z = vec![crate::app::Win::Playlist];
+        app.state.playlist_bar_w = 192.0;
+        app.state.playlist.snap = crate::snap::EditorSnap::Grid(Snap::Beat);
+        let mut canvas = os_ui::Canvas::new(1920, 1080, 1.0).unwrap();
+        app.paint(&mut canvas, None);
+        let grid = app.pl_grid().unwrap();
+        let g = PGeom::new(&app.state, grid);
+        let body = g.body(&clip);
+        app.shift = true;
+        let (x, y) = (g.x_of(198.0), value_y(body, 0.85));
+        assert_eq!(app.top_hit(x, y).map(|hit| &hit.action), Some(&crate::app::Action::PlaylistArea));
+        assert!(point_near(&app.state.session, &g, 1, x, y).is_none());
+        app.mouse_move(x, y);
+        let steps = app.state.session.history.at();
+        app.mouse_down_right();
+        app.right_down = false;
+        app.mouse_up();
+        let played = render(&app.state);
+        assert_eq!(played[120].3, before[120].3, "inserting on the held segment leaves the same tempo");
+        assert_eq!(played, before, "tempo frame boundaries and volume samples");
+        assert_eq!(clips(&app.state.session), arranged);
+        let after = app.state.session.project.automation(ch).unwrap().clone();
+        assert_eq!(after.targets, original.targets);
+        assert_eq!(after.points[1], AutoPoint { mode: AutoMode::Hold, flag: 0, ..AutoPoint::new(1.5, 0.25) });
+        assert_eq!(app.state.session.history.at(), steps + 1);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(ARRANGER_EDIT));
+        assert_eq!(app.state.session.project.automation(ch), Some(&original));
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(ARRANGER_EDIT));
+
+        let path = dir.join("Inserted point.lemon");
+        assert!(app.save_to_result(path.clone()));
+        app.open(path);
+        let reopened = app.state.session.project.automation(ch).unwrap();
+        assert_eq!(reopened.points, after.points);
+        assert_eq!(reopened.targets, after.targets);
+        assert_eq!(render(&app.state), before);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
