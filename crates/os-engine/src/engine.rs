@@ -875,17 +875,27 @@ impl AutoClip {
     /// The value handed on for tick `now`: one tick ahead on the clipped curve, with the range and LFO applied.
     fn value_for_tick(&mut self, points: &[os_model::AutoPoint], now: u64, ppq: u16) -> Option<i64> {
         let steps = now + 1 - self.start;
+        let step = os_model::curve::tick_step(ppq);
         let (mut walk, mut taken) = match self.walk {
             Some(w) if w.1 <= steps => w,
             _ => {
                 let mut w = os_model::curve::Walk::new(points)?;
                 if self.from_beat > 0.0 {
-                    w.step(points, self.from_beat);
+                    // A sliced piece starting on a source tick must use the walk's own tick size.
+                    // Recognize the same offset after the file stores it as a single.
+                    let ppq = f64::from(ppq.max(1));
+                    let ticks = (self.from_beat * ppq).round();
+                    let on_grid = ticks / ppq;
+                    let from = if self.from_beat == on_grid || self.from_beat == f64::from(on_grid as f32) {
+                        ticks * step
+                    } else {
+                        self.from_beat
+                    };
+                    w.step(points, from);
                 }
                 (w, 0)
             }
         };
-        let step = os_model::curve::tick_step(ppq);
         while taken < steps {
             walk.step(points, step);
             taken += 1;

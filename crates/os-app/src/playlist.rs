@@ -7708,6 +7708,65 @@ mod tests {
     }
 
     #[test]
+    fn slicing_an_automation_hold_preserves_the_transition_tick_and_frame_clock() {
+        use crate::app::{Action, Win};
+
+        let mut app = app();
+        let hold = AutoPoint { mode: AutoMode::Hold, ..AutoPoint::new(32.0 / 96.0, 0.75) };
+        let row = automation_channel(&mut app.state, target::TEMPO, "Hold over cut", vec![
+            AutoPoint::new(0.0, 0.25), hold, AutoPoint::new(1.0, 0.75),
+        ]);
+        let ch = app.state.session.project.channels[row].index;
+        let placed = Clip::new(0, 96, 0, ClipSource::Channel(ch));
+        arr_mut(&mut app.state.session).clips.extend([
+            placed, Clip::new(0, 192, 1, ClipSource::Pattern(1)),
+        ]);
+        let measure = |p: &os_model::Project, from| {
+            let mut e = os_engine::Engine::new(p, &mut os_engine::SampleLibrary::default(), 48_000, os_engine::PlayMode::Song);
+            if from != 0 {
+                e.seek_tick(from);
+            }
+            (from..110).map(|_| {
+                let (_, _, frame, _, length) = e.next_tick().unwrap();
+                (frame, length, e.tempo())
+            }).collect::<Vec<_>>()
+        };
+        let original = measure(&app.state.session.project, 0);
+        assert_eq!((original[30].2, original[31].2), (138.0, 394.0));
+
+        app.state.z = vec![Win::Playlist];
+        app.state.playlist_bar_w = 384.0;
+        app.state.playlist.snap = EditorSnap::Grid(Snap::None);
+        let mut canvas = os_ui::Canvas::new(1920, 1080, 1.0).unwrap();
+        app.paint(&mut canvas, None);
+        app.act(Action::PlTool(PlTool::Slice));
+        let g = PGeom::new(&app.state, app.pl_grid().unwrap());
+        app.mouse_move(g.x_of(23.0), g.body(&placed).cy());
+        app.mouse_down();
+        assert!(matches!(app.drag, Some(Drag::Pl(PlDrag::Slice { .. }))));
+        app.mouse_up();
+
+        let windows = |p: &os_model::Project| p.arrangements[0].clips.iter().filter(|c| c.source == ClipSource::Channel(ch))
+            .map(|c| (c.position, c.length, c.window)).collect::<Vec<_>>();
+        let pieces = |edge| [(0, 23, Some((0.0, edge))), (23, 73, Some((edge, 1.0)))];
+        assert_eq!(windows(&app.state.session.project), pieces(23.0 / 96.0));
+        let sliced = measure(&app.state.session.project, 0);
+        assert_eq!(sliced[31], original[31], "the right piece must reach Hold at the same tick");
+        assert_eq!(sliced, original);
+        assert_eq!(measure(&app.state.session.project, 28), original[28..]);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(ARRANGER_EDIT));
+        assert_eq!(windows(&app.state.session.project), [(0, 96, None)]);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(ARRANGER_EDIT));
+
+        let path = std::env::temp_dir().join(format!("lemon-sliced-hold-clock-{}.lemon", std::process::id()));
+        assert!(app.save_to_result(path.clone()));
+        app.open(path.clone());
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(windows(&app.state.session.project), pieces(f64::from(23.0_f32 / 96.0)));
+        assert_eq!(measure(&app.state.session.project, 0), original);
+    }
+
+    #[test]
     fn dragging_the_final_point_stretches_its_whole_placement_and_keeps_other_trims() {
         let mut app = app();
         let end = AutoPoint { mode: AutoMode::Hold, ..AutoPoint::new(1.0, 0.75) };
