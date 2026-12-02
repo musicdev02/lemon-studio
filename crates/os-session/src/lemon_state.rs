@@ -123,7 +123,6 @@ pub fn events_in(s: &crate::session::Session, plugins: &Plugins, looks: &Looks) 
     v.push(track_locks(s));
     v.push(note_locks(looks));
     v.push(features(s));
-    v.push(object_ids(s));
     v.push(recording_takes(s));
     v.push(lemon::full_porta_event(&s.project));
     v
@@ -132,7 +131,7 @@ pub fn events_in(s: &crate::session::Session, plugins: &Plugins, looks: &Looks) 
 /// `saved_form` on the session, with the interface's choices `looks`.
 pub fn saved_form_in(s: &crate::session::Session, plugins: &Plugins, looks: &Looks) -> Vec<u8> {
     let mut b = Vec::new();
-    for e in events_in(s, plugins, looks).into_iter().filter(|e| e.id != lemon::KEY_FOCUS && e.id != lemon::OBJECT_IDS) {
+    for e in events_in(s, plugins, looks).into_iter().filter(|e| e.id != lemon::KEY_FOCUS) {
         b.push(e.id);
         b.extend_from_slice(e.data().unwrap_or_default());
     }
@@ -446,37 +445,35 @@ fn note_locks(looks: &Looks) -> Event {
 
 /// [`lemon::OBJECT_IDS`]: stable `os_model::Id` values for every channel, pattern (+ notes/controls), mixer track (+
 /// effect slots), arrangement (+ clips/markers/playlist tracks), and automation (+ points).
-fn object_ids(s: &crate::session::Session) -> Event {
-    let p = &s.project;
+/// The parallel lists follow `written`, the project decoded from the serialized backing events.
+pub(crate) fn object_ids(p: &os_model::Project, written: &os_model::Project) -> Event {
     let mut b = vec![LAYOUT];
     let push_u32 = |b: &mut Vec<u8>, v: u32| b.extend_from_slice(&v.to_le_bytes());
     let push_u16 = |b: &mut Vec<u8>, v: u16| b.extend_from_slice(&v.to_le_bytes());
 
     // Channels (rack order).
-    push_u32(&mut b, p.channels.len() as u32);
-    for c in &p.channels {
-        push_u32(&mut b, c.id.0);
+    push_u32(&mut b, written.channels.len() as u32);
+    for i in 0..written.channels.len() {
+        push_u32(&mut b, p.channels.get(i).map_or(0, |c| c.id.0));
     }
     // Patterns (matched by pattern number on read) + notes & controls.
-    push_u32(&mut b, p.patterns.len() as u32);
-    for q in &p.patterns {
+    push_u32(&mut b, written.patterns.len() as u32);
+    for q in &written.patterns {
+        let src = p.patterns.iter().find(|x| x.number == q.number).unwrap_or(q);
         push_u16(&mut b, q.number);
-        push_u32(&mut b, q.id.0);
-        push_u32(&mut b, q.notes.len() as u32);
-        for n in &q.notes {
-            push_u32(&mut b, n.id.0);
-        }
-        push_u32(&mut b, q.controls.len() as u32);
-        for c in &q.controls {
-            push_u32(&mut b, c.id.0);
-        }
+        push_u32(&mut b, src.id.0);
+        write_ordered_ids(&mut b, &src.notes, &q.notes, |n| n.position, |n| n.id);
+        write_ordered_ids(&mut b, &src.controls, &q.controls, |c| c.position, |c| c.id);
     }
     // Mixer tracks (matched by mixer track index) + occupied effect slots.
-    push_u32(&mut b, p.mixer.len() as u32);
-    for m in &p.mixer {
+    push_u32(&mut b, written.mixer.len() as u32);
+    for m in &written.mixer {
+        let src = p.mixer.iter().find(|x| x.index == m.index).unwrap_or(m);
         push_u16(&mut b, m.index);
-        push_u32(&mut b, m.id.0);
-        let occupied: Vec<(u8, u32)> = m.slots.iter().enumerate().filter_map(|(k, sl)| Some((k as u8, sl.as_ref()?.id.0))).collect();
+        push_u32(&mut b, src.id.0);
+        let occupied: Vec<(u8, u32)> = m.slots.iter().zip(&src.slots).enumerate().filter_map(|(k, (written, source))| {
+            Some((k as u8, written.as_ref().and(source.as_ref())?.id.0))
+        }).collect();
         b.push(occupied.len() as u8);
         for (k, id) in occupied {
             b.push(k);
@@ -484,40 +481,54 @@ fn object_ids(s: &crate::session::Session) -> Event {
         }
     }
     // Arrangements (in order) + clips, markers, playlist tracks.
-    push_u32(&mut b, p.arrangements.len() as u32);
-    for a in &p.arrangements {
-        push_u32(&mut b, a.id.0);
-        push_u32(&mut b, a.clips.len() as u32);
-        for c in &a.clips {
-            push_u32(&mut b, c.id.0);
-        }
-        push_u32(&mut b, a.markers.len() as u32);
-        for mk in &a.markers {
-            push_u32(&mut b, mk.id.0);
-        }
-        push_u32(&mut b, a.tracks.len() as u32);
-        for tr in &a.tracks {
-            push_u32(&mut b, tr.id.0);
-        }
+    push_u32(&mut b, written.arrangements.len() as u32);
+    for a in &written.arrangements {
+        let src = p.arrangements.iter().find(|x| x.number == a.number).unwrap_or(a);
+        push_u32(&mut b, src.id.0);
+        write_ordered_ids(&mut b, &src.clips, &a.clips, |c| c.position, |c| c.id);
+        write_ordered_ids(&mut b, &src.markers, &a.markers, |m| m.position & 0x00ff_ffff, |m| m.id);
+        write_ordered_ids(&mut b, &src.tracks, &a.tracks, |t| t.number, |t| t.id);
     }
     // Automations (in order) + points.
-    push_u32(&mut b, p.automations.len() as u32);
-    for au in &p.automations {
+    push_u32(&mut b, written.automations.len() as u32);
+    for au in &written.automations {
+        let src = p.automations.iter().find(|a| a.channel == au.channel).unwrap_or(au);
         push_u32(&mut b, au.points.len() as u32);
-        for pt in &au.points {
-            push_u32(&mut b, pt.id.0);
+        // Automation point records follow their model order.
+        for i in 0..au.points.len() {
+            push_u32(&mut b, src.points.get(i).map_or(0, |pt| pt.id.0));
         }
     }
     Event::new(lemon::OBJECT_IDS, Value::var(b))
 }
 
+/// The backing format preserves the order of records with the same position. Use the
+/// next ID at that position whether an edit sorted the stream or left its order intact.
+fn write_ordered_ids<T, K: Ord>(
+    b: &mut Vec<u8>,
+    source: &[T],
+    written: &[T],
+    key: impl Fn(&T) -> K,
+    id: impl Fn(&T) -> os_model::Id,
+) {
+    b.extend_from_slice(&(written.len() as u32).to_le_bytes());
+    if source.len() == written.len() && source.iter().zip(written).all(|(a, b)| key(a) == key(b)) {
+        b.extend(source.iter().flat_map(|x| id(x).0.to_le_bytes()));
+        return;
+    }
+    let mut ids = std::collections::BTreeMap::<K, std::collections::VecDeque<os_model::Id>>::new();
+    for item in source {
+        ids.entry(key(item)).or_default().push_back(id(item));
+    }
+    for item in written {
+        let id = ids.get_mut(&key(item)).and_then(|q| q.pop_front()).unwrap_or(os_model::Id::NONE);
+        b.extend_from_slice(&id.0.to_le_bytes());
+    }
+}
+
 fn read_object_ids(s: &mut crate::session::Session, d: &[u8]) {
     let mut r = Reader(d);
-    let set = |dst: &mut os_model::Id, v: u32| {
-        if v != 0 {
-            *dst = os_model::Id(v);
-        }
-    };
+    let set = |dst: &mut os_model::Id, v: u32| *dst = os_model::Id(v);
     {
         let p = s.project.get_mut();
         // Channels.
@@ -678,8 +689,17 @@ mod tests {
             let p = s.project.get_mut();
             p.channels.push(tpl.clone());
             p.channels.push(tpl);
-            p.patterns[0].notes.push(os_model::Note::step(0, 0));
+            p.channels[1].index = 1;
+            p.channels[2].index = 2;
             p.patterns[0].notes.push(os_model::Note::step(1, 96));
+            p.patterns[0].notes.push(os_model::Note::step(0, 0));
+            use os_model::{Clip, ClipSource};
+            p.arrangements.push(os_flp::project::default_arrangement());
+            p.arrangements[0].clips.extend([
+                Clip::new(192, 96, 2, ClipSource::Pattern(1)),
+                Clip::new(0, 96, 0, ClipSource::Pattern(1)),
+                Clip::new(0, 96, 1, ClipSource::Pattern(1)),
+            ]);
         }
         // Assign non-default high ids to prove restored ids come from the file, not fresh numbering.
         s.control.settle(s.project.get_mut());
@@ -689,9 +709,10 @@ mod tests {
             p.channels[1].id = os_model::Id(88);
             p.patterns[0].id = os_model::Id(123);
             p.mixer[0].id = os_model::Id(456);
-            p.patterns[0].notes[0].id = os_model::Id(crate::control::ids::PARTS + 42);
-            p.patterns[0].notes[1].id = os_model::Id(crate::control::ids::PARTS + 99);
+            p.patterns[0].notes[0].id = os_model::Id(crate::control::ids::PARTS + 99);
+            p.patterns[0].notes[1].id = os_model::Id(crate::control::ids::PARTS + 42);
         }
+        let clips: Vec<_> = s.project.arrangements[0].clips.iter().map(|c| c.id).collect();
         let (res, msg) = crate::project_io::save(&mut s, &path);
         assert!(res.is_ok(), "{msg}");
 
@@ -707,6 +728,8 @@ mod tests {
         assert_eq!(reopened.project.mixer[0].id.0, 456);
         assert_eq!(reopened.project.patterns[0].notes[0].id.0, crate::control::ids::PARTS + 42);
         assert_eq!(reopened.project.patterns[0].notes[1].id.0, crate::control::ids::PARTS + 99);
+        assert_eq!(reopened.project.arrangements[0].clips.iter().map(|c| (c.position, c.track, c.id)).collect::<Vec<_>>(),
+            [(0, 0, clips[1]), (0, 1, clips[2]), (192, 2, clips[0])]);
         // Newly allocated ids after reopen must sit strictly above all restored ids.
         assert!(reopened.control.ids.fresh().0 > 456);
         assert!(reopened.control.ids.part().0 > crate::control::ids::PARTS + 99);

@@ -69,7 +69,7 @@ pub fn store_builtin_states(ses: &mut Session) {
 /// Writes the project to `target`; `before` is the project before the interface stored its part, `extra` Lemon
 /// Studio's own events (`lemon_state::events`) and `edit` the interface's change to the copy written. Returns the size
 /// written, or why not, and what the status bar says.
-pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, extra: Vec<os_flp::Event>, edit: &mut dyn FnMut(&mut os_model::Project)) -> (Result<u64, String>, String) {
+pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut extra: Vec<os_flp::Event>, edit: &mut dyn FnMut(&mut os_model::Project)) -> (Result<u64, String>, String) {
     store_builtin_states(ses);
     let tempo = ses.tempo();
     ses.project.write_if(|p| p.tempo.replace(tempo) != Some(tempo));
@@ -103,6 +103,8 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, ext
     // Deleted, cloned and moved channels are written by `apply` (os-flp `restructure`); it edits a copy so a failed
     // save leaves the loaded file as it was.
     // Hosted CLAP / VST3 plugins are written as wrapped plugins with their current state (spec: flp/events/plugins.md).
+    let control = &mut ses.control;
+    ses.project.write_if(|p| control.settle(p));
     let mut proj = ses.project.clone();
     crate::edit::rack::as_saved(&mut proj);
     crate::project_plugins::store_hosted(&mut proj, &ses.plugins);
@@ -114,7 +116,13 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, ext
     // Added mixer tracks are written before the hidden last track (spec: flp/events/mixer.md "Adding tracks").
     let result = os_flp::project::apply(&proj, &mut file)
         .map_err(|e| e.to_string())
-        .and_then(|()| crate::project_io::lemon_or_flp(&mut file, target, extra))
+        .and_then(|()| {
+            if !crate::project_files::is_flp(target) {
+                let written = os_flp::project::load(&file).map_err(|e| e.to_string())?;
+                extra.push(crate::lemon_state::object_ids(&proj, &written));
+            }
+            crate::project_io::lemon_or_flp(&mut file, target, extra)
+        })
         .and_then(|()| file.to_bytes().map_err(|e| e.to_string()))
         .and_then(|b| crate::replace_file::replace(target, &b).map(|()| b.len() as u64).map_err(|e| e.to_string()));
     let message = match &result {
