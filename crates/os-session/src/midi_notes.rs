@@ -43,6 +43,8 @@ pub struct Play {
     pub held: Vec<Held>,
     /// The foot pedal is down.
     pub pedal: bool,
+    /// The current pedal press belongs to Step Edit until it is released.
+    step_pedal: bool,
     /// The row bent by pitch bend, while off centre.
     pub bend_row: Option<usize>,
     bend_source: Option<(Arc<str>, u8)>,
@@ -63,6 +65,8 @@ impl Play {
 pub struct To {
     pub row: usize,
     pub through: bool,
+    /// The interface is accepting step input with transport stopped.
+    pub step_edit: bool,
 }
 
 /// What a message does besides what it plays, for whoever runs the session.
@@ -72,6 +76,8 @@ pub enum Then {
     Down { src: Src, key: u16, velocity: u8, extra: Extra },
     /// A note stopped, with its release velocity and when its message arrived.
     Up { src: Src, release: u8, at: Instant },
+    /// Step Edit consumes a pedal down as its skip-forward gesture.
+    StepAdvance,
     /// Song marker jump channel: the `i`-th time marker (spec §3).
     Marker(usize),
     /// A key of the Performance mode channel (spec: ui/performance-mode.md §3).
@@ -146,8 +152,10 @@ pub fn events_in(s: &mut Session, evs: impl IntoIterator<Item = Ev>, to: To) -> 
         match ev.msg {
             Msg::Start | Msg::Continue | Msg::Stop | Msg::Spp(_) => then.push(Then::Transport { dev: ev.dev, msg: ev.msg }),
             Msg::On { ch, key, vel } => note_on(s, ch, key, vel, to, ev.at, &mut then),
-            Msg::Off { ch, key, vel } => note_off(s, ch, key, vel, ev.at, &mut then),
-            Msg::Cc { n: 64, v, .. } if s.settings.check(&prefs::FOOT_PEDAL) => pedal(s, v >= 64, ev.at, &mut then),
+            Msg::Off { ch, key, vel } => note_off(s, ch, key, vel, ev.at, to.step_edit, &mut then),
+            Msg::Cc { n: 64, v, .. } if s.midi_play.step_pedal || s.settings.check(&prefs::FOOT_PEDAL) => {
+                pedal(s, v >= 64, ev.at, to.step_edit, &mut then);
+            }
             Msg::Cc { ch, n, v } => then.push(Then::Cc { dev: ev.dev, ch, n, v }),
             Msg::Bend { .. } => bend_in(s, ev.dev, ev.msg, to.row),
             Msg::Pressure { .. } | Msg::Poly { .. } | Msg::Program { .. } => forward_in(s, ev.msg, to.row),
@@ -207,7 +215,7 @@ pub fn tick_headless(s: &mut Session) {
     }
     let evs = s.midi.poll();
     let row = s.midi_channel.and_then(|id| s.project.channels.iter().position(|c| c.id.0 == id));
-    let to = To { row: row.unwrap_or(usize::MAX), through: true };
+    let to = To { row: row.unwrap_or(usize::MAX), through: true, step_edit: false };
     if let Some(r) = row {
         unbend_in(s, r);
     }
@@ -235,6 +243,7 @@ pub const MUTE_SOLO: &str = "Channel mute / solo";
 /// Every device note ends (the device list changed, remote control switched off).
 pub fn release_all_in(s: &mut Session) -> Vec<Then> {
     s.midi_play.pedal = false;
+    s.midi_play.step_pedal = false;
     let mut then = Vec::new();
     let now = Instant::now();
     for h in std::mem::take(&mut s.midi_play.held) {
@@ -304,7 +313,7 @@ fn end(s: &mut Session, h: Held, release: u8, at: Instant, then: &mut Vec<Then>)
     then.push(Then::Up { src: h.src, release, at });
 }
 
-fn note_off(s: &mut Session, ch: u8, key: u8, vel: u8, at: Instant, then: &mut Vec<Then>) {
+fn note_off(s: &mut Session, ch: u8, key: u8, vel: u8, at: Instant, step_edit: bool, then: &mut Vec<Then>) {
     if Some(ch) == channel_of(&s.settings, &prefs::PERFORMANCE_CHANNEL) {
         return then.push(Then::Perform { key, velocity: vel, down: false });
     }
@@ -316,7 +325,7 @@ fn note_off(s: &mut Session, ch: u8, key: u8, vel: u8, at: Instant, then: &mut V
         return;
     }
     let release = release_of(&s.settings, vel);
-    let pedal = s.midi_play.pedal && s.settings.check(&prefs::FOOT_PEDAL);
+    let pedal = !step_edit && s.midi_play.pedal && s.settings.check(&prefs::FOOT_PEDAL);
     let Some(i) = s.midi_play.held.iter().position(|h| h.input_channel == ch && h.key == key && h.up.is_none()) else { return };
     if pedal {
         s.midi_play.held[i].up = Some(release);
@@ -326,8 +335,17 @@ fn note_off(s: &mut Session, ch: u8, key: u8, vel: u8, at: Instant, then: &mut V
     }
 }
 
-/// The foot pedal (controller 64 with Foot pedal controls note off): up ends the notes it held (spec §3).
-fn pedal(s: &mut Session, down: bool, at: Instant, then: &mut Vec<Then>) {
+/// A Step Edit press sends one advance and keeps its release. A sustain press keeps its ordinary release behavior.
+fn pedal(s: &mut Session, down: bool, at: Instant, step_edit: bool, then: &mut Vec<Then>) {
+    if s.midi_play.step_pedal {
+        s.midi_play.step_pedal = down;
+        return;
+    }
+    if down && step_edit && !s.midi_play.pedal {
+        s.midi_play.step_pedal = true;
+        then.push(Then::StepAdvance);
+        return;
+    }
     s.midi_play.pedal = down;
     if down {
         return;
@@ -347,7 +365,7 @@ mod tests {
     fn same_midi_key_channel_through_releases_only_its_own_input() {
         let settings = SettingsStore::memory();
         let mut s = Session::new(crate::projects::default_project(&settings), crate::transport::Transport::new(None), settings);
-        let to = To { row: 0, through: true };
+        let to = To { row: 0, through: true, step_edit: false };
         let event = |msg| Ev { dev: Arc::from("Keys"), msg, at: Instant::now() };
         let on = |ch| event(Msg::On { ch, key: 60, vel: 100 });
         let off = |ch| event(Msg::Off { ch, key: 60, vel: 64 });

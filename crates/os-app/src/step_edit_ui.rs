@@ -33,7 +33,7 @@ impl App {
 
     /// Whether step editing takes notes now: the switch is on and the transport is stopped (while playing it writes
     /// nothing: Lemon Studio's choice).
-    fn step_edit_live(&self) -> bool {
+    pub(crate) fn step_edit_live(&self) -> bool {
         on(&self.state.session.settings) && !self.state.session.transport.playing()
     }
 
@@ -44,19 +44,27 @@ impl App {
             return false;
         }
         if pressed {
-            let len = step(&self.state);
-            if self.step_chord.is_held() {
-                if !back {
-                    let extra = self.step_chord.extend(len);
-                    self.say(format!("Step edit note length {} ticks", len.saturating_add(extra)));
-                }
-            } else {
-                let now = crate::song_pos_ui::stored(&self.state);
-                let to = if back { now.saturating_sub(len) } else { now.saturating_add(len) };
-                self.step_edit_seek(to);
-            }
+            self.step_edit_move(back);
         }
         true
+    }
+
+    /// One cursor step, or one more step of gate time for a held chord.
+    pub(crate) fn step_edit_move(&mut self, back: bool) {
+        if !self.step_edit_live() {
+            return;
+        }
+        let len = step(&self.state);
+        if self.step_chord.is_held() {
+            if !back {
+                let extra = self.step_chord.extend(len);
+                self.say(format!("Step edit note length {} ticks", len.saturating_add(extra)));
+            }
+        } else {
+            let now = crate::song_pos_ui::stored(&self.state);
+            let to = if back { now.saturating_sub(len) } else { now.saturating_add(len) };
+            self.step_edit_seek(to);
+        }
     }
 
     /// A note started sounding (typing keyboard or MIDI): collected while step editing takes notes.
@@ -357,6 +365,57 @@ mod tests {
         app.key(&Key::Character("z".into()), true, false);
         assert!(notes(&app).is_empty(), "one undo removes the chord");
         assert_eq!(app.state.session.history.at(), at);
+    }
+
+    #[test]
+    fn step_edit_pedal_advances_once_and_preserves_running_sustain() {
+        let mut app = app();
+        let cc = |v| Msg::Cc { ch: 0, n: 64, v };
+        let settings = app.state.session.settings.clone();
+        let st = one_step(&app);
+        let history = app.state.session.history.at();
+        let on = |key| Msg::On { ch: 0, key, vel: 84 };
+        let off = |key| Msg::Off { ch: 0, key, vel: 64 };
+
+        app.midi_notes(vec![cc(127), cc(100), on(60), off(60)]);
+        assert_eq!(notes(&app), [(st, st, 60, 84)], "one skip, then the key releases normally while the pedal is down");
+        assert_eq!(app.state.session.pat_pos, 2 * st);
+        assert_eq!(app.state.session.history.at(), history + 1);
+        assert!(app.state.session.midi_play.held.is_empty());
+        app.midi_notes(vec![cc(0), on(62), cc(127), cc(65), off(62), cc(0)]);
+        assert_eq!(notes(&app), [(st, st, 60, 84), (2 * st, 2 * st, 62, 84)], "pedal after note-on extends the pending chord once");
+        assert_eq!(app.state.session.pat_pos, 4 * st);
+        assert_eq!(app.state.session.history.at(), history + 2);
+        app.undo_key(false);
+        assert_eq!(notes(&app), [(st, st, 60, 84)]);
+
+        app.midi_notes(vec![cc(127)]);
+        let pos = app.state.session.pat_pos;
+        app.state.session.transport.pretend_playing();
+        app.midi_notes(vec![cc(100), on(64), off(64), cc(0)]);
+        assert!(app.state.session.midi_play.held.is_empty(), "the Step Edit press keeps its meaning until release");
+        app.midi_notes(vec![cc(127), on(64), off(64)]);
+        let play = &app.state.session.midi_play;
+        assert!(play.pedal);
+        assert_eq!(play.held.len(), 1);
+        assert!(play.held[0].up.is_some(), "ordinary sustain keeps the released note while playback runs");
+        app.midi_notes(vec![cc(0)]);
+        assert!(app.state.session.midi_play.held.is_empty());
+        assert_eq!(app.state.session.pat_pos, pos);
+        assert_eq!(notes(&app), [(st, st, 60, 84)]);
+
+        // A synced song-position message stops paused playback before the next pedal message in the same batch.
+        app.state.session.transport.pause();
+        crate::midi_cfg::set_ext_sync(&settings, Some("Test"));
+        app.midi_notes(vec![Msg::Spp(8), cc(127), cc(0)]);
+        assert!(!app.state.session.transport.playing());
+        assert_eq!(app.state.session.pat_pos, 9 * st);
+        assert_eq!(app.state.session.history.at(), history + 1);
+
+        settings.set_check(&crate::prefs::FOOT_PEDAL, false);
+        app.midi_notes(vec![cc(127), on(65), off(65), cc(0)]);
+        assert_eq!(notes(&app), [(st, st, 60, 84), (9 * st, st, 65, 84)], "disabled pedal handling leaves CC64 out of step entry");
+        assert_eq!(app.state.session.pat_pos, 10 * st);
     }
 
     #[test]
