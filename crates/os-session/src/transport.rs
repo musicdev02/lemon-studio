@@ -3617,7 +3617,7 @@ mod tests {
             sample_path: Some(src.to_string_lossy().into_owned()),
             ..crate::edit::playlist::audio_clip_channel()
         };
-        project.channels.push(Channel { index: 1, kind: ChannelKind::Automation, ..project.channels[0].clone() });
+        project.channels.push(Channel { index: 1, kind: ChannelKind::Automation, pan: -1.0, volume: 1.0, ..project.channels[0].clone() });
         let (a, b) = (96, 288);
         project.arrangements = vec![os_model::Arrangement {
             clips: vec![Clip::new(a, b - a, 0, ClipSource::Channel(0)), Clip::new(a, b - a, 1, ClipSource::Channel(1))],
