@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -22,20 +23,31 @@ impl crate::app::App {
     /// current pattern, positions rounded to the project's ticks, as one undo step. An effect's notes (`row` a mixer
     /// slot's key: Tesla's Convert to score) go to the selected channel.
     pub fn notes_from_plugin(&mut self, row: usize, notes: &[os_hostlink::NoteOut]) {
-        let row = if crate::plugins::fx_of(row).is_some() { self.state.selected_channel } else { row };
+        let from_effect = crate::plugins::fx_of(row).is_some();
+        let row = if from_effect { self.state.selected_channel } else { row };
         let s = &mut self.state;
         let Some(ch) = s.session.project.channels.get(row).map(|c| c.index) else { return };
         if notes.is_empty() {
             return;
         }
         let ppq = f64::from(s.session.project.ppq.max(1));
+        let range = (!from_effect && s.selected_channel == row).then_some(s.piano.range).flatten().filter(|&(start, end)| end > start);
+        let (offset, scale) = range.map_or((0.0, ppq), |(start, end)| {
+            let beats = notes.iter().map(|n| n.end).fold(0.0, f64::max);
+            (f64::from(start), if beats > 0.0 { f64::from(end - start) / beats } else { ppq })
+        });
         crate::piano::snapshot_as(&mut s.session, "Dump to piano roll");
         let p = crate::piano::pattern_mut(&mut s.session);
-        p.notes.retain(|n| n.channel != ch);
+        p.notes.retain(|n| n.channel != ch || range.is_some_and(|(a, b)| !(a..b).contains(&n.position)));
         for n in notes {
-            let start = (n.start * ppq).round().max(0.0) as u32;
-            let end = ((n.end * ppq).round().max(0.0) as u32).max(start);
-            p.notes.push(Note { length: end - start, key: u16::from(n.key), velocity: n.velocity, ..Note::step(ch, start) });
+            let start = (offset + n.start * scale).round().max(0.0) as u32;
+            let end = (offset + n.end * scale).round().max(0.0) as u32;
+            let fine_pitch = (120 + n.cents / 10).clamp(0, 240) as u8;
+            let pan = (64 + i16::from(n.pan)).clamp(0, 128) as u8;
+            p.notes.push(Note {
+                length: end.saturating_sub(start), key: u16::from(n.key), velocity: n.velocity, fine_pitch, pan,
+                ..Note::step(ch, start)
+            });
         }
         crate::piano::finish_edit(s);
         s.session.dirty = true;
@@ -227,7 +239,7 @@ mod tests {
         p.notes = vec![Note::step(ch, 0), Note::step(other, 48)];
         let notes: Vec<os_hostlink::NoteOut> = [(0.0, 0.5625, 60), (0.5625, 1.125, 61)]
             .into_iter()
-            .map(|(start, end, key)| os_hostlink::NoteOut { start, end, key, velocity: 100 })
+            .map(|(start, end, key)| os_hostlink::NoteOut { start, end, key, velocity: 100, ..Default::default() })
             .collect();
         a.notes_from_plugin(row, &notes);
         let got: Vec<(u16, u32, u32, u16)> = crate::piano::notes(&a.state.session).iter().map(|n| (n.channel, n.position, n.length, n.key)).collect();

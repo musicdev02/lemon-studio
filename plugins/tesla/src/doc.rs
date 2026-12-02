@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -870,7 +871,7 @@ impl Doc {
                 let peak = l[pos..pos + len].iter().chain(&r[pos..pos + len]).fold(0f32, |m, v| m.max(v.abs()));
                 let velocity = (127.0 * peak.min(1.0).sqrt()).round().clamp(1.0, 127.0) as u8;
                 let t = |f: usize| (f - db) as f64 / rate;
-                Some(os_hostlink::NoteOut { start: t(start), end: t(start + len), key, velocity })
+                Some(os_hostlink::NoteOut { start: t(start), end: t(start + len), key, velocity, ..Default::default() })
             })
             .collect()
     }

@@ -1,10 +1,11 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
 //! Lemon Slicer parameters and saved state.
 //!
-//! Five parameters: pitch shift, attack, decay, declick, play to end; they are fields of the original's saved state.
+//! The playback parameters include pitch shift, time stretch, fades and playback switches; they are fields of the original's saved state.
 //! A copy of the whole saved state (the loop, its slices, every setting) is persisted next to them (`state`): what
 //! the parameters do not change comes back out byte for byte, and a stored value outside a parameter's range is kept
 //! while the parameter still shows it. The sample file to open is persisted as `sample-path`, as Lemon Sampler's.
@@ -18,17 +19,40 @@ use std::sync::{Arc, RwLock};
 use nih_plug::prelude::*;
 use os_plugkit::live::LiveEdits;
 
-use crate::state::{State, H_ATTACK, H_DECAY, H_PITCH, T_DECLICK, T_TO_END};
+use crate::state::{State, H_ATTACK, H_DECAY, H_PITCH, H_STRETCH, T_AUTO_FIT, T_DECLICK, T_TO_END};
 
 pub const PITCH_ID: &str = "pitch";
+pub const STRETCH_ID: &str = "stretch";
+pub const AUTO_FIT_ID: &str = "autofit";
 pub const ATTACK_ID: &str = "att";
 pub const DECAY_ID: &str = "dec";
 pub const DECLICK_ID: &str = "declick";
 pub const TO_END_ID: &str = "toend";
 
 /// The parameters in the host's order: (id, name).
-pub const NAMES: [(&str, &str); 5] =
-    [(PITCH_ID, "Pitch shift"), (ATTACK_ID, "Attack"), (DECAY_ID, "Decay"), (DECLICK_ID, "Declick"), (TO_END_ID, "Play to end")];
+pub const NAMES: [(&str, &str); 7] = [
+    (PITCH_ID, "Pitch shift"), (ATTACK_ID, "Attack"), (DECAY_ID, "Decay"), (DECLICK_ID, "Declick"),
+    (TO_END_ID, "Play to end"), (STRETCH_ID, "Time stretch"), (AUTO_FIT_ID, "Fit to tempo"),
+];
+
+pub const STRETCH_RANGE: (i32, i32) = (-2400, 2400);
+
+/// Logarithmic length adjustment: neutral, a quarter at the bottom, four times at the top.
+pub fn stretch_factor(v: i32) -> f64 {
+    (f64::from(v) / 1200.0).exp2()
+}
+
+pub fn stretch_text(v: i32) -> String {
+    format!("{:.1}%", stretch_factor(v) * 100.0)
+}
+
+pub fn parse_stretch(s: &str) -> Option<i32> {
+    let percent: f64 = s.trim().trim_end_matches('%').trim().parse().ok()?;
+    if !percent.is_finite() || percent <= 0.0 {
+        return None;
+    }
+    Some(((percent / 100.0).log2() * 1200.0).round().clamp(f64::from(STRETCH_RANGE.0), f64::from(STRETCH_RANGE.1)) as i32)
+}
 
 pub const PITCH_RANGE: (i32, i32) = (-1200, 1200);
 pub const FADE_RANGE: (i32, i32) = (0, 1000);
@@ -62,6 +86,8 @@ pub struct Values {
     pub decay: i32,
     pub declick: bool,
     pub to_end: bool,
+    pub stretch: i32,
+    pub auto_fit: bool,
 }
 
 pub struct SlicerParams {
@@ -70,6 +96,8 @@ pub struct SlicerParams {
     pub decay: IntParam,
     pub declick: BoolParam,
     pub to_end: BoolParam,
+    pub stretch: IntParam,
+    pub auto_fit: BoolParam,
     /// The original's saved state (the loop, the slices and the settings the parameters do not hold).
     pub raw: RwLock<Vec<u8>>,
     /// Bumped on every `raw` change.
@@ -94,6 +122,9 @@ impl Default for SlicerParams {
             decay: int(NAMES[2].1, d.decay, FADE_RANGE, fade_text),
             declick: BoolParam::new(NAMES[3].1, d.declick),
             to_end: BoolParam::new(NAMES[4].1, d.to_end),
+            stretch: IntParam::new(NAMES[5].1, d.stretch, IntRange::Linear { min: STRETCH_RANGE.0, max: STRETCH_RANGE.1 })
+                .with_value_to_string(Arc::new(stretch_text)).with_string_to_value(Arc::new(parse_stretch)),
+            auto_fit: BoolParam::new(NAMES[6].1, d.auto_fit),
             raw: RwLock::new(default_state()),
             raw_version: AtomicU64::new(0),
             live: Arc::default(),
@@ -108,7 +139,7 @@ pub const SAMPLE_FIELD: &str = "sample-path";
 
 unsafe impl Params for SlicerParams {
     fn param_map(&self) -> Vec<(String, ParamPtr, String)> {
-        let ptrs = [self.pitch.as_ptr(), self.attack.as_ptr(), self.decay.as_ptr(), self.declick.as_ptr(), self.to_end.as_ptr()];
+        let ptrs = [self.pitch.as_ptr(), self.attack.as_ptr(), self.decay.as_ptr(), self.declick.as_ptr(), self.to_end.as_ptr(), self.stretch.as_ptr(), self.auto_fit.as_ptr()];
         NAMES.iter().zip(ptrs).map(|((id, _), p)| (id.to_string(), p, String::new())).collect()
     }
 
@@ -132,7 +163,7 @@ impl SlicerParams {
     /// The values the sound plays (an editor edit the host has not confirmed yet wins).
     pub fn values(&self) -> Values {
         let l = &self.live;
-        Values { pitch: l.value(&self.pitch), attack: l.value(&self.attack), decay: l.value(&self.decay), declick: l.value(&self.declick), to_end: l.value(&self.to_end) }
+        Values { pitch: l.value(&self.pitch), attack: l.value(&self.attack), decay: l.value(&self.decay), declick: l.value(&self.declick), to_end: l.value(&self.to_end), stretch: l.value(&self.stretch), auto_fit: l.value(&self.auto_fit) }
     }
 
     pub fn set_raw(&self, b: Vec<u8>) {
@@ -159,6 +190,8 @@ impl SlicerParams {
             decay: self.decay.value(),
             declick: self.declick.value(),
             to_end: self.to_end.value(),
+            stretch: self.stretch.value(),
+            auto_fit: self.auto_fit.value(),
         };
         to_fl(&v, &self.raw_copy())
     }
@@ -187,6 +220,8 @@ pub fn values_of(fl: &[u8]) -> Values {
         decay: st.i32(H_DECAY).clamp(FADE_RANGE.0, FADE_RANGE.1),
         declick: st.switch(T_DECLICK),
         to_end: st.switch(T_TO_END),
+        stretch: st.i32(H_STRETCH).clamp(STRETCH_RANGE.0, STRETCH_RANGE.1),
+        auto_fit: st.switch(T_AUTO_FIT),
     }
 }
 
@@ -195,12 +230,12 @@ pub fn values_of(fl: &[u8]) -> Values {
 pub fn to_fl(v: &Values, raw: &[u8]) -> Vec<u8> {
     let Some(mut st) = State::parse(raw) else { return raw.to_vec() };
     let now = values_of(raw);
-    for (at, want, had) in [(H_PITCH, v.pitch, now.pitch), (H_ATTACK, v.attack, now.attack), (H_DECAY, v.decay, now.decay)] {
+    for (at, want, had) in [(H_PITCH, v.pitch, now.pitch), (H_ATTACK, v.attack, now.attack), (H_DECAY, v.decay, now.decay), (H_STRETCH, v.stretch, now.stretch)] {
         if want != had {
             st.set_i32(at, want);
         }
     }
-    for (at, want, had) in [(T_DECLICK, v.declick, now.declick), (T_TO_END, v.to_end, now.to_end)] {
+    for (at, want, had) in [(T_DECLICK, v.declick, now.declick), (T_TO_END, v.to_end, now.to_end), (T_AUTO_FIT, v.auto_fit, now.auto_fit)] {
         if want != had {
             st.set_switch(at, want);
         }
@@ -222,6 +257,8 @@ pub fn plugin_state_from_fl(fl: &[u8]) -> Vec<u8> {
         format!("\"{DECAY_ID}\":{{\"i32\":{}}}", v.decay),
         format!("\"{DECLICK_ID}\":{{\"bool\":{}}}", v.declick),
         format!("\"{TO_END_ID}\":{{\"bool\":{}}}", v.to_end),
+        format!("\"{STRETCH_ID}\":{{\"i32\":{}}}", v.stretch),
+        format!("\"{AUTO_FIT_ID}\":{{\"bool\":{}}}", v.auto_fit),
     ];
     let state = format!(
         "{{\"version\":\"{}\",\"params\":{{{}}},\"fields\":{{\"{STATE_FIELD}\":\"\\\"{}\\\"\"}}}}",
@@ -248,6 +285,8 @@ pub fn fl_from_plugin_state(blob: &[u8]) -> Option<Vec<u8>> {
     vals.decay = int(DECAY_ID).unwrap_or(vals.decay);
     vals.declick = flag(DECLICK_ID).unwrap_or(vals.declick);
     vals.to_end = flag(TO_END_ID).unwrap_or(vals.to_end);
+    vals.stretch = int(STRETCH_ID).unwrap_or(vals.stretch);
+    vals.auto_fit = flag(AUTO_FIT_ID).unwrap_or(vals.auto_fit);
     Some(to_fl(&vals, &raw))
 }
 
@@ -274,15 +313,18 @@ mod tests {
         assert_eq!(parse_number("-3000", PITCH_RANGE), Some(-1200));
         assert_eq!(parse_number("off", FADE_RANGE), Some(0));
         assert_eq!(parse_number("x", FADE_RANGE), None);
+        assert_eq!(parse_stretch("400%"), Some(2400));
+        assert_eq!(stretch_text(-1200), "50.0%");
+        assert_eq!(parse_stretch("inf"), None);
     }
 
     #[test]
     fn a_new_instance_holds_the_originals_defaults() {
         let v = values_of(&default_state());
-        assert_eq!(v, Values { pitch: 0, attack: 0, decay: 4, declick: true, to_end: false });
+        assert_eq!(v, Values { pitch: 0, attack: 0, decay: 4, declick: true, to_end: false, stretch: 0, auto_fit: true });
         let p = SlicerParams::default();
         assert_eq!(p.fl_state(), default_state());
-        assert_eq!(p.param_map().len(), 5);
+        assert_eq!(p.param_map().len(), 7);
     }
 
     /// The state comes back byte for byte through the plugin state, a stored value out of range included; an edited
@@ -296,10 +338,14 @@ mod tests {
         let mut v = values_of(&fl);
         v.decay = 30;
         v.to_end = true;
+        v.stretch = 1200;
+        v.auto_fit = false;
         let out = to_fl(&v, &fl);
         let st = State::parse(&out).unwrap();
         assert_eq!((st.i32(H_DECAY), st.i32(H_PITCH), st.switch(T_TO_END)), (30, 5000, true));
         assert_eq!(out.len(), fl.len());
+        assert_eq!(st.i32(H_STRETCH), 1200);
+        assert!(!st.switch(T_AUTO_FIT));
         // An empty channel state is a new instance.
         assert_eq!(fl_from_plugin_state(&plugin_state_from_fl(&[])), Some(default_state()));
         // Bytes that are not a state are kept as they are.

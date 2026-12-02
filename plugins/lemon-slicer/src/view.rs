@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -15,7 +16,7 @@ use os_ui::kit::lemon::{self, plug};
 use os_ui::kit::{inst, State as Kst};
 use os_ui::{Canvas, Color, Font, Rect};
 
-use crate::params::{ATTACK_ID, DECAY_ID, DECLICK_ID, PITCH_ID, TO_END_ID};
+use crate::params::{ATTACK_ID, DECAY_ID, DECLICK_ID, PITCH_ID, TO_END_ID, STRETCH_ID, AUTO_FIT_ID};
 use crate::state::State;
 
 /// Editor size in logical pixels.
@@ -39,6 +40,7 @@ pub const LOGO: Rect = edges(GAP, 132.0, HEAD.0, HEAD.1);
 pub const BPM_BOX: Rect = edges(180.0, 246.0, HEAD_Y - 9.0, HEAD_Y + 9.0);
 pub const BEATS_BOX: Rect = edges(306.0, 360.0, HEAD_Y - 9.0, HEAD_Y + 9.0);
 /// The header buttons.
+pub const METHOD: Rect = edges(366.0, 432.0, HEAD_Y - 11.0, HEAD_Y + 11.0);
 pub const LOAD: Rect = edges(438.0, 492.0, HEAD_Y - 11.0, HEAD_Y + 11.0);
 pub const SLICE: Rect = edges(498.0, 564.0, HEAD_Y - 11.0, HEAD_Y + 11.0);
 pub const DUMP: Rect = edges(570.0, RIGHT, HEAD_Y - 11.0, HEAD_Y + 11.0);
@@ -59,8 +61,8 @@ const CAPTION_Y: f32 = 270.0;
 pub const NAME: Rect = edges(GAP + 8.0, 216.0 - 8.0, ROW.0 + BAND + 6.0, ROW.0 + BAND + 24.0);
 pub const KEY_BOX: Rect = edges(48.0, 108.0, CTRL_Y - 10.0, CTRL_Y + 10.0);
 const REV_X: f32 = 164.0;
-const KNOB_X: [f32; 3] = [270.0, 327.0, 384.0];
-const SWITCH_X: [f32; 2] = [494.0, 578.0];
+const KNOB_X: [f32; 4] = [250.0, 301.0, 352.0, 404.0];
+const SWITCH_X: [f32; 3] = [469.0, 533.0, 600.0];
 const KNOB_R: f32 = 17.0;
 
 const SMALL: Font = Font::new(10);
@@ -93,6 +95,7 @@ pub enum Target {
     Beats,
     Load,
     Slicing,
+    Method,
     Dump,
     /// The well: a click chooses the slice under it and plays it.
     Well,
@@ -230,11 +233,11 @@ pub fn paint(c: &mut Canvas, t: &Palette, m: &dyn Model, st: &ViewState, look: &
     well(&mut ui, look, hint);
     slice_card(&mut ui, look);
     titled(&mut ui, PLAY_CARD, "PLAY");
-    for (i, (id, cap)) in [(PITCH_ID, "PITCH"), (ATTACK_ID, "ATTACK"), (DECAY_ID, "DECAY")].into_iter().enumerate() {
-        knob(&mut ui, id, KNOB_X[i], cap, id == PITCH_ID);
+    for (i, (id, cap)) in [(PITCH_ID, "PITCH"), (STRETCH_ID, "STRETCH"), (ATTACK_ID, "ATTACK"), (DECAY_ID, "DECAY")].into_iter().enumerate() {
+        knob(&mut ui, id, KNOB_X[i], cap, id == PITCH_ID || id == STRETCH_ID);
     }
     titled(&mut ui, SWITCH_CARD, "OPTIONS");
-    for (i, (id, cap)) in [(DECLICK_ID, "DECLICK"), (TO_END_ID, "PLAY TO END")].into_iter().enumerate() {
+    for (i, (id, cap)) in [(DECLICK_ID, "DECLICK"), (AUTO_FIT_ID, "FIT TEMPO"), (TO_END_ID, "PLAY TO END")].into_iter().enumerate() {
         let target = Target::Switch(id.into());
         let on = ui.m.norm(id) > 0.5;
         switch(&mut ui, target, SWITCH_X[i], on, cap, false);
@@ -263,6 +266,7 @@ fn header(ui: &mut Ui, look: &Look) {
     let has = look.frames > 0;
     value_box(ui, BPM_BOX, Target::Bpm, "BPM", &format!("{:.3}", st.bpm()), has);
     value_box(ui, BEATS_BOX, Target::Beats, "BEATS", &format!("{:.2}", st.beats()), has);
+    button(ui, METHOD, Target::Method, "METHOD", false);
     button(ui, LOAD, Target::Load, "LOAD", false);
     button(ui, SLICE, Target::Slicing, "SLICING", !has);
     button(ui, DUMP, Target::Dump, "DUMP", !look.can_dump);

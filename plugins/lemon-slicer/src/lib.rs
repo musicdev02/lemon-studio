@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -175,7 +176,11 @@ impl LemonSlicer {
 
     fn block(&self) -> dsp::Block {
         let v = self.params.values();
-        dsp::Block { cents: f64::from(v.pitch), attack_ms: f64::from(v.attack), decay_ms: f64::from(v.decay), declick: v.declick, to_end: v.to_end }
+        dsp::Block {
+            cents: f64::from(v.pitch), attack_ms: f64::from(v.attack), decay_ms: f64::from(v.decay),
+            declick: v.declick, to_end: v.to_end, stretch: params::stretch_factor(v.stretch),
+            fit_tempo: v.auto_fit.then(|| self.shared.tempo()).flatten(),
+        }
     }
 }
 
@@ -260,6 +265,8 @@ impl Plugin for LemonSlicer {
             match ev {
                 NoteEvent::NoteOn { note, velocity, voice_id, .. } => self.engine.note_on(kit.as_deref(), note, velocity, voice_id),
                 NoteEvent::NoteOff { note, voice_id, .. } => self.engine.note_off(note, voice_id, &blk),
+                NoteEvent::PolyTuning { note, voice_id, tuning, .. } => self.engine.tune(note, voice_id, f64::from(tuning)),
+                NoteEvent::PolyPan { note, voice_id, pan, .. } => self.engine.pan(note, voice_id, pan),
                 NoteEvent::Choke { .. } | NoteEvent::MidiCC { cc: 120 | 123, .. } => self.engine.all_off(),
                 _ => {}
             }

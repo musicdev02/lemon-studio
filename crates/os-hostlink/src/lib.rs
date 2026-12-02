@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -145,12 +146,16 @@ pub fn take_audio() -> Vec<(String, AudioTo)> {
 }
 
 /// A note for [`Cmd::Notes`]: start and end in beats from the pattern's start, key (60 = C5), velocity (0..=127).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct NoteOut {
     pub start: f64,
     pub end: f64,
     pub key: u8,
     pub velocity: u8,
+    /// Fine pitch relative to the key, in cents.
+    pub cents: i16,
+    /// Pan relative to center, −64 (left) to +64 (right).
+    pub pan: i8,
 }
 
 static NOTES: std::sync::Mutex<(isize, Vec<(isize, Vec<NoteOut>)>)> = std::sync::Mutex::new((0, Vec::new()));

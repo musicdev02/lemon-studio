@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -21,7 +22,7 @@ use os_plugkit::MenuDef;
 use os_ui::kit::menu::{Mark, MenuItem, MenuStyle};
 
 use crate::params::{self, SlicerParams, NAMES};
-use crate::state::{State, H_BEATS, H_BPM};
+use crate::state::{State, H_BEATS, H_BPM, H_METHOD, STRETCH_METHODS};
 use crate::view::{self, Target, ViewState};
 use crate::{dump, slicing, Shared};
 
@@ -134,8 +135,8 @@ pub enum Cmd {
     TypeIn(String),
     Automate(String),
     Slice(Slicing),
-    /// Dump: Original length (true) or Normal.
-    Dump(bool),
+    Method(i32),
+    Dump(dump::Mode),
     /// The chosen slice's root key (−1 = its own).
     Root(i32),
 }
@@ -144,6 +145,7 @@ pub enum Cmd {
 pub enum MenuReq {
     Param(String),
     Slicing,
+    Method,
     Dump,
     Key,
     About,
@@ -271,6 +273,7 @@ impl Logic {
             Some(Target::Beats) => format!("Loop length: {:.2} beats", st.beats()),
             Some(Target::Load) => "Load a loop".into(),
             Some(Target::Slicing) => format!("Slicing\t{} slices", st.slices.len()),
+            Some(Target::Method) => STRETCH_METHODS.get(st.i32(H_METHOD) as usize).copied().unwrap_or("Transient").into(),
             Some(Target::Dump) => {
                 if self.hosted { "Dump to piano roll".into() } else { "Dump to piano roll\tin Lemon Studio".into() }
             }
@@ -337,6 +340,7 @@ impl Logic {
             (Target::Beats, Btn::Left | Btn::Right) if has => acts.push(Act::TypeIn(BEATS_ID.into(), x, y)),
             (Target::Load, Btn::Left) => acts.push(Act::OpenDialog),
             (Target::Slicing, Btn::Left | Btn::Right) if has => acts.push(Act::Menu(MenuReq::Slicing, view::SLICE.x, view::SLICE.bottom())),
+            (Target::Method, Btn::Left | Btn::Right) => acts.push(Act::Menu(MenuReq::Method, view::METHOD.x, view::METHOD.bottom())),
             (Target::Dump, Btn::Left | Btn::Right) => acts.push(Act::Menu(MenuReq::Dump, view::DUMP.x, view::DUMP.bottom())),
             (Target::Well, Btn::Left) if has => {
                 let st = self.state();
@@ -406,7 +410,7 @@ impl Logic {
         let d = notches.signum();
         match &t {
             Target::Knob(id) => {
-                let step = if m.ctrl || id != params::PITCH_ID { 1.0 } else { 10.0 };
+                let step = if !m.ctrl && [params::PITCH_ID, params::STRETCH_ID].contains(&id.as_str()) { 10.0 } else { 1.0 };
                 let plain = self.vals.plain(id) + d * step;
                 self.vals.edit_plain(id, plain);
             }
@@ -457,7 +461,7 @@ impl Logic {
                 m.sep(Cmd::None);
                 m.add(MenuItem::item("Copy value"), Cmd::CopyValue(id.clone()));
                 m.add(MenuItem::item("Paste value").enabled(self.copied.is_some()), Cmd::PasteValue(id.clone()));
-                if [params::PITCH_ID, params::ATTACK_ID, params::DECAY_ID].contains(&id.as_str()) {
+                if [params::PITCH_ID, params::ATTACK_ID, params::DECAY_ID, params::STRETCH_ID].contains(&id.as_str()) {
                     m.add(MenuItem::item("Enter value..."), Cmd::TypeIn(id.clone()));
                 }
                 m.sep(Cmd::None);
@@ -480,11 +484,19 @@ impl Logic {
                 m.sep(Cmd::None);
                 m.add(MenuItem::item("Zero-cross check slices"), Cmd::Slice(Slicing::ZeroCross));
             }
+            MenuReq::Method => {
+                let method = self.state().i32(H_METHOD) as usize;
+                m.head("Stretching method", Cmd::None);
+                for (i, name) in STRETCH_METHODS.into_iter().enumerate() {
+                    m.add(MenuItem::item(name).mark(Mark::Radio(i == method)), Cmd::Method(i as i32));
+                }
+            }
             MenuReq::Dump => {
                 let ok = self.hosted && self.frames() > 0 && !self.state().slices.is_empty();
                 m.head("Dump to piano roll", Cmd::None);
-                m.add(MenuItem::item("Normal").enabled(ok), Cmd::Dump(false));
-                m.add(MenuItem::item("Original length").enabled(ok), Cmd::Dump(true));
+                for (name, mode) in dump::Mode::MENU {
+                    m.add(MenuItem::item(name).enabled(ok), Cmd::Dump(mode));
+                }
             }
             MenuReq::Key => {
                 let st = self.state();
@@ -523,6 +535,11 @@ impl Logic {
             Cmd::TypeIn(id) => return vec![Act::TypeIn(id, x, y)],
             Cmd::Automate(id) => return NAMES.iter().position(|(i, _)| *i == id).map(Act::Automate).into_iter().collect(),
             Cmd::Slice(s) => self.slice(s),
+            Cmd::Method(method) => {
+                let mut st = self.state();
+                st.set_i32(H_METHOD, method);
+                self.commit(&st);
+            }
             Cmd::Dump(original) => return self.dump(original).map(Act::Notes).into_iter().collect(),
             Cmd::Root(k) => {
                 let mut st = self.state();
@@ -571,16 +588,13 @@ impl Logic {
         self.commit(&st);
     }
 
-    /// The notes of a dump: Normal, or Original length at the host's tempo (the loop's own when the host gave none).
-    pub fn dump(&self, original: bool) -> Option<Vec<NoteOut>> {
+    /// Dump the loop's slices at the project tempo, or at the loop's tempo if the host gave none.
+    pub fn dump(&self, mode: dump::Mode) -> Option<Vec<NoteOut>> {
         let s = self.shared.sample()?;
         let st = self.state();
-        let notes = if original {
-            let tempo = self.shared.tempo().unwrap_or_else(|| if st.bpm() > 0.0 { st.bpm() } else { 120.0 });
-            dump::original(&st, s.frames(), s.rate, tempo)
-        } else {
-            dump::normal(&st, s.frames())
-        };
+        let tempo = self.shared.tempo().unwrap_or_else(|| if st.bpm() > 0.0 { st.bpm() } else { 120.0 });
+        let seed = std::hash::RandomState::new().hash_one(());
+        let notes = dump::apply(&st, s.frames(), s.rate, tempo, mode, seed);
         (!notes.is_empty()).then_some(notes)
     }
 
@@ -600,6 +614,11 @@ impl Logic {
         match id {
             BPM_ID => self.set_tempo(num(), None),
             BEATS_ID => self.set_tempo(None, num()),
+            params::STRETCH_ID => {
+                if let Some(v) = params::parse_stretch(text) {
+                    self.vals.edit_plain(id, v as f32);
+                }
+            }
             _ => {
                 if let Some(n) = self.vals.parse(id, text) {
                     self.vals.edit(id, n);
@@ -1378,14 +1397,14 @@ mod tests {
         let (mut l, p) = loaded("dump");
         assert!(!l.menu(&MenuReq::Dump).items.iter().any(|i| matches!(i, MenuItem::Item { enabled: true, .. })));
         l.hosted = true;
-        assert_eq!(l.menu(&MenuReq::Dump).find("Normal"), Some(Cmd::Dump(false)));
-        let acts = l.pick(&MenuReq::Dump, Cmd::Dump(false), 0.0, 0.0);
+        assert_eq!(l.menu(&MenuReq::Dump).find("Normal"), Some(Cmd::Dump(dump::Mode::Normal)));
+        let acts = l.pick(&MenuReq::Dump, Cmd::Dump(dump::Mode::Normal), 0.0, 0.0);
         let Some(Act::Notes(n)) = acts.first() else { panic!("{acts:?}") };
         let got: Vec<(f64, f64, u8)> = n.iter().map(|n| (n.start, n.end, n.key)).collect();
         assert_eq!(got, [(0.0, 1.0, 60), (1.0, 2.0, 61), (2.0, 3.0, 62), (3.0, 4.0, 63)]);
         // Original length at the host's 60 BPM: the 2 s loop takes 2 beats.
         l.shared.tempo.store(60f64.to_bits(), Ordering::Relaxed);
-        let Some(Act::Notes(n)) = l.pick(&MenuReq::Dump, Cmd::Dump(true), 0.0, 0.0).first().cloned() else { panic!() };
+        let Some(Act::Notes(n)) = l.pick(&MenuReq::Dump, Cmd::Dump(dump::Mode::Original), 0.0, 0.0).first().cloned() else { panic!() };
         assert_eq!(n.last().map(|n| n.end), Some(2.0));
         let _ = std::fs::remove_file(p);
     }

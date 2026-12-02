@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -17,10 +18,14 @@ pub const H_BEATS: usize = 4;
 pub const H_BPM: usize = 8;
 /// Pitch shift (PS), cents; 0 = the slider's middle.
 pub const H_PITCH: usize = 12;
-/// Time stretch (TS); 0 = the middle (kept, not played).
+/// Time stretch (TS), with 0 at the middle.
 pub const H_STRETCH: usize = 16;
-/// Stretching method, the menu's order (kept, not played).
+/// Stretching method in menu order.
 pub const H_METHOD: usize = 20;
+
+pub const STRETCH_METHODS: [&str; 8] = [
+    "Fill gaps", "Alternate fill gaps", "Pro default", "Pro transient", "Transient", "Tonal", "Monophonic", "Speech",
+];
 /// Attack (ATT) and decay (DEC), ms; 0 = off.
 pub const H_ATTACK: usize = 24;
 pub const H_DECAY: usize = 28;

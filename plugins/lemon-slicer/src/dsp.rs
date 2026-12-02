@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -12,7 +13,7 @@ use std::sync::Arc;
 
 use os_engine::sample::Sample;
 
-use crate::state::State;
+use crate::state::{H_METHOD, State};
 
 /// Voices at most; the oldest gives way.
 pub const VOICES: usize = 32;
@@ -34,6 +35,8 @@ pub struct Kit {
     pub sample: Arc<Sample>,
     pub spans: Vec<Span>,
     pub keys: [Option<u16>; 128],
+    bpm: f64,
+    profile: GrainProfile,
 }
 
 impl Kit {
@@ -49,9 +52,9 @@ impl Kit {
             .collect();
         let mut keys = [None; 128];
         for (k, slot) in keys.iter_mut().enumerate() {
-            *slot = st.slice_for(k as i32).map(|i| i as u16);
+            *slot = st.slice_for(k as i32).and_then(|i| u16::try_from(i).ok());
         }
-        Kit { sample, spans, keys }
+        Kit { sample, spans, keys, bpm: st.bpm(), profile: GrainProfile::from_state(st) }
     }
 }
 
@@ -65,11 +68,148 @@ pub struct Block {
     pub declick: bool,
     /// PLAY TO END: a slice plays on to the sample's end.
     pub to_end: bool,
+    /// Manual length multiplier, independent of pitch.
+    pub stretch: f64,
+    /// Current project tempo when tempo fitting is enabled.
+    pub fit_tempo: Option<f64>,
 }
 
 impl Default for Block {
     fn default() -> Self {
-        Block { cents: 0.0, attack_ms: 0.0, decay_ms: 4.0, declick: true, to_end: false }
+        Block { cents: 0.0, attack_ms: 0.0, decay_ms: 4.0, declick: true, to_end: false, stretch: 1.0, fit_tempo: None }
+    }
+}
+
+/// Bounds slice reads for interpolation and for the stretched grains, including reversed slices.
+struct SliceRead<'a> {
+    sample: &'a Sample,
+    start: usize,
+    end: usize,
+    reversed: bool,
+}
+
+impl SliceRead<'_> {
+    fn at(&self, pos: f64) -> [f32; 2] {
+        let last = self.end - 1;
+        let pos = pos.clamp(0.0, (last - self.start) as f64);
+        let x = if self.reversed { last as f64 - pos } else { self.start as f64 + pos };
+        let k = x.floor() as usize;
+        let fraction = (x - k as f64) as f32;
+        let next = (k + 1).min(last);
+        let a = self.sample.left[k];
+        let b = self.sample.left[next];
+        let c = self.sample.right.get(k).copied().unwrap_or(a);
+        let d = self.sample.right.get(next).copied().unwrap_or(b);
+        [a + (b - a) * fraction, c + (d - c) * fraction]
+    }
+}
+
+/// Short windows preserve transients. Longer searches align low-frequency and sustained material.
+#[derive(Clone, Copy, Debug)]
+struct GrainProfile {
+    hop_seconds: f64,
+    search_seconds: f64,
+    compare: usize,
+}
+
+impl GrainProfile {
+    fn from_state(st: &State) -> Self {
+        let (hop_seconds, search_seconds, compare) = match st.i32(H_METHOD) {
+            0 => (0.016, 0.0, 0),
+            1 => (0.022, 0.0, 0),
+            2 => (0.020, 0.010, 24),
+            3 => (0.010, 0.004, 24),
+            5 => (0.030, 0.016, 24),
+            6 => (0.026, 0.018, 24),
+            7 => (0.016, 0.010, 24),
+            _ => (0.012, 0.006, 16),
+        };
+        Self { hop_seconds, search_seconds, compare }
+    }
+}
+
+/// Two overlapping grains read at the pitch rate while the source timeline advances at the tempo rate.
+/// Every hop starts a new grain near the timeline, aligned to the old grain's waveform to keep the overlap coherent.
+#[derive(Clone, Debug)]
+struct Grains {
+    head: f64,
+    tail: f64,
+    phase: usize,
+    hop: usize,
+    first: bool,
+    profile: GrainProfile,
+}
+
+impl Grains {
+    fn new(pos: f64, rate: f64, len: f64, pitch: f64, profile: GrainProfile) -> Self {
+        let hop = (rate * profile.hop_seconds).round().min((len - 1.0) / (2.0 * pitch)).max(1.0) as usize;
+        Self { head: pos, tail: pos, phase: 0, hop, first: true, profile }
+    }
+
+    fn next(&mut self, slice: &SliceRead<'_>, pos: f64, pitch: f64) -> [f32; 2] {
+        if self.phase == self.hop {
+            self.tail = self.head;
+            self.head = self.align(slice, pos, pitch);
+            self.phase = 0;
+            self.first = false;
+        }
+        let head = slice.at(self.head);
+        let sample = if self.first {
+            head
+        } else {
+            let tail = slice.at(self.tail);
+            let mix = self.phase as f32 / self.hop as f32;
+            let mix = mix * mix * (3.0 - 2.0 * mix);
+            std::array::from_fn(|i| tail[i] + (head[i] - tail[i]) * mix)
+        };
+        self.head += pitch;
+        self.tail += pitch;
+        self.phase += 1;
+        sample
+    }
+
+    fn align(&self, slice: &SliceRead<'_>, pos: f64, pitch: f64) -> f64 {
+        let last = (slice.end - slice.start - 1) as f64;
+        let radius = f64::from(slice.sample.rate) * self.profile.search_seconds;
+        // A new grain is read during this overlap and again while it fades into its successor.
+        let max_anchor = (last - 2.0 * pitch * self.hop as f64).max(0.0);
+        let center = pos.min(max_anchor);
+        if radius == 0.0 {
+            return center;
+        }
+        let lo = (center - radius).max(0.0);
+        let hi = (center + radius).min(max_anchor);
+        // Use the same alignment for both channels so the stereo image stays in place.
+        let error = |candidate: f64| {
+            (0..self.profile.compare).map(|i| {
+                let offset = pitch * self.hop as f64 * i as f64 / self.profile.compare as f64;
+                let src = slice.at(self.tail + offset);
+                let tgt = slice.at(candidate + offset);
+                (src[0] - tgt[0]).powi(2) + (src[1] - tgt[1]).powi(2)
+            }).sum::<f32>()
+        };
+        let mut best = center;
+        let mut score = error(best);
+        for k in 0..=48 {
+            let candidate = lo + (hi - lo) * f64::from(k) / 48.0;
+            let next = error(candidate);
+            if next < score {
+                best = candidate;
+                score = next;
+            }
+        }
+        // Refine within one coarse step, where high notes can change phase within a few source frames.
+        let step = (hi - lo) / 48.0;
+        let anchor = best;
+        for k in -4..=4 {
+            let candidate = (anchor + step * f64::from(k) / 4.0).clamp(lo, hi);
+            let next = error(candidate);
+            if next < score {
+                best = candidate;
+                score = next;
+            }
+        }
+        best
     }
 }
 
@@ -80,7 +220,10 @@ struct Voice {
     slice: usize,
     /// Frames into the slice (sample frames).
     pos: f64,
+    grains: Option<Grains>,
     gain: f32,
+    tuning: f64,
+    pan: f32,
     /// Output samples left of the end fade, and its length.
     release: Option<(u32, u32)>,
     age: u64,
@@ -129,7 +272,7 @@ impl Engine {
             self.ended.push((v.key, v.id));
         }
         self.clock += 1;
-        self.voices.push(Voice { key, id, slice: usize::from(slice), pos: 0.0, gain: velocity.clamp(0.0, 1.0), release: None, age: self.clock });
+        self.voices.push(Voice { key, id, slice: usize::from(slice), pos: 0.0, grains: None, gain: velocity.clamp(0.0, 1.0), tuning: 0.0, pan: 0.0, release: None, age: self.clock });
     }
 
     /// The note ends: its voices fade out.
@@ -138,6 +281,22 @@ impl Engine {
         for v in &mut self.voices {
             if v.key == key && v.release.is_none() && (id.is_none() || v.id.is_none() || v.id == id) {
                 v.release = Some((n, n));
+            }
+        }
+    }
+
+    pub fn tune(&mut self, key: u8, id: Option<i32>, semitones: f64) {
+        for voice in &mut self.voices {
+            if voice.key == key && (id.is_none() || voice.id == id) {
+                voice.tuning = if semitones.is_finite() { semitones.clamp(-48.0, 48.0) } else { 0.0 };
+            }
+        }
+    }
+
+    pub fn pan(&mut self, key: u8, id: Option<i32>, pan: f32) {
+        for voice in &mut self.voices {
+            if voice.key == key && (id.is_none() || voice.id == id) {
+                voice.pan = if pan.is_finite() { pan.clamp(-1.0, 1.0) } else { 0.0 };
             }
         }
     }
@@ -157,7 +316,10 @@ impl Engine {
         };
         let s = &kit.sample;
         let sr = f64::from(s.rate.max(1));
-        let step = sr / f64::from(self.rate) * (b.cents / 1200.0).exp2();
+        let rate = f64::from(self.rate);
+        let native = sr / rate;
+        let fit = b.fit_tempo.filter(|t| t.is_finite() && *t > 0.0 && kit.bpm.is_finite() && kit.bpm > 0.0);
+        let step = native / (b.stretch * fit.map_or(1.0, |t| kit.bpm / t)).clamp(0.0625, 16.0);
         let (att, dec) = (b.attack_ms / 1000.0 * sr, b.decay_ms / 1000.0 * sr);
         let click = if b.declick { DECLICK_S * sr } else { 0.0 };
         let frames = s.frames();
@@ -171,6 +333,12 @@ impl Engine {
             };
             let end = if b.to_end { frames } else { span.next };
             let len = end.saturating_sub(span.start) as f64;
+            let pitch = native * (b.cents / 1200.0 + v.tuning / 12.0).exp2();
+            let balance = [1.0 - v.pan.max(0.0), 1.0 + v.pan.min(0.0)];
+            let slice = SliceRead { sample: s, start: span.start, end, reversed: span.reversed };
+            if len > 1.0 && v.grains.is_none() && (step - pitch).abs() > 1e-9 {
+                v.grains = Some(Grains::new(v.pos, rate, len, pitch, kit.profile));
+            }
             for (l, r) in left.iter_mut().zip(right.iter_mut()) {
                 if v.pos >= len - 1.0 {
                     v.pos = len;
@@ -191,15 +359,12 @@ impl Engine {
                     g *= *n as f32 / *total as f32;
                     *n -= 1;
                 }
-                // Reversed: from the slice's last frame back to its first.
-                let x = if span.reversed { (end as f64 - 1.0 - v.pos).max(span.start as f64) } else { span.start as f64 + v.pos };
-                let k = x.floor() as usize;
-                let f = (x - k as f64) as f32;
-                let at = |ch: &[f32], j: usize| ch.get(j.min(end.saturating_sub(1))).copied().unwrap_or(0.0);
-                let (l0, r0) = (at(&s.left, k), at(&s.right, k));
-                let (l1, r1) = (at(&s.left, k + 1), at(&s.right, k + 1));
-                *l += g * (l0 + (l1 - l0) * f);
-                *r += g * (r0 + (r1 - r0) * f);
+                let [sample_l, sample_r] = match v.grains.as_mut() {
+                    Some(grains) => grains.next(&slice, v.pos, pitch),
+                    None => slice.at(v.pos),
+                };
+                *l += g * sample_l * balance[0];
+                *r += g * sample_r * balance[1];
                 v.pos += step;
             }
             i += 1;
@@ -232,7 +397,7 @@ mod tests {
     }
 
     fn plain() -> Block {
-        Block { cents: 0.0, attack_ms: 0.0, decay_ms: 0.0, declick: false, to_end: false }
+        Block { decay_ms: 0.0, declick: false, ..Block::default() }
     }
 
     fn play(e: &mut Engine, k: &Kit, n: usize, b: &Block) -> Vec<f32> {
@@ -259,7 +424,7 @@ mod tests {
     }
 
     #[test]
-    fn reversed_slices_play_backwards_and_pitch_changes_the_speed() {
+    fn reversed_slices_play_backwards_and_pitch_changes_the_read_rate() {
         let k = kit();
         let mut e = Engine::new(1000.0);
         e.note_on(Some(&k), 62, 0.5, None);
@@ -288,6 +453,31 @@ mod tests {
         e.note_on(Some(&k), 60, 1.0, None);
         let out = play(&mut e, &k, 400, &Block { to_end: true, ..plain() });
         assert!(out[350] > 0.34);
+    }
+
+    #[test]
+    fn manual_stretch_and_host_tempo_change_duration_independently_of_pitch() {
+        let rate = 48000;
+        let left: Vec<_> = (0..rate).map(|i| (std::f32::consts::TAU * 440.0 * i as f32 / rate as f32).sin()).collect();
+        let right = left.iter().map(|v| -v).collect();
+        let mut st = State::default();
+        st.set_f32(crate::state::H_BPM, 120.0);
+        st.slices.push(Slice::at(0));
+        let kit = Kit::new(Arc::new(Sample { rate, left, right }), &st);
+
+        for (b, end, frequency) in [
+            (Block { stretch: 2.0, ..plain() }, 96000, 440),
+            (Block { fit_tempo: Some(180.0), cents: 1200.0, ..plain() }, 32000, 880),
+        ] {
+            let mut e = Engine::new(rate as f32);
+            e.note_on(Some(&kit), 60, 1.0, Some(42));
+            let l = play(&mut e, &kit, end + 10, &b);
+            assert!(l[end - 40..end - 4].iter().any(|x| x.abs() > 0.4));
+            assert!(l[end..].iter().all(|&x| x == 0.0));
+            assert_eq!(e.take_ended(), [(60, Some(42))]);
+            let period_count = l[4800..14400].windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count() as i32;
+            assert!((period_count * 5 - frequency).abs() < 20, "{period_count} crossings");
+        }
     }
 
     #[test]
