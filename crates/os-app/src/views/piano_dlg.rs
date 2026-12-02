@@ -24,7 +24,7 @@ use crate::piano_dlg::{self as dlg, Act, KB_W, KEY_W, Knob, Tool};
 use crate::views::piano::{TOP_KEY, is_black, key_name};
 
 /// Each dialog's size, by `Tool::index`; Limit's with both sections open.
-const SIZES: [(f32, f32); Tool::COUNT] = [(198.0, 241.0), (162.0, 160.0), (172.0, 277.0), (432.0, 295.0), (172.0, 245.0), (212.0, 323.0), (281.0, 309.0), (281.0, 296.0), (281.0, 439.0), (382.0, 266.0), (250.0, 145.0), (290.0, 236.0)];
+const SIZES: [(f32, f32); Tool::COUNT] = [(198.0, 241.0), (162.0, 160.0), (172.0, 277.0), (432.0, 295.0), (172.0, 245.0), (212.0, 323.0), (281.0, 309.0), (281.0, 296.0), (281.0, 439.0), (382.0, 266.0), (250.0, 145.0), (290.0, 236.0), (430.0, 260.0)];
 
 /// The panel heights under Limit's two section headers (piano-limit.md §1): a collapsed section's comes off the window.
 const PANELS: [f32; 2] = [67.0, 110.0];
@@ -32,6 +32,7 @@ const PANELS: [f32; 2] = [67.0, 110.0];
 pub fn size(d: &dlg::Ui, tool: Tool) -> (f32, f32) {
     let (w, h) = SIZES[tool.index()];
     match tool {
+        Tool::Script => (w, d.script.as_ref().map_or(h, |form| 145.0 + 28.0 * form.parameters.fields.len() as f32)),
         Tool::Limit => (w, h - (0..2).filter(|&i| d.collapsed[i]).map(|i| PANELS[i]).sum::<f32>()),
         _ => (w, h),
     }
@@ -68,7 +69,13 @@ pub fn paint(ui: &mut Ui, s: &State, _f: &FrameInfo) {
     ui.hit(win, Action::Swallow, "");
     ui.hit(at(1.0, 1.0, w - 30.0, 26.0), Action::WinDrag(Win::PianoDlg), "");
     // FL's narrow dialogs: the title condensed to end before ×.
-    let name = if d.on_events { d.tool.events_title() } else { d.tool.title_on(s.piano.lane) };
+    let name = if let Some(form) = &d.script {
+        &form.parameters.title
+    } else if d.on_events {
+        d.tool.events_title()
+    } else {
+        d.tool.title_on(s.piano.lane)
+    };
     let title = ui.c.fit_font(Font::new(17), name, w - 31.0);
     label(ui, title, x0 + 7.0, y0 + 15.0, -1, t.text, name);
     let close = at(w - 20.0, 10.0, 10.0, 10.0);
@@ -98,6 +105,10 @@ pub fn paint(ui: &mut Ui, s: &State, _f: &FrameInfo) {
         Tool::Properties => properties(ui, s, x0, y0),
         Tool::Articulate => articulate(ui, s, x0, y0),
         Tool::Riff => riff(ui, s, x0, y0),
+        Tool::Script => {
+            script(ui, s, win);
+            return;
+        }
     }
 
     // Reset, Accept.
@@ -107,6 +118,62 @@ pub fn paint(ui: &mut Ui, s: &State, _f: &FrameInfo) {
         super::button_face(ui, r, if hov { Look::Hover } else { Look::Off });
         label(ui, lf, r.cx(), r.cy(), 0, if hov { t.tx(0xffffff) } else { t.text }, name);
     }
+}
+
+fn script(ui: &mut Ui, s: &State, win: Rect) {
+    use crate::piano_script::Parameter;
+    let Some(form) = &s.piano_dlg.script else { return };
+    let t = ui.t;
+    let f = Font::new(14);
+    let button = |ui: &mut Ui, r: Rect, action, text: &str, hint: &str, enabled| {
+        let hover = enabled && ui.hit(r, action, hint.to_owned());
+        super::button_face(ui, r, if hover { Look::Hover } else { Look::Off });
+        ui.c.push_clip(r.inset(3.0));
+        label(ui, f, r.cx(), r.cy(), 0, if enabled { t.text } else { t.text_dim }, text);
+        ui.c.pop_clip();
+    };
+    let description = form.parameters.description.lines().next().unwrap_or_default();
+    ui.c.push_clip(Rect::new(win.x + 16.0, win.y + 31.0, win.w - 32.0, 24.0));
+    label(ui, f, win.x + 16.0, win.y + 45.0, -1, t.text_dim, description);
+    ui.c.pop_clip();
+    for (i, field) in form.parameters.fields.iter().enumerate() {
+        let y = win.y + 62.0 + i as f32 * 28.0;
+        let field_index = i as u8;
+        ui.c.push_clip(Rect::new(win.x + 16.0, y - 2.0, 188.0, 26.0));
+        label(ui, f, win.x + 16.0, y + 10.0, -1, t.text, &field.name);
+        ui.c.pop_clip();
+        let enabled = !form.busy;
+        let value = field.control.text();
+        let value_rect = Rect::new(win.x + 226.0, y, 148.0, 21.0);
+        let step = |up| Action::PianoDlg(Act::ScriptAdjust(field_index, up));
+        match field.control {
+            Parameter::Check { value } => {
+                let hover = enabled && ui.hit(value_rect, step(true), field.name.clone());
+                led(ui, value_rect.x + 12.0, value_rect.cy(), value, hover, !enabled);
+                label(ui, f, value_rect.x + 26.0, value_rect.cy(), -1, t.text, if value { "On" } else { "Off" });
+            }
+            Parameter::Scalar { .. } | Parameter::Choice { .. } => {
+                let center = if matches!(field.control, Parameter::Scalar { .. }) {
+                    Action::PianoDlg(Act::ScriptNumber(field_index))
+                } else {
+                    step(true)
+                };
+                button(ui, value_rect, center, &value, &field.name, enabled);
+                for (up, x, glyph) in [(false, value_rect.x - 26.0, "−"), (true, value_rect.right() + 5.0, "+")] {
+                    button(ui, Rect::new(x, y, 21.0, 21.0), step(up), glyph, &field.name, enabled);
+                }
+            }
+        }
+    }
+    let status = form.status.lines().next().unwrap_or_default();
+    let y = win.bottom() - 56.0;
+    ui.c.push_clip(Rect::new(win.x + 16.0, y - 5.0, win.w - 32.0, 23.0));
+    label(ui, f, win.x + 16.0, y + 6.0, -1, t.text_dim, status);
+    ui.c.pop_clip();
+    let y = win.bottom() - 36.0;
+    button(ui, Rect::new(win.x + 8.0, y, 76.0, 27.0), Action::CloseWin(Win::PianoDlg), "Cancel", "Restore original notes", true);
+    button(ui, Rect::new(win.right() - 172.0, y, 76.0, 27.0), Action::PianoDlg(Act::ScriptPreview), "Preview", "Audition the parameter settings", !form.busy);
+    button(ui, Rect::new(win.right() - 84.0, y, 76.0, 27.0), Action::PianoDlg(Act::Accept), "Apply", "Commit the script's changes", !form.busy);
 }
 
 fn articulate(ui: &mut Ui, s: &State, x: f32, y: f32) {

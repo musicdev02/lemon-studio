@@ -21,6 +21,8 @@ pub struct Target {
 }
 
 impl Target {
+    pub(crate) fn pattern_id(self) -> Option<u32> { self.pattern }
+
     pub fn current(s: &mut State) -> Option<Self> {
         crate::control_ui::settle_ids(s);
         let channel = s.session.project.channels.get(s.selected_channel)?;

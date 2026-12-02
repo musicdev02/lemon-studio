@@ -35,11 +35,12 @@ pub enum Tool {
     Properties,
     Articulate,
     Riff,
+    Script,
 }
 
 impl Tool {
     /// How many there are (`Ui::pos`).
-    pub const COUNT: usize = 12;
+    pub const COUNT: usize = 13;
 
     pub fn title(self) -> &'static str {
         match self {
@@ -55,6 +56,7 @@ impl Tool {
             Tool::Properties => "Note properties",
             Tool::Articulate => "Piano roll - articulate",
             Tool::Riff => "Piano roll - riff generator",
+            Tool::Script => "Piano Roll script",
         }
     }
 
@@ -83,6 +85,7 @@ impl Tool {
             Tool::Properties => "Piano roll note properties",
             Tool::Articulate => "Piano roll articulate",
             Tool::Riff => "Piano roll generate riff",
+            Tool::Script => "Run piano roll script",
         }
     }
 
@@ -100,6 +103,7 @@ impl Tool {
             Tool::Properties => "updated note properties",
             Tool::Articulate => "articulated notes",
             Tool::Riff => "generated riff",
+            Tool::Script => "applied script",
         }
     }
 
@@ -211,6 +215,9 @@ pub enum Act {
     GateMenu,
     GateToOnset,
     RiffStyle,
+    ScriptPreview,
+    ScriptAdjust(u8, bool),
+    ScriptNumber(u8),
     RiffBars,
     RiffOctave,
     RiffSeed(bool),
@@ -253,6 +260,7 @@ pub struct Ui {
     pub chop_pat: chop::ChopPattern,
     pub rand: randomize::Settings,
     pub properties: Option<crate::note_properties::Draft>,
+    pub script: Option<crate::piano_script::Form>,
     pub articulation: crate::piano_phrasing::Articulation,
     pub riff: Riff,
     riff_place: Option<RiffPlace>,
@@ -504,7 +512,7 @@ pub fn open(s: &mut State, tool: Tool) {
         Tool::Chop => (d.chop, d.chop_pat) = (d.kept_chop, d.kept_chop_pat.clone()),
         // The seeds go on from where they are (piano-randomize.md §2).
         Tool::Randomize => d.rand = randomize::Settings { pattern_seed: d.rand.pattern_seed, levels_seed: d.rand.levels_seed, ..d.kept_rand },
-        Tool::Properties => return,
+        Tool::Properties | Tool::Script => return,
         Tool::Articulate => d.articulation = d.kept_articulation,
         Tool::Riff => {
             d.riff = d.kept_riff;
@@ -621,7 +629,7 @@ fn run(s: &mut State, step: Option<&'static str>) -> bool {
     }
     let d = &s.piano_dlg;
     match d.tool {
-        Tool::Properties => false,
+        Tool::Properties | Tool::Script => false,
         Tool::Riff => riff_notes(s, step),
         Tool::Articulate => {
             let set = d.articulation;
@@ -810,6 +818,32 @@ pub fn preview(s: &mut State) {
     }
 }
 
+/// Put back an asynchronous script audition before running or accepting another result.
+pub(crate) fn restore_script(s: &mut State) -> bool {
+    if s.piano_dlg.session.is_none() {
+        return true;
+    }
+    let ok = restore(s);
+    s.piano_dlg.session = None;
+    ok
+}
+
+/// Put a validated external result in the shared audible preview, with its committed score behind it.
+pub(crate) fn script_preview(s: &mut State, change: impl FnOnce(&mut State) -> Result<(), String>) -> Result<(), String> {
+    let pattern = s.pattern();
+    let channel = piano::channel(s).ok_or("Select a piano roll channel first")?;
+    let base = piano::notes(&s.session).to_vec();
+    let base_sel = s.piano.selection(pattern, Some(channel));
+    let base_range = s.piano.range;
+    let base_ctl = piano::controls(&s.session).to_vec();
+    change(s)?;
+    let last = piano::notes(&s.session).to_vec();
+    let last_ctl = piano::controls(&s.session).to_vec();
+    s.piano_dlg.session = Some(Session { pattern, channel, base, base_sel, base_range, base_ctl, last, last_ctl, shown: true });
+    s.session.dirty = true;
+    Ok(())
+}
+
 /// The session's notes, selection and control points back in the pattern it previewed on (the one shown may be another
 /// by now: New pattern, the pattern selector), when they are still what its last preview left.
 fn restore(s: &mut State) -> bool {
@@ -862,7 +896,7 @@ pub fn accept(s: &mut State) -> String {
         Tool::Quantize => (d.kept_quant, d.kept_quant_tpl) = (d.quant, d.quant_tpl.clone()),
         Tool::Chop => (d.kept_chop, d.kept_chop_pat) = (d.chop, d.chop_pat.clone()),
         Tool::Randomize => d.kept_rand = d.rand,
-        Tool::Properties => {}
+        Tool::Properties | Tool::Script => {}
         Tool::Articulate => d.kept_articulation = d.articulation,
         Tool::Riff => d.kept_riff = d.riff,
     }
@@ -888,6 +922,15 @@ pub fn cancel(s: &mut State) {
     s.piano_dlg.discard_preview();
 }
 
+/// End a script audition before an ordinary editor can capture its draft notes.
+pub(crate) fn cancel_script_audition(s: &mut State) -> bool {
+    if s.piano_dlg.tool != Tool::Script || s.piano_dlg.session.is_none() || !s.shown(Win::PianoDlg) {
+        return false;
+    }
+    cancel_tool(s);
+    true
+}
+
 /// Before another editor writes notes, put back the piano tool's live audition and close its dialog.
 pub(crate) fn cancel_note_tool(s: &mut State) {
     if !s.piano_dlg.on_events {
@@ -908,6 +951,7 @@ impl Ui {
     pub(crate) fn discard_preview(&mut self) {
         self.session = None;
         self.properties = None;
+        self.script = None;
         self.riff_place = None;
     }
 }
@@ -940,7 +984,7 @@ pub fn act(s: &mut State, a: Act) {
             Tool::Quantize => (d.quant, d.quant_tpl) = (quantize::Settings::default(), quantize::Template::default()),
             Tool::Chop => (d.chop, d.chop_pat) = (chop::Settings::default(), chop::ChopPattern::default()),
             Tool::Randomize => d.rand = d.rand.reset(),
-            Tool::Properties => return,
+            Tool::Properties | Tool::Script => return,
             Tool::Articulate => d.articulation = Default::default(),
             Tool::Riff => d.riff = Riff::default(),
         },

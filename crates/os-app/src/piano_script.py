@@ -6,6 +6,7 @@
 
 import contextlib
 import json
+import math
 import sys
 import traceback
 import types
@@ -83,6 +84,89 @@ class Score:
         self._notes = [] if all else [note for note in self._notes if not note.selected]
 
 
+class ScriptDialog:
+    def __init__(self, Title, Description=""):
+        self.title = str(Title)
+        self.description = str(Description)
+        self._fields = {}
+
+    def _add(self, name, kind, value, **settings):
+        if not isinstance(name, str) or not name or name in self._fields:
+            raise ValueError("Parameter names must be nonempty and unique")
+        if len(self._fields) >= 8:
+            raise ValueError("A script dialog supports up to 8 parameters")
+        self._fields[name] = dict(name=name, kind=kind, value=value, **settings)
+
+    def AddInputKnob(self, aName, Value, Min, Max):
+        value, minimum, maximum = map(float, (Value, Min, Max))
+        if not all(math.isfinite(n) and abs(n) <= 1000000000 for n in (value, minimum, maximum)):
+            raise ValueError("Parameter bounds must be finite and within ±1,000,000,000")
+        if not minimum <= value <= maximum:
+            raise ValueError("Default value is outside the parameter's bounds")
+        self._add(aName, "scalar", value, minimum=minimum, maximum=maximum, integer=False)
+
+    def AddInputKnobInt(self, aName, Value, Min, Max):
+        self.AddInputKnob(aName, int(Value), int(Min), int(Max))
+        self._fields[aName]["integer"] = True
+
+    def AddInputCheckbox(self, aName, Value):
+        self._add(aName, "check", bool(Value))
+
+    def AddInputCombo(self, aName, ValueList, Value=0):
+        choices = list(ValueList)
+        if not 1 <= len(choices) <= 64 or not all(isinstance(c, str) for c in choices):
+            raise ValueError("Choice parameters need 1 to 64 labels")
+        value = choices.index(Value) if isinstance(Value, str) else int(Value)
+        if not 0 <= value < len(choices):
+            raise ValueError("Default choice is out of range")
+        self._add(aName, "choice", value, choices=choices)
+
+    def AddInput(self, aName, Value):
+        if isinstance(Value, bool):
+            self.AddInputCheckbox(aName, Value)
+        elif isinstance(Value, int):
+            self.AddInputKnobInt(aName, Value, -1000000, 1000000)
+        elif isinstance(Value, float):
+            self.AddInputKnob(aName, Value, -1000000, 1000000)
+        else:
+            raise ValueError("AddInput supports numbers and checkboxes")
+
+    def GetInputValue(self, aName):
+        field = self._fields[aName]
+        value = field["value"]
+        return int(value) if field.get("integer") else value
+
+    def SetText(self, text):
+        self.description = str(text)
+
+    def _schema(self):
+        return {"title": self.title, "description": self.description, "fields": list(self._fields.values())}
+
+    def _set_values(self, values):
+        if set(values) != set(self._fields):
+            raise ValueError("The parameter names changed between script runs")
+        for name, value in values.items():
+            field = self._fields[name]
+            kind = field["kind"]
+            if kind == "scalar":
+                valid = type(value) in (int, float) and field["minimum"] <= value <= field["maximum"]
+            elif kind == "choice":
+                valid = type(value) is int and 0 <= value < len(field["choices"])
+            else:
+                valid = type(value) is bool
+            if not valid:
+                raise ValueError(f"Parameter {name!r} is outside the declared range")
+            field["value"] = value
+
+    addInput = AddInput
+    addInputKnob = AddInputKnob
+    addInputKnobInt = AddInputKnobInt
+    addInputCheckbox = AddInputCheckbox
+    addInputCombo = AddInputCombo
+    getInputValue = GetInputValue
+    setText = SetText
+
+
 class Console:
     def __init__(self):
         self.text = ""
@@ -104,6 +188,7 @@ class Console:
 def run(payload):
     api = types.ModuleType("flpianoroll")
     api.Note = Note
+    api.ScriptDialog = ScriptDialog
     api.score = Score(payload["ppq"], payload["notes"])
     sys.modules[api.__name__] = api
     console = Console()
@@ -111,10 +196,18 @@ def run(payload):
         scope = {"__name__": "__main__", "__file__": payload["filename"]}
         with contextlib.redirect_stdout(console), contextlib.redirect_stderr(console):
             exec(compile(payload["source"], payload["filename"], "exec"), scope)
-            if "createDialog" in scope:
-                raise ValueError("This script requests a dialog. Piano Roll script dialogs are unavailable.")
+            form = scope["createDialog"]() if "createDialog" in scope else None
+            if form is not None and not isinstance(form, ScriptDialog):
+                raise TypeError("createDialog must return a ScriptDialog")
+            values = payload.get("values")
+            if form is not None and values is None:
+                return json.dumps({"dialog": form._schema(), "output": console.output()}, allow_nan=False)
+            if values is not None:
+                if form is None:
+                    raise ValueError("The script no longer declares a dialog")
+                form._set_values(values)
             if "apply" in scope:
-                scope["apply"](None)
+                scope["apply"](form)
         notes = [note._to_wire() for note in api.score._notes]
         return json.dumps({"notes": notes, "output": console.output()}, allow_nan=False)
     except BaseException:

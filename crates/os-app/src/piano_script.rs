@@ -28,11 +28,20 @@ const RESULT_LIMIT: u64 = 16 * 1024 * 1024;
 const NOTES_LIMIT: usize = 32_768;
 const TIMEOUT: Duration = Duration::from_secs(5);
 
-pub struct Pending {
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Operation { Inspect, Preview, Apply }
+
+struct Context {
     target: Target,
     original: Vec<WireNote>,
     ppq: u16,
-    result: Receiver<Result<Report, String>>,
+    path: PathBuf,
+}
+
+pub struct Pending {
+    context: Arc<Context>,
+    operation: Operation,
+    result: Receiver<Result<(Report, Arc<str>), String>>,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -45,8 +54,59 @@ impl Drop for Pending {
 #[derive(Debug, Deserialize)]
 struct Report {
     notes: Option<Vec<WireNote>>,
+    dialog: Option<Parameters>,
     output: String,
     error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Parameters {
+    pub title: String,
+    pub description: String,
+    pub fields: Vec<Field>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Field {
+    pub name: String,
+    #[serde(flatten)]
+    pub control: Parameter,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Parameter {
+    Scalar { value: f64, minimum: f64, maximum: f64, integer: bool },
+    Check { value: bool },
+    Choice { value: usize, choices: Vec<String> },
+}
+
+impl Parameter {
+    fn value(&self) -> serde_json::Value {
+        match self {
+            Self::Scalar { value, integer, .. } if *integer => serde_json::json!(*value as i64),
+            Self::Scalar { value, .. } => serde_json::json!(value),
+            Self::Check { value } => serde_json::json!(value),
+            Self::Choice { value, .. } => serde_json::json!(value),
+        }
+    }
+
+    pub fn text(&self) -> String {
+        match self {
+            Self::Scalar { value, integer, .. } => if *integer { format!("{value:.0}") } else { format!("{value:.4}").trim_end_matches('0').trim_end_matches('.').to_owned() },
+            Self::Check { value } => if *value { "On" } else { "Off" }.into(),
+            Self::Choice { value, choices } => choices.get(*value).cloned().unwrap_or_default(),
+        }
+    }
+}
+
+pub struct Form {
+    pub parameters: Parameters,
+    pub busy: bool,
+    pub status: String,
+    context: Arc<Context>,
+    program: Arc<str>,
+    draft: Option<(Vec<WireNote>, String)>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
@@ -163,45 +223,184 @@ pub fn start(app: &mut App, target: Target, path: PathBuf) {
         app.say(format!("Piano Roll scripts support at most {NOTES_LIMIT} notes in one channel"));
         return;
     }
-    let notes = original.clone();
-    let ppq = app.state.session.project.ppq;
+    let context = Arc::new(Context { target, original, ppq: app.state.session.project.ppq, path });
+    launch(app, context, None, Operation::Inspect);
+}
+
+fn launch(app: &mut App, context: Arc<Context>, supplied: Option<(Arc<str>, serde_json::Value)>, operation: Operation) {
     let (tx, result) = mpsc::channel();
     let cancelled = Arc::new(AtomicBool::new(false));
     let stop = Arc::clone(&cancelled);
+    let input = Arc::clone(&context);
     let worker = std::thread::Builder::new().name("piano-script".into()).spawn(move || {
-        let _ = tx.send(run_file(&path, ppq, notes, TIMEOUT, &stop));
+        let data = (|| {
+            let (program, values) = match supplied {
+                Some((program, values)) => (program, Some(values)),
+                None => (load(&input.path)?, None),
+            };
+            let report = run_source(&input.path, &program, input.ppq, &input.original, values, TIMEOUT, &stop)?;
+            Ok((report, program))
+        })();
+        let _ = tx.send(data);
     });
     match worker {
         Ok(_) => {
-            app.piano_script = Some(Pending { target, original, ppq, result, cancelled });
-            app.say("Running Piano Roll script…".into());
+            app.piano_script = Some(Pending { context, operation, result, cancelled });
+            if let Some(form) = &mut app.state.piano_dlg.script {
+                form.busy = true;
+                form.status = "Running script…".into();
+                app.invalidate();
+            } else {
+                app.say("Running Piano Roll script…".into());
+            }
         }
         Err(error) => app.say(format!("Could not start Piano Roll script: {error}")),
     }
 }
 
+pub(crate) fn request(app: &mut App, apply: bool) {
+    if app.piano_script.is_some() {
+        return;
+    }
+    let Some(form) = app.state.piano_dlg.script.as_mut() else { return };
+    let (context, program) = (Arc::clone(&form.context), Arc::clone(&form.program));
+    let values = form.parameters.fields.iter().map(|f| (f.name.clone(), f.control.value())).collect::<serde_json::Map<_, _>>();
+    let ready = form.draft.take();
+    if !crate::piano_dlg::restore_script(&mut app.state) || !unchanged(&mut app.state, &context) {
+        finish_form(app, Err("The piano roll changed while the script dialog was open".into()), "");
+        return;
+    }
+    if apply {
+        if let Some((notes, output)) = ready {
+            let result = commit(&mut app.state, &context, notes);
+            finish_form(app, result, &output);
+            return;
+        }
+    }
+    launch(app, context, Some((program, serde_json::Value::Object(values))), if apply { Operation::Apply } else { Operation::Preview });
+}
+
+fn changed(s: &mut State) -> bool {
+    let Some(form) = &s.piano_dlg.script else { return false };
+    if form.busy || !crate::piano_dlg::restore_script(s) {
+        return false;
+    }
+    let form = s.piano_dlg.script.as_mut().expect("still open");
+    form.draft = None;
+    form.status.clear();
+    true
+}
+
+pub(crate) fn adjust(s: &mut State, field: u8, increase: bool) {
+    if !changed(s) { return; }
+    let Some(field) = s.piano_dlg.script.as_mut().and_then(|f| f.parameters.fields.get_mut(usize::from(field))) else { return };
+    match &mut field.control {
+        Parameter::Check { value } => *value = !*value,
+        Parameter::Choice { value, choices } if !choices.is_empty() => {
+            let step = if increase { 1 } else { choices.len() - 1 };
+            *value = (*value + step) % choices.len();
+        }
+        Parameter::Choice { .. } => {}
+        Parameter::Scalar { value, minimum, maximum, integer } => {
+            let step = if *integer { 1.0 } else { ((*maximum - *minimum) / 100.0).min(1.0) };
+            *value = (*value + if increase { step } else { -step }).clamp(*minimum, *maximum);
+        }
+    }
+}
+
+pub(crate) fn number(s: &State, field: u8) -> String {
+    s.piano_dlg.script.as_ref().and_then(|f| f.parameters.fields.get(usize::from(field))).map(|f| f.control.text()).unwrap_or_default()
+}
+
+pub(crate) fn edit_number(s: &mut State, field: u8, text: &str) -> String {
+    let Ok(value) = text.trim().parse::<f64>() else { return "Enter a numeric value".into() };
+    if !value.is_finite() || !changed(s) { return "The parameter did not change".into(); }
+    if let Some(Field { control: Parameter::Scalar { value: old, minimum, maximum, integer }, .. }) =
+        s.piano_dlg.script.as_mut().and_then(|f| f.parameters.fields.get_mut(usize::from(field)))
+    {
+        *old = (if *integer { value.round() } else { value }).clamp(*minimum, *maximum);
+    }
+    "Script parameter updated".into()
+}
+
 pub fn tick(app: &mut App) {
+    let Some(pending) = &app.piano_script else { return };
+    if pending.operation != Operation::Inspect && !app.state.piano_dlg.script.as_ref().is_some_and(|form| Arc::ptr_eq(&form.context, &pending.context)) {
+        app.piano_script = None;
+        return;
+    }
     if app.modal_open() || app.drag.is_some() {
         return;
     }
-    let Some(pending) = &app.piano_script else { return };
-    let report = match pending.result.try_recv() {
-        Ok(report) => report,
+    let result = match pending.result.try_recv() {
+        Ok(result) => result,
         Err(TryRecvError::Empty) => return,
         Err(TryRecvError::Disconnected) => Err("The script worker stopped".into()),
     };
     let pending = app.piano_script.take().expect("checked");
-    let (result, output) = match report {
-        Err(error) => (Err(error), String::new()),
-        Ok(report) => {
-            let result = match (report.notes, report.error) {
-                (_, Some(error)) => Err(error),
-                (Some(notes), None) => apply(&mut app.state, &pending, notes),
-                (None, None) => Err("Python returned no notes".into()),
-            };
-            (result, report.output)
-        }
+    let context = &pending.context;
+    if let Some(form) = &mut app.state.piano_dlg.script { form.busy = false; }
+    let (report, program) = match result {
+        Ok(result) => result,
+        Err(error) => return report_failure(app, error, ""),
     };
+    if let Some(error) = report.error {
+        return report_failure(app, error, &report.output);
+    }
+    if !unchanged(&mut app.state, context) {
+        return finish_form(app, Err("The piano roll changed while the script was running".into()), &report.output);
+    }
+    if pending.operation == Operation::Inspect && [Win::PianoDlg, Win::Arp, Win::Strum].iter().any(|&win| app.state.shown(win)) {
+        return report_failure(app, "Another piano roll tool opened while the script was running".into(), &report.output);
+    }
+    if let Some(parameters) = report.dialog.filter(|_| pending.operation == Operation::Inspect) {
+        if !parameters.valid() { return report_failure(app, "Invalid script dialog parameters".into(), &report.output); }
+        app.open_piano_tool(crate::piano_dlg::Tool::Script);
+        app.state.piano_dlg.script = Some(Form { parameters, busy: false, status: report.output.trim().into(),
+            context: Arc::clone(context), program, draft: None });
+        app.invalidate();
+        return;
+    }
+    let Some(notes) = report.notes else { return report_failure(app, "Python returned no notes".into(), &report.output) };
+    if pending.operation == Operation::Preview {
+        let result = preview(&mut app.state, context, &notes);
+        if let Err(error) = result { return report_failure(app, error, &report.output); }
+        let form = app.state.piano_dlg.script.as_mut().expect("checked");
+        form.status = if report.output.trim().is_empty() { "Preview ready".into() } else { report.output.trim().into() };
+        form.draft = Some((notes, report.output));
+        app.invalidate();
+    } else {
+        let result = commit(&mut app.state, context, notes);
+        finish_form(app, result, &report.output);
+    }
+}
+
+impl Parameters {
+    fn valid(&self) -> bool {
+        self.fields.len() <= 8 && self.fields.iter().all(|field| match &field.control {
+            Parameter::Scalar { value, minimum, maximum, .. } => *minimum <= *value && *value <= *maximum,
+            Parameter::Choice { value, choices } => *value < choices.len() && choices.len() <= 64,
+            Parameter::Check { .. } => true,
+        })
+    }
+}
+
+fn report_failure(app: &mut App, error: String, output: &str) {
+    if let Some(form) = &mut app.state.piano_dlg.script {
+        form.status = "Script failed".into();
+    }
+    report(app, Err(error), output);
+}
+
+fn finish_form(app: &mut App, result: Result<(), String>, output: &str) {
+    if app.state.piano_dlg.script.take().is_some() {
+        app.state.hide(Win::PianoDlg);
+        app.invalidate();
+    }
+    report(app, result, output);
+}
+
+fn report(app: &mut App, result: Result<(), String>, output: &str) {
     let (kind, title, text) = match result {
         Ok(()) => (Kind::Info, "Piano Roll script output", "Piano Roll script applied".to_owned()),
         Err(error) => (Kind::Warning, "Piano Roll script failed", error),
@@ -226,18 +425,14 @@ fn message_excerpt(content: &str) -> String {
     if truncated || lines.next().is_some() { format!("{excerpt}\n[Output truncated]") } else { excerpt }
 }
 
-fn apply(s: &mut State, pending: &Pending, notes: Vec<WireNote>) -> Result<(), String> {
-    let target = pending.target;
-    if Target::current(s) != Some(target) || s.session.project.ppq != pending.ppq
-        || snapshot(s, target) != pending.original || [Win::PianoDlg, Win::Strum, Win::Arp].iter().any(|&win| s.shown(win))
-    {
-        return Err("The piano roll changed while the script was running".into());
-    }
+fn unchanged(s: &mut State, context: &Context) -> bool {
+    Target::current(s) == Some(context.target) && s.session.project.ppq == context.ppq
+        && snapshot(s, context.target) == context.original
+}
+
+fn command(s: &State, target: Target, notes: Vec<WireNote>) -> Result<(Vec<NoteIn>, Vec<bool>), String> {
     if notes.len() > NOTES_LIMIT {
         return Err(format!("A script may return at most {NOTES_LIMIT} notes"));
-    }
-    if notes == pending.original {
-        return Ok(());
     }
 
     let selected: Vec<_> = notes.iter().map(|n| n.selected).collect();
@@ -249,25 +444,58 @@ fn apply(s: &mut State, pending: &Pending, notes: Vec<WireNote>) -> Result<(), S
         let parsed = old.map_err(str::to_owned).and_then(|old| note.into_note(target.channel, old));
         parsed.map_err(|error| format!("Note {}: {error}", i + 1))
     }).collect::<Result<Vec<_>, _>>()?;
-    let ids = note_batch::replace(s, target, command)?;
+    Ok((command, selected))
+}
+
+fn commit(s: &mut State, context: &Context, notes: Vec<WireNote>) -> Result<(), String> {
+    if notes == context.original { return Ok(()); }
+    let (notes, selected) = command(s, context.target, notes)?;
+    let ids = note_batch::replace(s, context.target, notes)?;
+    select(s, context.target, ids, selected);
+    Ok(())
+}
+
+fn preview(s: &mut State, context: &Context, notes: &[WireNote]) -> Result<(), String> {
+    let target = context.target;
+    let Some(pattern) = target.pattern_id() else { return Err("Apply to create this pattern before previewing it".into()) };
+    let (notes, selected) = command(s, target, notes.to_vec())?;
+    crate::piano_dlg::script_preview(s, |s| {
+        let command = crate::control::command::Command::SetNotes { pattern, channel: Some(target.channel), notes };
+        let (results, _) = crate::control_ui::run(s, vec![command])?;
+        let ids = serde_json::from_value(results[0]["notes"].clone()).expect("SetNotes returns note IDs");
+        select(s, target, ids, selected);
+        Ok(())
+    })
+}
+
+fn select(s: &mut State, target: Target, ids: Vec<u32>, selected: Vec<bool>) {
     let chosen: HashSet<_> = ids.into_iter().zip(selected).filter_map(|(id, selected)| selected.then_some(id)).collect();
     let indices = crate::piano::notes(&s.session).iter().enumerate()
         .filter_map(|(i, note)| chosen.contains(&note.id.0).then_some(i)).collect();
     s.piano.select(s.pattern(), target.channel_index, indices);
-    Ok(())
 }
 
-fn run_file(path: &Path, ppq: u16, notes: Vec<WireNote>, timeout: Duration, cancelled: &AtomicBool) -> Result<Report, String> {
+fn load(path: &Path) -> Result<Arc<str>, String> {
     if !std::fs::metadata(path).map_err(|e| e.to_string())?.is_file() {
         return Err("Choose a regular script file".into());
     }
     let source = read_limited(File::open(path).map_err(|e| e.to_string())?, SCRIPT_LIMIT, "Script file")?;
     let source = String::from_utf8(source).map_err(|_| "Save the Python script as UTF-8")?;
+    Ok(Arc::from(source.trim_start_matches('\u{feff}')))
+}
+
+#[cfg(test)]
+fn run_file(path: &Path, ppq: u16, notes: Vec<WireNote>, timeout: Duration, cancelled: &AtomicBool) -> Result<Report, String> {
+    run_source(path, &load(path)?, ppq, &notes, None, timeout, cancelled)
+}
+
+fn run_source(path: &Path, source: &str, ppq: u16, notes: &[WireNote], values: Option<serde_json::Value>, timeout: Duration, cancelled: &AtomicBool) -> Result<Report, String> {
     let input = serde_json::to_vec(&serde_json::json!({
-        "source": source.trim_start_matches('\u{feff}'),
+        "source": source,
         "filename": path.to_string_lossy(),
         "ppq": ppq,
         "notes": notes,
+        "values": values,
     })).map_err(|e| e.to_string())?;
     let mut child = python()?;
     let mut stdin = child.stdin.take().expect("piped");
@@ -476,6 +704,114 @@ def apply(form):
         finish(&mut app);
         assert_eq!(rows(&app), changed);
         assert!(app.top_message().unwrap().1.contains("changed while the script was running"));
+    }
+
+    #[test]
+    fn piano_script_parameters_preview_cancel_and_apply() {
+        use crate::app::Action;
+        use crate::keys::{Key, NamedKey};
+        use crate::piano_dlg::Act;
+        use os_ui::Canvas;
+        if !have_python() { return; }
+        let mut app = App::new(None);
+        let mut canvas = Canvas::new(1920, 1080, 1.0).unwrap();
+        app.state.raise(Win::PianoRoll);
+        let ch = crate::piano::channel(&app.state).unwrap();
+        crate::piano::pattern_mut(&mut app.state.session).notes = vec![Note { length: 48, ..Note::step(ch, 12) }];
+        app.mark_saved();
+        let base = rows(&app);
+        let history = app.state.session.history.done;
+        let script = Script::new(r#"
+from flpianoroll import score, ScriptDialog
+
+def createDialog():
+    form = ScriptDialog("Move and accent", "Set timing and note details")
+    form.addInputKnobInt("Delay", 12, 0, 48)
+    form.AddInputKnob("Level", 0.5, 0.0, 1.0)
+    form.AddInputCheckbox("Accent", False)
+    form.addInputCombo("Color", ["Original", "Green"], "Original")
+    return form
+
+def apply(form):
+    delay = form.getInputValue("Delay")
+    assert type(delay) is int
+    if delay == 48:
+        raise RuntimeError("A whole step is too far")
+    note = score.getNote(0)
+    note.time += delay
+    note.velocity = form.GetInputValue("Level")
+    note.release = 0.75 if form.GetInputValue("Accent") else 0.5
+    note.color = 6 if form.getInputValue("Color") == 1 else 0
+    print("Moved the note")
+"#);
+        let click = |app: &mut App, canvas: &mut Canvas, action: Action| {
+            app.paint(canvas, None);
+            let r = app.hits.iter().rev().find(|hit| hit.action == action).expect("visible script control").rect;
+            app.mouse_move(r.cx(), r.cy());
+            app.mouse_down();
+            app.mouse_up();
+        };
+        let value = |app: &mut App, canvas: &mut Canvas, field, value: &str| {
+            click(app, canvas, Action::PianoDlg(Act::ScriptNumber(field)));
+            app.key(&Key::Character(value.into()), false, false);
+            app.key(&Key::Named(NamedKey::Enter), false, false);
+        };
+        let configure = |app: &mut App, canvas: &mut Canvas| {
+            script.choose(app);
+            finish(app);
+            assert_eq!(rows(app), base, "discovery leaves the score untouched");
+            let form = app.state.piano_dlg.script.as_ref().expect("parameters are shown");
+            assert_eq!(form.parameters.title, "Move and accent");
+            assert_eq!(form.parameters.fields.len(), 4);
+            value(app, canvas, 0, "24");
+            value(app, canvas, 1, "0.75");
+            click(app, canvas, Action::PianoDlg(Act::ScriptAdjust(2, true)));
+            click(app, canvas, Action::PianoDlg(Act::ScriptAdjust(3, true)));
+        };
+        configure(&mut app, &mut canvas);
+        click(&mut app, &mut canvas, Action::PianoDlg(Act::ScriptPreview));
+        finish(&mut app);
+        let preview = rows(&app);
+        assert_eq!(preview[0].1, base[0].1);
+        assert_eq!((preview[0].0.position, preview[0].0.velocity, preview[0].0.release, preview[0].0.colour()), (36, 96, 96, 6));
+        assert_eq!(app.state.session.history.done, history);
+        assert!(!app.unsaved(), "preview saves only committed notes");
+        value(&mut app, &mut canvas, 0, "48");
+        assert_eq!(rows(&app), base, "changing a parameter drops the old preview");
+        click(&mut app, &mut canvas, Action::PianoDlg(Act::ScriptPreview));
+        finish(&mut app);
+        assert!(app.top_message().unwrap().1.contains("A whole step is too far"));
+        assert_eq!(rows(&app), base);
+        app.state.dialogs.clear();
+        click(&mut app, &mut canvas, Action::CloseWin(Win::PianoDlg));
+        assert!(app.state.piano_dlg.script.is_none());
+
+        configure(&mut app, &mut canvas);
+        click(&mut app, &mut canvas, Action::PianoDlg(Act::ScriptPreview));
+        finish(&mut app);
+        assert_eq!(rows(&app), preview);
+        click(&mut app, &mut canvas, Action::CloseWin(Win::PianoDlg));
+        assert_eq!(rows(&app), base, "Cancel restores the audition");
+        assert_eq!(app.state.session.history.done, history);
+
+        configure(&mut app, &mut canvas);
+        click(&mut app, &mut canvas, Action::PianoDlg(Act::ScriptPreview));
+        finish(&mut app);
+        click(&mut app, &mut canvas, Action::PianoNote(0));
+        assert!(app.state.piano_dlg.script.is_none(), "a background note hit closes the audition");
+        assert_eq!(rows(&app), base);
+        assert_eq!(app.state.session.history.done, history);
+
+        configure(&mut app, &mut canvas);
+        click(&mut app, &mut canvas, Action::PianoDlg(Act::ScriptPreview));
+        finish(&mut app);
+        click(&mut app, &mut canvas, Action::PianoDlg(Act::Accept));
+        assert!(app.piano_script.is_none(), "Apply uses the validated preview");
+        assert_eq!(rows(&app), preview);
+        assert_eq!(app.state.session.history.done, history + 1);
+        app.state.dialogs.clear();
+        app.undo_key(false);
+        assert_eq!(rows(&app), base);
     }
 
     #[test]

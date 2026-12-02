@@ -751,6 +751,7 @@ pub enum EditTarget {
     /// The value box of "Enter value..." and whether it reads normalized values (spec: ui/type-in-value.md).
     TypeIn(crate::typein::Target, bool),
     NoteProperty(crate::note_properties::Field),
+    ScriptNumber(u8),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -3951,6 +3952,7 @@ pub fn start_edit(s: &mut State, target: EditTarget, at: (f32, f32)) {
             .map(|c| format!("{:.2}", handle_value(c, h))).unwrap_or_default(),
         EditTarget::TypeIn(t, norm) => crate::typein_ui::text(s, t, norm),
         EditTarget::NoteProperty(field) => crate::note_properties::field_text(s, field),
+        EditTarget::ScriptNumber(field) => crate::piano_script::number(s, field),
     };
     s.playlist.edit = Some(TextEdit { target, text, at, sel: false });
 }
@@ -3994,7 +3996,7 @@ pub fn commit_edit(s: &mut State) {
             return;
         }
     }
-    if !matches!(e.target, EditTarget::NoteProperty(_)) {
+    if !matches!(e.target, EditTarget::NoteProperty(_) | EditTarget::ScriptNumber(_)) {
         snapshot(&mut s.session);
     }
     let text = e.text.trim().to_string();
@@ -4082,6 +4084,10 @@ pub fn commit_edit(s: &mut State) {
         }
         EditTarget::TypeIn(t, norm) => crate::typein_ui::accept(s, t, norm, &text),
         EditTarget::NoteProperty(field) => return crate::note_properties::field_edit(s, field, &text),
+        EditTarget::ScriptNumber(field) => {
+            s.message = Some(crate::piano_script::edit_number(s, field, &text));
+            return;
+        }
         // Their own steps too. Settled first: they renumber mixer tracks, which moves channels' mixer tracks, part of
         // the playlist's step since audio tracks (`capture`), so the step above would no longer be empty.
         EditTarget::MixerInsert(n) => {
