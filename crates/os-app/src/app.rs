@@ -21775,7 +21775,7 @@ mod tests {
     }
 
     /// Double-click on audio clips follows General ▸ Input ▸ Manage shortcuts: the row whose modifier is held wins,
-    /// Show clip properties does nothing yet, and a row set to "(disabled)" never fires (spec: ui/settings-choices.md
+    /// and a row set to "(disabled)" never fires (spec: ui/settings-choices.md
     /// "Input: Manage shortcuts (2026-10-16)").
     #[test]
     fn audio_clip_double_click_follows_manage_shortcuts() {
@@ -21797,23 +21797,31 @@ mod tests {
                 frame(app, c, None);
             }
             app.alt = false;
-            app.state.session.pending_open.take()
+            let properties = matches!(
+                app.state.dialogs.last().map(|dialog| &dialog.body),
+                Some(crate::dialog::Body::Project(crate::project_forms::Form::Clip(_))),
+            );
+            if properties {
+                app.dialog_key(&Key::Named(NamedKey::Escape), false, false);
+                frame(app, c, None);
+            }
+            (app.state.session.pending_open.take(), properties)
         };
-        // The defaults: Alt is Show clip properties (no window yet), no modifier Show channel settings.
-        assert_eq!(double(&mut app, &mut c, true), None, "Show clip properties opens nothing yet");
-        assert_eq!(double(&mut app, &mut c, false), Some(row));
-        // Show channel settings to Alt (Show clip properties takes "(none)"): only Alt opens the sampler.
+        // The defaults: Alt opens clip properties, no modifier opens channel settings.
+        assert_eq!(double(&mut app, &mut c, true), (None, true));
+        assert_eq!(double(&mut app, &mut c, false), (Some(row), false));
+        // Swap the modifiers with Manage shortcuts.
         let mut f = Form::applied();
         f.pick(8, 2);
         f.apply();
         assert_eq!((crate::prefs::choice(&CLIP_PROPERTIES), crate::prefs::choice(&CLIP_CHANNEL)), ("(none)", "Alt"));
-        assert_eq!(double(&mut app, &mut c, false), None);
-        assert_eq!(double(&mut app, &mut c, true), Some(row));
+        assert_eq!(double(&mut app, &mut c, false), (None, true));
+        assert_eq!(double(&mut app, &mut c, true), (Some(row), false));
         // Show channel settings "(disabled)": no double-click opens it.
         f.pick(8, 0);
         f.apply();
-        assert_eq!(double(&mut app, &mut c, true), None, "(disabled) never fires");
-        assert_eq!(double(&mut app, &mut c, false), None);
+        assert_eq!(double(&mut app, &mut c, true), (None, false), "(disabled) never fires");
+        assert_eq!(double(&mut app, &mut c, false), (None, true));
         let _ = std::fs::remove_file(&wav);
     }
 
