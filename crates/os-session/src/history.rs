@@ -1,6 +1,7 @@
 // Copyright (C) 2026 ItsAlphaNeon
 // Copyright (C) 2026 OpenAI
 // Copyright (C) 2026 thacer13
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -236,6 +237,12 @@ impl History {
     /// How many steps are done (undone ones not counted).
     pub fn done(&self) -> usize {
         self.done
+    }
+
+    /// Whether the next undo or redo exchanges the project's timebase snapshot.
+    pub fn retimes_on_move(&self, redo: bool) -> bool {
+        let index = if redo { Some(self.done) } else { self.done.checked_sub(1) };
+        index.and_then(|i| self.steps.get(i)).is_some_and(|step| matches!(step.snap, Snap::Timebase(_)))
     }
 
     /// The name of the newest done step.

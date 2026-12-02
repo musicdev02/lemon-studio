@@ -890,7 +890,14 @@ pub fn cancel(s: &mut State) {
 
 /// Before another editor writes notes, put back the piano tool's live audition and close its dialog.
 pub(crate) fn cancel_note_tool(s: &mut State) {
-    if s.shown(Win::PianoDlg) && !s.piano_dlg.on_events {
+    if !s.piano_dlg.on_events {
+        cancel_tool(s);
+    }
+}
+
+/// Close the shared tool dialog and restore its notes or control points before retiming.
+pub(crate) fn cancel_tool(s: &mut State) {
+    if s.shown(Win::PianoDlg) {
         cancel(s);
         s.hide(Win::PianoDlg);
     }

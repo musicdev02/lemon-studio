@@ -5513,6 +5513,7 @@ impl App {
         let (from, to) = (self.state.session.project.ppq.max(1), ppq.max(1));
         if from != to {
             self.finish_rack_graph();
+            crate::piano_dlg::cancel_tool(&mut self.state);
             self.state.session.transport.stop();
             // One step, "Project settings", that brings the ticks back exactly (spec: ui/settings-choices.md "Undo
             // history: the four checks").
@@ -11663,6 +11664,70 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert_eq!((back.ppq, back.patterns[0].notes[0].position, back.patterns[0].notes[0].length), (72, 54, 207));
         assert_eq!((back.arrangements[0].clips[0].position, back.arrangements[0].markers[0].position), (144, 72));
+    }
+
+    #[test]
+    fn piano_audition_is_cancelled_before_timebase_changes_and_history() {
+        use crate::piano_dlg::Tool as Dialog;
+        use crate::views::settings::{PROJECT, TIMEBASE};
+        use os_model::{Clip, ClipSource};
+
+        let (mut app, mut canvas) = piano_with_note(100);
+        let pattern = app.state.pattern();
+        let ch = piano::channel(&app.state).unwrap();
+        let note = Note { length: 96, ..Note::step(ch, 48) };
+        piano::pattern_mut(&mut app.state.session).notes = vec![note];
+        crate::playlist::arr_mut(&mut app.state.session).clips = vec![Clip::new(384, 384, 0, ClipSource::Pattern(pattern))];
+        app.mark_saved();
+        let id = piano::notes(&app.state.session)[0].id.0;
+        let values = |app: &App| {
+            let note = piano::notes(&app.state.session)[0];
+            let clip = crate::playlist::clips(&app.state.session)[0];
+            (app.state.session.project.ppq, note.position, note.length, note.id.0, clip.position, clip.length)
+        };
+        let draft = |app: &mut App, length| {
+            app.state.piano.select(pattern, ch, vec![0]);
+            app.open_piano_tool(Dialog::Articulate);
+            assert_eq!(piano::notes(&app.state.session)[0].length, length);
+        };
+        let original = (96, 48, 96, id, 384, 384);
+        let retimed = (192, 96, 192, id, 768, 768);
+        let before = app.state.session.history.done();
+        draft(&mut app, 72);
+        app.open_settings(PROJECT);
+        frame(&mut app, &mut canvas, None);
+        project_pick(&mut app, &mut canvas, TIMEBASE, "192", 11);
+        assert_eq!(values(&app), retimed);
+        assert!(!app.state.shown(Win::PianoDlg));
+        assert_eq!(app.state.session.history.done(), before + 1);
+
+        draft(&mut app, 144);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(crate::history::PROJECT_SETTINGS));
+        assert_eq!(values(&app), original);
+        assert!(!app.state.shown(Win::PianoDlg));
+        draft(&mut app, 72);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(crate::history::PROJECT_SETTINGS));
+        assert_eq!(values(&app), retimed);
+        assert!(!app.state.shown(Win::PianoDlg));
+        assert_eq!(app.state.session.history.done(), before + 1);
+
+        use crate::control::{Level, rpc::Client};
+        let mut client = Client { name: "Timebase test".into(), level: Level::Read, saves: false, token: None };
+        let send = |app: &mut App, client: &mut Client, method| {
+            let line = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": method});
+            serde_json::from_str::<serde_json::Value>(&app.rpc_line(client, &line.to_string()).unwrap()).unwrap()
+        };
+        draft(&mut app, 144);
+        assert_eq!(send(&mut app, &mut client, "undo")["error"]["code"], -32001);
+        assert!(app.state.shown(Win::PianoDlg));
+        client.level = Level::Edit;
+        assert_eq!(send(&mut app, &mut client, "undo")["result"]["step"], crate::history::PROJECT_SETTINGS);
+        assert_eq!(values(&app), original);
+        assert!(!app.state.shown(Win::PianoDlg));
+        draft(&mut app, 72);
+        assert_eq!(send(&mut app, &mut client, "redo")["result"]["step"], crate::history::PROJECT_SETTINGS);
+        assert_eq!(values(&app), retimed);
+        assert!(!app.state.shown(Win::PianoDlg));
     }
 
     /// Settings > Project ▸ Panning law, Fast declick for cut groups, Automatic crossfades (events 23, 40, 44; spec:

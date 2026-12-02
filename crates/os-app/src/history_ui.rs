@@ -1,5 +1,6 @@
 // Copyright (C) 2026 ItsAlphaNeon
 // Copyright (C) 2026 thacer13
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -14,9 +15,16 @@ use crate::prefs;
 #[allow(unused_imports)]
 use crate::history::*;
 
+/// The opposing history snapshot must also start from committed notes and control points.
+pub(crate) fn cancel_before_timebase_move(s: &mut State, redo: bool) {
+    if s.session.history.retimes_on_move(redo) {
+        crate::piano_dlg::cancel_tool(s);
+    }
+}
 
 /// Undoes the newest done step; its name, or `None` when nothing is done. The views follow.
 pub fn undo(s: &mut State) -> Option<String> {
+    cancel_before_timebase_move(s, false);
     if s.session.history.done > 0 {
         s.motion.borrow_mut().ripples_over();
     }
@@ -25,6 +33,7 @@ pub fn undo(s: &mut State) -> Option<String> {
 
 /// Redoes the oldest undone step; its name, or `None` when nothing is undone. The views follow.
 pub fn redo(s: &mut State) -> Option<String> {
+    cancel_before_timebase_move(s, true);
     if s.session.history.done < s.session.history.steps.len() {
         s.motion.borrow_mut().ripples_over();
     }

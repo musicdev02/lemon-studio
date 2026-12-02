@@ -1,4 +1,5 @@
 // Copyright (C) 2026 thacer13
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -7,7 +8,7 @@
 #![allow(unused_imports)]
 use serde_json::{json, Value};
 use super::{By, Command, Level};
-use crate::app::App;
+use crate::app::{App, Win};
 use crate::session::Session;
 #[allow(unused_imports)]
 use crate::control::rpc::*;
@@ -16,6 +17,13 @@ impl App {
     /// Answers one request line from client `c` (`None`: a notification, no answer): on the session, with the views
     /// following and what the user is to decide asked.
     pub fn rpc_line(&mut self, c: &mut Client, line: &str) -> Option<String> {
+        if self.state.shown(Win::PianoDlg)
+            && let Ok(request) = serde_json::from_str::<Value>(line)
+            && request.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
+            && let Some(method) = request.get("method").and_then(Value::as_str)
+        {
+            self.prepare_rpc_history_move(c, method);
+        }
         let selected = self.state.selected_channel;
         let mut asks = Asks::default();
         let out = self.host(|s| rpc_line_in(s, c, line, selected, &mut asks));
@@ -26,11 +34,18 @@ impl App {
     /// Method `m` with `params` for client `c`, as `rpc_line` answers it.
     #[cfg_attr(not(test), allow(dead_code))] // used by tests
     pub fn rpc(&mut self, c: &mut Client, m: &str, params: &Value) -> Result<Value, Fail> {
+        self.prepare_rpc_history_move(c, m);
         let selected = self.state.selected_channel;
         let mut asks = Asks::default();
         let out = self.host(|s| rpc_in(s, c, m, params, selected, &mut asks));
         self.asked(asks);
         out
+    }
+
+    fn prepare_rpc_history_move(&mut self, c: &Client, method: &str) {
+        if c.token.is_none() && c.level >= Level::Edit && matches!(method, "undo" | "redo") {
+            crate::history_ui::cancel_before_timebase_move(&mut self.state, method == "redo");
+        }
     }
 
     /// What a request left to the user is asked.
