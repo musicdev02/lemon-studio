@@ -21901,6 +21901,7 @@ mod tests {
     /// "Input: Manage shortcuts (2026-10-16)").
     #[test]
     fn audio_clip_double_click_follows_manage_shortcuts() {
+        use crate::keys::{Key, NamedKey};
         use crate::shortcuts::{Form, CLIP_CHANNEL, CLIP_PROPERTIES};
         let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
         let (mut app, _, g, _) = ruler_app(&mut c);
