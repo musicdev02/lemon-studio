@@ -67,11 +67,12 @@ mod tests {
     #[test]
     fn an_armed_track_records_into_the_playlist() {
         let mut app = App::new(None);
-        let dir = tempfile::tempdir().unwrap();
+        let dir = std::env::temp_dir().join(format!("lemon-armed-track-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
         let mut project = crate::projects::test_project();
         project.data_folder = Some(os_model::DataFolder {
             choice: os_model::DataFolder::SPECIFIED,
-            folder: dir.path().to_string_lossy().into_owned(),
+            folder: dir.to_string_lossy().into_owned(),
         });
         app.state.session.project = crate::locked::Locked::new(project);
         app.state.set_song_mode(true);
@@ -105,13 +106,15 @@ mod tests {
         assert_eq!(ch.mixer_track, 1);
         let path = std::path::PathBuf::from(ch.sample_path.clone().unwrap());
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
-        assert_eq!(path.parent(), Some(dir.path().join("Recorded").as_path()));
+        assert_eq!(path.parent(), Some(dir.join("Recorded").as_path()));
         assert!(name.ends_with("_Bus 1.wav"), "{name}");
         let clip = app.state.session.project.arrangement().unwrap().clips.last().unwrap().clone();
         assert_eq!(clip.position, 96);
         assert!(app.state.session.history.entries(&crate::settings_file::store()).iter().any(|e| e.1 == crate::one_click::RECORDED));
         assert_eq!(app.arm_tracks(&[1], false), None);
         assert!(!app.state.session.project.mixer.iter().any(|m| m.armed));
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
