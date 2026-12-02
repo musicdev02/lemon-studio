@@ -23,11 +23,14 @@ mod graph;
 pub use graph::{AudioEndpoint, AudioRoute, validate_audio_routes};
 mod macros;
 pub use macros::{MACRO_COUNT, MAX_MACRO_LINKS, MacroControl, MacroLink, validate_macros};
+mod events;
+pub use events::NoteRoute;
+pub(crate) use events::ROUTED_NOTE_ID;
 
 use os_model::target::{member_of, MEMBER_DRY, MEMBER_WET};
 
 use crate::engine::auto_bypass::{self, Quiet};
-use crate::instrument::{ChannelLevels, ChannelVoicing, HostedEffect, Instrument, NoteLevels, SharedEffect, SharedInstrument, TransportInfo};
+use crate::instrument::{ChannelLevels, ChannelVoicing, HostedEffect, Instrument, NoteLevels, NoteOutput, SharedEffect, SharedInstrument, TransportInfo};
 
 /// What a member plays: an effect on the chain's signal, or an instrument whose sound takes the signal's place.
 #[derive(Clone)]
@@ -92,14 +95,15 @@ impl Member {
     fn run(
         &mut self, rate: u32, left: &mut [f32], right: &mut [f32],
         k: Option<(&[f32], &[f32])>, scratch: &mut [Vec<f32>; 2], auto: bool,
-    ) {
+        generated: Option<&mut Vec<NoteOutput>>,
+    ) -> Option<bool> {
         let n = left.len().min(right.len());
         // Auto-bypass when silent: an effect member that has heard and put out silence for the hold passes its
         // silent input on without running (its dry line holds silence by then: the hold covers its delay).
         let smart = self.smart && auto && matches!(self.node, Node::Fx(_));
         let quiet_in = smart && auto_bypass::silent(&left[..n]) && auto_bypass::silent(&right[..n]) && k.is_none_or(|k| auto_bypass::silent(k.0) && auto_bypass::silent(k.1));
         if smart && self.quiet.skip(quiet_in, Some(auto_bypass::hold_frames(auto_bypass::HOSTED_HOLD, rate, self.delay))) {
-            return;
+            return None;
         }
         let blend = self.blends();
         if blend {
@@ -110,6 +114,7 @@ impl Member {
         }
         // A member still busy elsewhere passes the block through (as a busy slot does); a busy instrument is silent.
         let mut ran = true;
+        let mut supplied_notes = None;
         let delay = match &self.node {
             Node::Fx(fx) => match fx.try_lock() {
                 Ok(mut fx) => {
@@ -127,6 +132,9 @@ impl Member {
             Node::Inst(inst) => match inst.try_lock() {
                 Ok(mut i) => {
                     i.process(rate, &mut left[..n], &mut right[..n]);
+                    if let Some(events) = generated {
+                        supplied_notes = Some(i.drain_note_output(events));
+                    }
                     i.reported_delay()
                 }
                 Err(_) => {
@@ -144,7 +152,7 @@ impl Member {
             self.quiet.note(ran && quiet_in && auto_bypass::silent(&left[..n]) && auto_bypass::silent(&right[..n]), n);
         }
         if !blend {
-            return;
+            return supplied_notes;
         }
         for (c, out) in [&mut left[..n], &mut right[..n]].into_iter().enumerate() {
             let line = &mut self.line[c];
@@ -158,6 +166,7 @@ impl Member {
                 *o = *o * self.wet + late * self.dry;
             }
         }
+        supplied_notes
     }
 
     fn measure_delay(&mut self) {
@@ -200,6 +209,7 @@ pub struct Chain {
     pub members: Vec<Member>,
     dry: [Vec<f32>; 2],
     graph: Option<graph::Graph>,
+    events: events::Events,
     note_inputs: Option<Vec<u32>>,
     macros: Vec<MacroControl>,
     macro_levels: [f32; MACRO_COUNT],
@@ -218,18 +228,26 @@ impl Chain {
     /// Route stereo audio between members by ID. No explicit routes means the historical serial stack.
     /// Invalid routes are rejected before the playing chain is changed.
     pub fn set_audio_routes(&mut self, routes: Option<&[AudioRoute]>) -> Result<(), &'static str> {
-        self.graph = match routes {
-            None => None,
-            Some(routes) => {
-                let ids = self.members.iter().map(|m| m.id).collect::<Vec<_>>();
-                let mut graph = graph::Graph::new(&ids, routes)?;
-                for m in &mut self.members {
-                    m.measure_delay();
-                }
-                graph.measure(&self.members);
-                Some(graph)
+        let notes = self.events.routes().to_vec();
+        self.set_graph(routes, &notes)
+    }
+
+    /// Apply both routing layers after validating their combined dependency graph.
+    pub fn set_graph(&mut self, audio: Option<&[AudioRoute]>, notes: &[NoteRoute]) -> Result<(), &'static str> {
+        let ids: Vec<_> = self.members.iter().map(|m| m.id).collect();
+        let is_instrument = |id| self.members.iter().any(|m| m.id == id && matches!(m.node, Node::Inst(_)));
+        if notes.iter().any(|r| !is_instrument(r.from) || !is_instrument(r.to)) {
+            return Err("Connect note routes between instrument members");
+        }
+        let mut graph = make_graph(&ids, audio, notes)?;
+        if let Some(g) = graph.as_mut() {
+            for m in &mut self.members {
+                m.measure_delay();
             }
-        };
+            g.measure(&self.members);
+        }
+        self.events.configure(&self.members, notes);
+        self.graph = graph;
         Ok(())
     }
 
@@ -336,14 +354,15 @@ impl Chain {
 
     fn run(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], mut key: Option<(&[f32], &[f32])>) {
         self.apply_macro_pending();
+        self.events.flush_releases(&self.members);
         if let Some(graph) = self.graph.as_mut() {
-            return graph.run(&mut self.members, &mut self.dry, rate, left, right, key);
+            return graph.run(&mut self.members, &mut self.dry, &mut self.events, rate, left, right, key);
         }
         let auto = auto_bypass::enabled();
         for member in &mut self.members {
             // The sidechain input is the first effect's, run or not.
             let k = if matches!(member.node, Node::Fx(_)) { key.take() } else { None };
-            member.run(rate, left, right, k, &mut self.dry, auto);
+            let _ = member.run(rate, left, right, k, &mut self.dry, auto, None);
         }
     }
 
@@ -428,6 +447,7 @@ impl Chain {
                 Self::queue_macro_value(&mut self.macro_pending, link.index(), link.value(level));
             }
         }
+        self.events.reset(&self.members);
         self.sounding = false;
     }
 
@@ -452,6 +472,25 @@ impl Chain {
     fn delay(&self) -> u32 {
         self.graph.as_ref().map_or_else(|| self.members.iter().map(|m| m.delay).fold(0, u32::saturating_add), graph::Graph::delay)
     }
+}
+
+/// Validate saved routes without creating any plugin instances.
+pub fn validate_graph(ids: &[u32], audio: Option<&[AudioRoute]>, notes: &[NoteRoute]) -> Result<(), &'static str> {
+    make_graph(ids, audio, notes).map(|_| ())
+}
+
+fn make_graph(ids: &[u32], audio: Option<&[AudioRoute]>, notes: &[NoteRoute]) -> Result<Option<graph::Graph>, &'static str> {
+    if let Some(routes) = audio {
+        return graph::Graph::new(ids, routes, notes).map(Some);
+    }
+    if notes.is_empty() {
+        return Ok(None);
+    }
+    let ends = ids.iter().copied().map(AudioEndpoint::Member);
+    let serial: Vec<_> = [AudioEndpoint::Input].into_iter().chain(ends.clone())
+        .zip(ends.chain([AudioEndpoint::Output]))
+        .map(|(from, to)| AudioRoute { from, to, gain: 1.0 }).collect();
+    graph::Graph::new(ids, &serial, notes).map(Some)
 }
 
 impl HostedEffect for Chain {
@@ -882,6 +921,112 @@ mod tests {
         late: u32,
         got: Vec<String>,
         tuning: bool,
+    }
+
+    #[test]
+    fn generated_notes_follow_the_graph_in_the_same_block_and_own_their_releases() {
+        use std::collections::BTreeMap;
+
+        #[derive(Default)]
+        struct Transpose {
+            capture: bool,
+            outgoing: Vec<NoteOutput>,
+        }
+
+        impl Instrument for Transpose {
+            fn note_on(&mut self, offset: u32, key: u8, velocity: f32) {
+                if self.capture {
+                    self.outgoing.push(NoteOutput { offset, key: key + 12, channel: 9, velocity, on: true });
+                }
+            }
+            fn note_off(&mut self, offset: u32, key: u8) {
+                if self.capture {
+                    self.outgoing.push(NoteOutput { offset, key: key + 12, channel: 9, velocity: 0.4, on: false });
+                }
+            }
+            fn process(&mut self, _: u32, left: &mut [f32], right: &mut [f32]) {
+                left.fill(0.0);
+                right.fill(0.0);
+            }
+            fn capture_note_output(&mut self, enabled: bool) -> bool {
+                self.capture = enabled;
+                true
+            }
+            fn drain_note_output(&mut self, events: &mut Vec<NoteOutput>) -> bool {
+                events.append(&mut self.outgoing);
+                self.capture
+            }
+        }
+
+        #[derive(Default)]
+        struct Oscillator {
+            voices: BTreeMap<u32, f32>,
+            queue: Vec<(u32, u32, Option<f32>)>,
+            starts: Vec<(u8, u8, u32)>,
+            releases: Vec<(u8, Option<u8>, u32)>,
+        }
+
+        impl Instrument for Oscillator {
+            fn note_on(&mut self, _: u32, _: u8, _: f32) {}
+            fn note_off(&mut self, _: u32, _: u8) {}
+            fn scheduled_note_start(&mut self, offset: u32, key: u8, velocity: f32, _: f32, levels: NoteLevels, id: u32) {
+                self.starts.push((key, levels.channel, id));
+                self.queue.push((offset, id, Some(velocity)));
+            }
+            fn scheduled_note_off(&mut self, offset: u32, key: u8, velocity: Option<u8>, id: u32) {
+                self.releases.push((key, velocity, id));
+                self.queue.push((offset, id, None));
+            }
+            fn process(&mut self, _: u32, left: &mut [f32], right: &mut [f32]) {
+                for (i, (l, r)) in left.iter_mut().zip(right).enumerate() {
+                    for &(_, id, start) in self.queue.iter().filter(|e| e.0 == i as u32) {
+                        if let Some(level) = start { self.voices.insert(id, level); } else { self.voices.remove(&id); }
+                    }
+                    *l = self.voices.values().sum();
+                    *r = *l;
+                }
+                self.queue.clear();
+            }
+        }
+
+        let source = Arc::new(Mutex::new(Transpose::default()));
+        let receiver = Arc::new(Mutex::new(Oscillator::default()));
+        let mut chain = Chain::new(vec![
+            Member::instrument(2, receiver.clone(), 1.0, 0.0),
+            Member::instrument(1, source.clone(), 1.0, 0.0),
+        ]);
+        chain.set_note_inputs(Some(&[1]));
+        let note = NoteRoute { from: 1, to: 2 };
+        let bus = AudioRoute { from: AudioEndpoint::Member(2), to: AudioEndpoint::Output, gain: 1.0 };
+        assert!(chain.set_graph(None, &[note]).is_err(), "the reverse serial audio connection creates feedback");
+        chain.set_graph(Some(&[bus]), &[note]).unwrap();
+        let block = |chain: &mut Chain| {
+            let (mut left, mut right) = ([0.0; 8], [0.0; 8]);
+            chain.process(48_000, &mut left, &mut right);
+            assert_eq!(left, right);
+            left
+        };
+        chain.note_on(3, 60, 0.25);
+        assert_eq!(block(&mut chain), [0.0, 0.0, 0.0, 0.25, 0.25, 0.25, 0.25, 0.25]);
+        chain.note_on(1, 60, 0.5);
+        chain.note_off(4, 60);
+        assert_eq!(block(&mut chain), [0.25, 0.75, 0.75, 0.75, 0.5, 0.5, 0.5, 0.5]);
+        let starts = receiver.lock().unwrap().starts.clone();
+        assert_eq!(starts, [(72, 9, ROUTED_NOTE_ID), (72, 9, ROUTED_NOTE_ID + 1)]);
+        assert_eq!(receiver.lock().unwrap().releases, [(72, Some(51), ROUTED_NOTE_ID)]);
+
+        let busy = receiver.lock().unwrap();
+        chain.set_graph(Some(&[bus]), &[]).unwrap();
+        drop(busy);
+        assert_eq!(block(&mut chain), [0.0; 8], "disconnect releases the other held voice");
+        assert_eq!(receiver.lock().unwrap().releases[1], (72, Some(0), ROUTED_NOTE_ID + 1));
+        assert!(!source.lock().unwrap().capture);
+
+        chain.set_graph(Some(&[bus]), &[note]).unwrap();
+        chain.note_on(0, 60, 0.25);
+        assert_eq!(block(&mut chain), [0.25; 8]);
+        source.lock().unwrap().capture = false;
+        assert_eq!(block(&mut chain), [0.0; 8], "the target releases when its source stops supplying events");
     }
 
     impl Tone {

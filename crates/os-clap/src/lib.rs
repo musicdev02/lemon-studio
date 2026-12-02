@@ -2332,6 +2332,19 @@ impl os_engine::Instrument for Plugin {
         self.midi_queue.push((offset, bytes));
     }
 
+    fn capture_note_output(&mut self, enabled: bool) -> bool {
+        if self.note_outputs && enabled {
+            self.notes_out.reserve(MAX_OUT);
+        }
+        os_host::Plugin::capture_notes(self, enabled && self.note_outputs);
+        self.note_outputs
+    }
+
+    fn drain_note_output(&mut self, events: &mut Vec<os_host::NoteOut>) -> bool {
+        events.append(&mut self.notes_out);
+        self.capture
+    }
+
     fn note_on_from(&mut self, offset: u32, key: u8, velocity: f32, start: f32) {
         self.start_note(Ev { start: start.clamp(0.0, 1.0), ..Ev::new(offset, Kind::On, key, velocity) });
     }

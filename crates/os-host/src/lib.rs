@@ -382,16 +382,7 @@ pub trait Plugin: Instrument + HostedEffect + Send {
     }
 }
 
-/// A note a plugin put out: a note on (velocity 0..1; a MIDI note on of velocity 0 is a note off) or off, on `key`
-/// and MIDI `channel` (0..15), `offset` frames into the `process` call it came in.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct NoteOut {
-    pub offset: u32,
-    pub key: u8,
-    pub channel: u8,
-    pub velocity: f32,
-    pub on: bool,
-}
+pub use os_engine::NoteOutput as NoteOut;
 
 pub type SharedPlugin = Arc<Mutex<dyn Plugin>>;
 

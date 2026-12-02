@@ -2510,7 +2510,7 @@ impl Engine {
         }
         if ch.instrument.0.is_some() {
             let id = self.next_voice;
-            self.next_voice = id.wrapping_add(1);
+            self.next_voice = id.wrapping_add(1) & !crate::chain::ROUTED_NOTE_ID;
             self.inst_keys.insert((channel, key, input_channel), id);
             let mut event = notes::Event::on(channel, 0, key.min(127) as u8, f32::from(velocity) / 128.0);
             event.scheduled = Some(id);
@@ -3764,7 +3764,7 @@ impl Engine {
             let source = live_note_key(channel, &note);
             let mut event = if playing {
                 let id = self.next_voice;
-                self.next_voice = id.wrapping_add(1);
+                self.next_voice = id.wrapping_add(1) & !crate::chain::ROUTED_NOTE_ID;
                 self.rack_live_hosted.entry(source).or_default().push_back(id);
                 notes::Event { scheduled: Some(id), ..notes::Event::on(channel, 0, key, f32::from(note.velocity) / 128.0) }
             } else {
@@ -4251,7 +4251,7 @@ impl Engine {
                 // An audio clip's voice gets a name: its gains and its end reach it alone, while another clip of the
                 // channel plays on the same key (spec: audio/audio-clips.md "Automatic crossfades").
                 let id = self.next_voice;
-                self.next_voice = id.wrapping_add(1);
+                self.next_voice = id.wrapping_add(1) & !crate::chain::ROUTED_NOTE_ID;
                 let voice = (t.cut.is_some() || t.shape.is_some()).then_some(id);
                 let scheduled = voice.is_none().then_some(id);
                 self.inst_events.push(notes::Event {

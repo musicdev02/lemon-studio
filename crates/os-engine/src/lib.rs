@@ -33,6 +33,6 @@ pub mod wav;
 
 pub use clock::Clock;
 pub use engine::{input_channels, live_edits, scheduled_notes, DeviceInput, Engine, EngineReport, LiveEdit, LoadGate, OutputJump, PlayMode, RecordPoint, RecordTap, SongJump};
-pub use instrument::{ChannelLevels, ChannelVoicing, EffectInput, HostedEffect, Instrument, NoteLevels, SharedEffect, SharedInstrument, TransportInfo, TuningBend};
+pub use instrument::{ChannelLevels, ChannelVoicing, EffectInput, HostedEffect, Instrument, NoteLevels, NoteOutput, SharedEffect, SharedInstrument, TransportInfo, TuningBend};
 pub use engine::MAX_HOSTED_AUX_INPUTS;
 pub use sample::{Sample, SampleLibrary};

@@ -16,6 +16,16 @@ use std::sync::{Arc, Mutex};
 /// an audio clip's voice its gain every this many frames of a tick, each time the gain due this many frames later.
 pub const VOICE_GAIN_FRAMES: u32 = 32;
 
+/// A note emitted by a plugin after processing a block, with a frame offset and normalized velocity.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NoteOutput {
+    pub offset: u32,
+    pub key: u8,
+    pub channel: u8,
+    pub velocity: f32,
+    pub on: bool,
+}
+
 /// A note-driven stereo generator.
 pub trait Instrument: Send {
     /// Starts a note `offset` frames into the next `process` call. Velocity 0..=1 (FL velocity / 128).
@@ -216,6 +226,15 @@ pub trait Instrument: Send {
     /// frames into the next `process` call (spec: ui/midi-settings.md §4). Default: ignored.
     fn midi(&mut self, offset: u32, bytes: [u8; 3]) {
         let _ = (offset, bytes);
+    }
+    /// Prepare the output collector on the control thread. Returns whether this instrument has note outputs.
+    fn capture_note_output(&mut self, _enabled: bool) -> bool {
+        false
+    }
+    /// Append this block's generated notes, keeping the plugin's allocation for the next block.
+    /// False means the source has stopped supplying events.
+    fn drain_note_output(&mut self, _events: &mut Vec<NoteOutput>) -> bool {
+        false
     }
     /// The delay the instrument puts its output out late by, in samples, as it reports it (a hosted plugin's latency).
     /// The engine reads it right after `process` and delays the channel's other paths to match (spec:

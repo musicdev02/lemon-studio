@@ -207,6 +207,12 @@ impl<P: Plugin> Instrument for Guarded<P> {
     fn midi(&mut self, offset: u32, bytes: [u8; 3]) {
         self.run((), |p| p.midi(offset, bytes))
     }
+    fn capture_note_output(&mut self, enabled: bool) -> bool {
+        self.run(false, |p| p.capture_note_output(enabled))
+    }
+    fn drain_note_output(&mut self, events: &mut Vec<NoteOut>) -> bool {
+        self.run(false, |p| p.drain_note_output(events))
+    }
     fn channel_levels(&mut self, levels: ChannelLevels) -> bool {
         self.run(false, |p| p.channel_levels(levels))
     }

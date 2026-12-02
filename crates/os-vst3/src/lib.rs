@@ -1724,6 +1724,19 @@ impl os_engine::Instrument for Plugin {
         self.shared.attention.raise();
     }
 
+    fn capture_note_output(&mut self, enabled: bool) -> bool {
+        if self.note_outputs && enabled {
+            self.notes_out.reserve(MAX_NOTES_OUT);
+        }
+        os_host::Plugin::capture_notes(self, enabled && self.note_outputs);
+        self.note_outputs
+    }
+
+    fn drain_note_output(&mut self, events: &mut Vec<os_host::NoteOut>) -> bool {
+        events.append(&mut self.notes_out);
+        self.capture
+    }
+
     /// Portamento glides (spec: audio/channel-voices.md): the tuning note expression of the key's sounding note, or
     /// pitch bend for a plug-in without one.
     fn tune(&mut self, offset: u32, key: u8, semitones: f32) {
