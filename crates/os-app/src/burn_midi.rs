@@ -54,7 +54,7 @@ pub fn capture(p: &mut dyn os_host::Plugin, notes: &[Note], ppq: u16, tempo: f64
     let stop = end + ppq_;
     let per_tick = f64::from(rate) * 60.0 / (tempo.max(1.0) * f64::from(ppq_));
     // The input as the engine sends it: ons and offs by tick.
-    let mut events: Vec<(u32, bool, &Note)> = Vec::with_capacity(notes.len() * 2);
+    let mut events = Vec::with_capacity(notes.len() * 2);
     for (i, n) in notes.iter().enumerate().filter(|(_, n)| !n.muted() && !n.slide()) {
         events.push((n.position, true, n, i as u32));
         events.push((n.position + if n.length > 0 { n.length } else { step }, false, n, i as u32));
