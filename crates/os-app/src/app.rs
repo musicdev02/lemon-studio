@@ -16708,6 +16708,104 @@ mod tests {
     }
 
     #[test]
+    fn piano_properties_on_a_sliced_pattern_keep_note_ids_and_playback() {
+        use crate::keys::{Key, NamedKey};
+        use crate::note_properties::Field;
+        use crate::piano_dlg::Act;
+        use crate::playlist as pl;
+        use os_engine::{Clock, Engine, PlayMode, SampleLibrary, scheduled_notes};
+        use os_model::{ChannelKind, Clip, ClipSource, Envelope};
+
+        let (mut app, mut canvas) = piano_with_note(100);
+        let p = app.state.pattern();
+        let project = app.state.session.project.get_mut();
+        project.play_truncated = true;
+        let channel = &mut project.channels[app.state.selected_channel];
+        channel.kind = ChannelKind::Sampler;
+        channel.sample_path = None;
+        channel.plugin = None;
+        channel.plugin_state = None;
+        channel.enabled = true;
+        channel.mixer_track = 0;
+        channel.envelopes[Envelope::VOLUME] = Envelope {
+            enabled: true, delay: 100, attack: 100, hold: 100, decay: 100, sustain: 128, release: 17000,
+            ..Envelope::default()
+        };
+        let ch = channel.index;
+        let held = Note { position: 36, length: 132, ..Note::step(ch, 36) };
+        let edge = Note { position: 192, length: 48, key: 72, ..Note::step(ch, 192) };
+        piano::pattern_mut(&mut app.state.session).notes = vec![held, edge];
+        let mut clip = Clip::new(240, 144, 0, ClipSource::Pattern(p));
+        clip.window = Some((48.0, 192.0));
+        pl::arr_mut(&mut app.state.session).clips = vec![clip];
+        crate::control_ui::settle_ids(&mut app.state);
+        let note_ids = |app: &App| piano::notes(&app.state.session).iter().map(|n| n.id.0).collect::<Vec<_>>();
+        let ids = note_ids(&app);
+        assert!(ids[0] != 0 && ids[1] != 0 && ids[0] != ids[1]);
+        let windows = |app: &App| pl::clips(&app.state.session).iter().map(|c| (c.position, c.length, c.window)).collect::<Vec<_>>();
+        let both = [(240, 72, Some((48.0, 120.0))), (312, 72, Some((120.0, 192.0)))];
+        assert_eq!(pl::arr_edit(&mut app.state, pl::ARRANGER_EDIT, |s| pl::slice(&mut s.session, 312, 0, 0)), 1);
+        assert_eq!(windows(&app), both);
+        assert_eq!(note_ids(&app), ids);
+
+        let rate = 44100;
+        let render = |project: &os_model::Project| {
+            Engine::new(project, &mut SampleLibrary::new(None), rate, PlayMode::Song).render_all(512)
+        };
+        let initial_audio = render(&app.state.session.project);
+        for (index, color, release) in [(0, "8", "128"), (1, "13", "23")] {
+            app.state.piano.select(p, ch, vec![index]);
+            let button = hit_rect(&app, &Action::PianoProperties);
+            click(&mut app, &mut canvas, button);
+            for (field, text) in [(Field::Color, color), (Field::Level(piano::Lane::Release), release)] {
+                let value = hit_rect(&app, &Action::PianoDlg(Act::PropertyField(field)));
+                click(&mut app, &mut canvas, value);
+                app.key(&Key::Character(text.into()), false, false);
+                app.key(&Key::Named(NamedKey::Enter), false, false);
+            }
+            app.key(&Key::Named(NamedKey::Enter), false, false);
+            frame(&mut app, &mut canvas, None);
+        }
+        let expected = |app: &App| {
+            assert_eq!(note_ids(app), ids);
+            assert_eq!(windows(app), both);
+            let notes = piano::notes(&app.state.session);
+            assert_eq!((notes[0].position, notes[0].length, notes[0].colour(), notes[0].release), (36, 132, 7, 128));
+            assert_eq!((notes[1].position, notes[1].length, notes[1].colour(), notes[1].release), (192, 48, 12, 23));
+        };
+        expected(&app);
+        let audio = render(&app.state.session.project);
+        let first_sound = audio.chunks_exact(2).position(|x| x[0].abs() > 1e-5).unwrap();
+        let due = Clock::frame_of_tick(rate, app.state.session.project.ppq, app.state.tempo(), 240) as usize;
+        assert!((due..due + 1024).contains(&first_sound));
+        let last_sound = |x: &[f32]| x.chunks_exact(2).rposition(|x| x[0].abs() > 1e-5).unwrap();
+        assert!(last_sound(&audio) < last_sound(&initial_audio), "the held note uses its edited release");
+
+        for name in ["Piano roll note properties", "Piano roll note properties", pl::ARRANGER_EDIT] {
+            assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(name));
+        }
+        assert_eq!(windows(&app), [(240, 144, Some((48.0, 192.0)))]);
+        assert_eq!(piano::notes(&app.state.session), [held, edge]);
+        assert_eq!(note_ids(&app), ids);
+        for name in [pl::ARRANGER_EDIT, "Piano roll note properties", "Piano roll note properties"] {
+            assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(name));
+        }
+        expected(&app);
+        assert_eq!(render(&app.state.session.project), audio);
+
+        let path = std::env::temp_dir().join(format!("lemon-piano-sliced-note-{}.lemon", std::process::id()));
+        app.save_to(path.clone());
+        app.open(path.clone());
+        std::fs::remove_file(path).unwrap();
+        app.state.set_pattern(p);
+        expected(&app);
+        let project = &app.state.session.project;
+        assert_eq!(scheduled_notes(project, PlayMode::Song), [(240, 72, usize::from(ch), held.key, held.velocity),
+            (312, 48, usize::from(ch), held.key, held.velocity)]);
+        assert_eq!(render(project), audio);
+    }
+
+    #[test]
     fn piano_options_note_groups_use_the_saved_group_id() {
         use crate::piano_tools::NCmd;
         use crate::playlist::Cmd;
