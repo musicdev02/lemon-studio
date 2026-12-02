@@ -5494,6 +5494,8 @@ pub fn key(app: &mut App, key: &crate::keys::Key, ctrl: bool, alt: bool) -> bool
         Key::Character(c) if shift && !ctrl && !alt && c.eq_ignore_ascii_case("t") => Cmd::PlaceLoop,
         Key::Character(c) if shift && !ctrl && !alt && c.eq_ignore_ascii_case("z") => Cmd::ZoomSelection,
         Key::Character(c) if shift && !ctrl && !alt && c.eq_ignore_ascii_case("m") => Cmd::StretchMode,
+        Key::Character(c) if shift && !ctrl && !alt && c.eq_ignore_ascii_case("c") => Cmd::SelectSource,
+        Key::Named(NamedKey::Enter) if ctrl && !alt && !shift => Cmd::SelectTime,
         Key::Character(c) if shift && !ctrl && !alt && c.eq_ignore_ascii_case("i") => Cmd::InvertSelection,
         Key::Character(c) if shift && !ctrl && !alt && c.eq_ignore_ascii_case("g") => Cmd::GroupClips,
         Key::Character(c) if alt && !ctrl && (c.eq_ignore_ascii_case("g") || c.eq_ignore_ascii_case("u")) => Cmd::UngroupClips,
@@ -6134,6 +6136,26 @@ mod tests {
         assert_eq!(clips(&s.session).len(), 2);
         assert!(clips(&s.session).iter().all(|c| !c.muted));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn playlist_select_menu_shortcuts_match_the_actions() {
+        use crate::keys::{Key, NamedKey};
+
+        let mut app = app();
+        arr_mut(&mut app.state.session).clips = vec![
+            Clip::new(20, 50, 0, ClipSource::Pattern(1)),
+            Clip::new(30, 50, 1, ClipSource::Pattern(2)),
+            Clip::new(70, 50, 2, ClipSource::Pattern(1)),
+        ];
+        app.state.playlist.source = Some(ClipSource::Pattern(1));
+        app.shift = true;
+        assert!(key(&mut app, &Key::Character("C".into()), false, false));
+        assert_eq!(app.state.playlist.sel, [0, 2]);
+        app.shift = false;
+        assert!(key(&mut app, &Key::Named(NamedKey::Enter), true, false));
+        assert_eq!(app.state.playlist.range, Some((20, 120)));
+        assert!(!app.state.session.transport.playing());
     }
 
     #[test]
