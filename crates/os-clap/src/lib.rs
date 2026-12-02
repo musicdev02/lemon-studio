@@ -1294,6 +1294,7 @@ impl Plugin {
             if let Some(f) = (*self.params).flush {
                 let _audio = (self.rate != 0).then(AudioCallback::enter);
                 f(self.plugin, &ins, &outs);
+                self.param_queue.clear();
                 // A flush carries values, but never audio. A sleeping effect can need one block to apply its new DSP
                 // settings (including a latency change).
                 if self.rate != 0 && (!self.pvals.is_empty() || self.param_out[before..].iter().any(|e| matches!(e, OutEv::Value(..)))) {
@@ -1346,10 +1347,10 @@ impl Plugin {
         }
     }
 
-    /// Moves the queued host parameter changes into `pvals` (events at time 0).
+    /// Copies queued host parameter changes into `pvals` at time 0. The caller consumes them after delivery.
     fn fill_param_events(&mut self) {
         self.pvals.clear();
-        for (id, value) in self.param_queue.drain(..) {
+        for &(id, value) in &self.param_queue {
             self.pvals.push(clap_event_param_value {
                 header: clap_event_header {
                     size: std::mem::size_of::<clap_event_param_value>() as u32,
@@ -2073,6 +2074,7 @@ impl Plugin {
         let status = unsafe { (*self.plugin).process.map_or(CLAP_PROCESS_CONTINUE, |f| f(self.plugin, &p)) };
         let valid = status != CLAP_PROCESS_ERROR;
         if valid {
+            self.param_queue.clear();
             // A mono output is heard on both sides.
             if self.outs == 1 {
                 right.copy_from_slice(left);
@@ -2976,6 +2978,54 @@ mod tests {
             (0.25, 0.25, 0.5, -0.5));
         assert_eq!((left[split], right[split], aux[split], aux[frames + split]), (0.0, 0.0, 0.0, 0.0));
         assert_eq!(plugin.control_fx(0), None);
+    }
+
+    #[test]
+    fn rejected_clap_audio_does_not_lose_a_manual_edit() {
+        use os_host::Library as _;
+        let lib = match std::env::var_os("OS_CLAP_MANUAL_EDIT_RETRY_FIXTURE") {
+            Some(path) => Library::load(Path::new(&path)),
+            None => unsafe {
+                Library::from_entry((&multi_mock::ENTRY as *const clap_plugin_entry).cast(), Path::new("Process Error Test.clap"))
+            },
+        }.unwrap();
+        let id = multi_mock::ERROR_ID.to_str().unwrap();
+        let shared = lib.clone().create(id).unwrap();
+        let mut plugin = shared.lock().unwrap();
+        let rate = 48_000;
+        let gain = multi_mock::GAIN;
+        assert!(plugin.activate(rate) && plugin.set_param(gain, 0.75));
+        let render = |plugin: &mut dyn os_host::Plugin, frames| {
+            let (mut left, mut right) = (vec![0.25; frames], vec![-0.125; frames]);
+            plugin.process_fx(rate, &mut left, &mut right);
+            (left[0], right[frames - 1])
+        };
+
+        assert_eq!(render(&mut *plugin, 17), (0.25, -0.125));
+        let requested = plugin.process_requested_fx();
+        let recovered = render(&mut *plugin, 64);
+        eprintln!("CLAP manual edit after error: requests processing {requested}, recovery {recovered:?}");
+        assert_eq!(recovered, (0.375, -0.1875));
+        assert!(requested);
+
+        assert!(plugin.set_param(gain, 0.25));
+        assert_eq!(render(&mut *plugin, 17), (0.25, -0.125));
+        let state = plugin.save_state_now().expect("save applies the pending edit via CLAP params.flush");
+        let reopened = lib.create(id).unwrap();
+        let mut reopened = reopened.lock().unwrap();
+        assert!(reopened.activate(rate) && reopened.load_state(&state));
+        assert_eq!(render(&mut *reopened, 64), (0.125, -0.0625));
+
+        assert!(plugin.set_param(gain, 0.125));
+        assert_eq!(render(&mut *plugin, 17), (0.25, -0.125));
+        assert!(plugin.set_param(gain, 0.875));
+        assert_eq!(render(&mut *plugin, 17), (0.25, -0.125));
+        assert_eq!(render(&mut *plugin, 64), (0.4375, -0.21875));
+
+        assert!(plugin.set_param(gain, 0.75));
+        assert_eq!(render(&mut *plugin, 17), (0.25, -0.125));
+        assert!(plugin.load_state(&state));
+        assert_eq!(render(&mut *plugin, 64), (0.125, -0.0625));
     }
 
     #[test]
