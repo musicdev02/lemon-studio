@@ -430,7 +430,7 @@ pub fn import_cycle(op: &mut OpBlock, sample: &os_engine::sample::Sample) -> boo
         return false;
     }
     let n = frames.min(crate::wave::N);
-    let mono = |i| {
+    let mono = |i: usize| {
         let value = 0.5 * sample.left[i] + 0.5 * sample.right.get(i).copied().unwrap_or(sample.left[i]);
         if value.is_finite() { value } else { 0.0 }
     };
