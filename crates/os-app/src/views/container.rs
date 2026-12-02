@@ -258,13 +258,19 @@ fn routing(ui: &mut Ui, s: &State, win: Rect, list: &[Member]) {
 }
 
 fn note_inputs(ui: &mut Ui, s: &State, win: Rect, list: &[Member]) {
-    let selected = crate::container::note_inputs(&s.session, s.container.at.0);
+    let track = s.container.at.0;
+    let selected = crate::container::note_inputs(&s.session, track);
+    let routes = crate::container::note_routes(&s.session, track);
     let source = Rect::new(win.x + 14.0, win.y + TOP, 128.0, 24.0);
     ui.c.fill_rrect(source, 4.0, ui.t.button_hi);
     ui.c.text_center(Font::new(15), source, ui.t.text, "Channel notes");
     let line = (source.right() + 15.0, source.cy());
     for (row, member) in list.iter().filter(|m| m.instrument).enumerate() {
-        let r = Rect::new(win.x + 190.0, source.y + row as f32 * NODE_H, win.w - 206.0, source.h);
+        let cable_count = routes.iter().filter(|route| route.from == member.id).count();
+        let note_out = cable_count > 0 || crate::container::sends_notes(&s.session, track, member.id);
+        let y = source.y + row as f32 * NODE_H;
+        let w = win.w - if note_out { 303.0 } else { 206.0 };
+        let r = Rect::new(win.x + 190.0, y, w, source.h);
         let connected = selected.as_ref().is_none_or(|ids| ids.contains(&member.id));
         let hint = if connected { "Disconnect notes from" } else { "Send notes to" };
         let hover = ui.hit(r, Action::Container(CAct::ToggleNoteInput(member.id)), format!("{hint} {}", member.shown()));
@@ -275,6 +281,11 @@ fn note_inputs(ui: &mut Ui, s: &State, win: Rect, list: &[Member]) {
         ui.c.fill_rrect(r, 4.0, if hover { ui.t.button_hi } else { ui.t.button });
         ui.c.fill_circle(r.x + 9.0, r.cy(), 3.0, ink);
         ui.c.text_clip(Font::new(15), r.x + 17.0, r.y + 3.0, r.w - 24.0, ui.t.text, member.shown());
+        if note_out {
+            let caption = if cable_count > 0 { format!("Note out ({cable_count})") } else { "Note out".into() };
+            let button = Rect::new(r.right() + 8.0, y, 89.0, source.h);
+            routing_button(ui, button, CAct::NoteRouteMenu(member.id), &caption, true);
+        }
     }
     if !list.iter().any(|m| m.instrument) {
         ui.c.text(Font::new(14), win.x + 190.0, source.y + 3.0, ui.t.text_dim, "Add an instrument to send it notes.");

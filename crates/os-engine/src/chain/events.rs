@@ -37,6 +37,13 @@ pub(super) struct Events {
 }
 
 impl Events {
+    fn instrument(members: &[Member], id: u32) -> Option<&crate::SharedInstrument> {
+        members.iter().find_map(|m| match &m.node {
+            Node::Inst(inst) if m.id == id => Some(inst),
+            _ => None,
+        })
+    }
+
     pub(super) fn routes(&self) -> &[NoteRoute] {
         &self.routes
     }
@@ -83,10 +90,7 @@ impl Events {
             return;
         }
         for &route in self.routes.iter().filter(|r| r.from == from) {
-            let Some(receiver) = members.iter().find_map(|m| match &m.node {
-                Node::Inst(inst) if m.id == route.to => Some(inst),
-                _ => None,
-            }) else { continue };
+            let Some(receiver) = Self::instrument(members, route.to) else { continue };
             let mut receiver = receiver.try_lock().ok();
             for e in &self.output {
                 if e.offset as usize >= frames || e.key > 127 || e.channel > 15 || !e.velocity.is_finite() {
@@ -117,10 +121,7 @@ impl Events {
     pub(super) fn flush_releases(&mut self, members: &[Member]) {
         self.held.retain(|voice| {
             let Some(velocity) = voice.pending_release else { return true };
-            let Some(receiver) = members.iter().find_map(|m| match &m.node {
-                Node::Inst(inst) if m.id == voice.route.to => Some(inst),
-                _ => None,
-            }) else { return false };
+            let Some(receiver) = Self::instrument(members, voice.route.to) else { return false };
             let Ok(mut receiver) = receiver.try_lock() else { return true };
             receiver.scheduled_note_off(0, voice.key, Some(velocity), voice.id);
             false
@@ -141,5 +142,16 @@ impl Events {
         }
         self.flush_releases(members);
         self.output.clear();
+    }
+
+    pub(super) fn retire(&mut self, members: &[Member]) {
+        self.configure(members, &[]);
+        for voice in self.held.drain(..) {
+            if let Some(receiver) = Self::instrument(members, voice.route.to)
+                && let Ok(mut receiver) = receiver.lock()
+            {
+                receiver.scheduled_note_off(0, voice.key, voice.pending_release, voice.id);
+            }
+        }
     }
 }

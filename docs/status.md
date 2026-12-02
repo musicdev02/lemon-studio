@@ -251,9 +251,11 @@ limits. Disabled controls show their availability in the hint panel. [Project ro
   both. Members are automated, linked, typed in and undone as a slot container's are, named by the channel, listed in
   the browser's Generators after their channel, and saved in Lemon projects. Wrapping moves the instrument's clips
   and links onto its member. **Note inputs** chooses which instrument members receive new channel notes. A held note
-  can still be released after its input is disconnected in the panel.
+  can still be released after its input is disconnected in the panel. Use **Note out** on a CLAP or VST3 member
+  that produces notes to send them to other instrument members. The destination receives their channel, velocity
+  and sample timing. Disconnecting a cable releases its held notes. Both routing types are saved with the patch.
 - Save a complete Container as a preset and insert it into a fresh rack channel or empty mixer slot. Its member
-  settings, stereo routes and note inputs travel with the patch.
+  settings, stereo and note routes, and macros travel with the patch.
 
 ## ✅ Plugin hosting
 

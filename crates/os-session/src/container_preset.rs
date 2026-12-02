@@ -69,7 +69,7 @@ pub fn validate(kind: Kind, state: &[u8]) -> Result<(), &'static str> {
             return Err("Invalid Container member");
         }
     }
-    if kind == Kind::Effect && (members.iter().any(|m| m.instrument) || wiring.notes.is_some()) {
+    if kind == Kind::Effect && (members.iter().any(|m| m.instrument) || wiring.notes.is_some() || !wiring.note_routes.is_empty()) {
         return Err("An instrument Container belongs in the channel rack");
     }
     Ok(())

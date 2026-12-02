@@ -723,6 +723,8 @@ pub enum Command {
     SetContainerAudioRoutes { container: u32, routes: Option<Vec<ContainerAudioRouteIn>> },
     /// Instruments receiving this channel's notes. Null restores the default fan-out.
     SetContainerNoteInputs { container: u32, members: Option<Vec<u32>> },
+    /// Connect or disconnect notes between two members of a rack Container.
+    SetContainerNoteRoute { container: u32, from: u32, to: u32, connected: bool },
     /// Edit a macro control or one of its mapped member parameters.
     EditContainerMacros { container: u32, edit: crate::edit::container::MacroEdit },
     /// Plugin `plugin` (its identity, else its name; an instrument with `instrument`, in a channel's container only)
@@ -1683,6 +1685,7 @@ impl Command {
             Command::RemoveMember { .. } => crate::container::REMOVE,
             Command::SetContainerAudioRoutes { .. } => "Container audio routing",
             Command::SetContainerNoteInputs { .. } => "Container note inputs",
+            Command::SetContainerNoteRoute { .. } => "Container note routing",
             Command::EditContainerMacros { edit, .. } => edit.label(),
             Command::AddMember { instrument: false, .. } => crate::container::ADD,
             Command::AddMember { instrument: true, .. } => crate::container::ADD_INSTRUMENT,
@@ -1874,6 +1877,7 @@ impl Command {
             | Command::RemoveMember { container, .. }
             | Command::SetContainerAudioRoutes { container, .. }
             | Command::SetContainerNoteInputs { container, .. }
+            | Command::SetContainerNoteRoute { container, .. }
             | Command::EditContainerMacros { container, .. }
             | Command::AddMember { container, .. }
             | Command::ReplaceMember { container, .. } => match crate::edit::container::id_place(s, *container).ok_or_else(|| format!("no container {container}"))? {
@@ -3764,6 +3768,15 @@ impl Command {
                     return Err("A channel container can receive notes from its channel".into());
                 }
                 crate::edit::container::set_note_inputs(s, row, members)?;
+                s.touched.repaint = true;
+                none
+            }
+            Command::SetContainerNoteRoute { container, from, to, connected } => {
+                let (row, place) = crate::edit::container::id_place(s, container).ok_or_else(|| format!("no container {container}"))?;
+                if place != crate::container::CHANNEL {
+                    return Err("Note routing belongs to a channel Container".into());
+                }
+                crate::edit::container::set_note_route(s, row, crate::container::NoteRoute { from, to }, connected)?;
                 s.touched.repaint = true;
                 none
             }

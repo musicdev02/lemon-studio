@@ -32,15 +32,7 @@ pub fn show(s: &mut State, t: u16, slot: u8) {
 }
 
 pub(crate) fn shown_audio_routes(s: &State, t: u16, k: u8, list: &[Member]) -> Vec<AudioRoute> {
-    audio_routes(&s.session, t, k).unwrap_or_else(|| {
-        let mut from = AudioEndpoint::Input;
-        let mut routes = Vec::with_capacity(list.len() + 1);
-        for to in list.iter().map(|m| AudioEndpoint::Member(m.id)).chain([AudioEndpoint::Output]) {
-            routes.push(AudioRoute { from, to, gain: 1.0 });
-            from = to;
-        }
-        routes
-    })
+    audio_routes(&s.session, t, k).unwrap_or_else(|| chain::serial_audio_routes(list.iter().map(|m| m.id)))
 }
 
 fn audio_route_name(endpoint: AudioEndpoint, list: &[Member]) -> &str {
@@ -72,6 +64,11 @@ pub(crate) fn edit_audio_route(
         (None, None) => return None,
     }
     replace_audio_routes(s, container, Some(routes))
+}
+
+pub(crate) fn edit_note_route(s: &mut State, container: u32, from: u32, to: u32, connected: bool) -> Option<String> {
+    use crate::control::command::Command;
+    member_edit(s, "Container note routing", None, false, Command::SetContainerNoteRoute { container, from, to, connected })
 }
 
 /// What a member's level knob shows: the level the chain plays while the window shows its container, else the list's.
@@ -521,6 +518,8 @@ impl App {
                 }
                 return;
             }
+            CAct::NoteRouteMenu(from) if k == CHANNEL => return self.container_note_menu(from),
+            CAct::NoteRouteMenu(_) => return,
             CAct::ToggleNoteInput(_) | CAct::RestoreNoteInputs if k == CHANNEL => {
                 let members = match a {
                     CAct::ToggleNoteInput(member) => {
@@ -573,6 +572,7 @@ impl App {
         match *a {
             Action::Container(CAct::Open(i) | CAct::Menu(i)) => self.container_act(CAct::Menu(i)),
             Action::Container(CAct::AudioDestination(to)) => self.container_audio_menu(to),
+            Action::Container(CAct::NoteRouteMenu(from)) => self.container_note_menu(from),
             Action::Container(CAct::MacroMenu(id)) | Action::Knob(KnobId::Macro(_, _, id)) => self.container_act(CAct::MacroMenu(id)),
             Action::Knob(id @ KnobId::Member(..)) => self.state.playlist.popup = knob_menu(&self.state, id, x, y),
             _ => return false,
@@ -600,6 +600,32 @@ impl App {
         }
         if items.is_empty() {
             items.push(PItem::head("No incoming audio cables"));
+        }
+        let (x, y) = self.mouse;
+        self.state.playlist.popup = Some(Popup { x, y, items, sub: None, scroll: [0; 2] });
+        self.invalidate();
+    }
+
+    fn container_note_menu(&mut self, from: u32) {
+        use crate::{mixer::MCmd, playlist::Mark};
+        let (row, slot) = self.state.container.at;
+        if slot != CHANNEL {
+            return;
+        }
+        let Some(container) = container_id(&mut self.state, row, slot) else { return };
+        let ses = &self.state.session;
+        let Some(list) = members(ses, row, slot) else { return };
+        let routes = note_routes(ses, row);
+        let available = sends_notes(ses, row, from);
+        let mut items = vec![PItem::head("Send notes to")];
+        for member in list.iter().filter(|m| m.instrument && m.id != from) {
+            let connected = routes.contains(&NoteRoute { from, to: member.id });
+            let item = PItem::new(member.shown().to_owned(),
+                Cmd::Mixer(MCmd::ContainerNoteRoute(container, from, member.id, !connected))).mark(Mark::Check(connected));
+            items.push(if available || connected { item } else { item.off() });
+        }
+        if items.len() == 1 {
+            items.push(PItem::head("Add an instrument to receive the notes"));
         }
         let (x, y) = self.mouse;
         self.state.playlist.popup = Some(Popup { x, y, items, sub: None, scroll: [0; 2] });
@@ -1294,6 +1320,123 @@ mod tests {
         assert_eq!(note_inputs(&back.state.session, 0), Some(vec![2]));
         assert_eq!(audio_routes(&back.state.session, 0, CHANNEL), Some(routed.to_vec()));
         assert!(peak(&back) > 0.01);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[cfg(feature = "stock-trio")]
+    #[test]
+    #[ignore = "requires the installed NIH MIDI Inverter in each enabled format"]
+    fn route_generated_notes_to_a_synth_and_restore_the_playing_patch() {
+        use crate::{app::Action, playlist::Mark};
+        use os_engine::{Instrument, NoteLevels};
+        use os_host::Format;
+        use os_session::plugin_db::{Cache, FileScan, Status};
+
+        let files = std::path::PathBuf::from(std::env::var_os("OS_MIDI_INVERTER_FIXTURES").expect("set OS_MIDI_INVERTER_FIXTURES"));
+        let d = std::env::temp_dir().join(format!("lemon-routed-notes-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        for format in [Format::Clap, #[cfg(feature = "vst3")] Format::Vst3] {
+            let fixture = files.join(format!("MIDI Inverter.{}", format.as_str()));
+            let scan = os_session::plugin_scan::scan_here(&fixture, format);
+            assert_eq!(scan.status, Status::Ok, "{}", scan.error);
+            let uid = format!("{}:{}", format.as_str(), scan.plugins[0].id);
+            let cache = Cache { version: 1, files: vec![FileScan {
+                path: fixture.to_string_lossy().into_owned(), format: format.as_str().into(), size: 0, modified: 0,
+                status: scan.status, error: scan.error, plugins: scan.plugins,
+            }] };
+
+            let mut a = trio_channel();
+            a.state.session.plugins.merge(&cache);
+            a.wrap_channel(0);
+            ticks(&mut a);
+            a.state.selected_mixer = 0;
+            let source = a.state.session.plugins.index_of_uid(&uid).expect("available note processor");
+            a.add_member(CHANNEL, source, true);
+            ticks(&mut a);
+            assert!(sends_notes(&a.state.session, 0, 2));
+            assert!(audio_routes(&a.state.session, 0, CHANNEL).is_none());
+
+            let mut canvas = os_ui::Canvas::new(1280, 720, 1.0).unwrap();
+            let click = |app: &mut App, canvas: &mut os_ui::Canvas, action| {
+                app.paint(canvas, None);
+                let hit = app.hits.iter().rev().find(|h| h.action == Action::Container(action)).unwrap().rect;
+                app.mouse_move(hit.cx(), hit.cy());
+                app.mouse_down();
+                app.mouse_up();
+                ticks(app);
+            };
+            show(&mut a.state, 0, CHANNEL);
+            click(&mut a, &mut canvas, CAct::Panel(Panel::Notes));
+            click(&mut a, &mut canvas, CAct::ToggleNoteInput(1));
+            assert_eq!(note_inputs(&a.state.session, 0), Some(vec![2]));
+            let peak = |app: &App, row: usize| {
+                let mut chain = app.state.session.plugins.containers[&row].fx.lock().unwrap();
+                chain.reset();
+                chain.scheduled_note_start(11, 60, 0.25, 0.0, NoteLevels::default(), 7);
+                let (mut l, mut r) = ([0.0; 512], [0.0; 512]);
+                chain.process(48_000, &mut l, &mut r);
+                assert!(l[..11].iter().chain(&r[..11]).all(|&v| v == 0.0));
+                let mut peak = l.iter().chain(&r).fold(0.0f32, |p, v| p.max(v.abs()));
+                for _ in 0..3 {
+                    chain.process(48_000, &mut l, &mut r);
+                    peak = l.iter().chain(&r).fold(peak, |p, v| p.max(v.abs()));
+                }
+                chain.reset();
+                peak
+            };
+            assert_eq!(peak(&a, 0), 0.0);
+            a.state.session.history.reset();
+            let toggle = |app: &mut App, canvas: &mut os_ui::Canvas, was_connected| {
+                click(app, canvas, CAct::NoteRouteMenu(2));
+                let popup = app.state.playlist.popup.take().expect("the note output menu");
+                let item = popup.items.iter().find(|it| it.label == crate::osc3::LEMON_TRIO).unwrap();
+                assert!(item.enabled);
+                assert_eq!(item.mark, Mark::Check(was_connected));
+                assert!(crate::playlist::run(app, item.cmd.clone()).is_none());
+                ticks(app);
+            };
+            let cables = [NoteRoute { from: 2, to: 1 }];
+            toggle(&mut a, &mut canvas, false);
+            assert_eq!(a.state.session.history.len(), 1);
+            assert_eq!(note_routes(&a.state.session, 0), cables);
+            assert_eq!(audio_routes(&a.state.session, 0, CHANNEL), Some(chain::serial_audio_routes([1])));
+            assert!(peak(&a, 0) > 0.01, "{format:?} now drives audible Trio voices");
+
+            toggle(&mut a, &mut canvas, true);
+            assert_eq!(a.state.session.history.len(), 2);
+            assert_eq!(peak(&a, 0), 0.0);
+            assert_eq!(crate::history_ui::undo(&mut a.state).as_deref(), Some("Container note routing"));
+            ticks(&mut a);
+            assert!(peak(&a, 0) > 0.01);
+            let owner = container_id(&mut a.state, 0, CHANNEL).unwrap();
+            assert!(apply_macro(&mut a.state, owner, MacroEdit::Add { name: "Tone blend".into() }).is_none());
+            assert!(apply_macro(&mut a.state, owner, MacroEdit::Connect { id: 0, member: 1, item: target::MEMBER_DRY, low: 0.25, high: 1.0 }).is_none());
+            ticks(&mut a);
+            let control = macros(&a.state.session, 0, CHANNEL);
+            assert_eq!(control[0].links.len(), 1);
+            let preset = d.join(format!("Routed {}.{}", format.as_str(), os_session::presets::EXT));
+            assert!(crate::container_presets::save(&a.state, owner, preset.clone()).starts_with("Saved preset"));
+            let path = d.join(format!("Routed {}.lemon", format.as_str()));
+            a.save_to(path.clone());
+
+            let mut back = App::new(None);
+            back.state.session.plugins.available = crate::plugins::builtin();
+            back.state.session.plugins.merge(&cache);
+            back.state.session.plugins.set_rate(48_000);
+            back.open(path.clone());
+            ticks(&mut back);
+            assert_eq!(back.state.session.path.as_deref(), Some(path.as_path()));
+            assert_eq!(note_routes(&back.state.session, 0), cables);
+            assert_eq!(macros(&back.state.session, 0, CHANNEL), control);
+            assert!(peak(&back, 0) > 0.01, "{format:?} after reopening");
+            assert!(crate::container_presets::insert(&mut back, os_session::container_preset::Target::Rack, &preset).starts_with("Preset:"));
+            ticks(&mut back);
+            let row = back.state.selected_channel;
+            assert_ne!(row, 0);
+            assert_eq!(note_routes(&back.state.session, row as u16), cables);
+            assert_eq!(macros(&back.state.session, row as u16, CHANNEL), control);
+            assert!(peak(&back, row) > 0.01, "{format:?} from inserted preset");
+        }
         std::fs::remove_dir_all(d).unwrap();
     }
 

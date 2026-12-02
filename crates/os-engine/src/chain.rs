@@ -245,6 +245,9 @@ impl Chain {
                 m.measure_delay();
             }
             g.measure(&self.members);
+            if let Some(old) = self.graph.as_mut() {
+                g.adopt_buffers(old);
+            }
         }
         self.events.configure(&self.members, notes);
         self.graph = graph;
@@ -255,6 +258,11 @@ impl Chain {
     /// default of triggering every instrument. Note releases still reach previously triggered voices.
     pub fn set_note_inputs(&mut self, members: Option<&[u32]>) {
         self.note_inputs = members.map(<[u32]>::to_vec);
+    }
+
+    /// Retire a patch before its member instances are moved into a replacement patch.
+    pub fn retire_note_routes(&mut self) {
+        self.events.retire(&self.members);
     }
 
     /// Change the macro layout, keeping unchanged controls at their playing values.
@@ -486,11 +494,17 @@ fn make_graph(ids: &[u32], audio: Option<&[AudioRoute]>, notes: &[NoteRoute]) ->
     if notes.is_empty() {
         return Ok(None);
     }
-    let ends = ids.iter().copied().map(AudioEndpoint::Member);
-    let serial: Vec<_> = [AudioEndpoint::Input].into_iter().chain(ends.clone())
-        .zip(ends.chain([AudioEndpoint::Output]))
-        .map(|(from, to)| AudioRoute { from, to, gain: 1.0 }).collect();
+    let serial = serial_audio_routes(ids.iter().copied());
     graph::Graph::new(ids, &serial, notes).map(Some)
+}
+
+pub fn serial_audio_routes(ids: impl IntoIterator<Item = u32>) -> Vec<AudioRoute> {
+    let mut from = AudioEndpoint::Input;
+    ids.into_iter().map(AudioEndpoint::Member).chain([AudioEndpoint::Output]).map(|to| {
+        let route = AudioRoute { from, to, gain: 1.0 };
+        from = to;
+        route
+    }).collect()
 }
 
 impl HostedEffect for Chain {

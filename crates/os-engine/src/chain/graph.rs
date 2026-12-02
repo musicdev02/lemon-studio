@@ -59,6 +59,7 @@ impl Route {
 }
 
 pub(super) struct Graph {
+    ids: Vec<u32>,
     incoming: Vec<Vec<Route>>,
     order: Vec<usize>,
     signals: Vec<[Vec<f32>; 2]>,
@@ -130,6 +131,7 @@ impl Graph {
             return Err("These container connections would create feedback");
         }
         Ok(Self {
+            ids: ids.to_vec(),
             incoming,
             order,
             signals: vec![[Vec::new(), Vec::new()]; count],
@@ -151,6 +153,22 @@ impl Graph {
 
     pub(super) fn delay(&self) -> u32 {
         self.leaving[self.output]
+    }
+
+    pub(super) fn adopt_buffers(&mut self, old: &mut Graph) {
+        // Nodes still refer to the same members. Keep the delay history of cables that stayed connected.
+        if self.ids != old.ids {
+            return;
+        }
+        std::mem::swap(&mut self.signals, &mut old.signals);
+        for (incoming, old) in self.incoming.iter_mut().zip(&mut old.incoming) {
+            for route in incoming {
+                if let Some(prior) = old.iter_mut().find(|r| r.source == route.source) {
+                    route.pad = std::mem::take(&mut prior.pad);
+                    route.cursor = prior.cursor;
+                }
+            }
+        }
     }
 
     pub(super) fn reset(&mut self) {
