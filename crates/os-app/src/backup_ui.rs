@@ -67,13 +67,14 @@ impl App {
 
     /// Offers a readable autosave from an interrupted run when no project was supplied at launch.
     pub fn offer_crash_recovery(&mut self) -> bool {
-        let Some(snapshot) = recovery::pending().into_iter().find(|s| crate::project_io::read(s.backup()).is_ok()) else {
+        let Some(snapshot) = recovery::pending().into_iter().find_map(recovery::Snapshot::readable) else {
             return false;
         };
         let name = snapshot.project().and_then(Path::file_name)
             .map_or_else(|| "an untitled project".into(), |n| n.to_string_lossy());
         let filename = snapshot.backup().file_name().unwrap_or(snapshot.backup().as_os_str()).to_string_lossy();
-        let text = spans(&["Recover the autosave of ", &name, " from the interrupted session?\n\n", &filename]);
+        let warning = if snapshot.is_fallback() { "The latest autosave could not be opened.\n\n" } else { "" };
+        let text = spans(&[warning, "Recover the autosave of ", &name, " from the interrupted session?\n\n", &filename]);
         self.show_msg(Msg::new(Kind::Question, "Recover autosave", text, &[Answer::Yes, Answer::No], Then::CrashRecovery(snapshot))
             .labelled(&["Recover autosave", "Dismiss"]));
         true
@@ -198,6 +199,65 @@ mod tests {
         assert!(!restarted.unsaved());
         assert!(recovery::pending().is_empty(), "saving completes recovery");
         assert!(backup.is_file());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn startup_recovers_previous_autosave_audio_when_its_latest_snapshot_is_corrupt() {
+        let root = scratch("startup-fallback");
+        let media = root.join("Audio");
+        std::fs::create_dir_all(&media).unwrap();
+        let original = root.join("Song.lemon");
+        let mut running = App::new(None);
+        assert!(running.save_to_result(original.clone()));
+        let original_bytes = std::fs::read(&original).unwrap();
+        let first_row = running.state.session.project.channels.len();
+        let add_take = |app: &mut App, name: &str, audio: f32| {
+            let path = media.join(name);
+            os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&path).unwrap(), 44100, &[audio; 512]).unwrap();
+            crate::control::command::Command::AddAudioClip {
+                path: path.to_str().unwrap().into(), track: 1, position: 0, mixer: None,
+            }.apply(&mut app.state.session).unwrap();
+        };
+        add_take(&mut running, "Older.wav", 0.25);
+        let first = running.write_backup(at(11, 5, 11, 0)).unwrap().unwrap();
+        let first_bytes = std::fs::read(&first).unwrap();
+        let data = root.join("New data folder");
+        std::fs::create_dir(&data).unwrap();
+        running.set_data_folder(&data);
+        add_take(&mut running, "Newer.wav", -0.25);
+        let latest = running.write_backup(at(11, 5, 11, 1)).unwrap().unwrap();
+        assert_ne!(first.parent(), latest.parent());
+        std::fs::write(&latest, b"broken autosave").unwrap();
+        recovery::simulate_interruption(&mut running.state.session);
+        drop(running);
+
+        let mut restarted = App::new(None);
+        assert!(restarted.offer_crash_recovery(), "the readable older snapshot is still available");
+        assert!(restarted.state.dialogs.last().is_some_and(|d| matches!(&d.body, crate::dialog::Body::Msg(m)
+            if m.plain().contains("The latest autosave could not be opened"))));
+        restarted.dialog_click(crate::dialog::DHit::Button(0));
+        assert_eq!(restarted.state.session.path.as_deref(), Some(original.as_path()));
+        assert_eq!(restarted.state.session.project.channels.len(), first_row + 1);
+        let stored = restarted.state.session.project.channels[first_row].sample_path.as_deref().unwrap();
+        let resolved = crate::plugins::resolve_sample(&restarted.state.session.settings, stored);
+        assert_eq!(os_engine::sample::load_shared(Path::new(&resolved)).unwrap().left[0], 0.25);
+        assert_eq!(std::fs::read(&original).unwrap(), original_bytes);
+        assert_eq!(std::fs::read(&first).unwrap(), first_bytes);
+        assert!(restarted.unsaved());
+        assert!(recovery::pending().is_empty(), "startup claimed the original journal");
+        let mut other = App::new(None);
+        other.state.set_tempo(125.0);
+        let unrelated = other.write_backup(at(11, 5, 11, 2)).unwrap().unwrap();
+        recovery::simulate_interruption(&mut other.state.session);
+        drop(other);
+        let pending = recovery::pending();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].backup(), unrelated);
+        assert!(restarted.save_to_result(original));
+        assert_eq!(recovery::pending(), pending, "Save dismissed only the claimed journal");
+        assert_eq!(std::fs::read(&latest).unwrap(), b"broken autosave");
+        os_engine::sample::set_thread_search_folders(Vec::new());
         std::fs::remove_dir_all(root).unwrap();
     }
 
