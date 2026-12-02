@@ -259,9 +259,9 @@ pub(super) struct Voices {
 }
 
 impl Voices {
-    /// Instrument keys of the voices whose notes have not ended (they get a note off when the engine goes away).
-    pub fn held_keys(&self) -> impl Iterator<Item = u8> + '_ {
-        self.pool.iter().filter(|v| v.state == State::Held).map(|v| v.sent)
+    /// Instrument keys and scheduled IDs of voices whose notes have not ended.
+    pub fn held_notes(&self) -> impl Iterator<Item = (u8, Option<u32>)> + '_ {
+        self.pool.iter().filter(|v| v.state == State::Held).map(|v| (v.sent, v.scheduled))
     }
 
     /// The keys whose note offs end every note that has not ended: the held voices' keys and a mono channel's
@@ -563,6 +563,9 @@ fn note_start(v: &mut Voices, r: &Rules, e: &Event, out: &mut Vec<(usize, u32, N
     }
     if v.pool.len() >= POOL_CAP {
         let gone = v.pool.remove(0);
+        if gone.scheduled.is_some() && gone.state == State::Held {
+            out.push((e.ch, e.off, gone.off(None)));
+        }
         v.voice_gone(gone);
     }
     // A voice belongs to "cut by"; on a channel whose voices are not one-shot, "cut itself" leaves a note with a

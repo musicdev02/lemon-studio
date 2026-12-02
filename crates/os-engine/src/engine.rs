@@ -4340,12 +4340,20 @@ impl Engine {
                 inst.voice_choke(0, sent(o.channel, o.key), v);
             }
         }
-        let mut notes: Vec<(usize, u8)> = self.inst_offs.iter().filter(|o| o.voice.is_none()).map(|o| (o.channel, o.key)).collect();
+        let mut notes: Vec<(usize, u8)> = self.inst_offs.iter().filter(|o| o.voice.is_none() && o.scheduled.is_none()).map(|o| (o.channel, o.key)).collect();
         notes.extend(self.sounding.iter().filter(|s| s.2 == u64::MAX).map(|&(c, key, _)| (c, key.min(127) as u8)));
         // Voices whose notes have not ended (a mono voice sounds under its first key).
         let mut voices: Vec<(usize, u8)> = Vec::new();
         for (c, v) in self.note_voices.iter().enumerate() {
-            voices.extend(v.held_keys().map(|key| (c, key)));
+            for (key, scheduled) in v.held_notes() {
+                if let Some(id) = scheduled {
+                    if let Some(Ok(mut inst)) = self.channels.get(c).and_then(|ch| ch.instrument.0.as_ref()).map(|i| i.lock()) {
+                        inst.scheduled_note_off(0, sent(c, key), None, id);
+                    }
+                } else {
+                    voices.push((c, key));
+                }
+            }
         }
         // A note is held in both lists: one note off each. A key held twice (a clip's note still sounding as the next
         // clip starts the same key) gets two, or its second voice rings on.
@@ -6808,10 +6816,11 @@ mod tests {
                 right.fill(0.0);
             }
         }
-        let p = project(vec![
+        let mut p = project(vec![
             Note { release: 25, ..long_note(0, 24, 0) },
             Note { release: 102, key: 72, ..Note::step(0, 96) },
         ], vec![]);
+        p.channels[0].kind = ChannelKind::Plugin;
         let inst = std::sync::Arc::new(std::sync::Mutex::new(Released::default()));
         let mut lib = SampleLibrary::new(None);
         let mut e = Engine::with_instruments(&p, &mut lib, 44100, PlayMode::Pattern(1), &[(0, inst.clone())]);
