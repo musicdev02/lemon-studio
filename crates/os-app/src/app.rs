@@ -9520,6 +9520,7 @@ impl App {
     }
 
     fn rack_graph_press(&mut self, right: bool) {
+        crate::piano_dlg::cancel_note_tool(&mut self.state);
         self.drag = Some(Drag::RackGraph(crate::rack::GraphStroke::start(&mut self.state, right, self.ctrl, self.alt)));
         self.rack_graph_at(self.mouse);
     }
