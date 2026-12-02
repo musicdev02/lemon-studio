@@ -1,11 +1,12 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
 //! Automation of CLAP parameters: values from the engine (`Instrument::param` / `HostedEffect::param_fx`, by parameter
 //! index and normalized value) become `CLAP_EVENT_PARAM_VALUE` events at their frame offsets inside `process`, merged in
-//! time order with the host's own edits and the notes. When nothing processes the instance the newest values are
-//! flushed on `idle`. Also the plugin's rescan requests (its parameter list changed).
+//! time order with the host's own edits and the notes. While stopped, immediate values can flush on `idle`.
+//! Also the plugin's rescan requests (its parameter list changed).
 //!
 // spec: plugins/plugin-parameters.md §1 (list and rescan), §2 (automation delivery); CLAP ext/params.h, events.h
 
@@ -19,6 +20,15 @@ use crate::Plugin;
 
 /// Most automation values waiting for a process call (the audio thread never grows the queue).
 pub(crate) const MAX_AUTO: usize = 2048;
+
+#[derive(Clone, Copy)]
+pub(crate) struct AutomationPoint {
+    offset: u32,
+    pub(crate) id: u32,
+    value: f64,
+    /// A point scheduled ahead needs an audio block even after its remaining offset reaches zero.
+    waits_for_audio: bool,
+}
 
 /// A parameter in list order: (id, min, max, stepped). A parameter whose info could not be read keeps its place
 /// with id `u32::MAX`, so positions stay the automation indexes.
@@ -92,8 +102,7 @@ impl Plugin {
         if stepped {
             plain = plain.round();
         }
-        self.auto.push((offset, id, plain));
-        // A sleeping instance takes it in the UI thread's flush.
+        self.auto.push(AutomationPoint { offset, id, value: plain, waits_for_audio: offset != 0 });
         self.host_data.attention.raise();
     }
 
@@ -103,43 +112,48 @@ impl Plugin {
         // Stable insertion sort by time: a newer value for the same frame stays after the older one.
         for i in 1..self.auto.len() {
             let mut j = i;
-            while j > 0 && self.auto[j - 1].0 > self.auto[j].0 {
+            while j > 0 && self.auto[j - 1].offset > self.auto[j].offset {
                 self.auto.swap(j - 1, j);
                 j -= 1;
             }
         }
         let mut keep = 0;
         for i in 0..self.auto.len() {
-            let (t, id, v) = self.auto[i];
-            if t < n {
+            let point = self.auto[i];
+            if point.offset < n {
                 if self.pvals.len() < self.pvals.capacity() {
-                    self.pvals.push(value_event(t, id, v));
+                    self.pvals.push(value_event(point.offset, point.id, point.value));
                 }
             } else {
-                self.auto[keep] = (t - n, id, v);
+                self.auto[keep] = AutomationPoint { offset: point.offset - n, ..point };
                 keep += 1;
             }
         }
         self.auto.truncate(keep);
     }
 
-    /// Main thread, every `idle`: re-reads the parameter list after a rescan request, and hands automation values
-    /// that no process call took (the instance is bypassed or not playing) to the next flush, newest per parameter.
+    /// Main thread, every `idle`: re-reads parameter ranges after a rescan request and hands immediate values to
+    /// the next flush when no audio ran, newest per parameter.
     pub(crate) fn idle_params(&mut self) {
         let rescan = self.host_data.rescan.swap(0, std::sync::atomic::Ordering::AcqRel);
         if rescan & (CLAP_PARAM_RESCAN_INFO | CLAP_PARAM_RESCAN_ALL) != 0 {
             self.ranges = unsafe { read_ranges(self.params, self.plugin) };
             self.range_of = by_id(&self.ranges);
         }
-        if !self.processed && !self.auto.is_empty() {
-            for (_, id, v) in self.auto.drain(..) {
-                self.param_queue.retain(|q| q.0 != id);
-                self.param_queue.push((id, v));
-            }
+        if !self.processed {
+            let waiting = &mut self.param_queue;
+            self.auto.retain(|point| {
+                if point.waits_for_audio {
+                    return true;
+                }
+                waiting.retain(|q| q.0 != point.id);
+                waiting.push((point.id, point.value));
+                false
+            });
         }
         self.processed = false;
         // Edits still waiting: look again on the next tick.
-        if !self.auto.is_empty() || !self.param_queue.is_empty() {
+        if self.auto.iter().any(|point| !point.waits_for_audio) || !self.param_queue.is_empty() {
             self.host_data.attention.raise();
         }
     }
