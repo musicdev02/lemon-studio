@@ -3126,8 +3126,8 @@ impl App {
                         self.sample_from_plugin(path, to);
                         continue;
                     }
-                    Request::Notes(row, notes) => {
-                        self.notes_from_plugin(row, &notes);
+                    Request::Notes(row, batch) => {
+                        self.notes_from_plugin_batch(row, batch);
                         continue;
                     }
                     Request::Edited(row) => {

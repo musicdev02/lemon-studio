@@ -158,24 +158,39 @@ pub struct NoteOut {
     pub pan: i8,
 }
 
-static NOTES: std::sync::Mutex<(isize, Vec<(isize, Vec<NoteOut>)>)> = std::sync::Mutex::new((0, Vec::new()));
+/// Notes from a plugin, optionally part of the same editor change as an automatic dump.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NoteBatch {
+    pub notes: Vec<NoteOut>,
+    pub editor_edit: bool,
+}
+
+static NOTES: std::sync::Mutex<(isize, Vec<(isize, NoteBatch)>)> = std::sync::Mutex::new((0, Vec::new()));
 
 /// Plugin: notes for the host to take with the next [`Cmd::Notes`]; the token to send as its `lparam`.
 pub fn post_notes(notes: Vec<NoteOut>) -> isize {
+    post_note_batch(NoteBatch { notes, editor_edit: false })
+}
+
+/// Post notes with their editor-transaction flag, using the same Notes command.
+pub fn post_note_batch(batch: NoteBatch) -> isize {
     let Ok(mut o) = NOTES.lock() else { return 0 };
     o.0 = o.0 % 0x7fff_ffff + 1;
     let token = o.0;
-    o.1.push((token, notes));
+    o.1.push((token, batch));
     token
 }
 
 /// Host (or the plugin whose message went unanswered): the notes posted under `token` (empty when there are none).
 pub fn take_notes(token: isize) -> Vec<NoteOut> {
-    let Ok(mut o) = NOTES.lock() else { return Vec::new() };
-    match o.1.iter().position(|(t, _)| *t == token) {
-        Some(i) => o.1.remove(i).1,
-        None => Vec::new(),
-    }
+    take_note_batch(token).map_or_else(Vec::new, |batch| batch.notes)
+}
+
+/// Take the notes and their editor-transaction flag, only once per token.
+pub fn take_note_batch(token: isize) -> Option<NoteBatch> {
+    let mut outbox = NOTES.lock().ok()?;
+    let index = outbox.1.iter().position(|(t, _)| *t == token)?;
+    Some(outbox.1.remove(index).1)
 }
 
 /// The icon of a page tab. The ids are the protocol; the host maps them to its icon set.

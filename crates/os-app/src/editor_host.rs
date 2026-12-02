@@ -215,10 +215,9 @@ pub enum Request {
     /// playlist.
     #[cfg_attr(not(plugin_windows), allow(dead_code))]
     Audio(String, os_hostlink::AudioTo),
-    /// Notes a Lemon plugin sent for its channel's current pattern (host link `Notes`, Lemon Slicer's dump): row,
-    /// notes.
+    /// Notes for its channel's current pattern (host link `Notes`), with any accompanying editor change.
     #[cfg_attr(not(plugin_windows), allow(dead_code))]
-    Notes(usize, Vec<os_hostlink::NoteOut>),
+    Notes(usize, os_hostlink::NoteBatch),
     /// The user changed a Lemon plugin's saved state in its own window (host link `Edited`): row.
     #[cfg_attr(not(plugin_windows), allow(dead_code))]
     Edited(usize),
@@ -246,6 +245,21 @@ pub enum Request {
     PluginMenu(usize, os_host::Menu, (i32, i32)),
     /// The instance stopped after a crash (its window is closed): what to tell the user.
     Stopped(usize, String),
+}
+
+#[cfg(plugin_windows)]
+fn queue_notes(out: &mut Vec<Request>, row: usize, batch: os_hostlink::NoteBatch) {
+    // The editor already holds its latest state. Keep the matching score when several
+    // wheel changes reach the app together. An explicit dump is a separate request.
+    if batch.editor_edit
+        && let Some(Request::Notes(last_row, last)) = out.last_mut()
+        && *last_row == row
+        && last.editor_edit
+    {
+        *last = batch;
+    } else {
+        out.push(Request::Notes(row, batch));
+    }
 }
 
 /// Of the open windows (`hosted` key, when it opened), the one to close before another opens, so that no more than
@@ -813,8 +827,11 @@ impl EditorHost {
                 (Some(row), crate::plugin_window::LinkMsg::Note(k, v, on)) => out.push(Request::Note(row, k, v, on)),
                 (Some(row), crate::plugin_window::LinkMsg::Automate(i)) => out.push(Request::Automate(row, i)),
                 (_, crate::plugin_window::LinkMsg::Audio(_)) => out.extend(os_hostlink::take_audio().into_iter().map(|(p, ch)| Request::Audio(p, ch))),
-                (Some(row), crate::plugin_window::LinkMsg::Notes(token)) => out.push(Request::Notes(row, os_hostlink::take_notes(token))),
-                (None, crate::plugin_window::LinkMsg::Notes(token)) => drop(os_hostlink::take_notes(token)),
+                (row, crate::plugin_window::LinkMsg::Notes(token)) => {
+                    if let (Some(row), Some(batch)) = (row, os_hostlink::take_note_batch(token)) {
+                        queue_notes(&mut out, row, batch);
+                    }
+                }
                 (Some(row), crate::plugin_window::LinkMsg::Edited) => out.push(Request::Edited(row)),
                 _ => {}
             }
@@ -937,6 +954,24 @@ impl EditorHost {
         self.frames.paint_dirty();
         out
     }
+}
+
+#[cfg(all(test, plugin_windows))]
+#[test]
+fn auto_dump_requests_keep_the_score_for_the_latest_editor_state() {
+    let batch = |end, editor_edit| os_hostlink::NoteBatch { notes: vec![os_hostlink::NoteOut { end, ..Default::default() }], editor_edit };
+    let mut requests = Vec::new();
+    queue_notes(&mut requests, 2, batch(4.0, true));
+    queue_notes(&mut requests, 2, batch(6.0, true));
+    queue_notes(&mut requests, 2, batch(7.0, false));
+    queue_notes(&mut requests, 2, batch(8.0, true));
+    queue_notes(&mut requests, 3, batch(9.0, true));
+    assert_eq!(requests, [
+        Request::Notes(2, batch(6.0, true)),
+        Request::Notes(2, batch(7.0, false)),
+        Request::Notes(2, batch(8.0, true)),
+        Request::Notes(3, batch(9.0, true)),
+    ]);
 }
 
 /// Frames that record what the editor host asks of them, for tests without a display (control-plane step 10).
