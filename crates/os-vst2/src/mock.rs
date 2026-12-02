@@ -139,6 +139,12 @@ pub unsafe extern "C" fn multi_gain_main(host: HostCallback) -> *mut Effect {
     plugin
 }
 
+pub unsafe extern "C" fn keyed_gain_main(host: HostCallback) -> *mut Effect {
+    let plugin = create(host, GAIN_ID);
+    unsafe { (*plugin).num_inputs = 5 };
+    plugin
+}
+
 /// The synth's file.
 pub unsafe extern "C" fn synth_main(host: HostCallback) -> *mut Effect {
     create(host, SYNTH_ID)
@@ -289,6 +295,11 @@ unsafe extern "C" fn process(e: *mut Effect, inputs: *const *const f32, outputs:
             let channel = (c % 2).min(m.effect.num_inputs as usize - 1);
             let input = unsafe { std::slice::from_raw_parts(*inputs.add(channel), n) };
             o.iter_mut().zip(input).for_each(|(o, i)| *o = i * gain);
+            if m.effect.num_inputs == 5 {
+                let stereo_key = unsafe { std::slice::from_raw_parts(*inputs.add(c + 2), n) };
+                let mono_key = unsafe { std::slice::from_raw_parts(*inputs.add(4), n) };
+                o.iter_mut().zip(stereo_key.iter().zip(mono_key)).for_each(|(o, (stereo, mono))| *o += stereo + 2.0 * mono);
+            }
         }
         return;
     }

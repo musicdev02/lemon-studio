@@ -478,6 +478,46 @@ fn a_native_vst2_effect_sends_audio_to_its_extra_outputs() {
 }
 
 #[test]
+fn a_native_vst2_effect_hears_stereo_and_mono_key_inputs() {
+    let module = if let Some(path) = std::env::var_os("OS_VST2_EFFECT_INPUT_FIXTURE") {
+        Module::load(Path::new(&path)).unwrap()
+    } else {
+        module(mock::keyed_gain_main, "Mock Keyed Gain.dll")
+    };
+    let shared = module.clone().create(&id_text(GAIN_ID)).unwrap();
+    let mut effect = shared.lock().unwrap();
+    assert!(effect.activate(48_000));
+
+    let split = MAX_FRAMES as usize;
+    let automation = split + MIN_SPLIT as usize;
+    let frames = automation + 17;
+    let (mut left, mut right) = (vec![0.125; frames], vec![-0.25; frames]);
+    let (mut stereo_l, mut stereo_r) = (vec![0.25; frames], vec![-0.125; frames]);
+    stereo_l[split..].fill(-0.25);
+    stereo_r[split..].fill(0.125);
+    let (mut mono_l, mut mono_r) = (vec![0.125; frames], vec![0.375; frames]);
+    mono_l[split..].fill(0.0);
+    mono_r[split..].fill(0.25);
+    let inputs = [Some((&stereo_l[..], &stereo_r[..])), Some((&mono_l[..], &mono_r[..]))];
+    effect.param_fx(automation as u32, 0, 0.25);
+    assert!(effect.process_fx_buses(48_000, &mut left, &mut right, &inputs, &mut []));
+    let audible = [(left[0], right[0]), (left[split], right[split]), (left[automation], right[automation])];
+    eprintln!("VST2 main and keyed input at first sample, chunk split, and automation {audible:?}");
+    assert_eq!(audible, [(0.875, 0.125), (0.125, 0.125), (0.0625, 0.25)]);
+    assert_eq!(effect.extra_input_names(), [Some("Inputs 3–4".into()), Some("Input 5".into())]);
+
+    left.fill(0.125);
+    right.fill(-0.25);
+    effect.process_fx_keyed(48_000, &mut left[..64], &mut right[..64], (&stereo_l[..64], &stereo_r[..64]));
+    assert!(left[..64].iter().all(|&s| s == 0.3125) && right[..64].iter().all(|&s| s == -0.25));
+
+    left.fill(0.125);
+    right.fill(-0.25);
+    effect.process_fx(48_000, &mut left, &mut right);
+    assert!(left.iter().all(|&s| s == 0.0625) && right.iter().all(|&s| s == -0.125));
+}
+
+#[test]
 fn a_change_of_outputs_and_latency_is_taken_on_idle() {
     let (_m, mut p) = gain();
     p.activate(48000);

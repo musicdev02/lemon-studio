@@ -767,14 +767,15 @@ impl Plugin {
         self.restarted = true;
     }
 
-    /// Processes one piece (at most `MAX_FRAMES` frames): `input` is an effect's input, else the inputs are silent.
-    fn run(&mut self, left: &mut [f32], right: &mut [f32], input: Option<(&[f32], &[f32])>) {
+    /// Processes one piece of at most `MAX_FRAMES` frames, with optional main input for this piece and auxiliary
+    /// sources for the whole block. Missing sources supply silence.
+    fn run(&mut self, left: &mut [f32], right: &mut [f32], input: Option<os_engine::EffectInput<'_>>, aux: &[Option<os_engine::EffectInput<'_>>], at: usize) {
         let n = left.len();
         let max = MAX_FRAMES as usize;
         let base = self.scratch.as_mut_ptr();
         self.in_ptrs.clear();
         self.out_ptrs.clear();
-        for c in 0..self.ins {
+        for c in 0..self.ins.min(2) {
             // SAFETY: scratch holds `MAX_FRAMES` frames for every channel.
             let s = unsafe { base.add(c * max) };
             let host = match (input, self.ins, c) {
@@ -792,6 +793,23 @@ impl Plugin {
                 unsafe { std::ptr::write_bytes(s, 0, n) };
                 s
             }));
+        }
+        // VST2 exposes flat input pins. After the main input, route successive pairs by their physical indices.
+        for (bus, start) in (2..self.ins).step_by(2).enumerate() {
+            let source = aux.get(bus).copied().flatten().and_then(|(l, r)| Some((l.get(at..at + n)?, r.get(at..at + n)?)));
+            let width = (self.ins - start).min(2);
+            for side in 0..width {
+                // SAFETY: each input channel has a separate segment of MAX_FRAMES frames.
+                let p = unsafe { base.add((start + side) * max) };
+                let dst = unsafe { std::slice::from_raw_parts_mut(p, n) };
+                match (source, width, side) {
+                    (Some((l, r)), 1, _) => dst.iter_mut().zip(l.iter().zip(r)).for_each(|(m, (a, b))| *m = (a + b) * 0.5),
+                    (Some((l, _)), _, 0) => dst.copy_from_slice(l),
+                    (Some((_, r)), _, _) => dst.copy_from_slice(r),
+                    (None, _, _) => dst.fill(0.0),
+                }
+                self.in_ptrs.push(p);
+            }
         }
         left.fill(0.0);
         right.fill(0.0);
@@ -856,7 +874,7 @@ impl Plugin {
 
     /// Renders a host block in pieces: notes and automation inside it, the transport, an effect's input (`effect`: the
     /// buffers hold it, and get the output).
-    fn render(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], effect: bool, extra: &mut [f32]) {
+    fn render(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], effect: bool, aux: &[Option<os_engine::EffectInput<'_>>], extra: &mut [f32]) {
         self.start_processing();
         // Stable sorts: events at the same time keep their order (a note off before the next note on).
         self.queue.sort_by_key(|e| e.time);
@@ -875,9 +893,9 @@ impl Plugin {
                 ir.clear();
                 il.extend_from_slice(&left[a..b]);
                 ir.extend_from_slice(&right[a..b]);
-                self.run(&mut left[a..b], &mut right[a..b], Some((&il, &ir)));
+                self.run(&mut left[a..b], &mut right[a..b], Some((&il, &ir)), aux, a);
             } else {
-                self.run(&mut left[a..b], &mut right[a..b], None);
+                self.run(&mut left[a..b], &mut right[a..b], None, &[], a);
             }
             self.take_extra(extra, left.len(), a, b - a);
             at = end;
@@ -1010,6 +1028,16 @@ impl os_host::Plugin for Plugin {
 
     fn extra_output_names(&self) -> Vec<String> {
         self.extra_names()
+    }
+
+    fn has_main_input(&self) -> bool {
+        self.ins > 0
+    }
+
+    fn extra_input_names(&self) -> Vec<Option<String>> {
+        (2..self.ins).step_by(2).map(|start| {
+            Some(if start + 1 < self.ins { format!("Inputs {}–{}", start + 1, start + 2) } else { format!("Input {}", start + 1) })
+        }).collect()
     }
 
     fn activate(&mut self, rate: u32) -> bool {
@@ -1233,7 +1261,7 @@ impl os_engine::Instrument for Plugin {
             os_host::wake();
             return;
         }
-        self.render(rate, left, right, false, extra);
+        self.render(rate, left, right, false, &[], extra);
     }
 }
 
@@ -1241,14 +1269,22 @@ impl os_engine::Instrument for Plugin {
 // passes through unchanged.
 impl os_engine::HostedEffect for Plugin {
     fn process_fx(&mut self, rate: u32, left: &mut [f32], right: &mut [f32]) {
-        self.process_fx_extra(rate, left, right, None, &mut []);
+        self.process_fx_buses(rate, left, right, &[], &mut []);
+    }
+
+    fn process_fx_keyed(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], key: os_engine::EffectInput<'_>) {
+        self.process_fx_buses(rate, left, right, &[Some(key)], &mut []);
     }
 
     fn extra_outputs_fx(&self) -> usize {
         os_engine::Instrument::extra_outputs(self)
     }
 
-    fn process_fx_extra(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], _key: Option<os_engine::EffectInput<'_>>, extra: &mut [f32]) -> bool {
+    fn process_fx_extra(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], key: Option<os_engine::EffectInput<'_>>, extra: &mut [f32]) -> bool {
+        self.process_fx_buses(rate, left, right, &[key], extra)
+    }
+
+    fn process_fx_buses(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], aux: &[Option<os_engine::EffectInput<'_>>], extra: &mut [f32]) -> bool {
         extra.fill(0.0);
         if self.rate != rate {
             self.wanted_rate.store(rate, Ordering::Release);
@@ -1256,7 +1292,7 @@ impl os_engine::HostedEffect for Plugin {
             os_host::wake();
             return false;
         }
-        self.render(rate, left, right, true, extra);
+        self.render(rate, left, right, true, aux, extra);
         true
     }
 
