@@ -139,7 +139,7 @@ fn loop_starter(ui: &mut Ui, s: &State, m: &Modal, draft: &crate::loop_starter_u
     for (i, source) in draft.sources.iter().enumerate() {
         let row = Rect::new(list.x + 1.0, list.y + i as f32 * 20.0, list.w - 2.0, 20.0);
         let selected = draft.selected == Some(i);
-        let over = hit(ui, row, DHit::Form(FHit::Tile(i as u8)), "Select this loop");
+        let over = hit(ui, row, DHit::Form(FHit::Tile(i as u8)), "Select this sound");
         if selected || over {
             ui.c.fill_rect(row, if selected { ui.t.button_hi } else { ui.t.button });
         }
@@ -148,8 +148,9 @@ fn loop_starter(ui: &mut Ui, s: &State, m: &Modal, draft: &crate::loop_starter_u
         let shown = if draft.locked.contains(source.path()) { format!("{} · Locked", source.name) } else { source.name.clone() };
         label(ui, name.x, row.y + 3.0, &shown, true);
         ui.c.pop_clip();
-        let mut detail = source.quarters.map_or_else(|| "Uses length below".into(), |v| format!("{v} quarter notes"));
-        if let Some(root) = source.root {
+        let mut detail = if source.one_shot { "One-shot".into() }
+            else { source.quarters.map_or_else(|| "Uses length below".into(), |v| format!("{v} quarter notes")) };
+        if let Some(root) = source.root.filter(|_| !source.one_shot) {
             detail.push_str(" · ");
             detail.push_str(os_model::NOTE_NAMES[usize::from(root)]);
         }
@@ -191,6 +192,15 @@ fn loop_starter(ui: &mut Ui, s: &State, m: &Modal, draft: &crate::loop_starter_u
     let y = y + 30.0;
     label(ui, list.x, y + 4.0, "Quarter notes for untagged loops", true);
     field(ui, Rect::new(list.x + 211.0, y, 65.0, 22.0), &draft.fallback, draft.focus, DHit::Form(FHit::Field(0)), "Set the length of files without tempo metadata");
+    let role = Rect::new(list.right() - 145.0, y, 145.0, BTN_H);
+    let act = Action::Dlg(DHit::Form(FHit::Check(8)));
+    let down = selected.is_some() && ui.down(role, &act);
+    let over = selected.is_some() && ui.hit(role, act, "One-shots go into an editable step pattern");
+    let name = if selected.is_some_and(|source| source.one_shot) { "Use as loop" } else { "Use as one-shot" };
+    button(ui, role, name, false, over, down, false);
+    if selected.is_none() {
+        ui.veil(role, ui.t.sunken);
+    }
     let y = y + 28.0;
     let layout_labels = ["Separate tracks", "Group tracks", "Group with pattern"];
     for (i, layout) in os_session::loop_starter::Layout::ALL.into_iter().enumerate() {
@@ -232,5 +242,5 @@ fn loop_starter(ui: &mut Ui, s: &State, m: &Modal, draft: &crate::loop_starter_u
         label(ui, list.x, y + 33.0, status, true);
         ui.c.pop_clip();
     }
-    buttons(ui, r, "Send to Arranger", "Place all loops together in this arrangement (Enter)");
+    buttons(ui, r, "Send to Arranger", "Place the draft in this arrangement (Enter)");
 }

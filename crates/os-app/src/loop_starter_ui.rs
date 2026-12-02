@@ -29,9 +29,9 @@ pub struct Draft {
 impl Draft {
     pub(crate) fn fallback(&self) -> Result<f64, &'static str> {
         if self.sources.is_empty() {
-            return Err("Add at least one local audio loop");
+            return Err("Add at least one local sound");
         }
-        if self.sources.iter().all(|source| source.quarters.is_some()) {
+        if self.sources.iter().all(|source| source.one_shot || source.quarters.is_some()) {
             return Ok(4.0);
         }
         self.fallback.text.trim().parse::<f64>().ok().filter(|v| (0.25..=128.0).contains(v))
@@ -61,11 +61,17 @@ impl Draft {
         }
     }
 
+    pub(crate) fn toggle_one_shot(&mut self) {
+        if let Some(source) = self.selected.and_then(|index| self.sources.get_mut(index)) {
+            source.one_shot = !source.one_shot;
+        }
+    }
+
     fn add(&mut self, result: Result<Source, String>) {
         self.status = match result {
             Err(problem) => Some(problem),
             Ok(source) if self.sources.iter().any(|old| old.same_file(&source)) => Some(format!("{} is already in the draft", source.name)),
-            Ok(_) if self.sources.len() == loops::MAX_LOOPS => Some(format!("This draft holds up to {} loops", loops::MAX_LOOPS)),
+            Ok(_) if self.sources.len() == loops::MAX_LOOPS => Some(format!("This draft holds up to {} sounds", loops::MAX_LOOPS)),
             Ok(source) => {
                 self.selected = Some(self.sources.len());
                 self.sources.push(source);
@@ -146,9 +152,9 @@ pub fn shuffle(app: &mut App, selection_only: bool) {
     let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |time| time.as_nanos() as u64).max(1);
     let count = shuffle_draft(&s.session, draft, selection_only, &mut os_session::perform::Rng(seed));
     draft.status = Some(match count {
-        0 => "No alternative loops in the source folders".into(),
-        1 => "Replaced 1 loop".into(),
-        n => format!("Replaced {n} loops"),
+        0 => "No alternatives in the source folders".into(),
+        1 => "Replaced 1 sound".into(),
+        n => format!("Replaced {n} sounds"),
     });
 }
 
@@ -174,13 +180,15 @@ fn shuffle_draft(s: &crate::session::Session, draft: &mut Draft, selection_only:
         alternatives.sort_unstable();
         let start = rng.below(alternatives.len());
         let candidate = alternatives.iter().cycle().skip(start).take(alternatives.len()).find_map(|path| {
-            if source.quarters.is_some() && os_engine::sample::wav_tags(Path::new(path)).beats != source.quarters {
+            let tagged = os_engine::sample::wav_tags(Path::new(path)).beats;
+            if (source.one_shot && tagged.is_some()) || (!source.one_shot && source.quarters.is_some() && tagged != source.quarters) {
                 return None;
             }
             Source::open(s, path).ok().filter(|new| !used.contains(new.path()))
         });
-        if let Some(new) = candidate {
+        if let Some(mut new) = candidate {
             used.insert(new.path().into());
+            new.one_shot = source.one_shot;
             *source = new;
             count += 1;
         }
@@ -191,7 +199,7 @@ fn shuffle_draft(s: &crate::session::Session, draft: &mut Draft, selection_only:
 pub fn choose_audio(app: &mut App) {
     stop(app);
     let dir = app.state.session.path.as_deref().and_then(Path::parent);
-    let dlg = crate::filedlg::FileDlg::new(crate::filedlg::Mode::Open, "Add local audio loop", "audio", Then::LoopStarterSample)
+    let dlg = crate::filedlg::FileDlg::new(crate::filedlg::Mode::Open, "Add local sound", "audio", Then::LoopStarterSample)
         .filter("Audio", &["wav", "flac", "mp3", "ogg", "aif", "aiff", "m4a", "wv"])
         .start(dir);
     app.file_dialog(dlg);
@@ -217,12 +225,19 @@ pub fn send(app: &mut App, draft: Draft) {
         Ok(plan) => {
             app.finish_rack_graph();
             crate::piano_dlg::cancel_tool(&mut app.state);
-            let count = crate::control_ui::edit_app(app, loops::STEP, crate::control::command::Region::Project, |app| {
+            let (loops, one_shots) = crate::control_ui::edit_app(app, loops::STEP, crate::control::command::Region::Project, |app| {
                 plan.apply(&mut app.state.session)
             });
             app.state.rack.loop_starter_layout = draft.layout;
             app.state.raise(Win::Playlist);
-            app.state.message = Some(format!("Sent {count} {} to the Arranger", if count == 1 { "loop" } else { "loops" }));
+            let clips = if loops == 1 { "1 loop".into() } else { format!("{loops} loops") };
+            let shots = if one_shots == 1 { "1 one-shot".into() } else { format!("{one_shots} one-shots") };
+            let sent = match (loops, one_shots) {
+                (0, _) => shots,
+                (_, 0) => clips,
+                _ => format!("{clips} and {shots}"),
+            };
+            app.state.message = Some(format!("Sent {sent} to the Arranger"));
         }
         Err(problem) => {
             app.show_form(Body::Project(project_forms::Form::LoopStarter(draft)));
@@ -281,12 +296,15 @@ mod tests {
         crate::rack::run(&mut app, RCmd::LoopStarterLayout(Layout::Group));
         open(&mut app);
         app.dialog_done(Then::LoopStarterSample, dialog::Reply::File(Some(b)));
+        app.form_click(crate::project_forms::FHit::Check(8));
         key(&mut app, NamedKey::Enter);
         assert!(!app.modal_open());
         let s = &app.state.session;
         let arr = s.project.arrangement().unwrap();
         assert_eq!(s.history.done, history + 1);
         assert_eq!(arr.clips.len(), 2);
+        let os_model::ClipSource::Pattern(pattern) = arr.clips[1].source else { panic!("expected the editable one-shot pattern") };
+        assert_eq!(s.project.pattern(pattern).unwrap().notes.len(), 4);
         assert_eq!((arr.tracks[0].grouped, arr.tracks[1].grouped), (false, true));
         assert!(arr.clips.iter().all(|clip| clip.position == 0 && clip.length == 384));
         assert_eq!(s.project.channels.len(), before.channels.len() + 2);

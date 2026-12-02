@@ -67,6 +67,7 @@ pub struct Source {
     pub name: String,
     pub quarters: Option<u32>,
     pub root: Option<u8>,
+    pub one_shot: bool,
     frames: usize,
     rate: u32,
     /// The first valid `smpl` loop, expressed as a half-open frame range.
@@ -86,7 +87,10 @@ impl Source {
             let (start, last) = (start as usize, last as usize);
             (start < last && last < wave.frames).then(|| (start, last + 1))
         }).filter(|&(start, end)| start != 0 || end != wave.frames);
-        Ok(Self { path, name, quarters: tags.beats, root: tags.unity_note.map(|key| key % 12), frames: wave.frames, rate: wave.rate, region })
+        Ok(Self {
+            path, name, quarters: tags.beats, root: tags.unity_note.map(|key| key % 12), one_shot: false,
+            frames: wave.frames, rate: wave.rate, region,
+        })
     }
 
     pub fn same_file(&self, other: &Self) -> bool {
@@ -97,8 +101,15 @@ impl Source {
         &self.path
     }
 
+    fn reopen(&self, s: &Session) -> Result<Self, String> {
+        Ok(Self { one_shot: self.one_shot, ..Self::open(s, &self.path)? })
+    }
+
     /// The tagged quarters and the selected source window give its tempo in the project's beat unit.
     pub fn tempo(&self, project: &Project) -> Option<f64> {
+        if self.one_shot {
+            return None;
+        }
         let quarters = f64::from(self.quarters?);
         let (start, end) = self.region.unwrap_or((0, self.frames));
         let quarter_tempo = quarters * 60.0 * f64::from(self.rate) / (end - start) as f64;
@@ -145,16 +156,26 @@ impl Fit {
 /// The same fitted source window as Send uses, in a temporary song on the preview stream.
 pub fn audition(s: &Session, source: &Source, settings: Settings) -> Result<Project, String> {
     settings.check()?;
-    let source = Source::open(s, &source.path)?;
-    let fit = Fit::for_loop(&source, settings, pl::ppq(s))?;
+    let source = source.reopen(s)?;
     let mut ch = pl::audio_clip_channel();
+    let tempo = settings.tempo.unwrap_or_else(|| s.tempo());
+    let ppq = pl::ppq(s);
+    let (length, window) = if source.one_shot {
+        let seconds = source.frames as f64 / f64::from(source.rate.max(1));
+        let ticks = seconds * s.project.tick_tempo(tempo) / 60.0 * f64::from(ppq);
+        ch.misc.main_pitch = false;
+        ((ticks.ceil() as u32).max(1), None)
+    } else {
+        let fit = Fit::for_loop(&source, settings, ppq)?;
+        fit.apply(&mut ch);
+        (fit.length, fit.window)
+    };
     ch.sample_path = Some(source.path);
-    fit.apply(&mut ch);
-    let mut clip = Clip::new(0, fit.length, 0, ClipSource::Channel(ch.index));
-    clip.window = fit.window;
+    let mut clip = Clip::new(0, length, 0, ClipSource::Channel(ch.index));
+    clip.window = window;
     clip.set_gain(1.0);
     Ok(Project {
-        ppq: s.project.ppq, bar: s.project.bar, tempo: settings.tempo.or(Some(s.tempo())), main_pitch: s.project.main_pitch,
+        ppq: s.project.ppq, bar: s.project.bar, tempo: Some(tempo), main_pitch: s.project.main_pitch,
         channels: vec![ch], arrangements: vec![Arrangement { clips: vec![clip], ..Default::default() }],
         ..Default::default()
     })
@@ -182,6 +203,7 @@ pub struct Plan {
     layout: Layout,
     tempo: Option<f64>,
     sources: Vec<Place>,
+    one_shots: Vec<Source>,
     companion: Option<(u16, u16, u32)>,
 }
 
@@ -191,13 +213,15 @@ impl Plan {
         settings.check()?;
         let layout = settings.layout;
         if sources.is_empty() || sources.len() > MAX_LOOPS {
-            return Err(format!("Choose 1–{MAX_LOOPS} local loops"));
+            return Err(format!("Choose 1–{MAX_LOOPS} local sounds"));
         }
+        let loop_count = sources.iter().filter(|source| !source.one_shot).count();
+        let needs_pattern = loop_count != sources.len() || layout == Layout::Pattern;
         let empty_tracks: Vec<_> = crate::track_links::new_tracks(s).filter(|&track| {
             !pl::is_group_track(s, track) && pl::track_info(s, track)
                 .is_none_or(|info| *info == PlaylistTrack::new(u32::from(track) + 1))
         }).collect();
-        let needed = sources.len() + usize::from(layout == Layout::Pattern);
+        let needed = loop_count + usize::from(needs_pattern);
         let tracks = if layout == Layout::Separate {
             empty_tracks.get(..needed)
         } else {
@@ -209,31 +233,39 @@ impl Plan {
         }
         let position = position(s);
         let ppq = pl::ppq(s);
-        let mut places = Vec::with_capacity(sources.len());
-        for (source, &track) in sources.iter().zip(tracks) {
+        let mut places = Vec::with_capacity(loop_count);
+        let mut one_shots = Vec::with_capacity(sources.len() - loop_count);
+        for source in sources {
             // Check again in case the selected file disappeared while the dialog was open.
-            let source = Source::open(s, &source.path)?;
+            let source = source.reopen(s)?;
+            if source.one_shot {
+                one_shots.push(source);
+                continue;
+            }
             let fit = Fit::for_loop(&source, settings, ppq)?;
             if position.saturating_add(fit.length) > 1 << 30 {
                 return Err("Move the playhead earlier to make room for these loops".into());
             }
-            places.push(Place { source, track, fit });
+            places.push(Place { source, track: tracks[places.len()], fit });
         }
-        let companion = if layout == Layout::Pattern {
+        let companion = if needs_pattern {
             let pattern = (1..=patterns::MAX).find(|&n| s.project.pattern(n).is_none()
                 && !s.project.arrangements.iter().flat_map(|arr| &arr.clips).any(|clip| clip.source == ClipSource::Pattern(n)))
                 .ok_or("There is no free pattern number for the companion clip")?;
-            let length = places.iter().map(|p| p.fit.length).max().unwrap_or(1);
+            let length = places.iter().map(|p| p.fit.length).max().unwrap_or_else(|| (default_quarters(s) * f64::from(ppq)).round() as u32);
+            if position.saturating_add(length) > 1 << 30 {
+                return Err("Move the playhead earlier to make room for the pattern".into());
+            }
             Some((pattern, tracks[needed - 1], length))
         } else {
             None
         };
-        Ok(Self { position, layout, tempo: settings.tempo, sources: places, companion })
+        Ok(Self { position, layout, tempo: settings.tempo, sources: places, one_shots, companion })
     }
 
     /// Commit immediately after `prepare`. Every path is cached and every destination is free.
-    pub fn apply(self, s: &mut Session) -> usize {
-        let count = self.sources.len();
+    pub fn apply(self, s: &mut Session) -> (usize, usize) {
+        let counts = (self.sources.len(), self.one_shots.len());
         if let Some(tempo) = self.tempo {
             s.set_tempo(tempo);
         }
@@ -257,13 +289,38 @@ impl Plan {
             let data = patterns::pat_mut(s, pattern);
             data.name = Some("Loop Starter pattern".into());
             data.length = Some(length);
+            add_steps(s, pattern, length, self.one_shots);
             pl::place_in(s, ClipSource::Pattern(pattern), track, self.position, None);
             let lane = &mut pl::arr_mut(s).tracks[usize::from(track)];
             lane.name = Some("Loop Starter pattern".into());
-            lane.grouped = true;
+            lane.grouped = self.layout != Layout::Separate && counts.0 > 0;
         }
         s.touched.clips = true;
-        count
+        counts
+    }
+}
+
+fn add_steps(s: &mut Session, pattern: u16, length: u32, one_shots: Vec<Source>) {
+    let beat = u32::from(s.project.bar().1);
+    let step = crate::edit::rack::per_step(s);
+    for (i, source) in one_shots.into_iter().enumerate() {
+        let project = s.project.get_mut();
+        let row = crate::projects::add_channel(project);
+        let channel = &mut project.channels[row];
+        channel.name = Some(source.name);
+        channel.sample_path = Some(source.path);
+        channel.misc.main_pitch = false;
+        let index = channel.index;
+        let (offset, every) = match i % 3 {
+            0 => (0, beat),
+            1 => (beat, beat * 2),
+            _ => (beat / 2, beat),
+        };
+        let end = length.div_ceil(step);
+        for n in (offset.min(end - 1)..end).step_by(every as usize) {
+            crate::edit::rack::set_step_in(s, pattern, index, n, true, false);
+        }
+        s.touched.views.push(crate::session::View::RackAutosize);
     }
 }
 
@@ -471,6 +528,42 @@ mod tests {
             let crossings = left.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count() as i32;
             assert!((crossings * 2 - 494).abs() < 12, "heard {} Hz after transposing to B", crossings * 2);
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn one_shots_reopen_as_normal_step_notes_with_native_sampler_audio() {
+        let (dir, mut s, mut sources) = fixture("steps");
+        s.set_tempo(120.0);
+        let path = dir.join("Hit.wav");
+        let pcm: Vec<f32> = (0..RATE / 25).flat_map(|i| [(i as f32 * 0.08).sin() * 0.4; 2]).collect();
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&path).unwrap(), RATE, &pcm).unwrap();
+        sources[1] = Source { one_shot: true, ..Source::open(&s, path.to_str().unwrap()).unwrap() };
+        let settings = Settings::default();
+        let preview = audition(&s, &sources[1], settings).unwrap();
+        assert_eq!(preview.arrangement().unwrap().clips[0].length, 8, "audition uses its natural duration");
+        assert_eq!(preview.channels[0].sound.stretch, [0; 4]);
+
+        assert_eq!(Plan::prepare(&s, &sources, settings).unwrap().apply(&mut s), (1, 1));
+        let mut file = os_flp::project::create(&s.project).unwrap();
+        os_flp::lemon::to_lemon(&mut file, &[]).unwrap();
+        let mut reopened = os_flp::project::load(&os_flp::FlpFile::parse(&file.to_bytes().unwrap()).unwrap()).unwrap();
+        let arr = reopened.arrangement().unwrap();
+        assert_eq!(arr.clips.len(), 2);
+        assert!(arr.tracks[1].grouped);
+        let ClipSource::Pattern(pattern) = arr.clips[1].source else { panic!("expected the one-shot pattern") };
+        let notes = &reopened.pattern(pattern).unwrap().notes;
+        assert_eq!(notes.iter().map(|n| (n.position, n.length)).collect::<Vec<_>>(), [(0, 0), (96, 0), (192, 0), (288, 0)]);
+        let shot = notes[0].channel;
+        assert_eq!(reopened.channel(shot).unwrap().kind, os_model::ChannelKind::Sampler);
+        for channel in &mut reopened.channels {
+            channel.enabled = channel.index == shot;
+        }
+        let audio = Engine::new(&reopened, &mut SampleLibrary::default(), RATE, PlayMode::Song).render_all(1024);
+        let peak = |from: u32, to: u32| audio[(from * 2) as usize..(to * 2) as usize].iter().fold(0.0f32, |p, n| p.max(n.abs()));
+        assert!(peak(0, RATE / 50) > 0.05);
+        assert!(peak(RATE / 6, RATE / 3) < 0.005);
+        assert!(peak(RATE / 2, RATE / 2 + RATE / 50) > 0.05);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

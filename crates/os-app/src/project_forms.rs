@@ -189,6 +189,10 @@ impl App {
                 FHit::Check(5) => draft.toggle_lock(),
                 FHit::Check(6) => crate::loop_starter_ui::shuffle(self, false),
                 FHit::Check(7) => crate::loop_starter_ui::shuffle(self, true),
+                FHit::Check(8) => {
+                    draft.toggle_one_shot();
+                    crate::loop_starter_ui::stop(self);
+                }
                 FHit::Seg(0, i) if let Some(&layout) = Layout::ALL.get(usize::from(i)) => draft.layout = layout,
                 FHit::Seg(1, i) if i <= 12 => {
                     draft.target_root = i.checked_sub(1);
