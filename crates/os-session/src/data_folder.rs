@@ -111,11 +111,15 @@ pub fn resolve(p: &Project, path: Option<&Path>) -> Option<PathBuf> {
 /// counts: a project from another computer, whose specified folder is not on this one, backs up to the global folder
 /// (Lemon Studio rule). Tests: only data folders in the system's temporary folder.
 pub fn backup_folder(s: &crate::session::Session, path: Option<&Path>) -> Option<PathBuf> {
-    let dir = resolve(&s.project, path).filter(|d| d.is_dir());
+    backup_folder_for(&s.settings, &s.project, path)
+}
+
+pub(crate) fn backup_folder_for(settings: &crate::settings_file::SettingsStore, project: &Project, path: Option<&Path>) -> Option<PathBuf> {
+    let dir = resolve(project, path).filter(|d| d.is_dir());
     #[cfg(any(test, feature = "test-util"))]
     let dir = dir.filter(|d| d.starts_with(std::env::temp_dir()));
     match dir {
-        Some(dir) if s.settings.index(&crate::prefs::BACKUP_LOCATION) == 1 => Some(dir.join(BACKUP_DIR)),
+        Some(dir) if settings.index(&crate::prefs::BACKUP_LOCATION) == 1 => Some(dir.join(BACKUP_DIR)),
         _ => crate::backup::folder(),
     }
 }

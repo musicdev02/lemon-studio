@@ -159,7 +159,9 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut
         .and_then(|()| file.to_bytes().map_err(|e| e.to_string()))
         .and_then(|b| {
             if kind != WriteKind::Archive {
-                backup_error = crate::backup::keep_overwritten(target, crate::data_folder::backup_folder(ses, Some(target))).err();
+                backup_error = crate::backup::keep_overwritten(
+                    target, crate::data_folder::backup_folder_for(&ses.settings, &proj, Some(target)),
+                ).err();
             }
             crate::replace_file::replace(target, &b).map(|()| b.len() as u64).map_err(|e| e.to_string())
         });

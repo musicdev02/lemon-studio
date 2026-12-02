@@ -112,6 +112,20 @@ impl SampleCopies {
         copies
     }
 
+    fn retarget_folder(s: &State, old: &Path, new: &Path) -> Self {
+        let mut moved = Self::default();
+        for (row, channel) in s.session.project.channels.iter().enumerate() {
+            let hosted = s.session.plugins.sampler_path(row);
+            let listed = channel.sample_path.as_deref().filter(|p| !p.is_empty())
+                .map(|p| crate::plugins::resolve_sample(&s.session.settings, p));
+            let Some(path) = hosted.as_ref().filter(|p| !p.is_empty()).or(listed.as_ref()) else { continue };
+            if let Ok(rel) = Path::new(path).strip_prefix(old) {
+                moved.entries.push((row, new.join(rel).to_string_lossy().into_owned(), hosted.is_some()));
+            }
+        }
+        moved
+    }
+
     pub(crate) fn write_paths(&self, project: &mut os_model::Project) {
         for &(row, ref path, _) in &self.entries {
             project.channels[row].sample_path = Some(path.clone());
@@ -126,6 +140,30 @@ impl SampleCopies {
             put_sample_path(s, row, path);
         }
     }
+}
+
+/// Moves an original name back without replacing an entry that arrived during the rename.
+fn restore_name(current: &Path, original: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(original) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::rename(current, original),
+        Err(e) => Err(e),
+        Ok(_) => Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} already exists", original.display()))),
+    }
+}
+
+/// On a rollback failure `current` identifies the last known location of the original project.
+fn rollback_rename(current: &mut PathBuf, file_after: &Path, folder_move: Option<&(PathBuf, PathBuf)>) -> std::io::Result<()> {
+    if current.as_path() != file_after {
+        restore_name(current, file_after)?;
+        *current = file_after.to_path_buf();
+    }
+    if let Some((old, new)) = folder_move {
+        restore_name(new, old)?;
+        if let Ok(relative) = current.strip_prefix(new) {
+            *current = old.join(relative);
+        }
+    }
+    Ok(())
 }
 
 impl App {
@@ -226,9 +264,7 @@ impl App {
     }
 
     /// Rename (spec: ui/data-folder.md §6), confirmed: with `folder_name`, the data folder is renamed to it, the project
-    /// file inside it to `<name>.flp`, and the samples inside it are found in the renamed folder; without, only the
-    /// project file is renamed, in its folder (Lemon Studio rule). Then the project is saved (the file it replaces goes
-    /// to the backups, as on any save). A name that is taken is refused with a message, and nothing changes.
+    /// file and samples move with it. Changes to live media references are adopted after saving the renamed project.
     pub fn rename_project(&mut self, name: &str, folder_name: Option<&str>) {
         let Some(file) = self.state.session.path.clone() else { return };
         if crate::project_files::is_flp(&file) {
@@ -249,44 +285,54 @@ impl App {
         };
         let target = file_after.with_file_name(format!("{}.{}", name.trim(), file.extension().map_or_else(|| crate::project_files::EXT.to_string(), |e| e.to_string_lossy().into_owned())));
         // Both names are checked before anything is renamed (the file's new name where the file is now).
-        if let Some((_, new)) = folder_move.as_ref().filter(|(_, new)| new.exists()) {
+        if let Some((_, new)) = folder_move.as_ref().filter(|(_, new)| std::fs::symlink_metadata(new).is_ok()) {
             return self.rename_refused(new);
         }
         let target_now = match &folder_move {
             Some((old, new)) => target.strip_prefix(new).map_or_else(|_| target.clone(), |rel| old.join(rel)),
             None => target.clone(),
         };
-        if target_now != file && target_now.exists() {
+        if target_now != file && std::fs::symlink_metadata(&target_now).is_ok() {
             return self.rename_refused(&target_now);
         }
+        let samples = folder_move.as_ref().map_or_else(SampleCopies::default, |(old, new)| SampleCopies::retarget_folder(&self.state, old, new));
+        let moved_folder = folder_move.as_ref().map(|(_, new)| folder_text(new));
         if let Some((old, new)) = &folder_move {
             if let Err(e) = std::fs::rename(old, new) {
                 return self.rename_failed(old, &e);
             }
-            self.state.session.path = Some(file_after.clone());
-            // The samples inside the folder are found in the renamed one.
-            for row in 0..self.state.session.project.channels.len() {
-                let hosted = self.state.session.plugins.sampler_path(row);
-                let ch = &self.state.session.project.channels[row];
-                let Some(p) = hosted.clone().filter(|p| !p.is_empty()).or_else(|| ch.sample_path.as_deref().map(|p| crate::plugins::resolve_sample(&self.state.session.settings, p))) else { continue };
-                let Ok(rel) = Path::new(&p).strip_prefix(old) else { continue };
-                let moved = new.join(rel).to_string_lossy().into_owned();
-                put_sample_path(&mut self.state, row, &moved);
-                if hosted.is_some() {
-                    self.state.session.plugins.load_sample(row, &moved);
+        }
+        let rename_error = if target != file_after { std::fs::rename(&file_after, &target).err() } else { None };
+        let mut write_paths = |p: &mut Project| {
+            if let (Some(folder), Some(data)) = (&moved_folder, &mut p.data_folder) {
+                data.folder.clone_from(folder);
+            }
+            samples.write_paths(p);
+        };
+        if rename_error.is_some() || !self.save_to_with(target.clone(), &mut write_paths) {
+            let mut current = if rename_error.is_some() { file_after.clone() } else { target };
+            let mut problem = match rename_error {
+                Some(e) => format!("Could not rename {} ({e})", file_after.display()),
+                None => self.state.message.clone().unwrap_or_else(|| "Save failed".into()),
+            };
+            if let Err(e) = rollback_rename(&mut current, &file_after, folder_move.as_ref()) {
+                self.state.session.path = Some(current.clone());
+                samples.adopt(&mut self.state);
+                if let Some(folder) = moved_folder {
+                    put(&mut self.state, None, Some(folder));
                 }
+                problem.push_str(&format!("\n\nCould not restore the original names ({e}). The previous project is at {}.", current.display()));
+                crate::missing_ui::apply(self);
+                reread(&self.state);
             }
-            if choice(&self.state.session.project) == DataFolder::SPECIFIED {
-                put(&mut self.state, None, Some(folder_text(new)));
-            }
+            return self.tell(Kind::Error, "Rename project", spans(&[&problem]));
         }
-        if target != file_after {
-            if let Err(e) = std::fs::rename(&file_after, &target) {
-                return self.rename_failed(&file_after, &e);
-            }
-            self.state.session.path = Some(target.clone());
+        write_paths(&mut self.state.session.saved.0);
+        samples.adopt(&mut self.state);
+        if let Some(folder) = moved_folder {
+            put(&mut self.state, None, Some(folder));
         }
-        self.save_to(target);
+        crate::missing_ui::apply(self);
         reread(&self.state);
     }
 
@@ -592,6 +638,97 @@ mod tests {
         assert_eq!(std::fs::read(&original).unwrap(), bytes);
         assert_eq!(app.state.session.path.as_ref(), Some(&original));
         assert!(!dir.join("Renamed.flp").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn rename_fixture(dir: &Path) -> (App, Vec<u8>, Vec<u8>) {
+        let mut app = saved_with_folder(dir, "Before", "lemon");
+        let song = dir.join("Before/Before.lemon");
+        let inside = dir.join("Before/Samples/Inside.wav");
+        let outside = dir.join("Outside.wav");
+        let first = crate::missing_ui::tests::wav(441);
+        let second = crate::missing_ui::tests::wav(661);
+        std::fs::create_dir_all(inside.parent().unwrap()).unwrap();
+        std::fs::write(&inside, &first).unwrap();
+        std::fs::write(&outside, &second).unwrap();
+        app.state.session.project.get_mut().channels[0].sample_path = Some(inside.to_string_lossy().into_owned());
+        app.state.session.project.get_mut().channels[1].sample_path = Some(outside.to_string_lossy().into_owned());
+        app.save_to(song.clone());
+        let mut app = App::new(Some(song));
+        app.state.set_tempo(154.0);
+        (app, first, second)
+    }
+
+    fn check_rename_retry(app: &mut App, dir: &Path, first: &[u8], second: &[u8]) {
+        app.state.dialogs.clear();
+        app.rename_project("Renamed", Some("After"));
+        let renamed = dir.join("After/Renamed.lemon");
+        assert_eq!(app.state.session.path.as_deref(), Some(renamed.as_path()));
+        assert!(!app.unsaved());
+        assert!(!dir.join("Before").exists());
+        let settings = crate::settings_file::SettingsStore::memory();
+        let mut opened = crate::session::Session::new(
+            crate::projects::default_project(&settings), crate::transport::Transport::new(None), settings,
+        );
+        crate::project_io::open_headless(&mut opened, &renamed).unwrap();
+        assert_eq!(opened.tempo(), 154.0);
+        assert_eq!(opened.project.channels[0].sample_path.as_deref(), dir.join("After/Samples/Inside.wav").to_str());
+        assert_eq!(opened.project.channels[1].sample_path.as_deref(), dir.join("Outside.wav").to_str());
+        for (row, expected) in [first, second].into_iter().enumerate() {
+            let stored = opened.project.channels[row].sample_path.as_deref().unwrap();
+            assert_eq!(std::fs::read(crate::plugins::resolve_sample(&opened.settings, stored)).unwrap(), expected);
+        }
+        os_engine::sample::set_thread_search_folders(Vec::new());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_blocked_project_filename_rolls_back_the_folder_rename() {
+        let dir = scratch("rename-blocked-target");
+        let (mut app, first, second) = rename_fixture(&dir);
+        let path = dir.join("Before/Before.lemon");
+        let original = std::fs::read(&path).unwrap();
+        let before = app.state.session.project.clone();
+        app.rename_project(&"x".repeat(255), Some("After"));
+
+        assert!(top_msg(&app).is_some());
+        assert_eq!(app.state.session.path.as_deref(), Some(path.as_path()));
+        assert_eq!(app.state.session.project, before);
+        assert!(app.unsaved());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(std::fs::read(dir.join("Before/Samples/Inside.wav")).unwrap(), first);
+        assert_eq!(std::fs::read(dir.join("Outside.wav")).unwrap(), second);
+        assert!(!dir.join("After").exists());
+        check_rename_retry(&mut app, &dir, &first, &second);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_late_save_error_rolls_back_both_renames() {
+        let dir = scratch("rename-late-save");
+        let (mut app, first, second) = rename_fixture(&dir);
+        let path = dir.join("Before/Before.lemon");
+        let original = std::fs::read(&path).unwrap();
+        let before = app.state.session.project.clone();
+        let saved = app.state.session.saved.clone();
+        let history = (app.state.session.history.steps.len(), app.state.session.history.done);
+        let file = app.state.session.file.clone().unwrap();
+        let header = file.chunks.iter().find(|chunk| chunk.tag == os_flp::Tag::HEADER).unwrap().clone();
+        app.state.session.file.as_mut().unwrap().chunks.push(header);
+        app.rename_project("Renamed", Some("After"));
+
+        assert!(top_msg(&app).is_some_and(|m| m.1.contains("Save failed")));
+        assert_eq!(app.state.session.path.as_deref(), Some(path.as_path()));
+        assert_eq!(app.state.session.project, before);
+        assert_eq!(app.state.session.saved, saved);
+        assert_eq!((app.state.session.history.steps.len(), app.state.session.history.done), history);
+        assert!(app.unsaved());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(std::fs::read(dir.join("Before/Samples/Inside.wav")).unwrap(), first);
+        assert_eq!(std::fs::read(dir.join("Outside.wav")).unwrap(), second);
+        assert!(!dir.join("After").exists());
+        app.state.session.file = Some(file);
+        check_rename_retry(&mut app, &dir, &first, &second);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
