@@ -5423,7 +5423,8 @@ impl App {
                 format!("Export tracks: {e} ({written} completed in {})", dir.display())
             }
             (Render::Consolidate { a, b, used, before, path }, Ok((_, files))) => match files.first() {
-                Some(f) if *self.state.session.project == *before && self.state.session.path == path =>
+                Some(f) if *self.state.session.project == *before && self.state.session.path == path
+                    && used.iter().all(|id| clips(&self.state.session).iter().any(|c| c.id.0 == *id)) =>
                     consolidate_place(&mut self.state, a, b, &used, f),
                 Some(f) => format!("Project changed during consolidation. Kept the render at {}", f.display()),
                 None => "Consolidate: no file was written".into(),
@@ -6136,6 +6137,25 @@ mod tests {
         assert_eq!(clips(&s.session).len(), 2);
         assert!(clips(&s.session).iter().all(|c| !c.muted));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn playlist_consolidate_leaves_a_recreated_source_unmodified_after_render() {
+        let mut app = app();
+        let s = &mut app.state;
+        arr_mut(&mut s.session).clips = vec![Clip::new(0, 96, 0, ClipSource::Pattern(1))];
+        clip_ids(s);
+        let used = vec![clips(&s.session)[0].id.0];
+        let before = Box::new((*s.session.project).clone());
+        let path = s.session.path.clone();
+        arr_mut(&mut s.session).clips[0].id = os_model::Id::NONE;
+        clip_ids(s);
+        assert_ne!(clips(&s.session)[0].id.0, used[0]);
+        let pending = Render::Consolidate { a: 0, b: 96, used, before, path };
+
+        app.playlist_render_done(pending, Ok((0.5, vec![PathBuf::from("compiled.wav")])));
+        assert!(app.state.message.as_deref().unwrap().starts_with("Project changed"));
+        assert!(!clips(&app.state.session)[0].muted);
     }
 
     #[test]
