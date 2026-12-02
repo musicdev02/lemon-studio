@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -26,10 +27,139 @@ pub const MAX_BANDS: usize = 100;
 pub const MIN_BANDS: usize = 5;
 /// The steepest band filters: sections in a row.
 pub const MAX_ORDER: usize = 4;
+/// Maximum stereo modulation-unison voices.
+pub const MAX_UNISON: usize = 5;
 
 /// The level the bands' sum is played at (Lemon Studio choice: a modulator around -12 dBFS gives about the carrier's
 /// level).
 pub const MAKEUP: f64 = 4.0;
+
+/// A harmonic waveform for the internal carrier.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CarrierWave {
+    #[default]
+    Saw,
+    Square,
+    Triangle,
+}
+
+/// The internal carrier's sound and saved chord. Each bit represents one MIDI key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CarrierSettings {
+    wave: CarrierWave,
+    keys: u128,
+}
+
+impl Default for CarrierSettings {
+    fn default() -> Self {
+        Self { wave: CarrierWave::Saw, keys: 1 << 60 }
+    }
+}
+
+impl CarrierSettings {
+    fn from_state(tail: &[u8]) -> Option<Self> {
+        let len = usize::from(*tail.first()?);
+        let name = String::from_utf8_lossy(tail.get(1..1 + len)?).to_ascii_lowercase();
+        let wave = if name.contains("square") || name.contains("pulse") {
+            CarrierWave::Square
+        } else if name.contains("triangle") {
+            CarrierWave::Triangle
+        } else {
+            CarrierWave::Saw
+        };
+        let count_at = len + 1;
+        let count = u32::from_le_bytes(tail.get(count_at..count_at + 4)?.try_into().ok()?) as usize;
+        if count > 128 {
+            return None;
+        }
+        let mut keys = 0u128;
+        for v in tail.get(count_at + 4..count_at + 4 + count * 4)?.chunks_exact(4) {
+            let note = u32::from_le_bytes(v.try_into().ok()?);
+            if note < 128 {
+                keys |= 1u128 << note;
+            }
+        }
+        Some(Self { wave, keys })
+    }
+}
+
+struct Carrier {
+    settings: CarrierSettings,
+    held: u128,
+    keys: u128,
+    phase: [f64; 128],
+    step: [f64; 128],
+}
+
+impl Default for Carrier {
+    fn default() -> Self {
+        Self { settings: CarrierSettings::default(), held: 0, keys: 0, phase: [0.0; 128], step: [0.0; 128] }
+    }
+}
+
+impl Carrier {
+    fn set(&mut self, settings: CarrierSettings, rate: f64) {
+        self.settings = settings;
+        self.step = std::array::from_fn(|key| 523.251_130_601_197_2 * ((key as f64 - 60.0) / 12.0).exp2() / rate);
+        self.reset();
+    }
+
+    fn reset(&mut self) {
+        self.phase.fill(0.0);
+        self.keys = self.settings.keys;
+        self.held = 0;
+    }
+
+    /// The first live key starts a new latch and other held keys add to the chord.
+    fn key(&mut self, note: u8, on: bool) {
+        if note >= 128 {
+            return;
+        }
+        let key = 1u128 << note;
+        if on {
+            if self.held == 0 {
+                self.keys = 0;
+            }
+            self.held |= key;
+            self.keys |= key;
+        } else {
+            self.held &= !key;
+        }
+    }
+
+    #[inline]
+    fn next(&mut self) -> f64 {
+        let mut keys = self.keys;
+        let count = keys.count_ones().max(1);
+        let mut sum = 0.0;
+        while keys != 0 {
+            let key = keys.trailing_zeros() as usize;
+            keys &= keys - 1;
+            let (phase, step) = (self.phase[key], self.step[key]);
+            if step >= 0.45 {
+                continue;
+            }
+            // Smooth discontinuities over one sample on either side of each edge.
+            let edge = |t: f64| if t < step {
+                let x = t / step;
+                2.0 * x - x * x - 1.0
+            } else if t > 1.0 - step {
+                let x = (t - 1.0) / step;
+                x * x + 2.0 * x + 1.0
+            } else {
+                0.0
+            };
+            let wave = match self.settings.wave {
+                CarrierWave::Saw => 2.0 * phase - 1.0 - edge(phase),
+                CarrierWave::Square => (if phase < 0.5 { 1.0 } else { -1.0 }) + edge(phase) - edge((phase + 0.5).fract()),
+                CarrierWave::Triangle => 1.0 - 4.0 * (phase - 0.5).abs(),
+            };
+            sum += wave;
+            self.phase[key] = (phase + step).fract();
+        }
+        0.35 * sum / f64::from(count).sqrt()
+    }
+}
 
 /// The vocoder's settings in plain units.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -43,6 +173,18 @@ pub struct Params {
     pub high_hz: f64,
     /// A band's width as a share of the spacing between band centres (1: neighbours cross at their -3 dB points).
     pub width: f64,
+    /// Relative width of the analysis bands.
+    pub mod_width: f64,
+    /// Shifts the modulator's spectral envelope by semitones.
+    pub pitch: f64,
+    /// Unison order from 1 to 5. Zero disables the extra processing.
+    pub unison: usize,
+    /// Additional voices' detune, in semitones, and stereo spread (−1..1).
+    pub unison_shift: f64,
+    pub unison_pan: f64,
+    /// Shapes the attack and release envelopes (1 keeps the exponential response).
+    pub attack_curve: f64,
+    pub release_curve: f64,
     /// Envelope times in milliseconds.
     pub attack_ms: f64,
     pub release_ms: f64,
@@ -69,6 +211,13 @@ impl Default for Params {
             low_hz: 80.0,
             high_hz: 12000.0,
             width: 1.0,
+            mod_width: 1.0,
+            pitch: 0.0,
+            unison: 0,
+            unison_shift: 0.0,
+            unison_pan: 0.0,
+            attack_curve: 1.0,
+            release_curve: 1.0,
             attack_ms: 2.0,
             release_ms: 40.0,
             hold_ms: 5.0,
@@ -161,17 +310,67 @@ impl State {
     }
 }
 
-/// One band: its filter, the filters' states for the modulator and the carrier's two channels, its envelope.
-#[derive(Clone, Debug, Default)]
-struct Band {
+/// One analysis band's detector and envelope.
+#[derive(Clone, Copy, Debug, Default)]
+struct Follower {
     c: Coefs,
-    m: [State; MAX_ORDER],
-    car: [[State; MAX_ORDER]; 2],
-    /// The detector's level (the held peak, or the mean square), the samples the peak is still held for, the
-    /// envelope.
+    filter: [State; MAX_ORDER],
     det: f64,
     held: u32,
     env: f64,
+}
+
+impl Follower {
+    #[inline]
+    fn run(&mut self, x: f64, order: usize, env: &Envelope) -> f64 {
+        let mut sample = x;
+        for s in &mut self.filter[..order] {
+            sample = s.run(&self.c, sample);
+        }
+        let level = if env.rms {
+            self.det += (sample * sample - self.det) * env.window;
+            self.det.max(0.0).sqrt()
+        } else {
+            let peak = sample.abs();
+            if peak >= self.det {
+                self.det = peak;
+                self.held = env.hold;
+            } else if self.held > 0 {
+                self.held -= 1;
+            } else {
+                self.det = peak;
+            }
+            self.det
+        };
+        let (speed, curve) = if level > self.env { (env.attack, env.attack_curve) } else { (env.release, env.release_curve) };
+        let shaped = if curve == 1.0 {
+            speed
+        } else {
+            // Scale the one-pole step by the distance to the current target.
+            (speed * (0.125 + 0.875 * (level - self.env).abs().min(1.0)).powf(curve - 1.0)).min(1.0)
+        };
+        self.env += (level - self.env) * shaped;
+        self.env
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Envelope {
+    attack: f64,
+    release: f64,
+    attack_curve: f64,
+    release_curve: f64,
+    window: f64,
+    hold: u32,
+    rms: bool,
+}
+
+/// One synthesis band, its stereo filters and the analysis filters for its unison voices.
+#[derive(Clone, Debug, Default)]
+struct Band {
+    c: Coefs,
+    modulator: [Follower; MAX_UNISON],
+    car: [[State; MAX_ORDER]; 2],
 }
 
 /// A gain that glides to its target over about 10 ms (no zipper noise on automation).
@@ -201,15 +400,15 @@ pub struct Vocoder {
     hp_s: [State; 2],
     lp_s: [State; 2],
     nhp_s: State,
-    /// One-pole steps per sample: attack, release, RMS window, gain glide; the peak hold in samples.
-    ka: f64,
-    kr: f64,
-    kw: f64,
+    envelope: Envelope,
     kg: f64,
-    hold: u32,
+    unison: usize,
+    unison_gains: [[f64; 2]; MAX_UNISON],
     gains: [Gain; 4],
     /// The noise generator (a 32-bit LCG).
     seed: u32,
+    carrier: Carrier,
+    internal: bool,
 }
 
 impl Vocoder {
@@ -225,13 +424,14 @@ impl Vocoder {
             hp_s: [State::default(); 2],
             lp_s: [State::default(); 2],
             nhp_s: State::default(),
-            ka: 1.0,
-            kr: 1.0,
-            kw: 1.0,
+            envelope: Envelope::default(),
             kg: 1.0,
-            hold: 0,
+            unison: 1,
+            unison_gains: [[0.0; 2]; MAX_UNISON],
             gains: [Gain { v: 0.0, to: 0.0 }; 4],
             seed: 0x1234_5678,
+            carrier: Carrier::default(),
+            internal: false,
         };
         v.configure();
         for g in &mut v.gains {
@@ -252,10 +452,26 @@ impl Vocoder {
         }
     }
 
+    pub fn set_internal_carrier(&mut self, settings: Option<CarrierSettings>) {
+        self.internal = settings.is_some();
+        if let Some(settings) = settings
+            && (settings != self.carrier.settings || self.carrier.step[60] == 0.0)
+        {
+            self.carrier.set(settings, self.rate);
+        }
+    }
+
+    pub fn carrier_key(&mut self, note: u8, pressed: bool) {
+        if self.internal {
+            self.carrier.key(note, pressed);
+        }
+    }
+
     pub fn set_sample_rate(&mut self, rate: u32) {
         let rate = f64::from(rate.max(1));
         if rate != self.rate {
             self.rate = rate;
+            self.carrier.set(self.carrier.settings, rate);
             self.configure();
             self.reset();
         }
@@ -263,9 +479,12 @@ impl Vocoder {
 
     /// Forgets what the filters and envelopes hold.
     pub fn reset(&mut self) {
+        self.carrier.reset();
         for b in &mut self.bands {
-            let c = b.c;
-            *b = Band { c, ..Band::default() };
+            b.car = [[State::default(); MAX_ORDER]; 2];
+            for m in &mut b.modulator {
+                *m = Follower { c: m.c, ..Follower::default() };
+            }
         }
         self.hp_s = [State::default(); 2];
         self.lp_s = [State::default(); 2];
@@ -280,20 +499,38 @@ impl Vocoder {
         let rate = self.rate;
         let oct = p.octaves();
         let centres: Vec<f64> = p.centres().into_iter().filter(|&f| f < rate * 0.45).collect();
+        self.unison = p.unison.clamp(1, MAX_UNISON);
+        let mut ratios = [1.0; MAX_UNISON];
+        for (voice, ratio) in ratios[..self.unison].iter_mut().enumerate() {
+            let offset = if self.unison == 1 { 0.0 } else { 2.0 * voice as f64 / (self.unison - 1) as f64 - 1.0 };
+            *ratio = (-(p.pitch + offset * p.unison_shift) / 12.0).exp2();
+            let pan = (p.unison_pan * offset).clamp(-1.0, 1.0);
+            self.unison_gains[voice] = [(1.0 - pan.max(0.0)) / self.unison as f64, (1.0 + pan.min(0.0)) / self.unison as f64];
+        }
+        let analysis_octaves = (oct * p.mod_width).clamp(0.01, 4.0);
         self.bands.resize_with(centres.len(), Band::default);
         for (b, f) in self.bands.iter_mut().zip(centres) {
             b.c = Coefs::band(f, oct, rate);
+            for (m, ratio) in b.modulator[..self.unison].iter_mut().zip(ratios) {
+                let hz = f * ratio;
+                m.c = if hz < rate * 0.45 { Coefs::band(hz, analysis_octaves, rate) } else { Coefs::default() };
+            }
         }
         self.order = p.order.clamp(1, MAX_ORDER);
         self.hp = Coefs::pass(p.mod_hp_hz, rate, true);
         self.lp = Coefs::pass(p.car_lp_hz, rate, false);
         self.nhp = Coefs::pass(p.noise_hp_hz, rate, true);
         let step = |ms: f64| if ms <= 0.0 { 1.0 } else { 1.0 - (-1000.0 / (ms * rate)).exp() };
-        self.ka = step(p.attack_ms);
-        self.kr = step(p.release_ms);
-        self.kw = step(p.hold_ms.max(0.5));
+        self.envelope = Envelope {
+            attack: step(p.attack_ms),
+            release: step(p.release_ms),
+            attack_curve: p.attack_curve,
+            release_curve: p.release_curve,
+            window: step(p.hold_ms.max(0.5)),
+            hold: (p.hold_ms.max(0.0) * rate / 1000.0).round() as u32,
+            rms: p.rms,
+        };
         self.kg = step(10.0);
-        self.hold = (p.hold_ms.max(0.0) * rate / 1000.0).round() as u32;
         // The bands' sum is louder with steeper filters' narrower skirts made up (each section narrows the band).
         let wet = p.wet * MAKEUP * (self.order as f64).sqrt();
         let to = [wet, p.mod_level, p.car_level, p.noise];
@@ -312,10 +549,15 @@ impl Vocoder {
     pub fn process(&mut self, modulator: (&[f32], &[f32]), carrier: (&[f32], &[f32]), out: (&mut [f32], &mut [f32])) {
         let n = out.0.len().min(out.1.len()).min(modulator.0.len()).min(modulator.1.len()).min(carrier.0.len()).min(carrier.1.len());
         let order = self.order;
-        let (hold, ka, kr, kw, kg, rms) = (self.hold, self.ka, self.kr, self.kw, self.kg, self.p.rms);
+        let kg = self.kg;
         for i in 0..n {
             let (ml, mr) = (f64::from(modulator.0[i]), f64::from(modulator.1[i]));
-            let (cl, cr) = (f64::from(carrier.0[i]), f64::from(carrier.1[i]));
+            let (cl, cr) = if self.internal {
+                let input = self.carrier.next();
+                (input, input)
+            } else {
+                (f64::from(carrier.0[i]), f64::from(carrier.1[i]))
+            };
             let wet = self.gains[0].next(kg);
             let mod_level = self.gains[1].next(kg);
             let car_level = self.gains[2].next(kg);
@@ -330,27 +572,12 @@ impl Vocoder {
             let (xl, xr) = (cl + nz, cr + nz);
             let (mut yl, mut yr) = (0.0, 0.0);
             for b in &mut self.bands {
-                // The modulator's band and its envelope.
-                let mut a = m;
-                for s in &mut b.m[..order] {
-                    a = s.run(&b.c, a);
+                let mut level = [0.0; 2];
+                for (mc, [left, right]) in b.modulator[..self.unison].iter_mut().zip(self.unison_gains) {
+                    let amp = mc.run(m, order, &self.envelope);
+                    level[0] += amp * left;
+                    level[1] += amp * right;
                 }
-                let level = if rms {
-                    b.det += (a * a - b.det) * kw;
-                    b.det.max(0.0).sqrt()
-                } else {
-                    let x = a.abs();
-                    if x >= b.det {
-                        b.det = x;
-                        b.held = hold;
-                    } else if b.held > 0 {
-                        b.held -= 1;
-                    } else {
-                        b.det = x;
-                    }
-                    b.det
-                };
-                b.env += (level - b.env) * if level > b.env { ka } else { kr };
                 // The carrier's band at that level.
                 let (mut l, mut r) = (xl, xr);
                 for s in &mut b.car[0][..order] {
@@ -359,8 +586,8 @@ impl Vocoder {
                 for s in &mut b.car[1][..order] {
                     r = s.run(&b.c, r);
                 }
-                yl += l * b.env;
-                yr += r * b.env;
+                yl += l * level[0];
+                yr += r * level[1];
             }
             let hl = self.hp_s[0].run(&self.hp, ml);
             let hr = self.hp_s[1].run(&self.hp, mr);
@@ -371,14 +598,19 @@ impl Vocoder {
         }
         for b in &mut self.bands {
             let [c0, c1] = &mut b.car;
-            for s in b.m.iter_mut().chain(c0.iter_mut()).chain(c1.iter_mut()) {
+            for s in c0.iter_mut().chain(c1.iter_mut()) {
                 s.flush();
             }
-            if b.env < 1e-30 {
-                b.env = 0.0;
-            }
-            if b.det < 1e-30 {
-                b.det = 0.0;
+            for follower in &mut b.modulator[..self.unison] {
+                for s in &mut follower.filter {
+                    s.flush();
+                }
+                if follower.env < 1e-30 {
+                    follower.env = 0.0;
+                }
+                if follower.det < 1e-30 {
+                    follower.det = 0.0;
+                }
             }
         }
         for s in self.hp_s.iter_mut().chain(self.lp_s.iter_mut()).chain(std::iter::once(&mut self.nhp_s)) {
@@ -500,11 +732,12 @@ pub struct Settings {
     pub lr: bool,
     /// The band distribution's first and last level.
     pub span: (f64, f64),
+    pub carrier: CarrierSettings,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { v: DEFAULTS, lr: false, span: default_span() }
+        Settings { v: DEFAULTS, lr: false, span: default_span(), carrier: CarrierSettings::default() }
     }
 }
 
@@ -514,7 +747,8 @@ impl Settings {
         let (_, at) = curves(b)?;
         let v = std::array::from_fn(|k| i32::from_le_bytes(b[o + 4 * k..o + 4 * k + 4].try_into().unwrap()));
         let lr = b.get(o + 4 * INTS + LR_BYTE).is_some_and(|x| x & 1 != 0);
-        Some(Settings { v, lr, span: span_of(b, at[DISTRIBUTION]).unwrap_or(default_span()) })
+        let carrier = b.get(o + 4 * INTS + SWITCHES..).and_then(CarrierSettings::from_state).unwrap_or_default();
+        Some(Settings { v, lr, span: span_of(b, at[DISTRIBUTION]).unwrap_or(default_span()), carrier })
     }
 
     /// The vocoder's settings in plain units.
@@ -527,6 +761,13 @@ impl Settings {
             low_hz: distribution_hz(lo.min(hi)),
             high_hz: distribution_hz(lo.max(hi)),
             width: 2.0 * width(v[WIDTH]),
+            mod_width: mouth(v[MOUTH].clamp(0, 4000)),
+            pitch: f64::from(v[PITCH].clamp(-2400, 2400)) / 100.0,
+            unison: v[UNISON_ORDER].clamp(0, MAX_UNISON as i32) as usize,
+            unison_shift: f64::from(v[UNISON_SHIFT].clamp(0, 2400)) / 100.0,
+            unison_pan: (f64::from(v[UNISON_PAN]) / 128.0 - 1.0).clamp(-1.0, 1.0),
+            attack_curve: curve_power(v[ATTACK_CURVE].clamp(-2000, 2000)),
+            release_curve: curve_power(v[RELEASE_CURVE].clamp(-2000, 2000)),
             attack_ms: time_ms(v[ATTACK], 1000.0),
             release_ms: time_ms(v[RELEASE], 2000.0),
             hold_ms: time_ms(v[HOLD], 250.0),
@@ -539,6 +780,10 @@ impl Settings {
             car_lp_hz: if v[CAR_LP] >= 65536 { 0.0 } else { cutoff_hz(v[CAR_LP]) },
             noise_hp_hz: if v[NOISE_HP] <= 0 { 0.0 } else { cutoff_hz(v[NOISE_HP]) },
         }
+    }
+
+    pub fn internal_carrier(&self) -> Option<CarrierSettings> {
+        (self.v[CAR_INPUT] < 0 && !self.lr).then_some(self.carrier)
     }
 
     pub fn routing(&self) -> Routing {
@@ -651,7 +896,9 @@ pub struct VocoderFx {
 
 impl VocoderFx {
     pub fn new(rate: u32, s: &Settings) -> VocoderFx {
-        VocoderFx { v: Vocoder::new(rate, s.params()), routing: s.routing(), own: Default::default(), side: Default::default(), out: Default::default(), silent: Vec::new() }
+        let mut v = Vocoder::new(rate, s.params());
+        v.set_internal_carrier(s.internal_carrier());
+        VocoderFx { v, routing: s.routing(), own: Default::default(), side: Default::default(), out: Default::default(), silent: Vec::new() }
     }
 
     pub fn from_state(state: &[u8], rate: u32) -> Option<VocoderFx> {
@@ -787,6 +1034,32 @@ mod tests {
     }
 
     #[test]
+    fn modulator_pitch_shifts_the_spectral_envelope_without_retuning_the_carrier() {
+        let n = 16000;
+        let m = sine(n, 500.0, 0.6);
+        let c = white(n, 71);
+        let p = Params { bands: 40, ..Params::default() };
+        let base = run(&mut Vocoder::new(44100, p), &m, &c);
+        let up = run(&mut Vocoder::new(44100, Params { pitch: 12.0, ..p }), &m, &c);
+        assert!(band_energy(&base[4096..], 500.0) > 20.0 * band_energy(&base[4096..], 1000.0));
+        assert!(band_energy(&up[4096..], 1000.0) > 20.0 * band_energy(&up[4096..], 500.0));
+    }
+
+    #[test]
+    fn modulation_unison_detunes_and_pans_its_analysis_voices() {
+        let n = 12000;
+        let m = sine(n, 600.0, 0.5);
+        let c = white(n, 7);
+        let p = Params { bands: 60, unison: 2, unison_shift: 6.0, unison_pan: 1.0, ..Params::default() };
+        let (mut l, mut r) = (vec![0.0; n], vec![0.0; n]);
+        Vocoder::new(44100, p).process((&m, &m), (&c, &c), (&mut l, &mut r));
+        let low = 600.0 / std::f64::consts::SQRT_2;
+        let high = 600.0 * std::f64::consts::SQRT_2;
+        assert!(band_energy(&l[4000..], low) > 10.0 * band_energy(&l[4000..], high));
+        assert!(band_energy(&r[4000..], high) > 10.0 * band_energy(&r[4000..], low));
+    }
+
+    #[test]
     fn the_pass_throughs_filter_and_the_wet_level_scales() {
         let n = 22050;
         let m = sine(n, 200.0, 0.5);
@@ -893,6 +1166,28 @@ mod tests {
         // L/R interlaced: modulator left, carrier right of the own audio.
         let lr = Settings { lr: true, ..d };
         assert_eq!(VocoderFx::new(44100, &lr).key_input(), 0);
+    }
+
+    #[test]
+    fn the_internal_carrier_uses_the_saved_chord_and_can_latch_new_notes() {
+        let mut raw = default_state();
+        let at = settings_at(&raw).unwrap();
+        raw[at + CAR_INPUT * 4..at + CAR_INPUT * 4 + 4].copy_from_slice(&(-1i32).to_le_bytes());
+        raw.truncate(at + 4 * INTS + SWITCHES);
+        raw.extend([6, b'S', b'q', b'u', b'a', b'r', b'e']);
+        raw.extend(2u32.to_le_bytes());
+        raw.extend(60u32.to_le_bytes());
+        raw.extend(72u32.to_le_bytes());
+        let settings = Settings::from_state(&raw).unwrap();
+        let mut dsp = Vocoder::new(44100, Params { car_level: 1.0, car_lp_hz: 0.0, ..Params::default() });
+        dsp.set_internal_carrier(settings.internal_carrier());
+        let silence = vec![0.0; 16000];
+        let chord = run(&mut dsp, &silence, &silence);
+        assert!(power_at(&chord, 523.25) > 0.001 && power_at(&chord, 1046.50) > 0.001);
+        dsp.carrier_key(69, true);
+        dsp.carrier_key(69, false);
+        let latched = run(&mut dsp, &silence, &silence);
+        assert!(power_at(&latched, 880.0) > 0.002 && power_at(&latched, 523.25) < 0.00001);
     }
 
     #[test]

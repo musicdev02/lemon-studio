@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -7,7 +8,7 @@
 //! a sidechain input bus for the carrier, so it only borrows the description, the parameters and the editor from here.
 //!
 //! The saved state is the original's (header, 13 mapping curves, 27 ints, switch bytes, the carrier synth's name and
-//! latched notes); the settings are 16 of its ints and the L/R switch byte, everything else is kept as stored.
+//! latched notes). Parameters overlay their own fields, leaving the rest of the state intact.
 //!
 // spec: plugins/lemon-vocoder.md, plugins/vocodex.md
 
@@ -33,12 +34,19 @@ pub const BANDS: usize = 13;
 pub const MOD_INPUT: usize = 14;
 pub const CAR_INPUT: usize = 15;
 pub const LR: usize = 16;
+pub const MOUTH: usize = 17;
+pub const PITCH: usize = 18;
+pub const UNISON_ORDER: usize = 19;
+pub const UNISON_SHIFT: usize = 20;
+pub const UNISON_PAN: usize = 21;
+pub const ATTACK_CURVE: usize = 22;
+pub const RELEASE_CURVE: usize = 23;
 
 /// The highest input number the selectors offer (the original's offer the inputs the track has).
 pub const INPUTS: i32 = 16;
 
 /// The settings in the saved state's order (spec §5): their ints, then the L/R switch, the byte after the ints.
-pub const SETTINGS: [Setting; 17] = [
+pub const SETTINGS: [Setting; 24] = [
     Setting { id: "wet", name: "Wet level", range: (0, 2000), start: 1000, magnet: Some(1000) },
     Setting { id: "mod", name: "Modulator pass-through level", range: (0, 16000), start: 12800, magnet: Some(12800) },
     Setting { id: "mod_hp", name: "Modulator pass-through high-pass", range: (0, 65536), start: 55000, magnet: None },
@@ -56,10 +64,17 @@ pub const SETTINGS: [Setting; 17] = [
     Setting { id: "mod_input", name: "Modulator input", range: (0, INPUTS), start: 0, magnet: None },
     Setting { id: "car_input", name: "Carrier input", range: (-1, INPUTS), start: 1, magnet: None },
     Setting { id: "lr", name: "L/R interlaced input", range: (0, 1), start: 0, magnet: None },
+    Setting { id: "mouth", name: "Modulator bandwidth multiplier", range: (0, 4000), start: 2000, magnet: Some(2000) },
+    Setting { id: "mod_pitch", name: "Modulator pitch shift", range: (-2400, 2400), start: 0, magnet: Some(0) },
+    Setting { id: "unison_order", name: "Modulation unison order", range: (0, 5), start: 0, magnet: None },
+    Setting { id: "unison_shift", name: "Modulator unison shift", range: (0, 2400), start: 250, magnet: None },
+    Setting { id: "unison_pan", name: "Modulator unison panning", range: (0, 256), start: 128, magnet: Some(128) },
+    Setting { id: "attack_curve", name: "Attack curve", range: (-2000, 2000), start: 0, magnet: Some(0) },
+    Setting { id: "release_curve", name: "Release curve", range: (-2000, 2000), start: 0, magnet: Some(0) },
 ];
 
 /// The int of the original's state each setting is.
-const FIELDS: [usize; 17] = [
+const FIELDS: [usize; 24] = [
     dsp::WET,
     dsp::MOD,
     dsp::MOD_HP,
@@ -77,6 +92,13 @@ const FIELDS: [usize; 17] = [
     dsp::MOD_INPUT,
     dsp::CAR_INPUT,
     byte(dsp::LR_BYTE),
+    dsp::MOUTH,
+    dsp::PITCH,
+    dsp::UNISON_ORDER,
+    dsp::UNISON_SHIFT,
+    dsp::UNISON_PAN,
+    dsp::ATTACK_CURVE,
+    dsp::RELEASE_CURVE,
 ];
 
 // Editor layout (spec §2): two rows of cards on the 6 px grid (`Rect::span` takes the last pixel, so a card ending at
@@ -92,6 +114,12 @@ const TOP1: f32 = 28.0;
 const FOOT1: f32 = 124.0;
 const TOP2: f32 = FOOT1 + 1.0 + GAP + 22.0;
 const FOOT2: f32 = TOP2 + (FOOT1 - TOP1);
+const TOP3: f32 = FOOT2 + 1.0 + GAP + 22.0;
+const FOOT3: f32 = TOP3 + (FOOT1 - TOP1);
+const MOD_X0: f32 = GAP;
+const MOD_X1: f32 = knobs_x1(MOD_X0, 5.0);
+const SHAPE_X0: f32 = next(MOD_X1);
+const SHAPE_X1: f32 = knobs_x1(SHAPE_X0, 2.0);
 const KNOB_DY: f32 = 42.0;
 
 /// The right edge of a card from `x0` holding `knobs` knobs.
@@ -122,27 +150,29 @@ const BAND_LIST_X: f32 = BAND_X0 + SIDE + PITCH + 40.0;
 const BAND_X1: f32 = BAND_LIST_X + LIST - 1.0;
 
 /// The hint well and wordmark row under the cards.
-const HINT_Y: f32 = FOOT2 + 1.0 + GAP;
+const HINT_Y: f32 = FOOT3 + 1.0 + GAP;
 const HINT_H: f32 = 22.0;
 const HEIGHT: f32 = HINT_Y + HINT_H + GAP;
 /// Radio lists: rows 16 px apart, centred in their card.
 const MID2: f32 = (TOP2 + FOOT2 + 1.0) / 2.0;
 const MID1: f32 = (TOP1 + FOOT1 + 1.0) / 2.0;
 
-const CARDS: [Card; 6] = [
+const CARDS: [Card; 8] = [
     Card { x0: MIX_X0, x1: MIX_X1, y0: TOP1, y1: FOOT1, heading: "MIXER" },
     Card { x0: NOISE_X0, x1: NOISE_X1, y0: TOP1, y1: FOOT1, heading: "NOISE" },
     Card { x0: IN_X0, x1: IN_X1, y0: TOP1, y1: FOOT1, heading: "INPUTS" },
     Card { x0: LR_X0, x1: LR_X1, y0: TOP1, y1: FOOT1, heading: "L/R" },
     Card { x0: ENV_X0, x1: ENV_X1, y0: TOP2, y1: FOOT2, heading: "ENVELOPE" },
     Card { x0: BAND_X0, x1: BAND_X1, y0: TOP2, y1: FOOT2, heading: "BANDS" },
+    Card { x0: MOD_X0, x1: MOD_X1, y0: TOP3, y1: FOOT3, heading: "MODULATION" },
+    Card { x0: SHAPE_X0, x1: SHAPE_X1, y0: TOP3, y1: FOOT3, heading: "ENVELOPE SHAPE" },
 ];
 
 const fn knob(id: &'static str, x0: f32, k: f32, top: f32, caption: &'static str) -> Control {
     Control::Knob { id, cx: x0 + SIDE + k * PITCH, cy: top + KNOB_DY, r: KNOB_R, caption, bipolar: false }
 }
 
-const CONTROLS: [Control; 17] = [
+const CONTROLS: [Control; 24] = [
     knob("wet", MIX_X0, 0.0, TOP1, "WET"),
     knob("mod", MIX_X0, 1.0, TOP1, "MOD"),
     knob("mod_hp", MIX_X0, 2.0, TOP1, "MOD HP"),
@@ -160,6 +190,13 @@ const CONTROLS: [Control; 17] = [
     knob("bands", BAND_X0, 0.0, TOP2, "COUNT"),
     knob("width", BAND_X0, 1.0, TOP2, "WIDTH"),
     Control::Choice { id: "order", x: BAND_LIST_X, top: MID2 - 32.0, names: &["ORDER 1", "ORDER 2", "ORDER 3", "ORDER 4"] },
+    knob("mouth", MOD_X0, 0.0, TOP3, "WIDTH"),
+    knob("mod_pitch", MOD_X0, 1.0, TOP3, "PITCH"),
+    knob("unison_order", MOD_X0, 2.0, TOP3, "UNISON"),
+    knob("unison_shift", MOD_X0, 3.0, TOP3, "SHIFT"),
+    knob("unison_pan", MOD_X0, 4.0, TOP3, "PAN"),
+    knob("attack_curve", SHAPE_X0, 0.0, TOP3, "ATTACK"),
+    knob("release_curve", SHAPE_X0, 1.0, TOP3, "RELEASE"),
 ];
 
 pub const SPEC: &Spec = &Spec {
@@ -190,8 +227,8 @@ pub const SPEC: &Spec = &Spec {
 /// [`SETTINGS`] order) over it.
 pub fn settings(raw: &[u8], v: &[i32]) -> dsp::Settings {
     let mut s = dsp::Settings::from_state(raw).unwrap_or_default();
-    for (k, &f) in FIELDS.iter().enumerate().take(LR) {
-        if let Some(&x) = v.get(k) {
+    for (k, &f) in FIELDS.iter().enumerate() {
+        if k != LR && let Some(&x) = v.get(k) {
             s.v[f] = x;
         }
     }
@@ -230,8 +267,14 @@ fn text(k: usize, v: i32) -> String {
         WIDTH => format!("{}%", (dsp::width(v) * 100.0).round()),
         RMS => if v == 1 { "RMS" } else { "Peak" }.into(),
         ORDER | BANDS => v.to_string(),
+        MOUTH => format!("{:.2}×", dsp::mouth(v)),
+        PITCH | UNISON_SHIFT => format!("{v} cents"),
+        UNISON_PAN => format!("{}%", ((f64::from(v) - 128.0) / 1.28).round()),
+        UNISON_ORDER if v == 0 => "Off".into(),
+        UNISON_ORDER => v.to_string(),
+        ATTACK_CURVE | RELEASE_CURVE => format!("{:.2}×", dsp::curve_power(v)),
         MOD_INPUT | CAR_INPUT => match v {
-            v if v < 0 => "None".into(),
+            v if v < 0 => "Internal carrier".into(),
             0 => "Own track".into(),
             v => format!("Input {v}"),
         },
@@ -262,9 +305,14 @@ fn parse(k: usize, s: &str) -> Option<i32> {
             "peak" | "0" => Some(0),
             _ => None,
         },
-        ORDER | BANDS => Some((leading_number(&low)?.round() as i32).clamp(range.0, range.1)),
+        ORDER | BANDS | PITCH | UNISON_SHIFT => Some((leading_number(&low)?.round() as i32).clamp(range.0, range.1)),
+        MOUTH => Some(nearest_rising(range, leading_number(&low)?, dsp::mouth)),
+        ATTACK_CURVE | RELEASE_CURVE => Some(nearest_rising(range, leading_number(&low)?, dsp::curve_power)),
+        UNISON_PAN => Some(((leading_number(&low)? * 1.28).round() as i32 + 128).clamp(range.0, range.1)),
+        UNISON_ORDER if low == "off" => Some(0),
+        UNISON_ORDER => Some((leading_number(&low)?.round() as i32).clamp(range.0, range.1)),
         MOD_INPUT | CAR_INPUT => {
-            if low.starts_with("none") || low == "---" {
+            if low.starts_with("internal") || low.starts_with("none") || low == "---" {
                 (range.0 < 0).then_some(-1)
             } else if low.starts_with("own") || low == "0" {
                 Some(0)
@@ -295,6 +343,7 @@ impl Sound for Alone {
         let s = settings(&dsp::default_state(), v);
         self.lr = s.lr;
         self.v.set(s.params());
+        self.v.set_internal_carrier(s.internal_carrier());
     }
     fn set_sample_rate(&mut self, rate: u32) {
         self.v.set_sample_rate(rate);
@@ -331,10 +380,11 @@ mod tests {
     use super::*;
     use crate::params::{default_state, fl_from_plugin_state, plugin_state_from_fl, to_fl, values_of};
 
-    /// The editor is 593 x 284 (spec §4), the L/R card ending 6 px from its right edge.
+    /// The L/R card ends 6 px from the right edge and the modulation controls fit on the third row.
     #[test]
-    fn the_editor_is_593_by_284() {
-        assert_eq!(SPEC.size, (593, 284));
+    fn the_editor_contains_the_modulation_controls() {
+        assert_eq!(SPEC.size, (593, 409));
+        assert!(FOOT3 < HINT_Y && SHAPE_X1 < WIDTH_PX - GAP);
         assert_eq!(WIDTH_PX - (LR_X1 + 1.0), GAP);
         assert_eq!(LR_X0 - (IN_X1 + 1.0), GAP);
     }
@@ -360,11 +410,12 @@ mod tests {
         fl.extend(&b[84..]);
         let mut vals = values_of(SPEC, &fl);
         assert_eq!(vals, SPEC.start());
-        (vals[BANDS], vals[CAR_INPUT], vals[LR]) = (20, -1, 1);
+        (vals[BANDS], vals[CAR_INPUT], vals[LR], vals[PITCH], vals[UNISON_ORDER]) = (20, -1, 1, 400, 2);
         let out = to_fl(SPEC, &vals, &fl);
         assert_eq!(out.len(), fl.len());
         let s = dsp::Settings::from_state(&out).unwrap();
         assert_eq!((s.v[dsp::BANDS], s.v[dsp::CAR_INPUT], s.lr), (20, -1, true));
+        assert_eq!((s.params().pitch, s.params().unison), (4.0, 2));
         assert_eq!(&out[..1068], &fl[..1068], "the curves are kept");
         assert_eq!(s.v[dsp::SG], 150, "an int no setting covers is kept");
         assert_eq!(fl_from_plugin_state(SPEC, &plugin_state_from_fl(SPEC, &out)), Some(out.clone()));
@@ -386,7 +437,7 @@ mod tests {
         assert_eq!(text(HOLD, 1666), "0.91ms");
         assert_eq!(text(ATTACK, 1115), "2.00ms");
         assert_eq!(text(WIDTH, 349), "75%");
-        assert_eq!(text(CAR_INPUT, -1), "None");
+        assert_eq!(text(CAR_INPUT, -1), "Internal carrier");
         assert_eq!(text(MOD_INPUT, 0), "Own track");
         assert_eq!(text(CAR_INPUT, 2), "Input 2");
         assert_eq!(parse(CAR_INPUT, "---"), Some(-1));

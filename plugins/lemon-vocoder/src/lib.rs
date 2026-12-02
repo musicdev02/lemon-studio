@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -78,6 +79,7 @@ impl LemonVocoder {
         if s != self.now {
             self.now = s;
             self.dsp.set(s.params());
+            self.dsp.set_internal_carrier(s.internal_carrier());
         }
     }
 
@@ -104,6 +106,7 @@ impl Plugin for LemonVocoder {
         names: PortNames { aux_inputs: &["Sidechain"], ..PortNames::const_default() },
         ..AudioIOLayout::const_default()
     }];
+    const MIDI_INPUT: MidiConfig = MidiConfig::Basic;
     const SAMPLE_ACCURATE_AUTOMATION: bool = false;
 
     type SysExMessage = ();
@@ -132,7 +135,7 @@ impl Plugin for LemonVocoder {
         self.dsp.reset();
     }
 
-    fn process(&mut self, buffer: &mut Buffer, aux: &mut AuxiliaryBuffers, _ctx: &mut impl ProcessContext<Self>) -> ProcessStatus {
+    fn process(&mut self, buffer: &mut Buffer, aux: &mut AuxiliaryBuffers, ctx: &mut impl ProcessContext<Self>) -> ProcessStatus {
         self.apply();
         let n = buffer.samples();
         if self.own[0].len() < n {
@@ -157,7 +160,20 @@ impl Plugin for LemonVocoder {
         }
         let (m, c) = self.now.routing().pick((&self.own[0][..n], &self.own[1][..n]), (&self.side[0][..n], &self.side[1][..n]), &self.silent[..n]);
         let [ol, or] = &mut self.out;
-        self.dsp.process(m, c, (&mut ol[..n], &mut or[..n]));
+        let mut at = 0;
+        while let Some(event) = ctx.next_event() {
+            let end = (event.timing() as usize).min(n);
+            if end > at {
+                self.dsp.process((&m.0[at..end], &m.1[at..end]), (&c.0[at..end], &c.1[at..end]), (&mut ol[at..end], &mut or[at..end]));
+                at = end;
+            }
+            match event {
+                NoteEvent::NoteOn { note, .. } => self.dsp.carrier_key(note, true),
+                NoteEvent::NoteOff { note, .. } | NoteEvent::Choke { note, .. } => self.dsp.carrier_key(note, false),
+                _ => {}
+            }
+        }
+        self.dsp.process((&m.0[at..n], &m.1[at..n]), (&c.0[at..n], &c.1[at..n]), (&mut ol[at..n], &mut or[at..n]));
         main[0][..n].copy_from_slice(&self.out[0][..n]);
         main[1][..n].copy_from_slice(&self.out[1][..n]);
         // The envelopes ring out after the input stops.
