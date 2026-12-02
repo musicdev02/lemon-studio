@@ -30,6 +30,7 @@ pub struct LemonVocoder {
     params: Arc<FxParams>,
     shared: Arc<Shared>,
     raw: Vec<u8>,
+    raw_settings: Settings,
     raw_seen: u64,
     dsp: Vocoder,
     /// What the vocoder plays (kept to see changes without rebuilding it).
@@ -49,6 +50,7 @@ impl Default for LemonVocoder {
             shared: Arc::new(Shared::default()),
             raw: lemon_small_fx::params::default_state(SPEC),
             raw_seen: u64::MAX,
+            raw_settings: now,
             dsp: Vocoder::new(44100, now.params()),
             now,
             own: Default::default(),
@@ -67,11 +69,12 @@ impl LemonVocoder {
         if v != self.raw_seen {
             if let Ok(b) = self.params.raw.try_read() {
                 self.raw.clone_from(&b);
+                self.raw_settings = Settings::from_state(&b).unwrap_or_default();
                 self.raw_seen = v;
             }
         }
         let s: [i32; MAX] = self.params.settings(&self.raw);
-        vc::settings(&self.raw, &s[..SPEC.settings.len()])
+        vc::apply_settings(self.raw_settings, &s[..SPEC.settings.len()])
     }
 
     fn apply(&mut self) {

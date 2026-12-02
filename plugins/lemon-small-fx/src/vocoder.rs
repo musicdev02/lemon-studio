@@ -226,7 +226,10 @@ pub const SPEC: &Spec = &Spec {
 /// What the vocoder plays: the saved state (`raw`: its curves and the ints no setting covers) with the settings `v` (in
 /// [`SETTINGS`] order) over it.
 pub fn settings(raw: &[u8], v: &[i32]) -> dsp::Settings {
-    let mut s = dsp::Settings::from_state(raw).unwrap_or_default();
+    apply_settings(dsp::Settings::from_state(raw).unwrap_or_default(), v)
+}
+
+pub fn apply_settings(mut s: dsp::Settings, v: &[i32]) -> dsp::Settings {
     for (k, &f) in FIELDS.iter().enumerate() {
         if k != LR && let Some(&x) = v.get(k) {
             s.v[f] = x;

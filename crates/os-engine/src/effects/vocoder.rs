@@ -161,6 +161,62 @@ impl Carrier {
     }
 }
 
+const MAPPING_POINTS: usize = 65;
+
+/// The saved mapping curves sampled on a common grid.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BandMappings([[f32; MAPPING_POINTS]; CURVES]);
+
+impl Default for BandMappings {
+    fn default() -> Self {
+        Self(std::array::from_fn(|curve| {
+            let (lo, hi) = default_levels()[curve];
+            std::array::from_fn(|point| {
+                let x = point as f64 / (MAPPING_POINTS - 1) as f64;
+                (lo * (1.0 - x) + hi * x) as f32
+            })
+        }))
+    }
+}
+
+impl BandMappings {
+    fn of(state: &[u8], positions: &[(usize, usize); CURVES]) -> Self {
+        use os_dsp::curve::{Curve, MAP, map_at};
+        use os_dsp::num::Reader;
+
+        let mut out = Self::default();
+        for (k, &(first, points)) in positions.iter().enumerate() {
+            if points > 4096 {
+                continue;
+            }
+            let mut reader = Reader::new(&state[first - 12..]);
+            if let Some(mut c) = Curve::read(&mut reader, MAP) {
+                if c.points.iter().any(|p| !p.dist.is_finite() || !p.level.is_finite() || !p.tension.is_finite()) {
+                    continue;
+                }
+                c.keep_sytrus();
+                for (i, value) in out.0[k].iter_mut().enumerate() {
+                    let x = i as f64 / (MAPPING_POINTS - 1) as f64;
+                    let mapped = map_at(&c, x, 0.0);
+                    if mapped.is_finite() {
+                        *value = mapped.clamp(0.0, 1.0);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn get(&self, curve: usize, position: f64) -> f64 {
+        let points = &self.0[curve];
+        let x = position.clamp(0.0, 1.0) * (MAPPING_POINTS - 1) as f64;
+        let i = x as usize;
+        let a = f64::from(points[i]);
+        let b = f64::from(points[(i + 1).min(MAPPING_POINTS - 1)]);
+        a + (b - a) * x.fract()
+    }
+}
+
 /// The vocoder's settings in plain units.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Params {
@@ -185,6 +241,7 @@ pub struct Params {
     /// Shapes the attack and release envelopes (1 keeps the exponential response).
     pub attack_curve: f64,
     pub release_curve: f64,
+    pub mapping: Option<BandMappings>,
     /// Envelope times in milliseconds.
     pub attack_ms: f64,
     pub release_ms: f64,
@@ -218,6 +275,7 @@ impl Default for Params {
             unison_pan: 0.0,
             attack_curve: 1.0,
             release_curve: 1.0,
+            mapping: None,
             attack_ms: 2.0,
             release_ms: 40.0,
             hold_ms: 5.0,
@@ -238,7 +296,10 @@ impl Params {
     pub fn centres(&self) -> Vec<f64> {
         let n = self.bands.clamp(MIN_BANDS, MAX_BANDS);
         let (lo, hi) = (self.low_hz.max(1.0), self.high_hz.max(self.low_hz.max(1.0) * 1.01));
-        (0..n).map(|b| lo * (hi / lo).powf(b as f64 / (n - 1) as f64)).collect()
+        (0..n).map(|b| {
+            let x = b as f64 / (n - 1) as f64;
+            self.mapping.as_ref().map_or_else(|| lo * (hi / lo).powf(x), |m| distribution_hz(m.get(DISTRIBUTION, x)))
+        }).collect()
     }
 
     /// A band's width in octaves.
@@ -371,6 +432,13 @@ struct Band {
     c: Coefs,
     modulator: [Follower; MAX_UNISON],
     car: [[State; MAX_ORDER]; 2],
+    dry: [State; 2],
+    envelope: Envelope,
+    gain: [f64; 2],
+    offset: f64,
+    gate: f64,
+    pass: f64,
+    saturation: f64,
 }
 
 /// A gain that glides to its target over about 10 ms (no zipper noise on automation).
@@ -400,7 +468,6 @@ pub struct Vocoder {
     hp_s: [State; 2],
     lp_s: [State; 2],
     nhp_s: State,
-    envelope: Envelope,
     kg: f64,
     unison: usize,
     unison_gains: [[f64; 2]; MAX_UNISON],
@@ -424,7 +491,6 @@ impl Vocoder {
             hp_s: [State::default(); 2],
             lp_s: [State::default(); 2],
             nhp_s: State::default(),
-            envelope: Envelope::default(),
             kg: 1.0,
             unison: 1,
             unison_gains: [[0.0; 2]; MAX_UNISON],
@@ -482,6 +548,7 @@ impl Vocoder {
         self.carrier.reset();
         for b in &mut self.bands {
             b.car = [[State::default(); MAX_ORDER]; 2];
+            b.dry = [State::default(); 2];
             for m in &mut b.modulator {
                 *m = Follower { c: m.c, ..Follower::default() };
             }
@@ -498,7 +565,9 @@ impl Vocoder {
         let p = self.p;
         let rate = self.rate;
         let oct = p.octaves();
-        let centres: Vec<f64> = p.centres().into_iter().filter(|&f| f < rate * 0.45).collect();
+        let centres = p.centres();
+        let bands = centres.len();
+        let centres: Vec<_> = centres.into_iter().enumerate().filter(|&(_, f)| f < rate * 0.45).collect();
         self.unison = p.unison.clamp(1, MAX_UNISON);
         let mut ratios = [1.0; MAX_UNISON];
         for (voice, ratio) in ratios[..self.unison].iter_mut().enumerate() {
@@ -507,29 +576,46 @@ impl Vocoder {
             let pan = (p.unison_pan * offset).clamp(-1.0, 1.0);
             self.unison_gains[voice] = [(1.0 - pan.max(0.0)) / self.unison as f64, (1.0 + pan.min(0.0)) / self.unison as f64];
         }
-        let analysis_octaves = (oct * p.mod_width).clamp(0.01, 4.0);
-        self.bands.resize_with(centres.len(), Band::default);
-        for (b, f) in self.bands.iter_mut().zip(centres) {
-            b.c = Coefs::band(f, oct, rate);
-            for (m, ratio) in b.modulator[..self.unison].iter_mut().zip(ratios) {
-                let hz = f * ratio;
-                m.c = if hz < rate * 0.45 { Coefs::band(hz, analysis_octaves, rate) } else { Coefs::default() };
-            }
-        }
         self.order = p.order.clamp(1, MAX_ORDER);
         self.hp = Coefs::pass(p.mod_hp_hz, rate, true);
         self.lp = Coefs::pass(p.car_lp_hz, rate, false);
         self.nhp = Coefs::pass(p.noise_hp_hz, rate, true);
         let step = |ms: f64| if ms <= 0.0 { 1.0 } else { 1.0 - (-1000.0 / (ms * rate)).exp() };
-        self.envelope = Envelope {
-            attack: step(p.attack_ms),
-            release: step(p.release_ms),
-            attack_curve: p.attack_curve,
-            release_curve: p.release_curve,
-            window: step(p.hold_ms.max(0.5)),
-            hold: (p.hold_ms.max(0.0) * rate / 1000.0).round() as u32,
-            rms: p.rms,
-        };
+        self.bands.resize_with(centres.len(), Band::default);
+        for (b, (i, f)) in self.bands.iter_mut().zip(centres) {
+            let x = i as f64 / (bands - 1) as f64;
+            let map = |curve, neutral| p.mapping.as_ref().map_or(neutral, |m| m.get(curve, x));
+            let time = |curve| (6.0 * (map(curve, 0.5) - 0.5)).exp2();
+            let level = |curve| {
+                let t = map(curve, 0.5);
+                if t < 0.5 { 2.0 * t } else { (4.0 * (t - 0.5)).exp2() }
+            };
+            let pan = 2.0 * (map(MAP_PAN, 0.5) - 0.5);
+            let gain = level(MAP_GAIN);
+            b.gain = [gain * (1.0 - pan.max(0.0)), gain * (1.0 + pan.min(0.0))];
+            b.offset = (map(MAP_OFFSET, 0.5) - 0.5) * 2.0;
+            b.gate = map(MAP_NOISE, 0.0);
+            b.pass = map(MAP_PASS, 0.0) * 2.0;
+            b.saturation = map(MAP_SATURATION, 0.0);
+            let hold_ms = p.hold_ms * time(MAP_HOLD);
+            b.envelope = Envelope {
+                attack: step(p.attack_ms * time(MAP_ATTACK)),
+                release: step(p.release_ms * time(MAP_RELEASE)),
+                attack_curve: p.attack_curve,
+                release_curve: p.release_curve,
+                window: step(hold_ms.max(0.5)),
+                hold: (hold_ms.max(0.0) * rate / 1000.0).round() as u32,
+                rms: p.rms,
+            };
+            let oct = (oct * time(MAP_WIDTH)).clamp(0.01, 4.0);
+            b.c = Coefs::band(f, oct, rate);
+            let analysis_octaves = (oct * p.mod_width).clamp(0.01, 4.0);
+            let shift = (2.0 * (0.5 - map(MAP_PITCH, 0.5))).exp2();
+            for (m, ratio) in b.modulator[..self.unison].iter_mut().zip(ratios) {
+                let hz = f * ratio * shift;
+                m.c = if hz < rate * 0.45 { Coefs::band(hz, analysis_octaves, rate) } else { Coefs::default() };
+            }
+        }
         self.kg = step(10.0);
         // The bands' sum is louder with steeper filters' narrower skirts made up (each section narrows the band).
         let wet = p.wet * MAKEUP * (self.order as f64).sqrt();
@@ -571,10 +657,15 @@ impl Vocoder {
             let m = 0.5 * (ml + mr);
             let (xl, xr) = (cl + nz, cr + nz);
             let (mut yl, mut yr) = (0.0, 0.0);
+            let mut passthrough = [ml, mr];
             for b in &mut self.bands {
                 let mut level = [0.0; 2];
                 for (mc, [left, right]) in b.modulator[..self.unison].iter_mut().zip(self.unison_gains) {
-                    let amp = mc.run(m, order, &self.envelope);
+                    let mut amp = (mc.run(m, order, &b.envelope) - b.gate).max(0.0);
+                    if b.saturation > 0.0 && let Some(mapping) = &self.p.mapping {
+                        let shaped = mapping.get(MAP_SAT_SHAPE, amp);
+                        amp += (shaped - amp) * b.saturation;
+                    }
                     level[0] += amp * left;
                     level[1] += amp * right;
                 }
@@ -586,11 +677,15 @@ impl Vocoder {
                 for s in &mut b.car[1][..order] {
                     r = s.run(&b.c, r);
                 }
-                yl += l * level[0];
-                yr += r * level[1];
+                yl += l * (level[0] * b.gain[0] + b.offset).max(0.0);
+                yr += r * (level[1] * b.gain[1] + b.offset).max(0.0);
+                if b.pass != 0.0 {
+                    passthrough[0] += b.dry[0].run(&b.c, ml) * b.pass;
+                    passthrough[1] += b.dry[1].run(&b.c, mr) * b.pass;
+                }
             }
-            let hl = self.hp_s[0].run(&self.hp, ml);
-            let hr = self.hp_s[1].run(&self.hp, mr);
+            let hl = self.hp_s[0].run(&self.hp, passthrough[0]);
+            let hr = self.hp_s[1].run(&self.hp, passthrough[1]);
             let ll = self.lp_s[0].run(&self.lp, cl);
             let lr = self.lp_s[1].run(&self.lp, cr);
             out.0[i] = (yl * wet + hl * mod_level + ll * car_level) as f32;
@@ -598,7 +693,7 @@ impl Vocoder {
         }
         for b in &mut self.bands {
             let [c0, c1] = &mut b.car;
-            for s in c0.iter_mut().chain(c1.iter_mut()) {
+            for s in c0.iter_mut().chain(c1.iter_mut()).chain(&mut b.dry) {
                 s.flush();
             }
             for follower in &mut b.modulator[..self.unison] {
@@ -628,6 +723,18 @@ pub const HEADER: i32 = 0x0008_0003;
 pub const CURVES: usize = 13;
 /// The band distribution's curve (its first and last level give the lowest and the highest band).
 pub const DISTRIBUTION: usize = 8;
+const MAP_GAIN: usize = 0;
+const MAP_PAN: usize = 1;
+const MAP_OFFSET: usize = 2;
+const MAP_NOISE: usize = 3;
+const MAP_PASS: usize = 4;
+const MAP_HOLD: usize = 5;
+const MAP_ATTACK: usize = 6;
+const MAP_RELEASE: usize = 7;
+const MAP_WIDTH: usize = 9;
+const MAP_PITCH: usize = 10;
+const MAP_SATURATION: usize = 11;
+const MAP_SAT_SHAPE: usize = 12;
 /// The settings' ints after the curves.
 pub const INTS: usize = 27;
 /// The switch bytes after the ints.
@@ -677,10 +784,8 @@ pub fn default_span() -> (f64, f64) {
 /// A new instance's saved state: the header, 13 two-point curves, the ints, the switches, an empty carrier name and
 /// one latched note (60).
 pub fn default_state() -> Vec<u8> {
-    let (lo, hi) = default_span();
-    let levels = [(0.5, 0.5), (0.5, 0.5), (0.5, 0.5), (0.0, 0.0), (0.0, 0.0), (0.5, 0.5), (0.5, 0.5), (0.5, 0.5), (lo, hi), (0.5, 0.5), (0.5, 0.5), (0.0, 0.0), (0.0, 1.0)];
     let mut b = HEADER.to_le_bytes().to_vec();
-    for (y0, y1) in levels {
+    for (y0, y1) in default_levels() {
         for v in [3i32, 3, 2] {
             b.extend(v.to_le_bytes());
         }
@@ -699,6 +804,11 @@ pub fn default_state() -> Vec<u8> {
     b.extend(1i32.to_le_bytes());
     b.extend(60i32.to_le_bytes());
     b
+}
+
+fn default_levels() -> [(f64, f64); CURVES] {
+    let (lo, hi) = default_span();
+    [(0.5, 0.5), (0.5, 0.5), (0.5, 0.5), (0.0, 0.0), (0.0, 0.0), (0.5, 0.5), (0.5, 0.5), (0.5, 0.5), (lo, hi), (0.5, 0.5), (0.5, 0.5), (0.0, 0.0), (0.0, 1.0)]
 }
 
 /// The curves' points: for each, (start, count) of its points' bytes; `None` when they do not parse.
@@ -733,11 +843,12 @@ pub struct Settings {
     /// The band distribution's first and last level.
     pub span: (f64, f64),
     pub carrier: CarrierSettings,
+    pub mapping: BandMappings,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { v: DEFAULTS, lr: false, span: default_span(), carrier: CarrierSettings::default() }
+        Settings { v: DEFAULTS, lr: false, span: default_span(), carrier: CarrierSettings::default(), mapping: BandMappings::default() }
     }
 }
 
@@ -748,7 +859,7 @@ impl Settings {
         let v = std::array::from_fn(|k| i32::from_le_bytes(b[o + 4 * k..o + 4 * k + 4].try_into().unwrap()));
         let lr = b.get(o + 4 * INTS + LR_BYTE).is_some_and(|x| x & 1 != 0);
         let carrier = b.get(o + 4 * INTS + SWITCHES..).and_then(CarrierSettings::from_state).unwrap_or_default();
-        Some(Settings { v, lr, span: span_of(b, at[DISTRIBUTION]).unwrap_or(default_span()), carrier })
+        Some(Settings { v, lr, span: span_of(b, at[DISTRIBUTION]).unwrap_or(default_span()), carrier, mapping: BandMappings::of(b, &at) })
     }
 
     /// The vocoder's settings in plain units.
@@ -768,6 +879,7 @@ impl Settings {
             unison_pan: (f64::from(v[UNISON_PAN]) / 128.0 - 1.0).clamp(-1.0, 1.0),
             attack_curve: curve_power(v[ATTACK_CURVE].clamp(-2000, 2000)),
             release_curve: curve_power(v[RELEASE_CURVE].clamp(-2000, 2000)),
+            mapping: Some(self.mapping),
             attack_ms: time_ms(v[ATTACK], 1000.0),
             release_ms: time_ms(v[RELEASE], 2000.0),
             hold_ms: time_ms(v[HOLD], 250.0),
@@ -1166,6 +1278,35 @@ mod tests {
         // L/R interlaced: modulator left, carrier right of the own audio.
         let lr = Settings { lr: true, ..d };
         assert_eq!(VocoderFx::new(44100, &lr).key_input(), 0);
+    }
+
+    #[test]
+    fn saved_band_maps_affect_the_filter_bank_and_stereo_gain() {
+        let mut raw = default_state();
+        let (_, points) = curves(&raw).unwrap();
+        let write = |raw: &mut [u8], curve: usize, point: usize, level: f64| {
+            let at = points[curve].0 + 24 * point + 8;
+            raw[at..at + 8].copy_from_slice(&level.to_le_bytes());
+        };
+        write(&mut raw, MAP_PAN, 0, 0.0);
+        write(&mut raw, MAP_PAN, 1, 0.0);
+        write(&mut raw, DISTRIBUTION, 0, 0.2);
+        write(&mut raw, DISTRIBUTION, 1, 0.8);
+
+        let mut settings = Settings::from_state(&raw).unwrap();
+        settings.v[MOD] = 0;
+        let p = settings.params();
+        let centres = p.centres();
+        assert!((centres[0] - distribution_hz(0.2)).abs() < 0.05);
+        assert!((centres[centres.len() - 1] - distribution_hz(0.8)).abs() < 0.05);
+
+        let n = 15000;
+        let m = sine(n, 1000.0, 0.5);
+        let c = white(n, 11);
+        let (mut l, mut r) = (vec![0.0; n], vec![0.0; n]);
+        Vocoder::new(44100, p).process((&m, &m), (&c, &c), (&mut l, &mut r));
+        assert!(band_energy(&l[4000..], 1000.0) > 1e-5);
+        assert!(r.iter().all(|sample| *sample == 0.0));
     }
 
     #[test]
