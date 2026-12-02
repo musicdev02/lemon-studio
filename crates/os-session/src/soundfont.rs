@@ -469,7 +469,7 @@ mod tests {
         let mut r = session(reopened);
         sync_soundfont(&mut r);
 
-        let (initial, damper_hold, damper_tail, latched, both, after) = {
+        let (initial, expression, damper_hold, damper_tail, latched, both, after) = {
             let mut p = r.plugins.hosted[&row].plugin.lock().unwrap();
             let attack = |p: &mut dyn os_host::Plugin, key, channel, id| {
                 p.scheduled_note_start(0, key, 100.0 / 128.0, 0.0, NoteLevels { channel, ..Default::default() }, id);
@@ -482,6 +482,10 @@ mod tests {
             attack(&mut *p, 60, 2, 1);
             attack(&mut *p, 62, 5, 2);
             let initial = render(&mut *p, 4096, 1024);
+            let expression = [64, 0, 127].map(|value| {
+                p.midi(0, [0xb2, 11, value]);
+                render(&mut *p, 4096, 1024)
+            });
             p.midi(0, [0xb2, 64, 64]); // Lowest on value, channel 3 in the rack.
             p.scheduled_note_off(0, 60, None, 1);
             p.scheduled_note_off(0, 62, None, 2);
@@ -503,7 +507,7 @@ mod tests {
             let both = render(&mut *p, 8192, 4096);
             p.midi(0, [0xb2, 64, 0]);
             let after = render(&mut *p, 8192, 4096);
-            (initial, damper_hold, damper_tail, latched, both, after)
+            (initial, expression, damper_hold, damper_tail, latched, both, after)
         };
         assert_eq!(r.plugins.soundfont_file_state(row), Some(bytes));
         drop(r);
@@ -511,7 +515,13 @@ mod tests {
         crate::plugins::sweep_retired();
         std::fs::remove_dir_all(dir).unwrap();
         eprintln!("SoundFont pedal peaks: initial {initial:?}, damper {damper_hold:?}, tail {damper_tail:?}, sostenuto {latched:?}, transfer {both:?}, up {after:?}");
+        eprintln!("Held SoundFont CC11 stereo peaks for 64, 0, and 127: {expression:?}");
         assert!(initial.iter().all(|v| *v > 0.1));
+        let [half, low, restored] = expression;
+        assert!((0.4..0.8).contains(&(half[0] / initial[0])) && low[0] < initial[0] * 0.03,
+            "CC11 should attenuate the already-held left note: {initial:?}, {expression:?}");
+        assert!((restored[0] - initial[0]).abs() < 0.001);
+        assert!(expression.iter().all(|p| (p[1] - initial[1]).abs() < 0.001), "CC11 must stay on its MIDI channel");
         for [left, right] in [damper_hold, latched, both] {
             assert!(left > 0.1 && right < 1e-6, "only the covered note should sound: {left}, {right}");
         }

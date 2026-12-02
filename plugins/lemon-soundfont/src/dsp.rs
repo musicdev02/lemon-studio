@@ -477,23 +477,23 @@ fn classic_dest(m: &Modulator, mode: Mode) -> usize {
     if mode == Mode::Classic && m.src & 0xFF == 0x81 && d == g::VIBLFO_TO_PITCH { g::MODLFO_TO_PITCH } else { d }
 }
 
-/// Pitch depth of the modulation and vibrato LFOs. Retain their merged SoundFont modulators so held
-/// voices can follow controller changes without restarting either oscillator.
-struct LfoPitch {
+/// Modulation LFO pitch depth, vibrato LFO pitch depth, and attenuation. Retain the merged
+/// SoundFont modulators for these destinations so controller changes reach held voices.
+struct LiveModulation {
     key: u8,
     velocity: f64,
-    base: [f64; 2],
-    depth: [f64; 2],
+    base: [f64; 3],
+    values: [f64; 3],
     modulators: Vec<(usize, Modulator)>,
 }
 
-impl LfoPitch {
+impl LiveModulation {
     fn update(&mut self, c: &Controls) {
-        let mut offsets = [0.0; 2];
-        for (lfo, m) in &self.modulators {
-            offsets[*lfo] += modulator_value(m, self.key, self.velocity, c);
+        let mut offsets = [0.0; 3];
+        for (destination, m) in &self.modulators {
+            offsets[*destination] += modulator_value(m, self.key, self.velocity, c);
         }
-        self.depth = [self.base[0] + offsets[0], self.base[1] + offsets[1]];
+        self.values = std::array::from_fn(|i| self.base[i] + offsets[i]);
     }
 }
 
@@ -518,6 +518,7 @@ pub struct Voice {
     inc: f64,
     released: bool,
     mode: Mode,
+    base_gain: f64,
     gain: f64,
     zone_pan: f32,
     pan: (f64, f64),
@@ -530,7 +531,7 @@ pub struct Voice {
     fc: f64,
     q: f64,
     cut: Option<CutoffSetting>,
-    lfo_pitch: LfoPitch,
+    modulation: LiveModulation,
     menv_pitch: f64,
     mod_lfo_fc: f64,
     menv_fc: f64,
@@ -559,14 +560,19 @@ impl Voice {
         let m = modulate(spec, keynum, f64::from(velb), c, mode);
         let vibrato_override = ov.lfo_amount.map(|a| mode.lfo_depth(a));
         let gv = |op: usize| f64::from(spec.gens[op]) + m[op];
-        let lfo_pitch = LfoPitch {
+        let modulation = LiveModulation {
             key: keynum,
             velocity: f64::from(velb),
-            base: [f64::from(spec.gens[g::MODLFO_TO_PITCH]), vibrato_override.unwrap_or(f64::from(spec.gens[g::VIBLFO_TO_PITCH]))],
-            depth: [gv(g::MODLFO_TO_PITCH), vibrato_override.unwrap_or(gv(g::VIBLFO_TO_PITCH))],
-            modulators: spec.mods.iter().filter(|m| m.amount != 0).filter_map(|m| match classic_dest(m, mode) {
+            base: [
+                f64::from(spec.gens[g::MODLFO_TO_PITCH]),
+                vibrato_override.unwrap_or(f64::from(spec.gens[g::VIBLFO_TO_PITCH])),
+                f64::from(spec.gens[g::ATTENUATION]),
+            ],
+            values: [gv(g::MODLFO_TO_PITCH), vibrato_override.unwrap_or(gv(g::VIBLFO_TO_PITCH)), gv(g::ATTENUATION)],
+            modulators: spec.mods.iter().filter(|m| m.amount != 0 && !handled(m, mode)).filter_map(|m| match classic_dest(m, mode) {
                 g::MODLFO_TO_PITCH => Some((0, *m)),
                 g::VIBLFO_TO_PITCH if vibrato_override.is_none() => Some((1, *m)),
+                g::ATTENUATION => Some((2, *m)),
                 _ => None,
             }).collect(),
         };
@@ -641,7 +647,8 @@ impl Voice {
         } else {
             mode.velocity_gain(velb)
         };
-        let gain = f64::from(mode.gain()) * f64::from(velocity_gain) * att;
+        let base_gain = f64::from(mode.gain()) * f64::from(velocity_gain);
+        let gain = base_gain * att;
         let zone_pan = (gv(g::PAN) as f32).clamp(-500.0, 500.0);
         let (pl, pr) = mode.pan_gains(zone_pan);
         let mut v = Voice {
@@ -667,6 +674,7 @@ impl Voice {
             inc,
             released: false,
             mode,
+            base_gain,
             gain,
             zone_pan,
             pan: (f64::from(pl), f64::from(pr)),
@@ -679,7 +687,7 @@ impl Voice {
             fc,
             q,
             cut: None,
-            lfo_pitch,
+            modulation,
             menv_pitch: gv(g::MODENV_TO_PITCH),
             mod_lfo_fc: gv(g::MODLFO_TO_FC),
             menv_fc: gv(g::MODENV_TO_FC),
@@ -787,13 +795,18 @@ impl Voice {
         acc
     }
 
+    fn update_controls(&mut self, c: &Controls) {
+        self.modulation.update(c);
+        self.gain = self.base_gain * f64::from(self.mode.attenuation_gain(self.modulation.values[2] as f32));
+    }
+
     /// Works out the modulated pitch, filter and level for the next block.
     fn update(&mut self, rate: f64, c: &Controls, tuning: f64) {
         let n = f64::from(BLOCK);
         let menv = self.menv.advance(n);
         let ml = self.mod_lfo.advance(n);
         let vl = self.vib_lfo.advance(n);
-        let [mod_pitch, vib_pitch] = self.lfo_pitch.depth;
+        let [mod_pitch, vib_pitch, _] = self.modulation.values;
         let cents = self.tuning + tuning + f64::from(c.bend * c.bend_range) * 100.0 + menv * self.menv_pitch + ml * mod_pitch + vl * vib_pitch;
         self.factor = 2f64.powf(cents / 1200.0);
         self.amp = if self.mod_lfo_vol != 0.0 { 10f64.powf(-(ml * self.mod_lfo_vol) / 200.0) } else { 1.0 };
@@ -899,6 +912,7 @@ pub struct Engine {
     pub controls: Controls,
     voices: Vec<Voice>,
     pedals: [Pedals; MIDI_CHANNELS],
+    expression: [f32; MIDI_CHANNELS],
     ended: Vec<(u8, u8, Option<i32>)>,
     age: u64,
     /// Tuning from the host (semitones), by voice id and key. An entry without an id is for every voice of its key
@@ -922,6 +936,7 @@ impl Engine {
             controls: Controls::default(),
             voices: Vec::with_capacity(MAX_VOICES),
             pedals: [Pedals::default(); MIDI_CHANNELS],
+            expression: [1.0; MIDI_CHANNELS],
             ended: Vec::new(),
             age: 0,
             tunings: Vec::new(),
@@ -958,11 +973,25 @@ impl Engine {
         self.patch = p;
     }
 
-    /// Updates live controller sources and the pitch modulation of voices already sounding.
+    /// Updates controller sources in voices already sounding.
     pub fn edit_controls(&mut self, edit: impl FnOnce(&mut Controls)) {
         edit(&mut self.controls);
+        let mut c = self.controls;
         for voice in &mut self.voices {
-            voice.lfo_pitch.update(&self.controls);
+            c.cc[11] = self.expression.get(usize::from(voice.channel)).copied().unwrap_or(1.0);
+            voice.update_controls(&c);
+        }
+    }
+
+    /// MIDI Expression changes the attenuation modulators of this channel's voices.
+    pub fn set_expression(&mut self, channel: u8, value: f32) {
+        if let Some(slot) = self.expression.get_mut(usize::from(channel)).filter(|_| value.is_finite()) {
+            *slot = value.clamp(0.0, 1.0);
+            let mut c = self.controls;
+            c.cc[11] = *slot;
+            for voice in self.voices.iter_mut().filter(|v| v.channel == channel) {
+                voice.update_controls(&c);
+            }
         }
     }
 
@@ -1016,6 +1045,8 @@ impl Engine {
         }
         self.pin_key_tuning(key);
         // Exclusive classes cut each other's voices.
+        let mut controls = self.controls;
+        controls.cc[11] = self.expression.get(usize::from(channel)).copied().unwrap_or(1.0);
         for s in &specs {
             let ex = s.gens[g::EXCLUSIVE_CLASS];
             if ex != 0 {
@@ -1034,7 +1065,7 @@ impl Engine {
                 }
             }
             self.age += 1;
-            let v = Voice::new(&patch.font, s, channel, key, vel, id, self.rate, self.mode, &self.overrides, &self.controls, self.age);
+            let v = Voice::new(&patch.font, s, channel, key, vel, id, self.rate, self.mode, &self.overrides, &controls, self.age);
             self.voices.push(v);
         }
     }
@@ -1474,11 +1505,11 @@ mod tests {
             font.instruments[0].zones[0].mods.push(wheel(60));
             font.presets[0].zones[0].mods.push(wheel(20));
             e.note_on(60, 100.0 / 128.0, Some(1));
-            assert_eq!(e.voices[0].lfo_pitch.depth, [0.0, 0.0]);
+            assert_eq!(e.voices[0].modulation.values[..2], [0.0, 0.0]);
             e.edit_controls(|c| { c.cc[1] = 1.0; c.pressure = 0.25; });
-            assert_eq!(e.voices[0].lfo_pitch.depth, raised);
+            assert_eq!(e.voices[0].modulation.values[..2], raised);
             e.edit_controls(|c| c.cc[1] = 0.0);
-            assert_eq!(e.voices[0].lfo_pitch.depth, pressure_only);
+            assert_eq!(e.voices[0].modulation.values[..2], pressure_only);
         }
     }
 
@@ -1506,6 +1537,29 @@ mod tests {
         run(&mut e, 512);
         e.note_off_channel(2, 60, Some(3));
         assert_eq!(status(&e), [(false, false, true)]);
+    }
+
+    #[test]
+    fn expression_uses_the_banks_attenuation_modulator_at_start_and_while_held() {
+        for mode in [Mode::Classic, Mode::Modern] {
+            let mut e = engine(&[16384; 8000], 44100, &[(g::ATTENUATION as u16, 100)], mode);
+            let patch = Arc::get_mut(e.patch.as_mut().unwrap()).unwrap();
+            let font = Arc::get_mut(&mut patch.font).unwrap();
+            font.instruments[0].zones[0].mods.push(Modulator {
+                src: 0x058b, dest: g::ATTENUATION as u16, amount: 250, amt_src: 0, transform: 0,
+            });
+            e.set_expression(2, 0.5);
+            e.note_on_channel(2, 60, 100.0 / 128.0, Some(1));
+            e.note_on_channel(5, 60, 100.0 / 128.0, Some(2));
+            let gains = |e: &Engine| [e.voices[0].gain, e.voices[1].gain];
+            let expected = e.voices[0].base_gain * f64::from(mode.attenuation_gain((100.0 + 250.0 * concave(0.5)) as f32));
+            let full = e.voices[0].base_gain * f64::from(mode.attenuation_gain(100.0));
+            assert_eq!(gains(&e), [expected, full]);
+            e.set_expression(5, 0.5);
+            assert_eq!(gains(&e), [expected, expected]);
+            e.set_expression(2, 1.0);
+            assert_eq!(gains(&e), [full, expected]);
+        }
     }
 
     #[test]
