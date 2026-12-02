@@ -545,7 +545,7 @@ mod tests {
         let dir = tempfile_for_recording("loop");
         let part = dir.join("take.raw");
         let raw: Vec<u8> = (0..16).flat_map(|i| (i as f32).to_le_bytes()).collect();
-        std::fs::write(&part, raw).unwrap();
+        std::fs::write(&part, &raw).unwrap();
         let starts = [
             TakeStart { frame: 0, tick: Some(20) },
             TakeStart { frame: 4, tick: Some(16) },
