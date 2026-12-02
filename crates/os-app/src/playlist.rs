@@ -447,6 +447,8 @@ pub enum Cmd {
     /// An audio clip as heard (trims, fades, gain, the channel's settings) rendered to a new sample, which it then plays.
     ClipUniqueSample(usize),
     ClipProperties(usize),
+    ChopClips(Option<usize>),
+    MergeClips,
     ClipHandleValue(usize, Handle),
     SetClipHandle(usize, Handle, f32),
     ClipEditSource(usize),
@@ -2207,6 +2209,8 @@ pub fn options_menu(s: &State, x: f32, y: f32) -> Popup {
             vec![
                 PItem::new("Consolidate arranger selection", Cmd::Consolidate).key("Ctrl+Alt+C"),
                 PItem::new("Export all arranger tracks", Cmd::ExportTracks),
+                PItem::new("Chop selected clips at grid", Cmd::ChopClips(None)),
+                PItem::new("Merge selected clips", Cmd::MergeClips),
                 PItem::new("Quick quantize start times", Cmd::QuantizeStarts),
             ],
         ),
@@ -4256,6 +4260,16 @@ pub fn run(app: &mut App, cmd: Cmd) -> Option<String> {
             app.invalidate();
             return None;
         }
+        Cmd::ChopClips(clip) => {
+            let message = chop_clips(&mut app.state, clip);
+            app.invalidate();
+            return Some(message);
+        }
+        Cmd::MergeClips => {
+            let message = merge_clips(app);
+            app.invalidate();
+            return Some(message);
+        }
         Cmd::ClipProperties(i) => {
             clip_ids(&mut app.state);
             if let Some((id, playback)) = clip_playback(&app.state, i) {
@@ -4398,7 +4412,7 @@ pub fn run(app: &mut App, cmd: Cmd) -> Option<String> {
             Some(format!("Snap: {}", s.playlist.snap.label()))
         }
         Cmd::DeleteSpace => (!arr_edit(s, ARRANGER_EDIT, delete_space)).then(|| "Delete space: make a time selection first (right-drag the ruler)".into()),
-        Cmd::ClipProperties(_) | Cmd::Consolidate | Cmd::ExportTracks | Cmd::QuantizeStarts | Cmd::PointValue(..) | Cmd::ClipPreview(_) | Cmd::TypeIn(_) | Cmd::Reset(_) | Cmd::Remote(_) | Cmd::MidiExt(_) => None,
+        Cmd::ChopClips(_) | Cmd::MergeClips | Cmd::ClipProperties(_) | Cmd::Consolidate | Cmd::ExportTracks | Cmd::QuantizeStarts | Cmd::PointValue(..) | Cmd::ClipPreview(_) | Cmd::TypeIn(_) | Cmd::Reset(_) | Cmd::Remote(_) | Cmd::MidiExt(_) => None,
         Cmd::StretchMode => {
             s.playlist.stretch = !s.playlist.stretch;
             Some(if s.playlist.stretch { "Stretch mode on: resizing an audio clip stretches it".into() } else { "Stretch mode off".into() })
@@ -4924,6 +4938,198 @@ pub fn hsl_rgb(h: f32, s: f32, l: f32) -> Rgb {
     let m = l - c / 2.0;
     let k = |v: f32| ((v + m) * 255.0).round().clamp(0.0, 255.0) as u8;
     Rgb::new(k(r), k(g), k(b))
+}
+
+/// Split a clip at the active grid, taking each piece's offsets from the original window.
+fn chop_clips(s: &mut State, clicked: Option<usize>) -> String {
+    use crate::control::command::ClipIn;
+    clip_ids(s);
+    let indices = clicked.filter(|i| !s.playlist.sel.contains(i)).map_or_else(|| s.playlist.sel.clone(), |i| vec![i]);
+    if indices.is_empty() {
+        return "Chop: select clips first".into();
+    }
+    let bars = Bars::new(&s.session);
+    let snap = grid_snap(s);
+    let unit = match snap_unit(s, s.playlist_bar_w) {
+        0 | 1 => ppq(&s.session),
+        step => step,
+    };
+    let mut total = 0;
+    let mut selection = Vec::new();
+    let mut result = Vec::new();
+    for (i, clip) in clips(&s.session).iter().enumerate() {
+        let end = clip.end();
+        if !indices.contains(&i) || end <= clip.position + 1 {
+            result.push(ClipIn::of(clip, &s.session.project));
+            continue;
+        }
+        let mut at = clip.position;
+        let mut points = vec![at];
+        while let Some(tick) = bars.next_grid(at, (snap != Snap::Bar).then_some(unit)).filter(|&t| t < end) {
+            if points.len() >= 10_000 {
+                return "Chop: choose a coarser grid for this clip".into();
+            }
+            points.push(tick);
+            at = tick;
+        }
+        if points.len() == 1 {
+            selection.push(result.len());
+            result.push(ClipIn::of(clip, &s.session.project));
+            continue;
+        }
+        total += points.len() - 1;
+        points.push(end);
+        let (w0, w1) = window(&s.session, clip);
+        let offset = |tick| w0 + to_src(&s.session, clip.source, f64::from(tick - clip.position));
+        for pair in points.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let mut part = *clip;
+            part.position = a;
+            part.length = b - a;
+            part.window = Some((offset(a), if b == end { w1.max(offset(a)) } else { offset(b) }));
+            let audio = source_kind(&s.session, clip.source) == PickKind::Audio;
+            if a != clip.position {
+                part.id = os_model::Id::NONE;
+                part.set_id(0);
+                if audio {
+                    part.set_fade_in(None);
+                }
+            }
+            if audio && b != end {
+                part.set_fade_out(None);
+            }
+            selection.push(result.len());
+            result.push(ClipIn::of(&part, &s.session.project));
+        }
+    }
+    if total == 0 {
+        return "Chop: no grid lines cross the selected clips".into();
+    }
+    match crate::control_ui::command(s, "Chop clips", None, vec![Command::SetClips { clips: result }]) {
+        Ok(_) => {
+            s.playlist.sel = selection;
+            format!("Chopped at {total} grid lines")
+        }
+        Err(e) => format!("Chop: {e}"),
+    }
+}
+
+/// Join contiguous slices of one source, or flatten non-overlapping pattern clips into a new pattern. Audio clips
+/// of different sources use the hosted render path, so different pitch, fades and routing are audible.
+fn merge_clips(app: &mut App) -> String {
+    use crate::control::command::ClipIn;
+    let s = &mut app.state;
+    clip_ids(s);
+    let mut parts: Vec<Clip> = s.playlist.sel.iter().filter_map(|&i| clips(&s.session).get(i).copied()).collect();
+    parts.sort_by_key(|c| (c.position, c.track));
+    parts.dedup_by_key(|c| c.id.0);
+    let Some(first) = parts.first().copied().filter(|_| parts.len() >= 2) else { return "Merge: select two or more clips".into() };
+    let last = parts[parts.len() - 1];
+    let uniform = parts.iter().all(|c| c.track == first.track && c.muted == first.muted);
+    let contiguous = uniform && parts.windows(2).all(|p| {
+        p[0].source == p[1].source && p[0].end() == p[1].position && p[0].group() == p[1].group()
+            && p[0].gain() == p[1].gain() && p[0].stored_fade_out().is_none() && p[1].stored_fade_in().is_none()
+            && (window(&s.session, &p[0]).1 - window(&s.session, &p[1]).0).abs() < 0.001
+    });
+    let kind = source_kind(&s.session, first.source);
+    if !contiguous && kind == PickKind::Audio && parts.iter().all(|c| source_kind(&s.session, c.source) == kind) {
+        let range = app.state.playlist.range.take();
+        let message = consolidate(app);
+        app.state.playlist.range = range;
+        return message;
+    }
+    let pattern_merge = !contiguous && uniform && kind == PickKind::Pattern
+        && parts.iter().all(|c| matches!(c.source, ClipSource::Pattern(_)))
+        && parts.windows(2).all(|p| p[0].end() <= p[1].position);
+    if !contiguous && !pattern_merge {
+        return "Merge: select contiguous slices or non-overlapping pattern clips on one track".into();
+    }
+
+    let mut merged = first;
+    merged.length = last.end() - first.position;
+    merged.window = Some((window(&s.session, &first).0, window(&s.session, &last).1));
+    if kind == PickKind::Audio {
+        merged.set_fade_out(last.fade_out());
+        if let Some((length, tension)) = last.stored_fade_out() {
+            merged.set_fade_out_length(length);
+            merged.set_fade_out_tension(tension);
+        }
+    }
+    let list = clips(&s.session).iter().filter_map(|c| {
+        if c.id.0 == first.id.0 {
+            Some(ClipIn::of(&merged, &s.session.project))
+        } else if parts.iter().any(|p| p.id.0 == c.id.0) {
+            None
+        } else {
+            Some(ClipIn::of(c, &s.session.project))
+        }
+    }).collect::<Vec<_>>();
+    let result = if pattern_merge {
+        merge_pattern_clips(s, &parts, &merged, list)
+    } else {
+        crate::control_ui::command(s, "Merge clips", None, vec![Command::SetClips { clips: list }]).map(|_| ())
+    };
+    match result {
+        Ok(()) => {
+            s.playlist.sel = clips(&s.session).iter().position(|c| c.id.0 == first.id.0).into_iter().collect();
+            format!("Merged {} clips", parts.len())
+        }
+        Err(e) => format!("Merge: {e}"),
+    }
+}
+
+fn merge_pattern_clips(s: &mut State, parts: &[Clip], merged: &Clip, mut list: Vec<crate::control::command::ClipIn>) -> Result<(), String> {
+    use crate::control::command::{ControlIn, NoteIn};
+    let p = crate::rack::play_project(s);
+    let number = (1..=crate::edit::patterns::MAX).find(|&n| p.pattern(n).is_none()
+        && !p.arrangements.iter().any(|a| a.clips.iter().any(|c| c.source == ClipSource::Pattern(n))))
+        .ok_or("no available pattern number")?;
+    let mut notes = Vec::new();
+    let mut controls = Vec::new();
+    for c in parts {
+        let ClipSource::Pattern(source) = c.source else { continue };
+        let Some(pattern) = p.pattern(source) else { continue };
+        let (a, b) = c.window.filter(|&(a, b)| a >= 0.0 && b > a)
+            .map_or((0, p.pattern_length(source)), |(a, b)| (a as u32, b as u32));
+        let place = c.position - merged.position;
+        for note in &pattern.notes {
+            let start = note.position.max(a);
+            let end = note.position.saturating_add(note.length);
+            if start >= b || (note.position < a && (!p.play_truncated || end <= a)) {
+                continue;
+            }
+            let Some(channel) = p.channel(note.channel) else { continue };
+            let mut n = NoteIn::of(note, channel.id.0);
+            n.id = None;
+            n.position = place + start - a;
+            n.length = if p.play_truncated { end.min(b).saturating_sub(start) } else { note.length };
+            notes.push(n);
+        }
+        controls.extend(pattern.controls.iter().filter(|pt| (a..b).contains(&pt.position)).map(|pt| ControlIn {
+            position: place + pt.position - a,
+            value: pt.value,
+            channel: None,
+            param: None,
+            kind: Some(pt.kind),
+            id: None,
+        }));
+    }
+    notes.sort_by_key(|n| n.position);
+    controls.sort_by_key(|c| c.position);
+    let item = list.iter_mut().find(|c| c.id == Some(merged.id.0)).ok_or("the merged clip disappeared")?;
+    item.pattern = Some(number);
+    item.window = Some(vec![0.0, f64::from(merged.length)]);
+    let first = Command::AddPattern { name: Some("Merged pattern".into()), color: None, number: Some(number) };
+    crate::control_ui::command_then(s, "Merge clips", vec![first], |_, results| {
+        let pattern = results[0]["pattern"].as_u64().unwrap_or_default() as u32;
+        vec![
+            Command::SetPattern { pattern, name: None, color: None, length: Some(merged.length) },
+            Command::SetNotes { pattern, channel: None, notes },
+            Command::SetControls { pattern, controls },
+            Command::SetClips { clips: list },
+        ]
+    })?;
+    Ok(())
 }
 
 /// Tools > Quick quantize start times (§10, OS): every selected clip (every clip when none is selected) starts on the
@@ -5628,6 +5834,7 @@ pub fn clip_menu(s: &crate::session::Session, i: usize, x: f32, y: f32) -> Popup
         }
         PickKind::Automation => items.push(PItem::new("Make unique", Cmd::ClipUnique(i))),
     }
+    items.push(PItem::new("Chop at grid", Cmd::ChopClips(Some(i))));
     items.push(PItem::new("Select all similar clips", Cmd::ClipSelectSimilar(i)));
     items.push(PItem::new("Delete", Cmd::ClipDelete(i)));
     Popup { x, y, items, sub: None, scroll: [0; 2] }
@@ -5883,6 +6090,64 @@ mod tests {
         assert_eq!(clips(&s.session).len(), 2);
         assert!(clips(&s.session).iter().all(|c| !c.muted));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn playlist_chop_and_merge_use_signature_boundaries_and_keep_the_source() {
+        let mut app = app();
+        let s = &mut app.state;
+        add_marker(&mut s.session, sig(500, 3, 4));
+        s.playlist.snap = EditorSnap::Grid(Snap::Bar);
+        s.playlist.sel = vec![0];
+        arr_mut(&mut s.session).clips = vec![Clip::new(0, 900, 0, ClipSource::Pattern(1))];
+
+        assert_eq!(chop_clips(s, None), "Chopped at 3 grid lines");
+        let chopped = clips(&s.session).to_vec();
+        assert_eq!(chopped.iter().map(|c| c.position).collect::<Vec<_>>(), [0, 384, 500, 788]);
+        let ids = chopped.iter().map(|c| c.id.0).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(ids.len(), 4);
+        assert!(!ids.contains(&0));
+
+        assert_eq!(merge_clips(&mut app), "Merged 4 clips");
+        let s = &mut app.state;
+        let merged = clips(&s.session);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].length, 900);
+        assert_eq!(merged[0].source, ClipSource::Pattern(1));
+        assert_eq!(merged[0].window, Some((0.0, 900.0)));
+        crate::history_ui::undo(s);
+        assert_eq!(clips(&s.session), chopped);
+    }
+
+    #[test]
+    fn playlist_merges_pattern_notes_and_events_at_their_song_positions() {
+        let mut app = app();
+        let s = &mut app.state;
+        let ch = s.session.project.channels[0].index;
+        let pat = os_model::Pattern {
+            number: 2,
+            notes: vec![os_model::Note { position: 15, length: 10, ..os_model::Note::step(ch, 0) }],
+            controls: vec![os_model::ControlPoint::new(10, ch, os_model::ControlPoint::PAN, 6400)],
+            ..Default::default()
+        };
+        s.session.project.get_mut().patterns.push(pat);
+        s.session.project.get_mut().patterns[0].notes.push(os_model::Note::step(ch, 0));
+        let first = Clip { window: Some((0.0, 96.0)), ..Clip::new(10, 96, 0, ClipSource::Pattern(1)) };
+        let second = Clip { window: Some((5.0, 101.0)), ..Clip::new(200, 96, 0, ClipSource::Pattern(2)) };
+        arr_mut(&mut s.session).clips = vec![first, second];
+        s.playlist.sel = vec![0, 1];
+
+        assert_eq!(merge_clips(&mut app), "Merged 2 clips");
+        let s = &mut app.state;
+        let ClipSource::Pattern(number) = clips(&s.session)[0].source else { panic!("pattern") };
+        let p = s.session.project.pattern(number).unwrap();
+        assert_ne!(number, 1);
+        assert_ne!(number, 2);
+        assert_eq!(p.notes.iter().map(|n| n.position).collect::<Vec<_>>(), [0, 200]);
+        assert_eq!(p.controls[0].position, 195);
+        crate::history_ui::undo(s);
+        assert_eq!(clips(&s.session), [first, second]);
+        assert!(s.session.project.pattern(number).is_none());
     }
 
     #[test]

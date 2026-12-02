@@ -1,5 +1,6 @@
 // Copyright (C) 2026 ItsAlphaNeon
 // Copyright (C) 2026 thacer13
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -210,6 +211,20 @@ impl Bars {
     pub fn floor(&self, t: u32) -> u32 {
         let (st, len) = self.segs[self.seg(t)];
         st + (t - st) / len * len
+    }
+
+    /// The grid line after `tick`. A signature marker starts a new grid at its exact position.
+    pub fn next_grid(&self, tick: u32, unit: Option<u32>) -> Option<u32> {
+        let segment = self.seg(tick);
+        let (start, len) = self.segs[segment];
+        let bar = start + (tick - start) / len * len;
+        let step = unit.unwrap_or(len).max(1);
+        let within = step - (tick - bar) % step;
+        let next_bar = len - (tick - bar);
+        let delta = self.segs.get(segment + 1).map_or(within.min(next_bar), |&(marker, _)| {
+            within.min(next_bar).min(marker - tick)
+        });
+        tick.checked_add(delta)
     }
 
     /// The nearest bar line to `t` (halfway goes up).
