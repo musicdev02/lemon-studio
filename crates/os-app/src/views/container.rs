@@ -13,7 +13,7 @@ use os_ui::{Font, Rect};
 
 use super::{FrameInfo, Look};
 use crate::app::{Action, State, Ui, Win};
-use crate::container::{level_text, member_count, members, CAct};
+use crate::container::{level_text, member_count, members, AudioEndpoint, CAct, Member};
 use crate::icons::{self, Icon};
 use crate::knobs::KnobId;
 
@@ -28,6 +28,8 @@ const FOOT: f32 = 40.0;
 const WET_X: f32 = 108.0;
 const DRY_X: f32 = 68.0;
 const MENU_X: f32 = 34.0;
+const ROUTING_W: f32 = 464.0;
+const NODE_H: f32 = 28.0;
 
 /// The window's height for `n` members (an empty list keeps one row for "(empty)").
 fn height(n: usize) -> f32 {
@@ -37,6 +39,9 @@ fn height(n: usize) -> f32 {
 pub fn rect(s: &State) -> Rect {
     let (t, k) = s.container.at;
     let n = member_count(&s.session, t, k).unwrap_or(0);
+    if s.container.routing {
+        return Rect::new(s.container.pos.0, s.container.pos.1, ROUTING_W, TOP + NODE_H * (n + 2) as f32 + FOOT);
+    }
     Rect::new(s.container.pos.0, s.container.pos.1, W, height(n))
 }
 
@@ -59,18 +64,22 @@ pub fn paint(ui: &mut Ui, s: &State, _f: &FrameInfo) {
     ui.hit(win, Action::Swallow, "");
     let (track, slot) = s.container.at;
     let title = crate::container::title(&s.session, track, slot).unwrap_or_else(|| "Container".into());
-    ui.hit(Rect::new(x0 + 1.0, y0 + 1.0, W - 30.0, TITLE_H - 4.0), Action::WinDrag(Win::Container), "");
+    ui.hit(Rect::new(x0 + 1.0, y0 + 1.0, win.w - 30.0, TITLE_H - 4.0), Action::WinDrag(Win::Container), "");
     super::strum::label(ui, Font::new(17), x0 + 9.0, y0 + 15.0, -1, t.text, &title);
-    let close = Rect::new(x0 + W - 20.0, y0 + 10.0, 10.0, 10.0);
+    let close = Rect::new(win.right() - 20.0, y0 + 10.0, 10.0, 10.0);
     let hov = super::close_button(ui, close.outset(4.0), close.outset(3.0), Action::CloseWin(Win::Container), "Close");
     icons::draw(ui.c, Icon::Close, close.outset(1.0), if hov { t.tx(0xffffff) } else { t.glyph });
 
+    let list = members(&s.session, track, slot).unwrap_or_default();
+    if s.container.routing {
+        routing(ui, s, win, &list);
+        return;
+    }
     let small = Font::new(9);
     let lf = Font::new(15);
     let (wx, dx, mx) = (x0 + W - WET_X, x0 + W - DRY_X, x0 + W - MENU_X);
     super::strum::label(ui, small, wx, y0 + TOP - 8.0, 0, t.text_dim, "WET");
     super::strum::label(ui, small, dx, y0 + TOP - 8.0, 0, t.text_dim, "DRY");
-    let list = members(&s.session, track, slot).unwrap_or_default();
     if list.is_empty() {
         super::strum::label(ui, lf, x0 + 12.0, y0 + TOP + ROW_H / 2.0, -1, t.text_faint, "(empty)");
     }
@@ -126,4 +135,72 @@ pub fn paint(ui: &mut Ui, s: &State, _f: &FrameInfo) {
     let ink = if full { t.text_faint } else if hov { t.tx(0xffffff) } else { t.text };
     icons::draw(ui.c, Icon::Plus, Rect::new(add.x + 6.0, add.cy() - 6.0, 12.0, 12.0), ink);
     super::strum::label(ui, lf, add.x + 22.0, add.cy(), -1, ink, if channel { "Add plugin" } else { "Add effect" });
+    routing_button(ui, Rect::new(add.right() + 8.0, add.y, 110.0, add.h), CAct::Routing, "Audio routing", true);
+}
+
+fn routing_button(ui: &mut Ui, rect: Rect, action: CAct, label: &str, enabled: bool) {
+    let hovered = enabled && ui.hit(rect, Action::Container(action), label.to_owned());
+    super::button_face(ui, rect, if hovered { Look::Hover } else { Look::Off });
+    let ink = if enabled { ui.t.text } else { ui.t.text_faint };
+    ui.c.text_center(Font::new(14), rect, ink, label);
+}
+
+fn routing(ui: &mut Ui, s: &State, win: Rect, list: &[Member]) {
+    use AudioEndpoint::{Input, Member as Port, Output};
+
+    let (t, k) = s.container.at;
+    let routes = crate::container_ui::shown_audio_routes(s, t, k, list);
+    let nodes: Vec<_> = [(Input, "Input")].into_iter()
+        .chain(list.iter().map(|member| (Port(member.id), member.shown())))
+        .chain([(Output, "Output")])
+        .enumerate()
+        .map(|(i, (endpoint, name))| {
+            (endpoint, name, Rect::new(win.x + 132.0, win.y + TOP + i as f32 * NODE_H, win.w - 264.0, NODE_H - 6.0))
+        })
+        .collect();
+
+    let note = "Drag an output to an input. Right-click an input to edit cables.";
+    ui.c.text_clip(Font::new(13), win.x + 9.0, win.y + TITLE_H, win.w - 18.0, ui.t.text_dim, note);
+    for (i, route) in routes.iter().enumerate() {
+        let from = nodes.iter().find(|(endpoint, _, _)| *endpoint == route.from).map(|(_, _, rect)| *rect);
+        let to = nodes.iter().find(|(endpoint, _, _)| *endpoint == route.to).map(|(_, _, rect)| *rect);
+        let (Some(from), Some(to)) = (from, to) else { continue };
+        let lane = (i % 12) as f32 * 6.0;
+        let (right, left) = (win.right() - 18.0 - lane, win.x + 18.0 + lane);
+        let crossover = if from.y < to.y { to.y - 3.0 } else { to.bottom() + 3.0 };
+        let ink = ui.t.text_faint.mix(ui.t.accent, 0.15 + route.gain * 0.85);
+        ui.c.polyline(&[
+            (from.right() + 10.0, from.cy()), (right, from.cy()), (right, crossover),
+            (left, crossover), (left, to.cy()), (to.x - 10.0, to.cy()),
+        ], 1.5, ink);
+    }
+    if let Some(source) = s.container.route_from
+        && let Some((_, _, rect)) = nodes.iter().find(|(endpoint, _, _)| *endpoint == source)
+        && win.contains(ui.mouse.0, ui.mouse.1)
+    {
+        let from = (rect.right() + 10.0, rect.cy());
+        let to = ui.mouse;
+        ui.c.polyline(&[from, (from.0 + 13.0, from.1), (to.0 - 10.0, to.1), to], 1.5, ui.t.accent);
+    }
+    for (endpoint, name, rect) in nodes {
+        ui.c.fill_rrect(rect, 4.0, ui.t.button_hi);
+        ui.c.text_clip(Font::new(15), rect.x + 7.0, rect.y + 2.0, rect.w - 14.0, ui.t.text, name);
+        if endpoint != Input {
+            let (x, y) = (rect.x - 10.0, rect.cy());
+            let area = Rect::new(x - 8.0, y - 8.0, 16.0, 16.0);
+            let hovered = ui.hit(area, Action::Container(CAct::AudioDestination(endpoint)), format!("Audio input: {name}"));
+            ui.c.fill_circle(x, y, 4.0, if hovered { ui.t.text } else { ui.t.text_dim });
+        }
+        if endpoint != Output {
+            let (x, y) = (rect.right() + 10.0, rect.cy());
+            let area = Rect::new(x - 8.0, y - 8.0, 16.0, 16.0);
+            let hovered = ui.hit(area, Action::Container(CAct::AudioSource(endpoint)), format!("Audio output: {name}"));
+            let selected = s.container.route_from == Some(endpoint);
+            ui.c.fill_circle(x, y, 4.0, if hovered || selected { ui.t.accent } else { ui.t.text_dim });
+        }
+    }
+    let y = win.bottom() - 30.0;
+    routing_button(ui, Rect::new(win.x + 10.0, y, 90.0, 24.0), CAct::Routing, "Members", true);
+    let explicit = crate::container::audio_routes(&s.session, t, k).is_some();
+    routing_button(ui, Rect::new(win.right() - 145.0, y, 135.0, 24.0), CAct::RestoreSerial, "Restore serial chain", explicit);
 }

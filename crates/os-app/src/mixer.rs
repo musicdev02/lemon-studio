@@ -240,6 +240,7 @@ pub enum MCmd {
     MemberReplace(u8, usize, usize),
     MemberReplaceInst(u8, usize, usize),
     ContainerList(u8),
+    ContainerAudioRoute(u32, crate::container::AudioEndpoint, crate::container::AudioEndpoint, Option<u8>),
     /// A member window's Rename, color and icon..., Change color... ▸ and Random color on member `.1` (its place) of the
     /// container in the current track's slot `.0`, as `Member` addresses it: the member's own name and colour, one undo
     /// step each (`crate::container_ui::edit_own`).
@@ -1960,6 +1961,7 @@ fn run_now(app: &mut App, c: MCmd) -> Option<String> {
             crate::container_ui::show(s, s.selected_mixer, slot);
             None
         }
+        MCmd::ContainerAudioRoute(container, from, to, gain) => crate::container_ui::edit_audio_route(s, container, from, to, gain),
         MCmd::SlotRename(slot) => {
             let t = s.selected_mixer;
             crate::playlist::start_edit(s, EditTarget::SlotName(t, slot), at);

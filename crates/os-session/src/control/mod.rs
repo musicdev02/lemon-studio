@@ -336,6 +336,7 @@ fn op_name(c: &Command) -> &'static str {
         Command::SetClipLfo { .. } => "set_clip_lfo",
         Command::SetMidiOut { .. } => "set_midi_out",
         Command::SetMember { .. } => "set_member",
+        Command::SetContainerAudioRoutes { .. } => "set_container_audio_routes",
         Command::WrapEffects { .. } => "wrap_effects",
         Command::WrapInstrument { .. } => "wrap_instrument",
         Command::MoveMember { .. } => "move_member",

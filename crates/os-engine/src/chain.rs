@@ -19,6 +19,9 @@
 
 use std::collections::VecDeque;
 
+mod graph;
+pub use graph::{AudioEndpoint, AudioRoute, validate_audio_routes};
+
 use os_model::target::{member_of, MEMBER_DRY, MEMBER_WET};
 
 use crate::engine::auto_bypass::{self, Quiet};
@@ -84,6 +87,87 @@ impl Member {
         }
     }
 
+    fn run(
+        &mut self, rate: u32, left: &mut [f32], right: &mut [f32],
+        k: Option<(&[f32], &[f32])>, scratch: &mut [Vec<f32>; 2], auto: bool,
+    ) {
+        let n = left.len().min(right.len());
+        // Auto-bypass when silent: an effect member that has heard and put out silence for the hold passes its
+        // silent input on without running (its dry line holds silence by then: the hold covers its delay).
+        let smart = self.smart && auto && matches!(self.node, Node::Fx(_));
+        let quiet_in = smart && auto_bypass::silent(&left[..n]) && auto_bypass::silent(&right[..n]) && k.is_none_or(|k| auto_bypass::silent(k.0) && auto_bypass::silent(k.1));
+        if smart && self.quiet.skip(quiet_in, Some(auto_bypass::hold_frames(auto_bypass::HOSTED_HOLD, rate, self.delay))) {
+            return;
+        }
+        let blend = self.blends();
+        if blend {
+            for (d, src) in scratch.iter_mut().zip([&left[..n], &right[..n]]) {
+                d.clear();
+                d.extend_from_slice(src);
+            }
+        }
+        // A member still busy elsewhere passes the block through (as a busy slot does); a busy instrument is silent.
+        let mut ran = true;
+        let delay = match &self.node {
+            Node::Fx(fx) => match fx.try_lock() {
+                Ok(mut fx) => {
+                    match k {
+                        Some(k) => fx.process_fx_keyed(rate, &mut left[..n], &mut right[..n], k),
+                        None => fx.process_fx(rate, &mut left[..n], &mut right[..n]),
+                    }
+                    fx.reported_delay_fx()
+                }
+                Err(_) => {
+                    ran = false;
+                    self.delay
+                }
+            },
+            Node::Inst(inst) => match inst.try_lock() {
+                Ok(mut i) => {
+                    i.process(rate, &mut left[..n], &mut right[..n]);
+                    i.reported_delay()
+                }
+                Err(_) => {
+                    left[..n].fill(0.0);
+                    right[..n].fill(0.0);
+                    self.delay
+                }
+            },
+        };
+        if delay != self.delay {
+            self.set_delay(delay);
+        }
+        if smart {
+            // A busy effect passed the block through: not counted as silence it made.
+            self.quiet.note(ran && quiet_in && auto_bypass::silent(&left[..n]) && auto_bypass::silent(&right[..n]), n);
+        }
+        if !blend {
+            return;
+        }
+        for (c, out) in [&mut left[..n], &mut right[..n]].into_iter().enumerate() {
+            let line = &mut self.line[c];
+            for (o, &x) in out.iter_mut().zip(&scratch[c]) {
+                let late = if self.delay == 0 {
+                    x
+                } else {
+                    line.push_back(x);
+                    line.pop_front().unwrap_or(0.0)
+                };
+                *o = *o * self.wet + late * self.dry;
+            }
+        }
+    }
+
+    fn measure_delay(&mut self) {
+        let delay = match &self.node {
+            Node::Fx(fx) => fx.try_lock().ok().map(|fx| fx.reported_delay_fx()),
+            Node::Inst(inst) => inst.try_lock().ok().map(|inst| inst.reported_delay()),
+        };
+        if let Some(delay) = delay.filter(|&delay| self.delay != delay) {
+            self.set_delay(delay);
+        }
+    }
+
     /// A parameter value for the member's plugin (a busy plugin misses it, as a busy slot's does).
     fn param(&self, offset: u32, index: u32, value: f64) {
         match &self.node {
@@ -121,6 +205,7 @@ impl Member {
 pub struct Chain {
     pub members: Vec<Member>,
     dry: [Vec<f32>; 2],
+    graph: Option<graph::Graph>,
     sounding: bool,
 }
 
@@ -129,7 +214,25 @@ const QUIET: f32 = 1e-5;
 
 impl Chain {
     pub fn new(members: Vec<Member>) -> Chain {
-        Chain { members, dry: [Vec::new(), Vec::new()], sounding: false }
+        Chain { members, ..Self::default() }
+    }
+
+    /// Route stereo audio between members by ID. No explicit routes means the historical serial stack.
+    /// Invalid routes are rejected before the playing chain is changed.
+    pub fn set_audio_routes(&mut self, routes: Option<&[AudioRoute]>) -> Result<(), &'static str> {
+        self.graph = match routes {
+            None => None,
+            Some(routes) => {
+                let ids = self.members.iter().map(|m| m.id).collect::<Vec<_>>();
+                let mut graph = graph::Graph::new(&ids, routes)?;
+                for m in &mut self.members {
+                    m.measure_delay();
+                }
+                graph.measure(&self.members);
+                Some(graph)
+            }
+        };
+        Ok(())
     }
 
     /// Member `i`'s levels (a change in the container's list).
@@ -165,75 +268,14 @@ impl Chain {
     }
 
     fn run(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], mut key: Option<(&[f32], &[f32])>) {
-        let n = left.len().min(right.len());
+        if let Some(graph) = self.graph.as_mut() {
+            return graph.run(&mut self.members, &mut self.dry, rate, left, right, key);
+        }
         let auto = auto_bypass::enabled();
-        for m in &mut self.members {
+        for member in &mut self.members {
             // The sidechain input is the first effect's, run or not.
-            let k = if matches!(m.node, Node::Fx(_)) { key.take() } else { None };
-            // Auto-bypass when silent: an effect member that has heard and put out silence for the hold passes its
-            // silent input on without running (its dry line holds silence by then: the hold covers its delay).
-            let smart = m.smart && auto && matches!(m.node, Node::Fx(_));
-            let quiet_in = smart && auto_bypass::silent(&left[..n]) && auto_bypass::silent(&right[..n]) && k.is_none_or(|k| auto_bypass::silent(k.0) && auto_bypass::silent(k.1));
-            if smart && m.quiet.skip(quiet_in, Some(auto_bypass::hold_frames(auto_bypass::HOSTED_HOLD, rate, m.delay))) {
-                continue;
-            }
-            let blend = m.blends();
-            if blend {
-                for (d, src) in self.dry.iter_mut().zip([&left[..n], &right[..n]]) {
-                    d.clear();
-                    d.extend_from_slice(src);
-                }
-            }
-            // A member still busy elsewhere passes the block through (as a busy slot does); a busy instrument is silent.
-            let mut ran = true;
-            let delay = match &m.node {
-                Node::Fx(fx) => match fx.try_lock() {
-                    Ok(mut fx) => {
-                        match k {
-                            Some(k) => fx.process_fx_keyed(rate, &mut left[..n], &mut right[..n], k),
-                            None => fx.process_fx(rate, &mut left[..n], &mut right[..n]),
-                        }
-                        fx.reported_delay_fx()
-                    }
-                    Err(_) => {
-                        ran = false;
-                        m.delay
-                    }
-                },
-                Node::Inst(inst) => match inst.try_lock() {
-                    Ok(mut i) => {
-                        i.process(rate, &mut left[..n], &mut right[..n]);
-                        i.reported_delay()
-                    }
-                    Err(_) => {
-                        left[..n].fill(0.0);
-                        right[..n].fill(0.0);
-                        m.delay
-                    }
-                },
-            };
-            if delay != m.delay {
-                m.set_delay(delay);
-            }
-            if smart {
-                // A busy effect passed the block through: not counted as silence it made.
-                m.quiet.note(ran && quiet_in && auto_bypass::silent(&left[..n]) && auto_bypass::silent(&right[..n]), n);
-            }
-            if !blend {
-                continue;
-            }
-            for (c, out) in [&mut left[..n], &mut right[..n]].into_iter().enumerate() {
-                let line = &mut m.line[c];
-                for (o, &x) in out.iter_mut().zip(&self.dry[c]) {
-                    let late = if m.delay == 0 {
-                        x
-                    } else {
-                        line.push_back(x);
-                        line.pop_front().unwrap_or(0.0)
-                    };
-                    *o = *o * m.wet + late * m.dry;
-                }
-            }
+            let k = if matches!(member.node, Node::Fx(_)) { key.take() } else { None };
+            member.run(rate, left, right, k, &mut self.dry, auto);
         }
     }
 
@@ -283,6 +325,9 @@ impl Chain {
             m.set_delay(d);
             m.quiet = Quiet::default();
         }
+        if let Some(graph) = self.graph.as_mut() {
+            graph.reset();
+        }
         self.sounding = false;
     }
 
@@ -303,9 +348,9 @@ impl Chain {
         }
     }
 
-    /// The chain's delay: its members' reported delays added up.
+    /// Delay of the longest audio path to the output, or the sum of the serial members' delays.
     fn delay(&self) -> u32 {
-        self.members.iter().map(|m| m.delay).sum()
+        self.graph.as_ref().map_or_else(|| self.members.iter().map(|m| m.delay).fold(0, u32::saturating_add), graph::Graph::delay)
     }
 }
 
@@ -542,6 +587,39 @@ mod tests {
             out.extend(l);
         }
         out
+    }
+
+    #[test]
+    fn parallel_container_routes_align_at_their_destination() {
+        use AudioEndpoint::{Input, Member as Port, Output};
+        let mut chain = Chain::new(vec![
+            Member::new(10, Late::shared(2.0, 3), 1.0, 0.0),
+            Member::new(20, Late::shared(1.0, 0), 1.0, 0.0),
+        ]);
+        let routes = [
+            AudioRoute { from: Input, to: Port(10), gain: 1.0 },
+            AudioRoute { from: Input, to: Port(20), gain: 0.25 },
+            AudioRoute { from: Port(10), to: Output, gain: 0.5 },
+            AudioRoute { from: Port(20), to: Output, gain: 1.0 },
+        ];
+        chain.set_audio_routes(Some(&routes)).unwrap();
+        assert_eq!(chain.reported_delay_fx(), 3);
+        // The compensated sum crosses the boundary between two process calls.
+        assert_eq!(impulse(&mut chain, 2), [0.0, 0.0, 0.0, 0.0, 0.0, 1.25, 0.0, 0.0]);
+        chain.reset_fx();
+        assert_eq!(impulse(&mut chain, 2), [0.0, 0.0, 0.0, 0.0, 0.0, 1.25, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn invalid_container_routes_do_not_replace_a_playing_graph() {
+        use AudioEndpoint::{Input, Member as Port, Output};
+        let mut chain = Chain::new(vec![Member::new(1, Late::shared(0.5, 0), 1.0, 0.0)]);
+        let direct = AudioRoute { from: Input, to: Output, gain: 0.75 };
+        chain.set_audio_routes(Some(&[direct])).unwrap();
+        assert!(chain.set_audio_routes(Some(&[direct, direct])).is_err());
+        assert!(chain.set_audio_routes(Some(&[AudioRoute { from: Port(1), to: Port(1), gain: 1.0 }])).is_err());
+        assert!(chain.set_audio_routes(Some(&[AudioRoute { from: Port(2), to: Output, gain: 1.0 }])).is_err());
+        assert_eq!(impulse(&mut chain, 2), [0.0, 0.0, 0.75, 0.0, 0.0, 0.0, 0.0, 0.0]);
     }
 
     /// Members run in order; the chain's delay is the sum of theirs; a member's dry part meets its wet part in time.

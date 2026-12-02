@@ -38,8 +38,40 @@ pub fn member_count(s: &crate::session::Session, t: u16, k: u8) -> Option<usize>
 /// Writes `list` as the state of the container at place (`t`, `k`).
 pub fn set_members(s: &mut crate::session::Session, t: u16, k: u8, list: &[Member]) {
     if let Some(b) = state_in_mut(s.project.get_mut(), t, k) {
-        *b = encode(list);
+        let mut routes = if has_audio_routes(b) { decode_routed(b).and_then(|(_, routes)| routes) } else { None };
+        if let Some(routes) = routes.as_mut() {
+            let present = |end| match end {
+                AudioEndpoint::Member(id) => list.iter().any(|m| m.id == id),
+                _ => true,
+            };
+            routes.retain(|r| present(r.from) && present(r.to));
+        }
+        *b = encode_routed(list, routes.as_deref());
     }
+}
+
+/// The stereo audio wiring at a container. A serial container has no explicit routes.
+pub fn audio_routes(s: &crate::session::Session, t: u16, k: u8) -> Option<Vec<AudioRoute>> {
+    let bytes = state_in(&s.project, t, k)?;
+    if !has_audio_routes(bytes) {
+        return None;
+    }
+    decode_routed(bytes)?.1
+}
+
+/// Replaces the routing only after it has been validated against the current members.
+pub fn set_audio_routes(s: &mut crate::session::Session, t: u16, k: u8, routes: Option<&[AudioRoute]>) -> Result<(), String> {
+    let b = state_in(&s.project, t, k).ok_or("Container not found")?;
+    let (list, previous) = decode_routed(b).ok_or("Unable to read this container")?;
+    if let Some(routes) = routes {
+        let ids = list.iter().map(|m| m.id).collect::<Vec<_>>();
+        chain::validate_audio_routes(&ids, routes).map_err(str::to_owned)?;
+    }
+    if previous.as_deref() != routes {
+        let b = state_in_mut(s.project.get_mut(), t, k).ok_or("Container not found")?;
+        *b = encode_routed(&list, routes);
+    }
+    Ok(())
 }
 
 /// The project id of the slot plugin or channel holding the container at place (`t`, `k`).

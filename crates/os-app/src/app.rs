@@ -5912,6 +5912,9 @@ impl App {
     pub fn mouse_move(&mut self, x: f32, y: f32) -> bool {
         self.mouse = (x, y);
         self.hold_moved(x, y);
+        if self.state.container.route_from.is_some() && self.state.z.contains(&Win::Container) {
+            self.damage_win(Win::Container);
+        }
         // A drag between windows came onto another surface: its ghost leaves the one it was drawn on.
         if self.cross_drag() && self.state.drag_on != self.state.surface {
             self.state.drag_on = self.state.surface;
@@ -7215,6 +7218,14 @@ impl App {
         }
         self.finish_surface_drag();
         let pressed = self.pressed.take();
+        if let Some(Action::Container(crate::container::CAct::AudioSource(from))) = pressed.as_ref() {
+            let (x, y) = self.mouse;
+            if let Some(Action::Container(crate::container::CAct::AudioDestination(to))) =
+                self.top_hit(x, y).map(|hit| hit.action.clone())
+            {
+                self.connect_container_audio(*from, to);
+            }
+        }
         // A click without a drag did its work on the press (painted then): its release only lifts the pressed look.
         if self.drag.is_none() {
             let rect = pressed.as_ref().and_then(|a| self.hits.iter().rev().find(|h| &h.action == a)).map(|h| h.rect);

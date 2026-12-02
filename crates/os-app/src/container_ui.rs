@@ -23,9 +23,53 @@ use crate::container::*;
 pub fn show(s: &mut State, t: u16, slot: u8) {
     if s.container.at != (t, slot) {
         s.container.live.clear();
+        s.container.route_from = None;
     }
     s.container.at = (t, slot);
     s.raise(Win::Container);
+}
+
+pub(crate) fn shown_audio_routes(s: &State, t: u16, k: u8, list: &[Member]) -> Vec<AudioRoute> {
+    audio_routes(&s.session, t, k).unwrap_or_else(|| {
+        let mut from = AudioEndpoint::Input;
+        let mut routes = Vec::with_capacity(list.len() + 1);
+        for to in list.iter().map(|m| AudioEndpoint::Member(m.id)).chain([AudioEndpoint::Output]) {
+            routes.push(AudioRoute { from, to, gain: 1.0 });
+            from = to;
+        }
+        routes
+    })
+}
+
+fn audio_route_name(endpoint: AudioEndpoint, list: &[Member]) -> &str {
+    match endpoint {
+        AudioEndpoint::Input => "Input",
+        AudioEndpoint::Output => "Output",
+        AudioEndpoint::Member(id) => list.iter().find(|m| m.id == id).map_or("Member", Member::shown),
+    }
+}
+
+fn replace_audio_routes(s: &mut State, container: u32, routes: Option<Vec<AudioRoute>>) -> Option<String> {
+    use crate::control::command::{Command, ContainerAudioRouteIn};
+    let routes = routes.map(|routes| routes.into_iter().map(ContainerAudioRouteIn::from).collect());
+    member_edit(s, "Container audio routing", None, false, Command::SetContainerAudioRoutes { container, routes })
+}
+
+pub(crate) fn edit_audio_route(
+    s: &mut State, container: u32, from: AudioEndpoint, to: AudioEndpoint, percent: Option<u8>,
+) -> Option<String> {
+    let (t, k) = id_place(&s.session, container)?;
+    let list = members(&s.session, t, k)?;
+    let mut routes = shown_audio_routes(s, t, k, &list);
+    let position = routes.iter().position(|route| (route.from, route.to) == (from, to));
+    match (position, percent) {
+        (Some(i), Some(percent)) if pct(routes[i].gain) == i32::from(percent) => return None,
+        (Some(i), Some(percent)) => routes[i].gain = f32::from(percent) / 100.0,
+        (Some(i), None) => { routes.remove(i); }
+        (None, Some(percent)) => routes.push(AudioRoute { from, to, gain: f32::from(percent) / 100.0 }),
+        (None, None) => return None,
+    }
+    replace_audio_routes(s, container, Some(routes))
 }
 
 /// What a member's level knob shows: the level the chain plays while the window shows its container, else the list's.
@@ -327,6 +371,16 @@ impl App {
         None
     }
 
+    /// Finish an audio connection made with the mouse.
+    pub(crate) fn connect_container_audio(&mut self, from: AudioEndpoint, to: AudioEndpoint) {
+        self.state.container.route_from = None;
+        let (t, k) = self.state.container.at;
+        if let Some(id) = container_id(&mut self.state, t, k) {
+            self.state.message = edit_audio_route(&mut self.state, id, from, to, Some(100));
+        }
+        self.invalidate();
+    }
+
     /// The container window's controls (`CAct`).
     pub fn container_act(&mut self, a: CAct) {
         let (t, k) = self.state.container.at;
@@ -334,6 +388,36 @@ impl App {
         let (x, y) = self.mouse;
         let s = &self.state;
         let mut items = match a {
+            CAct::Routing => {
+                self.state.container.routing = !self.state.container.routing;
+                self.state.container.route_from = None;
+                self.invalidate();
+                return;
+            }
+            CAct::AudioSource(endpoint) => {
+                let state = &mut self.state.container;
+                state.route_from = (state.route_from != Some(endpoint)).then_some(endpoint);
+                self.invalidate();
+                return;
+            }
+            CAct::AudioDestination(to) => {
+                if let Some(from) = self.state.container.route_from {
+                    self.connect_container_audio(from, to);
+                } else {
+                    self.container_audio_menu(to);
+                }
+                return;
+            }
+            CAct::RestoreSerial => {
+                if audio_routes(&self.state.session, t, k).is_some()
+                    && let Some(id) = container_id(&mut self.state, t, k)
+                {
+                    self.state.message = replace_audio_routes(&mut self.state, id, None);
+                }
+                self.state.container.route_from = None;
+                self.invalidate();
+                return;
+            }
             CAct::Open(i) => {
                 let Some(id) = list.get(i).map(|m| m.id) else { return };
                 if let Some(msg) = self.open_member(t, k, id) {
@@ -361,10 +445,37 @@ impl App {
         let (x, y) = self.mouse;
         match *a {
             Action::Container(CAct::Open(i) | CAct::Menu(i)) => self.container_act(CAct::Menu(i)),
+            Action::Container(CAct::AudioDestination(to)) => self.container_audio_menu(to),
             Action::Knob(id @ KnobId::Member(..)) => self.state.playlist.popup = knob_menu(&self.state, id, x, y),
             _ => return false,
         }
         true
+    }
+
+    fn container_audio_menu(&mut self, to: AudioEndpoint) {
+        use crate::mixer::MCmd;
+        let (t, k) = self.state.container.at;
+        let Some(container) = container_id(&mut self.state, t, k) else { return };
+        let Some(list) = members(&self.state.session, t, k) else { return };
+        let mut items = Vec::new();
+        for route in shown_audio_routes(&self.state, t, k, &list).into_iter().filter(|route| route.to == to) {
+            let change = |gain| Cmd::Mixer(MCmd::ContainerAudioRoute(container, route.from, to, gain));
+            let gains = [0, 25, 50, 75, 100].into_iter().map(|gain| {
+                let mark = crate::playlist::Mark::Radio(i32::from(gain) == pct(route.gain));
+                PItem::new(format!("{gain}%"), change(Some(gain))).mark(mark)
+            }).collect();
+            let name = audio_route_name(route.from, &list);
+            items.push(PItem::sub(format!("{name}  {}%", pct(route.gain)), vec![
+                PItem::sub("Gain", gains),
+                PItem::new("Disconnect", change(None)),
+            ]));
+        }
+        if items.is_empty() {
+            items.push(PItem::head("No incoming audio cables"));
+        }
+        let (x, y) = self.mouse;
+        self.state.playlist.popup = Some(Popup { x, y, items, sub: None, scroll: [0; 2] });
+        self.invalidate();
     }
 
     /// Every tick while the container's window is shown: the levels its chain plays (an automated level moves its knob),
@@ -564,6 +675,81 @@ mod tests {
 
     fn names(a: &App, slot: u8) -> Vec<String> {
         members(&a.state.session, 2, slot).unwrap_or_default().into_iter().map(|m| m.name).collect()
+    }
+
+    #[test]
+    fn container_audio_ports_edit_route_gain_play_save_and_undo() {
+        use crate::app::Action;
+        use AudioEndpoint::{Input, Member as Port, Output};
+        use os_engine::HostedEffect;
+
+        let (mut a, _, second) = two_effects();
+        crate::playlist::run(&mut a, Cmd::Mixer(MCmd::Wrap(0, true)));
+        tick(&mut a);
+        a.state.session.history.reset();
+        show(&mut a.state, 2, 0);
+        let mut canvas = os_ui::Canvas::new(1920, 1080, 1.0).unwrap();
+        let click = |app: &mut App, canvas: &mut os_ui::Canvas, control| {
+            app.paint(canvas, None);
+            let rect = app.hits.iter().rev().find(|h| h.action == Action::Container(control)).unwrap().rect;
+            app.mouse_move(rect.cx(), rect.cy());
+            app.mouse_down();
+            app.mouse_up();
+        };
+        click(&mut a, &mut canvas, CAct::Routing);
+        let before = a.state.session.plugins.containers[&fx_key(2, 0)].keys.clone();
+        a.paint(&mut canvas, None);
+        let hit = |a: &App, control| a.hits.iter().rev().find(|h| h.action == Action::Container(control)).unwrap().rect;
+        let src = hit(&a, CAct::AudioSource(Input));
+        let dst = hit(&a, CAct::AudioDestination(Output));
+        a.mouse_move(src.cx(), src.cy());
+        a.mouse_down();
+        a.mouse_move(dst.cx(), dst.cy());
+        a.mouse_up();
+        tick(&mut a);
+        assert_eq!(a.state.session.history.newest_done(), Some("Container audio routing"));
+        assert_eq!(a.state.session.plugins.containers[&fx_key(2, 0)].keys, before);
+        assert!(a.container_right(&Action::Container(CAct::AudioDestination(Output))));
+        let incoming = a.state.playlist.popup.take().unwrap().items;
+        let tail = incoming.iter().find(|i| i.label.starts_with(&second)).unwrap();
+        crate::playlist::run(&mut a, cmd_of(&tail.children, "Disconnect"));
+        let direct = incoming.iter().find(|i| i.label.starts_with("Input")).unwrap();
+        let change = leaf(&direct.children, "25%").unwrap();
+        crate::playlist::run(&mut a, change);
+        tick(&mut a);
+
+        let audio = |app: &App| {
+            let mut left = [0.75; 32];
+            let mut right = [0.5; 32];
+            let live = &app.state.session.plugins.containers[&fx_key(2, 0)];
+            live.fx.lock().unwrap().process_fx(48000, &mut left, &mut right);
+            (left, right)
+        };
+        let expected = ([0.1875; 32], [0.125; 32]);
+        assert_eq!(audio(&a), expected);
+        assert_eq!(crate::history_ui::undo(&mut a.state).as_deref(), Some("Container audio routing"));
+        tick(&mut a);
+        assert_eq!(audio(&a), ([0.75; 32], [0.5; 32]));
+        assert_eq!(crate::history_ui::redo(&mut a.state).as_deref(), Some("Container audio routing"));
+        tick(&mut a);
+        assert_eq!(audio(&a), expected);
+
+        let path = std::env::temp_dir().join(format!("lemon-routed-container-{}.lemon", std::process::id()));
+        a.save_to(path.clone());
+        let mut reopened = App::new(None);
+        reopened.open(path.clone());
+        tick(&mut reopened);
+        assert_eq!(reopened.state.session.path.as_deref(), Some(path.as_path()));
+        assert_eq!(audio_routes(&reopened.state.session, 2, 0), audio_routes(&a.state.session, 2, 0));
+        assert_eq!(audio(&reopened), expected);
+        let _ = std::fs::remove_file(path);
+
+        // Node 1 already feeds node 2. Connecting back would be feedback and must not change the undo history.
+        let id = container_id(&mut a.state, 2, 0).unwrap();
+        let done = a.state.session.history.done;
+        assert!(edit_audio_route(&mut a.state, id, Port(2), Port(1), Some(100)).unwrap().contains("feedback"));
+        assert_eq!(a.state.session.history.done, done);
+        assert_eq!(audio(&a), expected);
     }
 
     /// The container's list: moving a member keeps its instance; removing one drops it; Add effect ▸ adds the effect

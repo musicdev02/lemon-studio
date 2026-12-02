@@ -13,6 +13,37 @@ use os_model::{ChannelKind, Clip, ClipSource, Id, MixerTrack, Note, Pattern, Pla
 use serde::{Deserialize, Serialize};
 
 
+/// A stereo cable between two container ports. Zero denotes the corresponding container boundary;
+/// other values name members by their stable IDs.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContainerAudioRouteIn {
+    pub from: u32,
+    pub to: u32,
+    pub gain: f32,
+}
+
+impl From<ContainerAudioRouteIn> for crate::container::AudioRoute {
+    fn from(route: ContainerAudioRouteIn) -> Self {
+        use crate::container::AudioEndpoint;
+        Self {
+            from: if route.from == 0 { AudioEndpoint::Input } else { AudioEndpoint::Member(route.from) },
+            to: if route.to == 0 { AudioEndpoint::Output } else { AudioEndpoint::Member(route.to) },
+            gain: route.gain,
+        }
+    }
+}
+
+impl From<crate::container::AudioRoute> for ContainerAudioRouteIn {
+    fn from(route: crate::container::AudioRoute) -> Self {
+        let member = |endpoint| match endpoint {
+            crate::container::AudioEndpoint::Member(id) => id,
+            _ => 0,
+        };
+        Self { from: member(route.from), to: member(route.to), gain: route.gain }
+    }
+}
+
 /// A command (see the module). Read from JSON by its `op` (`{"op": "set_tempo", "bpm": 128}`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -671,6 +702,8 @@ pub enum Command {
     MoveMember { container: u32, member: u32, to: usize },
     /// Member `member` goes from the container.
     RemoveMember { container: u32, member: u32 },
+    /// Explicit stereo routes of a container; null restores the serial chain.
+    SetContainerAudioRoutes { container: u32, routes: Option<Vec<ContainerAudioRouteIn>> },
     /// Plugin `plugin` (its identity, else its name; an instrument with `instrument`, in a channel's container only)
     /// at the end of the container, from its defaults: an effect wet only, an instrument at the container's instrument
     /// levels. The result names its member id.
@@ -1622,6 +1655,7 @@ impl Command {
             Command::SetMember { .. } => crate::container::LEVEL,
             Command::MoveMember { .. } => crate::container::MOVE,
             Command::RemoveMember { .. } => crate::container::REMOVE,
+            Command::SetContainerAudioRoutes { .. } => "Container audio routing",
             Command::AddMember { instrument: false, .. } => crate::container::ADD,
             Command::AddMember { instrument: true, .. } => crate::container::ADD_INSTRUMENT,
             Command::ReplaceMember { .. } => crate::container::REPLACE,
@@ -1800,6 +1834,7 @@ impl Command {
             Command::SetMember { container, .. }
             | Command::MoveMember { container, .. }
             | Command::RemoveMember { container, .. }
+            | Command::SetContainerAudioRoutes { container, .. }
             | Command::AddMember { container, .. }
             | Command::ReplaceMember { container, .. } => match crate::edit::container::id_place(s, *container).ok_or_else(|| format!("no container {container}"))? {
                 (row, crate::container::CHANNEL) => Taken::Channel(Box::new(p.channels[usize::from(row)].clone())),
@@ -3559,6 +3594,13 @@ impl Command {
                 let (t, k, mut list, i) = member_at(s, container, member)?;
                 list.remove(i);
                 crate::edit::container::set_members(s, t, k, &list);
+                none
+            }
+            Command::SetContainerAudioRoutes { container, routes } => {
+                let (t, k) = crate::edit::container::id_place(s, container).ok_or_else(|| format!("no container {container}"))?;
+                let routes = routes.map(|routes| routes.into_iter().map(crate::container::AudioRoute::from).collect::<Vec<_>>());
+                crate::edit::container::set_audio_routes(s, t, k, routes.as_deref())?;
+                s.touched.repaint = true;
                 none
             }
             Command::AddMember { container, plugin, instrument } => {

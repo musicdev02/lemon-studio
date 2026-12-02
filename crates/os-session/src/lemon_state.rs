@@ -53,7 +53,8 @@ const CLIP_CHANNEL: u8 = 1;
 /// (`unknown_features`).
 const CONTROL_SURFACE: &str = "Control Surface";
 const CONTROL_SURFACE_LAYOUT: &str = "Control Surface layout";
-pub const FEATURES: &[&str] = &[CONTROL_SURFACE, CONTROL_SURFACE_LAYOUT];
+const CONTAINER_AUDIO_ROUTING: &str = "Container audio routing";
+pub const FEATURES: &[&str] = &[CONTROL_SURFACE, CONTROL_SURFACE_LAYOUT, CONTAINER_AUDIO_ROUTING];
 
 /// The features of [`FEATURES`] that `s` uses.
 fn used(s: &crate::session::Session) -> Vec<&'static str> {
@@ -66,6 +67,14 @@ fn used(s: &crate::session::Session) -> Vec<&'static str> {
     }
     if surfaces().any(|s| has_dynamic_layout(&s.state)) {
         features.push(CONTROL_SURFACE_LAYOUT);
+    }
+    let p = &s.project;
+    let slots = p.mixer.iter().flat_map(|track| track.slots.iter().flatten())
+        .filter(|slot| slot.name == crate::container::CONTAINER).map(|slot| slot.state.as_slice());
+    let channels = p.channels.iter().filter(|ch| crate::container::is_container_channel(ch))
+        .filter_map(|ch| ch.plugin_state.as_deref());
+    if slots.chain(channels).any(crate::container::has_audio_routes) {
+        features.push(CONTAINER_AUDIO_ROUTING);
     }
     features
 }
