@@ -6550,6 +6550,116 @@ mod tests {
         assert_eq!((after.position, after.track, after.source), (768, 3, ClipSource::Pattern(2)));
     }
 
+    fn write_measured_take(path: &Path, rate: u32) {
+        // The first beat was captured at 120 BPM and the second at 240 BPM. The lmpt chunk records each boundary.
+        let frames_at = |tick: u32| tick.min(96) * 250 + tick.saturating_sub(96) * 125;
+        let frames = frames_at(192);
+        let clock_bytes = 12 + 4 * 193;
+        let mut wav = Vec::new();
+        os_engine::wav::write_f32_stereo_header_with_trailing_bytes(&mut wav, rate, u64::from(frames), 8 + clock_bytes).unwrap();
+        for frame in 0..frames {
+            let level = 0.10 + frame as f32 / 100_000.0;
+            for _ in 0..2 {
+                wav.extend_from_slice(&level.to_le_bytes());
+            }
+        }
+        wav.extend_from_slice(b"lmpt");
+        for value in [clock_bytes, 1, rate, 96].into_iter().chain((0..=192).map(frames_at)) {
+            wav.extend_from_slice(&value.to_le_bytes());
+        }
+        std::fs::write(path, wav).unwrap();
+    }
+
+    #[test]
+    fn trimming_a_recording_keeps_its_measured_source_and_playlist_span() {
+        use crate::app::Win;
+
+        const RATE: u32 = 48_000;
+        const START: u32 = 192;
+        let dir = std::env::temp_dir().join(format!("lemon-take-trim-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("Recorded take.wav");
+        write_measured_take(&source, RATE);
+        let mut app = app();
+        app.state.z = vec![Win::Playlist];
+        app.state.set_tempo(120.0);
+        app.state.session.project.get_mut().ppq = 96;
+        app.state.session.project.get_mut().auto_crossfades = Some(false);
+        let index = add_audio_clip(&mut app.state, &source.to_string_lossy(), 0, START).unwrap();
+        assert!(preserve_timeline_length(&mut app.state.session, index, 192));
+        let take = os_model::RecordingTake { group: 7, lane: 1 };
+        let clip = &mut arr_mut(&mut app.state.session).clips[index];
+        clip.recording = Some(take);
+        clip.set_fade_out(Some((10.0, 0.25)));
+        crate::control_ui::settle_ids(&mut app.state);
+        let before = clips(&app.state.session)[index];
+        let steps = app.state.session.history.done();
+        let grid = Rect::new(150.0, 100.0, 850.0, 360.0);
+        let trim = |app: &mut App, left: bool, tick: u32| {
+            let geom = PGeom::new(&app.state, grid);
+            let current = clips(&app.state.session)[index];
+            let rect = geom.clip_rect(&current);
+            let overhang = if left { 1.0 } else { -1.0 };
+            let edge = if left { rect.x } else { rect.right() };
+            app.alt = true;
+            app.mouse = (edge + overhang, rect.y + rect.h * 0.6);
+            press_grid(app, grid, false);
+            let Drag::Pl(drag) = app.drag.take().unwrap() else { panic!("take edge") };
+            assert!(matches!(drag, PlDrag::ResizeL { .. } | PlDrag::ResizeR { .. }));
+            app.mouse.0 = geom.x_of(tick as f32) + overhang;
+            drag_move(app, drag.clone(), grid);
+            drag_end(app, drag, grid);
+            app.alt = false;
+        };
+        trim(&mut app, true, START + 120);
+        let left = clips(&app.state.session)[index];
+        assert_eq!(left.window, Some((562.5, 750.0)), "trim starts at captured frame 27,000");
+        assert_eq!((left.position, left.length, left.timeline_length), (START + 120, 72, Some(72)));
+        assert_eq!((left.id.0, left.recording, left.fade_out()), (before.id.0, Some(take), before.fade_out()));
+        assert_eq!(app.state.session.history.done(), steps + 1);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(ARRANGER_EDIT));
+        assert_eq!(clips(&app.state.session)[index], before);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(ARRANGER_EDIT));
+        assert_eq!(clips(&app.state.session)[index], left);
+
+        app.state.playlist.last_clip = None;
+        trim(&mut app, false, START + 168);
+        let after = clips(&app.state.session)[index];
+        assert_eq!((after.position, after.length, after.timeline_length, after.window),
+            (START + 120, 48, Some(48), Some((562.5, 687.5))));
+        assert_eq!((after.id.0, after.recording, after.fade_out()), (before.id.0, Some(take), before.fade_out()));
+        assert_eq!(app.state.session.history.done(), steps + 2);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(ARRANGER_EDIT));
+        assert_eq!(clips(&app.state.session)[index], left);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(ARRANGER_EDIT));
+        assert_eq!(clips(&app.state.session)[index], after);
+
+        let play = |state: &State| {
+            let mut engine = os_engine::Engine::new(&crate::rack::play_project(state), &mut os_engine::SampleLibrary::default(), RATE, os_engine::PlayMode::Song);
+            engine.set_span(0, u64::from(START + 192));
+            engine.render_all(512)
+        };
+        let rendered = play(&app.state);
+        let onset = 2 * 250 * (START + 120) as usize;
+        assert_eq!(rendered[onset - 2], 0.0);
+        assert!((rendered[onset] - 0.370).abs() < 1e-4);
+        let path = dir.join("Trimmed take.lemon");
+        crate::project_io::save(&mut app.state.session, &path).0.unwrap();
+        let mut reopened = self::app();
+        crate::project_io::open_headless(&mut reopened.state.session, &path).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while reopened.state.session.loading.is_some() && std::time::Instant::now() < deadline {
+            crate::project_io::host_tick(&mut reopened.state.session);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(reopened.state.session.loading.is_none());
+        let saved = clips(&reopened.state.session)[index];
+        assert_eq!((saved.id.0, saved.position, saved.length, saved.timeline_length, saved.window, saved.recording, saved.fade_out()),
+            (after.id.0, after.position, after.length, after.timeline_length, after.window, after.recording, after.fade_out()));
+        assert_eq!(play(&reopened.state), rendered);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn slice_insert_space_splits_at_the_ruler_and_keeps_the_measured_source() {
         use crate::app::Win;
@@ -6561,23 +6671,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lemon-slice-insert-space-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let source = dir.join("Recorded take.wav");
-        // The first beat was captured at 120 BPM and the second at 240 BPM. The lmpt chunk records each boundary.
-        let frames_at = |tick: u32| tick.min(96) * 250 + tick.saturating_sub(96) * 125;
-        let frames = frames_at(192);
-        let clock_bytes = 12 + 4 * 193;
-        let mut wav = Vec::new();
-        os_engine::wav::write_f32_stereo_header_with_trailing_bytes(&mut wav, RATE, u64::from(frames), 8 + clock_bytes).unwrap();
-        for frame in 0..frames {
-            let level = 0.10 + frame as f32 / 100_000.0;
-            for _ in 0..2 {
-                wav.extend_from_slice(&level.to_le_bytes());
-            }
-        }
-        wav.extend_from_slice(b"lmpt");
-        for value in [clock_bytes, 1, RATE, 96].into_iter().chain((0..=192).map(frames_at)) {
-            wav.extend_from_slice(&value.to_le_bytes());
-        }
-        std::fs::write(&source, wav).unwrap();
+        write_measured_take(&source, RATE);
 
         let mut app = app();
         app.state.z = vec![Win::Playlist];

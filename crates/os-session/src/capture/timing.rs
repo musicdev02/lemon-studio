@@ -23,6 +23,7 @@ pub(crate) struct TakeTick {
 pub(crate) const TICK_RING: usize = 4096;
 
 /// Boundary frames from the start of one recorded file, in its capture timebase.
+#[derive(Debug)]
 pub(crate) struct TakeTiming {
     rate: u32,
     ppq: u16,

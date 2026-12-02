@@ -479,7 +479,7 @@ pub fn comp_take(s: &Session, index: usize, selection: (u32, u32)) -> Result<Opt
         }
         let timing = match (cut, clip.source, clip.timeline_length) {
             (true, ClipSource::Channel(ch), Some(length)) if length == clip.length =>
-                clocks.entry(ch).or_insert_with(|| take_timing(s, ch)).as_ref(),
+                clocks.entry(ch).or_insert_with(|| take_timing(s, ch)).as_deref(),
             _ => None,
         };
         let bounds = [(clip.position, position, clip.muted), (position, limit, mute), (limit, clip.end(), clip.muted)];
@@ -498,7 +498,7 @@ pub fn comp_take(s: &Session, index: usize, selection: (u32, u32)) -> Result<Opt
     Ok((out != clips).then_some(out))
 }
 
-pub(crate) fn take_timing(s: &Session, index: u16) -> Option<TakeTiming> {
+pub(crate) fn take_timing(s: &Session, index: u16) -> Option<std::rc::Rc<TakeTiming>> {
     let channel = s.project.channel(index)?;
     let sound = &channel.sound;
     let fx = &sound.fx;
@@ -510,15 +510,11 @@ pub(crate) fn take_timing(s: &Session, index: u16) -> Option<TakeTiming> {
     }
     let path = channel.sample_path.as_deref()?;
     let wave = s.samples.wave(&s.settings, path)?;
-    let real = crate::plugins::resolve_sample(&s.settings, path);
-    TakeTiming::read(std::path::Path::new(&real), wave.rate, wave.frames)
+    wave.take_timing(&s.settings, path)
 }
 
-pub(crate) fn take_piece(s: &Session, original: Clip, start: u32, end: u32, timing: Option<&TakeTiming>) -> Clip {
-    if start == original.position && end == original.end() {
-        return original;
-    }
-    let (source_start, source_end) = playlist::window(s, &original);
+pub(crate) fn take_window(s: &Session, original: &Clip, start: u32, end: u32, timing: Option<&TakeTiming>) -> (f64, f64) {
+    let (source_start, source_end) = playlist::window(s, original);
     let source_at = |tick| {
         if tick == original.position {
             source_start
@@ -527,12 +523,19 @@ pub(crate) fn take_piece(s: &Session, original: Clip, start: u32, end: u32, timi
         } else if let Some(timing) = timing.filter(|_| source_start.is_finite() && source_start <= source_end) {
             timing.source_ms(source_start, tick - original.position, s.project.ppq).clamp(source_start, source_end)
         } else {
-            source_start + playlist::clip_to_src(s, &original, f64::from(tick - original.position))
+            source_start + playlist::clip_to_src(s, original, f64::from(tick - original.position))
         }
     };
+    (source_at(start), source_at(end))
+}
+
+pub(crate) fn take_piece(s: &Session, original: Clip, start: u32, end: u32, timing: Option<&TakeTiming>) -> Clip {
+    if start == original.position && end == original.end() {
+        return original;
+    }
     let mut piece = original;
     (piece.position, piece.length) = (start, end - start);
-    piece.window = Some((source_at(start), source_at(end)));
+    piece.window = Some(take_window(s, &original, start, end, timing));
     piece.timeline_length = (original.timeline_length == Some(original.length)).then_some(piece.length);
     // Like Slice, retain each fade at its original edge. The new joins have separate fade handles.
     if start != original.position {

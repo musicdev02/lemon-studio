@@ -12,7 +12,7 @@
 
 use crate::icon::ICONS;
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use os_model::{
@@ -600,8 +600,8 @@ pub fn split(s: &mut crate::session::Session, i: usize, tick: u32) -> Option<usi
     {
         let timing = crate::track_rec::take_timing(s, channel);
         (
-            crate::track_rec::take_piece(s, c, c.position, tick, timing.as_ref()),
-            crate::track_rec::take_piece(s, c, tick, c.end(), timing.as_ref()),
+            crate::track_rec::take_piece(s, c, c.position, tick, timing.as_deref()),
+            crate::track_rec::take_piece(s, c, tick, c.end(), timing.as_deref()),
         )
     } else {
         let (w0, w1) = window(s, &c);
@@ -648,8 +648,25 @@ pub fn slip(s: &mut crate::session::Session, i: usize, orig: &Clip, dt: i64) {
     s.dirty = true;
 }
 
+/// An inward trim of a capture with a stored clock keeps its measured span and exact source boundaries.
+fn trim_measured(s: &mut crate::session::Session, i: usize, orig: &Clip, pos: u32, len: u32) -> bool {
+    let ClipSource::Channel(channel) = orig.source else { return false };
+    if orig.timeline_length != Some(orig.length) || source_kind(s, orig.source) != PickKind::Audio {
+        return false;
+    }
+    let Some(timing) = crate::track_rec::take_timing(s, channel) else { return false };
+    let span = crate::track_rec::take_window(s, orig, pos, pos + len, Some(&timing));
+    let Some(clip) = arr_mut(s).clips.get_mut(i) else { return false };
+    (clip.position, clip.length, clip.timeline_length, clip.window) = (pos, len, Some(len), Some(span));
+    s.dirty = true;
+    true
+}
+
 /// Resize from the right: the window end follows the length.
 pub fn resize_right(s: &mut crate::session::Session, i: usize, orig: &Clip, len: u32) {
+    if len.max(1) < orig.length && trim_measured(s, i, orig, orig.position, len.max(1)) {
+        return;
+    }
     let (w0, _) = window(s, orig);
     let end = w0 + clip_to_src(s, orig, f64::from(len));
     // An audio clip without trims plays its whole sample (`fit_audio`), and an uncut pattern clip its whole pattern
@@ -677,6 +694,9 @@ pub fn resize_left(s: &mut crate::session::Session, i: usize, orig: &Clip, dt: i
     // The window start may not go below the source start.
     let min_dt = -(w0 / clip_to_src(s, orig, 1.0)).floor() as i64;
     let dt = dt.max(min_dt).max(-i64::from(orig.position)).min(i64::from(orig.length) - 1);
+    if dt > 0 && trim_measured(s, i, orig, orig.position + dt as u32, orig.length - dt as u32) {
+        return;
+    }
     let d = clip_to_src(s, orig, dt as f64);
     if let Some(c) = arr_mut(s).clips.get_mut(i) {
         c.position = (i64::from(orig.position) + dt) as u32;
@@ -969,7 +989,7 @@ impl Samples {
                     (lo, hi)
                 })
                 .collect();
-            Rc::new(Wave { rate: s.rate, frames: s.frames(), per, peaks })
+            Rc::new(Wave::new(s.rate, s.frames(), per, peaks))
         });
         self.waves.borrow_mut().insert(path.to_string(), w.clone());
         w
@@ -1012,9 +1032,22 @@ pub struct Wave {
     pub frames: usize,
     pub per: usize,
     pub peaks: Vec<(f32, f32)>,
+    timing: OnceCell<Option<Rc<crate::capture::TakeTiming>>>,
 }
 
 impl Wave {
+    pub fn new(rate: u32, frames: usize, per: usize, peaks: Vec<(f32, f32)>) -> Self {
+        Self { rate, frames, per, peaks, timing: OnceCell::new() }
+    }
+
+    pub(crate) fn take_timing(&self, settings: &crate::settings_file::SettingsStore, path: &str) -> Option<Rc<crate::capture::TakeTiming>> {
+        // A waveform reload after a media replacement also discards this file's timing map.
+        self.timing.get_or_init(|| {
+            let file = crate::plugins::resolve_sample(settings, path);
+            crate::capture::TakeTiming::read(std::path::Path::new(&file), self.rate, self.frames).map(Rc::new)
+        }).clone()
+    }
+
     pub fn secs(&self) -> f64 {
         self.frames as f64 / f64::from(self.rate.max(1))
     }
