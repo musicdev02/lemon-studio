@@ -120,9 +120,13 @@ fn paint_layer(ui: &mut Ui, s: &State, body: Rect, ch: &os_model::Channel) {
         let r = Rect::new(body.x + 12.0 + i as f32 * 78.0, body.y + 77.0, 74.0, 24.0);
         button(r, label, hint, LayerHit::Mode(mode), flags == mode);
     }
+    button(Rect::new(body.x + 12.0, body.y + 113.0, 96.0, 24.0), "Split children", "Assign each child a successive key from the split start", LayerHit::SplitChildren, false);
+    button(Rect::new(body.x + 116.0, body.y + 113.0, 104.0, 24.0), "Reset children", "Give the children full key ranges and default roots", LayerHit::ResetChildren, false);
+    let start = format!("Start {}", crate::rack::key_name(u16::from(ch.misc.root)));
+    button(Rect::new(body.x + 228.0, body.y + 113.0, 96.0, 24.0), &start, "Enter the first MIDI key for Split children", LayerHit::SplitRoot, false);
     if flags & LayerSettings::CROSSFADE != 0 {
         let value = format!("Fade {:.1}%", ch.misc.layer.crossfade as f32 * 100.0 / 256.0);
-        button(Rect::new(body.x + 12.0, body.y + 113.0, 100.0, 24.0), &value, "Enter the layer's crossfade position", LayerHit::Fade, false);
+        button(Rect::new(body.x + 332.0, body.y + 113.0, 80.0, 24.0), &value, "Enter the layer's crossfade position", LayerHit::Fade, false);
     }
     knob(ui, s, KnobId::ChanVol(row), body.right() - 90.0, body.y + 32.0, "VOL");
     knob(ui, s, KnobId::ChanPan(row), body.right() - 38.0, body.y + 32.0, "PAN");

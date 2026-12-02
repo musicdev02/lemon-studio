@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -170,6 +171,12 @@ pub fn sampler_param(misc: &ChannelMisc, m: M) -> Option<(&'static str, f64)> {
 
 /// `follow` in the session.
 pub fn follow_in(s: &mut crate::session::Session, row: usize) {
+    if let Some(ch) = s.project.channels.get(row).filter(|ch| ch.kind.is_sampler()) {
+        let names = ["Zone low key", "Zone high key"];
+        for (name, key) in names.into_iter().zip(ch.misc.key_range) {
+            s.plugins.set_param_named(row, name, f64::from(key));
+        }
+    }
     sync(s, row, &M::ALL);
     s.touched.repaint = true;
 }

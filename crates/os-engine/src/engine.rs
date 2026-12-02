@@ -2478,7 +2478,7 @@ impl Engine {
         // A second press retriggers the same input key. Note-addressable hosts can hold that key independently on
         // several MIDI channels, even when the rack processors turn it into other keys.
         self.note_off_midi(channel, key, midi);
-        let Some(ch) = self.channels.get(channel) else { return };
+        let Some(ch) = self.channels.get(channel).filter(|ch| channel_notes::key_in_range(&ch.misc, key)) else { return };
         let input_channel = self.live_key_channel(channel, midi);
         self.tail_done = false;
         let note = os_model::Note { key, velocity, group: midi & 15, ..os_model::Note::step(channel as u16, 0) };
@@ -3702,16 +3702,18 @@ impl Engine {
             let channel = event.channel;
             let note = event.note;
             let playing = event.started;
-            if let Some(layer) = self.channels.get_mut(channel).and_then(|ch| ch.layer.as_mut()) {
+            if self.channels.get(channel).is_some_and(|ch| ch.layer.is_some()) {
                 let id = live_note_key(channel, &note);
                 if playing {
-                    let mut picked = layer.places(&mut self.rng).map(|i| (layer.children[i], layer.gain(i))).collect::<Vec<_>>();
+                    let mut picked = self.layer_picks(channel, note.key);
                     picked.retain(|&(i, _)| self.channels.get(i).is_some_and(|ch|
                         ch.enabled && ch.layer.is_none() && (ch.instrument.0.is_some() || ch.sample.is_some())));
                     for &(child, gain) in &picked {
                         self.rack_live_event(child, note, true, Some(Via { layer: channel, gain }));
                     }
-                    self.rack_live_children.entry(id).or_default().extend(picked);
+                    if !picked.is_empty() {
+                        self.rack_live_children.entry(id).or_default().extend(picked);
+                    }
                 } else if let Some(children) = self.rack_live_children.remove(&id) {
                     for (child, gain) in children {
                         self.rack_live_event(child, note, false, Some(Via { layer: channel, gain }));
@@ -3727,7 +3729,7 @@ impl Engine {
     fn rack_live_event(&mut self, channel: usize, note: os_model::Note, playing: bool, via: Option<Via>) {
         let layer_cents = via.and_then(|v| self.channels.get(v.layer)).map_or(0.0, |ch| ch.layer_adds().cents / 100.0);
         let Some(ch) = self.channels.get_mut(channel) else { return };
-        if ch.layer.is_some() {
+        if ch.layer.is_some() || (playing && !channel_notes::key_in_range(&ch.misc, note.key)) {
             return;
         }
         if ch.instrument.0.is_some() {
@@ -4208,7 +4210,8 @@ impl Engine {
     /// Starts one note or audio clip: a voice of the engine's sampler, or a note at the channel's instrument.
     fn start_trigger(&mut self, t: Trigger, step: u64) {
         // A channel that is off starts no notes (`switch_channel`); an audio clip starts, silenced by its level.
-        if !self.channels[t.channel].enabled && t.cut.is_none() {
+        let ch = &self.channels[t.channel];
+        if t.cut.is_none() && (!ch.enabled || !channel_notes::key_in_range(&ch.misc, t.key)) {
             return;
         }
         self.sounding.push((t.channel, t.key, t.end.unwrap_or(t.tick + step)));
@@ -4312,6 +4315,24 @@ impl Engine {
         });
     }
 
+    /// A split restricts the candidates before Random or Sequential chooses a child. Crossfade still uses the
+    /// child's place in the full list. The stored order remains the play order.
+    fn layer_picks(&mut self, channel: usize, key: u16) -> Vec<(usize, f64)> {
+        let ch = &self.channels[channel];
+        if !channel_notes::key_in_range(&ch.misc, key) {
+            return Vec::new();
+        }
+        let Some(layer) = &ch.layer else { return Vec::new() };
+        let eligible: Vec<_> = layer.children.iter().enumerate().filter_map(|(i, &child)| {
+            self.channels.get(child).filter(|ch| channel_notes::key_in_range(&ch.misc, key)).map(|_| i)
+        }).collect();
+        let layer = self.channels[channel].layer.as_mut().expect("layer channel");
+        layer.places(eligible.len(), &mut self.rng).map(|i| {
+            let place = eligible[i];
+            (layer.children[place], layer.gain(place))
+        }).collect()
+    }
+
     /// A note on a layer channel (spec: audio/note-rules.md "Layer channels"). It makes no voice of its own: its cut
     /// group acts with the layer's own numbers (by the rule for channels whose voices are not one-shot voices), then
     /// the note goes to the children the layer's mode picks, in the order of the list. A child whose voices are
@@ -4321,9 +4342,10 @@ impl Engine {
     /// volume. A child that is switched off is passed over; so is a child that is itself a layer (a Lemon Studio
     /// choice: layers among a layer's children are not covered).
     fn hand_on(&mut self, t: Trigger, step: u64) {
-        let rng = &mut self.rng;
-        let Some(layer) = self.channels[t.channel].layer.as_mut() else { return };
-        let picked: Vec<(usize, f64)> = layer.places(rng).map(|i| (layer.children[i], layer.gain(i))).collect();
+        if !channel_notes::key_in_range(&self.channels[t.channel].misc, t.key) {
+            return;
+        }
+        let picked = self.layer_picks(t.channel, t.key);
         let r = self.channels[t.channel].rules;
         let mut cuts = (r.cut, notes::voice_group(&r, r.cut, r.cut_by, t.end.is_some()));
         if cuts.0 > 0 {
@@ -8446,6 +8468,40 @@ mod tests {
         p.patterns[0].notes = vec![long_note(0, 48, 0)];
         let got = peak(&render(&p), 0);
         assert!((got - reference * layer * 2.0).abs() < 1e-4, "{got}");
+    }
+
+    #[test]
+    fn layer_key_zones_choose_only_eligible_children_in_playback_and_live_input() {
+        use os_model::LayerSettings;
+
+        for flags in [0, LayerSettings::RANDOM, LayerSettings::IN_TURN] {
+            for key in [60, 61, 62] {
+                let mut p = layered(flags, vec![Note { key, ..long_note(0, 48, 0) }], &[ChannelKind::Sampler, ChannelKind::Sampler]);
+                for (row, assigned, pan) in [(1, 60, -1.0), (2, 61, 1.0)] {
+                    p.channels[row].misc.root = assigned as u8;
+                    p.channels[row].misc.key_range = [assigned, assigned];
+                    p.channels[row].pan = pan;
+                }
+                let output = render(&p);
+                let check = |out: &[f32], input: &str| {
+                    for (lane, wanted) in [60, 61].into_iter().enumerate() {
+                        let level = peak(out, lane);
+                        if wanted == key {
+                            assert!(level > 0.03, "{input}, mode {flags}, key {key}: missing child output");
+                        } else {
+                            assert!(level < 1e-6, "{input}, mode {flags}, key {key}: unexpected child output ({level})");
+                        }
+                    }
+                };
+                check(&output, "scheduled");
+                let mut live = Engine::new(&p, &mut SampleLibrary::default(), 48000, PlayMode::Pattern(1));
+                live.clear_schedule();
+                live.note_on(0, key, 100);
+                let mut output = vec![0.0; 1024];
+                live.process(&mut output);
+                check(&output, "live");
+            }
+        }
     }
 
     #[test]
