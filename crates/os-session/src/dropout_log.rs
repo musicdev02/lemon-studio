@@ -236,7 +236,9 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         assert!(h.ran().unwrap() < Duration::from_millis(5), "asleep: {:?}", h.ran());
         let h = Hold::start();
-        while h.elapsed() < Duration::from_millis(20) {
+        let cpu_start = thread_cpu().unwrap();
+        // A busy thread can be descheduled. Give it its own CPU budget to complete the work.
+        while thread_cpu().unwrap() - cpu_start < Duration::from_millis(12) && h.elapsed() < Duration::from_secs(5) {
             std::hint::black_box(0u64);
         }
         assert!(h.ran().unwrap() >= Duration::from_millis(10), "working: {:?}", h.ran());
