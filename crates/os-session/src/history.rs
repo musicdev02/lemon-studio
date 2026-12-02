@@ -169,6 +169,8 @@ pub enum Run {
     Channel(usize, ChannelControl),
     /// A controller moving the wet (`.3`) or dry level of member `.2` of the container in slot `.1` of track `.0`.
     Member(u16, u8, u32, bool),
+    /// A named output of a mixer-slot Control Surface, by owner ID and output index.
+    Surface(u32, usize),
     /// A controller moving the tempo.
     Tempo,
     /// A client's gesture (`control::begin_in`).

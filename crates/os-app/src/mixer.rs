@@ -569,7 +569,7 @@ pub fn hit(app: &mut App, h: MHit) -> Option<String> {
         MHit::SlotName(i) => {
             let t = s.selected_mixer;
             if slot_name(&s.session, t, i).is_some() {
-                if !crate::control_surface_ui::open(s, i, at) {
+                if !crate::control_surface_ui::open(s, i) {
                     s.session.fx_requests.push(FxReq::Toggle { track: t, slot: i });
                 }
             } else {
@@ -770,7 +770,7 @@ pub fn right(app: &mut App, h: MHit) -> bool {
         MHit::SlotName(i) => {
             let t = s.selected_mixer;
             if slot_name(&s.session, t, i).is_some() {
-                if !crate::control_surface_ui::open(s, i, at) {
+                if !crate::control_surface_ui::open(s, i) {
                     s.session.fx_requests.push(FxReq::Show { track: t, slot: i });
                 }
             } else {
@@ -1867,7 +1867,7 @@ fn run_now(app: &mut App, c: MCmd) -> Option<String> {
             let c = id_of(s, t).map(|track| Command::AddEffect { track, slot: Some(slot), plugin: crate::container::CONTAINER.into() });
             c.and_then(|c| apply(s, "Add effect", vec![c]))
         }
-        MCmd::AddControlSurface => crate::control_surface_ui::add(s, at),
+        MCmd::AddControlSurface => crate::control_surface_ui::add(s),
         MCmd::EditSurfaceControl(owner, output, field) => {
             crate::control_surface_ui::edit(s, owner, output, field, at);
             None
@@ -1923,7 +1923,7 @@ fn run_now(app: &mut App, c: MCmd) -> Option<String> {
         }
         MCmd::SlotView(slot) => {
             let t = s.selected_mixer;
-            if !crate::control_surface_ui::open(s, slot, at) {
+            if !crate::control_surface_ui::open(s, slot) {
                 s.session.fx_requests.push(FxReq::Toggle { track: t, slot });
             }
             None

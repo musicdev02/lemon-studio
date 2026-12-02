@@ -3506,6 +3506,17 @@ impl Engine {
                     m.stored.slot_mix[k] = mix_level(v);
                 }
             }
+            LiveEdit::SurfaceLevel(t, k, owner, output, level) => {
+                use crate::effects::control_surface;
+
+                let Some(slot) = self.tracks.get_mut(t).and_then(|m| m.effects.iter_mut().find(|fx| fx.slot == k)) else { return };
+                if let Fx::Own(effect, saved) = &mut slot.fx
+                    && saved.id.0 == owner && saved.name == control_surface::NAME
+                    && control_surface::set_state_level(&mut saved.state, output, level)
+                {
+                    effect.set_control(output, level);
+                }
+            }
             LiveEdit::Send(t, d, v) => {
                 if let Some(m) = self.tracks.get_mut(t) {
                     let gain = os_dsp::mixer::send_gain((v * 16000.0).round() as i32);
@@ -5440,6 +5451,8 @@ pub enum LiveEdit {
     SlotOn(usize, usize, bool),
     /// Track, slot, mix level 0..1.
     SlotMix(usize, usize, f64),
+    /// Track, slot, stable slot owner, output, level in ten-thousandths.
+    SurfaceLevel(usize, usize, u32, usize, u16),
     /// Track, the track number it sends to (a route both projects have), level 0..1.
     Send(usize, u16, f64),
 }
@@ -5475,6 +5488,15 @@ impl LiveEdit {
             LiveEdit::SlotMix(t, k, v) => {
                 if let Some(s) = project.mixer.get_mut(t).and_then(|m| m.slot_mix.get_mut(k)) {
                     *s = v;
+                }
+            }
+            LiveEdit::SurfaceLevel(t, k, owner, output, level) => {
+                use crate::effects::control_surface;
+
+                if let Some(slot) = project.mixer.get_mut(t).and_then(|m| m.slots.get_mut(k)).and_then(Option::as_mut)
+                    && slot.id.0 == owner && slot.name == control_surface::NAME
+                {
+                    control_surface::set_state_level(&mut slot.state, output, level);
                 }
             }
             LiveEdit::Send(t, d, v) => {
@@ -5550,6 +5572,30 @@ pub fn live_edits(sent: &mut Project, new: &Project) -> Option<Vec<LiveEdit>> {
         for k in 0..a.slot_mix.len().min(b.slot_mix.len()) {
             if a.slot_mix[k] != b.slot_mix[k] {
                 edits.push(LiveEdit::SlotMix(t, k, b.slot_mix[k]));
+            }
+        }
+        for (k, (a, b)) in a.slots.iter().zip(&b.slots).enumerate() {
+            use crate::effects::control_surface::{self, Surface};
+
+            let native = |slot: &Option<os_model::SlotPlugin>| slot.as_ref().is_some_and(|s| s.name == control_surface::NAME);
+            if !(native(a) || native(b)) {
+                continue;
+            }
+            let (Some(a), Some(b)) = (a.as_ref(), b.as_ref()) else { return None };
+            if a.name != b.name || a.id.0 != b.id.0 {
+                return None;
+            }
+            if a.state == b.state {
+                continue;
+            }
+            let (before, after) = (Surface::from_state(&a.state)?, Surface::from_state(&b.state)?);
+            for (output, (before, after)) in before.0.iter().zip(&after.0).enumerate() {
+                if before.name != after.name {
+                    return None;
+                }
+                if before.level != after.level {
+                    edits.push(LiveEdit::SurfaceLevel(t, k, b.id.0, output, after.level));
+                }
             }
         }
         // Levels of the routes both have; a route added or taken away is a new engine.

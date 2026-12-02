@@ -66,6 +66,8 @@ pub trait Effect: Send {
     fn control(&self, _k: usize) -> Option<f32> {
         None
     }
+    /// Set a direct user control of a native controller, in ten-thousandths.
+    fn set_control(&mut self, _k: usize, _level: u16) {}
     /// The song's position and tempo for the block that follows, and the song tick it is with the ticks per beat
     /// (controllers that work on the song: Fruity Formula Controller; spec: plugins/lemon-formula-controller.md "Links").
     fn transport(&mut self, _song: &crate::instrument::TransportInfo, _tick: (u64, u16)) {}

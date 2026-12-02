@@ -65,11 +65,33 @@ pub fn valid_name(name: &str) -> bool {
     !name.trim().is_empty() && name.len() <= MAX_NAME_BYTES && !name.chars().any(char::is_control)
 }
 
+/// Update one saved level without rebuilding the payload or allocating on the audio feeder.
+pub(crate) fn set_state_level(state: &mut [u8], output: usize, level: u16) -> bool {
+    let Some((version, mut controls)) = state.split_first_mut() else { return false };
+    if *version != VERSION || output >= COUNT || level > 10_000 {
+        return false;
+    }
+    for _ in 0..output {
+        let Some(&length) = controls.get(2) else { return false };
+        let Some(rest) = controls.get_mut(3 + usize::from(length)..) else { return false };
+        controls = rest;
+    }
+    let Some(bytes) = controls.get_mut(..2) else { return false };
+    bytes.copy_from_slice(&level.to_le_bytes());
+    true
+}
+
 impl Effect for Surface {
     fn process(&mut self, _buf: &mut [f32]) {}
 
     fn control(&self, output: usize) -> Option<f32> {
         self.0.get(output).map(|control| f32::from(control.level) / 10_000.0)
+    }
+
+    fn set_control(&mut self, output: usize, level: u16) {
+        if let Some(control) = self.0.get_mut(output) {
+            control.level = level;
+        }
     }
 }
 

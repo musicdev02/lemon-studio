@@ -58,6 +58,8 @@ pub enum Win {
     /// A container's window: its effects with their wet and dry knobs (Lemon Studio's design: spec
     /// plugins/patcher/README.md §4.3).
     Container,
+    /// The mixer-slot controller editor.
+    ControlSurface,
     /// The plugin palette: the searchable list of the installed plugins a pick adds from (Lemon Studio's design: spec
     /// ui/plugin-menu.md §6).
     PluginPalette,
@@ -187,6 +189,7 @@ pub enum Action {
     Strum(crate::strum::Act),
     /// The container window's names and buttons (`crate::container::CAct`).
     Container(crate::container::CAct),
+    ControlSurface(crate::control_surface_ui::Act),
     /// The plugin palette's controls (spec: ui/plugin-menu.md §6).
     Palette(crate::plugin_palette::PalAct),
     /// The Arpeggiate dialog's buttons, switches and menus (spec: ui/piano-arpeggiate.md).
@@ -1047,6 +1050,7 @@ pub enum Drag {
     RackLen { y0: f32, v0: u32 },
     RackLoopLen { row: usize, y0: f32, v0: i32 },
     RackGraph(crate::rack::GraphStroke),
+    SurfaceLevel(u32, usize),
     /// A dialog's caption (offset of the mouse from its top-left), the file list's scroll bar (`ratio` = list pixels
     /// per pixel moved), spec: ui/dialogs.md.
     Dialog { dx: f32, dy: f32 },
@@ -1117,6 +1121,7 @@ pub struct State {
     pub tapper: crate::tapper::TapperUi,
     /// The container's window: where it is, which container it shows, the levels its chain plays.
     pub container: crate::container::ContainerUi,
+    pub control_surface: crate::control_surface_ui::Editor,
     /// The plugin palette: where it is, what it adds, its search (spec: ui/plugin-menu.md §6).
     pub palette: crate::plugin_palette::PaletteUi,
     pub touch: crate::touch::TouchUi,
@@ -1677,6 +1682,7 @@ impl App {
                 perf: crate::perf::Perf::default(),
                 tapper: Default::default(),
                 container: Default::default(),
+                control_surface: Default::default(),
                 palette: Default::default(),
                 touch: Default::default(),
                 events: Default::default(),
@@ -2481,7 +2487,8 @@ impl App {
         s.mixer_scroll = 0.0;
         s.rack.reset();
         s.piano_dlg.discard_preview();
-        for w in [Win::Plugin, Win::Events, Win::Container, Win::PluginPalette, Win::PianoDlg] {
+        s.control_surface.owner = 0;
+        for w in [Win::Plugin, Win::Events, Win::Container, Win::ControlSurface, Win::PluginPalette, Win::PianoDlg] {
             s.hide(w);
         }
         s.events_back = None;
@@ -3518,7 +3525,8 @@ impl App {
     /// VIEW > Close all windows (F12), Close all unfocused windows (Ctrl+F12), Close all plugin windows (Alt+F12)
     /// (spec: ui/close-windows.md). The browser is a panel and stays.
     pub fn close_windows(&mut self, what: CloseAll) {
-        let plugin = |w: Win| matches!(w, Win::Plugin | Win::Hosted(_));
+        self.finish_surface_drag();
+        let plugin = |w: Win| matches!(w, Win::Plugin | Win::ControlSurface | Win::Hosted(_));
         // The focused window is the one in front, unless the empty workspace took the last click.
         let keep = match what {
             CloseAll::Unfocused if !self.state.no_focus => self.state.z.last().copied(),
@@ -6165,6 +6173,7 @@ impl App {
                     self.invalidate();
                 }
                 Drag::RackGraph(_) => self.rack_graph_at((x, y)),
+                Drag::SurfaceLevel(owner, output) => self.surface_drag(owner, output, x),
                 Drag::Dialog { dx, dy } => self.dialog_drag(x - dx, y - dy),
                 Drag::DialogBar { y0, s0, ratio } => self.dialog_scroll(s0 + (y - y0) * ratio),
                 Drag::PatternBox { y0, p0 } => {
@@ -6522,6 +6531,7 @@ impl App {
     }
 
     pub fn mouse_down(&mut self) {
+        self.finish_surface_drag();
         // The popups and boxes this press opens go on the surface it was made on (a detached window's, `on_surface`).
         self.state.overlay_on = self.state.surface;
         self.invalidate();
@@ -6912,6 +6922,7 @@ impl App {
     /// Right button: delete notes in the piano roll (spec: ui/piano-roll.md §8); right-drag on
     /// a scroll bar scrolls.
     pub fn mouse_down_right(&mut self) {
+        self.finish_surface_drag();
         self.right_down = true;
         // The popups and boxes this press opens go on the surface it was made on (a detached window's, `on_surface`).
         self.state.overlay_on = self.state.surface;
@@ -6995,6 +7006,10 @@ impl App {
                 return self.invalidate();
             }
             Some(Action::SongPos) => return self.song_pos_jump(),
+            Some(Action::ControlSurface(act)) => {
+                crate::control_surface_ui::context(&mut self.state, *act, (x, y));
+                return self.invalidate();
+            }
             Some(Action::Clock) => {
                 self.state.playlist.popup = Some(views::menus::clock_popup(&self.state, x, y));
                 return self.invalidate();
@@ -7191,6 +7206,7 @@ impl App {
                 self.invalidate();
             }
         }
+        self.finish_surface_drag();
         let pressed = self.pressed.take();
         // A click without a drag did its work on the press (painted then): its release only lifts the pressed look.
         if self.drag.is_none() {
@@ -8189,6 +8205,7 @@ impl App {
         {
             if self.shift {
                 self.finish_rack_graph();
+                self.finish_surface_drag();
                 let m = crate::history_ui::ctrl_shift_z(&mut self.state);
                 self.say(m);
                 return self.invalidate();
@@ -8205,6 +8222,17 @@ impl App {
         };
         if event_focus && s.menu_open.is_none() && !s.settings.open && s.playlist.edit.is_none() && s.playlist.popup.is_none() && self.events_key(key, ctrl, alt) {
             return self.invalidate();
+        }
+        let s = &mut self.state;
+        if !ctrl && !alt && s.surface.is_none() && s.z.iter().rev().find(|&&w| !s.is_detached(w)) == Some(&Win::ControlSurface)
+            && s.menu_open.is_none() && !s.settings.open && s.playlist.edit.is_none() && s.playlist.popup.is_none()
+        {
+            if matches!(key, Key::Named(NamedKey::Escape)) {
+                self.finish_surface_drag();
+            }
+            if crate::control_surface_ui::key(&mut self.state, key, self.shift) {
+                return;
+            }
         }
         // The channel rack's keys while it is in front (spec: ui/channel-rack.md §20).
         let s = &self.state;
@@ -9009,6 +9037,7 @@ impl App {
             Action::Touch(a) => self.touch_act(a),
             Action::Strum(a) => self.strum_act(a),
             Action::Container(a) => self.container_act(a),
+            Action::ControlSurface(a) => self.surface_act(a),
             Action::Palette(a) => self.palette_act(a),
             Action::Arp(a) => self.arp_act(a),
             Action::PianoDlg(a) => self.piano_dlg_act(a),
@@ -9499,6 +9528,7 @@ impl App {
     /// Ctrl+Z (`alt` = Ctrl+Alt+Z) and EDIT's entries: a move in the project's undo history (`crate::history`; spec:
     /// ui/settings-choices.md "Undo history: the four checks (2026-10-16)").
     pub fn undo_key(&mut self, alt: bool) {
+        self.finish_surface_drag();
         self.finish_rack_graph();
         let s = &mut self.state;
         s.piano.clear_note_click();
