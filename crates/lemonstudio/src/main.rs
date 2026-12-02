@@ -11,6 +11,8 @@
 
 mod detached_win;
 mod frames;
+#[cfg(feature = "plugin-windows")]
+mod isolated_editor;
 mod plugin_rebuild;
 #[cfg(target_os = "macos")]
 mod macos;
@@ -1792,6 +1794,16 @@ pub fn run() {
     name_audio_streams();
     #[cfg(windows)]
     attach_console();
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == os_session::editor_process::ARG) {
+        #[cfg(feature = "plugin-windows")]
+        let code = isolated_editor::run(std::env::args_os().skip(2));
+        #[cfg(not(feature = "plugin-windows"))]
+        let code = {
+            let _ = os_session::editor_process::reply(Err("Native plugin editor windows are unavailable in this build".into()));
+            2
+        };
+        std::process::exit(code);
+    }
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     // A plugin scanner process (spec: ui/plugin-manager.md §4): loads one file, prints its plugins, ends.
     if args.first().map(String::as_str) == Some(plugin_scan::ARG) {

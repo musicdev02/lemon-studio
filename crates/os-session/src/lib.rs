@@ -32,6 +32,7 @@ mod capture_font;
 pub mod instrument_capture;
 pub mod loop_starter;
 pub mod edit;
+pub mod editor_process;
 pub mod effect_ports;
 pub mod enable_groups;
 pub mod export;
