@@ -3676,10 +3676,12 @@ impl App {
                     edit.sel = true;
                 }
             }
-            Act::Options | Act::KeyMenu | Act::ScaleMenu | Act::SnapMenu | Act::PeriodMenu | Act::TrashMenu | Act::ShapeMenu | Act::TemplateMenu | Act::DurMenu | Act::GateMenu => {
+            Act::Options | Act::KeyMenu | Act::ScaleMenu | Act::SnapMenu | Act::PeriodMenu | Act::TrashMenu | Act::ShapeMenu
+            | Act::TemplateMenu | Act::DurMenu | Act::GateMenu | Act::RiffStyle | Act::RiffBars | Act::RiffOctave => {
                 let (x, y) = self.mouse;
                 let items = match a {
                     Act::KeyMenu => dlg::key_menu(dlg::key_scale(&s.piano_dlg).0),
+                    Act::ScaleMenu if s.piano_dlg.tool == dlg::Tool::Riff => dlg::riff_menu(s.piano_dlg.riff, a),
                     Act::ScaleMenu => dlg::scale_menu(dlg::key_scale(&s.piano_dlg).1),
                     Act::SnapMenu => dlg::snap_menu(&s.piano_dlg.limit),
                     Act::PeriodMenu => dlg::period_menu(&s.piano_dlg.claw),
@@ -3689,6 +3691,7 @@ impl App {
                     Act::TemplateMenu => crate::quantize::template_menu(&s.piano_dlg.quant_tpl.0, &crate::quantize::folder()),
                     Act::DurMenu => crate::quantize::mode_menu(&s.piano_dlg.quant),
                     Act::GateMenu => dlg::gate_menu(&s.piano_dlg.articulation),
+                    Act::RiffStyle | Act::RiffBars | Act::RiffOctave => dlg::riff_menu(s.piano_dlg.riff, a),
                     _ => dlg::options_menu(),
                 };
                 s.playlist.popup = Some(crate::playlist::Popup { x, y, items, sub: None, scroll: [0; 2] });
@@ -16611,6 +16614,42 @@ mod tests {
         assert_eq!(changed(&app), (note.length * 75 + 50) / 100);
         app.undo_key(false);
         assert_eq!(piano::notes(&app.state.session), [note, next]);
+    }
+
+    #[test]
+    fn piano_riff_preview_is_bounded_seeded_and_additive() {
+        use crate::piano_dlg::{Act, Tool as Dialog};
+        use crate::piano_tools::NCmd;
+        use crate::playlist::Cmd;
+        let (mut app, mut c) = piano_with_note(100);
+        let original = piano::notes(&app.state.session)[0];
+        let range = (12, 260);
+        app.state.piano.range = Some(range);
+        app.state.piano.colour = 4;
+        let open = |app: &mut App| crate::playlist::run(app, Cmd::Piano(NCmd::Dialog(Dialog::Riff)));
+        open(&mut app);
+        let draft = |app: &App| {
+            let selected = app.state.piano.selection(app.state.pattern(), Some(original.channel));
+            selected.iter().map(|&i| piano::notes(&app.state.session)[i]).collect::<Vec<_>>()
+        };
+        let first = draft(&app);
+        assert!(first.len() >= 3);
+        assert!(first.iter().all(|n| n.position >= range.0 && n.position + n.length <= range.1 && n.colour() == 4));
+        assert!(piano::notes(&app.state.session).contains(&original));
+        frame(&mut app, &mut c, None);
+        let next = hit_rect(&app, &Action::PianoDlg(Act::RiffSeed(true)));
+        click(&mut app, &mut c, next);
+        assert_ne!(draft(&app), first);
+        app.act(Action::PianoDlg(Act::RiffSeed(false)));
+        assert_eq!(draft(&app), first);
+        app.act(Action::CloseWin(Win::PianoDlg));
+        assert_eq!(piano::notes(&app.state.session), [original]);
+        assert_eq!(app.state.piano.range, Some(range));
+        open(&mut app);
+        app.act(Action::PianoDlg(Act::Accept));
+        assert_eq!(draft(&app), first);
+        app.undo_key(false);
+        assert_eq!(piano::notes(&app.state.session), [original]);
     }
 
     /// A clicked note sounds at its own velocity, and keeps it when dragged to other keys (issue #384).

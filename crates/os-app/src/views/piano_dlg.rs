@@ -24,7 +24,7 @@ use crate::piano_dlg::{self as dlg, Act, KB_W, KEY_W, Knob, Tool};
 use crate::views::piano::{TOP_KEY, is_black, key_name};
 
 /// Each dialog's size, by `Tool::index`; Limit's with both sections open.
-const SIZES: [(f32, f32); Tool::COUNT] = [(198.0, 241.0), (162.0, 160.0), (172.0, 277.0), (432.0, 295.0), (172.0, 245.0), (212.0, 323.0), (281.0, 309.0), (281.0, 296.0), (281.0, 439.0), (382.0, 266.0), (250.0, 145.0)];
+const SIZES: [(f32, f32); Tool::COUNT] = [(198.0, 241.0), (162.0, 160.0), (172.0, 277.0), (432.0, 295.0), (172.0, 245.0), (212.0, 323.0), (281.0, 309.0), (281.0, 296.0), (281.0, 439.0), (382.0, 266.0), (250.0, 145.0), (290.0, 236.0)];
 
 /// The panel heights under Limit's two section headers (piano-limit.md §1): a collapsed section's comes off the window.
 const PANELS: [f32; 2] = [67.0, 110.0];
@@ -97,6 +97,7 @@ pub fn paint(ui: &mut Ui, s: &State, _f: &FrameInfo) {
         Tool::Randomize => rand(ui, s, x0, y0),
         Tool::Properties => properties(ui, s, x0, y0),
         Tool::Articulate => articulate(ui, s, x0, y0),
+        Tool::Riff => riff(ui, s, x0, y0),
     }
 
     // Reset, Accept.
@@ -126,6 +127,37 @@ fn phrase_menu(ui: &mut Ui, r: Rect, act: Act, name: &str, hint: &'static str) {
     super::button_face(ui, r, if hover { Look::Hover } else { Look::Off });
     label(ui, Font::new(14), r.x + 8.0, r.cy(), -1, t.text, name);
     kit::triangle(ui.c, r.right() - 9.0, r.cy(), 4.0, Dir::Down, t.glyph);
+}
+
+fn riff(ui: &mut Ui, s: &State, x: f32, y: f32) {
+    let f = Font::new(15);
+    let t = ui.t;
+    let set = s.piano_dlg.riff;
+    let bars = set.bars.to_string();
+    let octave = set.octave.to_string();
+    let scale = crate::chords::label(set.scale);
+    let fields = [
+        ("Style", set.style.title(), Act::RiffStyle, "Choose a rhythmic and melodic style"),
+        ("Root", os_model::NOTE_NAMES[usize::from(set.root)], Act::KeyMenu, "Choose the riff's tonic"),
+        ("Scale", scale, Act::ScaleMenu, "Choose the scale for the riff"),
+        ("Bars", &bars, Act::RiffBars, "Choose the maximum phrase length in bars"),
+        ("Octave", &octave, Act::RiffOctave, "Choose the base octave"),
+    ];
+    for (i, (title, value, action, hint)) in fields.into_iter().enumerate() {
+        let row = y + 35.0 + i as f32 * 24.0;
+        label(ui, f, x + 16.0, row + 10.0, -1, t.text, title);
+        phrase_menu(ui, Rect::new(x + 94.0, row, 177.0, 20.0), action, value, hint);
+    }
+    let cy = y + 166.0;
+    label(ui, f, x + 16.0, cy, -1, t.text, "Variation");
+    label(ui, f, x + 180.0, cy, 0, t.text, &set.seed.to_string());
+    for (up, bx, sign) in [(false, x + 94.0, "‹"), (true, x + 251.0, "›")] {
+        let r = Rect::new(bx, cy - 10.0, 20.0, 20.0);
+        let hover = ui.hit(r, Action::PianoDlg(Act::RiffSeed(up)), "Change the riff variation");
+        super::button_face(ui, r, if hover { Look::Hover } else { Look::Off });
+        label(ui, f, r.cx(), r.cy(), 0, t.text, sign);
+    }
+    label(ui, Font::new(13), x + 16.0, y + 188.0, -1, t.text_dim, "Adds notes at the cursor or selection start");
 }
 
 fn properties(ui: &mut Ui, s: &State, x: f32, y: f32) {

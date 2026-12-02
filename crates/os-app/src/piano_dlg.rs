@@ -17,6 +17,7 @@ use crate::app::State;
 use crate::piano::{self, Lane};
 use crate::playlist::{Cmd, Mark, PItem};
 use crate::{chop, chords, claw, flam, flip, levels, lfo, limit, quantize, randomize};
+use crate::piano_phrasing::{Riff, RiffChange, RiffPlace, Style};
 
 /// Which dialog the window shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -33,11 +34,12 @@ pub enum Tool {
     Randomize,
     Properties,
     Articulate,
+    Riff,
 }
 
 impl Tool {
     /// How many there are (`Ui::pos`).
-    pub const COUNT: usize = 11;
+    pub const COUNT: usize = 12;
 
     pub fn title(self) -> &'static str {
         match self {
@@ -52,6 +54,7 @@ impl Tool {
             Tool::Randomize => "Piano roll - randomizer",
             Tool::Properties => "Note properties",
             Tool::Articulate => "Piano roll - articulate",
+            Tool::Riff => "Piano roll - riff generator",
         }
     }
 
@@ -79,6 +82,7 @@ impl Tool {
             Tool::Randomize => "Piano roll randomize",
             Tool::Properties => "Piano roll note properties",
             Tool::Articulate => "Piano roll articulate",
+            Tool::Riff => "Piano roll generate riff",
         }
     }
 
@@ -95,6 +99,7 @@ impl Tool {
             Tool::Randomize => "randomized",
             Tool::Properties => "updated note properties",
             Tool::Articulate => "articulated notes",
+            Tool::Riff => "generated riff",
         }
     }
 
@@ -205,6 +210,10 @@ pub enum Act {
     PropertyFlag(crate::note_properties::Flag),
     GateMenu,
     GateToOnset,
+    RiffStyle,
+    RiffBars,
+    RiffOctave,
+    RiffSeed(bool),
     Reset,
     Accept,
 }
@@ -245,6 +254,8 @@ pub struct Ui {
     pub rand: randomize::Settings,
     pub properties: Option<crate::note_properties::Draft>,
     pub articulation: crate::piano_phrasing::Articulation,
+    pub riff: Riff,
+    riff_place: Option<RiffPlace>,
     /// Limit's collapsed sections (`Act::Collapse`); a view setting, kept as it is.
     pub collapsed: [bool; 2],
     /// Limit's keyboard view: px from C0's left edge to the view's.
@@ -261,6 +272,7 @@ pub struct Ui {
     kept_chop_pat: chop::ChopPattern,
     kept_rand: randomize::Settings,
     kept_articulation: crate::piano_phrasing::Articulation,
+    kept_riff: Riff,
     /// The Control lane Scale levels was last accepted on (its Center follows a new lane).
     kept_lane: Option<Lane>,
     /// Scale levels or LFO opened from the event editor's Tools: it works on the editor's control (event-editor.md §4).
@@ -275,6 +287,7 @@ struct Session {
     channel: u16,
     base: Vec<Note>,
     base_sel: Vec<usize>,
+    base_range: Option<(u32, u32)>,
     base_ctl: Vec<ControlPoint>,
     last: Vec<Note>,
     last_ctl: Vec<ControlPoint>,
@@ -433,6 +446,7 @@ pub fn options_menu() -> Vec<PItem> {
 pub fn open(s: &mut State, tool: Tool) {
     cancel(s);
     let span = limit::span(&target_notes(s));
+    let riff_place = if tool == Tool::Riff { RiffPlace::of(s) } else { None };
     let d = &mut s.piano_dlg;
     d.tool = tool;
     d.on_events = false;
@@ -460,6 +474,10 @@ pub fn open(s: &mut State, tool: Tool) {
         Tool::Randomize => d.rand = randomize::Settings { pattern_seed: d.rand.pattern_seed, levels_seed: d.rand.levels_seed, ..d.kept_rand },
         Tool::Properties => return,
         Tool::Articulate => d.articulation = d.kept_articulation,
+        Tool::Riff => {
+            d.riff = d.kept_riff;
+            d.riff_place = riff_place;
+        }
     }
     preview(s);
 }
@@ -572,6 +590,7 @@ fn run(s: &mut State, step: Option<&'static str>) -> bool {
     let d = &s.piano_dlg;
     match d.tool {
         Tool::Properties => false,
+        Tool::Riff => riff_notes(s, step),
         Tool::Articulate => {
             let set = d.articulation;
             let ch = piano::channel(s);
@@ -654,6 +673,31 @@ fn run(s: &mut State, step: Option<&'static str>) -> bool {
     }
 }
 
+fn riff_notes(s: &mut State, step: Option<&'static str>) -> bool {
+    let Some(place) = s.piano_dlg.riff_place else { return false };
+    if place.pattern != s.pattern() || Some(place.channel) != piano::channel(s) {
+        return false;
+    }
+    let keys: std::collections::HashSet<_> = piano::notes(&s.session).iter().filter(|n| n.channel == place.channel)
+        .map(|n| (n.position, n.key)).collect();
+    let notes: Vec<_> = place.notes(&s.session.project, s.piano_dlg.riff, s.piano.colour).into_iter()
+        .filter(|n| !keys.contains(&(n.position, n.key))).collect();
+    if notes.is_empty() {
+        return false;
+    }
+    if let Some(name) = step {
+        piano::snapshot_as(&mut s.session, name);
+    }
+    let into = &mut piano::pattern_mut(&mut s.session).notes;
+    let start = into.len();
+    into.extend(notes);
+    let end = into.len();
+    s.piano.select(place.pattern, place.channel, (start..end).collect());
+    piano::finish_edit(s);
+    s.session.dirty = true;
+    true
+}
+
 /// Randomize (piano-randomize.md §3, §4): with Pattern on every note of the channel gives way to new ones over the
 /// pattern's whole bars, on the piano roll's snap grid (one tick without a unit), and they end up selected, as FL leaves
 /// them; with Pattern off the Levels section works on the targets.
@@ -723,7 +767,7 @@ pub fn preview(s: &mut State) {
             (now, now_ctl) = (piano::notes(&s.session).to_vec(), piano::controls(&s.session).to_vec());
         }
         let base_sel = s.piano.selection(s.pattern(), Some(ch));
-        let se = Session { pattern: s.pattern(), channel: ch, base: now, base_sel, base_ctl: now_ctl, last: Vec::new(), last_ctl: Vec::new(), shown: false };
+        let se = Session { pattern: s.pattern(), channel: ch, base: now, base_sel, base_range: s.piano.range, base_ctl: now_ctl, last: Vec::new(), last_ctl: Vec::new(), shown: false };
         s.piano_dlg.session = Some(se);
     }
     restore(s);
@@ -744,12 +788,14 @@ fn restore(s: &mut State) -> bool {
         return false;
     }
     let (base, base_ctl, sel, ch, number) = (se.base.clone(), se.base_ctl.clone(), se.base_sel.clone(), se.channel, se.pattern);
+    let range = se.base_range;
     crate::edit::notes::put_pattern(&mut s.session, number, base, base_ctl);
     if sel.is_empty() {
         s.piano.clear_selection();
     } else {
         s.piano.select(number, ch, sel);
     }
+    s.piano.range = range;
     s.session.dirty = true;
     true
 }
@@ -782,6 +828,7 @@ pub fn accept(s: &mut State) -> String {
         Tool::Randomize => d.kept_rand = d.rand,
         Tool::Properties => {}
         Tool::Articulate => d.kept_articulation = d.articulation,
+        Tool::Riff => d.kept_riff = d.riff,
     }
     let step = if on_events { crate::events::EDIT } else { tool.step() };
     if run(s, Some(step)) {
@@ -804,6 +851,7 @@ pub fn cancel(s: &mut State) {
     restore(s);
     s.piano_dlg.session = None;
     s.piano_dlg.properties = None;
+    s.piano_dlg.riff_place = None;
 }
 
 /// A dialog control: a switch flips (Preserve start times only while Flip horizontally is on), Reset puts the open
@@ -836,9 +884,13 @@ pub fn act(s: &mut State, a: Act) {
             Tool::Randomize => d.rand = d.rand.reset(),
             Tool::Properties => return,
             Tool::Articulate => d.articulation = Default::default(),
+            Tool::Riff => d.riff = Riff::default(),
         },
         Act::RandPattern => d.rand.pattern = !d.rand.pattern,
         Act::GateToOnset => d.articulation.to_onset = !d.articulation.to_onset,
+        Act::RiffSeed(up) => {
+            d.riff.seed = if up { d.riff.seed.wrapping_add(1) } else { d.riff.seed.wrapping_sub(1) };
+        }
         Act::RandLevels => d.rand.levels = !d.rand.levels,
         Act::Porta => d.rand.porta = !d.rand.porta,
         Act::Glue => d.rand.glue = !d.rand.glue,
@@ -873,7 +925,11 @@ pub fn act(s: &mut State, a: Act) {
 
 /// The open dialog's key and scale: Randomize's, else Limit's.
 pub fn key_scale(d: &Ui) -> (u8, usize) {
-    if d.tool == Tool::Randomize { (d.rand.key, d.rand.scale) } else { (d.limit.key, d.limit.scale) }
+    match d.tool {
+        Tool::Randomize => (d.rand.key, d.rand.scale),
+        Tool::Riff => (d.riff.root, d.riff.scale),
+        _ => (d.limit.key, d.limit.scale),
+    }
 }
 
 /// Limit's Key ▸ menu (piano-limit.md §1), also Randomize's (piano-randomize.md §1), `key` ticked.
@@ -912,9 +968,37 @@ pub fn gate_menu(set: &crate::piano_phrasing::Articulation) -> Vec<PItem> {
     }).collect()
 }
 
+pub fn riff_menu(set: Riff, menu: Act) -> Vec<PItem> {
+    let cmd = |change| Cmd::Piano(crate::piano_tools::NCmd::RiffChange(change));
+    match menu {
+        Act::RiffStyle => Style::ALL.into_iter().map(|style| {
+            PItem::new(style.title(), cmd(RiffChange::Style(style))).mark(Mark::Radio(style == set.style))
+        }).collect(),
+        Act::RiffBars => [1, 2, 4, 8].into_iter().map(|n| {
+            PItem::new(n.to_string(), cmd(RiffChange::Bars(n))).mark(Mark::Radio(n == set.bars))
+        }).collect(),
+        Act::RiffOctave => (0..=9).map(|n| {
+            PItem::new(n.to_string(), cmd(RiffChange::Octave(n))).mark(Mark::Radio(n == set.octave))
+        }).collect(),
+        Act::ScaleMenu => (chords::FIRST_SCALE..=chords::ENTRIES.len()).map(|k| {
+            PItem::new(chords::label(k), Cmd::Limit(LCmd::Scale(k))).mark(Mark::Radio(k == set.scale))
+        }).collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// A pick from Limit's menus, or Randomize's Key and scale: it previews at once.
 pub fn limit_cmd(s: &mut State, c: LCmd) {
     let d = &mut s.piano_dlg;
+    if d.tool == Tool::Riff {
+        match c {
+            LCmd::Key(k) => d.riff.root = k % 12,
+            LCmd::Scale(k) => d.riff.scale = k.clamp(chords::FIRST_SCALE, chords::ENTRIES.len()),
+            LCmd::Snap(_) => return,
+        }
+        preview(s);
+        return;
+    }
     if d.tool == Tool::Randomize {
         match c {
             LCmd::Key(k) => d.rand.key = k % 12,

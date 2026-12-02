@@ -60,6 +60,7 @@ pub enum NCmd {
     EventPanel,
     NewNoteFlag(crate::note_properties::Flag),
     ArticulateGate(u8),
+    RiffChange(crate::piano_phrasing::RiffChange),
 }
 
 fn item(label: &'static str, c: NCmd) -> PItem {
@@ -173,6 +174,7 @@ pub fn tools_menu(s: &State, x: f32, y: f32) -> Popup {
         item("Limit...", Dialog(Tool::Limit)).key("Alt+K"),
         item("Flip...", Dialog(Tool::Flip)).key("Alt+Y"),
         item("Randomize...", Dialog(Tool::Randomize)).key("Alt+R"),
+        item("Generate riff...", Dialog(Tool::Riff)),
         item("Scale levels...", Dialog(Tool::Levels)).key("Alt+X"),
         item("LFO...", Dialog(Tool::Lfo)).key("Alt+O"),
         PItem::head("View"),
@@ -538,6 +540,13 @@ pub fn run(app: &mut App, cmd: NCmd) -> Option<String> {
         NCmd::ArticulateGate(gate) => {
             if s.shown(crate::app::Win::PianoDlg) && s.piano_dlg.tool == crate::piano_dlg::Tool::Articulate {
                 s.piano_dlg.articulation.gate = gate.clamp(1, 125);
+                crate::piano_dlg::preview(s);
+            }
+            return None;
+        }
+        NCmd::RiffChange(change) => {
+            if s.shown(crate::app::Win::PianoDlg) && s.piano_dlg.tool == crate::piano_dlg::Tool::Riff {
+                s.piano_dlg.riff.change(change);
                 crate::piano_dlg::preview(s);
             }
             return None;
