@@ -231,6 +231,34 @@ impl Doc {
         })
     }
 
+    pub fn can_undo_mix_spectral(&self, n: usize) -> bool {
+        self.undo_state_spectral(n).is_some()
+    }
+
+    pub fn undo_mix_spectral(&mut self, n: usize, curve: &crate::spectral::Curve) -> bool {
+        let Some(old) = self.undo_state_spectral(n) else { return false };
+        let Some((a, b)) = self.range() else { return false };
+        let sample = self.edit("Undo mix (spectral)");
+        crate::spectral::undo_mix_range(sample, &old, a, b, curve);
+        true
+    }
+
+    /// The audition uses a separate sample so opening, changing or cancelling it leaves history intact.
+    pub fn audition_undo_mix_spectral(&self, n: usize, curve: &crate::spectral::Curve) -> Option<Sample> {
+        let old = self.undo_state_spectral(n)?;
+        let (a, b) = self.range()?;
+        let mut sample = (*self.sample).clone();
+        crate::spectral::undo_mix_range(&mut sample, &old, a, b, curve);
+        Some(sample)
+    }
+
+    fn undo_state_spectral(&self, n: usize) -> Option<Arc<Sample>> {
+        if bytes(&self.sample) > LARGE && !self.view.undo_large {
+            return None;
+        }
+        self.undo_state(n)
+    }
+
     /// Undoes the newest `n` steps (picking a step in the undo history goes back to before it).
     pub fn undo_to(&mut self, n: usize) {
         for _ in 0..n {

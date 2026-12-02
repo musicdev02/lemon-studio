@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -214,6 +215,7 @@ pub enum Cmd {
     UndoTo(usize),
     /// Edit > Undo mix (envelope) ▸: mix back the state before the newest n steps.
     UndoMix(usize),
+    UndoMixSpectral(usize),
     UndoLarge,
     Cut,
     Copy,
@@ -448,6 +450,15 @@ pub struct Logic {
     loaded: u64,
     /// What the host was last told the editor's edits had made (`take_edit`).
     told: Option<EditMark>,
+}
+
+impl Drop for Logic {
+    fn drop(&mut self) {
+        if self.view.amp.is_some_and(|ui| ui.spectral_undo.is_some() && ui.previewing) {
+            self.shared.send(Play::Pause);
+            self.shared.set_audition(None);
+        }
+    }
 }
 
 impl Logic {
@@ -1391,7 +1402,7 @@ impl Logic {
             let m: Vec<f32> = (0..p.mag.first().map_or(0, |c| c.len())).map(|i| p.mag.iter().map(|c| c[i]).sum::<f32>() / k).collect();
             spectral::columns(&m, p.n, p.rate, COLS)
         };
-        self.view.backdrop = if ui.eq.is_some() {
+        self.view.backdrop = if ui.eq.is_some() || ui.spectral_undo.is_some() {
             self.doc(|d| {
                 let Some((a, b)) = d.range() else { return Vec::new() };
                 let b = b.min(a + 10 * d.sample.rate as usize);
@@ -1457,7 +1468,7 @@ impl Logic {
         }
         let (_, bx, _) = view::spectral_parts(&self.layout(), &ui);
         let (mx, my) = self.view.mouse.unwrap_or((bx.cx(), bx.cy()));
-        let smooth = ui.eq.is_none_or(|e| e.smooth);
+        let smooth = ui.spectral_undo.is_none() && ui.eq.is_none_or(|e| e.smooth);
         let (x, v) = match self.curve_point_at(mx, my).or(match self.drag {
             Some(Drag::CurvePoint(i)) => Some(i),
             _ => None,
@@ -1468,9 +1479,12 @@ impl Logic {
                 (x, spectral::curve_at(ui.curve.points(), x, smooth))
             }
         };
-        if ui.eq.is_some() {
+        if ui.eq.is_some() || ui.spectral_undo.is_some() {
             let hz = spectral::eq_hz(x);
             let f = if hz >= 1000.0 { format!("{:.2} kHz", hz / 1000.0) } else { format!("{hz:.0} Hz") };
+            if ui.spectral_undo.is_some() {
+                return format!("{f} · Restore {:.0}% of the earlier audio", v * 100.0);
+            }
             format!("{f}: {:+.1} dB \u{00b7} click to add a point, right-click one to delete it", spectral::eq_db(v))
         } else {
             format!("Impulse: {:.0}% \u{00b7} click to add a point, right-click one to delete it", v * 100.0)
@@ -1695,6 +1709,9 @@ impl Logic {
 
     /// Applies the open panel's tool to the range: Amp, or Time stretch / pitch shift.
     fn apply_panel(d: &mut Doc, ui: &AmpUi, clip: Option<&Sample>, noise: Option<&Profile>) -> bool {
+        if let Some((n, version)) = ui.spectral_undo {
+            return d.version == version && d.undo_mix_spectral(n, &ui.curve);
+        }
         if let Some(e) = ui.eq {
             return d.tool("Equalize", |s, a, b| spectral::equalize_range(s, a, b, &ui.curve, &e));
         }
@@ -1739,6 +1756,12 @@ impl Logic {
     fn amp_changed(&mut self) {
         let Some(ui) = self.view.amp else { return };
         if ui.previewing {
+            if ui.spectral_undo.is_some() {
+                if self.spectral_audition(&ui).is_none() {
+                    self.stop_spectral_audition();
+                }
+                return;
+            }
             self.doc(|d| {
                 d.undo();
                 Self::apply_panel(d, &ui, self.clip.as_ref(), self.noise.as_ref());
@@ -1747,7 +1770,16 @@ impl Logic {
     }
 
     fn close_amp(&mut self, accept: bool) {
+        if self.view.amp.is_some_and(|ui| ui.spectral_undo.is_some() && ui.previewing) {
+            self.stop_spectral_audition();
+        }
         let Some(ui) = self.view.amp.take() else { return };
+        if ui.spectral_undo.is_some() {
+            if accept && !self.doc(|d| Self::apply_panel(d, &ui, None, None)) {
+                self.hint = "Undo mix (spectral) needs an aligned history step and Undo enabled".into();
+            }
+            return;
+        }
         match (ui.previewing, accept) {
             (true, false) => {
                 self.doc(|d| d.undo());
@@ -1763,6 +1795,26 @@ impl Logic {
         }
         if ui.previewing {
             self.shared.send(Play::Pause);
+        }
+    }
+
+    fn spectral_audition(&self, ui: &AmpUi) -> Option<(usize, usize)> {
+        let (n, version) = ui.spectral_undo?;
+        let (sample, range) = self.doc(|d| {
+            if d.version != version {
+                return None;
+            }
+            Some((d.audition_undo_mix_spectral(n, &ui.curve)?, d.range()?))
+        })?;
+        self.shared.set_audition(Some(sample));
+        Some(range)
+    }
+
+    fn stop_spectral_audition(&mut self) {
+        self.shared.send(Play::Pause);
+        self.shared.set_audition(None);
+        if let Some(ui) = &mut self.view.amp {
+            ui.previewing = false;
         }
     }
 
@@ -1906,6 +1958,17 @@ impl Logic {
             }
             AmpCtl::Preview => {
                 let Some(ui) = self.view.amp else { return vec![] };
+                if ui.spectral_undo.is_some() {
+                    if ui.previewing {
+                        self.stop_spectral_audition();
+                    } else if let Some((a, b)) = self.spectral_audition(&ui) {
+                        self.shared.send(Play::Play { from: a, to: b, at: a as f64 });
+                        if let Some(panel) = &mut self.view.amp {
+                            panel.previewing = true;
+                        }
+                    }
+                    return vec![Act::Repaint];
+                }
                 if ui.previewing {
                     self.doc(|d| d.undo());
                     self.shared.send(Play::Pause);
@@ -2169,7 +2232,8 @@ impl Logic {
                 m.add(item(&undo).shortcut("Ctrl+Z").enabled(d.can_undo()), Cmd::Undo);
                 m.add(item("Redo").shortcut("Ctrl+Y").enabled(d.can_redo()), Cmd::Redo);
                 m.submenu("Undo history", self.menu_undo(d), Cmd::None);
-                m.submenu("Undo mix (envelope)", self.menu_undo_mix(d), Cmd::None);
+                m.submenu("Undo mix (envelope)", self.menu_undo_mix(d, false), Cmd::None);
+                m.submenu("Undo mix (spectral)", self.menu_undo_mix(d, true), Cmd::None);
                 m.add(check("Enable undo for large samples", v.undo_large), Cmd::UndoLarge);
                 m.sep(Cmd::None);
                 m.add(item("Cut").shortcut("Ctrl+X").enabled(has), Cmd::Cut);
@@ -2333,16 +2397,21 @@ impl Logic {
         m
     }
 
-    /// Edit > Undo mix (envelope) ▸: the undo history, newest first; a state that does not line up with the sample
-    /// (another length) is grey.
-    fn menu_undo_mix(&self, d: &Doc) -> MenuDef<Cmd> {
+    /// Both Undo mix menus list history newest first and disable states that cannot be mixed.
+    fn menu_undo_mix(&self, d: &Doc, spectral: bool) -> MenuDef<Cmd> {
         let mut m = MenuDef::new(MenuStyle::Context);
         let h = d.history();
         if h.is_empty() {
             m.add(MenuItem::item("(nothing to undo)").enabled(false), Cmd::None);
         }
         for (i, n) in h.iter().enumerate().take(32) {
-            m.add(MenuItem::item(n).enabled(d.can_undo_mix(i + 1)), Cmd::UndoMix(i + 1));
+            let step = i + 1;
+            let (enabled, cmd) = if spectral {
+                (d.can_undo_mix_spectral(step), Cmd::UndoMixSpectral(step))
+            } else {
+                (d.can_undo_mix(step), Cmd::UndoMix(step))
+            };
+            m.add(MenuItem::item(n).enabled(enabled), cmd);
         }
         m
     }
@@ -2385,6 +2454,13 @@ impl Logic {
                 } else {
                     format!("Undo mix (envelope): the sample before \"{name}\" has another length; use Undo history")
                 };
+            }
+            Cmd::UndoMixSpectral(n) => {
+                if let Some(version) = self.doc(|d| d.can_undo_mix_spectral(n).then_some(d.version)) {
+                    self.view.amp = Some(AmpUi { spectral_undo: Some((n, version)), curve: Curve::flat(), ..AmpUi::default() });
+                    self.backdrop();
+                    self.hint = "Draw how much earlier audio to restore at each frequency".into();
+                }
             }
             Cmd::UndoLarge => self.doc(|d| d.view.undo_large = !d.view.undo_large),
             Cmd::Cut | Cmd::Copy => {
@@ -2646,6 +2722,11 @@ impl Logic {
     /// A timer tick: follows playback, picks up a loaded state. True when something to paint changed.
     pub fn poll(&mut self) -> bool {
         let loaded = self.shared.loaded.load(Ordering::Acquire);
+        if let Some((_, version)) = self.view.amp.filter(|ui| ui.previewing).and_then(|ui| ui.spectral_undo) {
+            if loaded != self.loaded || self.doc(|d| d.version != version) {
+                self.stop_spectral_audition();
+            }
+        }
         if loaded != self.loaded {
             self.loaded = loaded;
             self.view = ViewState::default();
@@ -4475,6 +4556,110 @@ mod tests {
         assert!(!l.doc(|d| d.can_undo_mix(1)));
         l.pick(&MenuReq::Main(MenuId::Edit), Cmd::UndoMix(1), 0.0, 0.0);
         assert!(l.hint.ends_with("has another length; use Undo history"), "{}", l.hint);
+    }
+
+    #[test]
+    fn spectral_undo_mix_previews_and_commits_only_the_selected_band_and_range() {
+        const RATE: u32 = 16_000;
+        const FRAMES: usize = 16_000;
+        const FIRST: usize = 2048;
+        const LAST: usize = 12_031;
+        let wave = |frame: usize, hz: f64| {
+            (std::f64::consts::TAU * hz * frame as f64 / f64::from(RATE)).sin() as f32
+        };
+        let earlier: Vec<f32> = (0..FRAMES).map(|i| 0.4 * wave(i, 250.0) + 0.3 * wave(i, 2000.0)).collect();
+        let current: Vec<f32> = (0..FRAMES).map(|i| 0.1 * wave(i, 2000.0)).collect();
+        let mut l = logic();
+        load(&mut l, Sample::from_channels(RATE, vec![earlier.clone(), earlier.iter().map(|v| -v).collect()], Format::Float32));
+        l.doc(|d| {
+            d.tool("Change both bands", |s, _, _| {
+                s.ch[0].copy_from_slice(&current);
+                s.ch[1].iter_mut().zip(&current).for_each(|(dst, src)| *dst = -*src);
+            });
+            d.tool("Other edit", |s, _, _| s.ch[0].fill(0.0));
+            d.undo();
+            d.select(FIRST, LAST);
+        });
+        let (before, version) = l.doc(|d| (d.sample.clone(), d.version));
+        let menu = MenuReq::Main(MenuId::Edit);
+        let submenu = |m: &MenuDef<Cmd>| {
+            m.items.iter().position(|it| matches!(it, MenuItem::Item { label, .. } if label == "Undo mix (spectral)")).unwrap()
+        };
+        let m = l.menu(&menu);
+        let sub = m.sub(submenu(&m)).unwrap();
+        let cmd = sub.cmds[0].clone();
+        assert_eq!(cmd, Cmd::UndoMixSpectral(1));
+        assert!(matches!(&sub.items[0], MenuItem::Item { enabled: true, .. }));
+        let curve = Curve::from_points(&[
+            env::Point { pos: 0.0, v: 1.0, smooth: false },
+            env::Point { pos: spectral::eq_x(400.0), v: 1.0, smooth: false },
+            env::Point { pos: spectral::eq_x(900.0), v: 0.0, smooth: false },
+            env::Point { pos: 1.0, v: 0.0, smooth: false },
+        ]);
+        let open = |l: &mut Logic| {
+            l.pick(&menu, cmd.clone(), 0.0, 0.0);
+            l.view.amp.as_mut().unwrap().curve = curve;
+            paint(l);
+        };
+        let click = |l: &mut Logic, control| {
+            let (x, y) = centre(l, Target::Amp(control));
+            l.down(x, y, Btn::Left, Mods::default(), false);
+            l.up(Btn::Left);
+        };
+        let check_mix = |s: &Sample| {
+            for (channel, dry) in s.ch.iter().zip(&before.ch) {
+                assert_eq!(channel[..FIRST], dry[..FIRST]);
+                assert_eq!(channel[LAST + 1..], dry[LAST + 1..]);
+            }
+            let amplitude = |channel: usize, hz| {
+                let sum: f32 = (4000..12_000).map(|i| s.ch[channel][i] * wave(i, hz)).sum();
+                sum * 2.0 / 8000.0
+            };
+            for (channel, sign) in [(0, 1.0), (1, -1.0)] {
+                assert!((amplitude(channel, 250.0) - sign * 0.4).abs() < 0.002);
+                assert!((amplitude(channel, 2000.0) - sign * 0.1).abs() < 0.002);
+            }
+        };
+        open(&mut l);
+        click(&mut l, AmpCtl::Preview);
+        {
+            let audition = l.shared.audition.lock().unwrap();
+            check_mix(audition.as_ref().expect("Preview has separate audio"));
+        }
+        click(&mut l, AmpCtl::Reset);
+        {
+            let audition = l.shared.audition.lock().unwrap();
+            let channel = &audition.as_ref().unwrap().ch[0];
+            for i in 4000..4016 {
+                assert!((channel[i] - (earlier[i] + current[i]) * 0.5).abs() < 1e-5);
+            }
+        }
+        assert!(l.doc(|d| d.version == version && Arc::ptr_eq(&d.sample, &before) && d.can_redo()));
+        l.key(Key::Escape, Mods::default());
+        assert!(l.shared.audition.lock().unwrap().is_none());
+        assert!(l.doc(|d| d.version == version && d.can_redo()));
+
+        open(&mut l);
+        click(&mut l, AmpCtl::Preview);
+        click(&mut l, AmpCtl::Accept);
+        assert!(l.shared.audition.lock().unwrap().is_none());
+        assert!(l.view.amp.is_none());
+        let committed = l.doc(|d| {
+            assert_eq!(d.sel, Some((FIRST, LAST)));
+            assert_eq!(d.history(), ["Undo mix (spectral)", "Change both bands", "Load"]);
+            assert!(!d.can_redo());
+            check_mix(&d.sample);
+            d.sample.clone()
+        });
+        let ctrl = Mods { ctrl: true, ..Mods::default() };
+        l.key(Key::Char('Z'), ctrl);
+        assert!(l.doc(|d| Arc::ptr_eq(&d.sample, &before) && d.sel == Some((FIRST, LAST))));
+        l.key(Key::Char('Y'), ctrl);
+        assert!(l.doc(|d| Arc::ptr_eq(&d.sample, &committed) && d.sel == Some((FIRST, LAST))));
+
+        l.doc(|d| d.delete());
+        let m = l.menu(&menu);
+        assert!(matches!(&m.sub(submenu(&m)).unwrap().items[0], MenuItem::Item { enabled: false, .. }));
     }
 
     /// The editor painted at `k`: its width in device pixels, and its XRGB pixels.

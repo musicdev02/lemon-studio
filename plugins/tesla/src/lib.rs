@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -64,6 +65,8 @@ pub struct Take {
 /// What the audio thread, the editor and the drain thread share.
 pub struct Shared {
     pub doc: Mutex<Doc>,
+    /// An editor audition that leaves the document and its undo history intact.
+    audition: Mutex<Option<Sample>>,
     pub host_rate: AtomicU32,
     /// The sample the audio thread plays, and the document version it is.
     published: Mutex<Arc<Sample>>,
@@ -114,6 +117,7 @@ impl Default for Shared {
     fn default() -> Self {
         let d = Doc::default();
         let s = Shared {
+            audition: Mutex::new(None),
             published: Mutex::new(d.sample.clone()),
             published_ver: AtomicU64::new(d.version),
             published_env: Mutex::new(Arc::new(env::Playback::new(&d.env, d.frames(), d.sample.channels()))),
@@ -151,6 +155,12 @@ impl Default for Shared {
 }
 
 impl Shared {
+    pub(crate) fn set_audition(&self, sample: Option<Sample>) {
+        if let Ok(mut audition) = self.audition.lock() {
+            *audition = sample;
+        }
+    }
+
     /// Runs `f` on the document, then hands a changed sample to the audio thread.
     pub fn with_doc<R>(&self, f: impl FnOnce(&mut Doc) -> R) -> R {
         let mut d = self.doc.lock().unwrap_or_else(|e| e.into_inner());
@@ -241,6 +251,7 @@ impl Shared {
 
     /// A saved state (the host's, a preset, a converted Edison slot) becomes the document.
     pub fn restore(&self, s: Saved) {
+        self.set_audition(None);
         self.restore_settings(&s.rec, &s.view);
         if let Ok(mut t) = self.take.lock() {
             *t = Take::default();
@@ -618,7 +629,9 @@ impl Plugin for Tesla {
         }
 
         // Playback (or scrubbing) into the track.
-        if let Some(smp) = p.sample.clone() {
+        let audition = s.audition.try_lock().ok();
+        let document = p.sample.clone();
+        if let Some(smp) = audition.as_deref().and_then(Option::as_ref).or(document.as_deref()) {
             let n = smp.frames();
             let step = smp.rate as f64 / host_rate as f64;
             if let (Some(target), true) = (p.scrub, n > 0) {
@@ -626,7 +639,7 @@ impl Plugin for Tesla {
                 let target = target.clamp(0.0, (n - 1) as f64);
                 let v = ((target - p.pos) / frames.max(1) as f64).clamp(-4.0 * step, 4.0 * step);
                 for i in 0..frames {
-                    let (a, b) = p.frame(&smp, p.pos);
+                    let (a, b) = p.frame(smp, p.pos);
                     l[i] += a;
                     r[i] += b;
                     p.pos = (p.pos + v).clamp(0.0, (n - 1) as f64);
@@ -644,7 +657,7 @@ impl Plugin for Tesla {
                             break;
                         }
                     }
-                    let (a, b) = p.frame(&smp, p.pos);
+                    let (a, b) = p.frame(smp, p.pos);
                     l[i] += a;
                     r[i] += b;
                     p.pos += step;

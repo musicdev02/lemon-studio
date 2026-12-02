@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -640,6 +641,52 @@ pub fn in_context(s: &mut crate::sample::Sample, a: usize, b: usize, mut f: impl
 pub fn equalize_range(s: &mut crate::sample::Sample, a: usize, b: usize, curve: &Curve, eq: &Equalize) {
     let rate = s.rate;
     in_context(s, a, b, |_, x| equalize(x, rate, curve.points(), eq));
+}
+
+/// Restore the chosen share of the earlier signal at each frequency. Filtering the time-domain difference is
+/// equivalent to mixing the two complex spectra, while requiring only one transform per channel.
+pub fn undo_mix_range(s: &mut crate::sample::Sample, earlier: &crate::sample::Sample, a: usize, b: usize, curve: &Curve) {
+    let points = curve.points();
+    let flat = points.first().map_or(0.5, |p| p.v);
+    if points.iter().all(|p| p.v == flat) {
+        if flat == 0.0 {
+            return;
+        }
+        for (ch, old) in s.ch.iter_mut().zip(&earlier.ch) {
+            let (ch, old) = (&mut ch[a..=b], &old[a..=b]);
+            if flat == 1.0 {
+                ch.copy_from_slice(old);
+            } else {
+                for (now, old) in ch.iter_mut().zip(old) {
+                    *now = *now * (1.0 - flat) + *old * flat;
+                }
+            }
+        }
+    } else {
+        let rate = s.rate;
+        let n = frame_size(rate);
+        let bins = n / 2 + 1;
+        let weights: Vec<_> = (0..bins).map(|k| curve_at(points, eq_x(k as f64 * f64::from(rate) / n as f64), false)).collect();
+        let lo = a.saturating_sub(n);
+        in_context(s, a, b, |ch, current| {
+            let old = &earlier.ch[ch][lo..lo + current.len()];
+            let difference: Vec<_> = old.iter().zip(current).map(|(old, now)| old - now).collect();
+            let mut spectrum = Stft::analyze(&difference, n);
+            for (i, (re, im)) in spectrum.re.iter_mut().zip(&mut spectrum.im).enumerate() {
+                let weight = weights[i % bins];
+                *re *= weight;
+                *im *= weight;
+            }
+            current.iter().zip(spectrum.synthesize()).map(|(now, delta)| now + delta).collect()
+        });
+    }
+    if s.format == crate::sample::Format::Int16 {
+        for ch in &mut s.ch {
+            for value in &mut ch[a..=b] {
+                *value = crate::sample::q16(*value);
+            }
+        }
+    }
 }
 
 /// Blur... over frames `a..=b`.

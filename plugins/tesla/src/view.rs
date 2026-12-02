@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -346,6 +347,8 @@ pub struct AmpUi {
     pub clean: Option<Clean>,
     pub voice: Option<crate::restore::Isolate>,
     pub deverb: Option<crate::restore::Deverb>,
+    /// The chosen history step and document version for Undo mix (spectral).
+    pub spectral_undo: Option<(usize, u64)>,
     pub curve: Curve,
     pub previewing: bool,
 }
@@ -1313,7 +1316,7 @@ pub fn spectral_parts(lay: &Layout, a: &AmpUi) -> (Rect, Rect, Vec<(AmpCtl, Rect
         c.extend([(AmpCtl::Mix, knob(60.0)), (AmpCtl::Smooth, switch(104.0, 0.0))]);
     } else if a.blur.is_some() {
         c.extend([(AmpCtl::Amount, knob(60.0)), (AmpCtl::Offset, knob(130.0)), (AmpCtl::Mix, knob(200.0))]);
-    } else {
+    } else if a.clean.is_some() {
         c.extend([
             (AmpCtl::Threshold, knob(60.0)),
             (AmpCtl::Reduction, knob(130.0)),
@@ -1354,6 +1357,8 @@ fn spectral_panel(ui: &mut Ui, a: &AmpUi, lay: &Layout) {
         "Equalize"
     } else if a.blur.is_some() {
         "Blur"
+    } else if a.spectral_undo.is_some() {
+        "Undo mix (spectral)"
     } else {
         "Clean up (denoise)"
     };
@@ -1403,7 +1408,7 @@ fn spectral_panel(ui: &mut Ui, a: &AmpUi, lay: &Layout) {
             ui.c.text_center(LABEL, bx, plug::DIM, "Noise profile required: select noise only, then ACQUIRE (Alt+U)");
         }
     } else {
-        let smooth = a.eq.is_none_or(|e| e.smooth);
+        let smooth = a.spectral_undo.is_none() && a.eq.is_none_or(|e| e.smooth);
         let pts: Vec<(f32, f32)> =
             (0..=bx.w as usize).map(|i| (bx.x + i as f32, bx_y(spectral::curve_at(a.curve.points(), i as f64 / bx.w as f64, smooth)))).collect();
         ui.c.polyline(&pts, 1.6, FLAG);
@@ -1448,6 +1453,10 @@ fn spectral_panel(ui: &mut Ui, a: &AmpUi, lay: &Layout) {
             }
         }
     }
+    if a.spectral_undo.is_some() {
+        ui.c.text_center(LABEL, Rect::new(p.x + 18.0, bx.bottom() + 25.0, p.w - 36.0, 20.0), plug::DIM,
+            "0% keeps the edit · 100% restores the earlier audio");
+    }
     panel_buttons(ui, a, p);
 }
 
@@ -1483,7 +1492,7 @@ fn amp_panel(ui: &mut Ui, a: &AmpUi, lay: &Layout) {
     if a.voice.is_some() || a.deverb.is_some() {
         return restore_panel(ui, a, lay);
     }
-    if a.eq.is_some() || a.blur.is_some() || a.clean.is_some() {
+    if a.eq.is_some() || a.blur.is_some() || a.clean.is_some() || a.spectral_undo.is_some() {
         return spectral_panel(ui, a, lay);
     }
     let (p, parts) = amp_parts(lay);
