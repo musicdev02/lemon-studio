@@ -81,6 +81,7 @@ fn soundfont_sends(raw: &[u8]) -> [Option<usize>; 2] {
 }
 
 /// Sends edited stock-plugin routes to playback on the same host tick as the editor or undo.
+#[allow(deprecated)] // Synchronizes the stored route for an existing plugin edit.
 pub(crate) fn refresh_port_state(ses: &mut crate::session::Session, key: usize) {
     let changed = if let Some((track, slot)) = crate::plugins::fx_of(key) {
         let Some(current) = ses.project.mixer.iter().find(|m| m.index == track).and_then(|m| m.slots[usize::from(slot)].as_ref()) else { return };
