@@ -65,11 +65,11 @@ impl Format {
 /// What a plugin is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Kind {
-    /// A note-driven generator (channel rack).
+    /// An instrument or note processor (channel rack).
     Instrument,
     /// An insert effect (mixer slots).
     Effect,
-    /// Anything else (analyzers without audio out, note effects...): not offered yet.
+    /// Any other role (for example, an analyzer without audio out).
     #[default]
     Other,
 }

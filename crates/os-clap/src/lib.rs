@@ -54,12 +54,14 @@ mod params;
 /// A plugin a library offers (the hosting layer's descriptor, format `Clap`).
 pub use os_host::{set_waker, wake, Descriptor};
 
-/// What CLAP features say a plugin is: "instrument" makes an instrument, else "audio-effect" an insert effect.
+/// Instruments and note effects belong in the rack. Audio effects keep their mixer role.
 fn kind_of(features: &[String]) -> os_host::Kind {
     if features.iter().any(|f| f == "instrument") {
         os_host::Kind::Instrument
     } else if features.iter().any(|f| f == "audio-effect") {
         os_host::Kind::Effect
+    } else if features.iter().any(|f| f == "note-effect") {
+        os_host::Kind::Instrument
     } else {
         os_host::Kind::Other
     }
