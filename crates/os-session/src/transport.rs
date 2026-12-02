@@ -458,6 +458,7 @@ struct InputPass {
     tick: u64,
     previous_end: Option<u64>,
     region: Option<u32>,
+    stream: u64,
     output_frame: u64,
     input_frame: u64,
     output_rate: u32,
@@ -470,10 +471,25 @@ impl InputPass {
     }
 }
 
+struct InputTickPosition {
+    stream: u64,
+    queue_frame: u64,
+    device_frame: u64,
+    block_start: u64,
+    rate: u32,
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl InputTickPosition {
+    fn linear(frame: u64, block_start: u64, rate: u32) -> Self {
+        Self { stream: 0, queue_frame: frame, device_frame: frame, block_start, rate }
+    }
+}
+
 /// Tracks the starts of passes in the actual output stream, including wraps between UI updates.
 pub(crate) struct InputRecordingClock {
     passes: Vec<InputPass>,
-    last: Option<(u64, u64)>,
+    last: Option<(u64, u64, u64)>,
     into_playlist: bool,
     split_loops: bool,
     input_rate: Option<u32>,
@@ -489,28 +505,29 @@ impl InputRecordingClock {
         Self { passes: Vec::with_capacity(capacity), last: None, into_playlist, split_loops, input_rate, timing: None, punches, omitted: 0 }
     }
 
-    fn tick(&mut self, tick: u64, frame: u64, block_start: u64, output_rate: u32, captured: u64) {
-        if self.last.is_some_and(|(last, _)| frame == last) {
+    fn tick(&mut self, tick: u64, position: InputTickPosition, captured: u64) {
+        let InputTickPosition { stream, queue_frame, device_frame, block_start, rate: output_rate } = position;
+        if self.last.is_some_and(|(id, frame, _)| (id, frame) == (stream, queue_frame)) {
             return;
         }
-        let previous = self.last.replace((frame, tick));
+        let previous = self.last.replace((stream, queue_frame, tick));
         let region = self.punches.at(tick);
         let new_pass = previous.is_none() || (self.into_playlist
-            && self.punches.starts_take(previous.map(|(_, tick)| tick), tick, region, self.split_loops));
+            && self.punches.starts_take(previous.map(|(_, _, tick)| tick), tick, region, self.split_loops));
         let rate = self.input_rate.unwrap_or(output_rate);
         if new_pass {
             if self.passes.len() == self.passes.capacity() {
                 self.omitted += 1;
             } else {
-                let delta = (i128::from(frame) - i128::from(block_start)) as f64;
+                let delta = (i128::from(device_frame) - i128::from(block_start)) as f64;
                 let input_frame = (captured as f64 + delta * f64::from(rate) / f64::from(output_rate.max(1))).round().max(0.0) as u64;
-                let previous_end = previous.and_then(|(_, tick)| tick.checked_add(1));
-                self.passes.push(InputPass { tick, previous_end, region, output_frame: frame, input_frame, output_rate });
+                let previous_end = previous.and_then(|(_, _, tick)| tick.checked_add(1));
+                self.passes.push(InputPass { tick, previous_end, region, stream, output_frame: device_frame, input_frame, output_rate });
             }
         }
         if let (Some(timing), Some(first)) = (&self.timing, self.passes.first()) {
-            if first.output_rate == output_rate
-                && let Some(frame) = first.elapsed(frame, rate)
+            if first.stream == stream && first.output_rate == output_rate
+                && let Some(frame) = first.elapsed(device_frame, rate)
             {
                 timing.push_with(1, |_| crate::capture::TakeTick { frame, tick });
             } else {
@@ -522,14 +539,15 @@ impl InputRecordingClock {
 
     /// The last audible tick may have played in part. Use its exclusive end for the take's tick span.
     pub fn timeline_end(&self) -> Option<u64> {
-        self.last.and_then(|(_, tick)| tick.checked_add(1))
+        self.last.and_then(|(_, _, tick)| tick.checked_add(1))
     }
 
     pub fn boundaries(&self, rate: u32) -> Option<(i64, Vec<crate::capture::TakeStart>)> {
         let first = *self.passes.first()?;
         let mut frame = 0;
         let starts = self.passes.iter().map(|pass| {
-            let estimate = (pass.output_rate == first.output_rate).then(|| first.elapsed(pass.output_frame, rate))
+            let estimate = (pass.stream == first.stream && pass.output_rate == first.output_rate)
+                .then(|| first.elapsed(pass.output_frame, rate))
                 .flatten().unwrap_or_else(|| pass.input_frame.saturating_sub(first.input_frame));
             frame = frame.max(estimate);
             crate::capture::TakeStart { frame, tick: Some(pass.tick), previous_end: pass.previous_end, region: pass.region }
@@ -1440,7 +1458,7 @@ impl Transport {
     pub fn pretend_input_tick(&self, tick: u64, frame: u64, rate: u32) {
         let mut clock = self.shared.input_recording.lock().expect("recording clock lock");
         let capture = crate::capture::capture();
-        clock.as_mut().expect("a recording").tick(tick, frame, frame, rate, capture.frames());
+        clock.as_mut().expect("a recording").tick(tick, InputTickPosition::linear(frame, frame, rate), capture.frames());
     }
 
     /// Streams open now (each feeder holds its voice counter in `Shared::engine_voices`).
@@ -3272,6 +3290,8 @@ struct Renderer {
     shared: Arc<Shared>,
     /// The engine it plays (`Slot::epoch`).
     epoch: u64,
+    /// Frames handed to the device, including silence while waiting for an engine.
+    device_frames: u64,
     /// The last audible tick mark, tagged with the selected loop revision and the current engine.
     loop_cursor: LoopCursor,
     /// Output gain, ramped toward 1 (playing) or 0 (another engine was handed in) by `step` per frame.
@@ -3320,7 +3340,7 @@ impl Renderer {
     fn new(queue: Arc<Queue>, ctl: Arc<Ctl>, shared: Arc<Shared>, rate: u32) -> Renderer {
         let step = (1.0 / (f64::from(rate.max(1)) * FADE_SECONDS)) as f32;
         let other = Vec::with_capacity(queue.w * 2 * 8192);
-        Renderer { queue, wake: None, inline: None, ctl, shared, epoch: 0, loop_cursor: LoopCursor::default(), gain: 1.0, step, tap: false, detach: Arc::new(AtomicBool::new(false)), asked: None, other, peak: 0.0, audible_jumps: Vec::with_capacity(8) }
+        Renderer { queue, wake: None, inline: None, ctl, shared, epoch: 0, device_frames: 0, loop_cursor: LoopCursor::default(), gain: 1.0, step, tap: false, detach: Arc::new(AtomicBool::new(false)), asked: None, other, peak: 0.0, audible_jumps: Vec::with_capacity(8) }
     }
 
     /// Renders one block (see `render_block`) and copies it to the monitor tap, unless it played nothing.
@@ -3360,6 +3380,8 @@ impl Renderer {
     /// the new one follows (from silence when it asked to): the time between is silence, not a dropout.
     fn render_block(&mut self, stereo: &mut [f32]) -> bool {
         let w = self.queue.w;
+        let device_start = self.device_frames;
+        self.device_frames += (stereo.len() / w) as u64;
         // First: the feeder renders a block ahead of the device's size, which the next engine waits for.
         self.queue.block.fetch_max(stereo.len() / w, Ordering::Relaxed);
         if let Some(f) = &mut self.inline {
@@ -3465,7 +3487,17 @@ impl Renderer {
             let rate = self.shared.sample_rate.load(Ordering::Relaxed);
             self.queue.heard_with(|tick, frame| {
                 visit(tick, frame);
-                clock.tick(tick, frame, read, rate, captured);
+                if frame < read_end / w as u64 {
+                    // A seek can discard queued audio. Only the device clock measures elapsed input.
+                    let position = InputTickPosition {
+                        stream: self.queue.id,
+                        queue_frame: frame,
+                        device_frame: (device_start + frame).saturating_sub(read),
+                        block_start: device_start,
+                        rate,
+                    };
+                    clock.tick(tick, position, captured);
+                }
             })
         } else if loop_range != 0 {
             self.queue.heard_with(visit)
@@ -3589,10 +3621,125 @@ mod tests {
         }
         let mut clock = InputRecordingClock::new(true, true, Some(24000), crate::capture::PunchRanges::default());
         assert_eq!(queue.pop(&mut [0.0; 720], None), 720);
-        queue.heard_with(|tick, frame| clock.tick(tick, frame, 0, 48000, 12));
+        queue.heard_with(|tick, frame| clock.tick(tick, InputTickPosition::linear(frame, 0, 48000), 12));
         let (head, starts) = clock.boundaries(24000).unwrap();
         assert_eq!(head, 42, "the count-in's first 30 input frames are before the first take");
         assert_eq!(starts.into_iter().map(|p| (p.tick, p.frame)).collect::<Vec<_>>(), [(Some(96), 0), (Some(96), 60), (Some(96), 120)]);
+    }
+
+    #[test]
+    fn input_recording_cuts_at_the_played_frame_after_a_backward_seek() {
+        use crate::capture::{Input, capture};
+        use crate::edit::playlist;
+        use crate::session::Session;
+        use os_model::{ClipSource, DataFolder};
+
+        const RATE: u32 = 48_000;
+        let dir = std::env::temp_dir().join(format!("lemon-quick-seek-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Loop takes.lemon");
+        let settings = crate::settings_file::SettingsStore::memory();
+        if !crate::record::Opt::Loop.on(&settings) {
+            crate::record::Opt::Loop.toggle(&settings);
+        }
+        let mut project = crate::projects::default_project(&settings);
+        project.ppq = 96;
+        project.tempo = Some(120.0);
+        project.data_folder = Some(DataFolder { choice: DataFolder::RELATIVE, folder: String::new() });
+        let mut session = Session::new(project, Transport::new(None), settings);
+        session.path = Some(path.clone());
+
+        let queue = Arc::new(Queue::new(2));
+        let ctl = Arc::new(Ctl { report: AtomicBool::new(true), ..Ctl::default() });
+        let shared = session.transport.shared.clone();
+        shared.state.store(PLAYING, Ordering::Relaxed);
+        shared.song.store(true, Ordering::Relaxed);
+        shared.sample_rate.store(RATE, Ordering::Relaxed);
+        let mut renderer = Renderer::new(queue.clone(), ctl.clone(), shared.clone(), RATE);
+        for tick in 96..104 {
+            queue.push(&[0.2; 500], f64::from(tick), 0, false, 250);
+        }
+        let input = Input { device: "Test ASIO".into(), asio: true, first: 0, stereo: true };
+        crate::one_click::begin_in(&mut session, input, None, false, 96).unwrap();
+        capture().push(17, |_, _| 0.99);
+        let mut out = [0.0; 1000];
+        capture().push(500, |_, _| 0.2);
+        assert!(renderer.render_block(&mut out));
+        assert!(out.iter().all(|&v| v == 0.2));
+
+        let new_at = queue.written.load(Ordering::Relaxed);
+        for tick in 96..100 {
+            queue.push(&[0.6; 500], f64::from(tick), 0, false, 250);
+        }
+        queue.begin(1, new_at, false);
+        ctl.want.store(1, Ordering::Release);
+        capture().push(500, |_, _| 0.3);
+        assert!(renderer.render_block(&mut out));
+        assert_eq!(renderer.gain, 0.0, "the old epoch fades out");
+        capture().push(500, |_, _| 0.6);
+        assert!(renderer.render_block(&mut out));
+        assert!(out.iter().all(|&v| v == 0.6));
+        assert_eq!(queue.read.load(Ordering::Relaxed) / 2, 2500, "the queue discarded 1000 frames never played");
+
+        shared.state.store(STOPPED, Ordering::Relaxed);
+        crate::one_click::finish_if_stopped(&mut session);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while crate::one_click::busy(&session) && Instant::now() < deadline {
+            crate::one_click::tick_in(&mut session, None);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!crate::one_click::busy(&session));
+        let clips = playlist::clips(&session);
+        assert_eq!(clips.iter().map(|c| (c.position, c.timeline_length, c.muted)).collect::<Vec<_>>(),
+            [(96, Some(2), false), (96, Some(2), true)], "only played ticks enter either take");
+        let first_lane = clips[0].recording.unwrap();
+        let second_lane = clips[1].recording.unwrap();
+        assert_eq!(first_lane.group, second_lane.group);
+        assert_ne!(first_lane.lane, second_lane.lane);
+        let read_sample = |c: &os_model::Clip| {
+            let ClipSource::Channel(channel) = c.source else { panic!("an audio clip") };
+            let source = session.project.channel(channel).unwrap().sample_path.as_ref().unwrap();
+            os_engine::sample::load(std::path::Path::new(source)).unwrap()
+        };
+        let first = read_sample(&clips[0]);
+        let second = read_sample(&clips[1]);
+        assert_eq!((first.left.len(), second.left.len()), (1000, 500), "the second take starts at the actual 1000 played frames");
+        assert!(first.left[..500].iter().all(|&v| v == 0.2));
+        assert!(first.left[500..].iter().all(|&v| v == 0.3));
+        assert!(second.left.iter().all(|&v| v == 0.6));
+
+        let render = |session: &Session| {
+            let mut engine = Engine::new(&session.project, &mut os_engine::SampleLibrary::default(), RATE, PlayMode::Song);
+            engine.set_span(96, 98);
+            engine.render_all(512)
+        };
+        let original = render(&session);
+        let clip_ids = clips.iter().map(|c| c.id).collect::<Vec<_>>();
+        assert!((original[0] - 0.2).abs() < 1e-5, "the longer retained take stays active");
+        assert_eq!(crate::history::undo_in(&mut session).as_deref(), Some(crate::one_click::RECORDED));
+        assert!(playlist::clips(&session).is_empty());
+        assert_eq!(crate::history::redo_in(&mut session).as_deref(), Some(crate::one_click::RECORDED));
+        assert_eq!(render(&session), original);
+        crate::project_io::save(&mut session, &path).0.unwrap();
+
+        let settings = crate::settings_file::SettingsStore::memory();
+        let project = crate::projects::default_project(&settings);
+        let mut reopened = Session::new(project, Transport::new(None), settings);
+        crate::project_io::open_headless(&mut reopened, &path).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while reopened.loading.is_some() && Instant::now() < deadline {
+            crate::project_io::host_tick(&mut reopened);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(reopened.loading.is_none());
+        assert_eq!(playlist::clips(&reopened).iter().map(|c| c.id).collect::<Vec<_>>(), clip_ids);
+        assert_eq!(render(&reopened), original);
+        assert!(crate::track_rec::activate_take(&mut reopened, second_lane));
+        let alternate = render(&reopened);
+        assert!((alternate[0] - 0.6).abs() < 1e-5);
+        assert_eq!(crate::history::undo_in(&mut reopened).as_deref(), Some("Choose recording take"));
+        assert_eq!(render(&reopened), original);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -3604,7 +3751,7 @@ mod tests {
             }
             let mut clock = InputRecordingClock::new(into_playlist, false, Some(24000), crate::capture::PunchRanges::default());
             assert_eq!(queue.pop(&mut [0.0; 1680], None), 1680);
-            queue.heard_with(|tick, frame| clock.tick(tick, frame, 0, 48000, 17));
+            queue.heard_with(|tick, frame| clock.tick(tick, InputTickPosition::linear(frame, 0, 48000), 17));
             let (head, starts) = clock.boundaries(24000).unwrap();
             assert_eq!(head, 17);
             let boundaries = starts.into_iter().map(|pass| (pass.tick, pass.frame, pass.previous_end)).collect::<Vec<_>>();
@@ -3627,7 +3774,7 @@ mod tests {
         let timing = Arc::new(Ring::new(32));
         clock.timing = Some(timing.clone());
         assert_eq!(queue.pop(&mut [0.0; 1920], None), 1920);
-        queue.heard_with(|tick, frame| clock.tick(tick, frame, 0, 48000, 0));
+        queue.heard_with(|tick, frame| clock.tick(tick, InputTickPosition::linear(frame, 0, 48000), 0));
         let mut points = Vec::new();
         timing.pop_into(&mut points);
         assert_eq!(points.iter().map(|p| (p.tick, p.frame)).collect::<Vec<_>>(), [(0, 0), (1, 120), (2, 240), (3, 300), (0, 360)]);
@@ -3660,7 +3807,7 @@ mod tests {
         let punches = crate::capture::PunchRanges::of(&project);
         let mut clock = InputRecordingClock::new(true, true, Some(48000), punches);
         assert_eq!(queue.pop(&mut [0.0; 840], None), 840);
-        queue.heard_with(|tick, frame| clock.tick(tick, frame, 0, 48000, 0));
+        queue.heard_with(|tick, frame| clock.tick(tick, InputTickPosition::linear(frame, 0, 48000), 0));
         let (_, starts) = clock.boundaries(48000).unwrap();
         assert_eq!(
             starts.into_iter().map(|p| (p.tick, p.frame, p.region)).collect::<Vec<_>>(),
