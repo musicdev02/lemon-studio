@@ -5352,8 +5352,8 @@ pub enum Render {
         before: Box<os_model::Project>,
         path: Option<PathBuf>,
         end: u32,
-        dir: PathBuf,
-        written: usize,
+        stems: crate::export::PlaylistStems,
+        cancelled: bool,
     },
 }
 
@@ -5370,20 +5370,6 @@ fn render_job(s: &State, dir: &Path, name: &str, a: u32, b: u32, master_fx: bool
 
 fn render_dir(s: &State) -> PathBuf {
     s.session.path.as_ref().and_then(|p| p.parent()).map(|d| d.join("Rendered")).unwrap_or_else(|| std::env::temp_dir().join("Lemon Studio").join("Rendered"))
-}
-
-fn stems_dir(root: &Path, stem: &str) -> std::io::Result<PathBuf> {
-    use crate::pattern_render::{FILE_NAME_BYTES, filename_prefix};
-    (1..).find_map(|n| {
-        let suffix = if n == 1 { " tracks".into() } else { format!(" tracks #{n}") };
-        let prefix = filename_prefix(stem, FILE_NAME_BYTES - suffix.len());
-        let dir = root.join(format!("{prefix}{suffix}"));
-        match std::fs::create_dir(&dir) {
-            Ok(()) => Some(Ok(dir)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
-            Err(e) => Some(Err(e)),
-        }
-    }).unwrap_or_else(|| Err(std::io::Error::other("no available output folder")))
 }
 
 fn automation_source(project: &os_model::Project, source: ClipSource) -> bool {
@@ -5410,40 +5396,37 @@ pub fn export_tracks(app: &mut App) -> String {
         return format!("Export tracks: {problem}");
     }
     let stem = s.session.path.as_ref().and_then(|p| p.file_stem()).map_or_else(|| "Untitled".to_string(), |n| n.to_string_lossy().into_owned());
-    let root = render_dir(s);
-    if let Err(e) = std::fs::create_dir_all(&root) {
-        return format!("Export tracks: {e}");
-    }
-    let dir = match stems_dir(&root, &stem) {
-        Ok(dir) => dir,
+    let stems = match crate::export::PlaylistStems::new(&render_dir(s), &stem) {
+        Ok(stems) => stems,
         Err(e) => return format!("Export tracks: {e}"),
     };
     let before = Box::new((*s.session.project).clone());
     let path = s.session.path.clone();
-    app.playlist_render = Some(Render::Tracks { todo, project: Box::new(project), before, path, end, dir, written: 0 });
+    app.playlist_render = Some(Render::Tracks { todo, project: Box::new(project), before, path, end, stems, cancelled: false });
     next_track(app)
 }
 
 /// Starts the next track. Automation lanes control the whole mix, including individual stems.
 fn next_track(app: &mut App) -> String {
-    let Some(Render::Tracks { todo, project, before, path, end, dir, written }) = &mut app.playlist_render else {
+    let Some(Render::Tracks { todo, project, before, path, end, stems, .. }) = &mut app.playlist_render else {
         return String::new();
-    };
-    let Some((t, name)) = todo.pop() else {
-        let m = format!("Exported {written} track{} to {}", if *written == 1 { "" } else { "s" }, dir.display());
-        app.playlist_render = None;
-        return m;
     };
     // The engine uses the session's loaded instruments and effects. If the project changed between files, those
     // hosts may now belong to other rows even though the batch still has the starting arrangement.
     if *app.state.session.project != **before || app.state.session.path != *path {
-        let files = if *written == 1 { "file" } else { "files" };
-        let message = format!("Project changed during export. Kept {written} completed {files} in {}", dir.display());
         app.playlist_render = None;
-        return message;
+        return "Project changed during export. Stem files were discarded.".into();
     }
+    let Some((t, name)) = todo.pop() else {
+        let Some(Render::Tracks { stems, .. }) = app.playlist_render.take() else { unreachable!() };
+        return match stems.publish() {
+            Ok((count, dir)) => format!("Exported {count} track{} to {}", if count == 1 { "" } else { "s" }, dir.display()),
+            Err(e) => format!("Export tracks: {e}"),
+        };
+    };
     let mut p = (**project).clone();
     render_context::isolate(&mut p, |c| c.track == t);
+    let dir = stems.staging_dir();
     let stem = crate::pattern_render::file_stem(dir, &format!("{:02} {name}", t + 1));
     let job = render_job(&app.state, dir, &stem, 0, *end, true);
     app.start_export_of(job, p, true);
@@ -5626,9 +5609,9 @@ impl App {
     pub(crate) fn playlist_render_done(&mut self, r: Render, result: Result<(f64, Vec<PathBuf>), String>) {
         let msg = match (r, result) {
             (Render::Consolidate { .. }, Err(e)) => format!("Consolidate: {e}"),
-            (Render::Tracks { dir, written, .. }, Err(e)) => {
-                format!("Export tracks: {e} ({written} completed in {})", dir.display())
-            }
+            (Render::Tracks { cancelled: true, .. }, _) => crate::export::CANCELLED.into(),
+            (Render::Tracks { .. }, Err(e)) if e == crate::export::CANCELLED => e,
+            (Render::Tracks { .. }, Err(e)) => format!("Export tracks: {e}"),
             (Render::Consolidate { a, b, used, before, path }, Ok((_, files))) => match files.first() {
                 Some(f) if *self.state.session.project == *before && self.state.session.path == path
                     && used.iter().all(|id| clips(&self.state.session).iter().any(|c| c.id.0 == *id)) =>
@@ -5636,9 +5619,14 @@ impl App {
                 Some(f) => format!("Project changed during consolidation. Kept the render at {}", f.display()),
                 None => "Consolidate: no file was written".into(),
             },
-            (Render::Tracks { todo, project, before, path, end, dir, written }, Ok(_)) => {
-                self.playlist_render = Some(Render::Tracks { todo, project, before, path, end, dir, written: written + 1 });
-                next_track(self)
+            (Render::Tracks { todo, project, before, path, end, mut stems, cancelled }, Ok((_, files))) => {
+                match stems.track_done(files) {
+                    Ok(()) => {
+                        self.playlist_render = Some(Render::Tracks { todo, project, before, path, end, stems, cancelled });
+                        next_track(self)
+                    }
+                    Err(e) => format!("Export tracks: {e}"),
+                }
             }
         };
         self.state.message = Some(msg);
@@ -6482,11 +6470,18 @@ mod tests {
         let project = root.join(format!("{}.lemon", "P".repeat(249)));
         std::fs::File::create(&project).unwrap();
         let title = project.file_stem().unwrap().to_str().unwrap();
-        let first = stems_dir(&root, title).unwrap();
-        let second = stems_dir(&root, title).unwrap();
+        let publish = |name| {
+            let mut stems = crate::export::PlaylistStems::new(&root, name).unwrap();
+            let file = stems.staging_dir().join("fixture.wav");
+            std::fs::write(&file, b"staged output").unwrap();
+            stems.track_done(vec![file]).unwrap();
+            stems.publish().unwrap().1
+        };
+        let first = publish(title);
+        let second = publish(title);
         assert_ne!(first, second);
         assert!(second.file_name().unwrap().to_str().unwrap().ends_with(" tracks #2"));
-        assert_eq!(stems_dir(&root, "Song").unwrap(), root.join("Song tracks"));
+        assert_eq!(publish("Song"), root.join("Song tracks"));
 
         let label = format!("01 {}", "音".repeat(96));
         let stem = crate::pattern_render::file_stem(&second, &label);
@@ -6776,20 +6771,26 @@ mod tests {
         let p = Box::new((*app.state.session.project).clone());
         let path = app.state.session.path.clone();
         app.state.session.project.get_mut().channels.swap(0, 1);
+        let root = std::env::temp_dir().join(format!("lemon-stem-moved-{}", std::process::id()));
+        let stems = crate::export::PlaylistStems::new(&root, "Project").unwrap();
+        let finished = stems.staging_dir().join("01 Track 1.wav");
+        std::fs::write(&finished, b"rendered before the project changed").unwrap();
         let pending = Render::Tracks {
             todo: vec![(1, "Track 2".into())],
             project: p.clone(),
             before: p,
             path,
             end: 96,
-            dir: PathBuf::from("Rendered"),
-            written: 0,
+            stems,
+            cancelled: false,
         };
 
-        app.playlist_render_done(pending, Ok((0.5, vec![PathBuf::from("Rendered/01 Track 1.wav")])));
-        assert!(app.state.message.as_deref().unwrap().contains("Kept 1 completed file"));
+        app.playlist_render_done(pending, Ok((0.5, vec![finished])));
+        assert!(app.state.message.as_deref().unwrap().contains("Stem files were discarded"));
         assert!(app.playlist_render.is_none());
         assert!(app.state.session.export.is_none());
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        std::fs::remove_dir(root).unwrap();
     }
 
     #[test]

@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::export_files::Batch;
+pub use crate::export_files::PlaylistStems;
 
 
 /// The formats, in the form's order.

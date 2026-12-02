@@ -2014,7 +2014,17 @@ impl App {
     }
 
     pub fn cancel_export(&mut self) {
-        if self.state.session.export.is_some() && self.state.session.transport.cancel_export() {
+        if self.state.session.export.is_none() {
+            return;
+        }
+        let worker = self.state.session.transport.cancel_export();
+        // A completed track is still staged until the final playlist batch publishes.
+        let playlist = if let Some(crate::playlist::Render::Tracks { cancelled, .. }) = &mut self.playlist_render {
+            !std::mem::replace(cancelled, true)
+        } else {
+            false
+        };
+        if worker || playlist {
             self.state.message = Some("Cancelling export…".into());
             self.invalidate();
         }
@@ -22399,6 +22409,18 @@ mod tests {
         app.state.message.clone().unwrap_or_default()
     }
 
+    /// Hold an extra instrument while the worker resets its instances so Escape reaches the running export.
+    fn cancel_render_before_audio(app: &mut App, start: impl FnOnce(&mut App)) {
+        let gate = std::sync::Arc::new(std::sync::Mutex::new(os_engine::chain::Chain::new(Vec::new())));
+        let guard = gate.lock().unwrap();
+        let mut instruments = app.state.session.plugins.instruments();
+        instruments.push((999, gate.clone()));
+        app.state.session.transport.set_instruments(instruments);
+        start(app);
+        app.key(&crate::keys::Key::Named(crate::keys::NamedKey::Escape), false, false);
+        drop(guard);
+    }
+
     #[test]
     fn mixer_stems_preserve_existing_outputs_when_the_second_destination_is_blocked() {
         let (mut app, _) = plugin_clip_app();
@@ -22431,16 +22453,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
 
         std::fs::remove_dir(&second).unwrap();
-        // The audio worker resets the installed instruments before rendering. Hold one extra instance so the
-        // Escape event always reaches the running operation before it can finish.
-        let gate = std::sync::Arc::new(std::sync::Mutex::new(os_engine::chain::Chain::new(Vec::new())));
-        let guard = gate.lock().unwrap();
-        let mut instruments = app.state.session.plugins.instruments();
-        instruments.push((999, gate.clone()));
-        app.state.session.transport.set_instruments(instruments);
-        start(&mut app);
-        app.key(&crate::keys::Key::Named(crate::keys::NamedKey::Escape), false, false);
-        drop(guard);
+        cancel_render_before_audio(&mut app, start);
         assert_eq!(finish_playlist_render(&mut app), "Export cancelled");
         assert!(std::fs::read(&first).unwrap() == original && !second.exists());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
@@ -22455,6 +22468,61 @@ mod tests {
         assert!(second.left.iter().any(|sample| sample.abs() > 0.01));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn playlist_stems_publish_only_after_every_track_renders() {
+        use crate::playlist as pl;
+        let (mut app, ppq) = plugin_clip_app();
+        let root = std::env::temp_dir().join(format!("lemon-playlist-stem-batch-{}", std::process::id()));
+        let dir = root.join("Rendered");
+        let old_folder = dir.join("Batch tracks");
+        let preserved = old_folder.join("Showcase.wav");
+        let original = crate::missing_ui::tests::wav(512);
+        std::fs::create_dir_all(&old_folder).unwrap();
+        std::fs::write(&preserved, &original).unwrap();
+        app.state.session.path = Some(root.join("Batch.lemon"));
+        pl::arr_mut(&mut app.state.session).clips.push(os_model::Clip::new(4 * ppq, 4 * ppq, 1, os_model::ClipSource::Pattern(1)));
+        let start = |app: &mut App| {
+            assert_eq!(pl::run(app, pl::Cmd::ExportTracks).as_deref(), Some("Exporting track 1..."));
+        };
+        let new_folder = dir.join("Batch tracks #2");
+
+        start(&mut app);
+        assert!(!new_folder.exists());
+        app.state.session.project.get_mut().channels[0].name = Some("Changed during render".into());
+        let failed = finish_playlist_render(&mut app);
+        assert!(failed.contains("Project changed during export"), "{failed}");
+        assert!(std::fs::read(&preserved).unwrap() == original);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+        start(&mut app);
+        let Some(pl::Render::Tracks { stems, .. }) = &app.playlist_render else { panic!("the playlist batch started") };
+        let staged = stems.staging_dir().join("01 Track 1.wav");
+        let at = std::time::Instant::now();
+        while !staged.is_file() {
+            assert!(at.elapsed() < std::time::Duration::from_secs(10), "the first track was never staged");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(!new_folder.exists());
+        app.key(&crate::keys::Key::Named(crate::keys::NamedKey::Escape), false, false);
+        assert_eq!(finish_playlist_render(&mut app), "Export cancelled");
+        assert!(!new_folder.exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+        start(&mut app);
+        assert!(!new_folder.exists());
+        let message = finish_playlist_render(&mut app);
+        assert!(message.starts_with("Exported 2 tracks"), "{message}");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        assert!(std::fs::read(&preserved).unwrap() == original);
+        let wav = |name| os_engine::sample::load(&new_folder.join(name)).unwrap();
+        let (first, second) = (wav("01 Track 1.wav"), wav("02 Track 2.wav"));
+        assert_eq!(first.frames(), second.frames());
+        for wave in [first, second] {
+            assert!(wave.left.iter().any(|s| s.abs() > 0.01));
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// An app whose rack has a hosted plugin channel (Lemon Trio) playing a note in pattern 1, which one playlist clip
