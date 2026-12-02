@@ -301,6 +301,78 @@ mod tests {
 
     #[cfg(feature = "stock-soundfont")]
     #[test]
+    fn reopened_soundfont_keeps_a_signal_carried_in_the_low_byte() {
+        use crate::capture_font::{self, Zone};
+        use crate::{project_io, session::Session};
+        use lemon_soundfont::state::State;
+
+        let dir = std::env::temp_dir().join(format!("lemon-sf2-sm24-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Quiet tone.sf2");
+        let tone: Vec<_> = (0..8192).map(|i| 0.004 + 0.003 * (i as f32 * std::f32::consts::TAU / 100.0).sin()).collect();
+        let zone = Zone { low: 60, high: 60, root: 60, rate: 48000, loop_frames: None, velocity: [0, 127],
+            cycle_group: 0, tone: Default::default(), left: tone.clone(), right: tone };
+        let mut bank = capture_font::encode("Quiet tone", &[zone]).unwrap();
+        let version = bank.windows(4).position(|tag| tag == b"ifil").unwrap() + 8;
+        bank[version + 2] = 4;
+        let sdta = bank.windows(4).position(|tag| tag == b"sdta").unwrap();
+        let size = u32::from_le_bytes(bank[sdta - 4..sdta].try_into().unwrap()) as usize;
+        let end = sdta + size;
+        assert_eq!(&bank[sdta + 4..sdta + 8], b"smpl");
+        let words = bank[sdta + 12..end].chunks_exact_mut(2);
+        let mut chunk = b"sm24".to_vec();
+        chunk.extend((words.len() as u32).to_le_bytes());
+        for word in words {
+            assert_eq!(word[1], 0);
+            chunk.push(word[0]);
+            word[0] = 0;
+        }
+        bank[sdta - 4..sdta].copy_from_slice(&((size + chunk.len()) as u32).to_le_bytes());
+        bank.splice(end..end, chunk);
+        let riff_size = (bank.len() - 8) as u32;
+        bank[4..8].copy_from_slice(&riff_size.to_le_bytes());
+        std::fs::write(&path, bank).unwrap();
+
+        let session = |project| {
+            let mut s = Session::new(project, crate::transport::Transport::new(None), crate::settings_file::SettingsStore::memory());
+            s.plugins = Plugins::builtins();
+            s.plugins.set_rate(48000);
+            s
+        };
+        let mut state = State::default();
+        state.set_path(path.to_str().unwrap());
+        let mut s = session(crate::projects::test_project());
+        let row = crate::projects::add_plugin_channel_in(&mut s, FILE_NAME, "Quiet tone".into(), state.to_bytes());
+        let native = dir.join("Quiet tone.lemon");
+        let snapshot = s.project.clone();
+        project_io::write_in(&mut s, &native, snapshot, Vec::new(), project_io::WriteKind::Project, &mut |_| {}).0.unwrap();
+        let (_, reopened, _) = project_io::read(&native).unwrap();
+        let mut loaded = session(reopened);
+        sync_soundfont(&mut loaded);
+        let (mut left, mut right) = (vec![0.0; 4096], vec![0.0; 4096]);
+        {
+            let mut p = loaded.plugins.hosted[&row].plugin.lock().unwrap();
+            p.scheduled_note_start(0, 60, 100.0 / 128.0, 0.0, Default::default(), 1);
+            p.process(48000, &mut left, &mut right);
+        }
+        drop(loaded);
+        drop(s);
+        crate::plugins::sweep_retired();
+        std::fs::remove_dir_all(dir).unwrap();
+        let measures = [left, right].map(|samples| {
+            let steady = &samples[512..3512];
+            let peak = steady.iter().copied().fold(0.0f32, f32::max);
+            let mean = steady.iter().sum::<f32>() / steady.len() as f32;
+            let cycles = steady.windows(2).filter(|pair| pair[0] <= mean && pair[1] > mean).count();
+            (peak, cycles)
+        });
+        eprintln!("Quiet reopened SF2.04 stereo peaks and cycle counts {measures:?}");
+        assert!(measures.iter().all(|(peak, cycles)| *peak > 1e-5 && *peak < 1e-4 && *cycles == 30),
+            "the hosted instrument renders a quiet 480 Hz waveform in both channels");
+    }
+
+    #[cfg(feature = "stock-soundfont")]
+    #[test]
     fn a_reopened_soundfont_loop_does_not_repeat_the_attack() {
         use crate::capture_font::{self, Zone};
         use crate::{project_io, session::Session};

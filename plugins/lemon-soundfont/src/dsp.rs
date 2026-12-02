@@ -505,6 +505,7 @@ pub struct Voice {
     sostenuto: bool,
     age: u64,
     data: Arc<Vec<i16>>,
+    low_bytes: Option<Arc<[u8]>>,
     start: i64,
     end: i64,
     loop_start: i64,
@@ -661,6 +662,7 @@ impl Voice {
             sostenuto: false,
             age,
             data: font.data.clone(),
+            low_bytes: font.low_bytes.clone(),
             start,
             end,
             loop_start,
@@ -732,7 +734,17 @@ impl Voice {
                 self.loop_start + (k - self.loop_start).rem_euclid(len)
             };
         }
-        if k < self.start || k >= self.end { 0.0 } else { f32::from(self.data[k as usize]) / 32768.0 }
+        if k < self.start || k >= self.end { 0.0 } else { self.pcm(k as usize) }
+    }
+
+    fn pcm(&self, index: usize) -> f32 {
+        let high = self.data[index];
+        if let Some(low) = &self.low_bytes {
+            let code = (i32::from(high) << 8) | i32::from(low[index]);
+            code as f32 / 8_388_608.0
+        } else {
+            f32::from(high) / 32768.0
+        }
     }
 
     fn interpolate(&self, step: f64, quality: Quality) -> f64 {
@@ -756,7 +768,7 @@ impl Voice {
                 let plain = self.plain(lo, hi);
                 let mut acc = 0.0;
                 for i in lo..=hi {
-                    let s = if plain { f32::from(self.data[i as usize]) / 32768.0 } else { self.sample(i) };
+                    let s = if plain { self.pcm(i as usize) } else { self.sample(i) };
                     acc += f64::from(s) * f64::from(k.at(p - i as f64));
                 }
                 acc
@@ -784,7 +796,7 @@ impl Voice {
         let plain = self.plain(lo, hi);
         let mut acc = 0.0;
         for k in lo..=hi {
-            let s = if plain { f32::from(self.data[k as usize]) / 32768.0 } else { self.sample(k) };
+            let s = if plain { self.pcm(k as usize) } else { self.sample(k) };
             if s != 0.0 {
                 let ax = a * (p - k as f64);
                 let si = if ax.abs() < 1e-12 * PI { 1.0 } else { sn / ax };
@@ -1296,6 +1308,62 @@ mod tests {
         let (mut l, mut r) = (vec![0.0; n], vec![0.0; n]);
         e.render(&mut l, &mut r);
         (l, r)
+    }
+
+    #[test]
+    fn sm24_preserves_signed_samples_and_ignores_an_invalid_extension() {
+        // An odd-length waveform tests the low-byte chunk's alignment byte.
+        let pcm: Vec<i16> = (0..4097).map(|i| ((i as f64 * 0.13).sin() * 180.0) as i16).collect();
+        let high_words: Vec<_> = pcm.iter().map(|value| value >> 8).collect();
+        let mut low_bytes: Vec<_> = pcm.iter().map(|value| *value as u8).collect();
+        low_bytes.extend([0; 47]); // 46 sample guard points plus the alignment byte.
+        let reference = font_bytes(&pcm, 44100, (0, 0), &[], 0);
+        let without_low = font_bytes(&high_words, 44100, (0, 0), &[], 0);
+
+        let extended = |minor, low: &[u8]| {
+            let mut bytes = without_low.clone();
+            let version = bytes.windows(4).position(|tag| tag == b"ifil").unwrap() + 8;
+            bytes[version + 2] = minor;
+            let sdta = bytes.windows(4).position(|tag| tag == b"sdta").unwrap();
+            let size = u32::from_le_bytes(bytes[sdta - 4..sdta].try_into().unwrap()) as usize;
+            let end = sdta + size;
+            let mut chunk = b"sm24".to_vec();
+            chunk.extend((low.len() as u32).to_le_bytes());
+            chunk.extend(low);
+            if low.len() % 2 != 0 {
+                chunk.push(0);
+            }
+            bytes[sdta - 4..sdta].copy_from_slice(&((size + chunk.len()) as u32).to_le_bytes());
+            bytes.splice(end..end, chunk);
+            let riff_size = (bytes.len() - 8) as u32;
+            bytes[4..8].copy_from_slice(&riff_size.to_le_bytes());
+            bytes
+        };
+        let valid = extended(4, &low_bytes);
+        let old_version = extended(1, &low_bytes);
+        let truncated = extended(4, &low_bytes[..low_bytes.len() - 2]);
+
+        for mode in [Mode::Classic, Mode::Modern] {
+            let render = |bank, key| {
+                let font = Arc::new(Font::parse(bank).unwrap());
+                let mut e = Engine::new(44100.0);
+                e.mode = mode;
+                e.set_patch(Some(Arc::new(Patch { font, preset: Some(0), overrides: Overrides::default() })));
+                e.note_on(key, 100.0 / 128.0, Some(1));
+                run(&mut e, 2048).0
+            };
+            for key in [59, 60, 61] {
+                let full = render(&valid, key);
+                let expected = render(&reference, key);
+                let fallback = render(&without_low, key);
+                let rms = |x: &[f32]| (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt();
+                eprintln!("{mode:?} key {key}: SF2.04 RMS {}, reference/256 {}, 16-bit fallback RMS {}", rms(&full), rms(&expected) / 256.0, rms(&fallback));
+                assert!(full.iter().zip(expected).all(|(v, want)| (*v - want / 256.0).abs() < 2e-11),
+                    "24-bit rendering must reproduce positive and negative samples at the expected level");
+                assert_eq!(render(&old_version, key), fallback);
+                assert_eq!(render(&truncated, key), fallback);
+            }
+        }
     }
 
     #[test]
