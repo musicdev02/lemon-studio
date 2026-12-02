@@ -580,6 +580,9 @@ pub enum Command {
         level: Option<u16>,
         #[serde(default)]
         kind: Option<String>,
+        /// An X/Y pad's two normalized axes in ten-thousandths.
+        #[serde(default)]
+        position: Option<[u16; 2]>,
     },
     /// Change a surface's layout without renumbering its outputs. Removing a control also disconnects its routes.
     EditSurfaceLayout { owner: u32, edit: crate::edit::automation::SurfaceLayout },
@@ -1655,6 +1658,7 @@ impl Command {
                 use crate::edit::automation::SurfaceLayout;
                 match edit {
                     SurfaceLayout::Insert { .. } => "Add surface control",
+                    SurfaceLayout::InsertXy { .. } => "Add X/Y pad",
                     SurfaceLayout::Move { .. } => "Move surface control",
                     SurfaceLayout::Remove { .. } => "Remove surface control",
                     SurfaceLayout::ApplyPreset { .. } => "Apply Control Surface preset",
@@ -3364,7 +3368,7 @@ impl Command {
                 s.touched.repaint = true;
                 none
             }
-            Command::SetSurfaceControl { owner, output, name, level, kind } => {
+            Command::SetSurfaceControl { owner, output, name, level, kind, position } => {
                 use os_engine::effects::control_surface::{valid_name, ControlKind, Surface, MAX_NAME_BYTES};
 
                 let (track, slot) = crate::edit::automation::surface_slot(&s.project, owner).ok_or("the Control Surface slot is gone")?;
@@ -3387,6 +3391,12 @@ impl Command {
                     }
                     control.level = control.kind.adjust_level(level);
                 }
+                if let Some(position) = position {
+                    if position.into_iter().any(|axis| axis > 10_000) {
+                        return Err("Enter X and Y positions from 0% to 100%".into());
+                    }
+                    control.set_position(position)?;
+                }
                 let state = surface.state();
                 if effect.state != state {
                     s.project.get_mut().mixer[track].slots[slot].as_mut().unwrap().state = state;
@@ -3403,13 +3413,16 @@ impl Command {
                 let mut surface = Surface::from_state(&effect.state).ok_or("unsupported Control Surface state")?;
                 let (output, removed) = match edit {
                     SurfaceLayout::Insert { after } => (Some(surface.insert(after)?), Vec::new()),
+                    SurfaceLayout::InsertXy { after } => (Some(surface.insert_xy(after)?), Vec::new()),
                     SurfaceLayout::Move { output, earlier } => {
                         surface.move_control(output, earlier)?;
                         (Some(output), Vec::new())
                     }
                     SurfaceLayout::Remove { output } => {
+                        let removed = surface.get(usize::from(output)).ok_or("no such surface control")?
+                            .outputs().map(|axis| axis.id).collect();
                         surface.remove(output)?;
-                        (None, vec![output])
+                        (None, removed)
                     }
                     SurfaceLayout::ApplyPreset { state } => {
                         let preset = Surface::from_state(&state).ok_or("invalid Control Surface preset")?;

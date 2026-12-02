@@ -55,6 +55,7 @@ const CONTROL_SURFACE: &str = "Control Surface";
 const CONTROL_SURFACE_LAYOUT: &str = "Control Surface layout";
 const CONTROL_SURFACE_TYPES: &str = "Control Surface control types";
 const CONTROL_SURFACE_MOMENTARY: &str = "Momentary Control Surface outputs";
+const CONTROL_SURFACE_XY: &str = "X/Y Control Surface pads";
 const CONTROL_SURFACE_EXPANDED: &str = "Expanded Control Surface layouts";
 const CONTAINER_AUDIO_ROUTING: &str = "Container audio routing";
 const CONTAINER_NOTE_INPUTS: &str = "Container note inputs";
@@ -62,7 +63,7 @@ const PROJECT_MIDI: &str = "Project MIDI links";
 const PROJECT_EXPRESSIVE_MIDI: &str = "Project expressive MIDI links";
 const PROJECT_NRPN: &str = "Project NRPN links";
 pub const FEATURES: &[&str] = &[
-    CONTROL_SURFACE, CONTROL_SURFACE_LAYOUT, CONTROL_SURFACE_TYPES, CONTROL_SURFACE_MOMENTARY, CONTROL_SURFACE_EXPANDED,
+    CONTROL_SURFACE, CONTROL_SURFACE_LAYOUT, CONTROL_SURFACE_TYPES, CONTROL_SURFACE_MOMENTARY, CONTROL_SURFACE_EXPANDED, CONTROL_SURFACE_XY,
     CONTAINER_AUDIO_ROUTING, CONTAINER_NOTE_INPUTS, PROJECT_MIDI, PROJECT_EXPRESSIVE_MIDI, PROJECT_NRPN,
 ];
 
@@ -88,6 +89,9 @@ fn used(s: &crate::session::Session) -> Vec<&'static str> {
     }
     if surfaces().any(|s| control_surface::has_expanded_layout(&s.state)) {
         features.push(CONTROL_SURFACE_EXPANDED);
+    }
+    if surfaces().any(|s| control_surface::has_xy_layout(&s.state)) {
+        features.push(CONTROL_SURFACE_XY);
     }
     let p = &s.project;
     let slots = p.mixer.iter().flat_map(|track| track.slots.iter().flatten())

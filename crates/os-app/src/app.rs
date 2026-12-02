@@ -1054,6 +1054,7 @@ pub enum Drag {
     RackLoopLen { row: usize, y0: f32, v0: i32 },
     RackGraph(crate::rack::GraphStroke),
     SurfaceLevel(u32, usize),
+    SurfaceXy(u32, usize),
     SurfaceKnob { owner: u32, output: usize, y0: f32, level: u16 },
     /// A dialog's caption (offset of the mouse from its top-left), the file list's scroll bar (`ratio` = list pixels
     /// per pixel moved), spec: ui/dialogs.md.
@@ -6298,7 +6299,7 @@ impl App {
                     self.invalidate();
                 }
                 Drag::RackGraph(_) => self.rack_graph_at((x, y)),
-                Drag::SurfaceLevel(..) | Drag::SurfaceKnob { .. } => self.surface_drag(x, y),
+                Drag::SurfaceLevel(..) | Drag::SurfaceXy(..) | Drag::SurfaceKnob { .. } => self.surface_drag(x, y),
                 Drag::Dialog { dx, dy } => self.dialog_drag(x - dx, y - dy),
                 Drag::DialogBar { y0, s0, ratio } => self.dialog_scroll(s0 + (y - y0) * ratio),
                 Drag::PatternBox { y0, p0 } => {

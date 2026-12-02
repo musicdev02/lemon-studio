@@ -5867,7 +5867,10 @@ pub fn live_edits(sent: &mut Project, new: &Project) -> Option<Vec<LiveEdit>> {
             if !before.same_layout(&after) {
                 return None;
             }
-            for (before, after) in before.controls().iter().zip(after.controls()) {
+            use crate::effects::control_surface::Control;
+            let previous = before.controls().iter().flat_map(Control::outputs);
+            let current = after.controls().iter().flat_map(Control::outputs);
+            for (before, after) in previous.zip(current) {
                 if before.level != after.level {
                     edits.push(LiveEdit::SurfaceLevel(t, k, b.id.0, usize::from(after.id), after.level));
                 }

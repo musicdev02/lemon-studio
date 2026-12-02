@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
-use os_engine::effects::control_surface::{self, ControlKind};
+use os_engine::effects::control_surface::{self, Control, ControlKind, Surface};
 use os_ui::kit::{self, inst};
 use os_ui::{Font, Rect};
 
@@ -12,54 +12,71 @@ use crate::icons::{self, Icon};
 
 pub const ROW_HEIGHT: f32 = 36.0;
 const CHROME_HEIGHT: f32 = 75.0;
-const MAX_VISIBLE: usize = 8;
+const MAX_VIEW_HEIGHT: f32 = 8.0 * ROW_HEIGHT;
 
-pub fn size(count: usize, available: f32) -> (f32, f32) {
-    let rows = (((available - CHROME_HEIGHT) / ROW_HEIGHT).floor().max(1.0) as usize).min(MAX_VISIBLE);
-    (390.0, CHROME_HEIGHT + count.clamp(1, rows) as f32 * ROW_HEIGHT)
+fn row_height(control: &Control) -> f32 {
+    if control.kind == ControlKind::Xy { 86.0 } else { ROW_HEIGHT }
 }
 
-fn window(s: &State, count: usize) -> Rect {
+fn content_height(controls: &[Control]) -> f32 {
+    controls.iter().map(row_height).sum()
+}
+
+pub fn size(surface: &Surface, available: f32) -> (f32, f32) {
+    size_for(content_height(surface.controls()), available)
+}
+
+fn size_for(content: f32, available: f32) -> (f32, f32) {
+    let max = (available - CHROME_HEIGHT).clamp(ROW_HEIGHT, MAX_VIEW_HEIGHT);
+    (390.0, CHROME_HEIGHT + content.clamp(ROW_HEIGHT, max))
+}
+
+fn window(s: &State, height: f32) -> Rect {
     let (x, y) = s.control_surface.pos;
     let work = s.work_rect();
-    let (w, h) = size(count, work.h);
+    let (w, h) = size_for(height, work.h);
     Rect::new(x.min((work.right() - w).max(work.x)), y.min((work.bottom() - h).max(work.y)), w, h)
 }
 
 pub fn rect(s: &State) -> Rect {
-    let count = control_surface_ui::read(s, s.control_surface.owner).map_or(0, |surface| surface.controls().len());
-    window(s, count)
+    let height = control_surface_ui::read(s, s.control_surface.owner).map_or(0.0, |surface| content_height(surface.controls()));
+    window(s, height)
 }
 
 pub fn bounds(s: &State) -> Rect {
     rect(s).outset(1.0)
 }
 
-fn viewport(window: Rect, count: usize) -> (Rect, f32) {
+fn viewport(window: Rect, height: f32) -> (Rect, f32) {
     let h = window.h - CHROME_HEIGHT;
-    let max = (count as f32 * ROW_HEIGHT - h).max(0.0);
+    let max = (height - h).max(0.0);
     let margin = if max > 0.0 { 26.0 } else { 16.0 };
     (Rect::new(window.x + 8.0, window.y + 35.0, window.w - margin, h), max)
 }
 
-fn row(view: Rect, scroll: f32, output: usize) -> Rect {
-    Rect::new(view.x, view.y + output as f32 * ROW_HEIGHT - scroll, view.w, 34.0)
-}
-
-fn track(row: Rect) -> Rect {
-    Rect::new(row.x + 131.0, row.cy() - 9.0, row.w - 218.0, 18.0)
+fn track(row: Rect, kind: ControlKind) -> Rect {
+    let h = if kind == ControlKind::Xy { row.h - 12.0 } else { 18.0 };
+    Rect::new(row.x + 131.0, row.cy() - h / 2.0, row.w - 218.0, h)
 }
 
 pub fn slider(s: &State, output: usize) -> Rect {
-    let count = control_surface_ui::read(s, s.control_surface.owner).map_or(0, |surface| surface.controls().len());
-    let (view, max) = viewport(window(s, count), count);
-    track(row(view, s.control_surface.scroll.min(max), output))
+    let Some(surface) = control_surface_ui::read(s, s.control_surface.owner) else { return Rect::default() };
+    let controls = surface.controls();
+    let Some(control) = controls.get(output) else { return Rect::default() };
+    let height = content_height(controls);
+    let (view, max) = viewport(window(s, height), height);
+    let offset = content_height(&controls[..output]) - s.control_surface.scroll.min(max);
+    let row = Rect::new(view.x, view.y + offset, view.w, row_height(control) - 2.0);
+    track(row, control.kind)
 }
 
-pub fn reveal(s: &State, count: usize, output: usize) -> f32 {
-    let (view, max) = viewport(window(s, count), count);
-    let y = output as f32 * ROW_HEIGHT;
-    s.control_surface.scroll.clamp((y + ROW_HEIGHT - view.h).max(0.0), y).min(max)
+pub fn reveal(s: &State, surface: &Surface, output: usize) -> f32 {
+    let controls = surface.controls();
+    let height = content_height(controls);
+    let (view, max) = viewport(window(s, height), height);
+    let y = content_height(&controls[..output]);
+    let bottom = (y + row_height(&controls[output]) - view.h).clamp(0.0, y);
+    s.control_surface.scroll.clamp(bottom, y).min(max)
 }
 
 pub fn paint(ui: &mut Ui, s: &State) {
@@ -85,17 +102,20 @@ pub fn paint(ui: &mut Ui, s: &State) {
     if surface.controls().is_empty() {
         ui.c.text(label, win.x + 15.0, win.y + 45.0, t.text_dim, "No controls");
     }
-    let count = surface.controls().len();
-    let (view, max) = viewport(win, count);
+    let content = content_height(surface.controls());
+    let (view, max) = viewport(win, content);
     let scroll = s.control_surface.scroll.min(max);
     ui.hit(view, Action::ControlSurface(Act::Rows), "");
     ui.c.push_clip(view);
+    let mut top = view.y - scroll;
     for (index, control) in surface.controls().iter().enumerate() {
-        let row = row(view, scroll, index);
+        let height = row_height(control);
+        let row = Rect::new(view.x, top, view.w, height - 2.0);
+        top += height;
         if row.y >= view.bottom() || row.bottom() <= view.y {
             continue;
         }
-        let track = track(row);
+        let track = track(row, control.kind);
         let output = usize::from(control.id);
         let selected = focus == Some(index) && s.in_front(Win::ControlSurface);
         if selected {
@@ -109,6 +129,7 @@ pub fn paint(ui: &mut Ui, s: &State) {
             ControlKind::Knob => (Rect::new(track.cx() - 18.0, track.cy() - 16.0, 36.0, 32.0), "Drag up or down to adjust"),
             ControlKind::Switch => (Rect::new(track.cx() - 22.0, track.cy() - 14.0, 44.0, 28.0), "Click to toggle"),
             ControlKind::Momentary => (Rect::new(track.cx() - 22.0, track.cy() - 14.0, 44.0, 28.0), "Hold for On"),
+            ControlKind::Xy => (track, "Drag to set X and Y"),
         };
         let hint = format!("{}. {gesture}. Right-click for control options.", control.name);
         let hover = ui.hit_in(view, hit, act.clone(), hint);
@@ -126,20 +147,38 @@ pub fn paint(ui: &mut Ui, s: &State) {
                 kit::button(ui.c, t, button, kit::State::new(hover, held, held));
                 kit::lemon::led(ui.c, t, button.cx(), button.cy(), 3.0, kit::State::new(hover, false, held));
             }
+            ControlKind::Xy => {
+                let pad = track.inset(5.0);
+                let yy = control.y.map_or(0.0, |axis| f32::from(axis.level) / 10_000.0);
+                let x = pad.x + level * pad.w;
+                let y = pad.bottom() - yy * pad.h;
+                kit::sunken(ui.c, t, track, t.window_body.shade(-0.35));
+                ui.c.line(pad.cx(), pad.y, pad.cx(), pad.bottom(), 1.0, t.splitter_dark);
+                ui.c.line(pad.x, pad.cy(), pad.right(), pad.cy(), 1.0, t.splitter_dark);
+                ui.c.line(x, pad.y, x, pad.bottom(), 1.0, t.glyph);
+                ui.c.line(pad.x, y, pad.right(), y, 1.0, t.glyph);
+                ui.c.fill_circle(x, y, 4.0, t.accent);
+            }
         }
-        let value = Rect::new(track.right() + 15.0, row.y + 3.0, row.right() - track.right() - 20.0, row.h - 6.0);
+        let value = Rect::new(track.right() + 15.0, row.cy() - 14.0, row.right() - track.right() - 20.0, 28.0);
         let menu = Action::ControlSurface(Act::Menu(owner, output));
         let hover = ui.hit_in(view, value, menu.clone(), "Value and layout options");
         let state = kit::State::new(hover, ui.down(value, &menu), false);
         kit::button(ui.c, t, value, state);
-        let text = if held { "On".into() } else { control_surface_ui::level_text(control) };
+        let text = if let Some(y) = control.y {
+            format!("{:.0} / {:.0}%", f32::from(control.level) / 100.0, f32::from(y.level) / 100.0)
+        } else if held {
+            "On".into()
+        } else {
+            control_surface_ui::level_text(control)
+        };
         let x = value.cx() - ui.c.text_width(label, &text) / 2.0;
         ui.c.text(label, x.round(), y, t.text, &text);
     }
     ui.c.pop_clip();
     if max > 0.0 {
         let bar = Rect::new(view.right() + 2.0, view.y, 12.0, view.h);
-        super::scrollbar(ui, bar, true, scroll, view.h, count as f32 * ROW_HEIGHT, Scroll::SurfaceRows);
+        super::scrollbar(ui, bar, true, scroll, view.h, content, Scroll::SurfaceRows);
     }
     let add = Rect::new(win.x + 14.0, win.bottom() - 34.0, 110.0, 24.0);
     let action = Action::ControlSurface(Act::Add(owner));
@@ -151,7 +190,15 @@ pub fn paint(ui: &mut Ui, s: &State) {
     let y = y_of(add, ui.c.line_height(label));
     ui.c.text(label, add.x + 10.0, y, ink, "Add control");
 
-    let presets = Rect::new(add.right() + 8.0, add.y, 88.0, add.h);
+    let xy = Rect::new(add.right() + 8.0, add.y, 110.0, add.h);
+    let action = Action::ControlSurface(Act::AddXy(owner));
+    let enabled = surface.can_insert_xy();
+    let hover = enabled && ui.hit(xy, action.clone(), "Insert a two-axis pad with separate X and Y outputs");
+    let down = enabled && ui.down(xy, &action);
+    kit::button(ui.c, t, xy, kit::State::new(hover, down, false));
+    ui.c.text(label, xy.x + 10.0, y, if enabled { t.text } else { t.text_faint }, "Add X/Y pad");
+
+    let presets = Rect::new(xy.right() + 8.0, add.y, 88.0, add.h);
     let action = Action::ControlSurface(Act::Presets(owner));
     let hover = ui.hit(presets, action.clone(), "Open or save a Control Surface preset");
     let down = ui.down(presets, &action);

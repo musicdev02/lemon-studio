@@ -62,7 +62,17 @@ pub fn controller_outputs(plugin: &SlotPlugin) -> &'static [&'static str] {
 pub fn slot_outputs(plugin: &SlotPlugin) -> Vec<(u16, Cow<'static, str>)> {
     if plugin.name == control_surface::NAME {
         return Surface::from_state(&plugin.state).map_or_else(Vec::new, |surface| {
-            surface.controls().iter().map(|control| (control.id, Cow::Owned(control.name.clone()))).collect()
+            surface.controls().iter().flat_map(|control| {
+                control.outputs().map(|axis| {
+                    let name = if control.y.is_none() {
+                        control.name.clone()
+                    } else {
+                        let suffix = if axis.id == control.id { "X" } else { "Y" };
+                        format!("{} {suffix}", control.name)
+                    };
+                    (axis.id, Cow::Owned(name))
+                })
+            }).collect()
         });
     }
     controller_outputs(plugin).iter().enumerate().map(|(i, &name)| (i as u16, Cow::Borrowed(name))).collect()
@@ -81,6 +91,7 @@ pub fn controller_output(p: &Project, source: ControllerSource) -> Option<Cow<'s
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum SurfaceLayout {
     Insert { after: Option<u16> },
+    InsertXy { after: Option<u16> },
     Move { output: u16, earlier: bool },
     Remove { output: u16 },
     ApplyPreset { state: Vec<u8> },

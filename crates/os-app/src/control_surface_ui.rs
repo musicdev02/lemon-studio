@@ -23,6 +23,7 @@ pub enum Act {
     Level(u32, usize),
     Menu(u32, usize),
     Add(u32),
+    AddXy(u32),
     Presets(u32),
     Rows,
 }
@@ -84,7 +85,7 @@ pub fn open(s: &mut State, slot: u8) -> bool {
     };
     if !s.control_surface.placed {
         let work = s.work_rect();
-        let (w, h) = crate::views::control_surface::size(surface.controls().len(), work.h);
+        let (w, h) = crate::views::control_surface::size(&surface, work.h);
         s.control_surface.pos = ((work.cx() - w / 2.0).max(work.x).round(), (work.cy() - h / 2.0).max(work.y).round());
         s.control_surface.placed = true;
     }
@@ -251,7 +252,7 @@ fn reveal_focus(s: &mut State) {
     let Some(surface) = read(s, s.control_surface.owner) else { return };
     let Some(row) = focused_row(s, &surface) else { return };
     s.control_surface.focus = usize::from(surface.controls()[row].id);
-    s.control_surface.scroll = crate::views::control_surface::reveal(s, surface.controls().len(), row);
+    s.control_surface.scroll = crate::views::control_surface::reveal(s, &surface, row);
 }
 
 pub(crate) fn release_missing_press(s: &State) -> bool {
@@ -270,11 +271,11 @@ fn menu(s: &mut State, owner: u32, output: usize, (x, y): (f32, f32)) {
     let edit = |field| Cmd::Mixer(MCmd::EditSurfaceControl(owner, output, field));
     let layout = |edit| Cmd::Mixer(MCmd::EditSurfaceLayout(owner, edit));
     let control = &surface.controls()[row];
-    let types = ControlKind::ALL.into_iter().map(|kind|
+    let types = ControlKind::ALL.into_iter().filter(|&kind| kind != ControlKind::Xy).map(|kind|
         PItem::new(kind.label(), Cmd::Mixer(MCmd::SetSurfaceKind(owner, output, kind))).mark(Mark::Radio(kind == control.kind))
     ).collect();
     let output = control.id;
-    let links = surface_output_links(&s.session.project, owner, output);
+    let links: usize = control.outputs().map(|axis| surface_output_links(&s.session.project, owner, axis.id)).sum();
     let remove = match links {
         0 => "Remove control".into(),
         1 => "Remove control and disconnect 1 link".into(),
@@ -284,17 +285,14 @@ fn menu(s: &mut State, owner: u32, output: usize, (x, y): (f32, f32)) {
     up.enabled = row > 0;
     let mut down = PItem::new("Move down", layout(SurfaceLayout::Move { output, earlier: false }));
     down.enabled = row + 1 < surface.controls().len();
-    let mut value = PItem::new("Set value...", edit(Field::Level));
+    let value_label = if control.kind == ControlKind::Xy { "Set position..." } else { "Set value..." };
+    let mut value = PItem::new(value_label, edit(Field::Level));
     value.enabled = control.kind != ControlKind::Momentary;
-    let items = vec![
-        value,
-        PItem::new("Rename...", edit(Field::Name)).key("F2"),
-        PItem::sub("Control type", types),
-        PItem::sep(),
-        up,
-        down,
-        PItem::new(remove, layout(SurfaceLayout::Remove { output })),
-    ];
+    let mut items = vec![value, PItem::new("Rename...", edit(Field::Name)).key("F2")];
+    if control.kind != ControlKind::Xy {
+        items.push(PItem::sub("Control type", types));
+    }
+    items.extend([PItem::sep(), up, down, PItem::new(remove, layout(SurfaceLayout::Remove { output }))]);
     s.playlist.popup = Some(Popup { x, y, items, sub: None, scroll: [0; 2] });
 }
 
@@ -308,7 +306,7 @@ pub fn set_kind(s: &mut State, owner: u32, output: usize, kind: ControlKind) -> 
     if !current(s, owner) {
         return None;
     }
-    let command = Command::SetSurfaceControl { owner, output, name: None, level: None, kind: Some(kind.key().into()) };
+    let command = Command::SetSurfaceControl { owner, output, name: None, level: None, kind: Some(kind.key().into()), position: None };
     crate::control_ui::command(s, "Change surface control type", None, vec![command]).err()
 }
 
@@ -334,16 +332,18 @@ pub fn layout(s: &mut State, owner: u32, edit: SurfaceLayout) -> Option<String> 
     }
 }
 
-fn insert(s: &mut State, owner: u32) {
+fn insert(s: &mut State, owner: u32, xy: bool) {
     let after = read(s, owner).and_then(|surface| focused_row(s, &surface).map(|row| surface.controls()[row].id));
-    s.message = layout(s, owner, SurfaceLayout::Insert { after });
+    let edit = if xy { SurfaceLayout::InsertXy { after } } else { SurfaceLayout::Insert { after } };
+    s.message = layout(s, owner, edit);
 }
 
 impl App {
     pub fn surface_act(&mut self, act: Act) {
         match act {
             Act::Menu(owner, output) => menu(&mut self.state, owner, output, self.mouse),
-            Act::Add(owner) => insert(&mut self.state, owner),
+            Act::Add(owner) => insert(&mut self.state, owner, false),
+            Act::AddXy(owner) => insert(&mut self.state, owner, true),
             Act::Presets(owner) => preset_menu(&mut self.state, owner, self.mouse),
             Act::Rows => (),
             Act::Level(owner, output) => {
@@ -364,6 +364,10 @@ impl App {
                         self.state.message = set_level(&mut self.state, owner, control, 10_000 - control.level, None).err();
                     }
                     ControlKind::Momentary => self.state.session.transport.surface_press().press(owner, control.id),
+                    ControlKind::Xy => {
+                        self.drag = Some(Drag::SurfaceXy(owner, output));
+                        self.surface_drag(self.mouse.0, self.mouse.1);
+                    }
                 }
             }
         }
@@ -373,6 +377,7 @@ impl App {
     pub fn surface_drag(&mut self, x: f32, y: f32) {
         let (owner, output, kind) = match self.drag {
             Some(Drag::SurfaceLevel(owner, output)) => (owner, output, ControlKind::Fader),
+            Some(Drag::SurfaceXy(owner, output)) => (owner, output, ControlKind::Xy),
             Some(Drag::SurfaceKnob { owner, output, .. }) => (owner, output, ControlKind::Knob),
             _ => return,
         };
@@ -384,13 +389,25 @@ impl App {
             self.finish_surface_drag();
             return;
         };
-        let level = if let Some(Drag::SurfaceKnob { y0, level, .. }) = self.drag {
-            (f32::from(level) + (y0 - y) * 100.0).clamp(0.0, 10_000.0).round() as u16
-        } else {
-            let track = crate::views::control_surface::slider(&self.state, row);
-            (((x - track.x) / track.w).clamp(0.0, 1.0) * 10_000.0).round() as u16
+        let control = &surface.controls()[row];
+        let run = Some(crate::history::Run::Surface(owner, output));
+        let normalized = |at: f32| (at.clamp(0.0, 1.0) * 10_000.0).round() as u16;
+        let result = match self.drag {
+            Some(Drag::SurfaceKnob { y0, level, .. }) => {
+                let level = (f32::from(level) + (y0 - y) * 100.0).clamp(0.0, 10_000.0).round() as u16;
+                set_level(&mut self.state, owner, control, level, run)
+            }
+            Some(Drag::SurfaceXy(..)) => {
+                let pad = crate::views::control_surface::slider(&self.state, row).inset(5.0);
+                let position = [normalized((x - pad.x) / pad.w), normalized((pad.bottom() - y) / pad.h)];
+                set_position(&mut self.state, owner, control, position, run)
+            }
+            _ => {
+                let track = crate::views::control_surface::slider(&self.state, row);
+                set_level(&mut self.state, owner, control, normalized((x - track.x) / track.w), run)
+            }
         };
-        if let Err(message) = set_level(&mut self.state, owner, &surface.controls()[row], level, Some(crate::history::Run::Surface(owner, output))) {
+        if let Err(message) = result {
             self.finish_surface_drag();
             self.say(message);
         }
@@ -401,7 +418,7 @@ impl App {
         if self.state.session.transport.surface_press().release() {
             self.damage_win(Win::ControlSurface);
         }
-        if let Some(Drag::SurfaceLevel(owner, output) | Drag::SurfaceKnob { owner, output, .. }) = self.drag {
+        if let Some(Drag::SurfaceLevel(owner, output) | Drag::SurfaceXy(owner, output) | Drag::SurfaceKnob { owner, output, .. }) = self.drag {
             self.drag = None;
             self.state.session.history.end_run_of(crate::history::Run::Surface(owner, output));
         }
@@ -413,8 +430,18 @@ fn set_level(s: &mut State, owner: u32, control: &Control, level: u16, run: Opti
     if level == control.level {
         return Ok(());
     }
-    let command = Command::SetSurfaceControl { owner, output: usize::from(control.id), name: None, level: Some(level), kind: None };
+    let command = Command::SetSurfaceControl { owner, output: usize::from(control.id), name: None, level: Some(level), kind: None, position: None };
     crate::control_ui::command(s, command.name(), run, vec![command]).map(|_| ())
+}
+
+fn set_position(s: &mut State, owner: u32, control: &Control, position: [u16; 2], run: Option<crate::history::Run>) -> Result<(), String> {
+    if control.y.is_some_and(|y| [control.level, y.level] == position) {
+        return Ok(());
+    }
+    let command = Command::SetSurfaceControl {
+        owner, output: usize::from(control.id), name: None, level: None, kind: None, position: Some(position),
+    };
+    crate::control_ui::command(s, "Move X/Y pad", run, vec![command]).map(|_| ())
 }
 
 pub fn key(s: &mut State, key: &crate::keys::Key, shift: bool) -> bool {
@@ -426,7 +453,7 @@ pub fn key(s: &mut State, key: &crate::keys::Key, shift: bool) -> bool {
         return true;
     }
     if *key == Key::Named(NamedKey::Insert) {
-        insert(s, owner);
+        insert(s, owner, shift);
         return true;
     }
     let Some(surface) = read(s, owner) else { return false };
@@ -483,7 +510,11 @@ pub fn level_text(control: &Control) -> String {
     if matches!(control.kind, ControlKind::Switch | ControlKind::Momentary) {
         return String::from(if control.level == 0 { "Off" } else { "On" });
     }
-    format!("{:.2}%", f32::from(control.level) / 100.0)
+    let x = f32::from(control.level) / 100.0;
+    if let Some(y) = control.y {
+        return format!("{x:.2}%, {:.2}%", f32::from(y.level) / 100.0);
+    }
+    format!("{x:.2}%")
 }
 
 pub fn edit_text(s: &State, owner: u32, output: usize, field: Field) -> String {
@@ -497,7 +528,7 @@ pub fn edit_text(s: &State, owner: u32, output: usize, field: Field) -> String {
 
 pub fn accept(s: &mut State, owner: u32, output: usize, field: Field, text: &str) -> Result<(), String> {
     if field == Field::Name {
-        let command = Command::SetSurfaceControl { owner, output, name: Some(text.into()), level: None, kind: None };
+        let command = Command::SetSurfaceControl { owner, output, name: Some(text.into()), level: None, kind: None, position: None };
         return crate::control_ui::command(s, command.name(), None, vec![command]).map(|_| ());
     }
     let text = text.trim();
@@ -506,13 +537,18 @@ pub fn accept(s: &mut State, owner: u32, output: usize, field: Field, text: &str
     if control.kind == ControlKind::Momentary {
         return Err("Hold the momentary switch to turn it on".into());
     }
+    let percent = |s: &str| s.trim().trim_end_matches('%').trim().parse::<f64>()
+        .ok().filter(|value| (0.0..=100.0).contains(value)).map(|value| (value * 100.0).round() as u16);
+    if control.kind == ControlKind::Xy {
+        let position = text.split_once(',').and_then(|(x, y)| Some([percent(x)?, percent(y)?]))
+            .ok_or("Enter X and Y percentages, separated by a comma")?;
+        return set_position(s, owner, control, position, None);
+    }
     let level = if control.kind == ControlKind::Switch {
         if text.eq_ignore_ascii_case("on") { 10_000 } else if text.eq_ignore_ascii_case("off") { 0 }
         else { return Err("Enter On or Off".into()); }
     } else {
-        let value = text.trim_end_matches('%').trim().parse::<f64>()
-            .ok().filter(|v| (0.0..=100.0).contains(v)).ok_or("Enter a control value from 0% to 100%")?;
-        (value * 100.0).round() as u16
+        percent(text).ok_or("Enter a control value from 0% to 100%")?
     };
     set_level(s, owner, control, level, None)
 }
@@ -1084,6 +1120,126 @@ mod tests {
         std::fs::remove_file(path).unwrap();
         opened.unwrap();
         assert_eq!(read(&reopened.state, owner), Some(surface));
+    }
+
+    #[test]
+    fn xy_pad_drives_two_outputs_and_keeps_them_through_presets_and_reopen() {
+        use os_model::target::MAIN_VOLUME;
+
+        let dir = std::env::temp_dir().join(format!("lemon-surface-xy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("Tone.wav");
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&wav).unwrap(), 48_000, &vec![0.15; 96_000]).unwrap();
+        let mut project = test_project();
+        project.channels[0].sample_path = Some(wav.to_string_lossy().into_owned());
+        let mut app = App::new(None);
+        app.state.session.project = crate::locked::Locked::new(project);
+        app.state.selected_mixer = 2;
+        assert_eq!(add(&mut app.state), None);
+        let owner = app.state.control_surface.owner;
+        let mut canvas = os_ui::Canvas::new(1920, 1080, 1.0).unwrap();
+        app.paint(&mut canvas, None);
+        let add_pad = app.hits.iter().find(|h| h.action == Action::ControlSurface(Act::AddXy(owner))).unwrap().rect;
+        app.mouse_move(add_pad.cx(), add_pad.cy());
+        app.mouse_down();
+        app.mouse_up();
+        let surface = read(&app.state, owner).unwrap();
+        let output = app.state.control_surface.focus;
+        let row = surface.row(output).unwrap();
+        let pad = surface.get(output).unwrap();
+        assert_eq!(pad.kind, ControlKind::Xy);
+        let y_id = usize::from(pad.y.unwrap().id);
+        assert_ne!(output, y_id);
+        accept(&mut app.state, owner, output, Field::Name, "Motion").unwrap();
+
+        for (target, axis) in [(TEMPO, "Motion X"), (MAIN_VOLUME, "Motion Y")] {
+            let choices = crate::automation_ui::controller_items(&app.state, target);
+            let item = choices[0].children.iter().find(|item| item.label.ends_with(axis)).unwrap();
+            crate::playlist::run(&mut app, item.cmd.clone());
+        }
+        let links = app.state.session.project.controller_links.clone();
+        assert_eq!(links.iter().map(|link| usize::from(link.output())).collect::<Vec<_>>(), [output, y_id]);
+
+        let mut engine = os_engine::Engine::new(
+            &app.state.session.project, &mut os_engine::SampleLibrary::new(None), 48_000, os_engine::PlayMode::Song,
+        );
+        engine.set_looping(true);
+        engine.note_on(0, 60, 100);
+        let mut audio = [0.0f32; 8192];
+        engine.process(&mut audio);
+        assert_eq!(engine.tempo(), 266.0);
+        let peak = |samples: &[f32]| samples.iter().fold(0.0f32, |level, sample| level.max(sample.abs()));
+        let initial_peak = peak(&audio[4096..]);
+        assert!(initial_peak > 0.01);
+        let position = |app: &App| {
+            let surface = read(&app.state, owner).unwrap();
+            let pad = surface.get(output).unwrap();
+            [pad.level, pad.y.unwrap().level]
+        };
+        app.paint(&mut canvas, None);
+        let area = crate::views::control_surface::slider(&app.state, row).inset(5.0);
+        let count = app.state.session.history.done();
+        let mut sent = app.state.session.project.clone();
+        app.mouse_move(area.cx(), area.cy());
+        app.mouse_down();
+        assert!(matches!(app.drag, Some(Drag::SurfaceXy(..))));
+        for (x, y, levels, tempo) in [(0.25, 0.75, [2500, 7500], 138.0), (0.75, 0.0, [7500, 0], 394.0)] {
+            app.mouse_move(area.x + x * area.w, area.bottom() - y * area.h);
+            assert_eq!(position(&app), levels);
+            let changes = os_engine::live_edits(&mut sent, &app.state.session.project).unwrap();
+            assert_eq!(changes, [
+                os_engine::LiveEdit::SurfaceLevel(2, 0, owner, output, levels[0]),
+                os_engine::LiveEdit::SurfaceLevel(2, 0, owner, y_id, levels[1]),
+            ]);
+            for edit in changes {
+                engine.apply_edit(edit);
+            }
+            engine.process(&mut audio);
+            assert_eq!(engine.tempo(), tempo);
+            if levels[1] == 7500 {
+                assert!(peak(&audio[4096..]) > initial_peak * 1.1, "the Y axis raises the sounding instrument");
+            }
+        }
+        assert_eq!(peak(&audio[4096..]), 0.0, "the Y axis mutes the sounding instrument after the gain glide");
+        app.mouse_up();
+        assert_eq!(app.state.session.history.done(), count + 1);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Move X/Y pad"));
+        assert_eq!(position(&app), [5000, 5000]);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some("Move X/Y pad"));
+        assert_eq!(position(&app), [7500, 0]);
+
+        app.act(Action::ControlSurface(Act::Menu(owner, output)));
+        let edit = app.state.playlist.popup.as_ref().unwrap().items.iter().position(|item| item.label == "Set position...").unwrap();
+        app.act(Action::PlPopup(edit));
+        app.state.playlist.edit.as_mut().unwrap().text = "33.25%, 66.5%".into();
+        app.key(&Key::Named(NamedKey::Enter), false, false);
+        assert_eq!(position(&app), [3325, 6650]);
+        let preset = dir.join("Motion.ospreset");
+        assert_eq!(save_preset(&app.state, owner, preset.clone()), "Saved preset Motion");
+        accept(&mut app.state, owner, output, Field::Level, "33.25%, 10%").unwrap();
+        assert_eq!(load_preset(&mut app.state, owner, &preset), "Preset: Motion");
+        assert_eq!(position(&app), [3325, 6650], "the preset restores a changed Y by itself");
+        assert_eq!(app.state.session.project.controller_links, links);
+        assert_eq!(layout(&mut app.state, owner, SurfaceLayout::Move { output: output as u16, earlier: true }), None);
+        assert_eq!(read(&app.state, owner).unwrap().row(output), Some(row - 1));
+        assert_eq!(app.state.session.project.controller_links, links);
+
+        app.act(Action::ControlSurface(Act::Menu(owner, output)));
+        let remove = app.state.playlist.popup.as_ref().unwrap().items.iter()
+            .position(|item| item.label == "Remove control and disconnect 2 links").unwrap();
+        app.act(Action::PlPopup(remove));
+        assert!(app.state.session.project.controller_links.is_empty());
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Remove surface control"));
+        assert_eq!(app.state.session.project.controller_links, links);
+
+        let path = dir.join("Motion.lemon");
+        app.save_to(path.clone());
+        let mut reopened = App::new(None);
+        crate::project_io::open_headless(&mut reopened.state.session, &path).unwrap();
+        assert_eq!(read(&reopened.state, owner), read(&app.state, owner));
+        assert_eq!(reopened.state.session.project.controller_links, links);
+        assert_eq!(position(&reopened), [3325, 6650]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
 }
