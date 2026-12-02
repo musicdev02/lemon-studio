@@ -93,7 +93,7 @@ pub fn begin_in(s: &mut Session, input: Input, stream: Option<InputStream>, edit
     s.rec.audio = true;
     let split = !editor && crate::record::Opt::Loop.on(&s.settings);
     let punches = if editor { Default::default() } else { crate::capture::PunchRanges::of(&s.project) };
-    s.transport.begin_input_recording(split, rate, punches, timing);
+    s.transport.begin_input_recording(!editor, split, rate, punches, timing);
     if let Some(previous) = s.audio_rec.take() {
         s.audio_rec_finishing.push_back(previous);
     }

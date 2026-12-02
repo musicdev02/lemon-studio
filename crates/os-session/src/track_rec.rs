@@ -87,15 +87,15 @@ impl TrackRing {
     }
 
     fn push(&self, tick: u64, frames: &[f32], looping: bool, punches: &PunchRanges) {
-        let last = self.last_tick.load(Ordering::Relaxed);
+        let last_tick = self.last_tick.load(Ordering::Relaxed);
+        let last = (last_tick != u64::MAX).then_some(last_tick);
         let region = punches.at(tick);
         let frame = (self.ring.written() / 2) as u64;
-        let jumped = region.is_some() && (tick > last.saturating_add(1) || (looping && tick <= last));
-        if last == u64::MAX || punches.at(last) != region || jumped {
+        if punches.starts_take(last, tick, region, looping) {
             let start = TakeStart {
                 frame,
                 tick: Some(tick),
-                previous_end: last.checked_add(1),
+                previous_end: last.and_then(|tick| tick.checked_add(1)),
                 region,
             };
             if self.starts.push_with(1, |_| start) == 0 {

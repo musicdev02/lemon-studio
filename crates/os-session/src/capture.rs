@@ -391,8 +391,10 @@ impl PunchRanges {
         if next == 0 { Some(0) } else { self.0[next - 1].1 }
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+    /// The first tick, a change of punch state, or a discontinuity in a recorded section starts a new file.
+    pub fn starts_take(&self, previous: Option<u64>, tick: u64, region: Option<u32>, looping: bool) -> bool {
+        previous.is_none_or(|last| self.at(last) != region
+            || region.is_some() && (tick > last.saturating_add(1) || (looping && tick <= last)))
     }
 }
 
