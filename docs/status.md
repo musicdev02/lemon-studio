@@ -758,9 +758,10 @@ and Touch controller. Kept with the program's settings, not the project. Which w
 - Lemon MIDI Out (ADD ▸ MIDI Out, and a project's MIDI Out channels): a channel's notes go to the MIDI output devices
   whose Port (Settings ▸ MIDI) is the channel's port, on its MIDI channel, while Enable MIDI output is on; starting
   playback sends its pan, volume, pitch-bend range, bank and program, as its On reset settings say. Its window sets
-  the channel, port, patch (with the General MIDI names), bank and its two checks; the file's MIDI Out state is kept
-  byte for byte. Not yet: its knob pages and controllers, Map note color to MIDI channel, fine pitch as pitch bend,
-  and recording what it sends into an exported MIDI file
+  the channel, port, patch (with the General MIDI names), bank and its two checks. **Map note color to MIDI
+  channel** sends each Piano Roll color on its corresponding channel, including same-pitch notes that overlap.
+  The project keeps its MIDI Out state, including imported controller pages. Editing those pages, fine-pitch
+  bends, and MIDI file capture remain open.
 - The piano roll's Tools menu: Import MIDI file... into its channel (replacing or blending), Export as MIDI file...
 - Not yet: FL's FLEX mapping of the mod wheel and sustain pedal
 

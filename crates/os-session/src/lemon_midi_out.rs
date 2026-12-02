@@ -77,7 +77,7 @@ pub struct Settings {
     pub bank: [i32; 2],
     /// Send pan, volume and pitch.
     pub send_levels: bool,
-    /// Map note color to MIDI channel (kept; not played yet).
+    /// Map each Piano Roll note color to its corresponding MIDI channel.
     pub map_color: bool,
     /// The "On reset" items unticked (`RESET_*` bits).
     pub unticked: u32,
@@ -86,6 +86,13 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Settings {
         Settings { channel: 0, port: 0, patch: 1, bank: [-1, -1], send_levels: true, map_color: false, unticked: 0 }
+    }
+}
+
+impl Settings {
+    /// Resolve the channel for a score note, or the configured channel for an uncolored note.
+    pub fn note_channel(self, color: Option<u8>) -> u8 {
+        color.filter(|_| self.map_color).unwrap_or(self.channel) & 0x0f
     }
 }
 
@@ -316,12 +323,19 @@ pub struct MidiOutInstrument {
     pub live: Live,
     sink: Arc<ArrayQueue<Out>>,
     /// The keys sounding (note on sent, no note off yet), with the channel and port they went to.
-    held: Vec<(u8, u8, u8)>,
+    held: Vec<HeldNote>,
     /// The song is playing (the last `transport` said so) and where it was.
     playing: bool,
     last_frame: u64,
     /// `transport` was called since the last `process`.
     told: bool,
+}
+
+struct HeldNote {
+    channel: u8,
+    key: u8,
+    port: u8,
+    id: Option<u32>,
 }
 
 impl MidiOutInstrument {
@@ -347,9 +361,31 @@ impl MidiOutInstrument {
 
     /// Note off for every key still sounding.
     fn cut(&mut self) {
-        for (ch, key, port) in std::mem::take(&mut self.held) {
-            self.push(port, [0x80 | ch, key, 64], 3);
+        for note in &self.held {
+            self.push(note.port, [0x80 | note.channel, note.key, 64], 3);
         }
+        self.held.clear();
+    }
+
+    fn start_note(&mut self, key: u8, velocity: f32, color: Option<u8>, id: Option<u32>) {
+        if offline() {
+            return;
+        }
+        let port = self.live.settings.port;
+        let channel = self.live.settings.note_channel(color);
+        let key = key & 0x7f;
+        let velocity = (velocity * 128.0).round().clamp(1.0, 127.0) as u8;
+        // MIDI 1.0 shares one key on a port and channel. Retrigger that key without cutting it on other channels.
+        if let Some(i) = self.held.iter().position(|note| (note.port, note.channel, note.key) == (port, channel, key)) {
+            self.end_note(i, 64);
+        }
+        self.push(port, [0x90 | channel, key, velocity], 3);
+        self.held.push(HeldNote { channel, key, port, id });
+    }
+
+    fn end_note(&mut self, index: usize, velocity: u8) {
+        let note = self.held.remove(index);
+        self.push(note.port, [0x80 | note.channel, note.key, velocity.min(127)], 3);
     }
 }
 
@@ -361,17 +397,15 @@ impl Drop for MidiOutInstrument {
 
 impl Instrument for MidiOutInstrument {
     fn note_on(&mut self, _offset: u32, key: u8, velocity: f32) {
-        let ch = self.live.settings.channel & 0x0f;
-        let v = (velocity * 128.0).round().clamp(1.0, 127.0) as u8;
-        if let Some(i) = self.held.iter().position(|h| h.1 == key) {
-            let (c, k, p) = self.held.remove(i);
-            self.push(p, [0x80 | c, k, 64], 3);
-        }
-        if offline() {
-            return;
-        }
-        self.send([0x90 | ch, key & 0x7f, v], 3);
-        self.held.push((ch, key & 0x7f, self.live.settings.port));
+        self.start_note(key, velocity, None, None);
+    }
+
+    fn note_start(&mut self, _: u32, key: u8, velocity: f32, _: f32, levels: os_engine::NoteLevels) {
+        self.start_note(key, velocity, Some(levels.channel), None);
+    }
+
+    fn scheduled_note_start(&mut self, _: u32, key: u8, velocity: f32, _: f32, levels: os_engine::NoteLevels, id: u32) {
+        self.start_note(key, velocity, Some(levels.channel), Some(id));
     }
 
     fn note_off(&mut self, offset: u32, key: u8) {
@@ -379,9 +413,17 @@ impl Instrument for MidiOutInstrument {
     }
 
     fn note_release(&mut self, _offset: u32, key: u8, velocity: u8) {
-        if let Some(i) = self.held.iter().position(|h| h.1 == key & 0x7f) {
-            let (c, k, p) = self.held.remove(i);
-            self.push(p, [0x80 | c, k, velocity.min(127)], 3);
+        let key = key & 0x7f;
+        let at = self.held.iter().position(|note| note.key == key && note.id.is_none());
+        if let Some(i) = at.or_else(|| self.held.iter().position(|note| note.key == key)) {
+            self.end_note(i, velocity);
+        }
+    }
+
+    fn scheduled_note_off(&mut self, _: u32, key: u8, velocity: Option<u8>, id: u32) {
+        let key = key & 0x7f;
+        if let Some(i) = self.held.iter().position(|note| note.key == key && note.id == Some(id)) {
+            self.end_note(i, velocity.unwrap_or(64));
         }
     }
 
@@ -677,6 +719,76 @@ mod tests {
         i.note_on(0, 60, 0.5);
         set_offline(false);
         assert!(q.pop().is_none());
+    }
+
+    #[test]
+    fn scheduled_releases_keep_the_original_color_and_port() {
+        use os_engine::NoteLevels;
+        let q = Arc::new(ArrayQueue::new(64));
+        let mut l = live();
+        l.settings.map_color = true;
+        l.settings.port = 7;
+        let mut inst = MidiOutInstrument::new(l, q.clone());
+        let levels = |channel| NoteLevels { channel, ..NoteLevels::default() };
+        inst.scheduled_note_start(0, 60, 1.0, 0.0, levels(2), 11);
+        inst.scheduled_note_start(0, 60, 0.5, 0.0, levels(9), 12);
+        inst.live.settings.port = 6;
+        inst.live.settings.channel = 4;
+        inst.live.settings.map_color = false;
+        inst.scheduled_note_off(0, 60, Some(45), 12);
+        inst.reset();
+        inst.scheduled_note_start(0, 60, 1.0, 0.0, levels(2), 13);
+        inst.scheduled_note_start(0, 60, 0.5, 0.0, levels(9), 14);
+        inst.scheduled_note_off(0, 60, None, 13);
+        inst.scheduled_note_off(0, 60, Some(33), 14);
+        let got: Vec<_> = std::iter::from_fn(|| q.pop()).map(|o| (o.port, o.bytes)).collect();
+        assert_eq!(got, [
+            (7, [0x92, 60, 127]), (7, [0x99, 60, 64]),
+            (7, [0x89, 60, 45]), (7, [0x82, 60, 64]),
+            (6, [0x94, 60, 127]), (6, [0x84, 60, 64]), (6, [0x94, 60, 64]), (6, [0x84, 60, 33]),
+        ]);
+    }
+
+    #[test]
+    fn color_mapped_project_runs_same_key_notes_on_independent_midi_channels() {
+        use crate::{project_io, session::Session, settings_file::SettingsStore, transport::Transport};
+        use os_engine::{Engine, PlayMode, SampleLibrary};
+        use os_model::{Note, Project};
+
+        let dir = std::env::temp_dir().join(format!("lemon-midi-out-colors-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Color channels.lemon");
+        let mut p = crate::projects::test_project();
+        p.tempo = Some(120.0);
+        make_midi_out(&mut p.channels[0], &Settings { channel: 4, port: 7, map_color: true, ..Settings::default() });
+        let index = p.channels[0].index;
+        let note = |position, color| {
+            let mut note = Note { key: 69, length: 24, ..Note::step(index, position) };
+            note.set_colour(color);
+            note
+        };
+        p.patterns[0].notes = vec![note(0, 2), note(12, 9)];
+        let state = p.channels[0].plugin_state.clone();
+        let mut session = Session::new(p, Transport::new(None), SettingsStore::memory());
+        let (saved, message) = project_io::save(&mut session, &path);
+        assert!(saved.is_ok(), "{message}");
+        let mut opened = Session::new(Project::default(), Transport::new(None), SettingsStore::memory());
+        project_io::open_headless(&mut opened, &path).unwrap();
+        assert_eq!(opened.project.channels[0].plugin_state, state);
+        let q = Arc::new(ArrayQueue::new(64));
+        let inst = MidiOutInstrument::new(Live::of(&opened.project.channels[0]), q.clone());
+        let mut samples = SampleLibrary::new(None);
+        let mut engine = Engine::new(&opened.project, &mut samples, 48_000, PlayMode::Pattern(1));
+        engine.set_instrument(0, Arc::new(std::sync::Mutex::new(inst)));
+        let mut received = Vec::new();
+        for tick in 0..40 {
+            engine.process(&mut [0.0; 500]);
+            received.extend(std::iter::from_fn(|| q.pop()).filter_map(|out| {
+                matches!(out.bytes[0] & 0xf0, 0x80 | 0x90).then_some((tick, out.port, out.bytes[0], out.bytes[1]))
+            }));
+        }
+        assert_eq!(received, [(0, 7, 0x92, 69), (12, 7, 0x99, 69), (24, 7, 0x82, 69), (36, 7, 0x89, 69)]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The groups of the measured conversion (spec §4): 1, 2 and 4 kept, none, 15 and 19 given 3, 5, 6, 7, 8.
