@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -13,6 +14,8 @@
 // spec: ui/data-folder.md
 
 #![allow(deprecated)] // writes the project directly (`crate::locked`; control-plane step 14 removes this)
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use os_model::{DataFolder, Project};
@@ -117,8 +120,25 @@ pub fn backup_folder(s: &crate::session::Session, path: Option<&Path>) -> Option
     }
 }
 
+/// Compare two streams without loading entire audio files or ZIP entries into memory.
+pub(crate) fn same_contents(left: impl Read, right: impl Read) -> io::Result<bool> {
+    let (mut left, mut right) = (BufReader::new(left), BufReader::new(right));
+    loop {
+        let (a, b) = (left.fill_buf()?, right.fill_buf()?);
+        let n = a.len().min(b.len());
+        if n == 0 {
+            return Ok(a.is_empty() && b.is_empty());
+        }
+        if a[..n] != b[..n] {
+            return Ok(false);
+        }
+        left.consume(n);
+        right.consume(n);
+    }
+}
+
 /// Where sample `src` goes in folder `samples` (spec: ui/data-folder.md §4, Lemon Studio rule for name clashes): a file
-/// of its name and size there is used as it is (the sample itself, or a copy made before); a different file of that
+/// of its name and contents there is used as it is (the sample itself, or a copy made before); a different file of that
 /// name gives `name (2).ext`, `name (3).ext`, and so on. Returns the place and whether a copy must be made there.
 pub fn copy_target(src: &Path, samples: &Path) -> Option<(PathBuf, bool)> {
     let size = std::fs::metadata(src).ok().filter(|m| m.is_file())?.len();
@@ -126,10 +146,15 @@ pub fn copy_target(src: &Path, samples: &Path) -> Option<(PathBuf, bool)> {
     let ext = src.extension().map_or_else(String::new, |e| format!(".{}", e.to_string_lossy()));
     for n in 1u32.. {
         let to = if n == 1 { samples.join(src.file_name()?) } else { samples.join(format!("{stem} ({n}){ext}")) };
-        match std::fs::metadata(&to) {
-            Ok(m) if m.is_file() && m.len() == size => return Some((to, false)),
+        match std::fs::symlink_metadata(&to) {
+            Ok(m) if m.is_file() && m.len() == size => {
+                if src == to || File::open(src).and_then(|a| same_contents(a, File::open(&to)?)).unwrap_or(false) {
+                    return Some((to, false));
+                }
+            }
             Ok(_) => continue,
-            Err(_) => return Some((to, true)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Some((to, true)),
+            Err(_) => return None,
         }
     }
     None
@@ -198,6 +223,25 @@ mod tests {
     fn file(p: &Path, n: usize) {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, vec![7u8; n]).unwrap();
+    }
+
+    #[test]
+    fn copies_equal_length_samples_with_the_same_filename_separately() {
+        let d = scratch("same-length-collision");
+        let one = d.join("one/Kick.wav");
+        let two = d.join("two/Kick.wav");
+        file(&one, 32);
+        file(&two, 32);
+        std::fs::write(&two, [9; 32]).unwrap();
+        let project = d.join("data");
+        let first = copy_sample(&one, &project).unwrap();
+        let second = copy_sample(&two, &project).unwrap();
+        assert_eq!(second, project.join("Samples/Kick (2).wav"));
+        assert_eq!(std::fs::read(&first).unwrap(), [7; 32]);
+        assert_eq!(std::fs::read(&second).unwrap(), [9; 32]);
+        assert_eq!(copy_sample(&two, &project).unwrap(), second);
+        assert!(copy_sample(&d.join("missing/Kick.wav"), &project).is_err());
+        std::fs::remove_dir_all(d).unwrap();
     }
 
 }
