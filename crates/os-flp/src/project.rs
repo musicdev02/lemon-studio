@@ -6663,12 +6663,15 @@ mod tests {
         m.groups = vec!["Drums".into(), os_model::UNSORTED_GROUP.into()];
         m.current_group = Some(0);
         m.channels[0].rack.zipped = true;
+        m.channels[0].rack.group = Some(0);
         m.channels[1].rack = ChannelRack { group: None, locked: true, ..m.channels[1].rack };
         for pat in &mut m.patterns {
             if pat.number == 2 {
                 pat.length = Some(72);
                 pat.loops = vec![(0, 5), (1, Pattern::LOOP_FOLLOW)];
                 pat.loop_mode = Some(2);
+                let step = pat.notes.iter_mut().find(|n| n.channel == 0).unwrap();
+                (step.position, step.velocity, step.release, step.mod_x) = (54, 72, 85, 196);
             } else {
                 pat.length = Some(192);
             }
@@ -6677,6 +6680,9 @@ mod tests {
         let file = FlpFile::parse(&file.to_bytes().unwrap()).unwrap();
         let back = load(&file).unwrap();
         assert_eq!(back, m);
+        let mut native = file.clone();
+        crate::lemon::to_lemon(&mut native, &[]).unwrap();
+        assert_eq!(load(&FlpFile::parse(&native.to_bytes().unwrap()).unwrap()).unwrap(), m);
         let mut again = file.clone();
         apply(&back, &mut again).unwrap();
         assert_eq!(again.to_bytes().unwrap(), file.to_bytes().unwrap(), "an unchanged model writes nothing");

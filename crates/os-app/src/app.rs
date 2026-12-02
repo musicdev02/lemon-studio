@@ -4191,7 +4191,12 @@ impl App {
         self.follow_device();
         // Options ▸ Focus selected channel on playback and Auto switch display filter (spec: ui/channel-rack.md §17).
         let playing = self.state.session.transport.playing();
-        if crate::rack::focus_tick(&mut self.state, playing) | crate::rack::filter_tick(&mut self.state) {
+        let focus_scrolled = crate::rack::focus_tick(&mut self.state, playing);
+        let filter_changed = crate::rack::filter_tick(&mut self.state);
+        if filter_changed {
+            self.finish_rack_graph();
+        }
+        if focus_scrolled || filter_changed {
             self.invalidate();
         }
         self.record_tick();
@@ -8021,7 +8026,11 @@ impl App {
     }
 
     pub fn key(&mut self, key: &crate::keys::Key, ctrl: bool, alt: bool) {
+        use crate::keys::{Key, NamedKey};
         self.invalidate();
+        if matches!(key, Key::Named(NamedKey::Escape)) {
+            self.finish_rack_graph();
+        }
         // A dialog takes every key.
         if self.modal_open() {
             return self.dialog_key(key, ctrl, alt);
@@ -8035,7 +8044,6 @@ impl App {
         if self.palette_key(key, ctrl, alt) {
             return;
         }
-        use crate::keys::{Key, NamedKey};
         // Esc cancels a browser drag (spec: ui/browser.md §3).
         if matches!(key, Key::Named(NamedKey::Escape)) && self.browser_cancel() {
             return;
@@ -9356,6 +9364,9 @@ impl App {
 
     /// Make `i` the focused channel (piano roll, typing keyboard, plugin window follow it, spec: ui/channel-rack.md §8).
     pub fn focus_channel(&mut self, i: usize) {
+        if self.state.selected_channel != i {
+            self.finish_rack_graph();
+        }
         let s = &mut self.state;
         if s.selected_channel != i && s.shown(Win::PianoRoll) {
             s.selected_channel = i;
@@ -9482,15 +9493,25 @@ impl App {
         self.rack_graph_at(self.mouse);
     }
 
+    /// End an interrupted graph gesture with its last applied values as one history step.
+    pub(crate) fn finish_rack_graph(&mut self) {
+        if matches!(self.drag, Some(Drag::RackGraph(_))) {
+            self.drag = None;
+            crate::history::settle(&mut self.state.session);
+        }
+    }
+
     /// A graph stroke belongs to the channel, pattern and tab that were showing on its press.
     fn rack_graph_at(&mut self, (x, y): (f32, f32)) {
         let Some(Drag::RackGraph(stroke)) = self.drag.as_mut() else { return };
         if !stroke.applies_to(&self.state) {
-            self.state.session.history.end_run_of(crate::history::Run::Graph);
-            self.drag = None;
+            self.finish_rack_graph();
             return;
         }
-        let Some(bars) = views::rack::graph_bars(&self.state) else { return };
+        let Some(bars) = views::rack::graph_bars(&self.state) else {
+            self.finish_rack_graph();
+            return;
+        };
         let x = x.clamp(bars.x + 2.0, bars.right() - 2.0);
         let Some(step) = views::rack::step_at(&self.state, x) else { return };
         let value = ((bars.bottom() - y) / bars.h).clamp(0.0, 1.0);
@@ -13494,6 +13515,89 @@ mod tests {
         assert_eq!(app.state.session.history.done(), count + 2, "the next stroke has its own undo step");
         assert!(crate::history_ui::undo(&mut app.state).is_some());
         assert_eq!(levels(&app), after);
+    }
+
+    #[test]
+    fn interrupted_rack_ramp_keeps_one_undo_step_for_its_focused_row() {
+        use crate::keys::{Key, NamedKey};
+        use crate::rack::{Filter, Group, RCmd};
+
+        enum Interrupt { Escape, Filter, Row }
+        for interrupt in [Interrupt::Escape, Interrupt::Filter, Interrupt::Row] {
+            let mut app = App::new(None);
+            app.state.raise(Win::ChannelRack);
+            app.state.rack.graph_open = true;
+            app.state.selected_channel = 0;
+            app.state.rack.sel = [0, 1].into_iter().collect();
+            crate::rack::set_groups(&mut app.state.session, &[Group { name: "Percussion".into(), members: [1].into_iter().collect() }], None);
+            let ch = [0, 1].map(|row| app.state.session.project.channels[row].index);
+            let pattern = app.state.pattern();
+            let step = crate::rack::per_step(&app.state.session);
+            crate::edit::patterns::pat_mut(&mut app.state.session, pattern).notes = ch.into_iter().flat_map(|channel|
+                (0..4).map(move |column| Note { velocity: 80, ..Note::step(channel, column * step) })).collect();
+            // Each stroke covers steps 0 through 2. The fourth column only changes if the interrupted drag resumes.
+            let begin = |app: &mut App| {
+                let bars = views::rack::graph_bars(&app.state).unwrap();
+                let (x, y) = (bars.x + 4.0, bars.bottom() - bars.h * 0.75);
+                app.mouse = (x, bars.bottom() - bars.h * 0.25);
+                app.rack_graph_press(true);
+                app.rack_graph_at((x + 2.0 * views::rack::STEP_W, y));
+                (x + 3.0 * views::rack::STEP_W, bars.y)
+            };
+            let velocities = |p: &os_model::Project, row| p.pattern(pattern).unwrap().notes.iter()
+                .filter(|n| n.channel == ch[row]).map(|n| n.velocity).collect::<Vec<_>>();
+            let count = app.state.session.history.done();
+            let pointer = begin(&mut app);
+            assert_eq!(velocities(&app.state.session.project, 0), [32, 64, 96, 80]);
+            assert_eq!(velocities(&app.state.session.project, 1), [80; 4]);
+            assert_eq!(app.state.rack.sel.iter().copied().collect::<Vec<_>>(), [0, 1]);
+
+            match interrupt {
+                Interrupt::Escape => {
+                    app.key(&Key::Named(NamedKey::Escape), false, false);
+                    assert!(!app.state.shown(Win::ChannelRack));
+                    app.state.raise(Win::ChannelRack);
+                }
+                Interrupt::Filter => {
+                    crate::rack::run(&mut app, RCmd::SetFilter(Filter::Group(0)));
+                    assert!(views::rack::graph_bars(&app.state).is_none());
+                    crate::rack::run(&mut app, RCmd::SetFilter(Filter::All));
+                }
+                Interrupt::Row => {
+                    app.focus_channel(1);
+                    app.focus_channel(0);
+                }
+            }
+            app.rack_graph_at(pointer);
+            assert!(!matches!(app.drag, Some(Drag::RackGraph(_))));
+            assert_eq!(velocities(&app.state.session.project, 0), [32, 64, 96, 80]);
+            assert_eq!(app.state.session.history.done(), count + 1);
+
+            app.focus_channel(1);
+            let _ = begin(&mut app);
+            app.mouse_up();
+            assert_eq!(velocities(&app.state.session.project, 1), [32, 64, 96, 80]);
+            assert_eq!(app.state.session.history.done(), count + 2);
+            assert!(crate::history_ui::undo(&mut app.state).is_some());
+            assert_eq!(velocities(&app.state.session.project, 0), [32, 64, 96, 80]);
+            assert_eq!(velocities(&app.state.session.project, 1), [80; 4]);
+            assert!(crate::history_ui::undo(&mut app.state).is_some());
+            assert_eq!(velocities(&app.state.session.project, 0), [80; 4]);
+
+            if matches!(interrupt, Interrupt::Filter) {
+                assert!(crate::history_ui::redo(&mut app.state).is_some());
+                crate::rack::run(&mut app, RCmd::SetFilter(Filter::Group(0)));
+                let path = std::env::temp_dir().join(format!("lemon-rack-filter-graph-{}.lemon", std::process::id()));
+                app.save_copy(path.clone()).unwrap().unwrap();
+                let (_, reopened, _) = crate::project_io::read(&path).unwrap();
+                let _ = std::fs::remove_file(path);
+                assert_eq!(crate::rack::filter(&reopened), Filter::Group(0));
+                assert_eq!(&reopened.groups[0], "Percussion");
+                assert_eq!(reopened.channels[1].rack.group, Some(0));
+                assert_eq!(velocities(&reopened, 0), [32, 64, 96, 80]);
+                assert_eq!(velocities(&reopened, 1), [80; 4]);
+            }
+        }
     }
 
     fn hit_rect(app: &App, a: &Action) -> Rect {

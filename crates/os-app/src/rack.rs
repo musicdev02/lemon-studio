@@ -2078,6 +2078,11 @@ fn run_now(app: &mut App, c: RCmd) -> Option<String> {
     if let RCmd::AutoMapOutputs(r) = c {
         return auto_map_outputs(app, r);
     }
+    if matches!(c, RCmd::SetFilter(f) if f != filter(&app.state.session.project))
+        || matches!(c, RCmd::Graph(row) if row != app.state.selected_channel)
+    {
+        app.finish_rack_graph();
+    }
     let mouse = app.mouse;
     let sel: Vec<usize> = app.state.rack.sel.iter().copied().collect();
     match c {
