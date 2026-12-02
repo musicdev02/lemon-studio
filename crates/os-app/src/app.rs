@@ -6181,7 +6181,7 @@ impl App {
                 }
                 Drag::GhostNote { pattern, history, x0, y0, index, original, resize } => {
                     if self.state.pattern() == pattern && self.state.session.history.done == history
-                        && piano::notes(&self.state.session).get(index).is_some_and(|n| n.id == original.id)
+                        && piano::notes(&self.state.session).get(index).is_some_and(|n| n.id.0 == original.id.0)
                     {
                         self.drag_notes(x0, y0, &[(index, original)], resize);
                         self.state.session.dirty = true;
@@ -18256,7 +18256,7 @@ mod tests {
         let continuation = Note { position: 72, length: 24, ..first };
         piano::pattern_mut(&mut app.state.session).notes = vec![first, overlap, continuation, note(90, 12, 64), note(96, 18, 60)];
         app.mark_saved();
-        let rows = |app: &App| piano::notes(&app.state.session).iter().map(|n| (*n, n.id)).collect::<Vec<_>>();
+        let rows = |app: &App| piano::notes(&app.state.session).iter().map(|n| (*n, n.id.0)).collect::<Vec<_>>();
         let baseline = rows(&app);
         let history = app.state.session.history.done;
         let render = |app: &App| {
@@ -20500,7 +20500,7 @@ mod tests {
         assert!(app.state.piano.editable_ghosts);
         let hover = |app: &mut App, tick| app.mouse_move(g.x_of(tick), y);
         let selected = |app: &App| app.state.piano.selection(pattern, Some(ch)).into_iter()
-            .map(|i| piano::notes(&app.state.session)[i].id).collect::<Vec<_>>();
+            .map(|i| piano::notes(&app.state.session)[i].id.0).collect::<Vec<_>>();
         hover(&mut app, 151.0);
         assert_eq!(app.top_hit(g.x_of(151.0), y).unwrap().action, Action::PianoNote(2), "the active note covers both ghosts");
 
@@ -20516,7 +20516,7 @@ mod tests {
         moved[1].position += 48;
         moved.sort_by_key(|n| n.position);
         assert_eq!(piano::notes(&app.state.session), moved);
-        assert_eq!(selected(&app), [baseline[2].id]);
+        assert_eq!(selected(&app), [baseline[2].id.0]);
         assert_eq!((app.state.pattern(), app.state.selected_channel), (pattern, row));
         assert_eq!(app.state.session.history.done, history + 1);
 
