@@ -211,6 +211,9 @@ pub fn start_loading(ses: &mut Session) {
 /// conversion cannot handle is refused with the version it was saved by (the second part of the error).
 pub fn read(path: &Path) -> Result<(os_flp::FlpFile, os_model::Project, bool), (String, Option<String>)> {
     let mut f = std::fs::read(path).map_err(|e| e.to_string()).and_then(|b| os_flp::FlpFile::parse(&b).map_err(|e| e.to_string())).map_err(|e| (e, None))?;
+    if let Some(format) = f.header().and_then(os_flp::Header::format).filter(|&format| format != 0) {
+        return Err((format!("unsupported project format {format:#x} in FLhd header"), None));
+    }
     // The raw parser keeps Lemon Studio's extension chunks opaque. Reject a malformed extension
     // here so the session never opens with missing settings or discovers the error on save.
     if os_flp::lemon::is_lemon(&f) {
@@ -428,6 +431,13 @@ mod tests {
         assert!(error.contains("invalid Lemon Studio project data"), "{error}");
         assert_eq!(ses.path.as_deref(), Some(target.as_path()));
         assert!(ses.file.as_ref().unwrap().chunks.contains(&unknown));
+
+        let mut unsupported = bytes.clone();
+        unsupported[9] = 1;
+        std::fs::write(&corrupt, unsupported).unwrap();
+        let error = open_headless(&mut ses, &corrupt).unwrap_err();
+        assert!(error.contains("unsupported project format 0x100"), "{error}");
+        assert_eq!(ses.path.as_deref(), Some(target.as_path()));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
