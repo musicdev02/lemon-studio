@@ -50,6 +50,8 @@ use std::time::{Duration, Instant};
 
 use crate::device::{DeviceInfo, OutputDevice, Source};
 use os_engine::{Engine, PlayMode, SampleLibrary, SharedEffect, SharedInstrument};
+
+const MEMORY_PREVIEW: &str = "<audition buffer>";
 use os_model::Project;
 
 /// Transport state.
@@ -609,6 +611,7 @@ enum Cmd {
     PreviewSong(Box<Project>),
     /// Like `Preview`, faded out after the given time if still sounding (browser sample preview).
     PreviewFor(Box<Project>, Option<Duration>, Option<Duration>),
+    PreviewSample(Box<Project>, Arc<os_engine::sample::Sample>),
     /// End the sounding preview (the browser's waveform panel's stop button).
     StopPreview,
     /// The hosted instruments changed (in `Transport::instruments`): rebuild the engines.
@@ -1032,6 +1035,12 @@ impl Transport {
         let decode_limit = limit.filter(|_| self.settings.check(&crate::prefs::FAST_SAMPLE_PREVIEW))
             .map(|d| d.saturating_add(Duration::from_millis(250)));
         let _ = self.tx.send(Cmd::PreviewFor(Box::new(project), limit, decode_limit));
+    }
+
+    /// Start pre-rendered instrument audio on the independent preview stream.
+    pub fn preview_sample(&self, sample: os_engine::sample::Sample) {
+        let project = crate::projects::preview_project(&self.settings, MEMORY_PREVIEW);
+        let _ = self.tx.send(Cmd::PreviewSample(Box::new(project), Arc::new(sample)));
     }
 
     /// End the preview sounding on the preview stream, if any (spec: ui/browser.md §7b, the stop button).
@@ -2294,7 +2303,7 @@ impl Audio {
         match cmd {
             // The output is closed by Auto close: previews and live notes find no stream and open none.
             // So is a device that failed, until it opens again.
-            Cmd::Preview(_) | Cmd::PreviewFor(..) | Cmd::PreviewSong(_) | Cmd::NoteOn(..) | Cmd::Midi(..) | Cmd::TapClick(..) if self.closed || self.lost.is_some() => {}
+            Cmd::Preview(_) | Cmd::PreviewFor(..) | Cmd::PreviewSample(..) | Cmd::PreviewSong(_) | Cmd::NoteOn(..) | Cmd::Midi(..) | Cmd::TapClick(..) if self.closed || self.lost.is_some() => {}
             Cmd::LiveEdits(rev, edits) => {
                 if rev < self.applied_rev {
                     return;
@@ -2368,6 +2377,7 @@ impl Audio {
                 }
             }
             Cmd::PreviewFor(project, limit, decode_limit) => self.preview(&project, PlayMode::Pattern(1), limit, decode_limit),
+            Cmd::PreviewSample(project, sample) => self.preview_sample(&project, sample),
             Cmd::StopPreview => {
                 self.preview_until = None;
                 if let Some(s) = &self.pre {
@@ -2439,6 +2449,19 @@ impl Audio {
             drop(s.swap(Some(e), false, 0, false));
             self.preview_until = limit.map(|d| Instant::now() + d);
         }
+    }
+
+    fn preview_sample(&mut self, project: &Project, sample: Arc<os_engine::sample::Sample>) {
+        let stream = match self.preview_stream() {
+            Ok(stream) => stream,
+            Err(error) => return self.report(error),
+        };
+        let mut library = SampleLibrary::with_sample(MEMORY_PREVIEW, sample);
+        let mut engine = Engine::new(project, &mut library, stream.rate, PlayMode::Pattern(1));
+        engine.set_device(stream.pairs, None);
+        engine.set_looping(false);
+        drop(stream.swap(Some(engine), false, 0, false));
+        self.preview_until = None;
     }
 
     /// A clip's Preview (spec: ui/playlist.md §10). The previews' stream hosts no plugins, so a pattern's notes on hosted

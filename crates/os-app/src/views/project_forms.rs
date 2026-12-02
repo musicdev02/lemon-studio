@@ -35,7 +35,7 @@ pub fn paint(ui: &mut Ui, s: &State, m: &Modal, f: &Form) {
 #[cfg(feature = "stock-soundfont")]
 fn sample_map(ui: &mut Ui, s: &State, m: &Modal, draft: &crate::sample_map_ui::Draft) {
     use crate::sample_map_ui::{LABELS, ROWS, TITLE};
-    let r = place(s, m, 480.0, 325.0);
+    let r = place(s, m, 480.0, 352.0);
     frame(ui, r, TITLE);
     let list = Rect::new(r.x + 12.0, r.y + 34.0, r.w - 24.0, 104.0);
     panel(ui, list);
@@ -73,7 +73,7 @@ fn sample_map(ui: &mut Ui, s: &State, m: &Modal, draft: &crate::sample_map_ui::D
         let x = list.x + (i % 2) as f32 * 224.0;
         let y = y + 32.0 + (i / 2) as f32 * 25.0;
         label(ui, x, y + 3.0, caption, !draft.zones.is_empty());
-        let rect = Rect::new(x + 120.0, y, 61.0, 21.0);
+        let rect = Rect::new(x + 130.0, y, 77.0, 21.0);
         if draft.zones.is_empty() {
             field_off(ui, rect, "");
         } else {

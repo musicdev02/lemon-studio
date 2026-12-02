@@ -11,6 +11,7 @@ pub(super) struct Zone {
     pub high: u8,
     pub root: u8,
     pub rate: u32,
+    pub loop_frames: Option<[u32; 2]>,
     pub velocity: [u8; 2],
     pub left: Vec<f32>,
     pub right: Vec<f32>,
@@ -53,8 +54,9 @@ pub(super) fn encode(name: &str, zones: &[Zone]) -> Vec<u8> {
         for (side, samples) in [&zone.left, &zone.right].into_iter().enumerate() {
             let index = (n * 2 + side) as u16;
             let end = offset + samples.len() as u32;
+            let [loop_start, loop_end] = zone.loop_frames.map_or([offset, end], |[a, b]| [offset + a, offset + b]);
             headers.extend(label(&format!("K{} V{} {}", zone.root, zone.velocity[0], if side == 0 { "L" } else { "R" })));
-            for value in [offset, end, offset, end, zone.rate] {
+            for value in [offset, end, loop_start, loop_end, zone.rate] {
                 headers.extend(value.to_le_bytes());
             }
             headers.extend([zone.root, 0]);
@@ -74,6 +76,15 @@ pub(super) fn encode(name: &str, zones: &[Zone]) -> Vec<u8> {
                 word(&mut generators, g::VEL_RANGE as u16, u16::from_le_bytes(zone.velocity));
             }
             word(&mut generators, g::PAN as u16, if side == 0 { -500i16 as u16 } else { 500 });
+            if let Some([start, _]) = zone.loop_frames {
+                // The remainder of the sample plays past the loop end after note-off. SF2's release time
+                // is a 96 dB fall, so leave enough time for the tail to be heard at the lowest key.
+                let pitch = 2.0f64.powf((f64::from(zone.low) - f64::from(zone.root)) / 12.0);
+                let seconds = (samples.len() as f64 - f64::from(start)) / (f64::from(zone.rate) * pitch);
+                let release = (1200.0 * (seconds * 8.0).log2()).round().clamp(-12000.0, 8000.0) as i16;
+                word(&mut generators, g::VOLENV_RELEASE as u16, release as u16);
+                word(&mut generators, g::SAMPLE_MODES as u16, 3);
+            }
             word(&mut generators, g::SAMPLE_ID as u16, index);
         }
     }

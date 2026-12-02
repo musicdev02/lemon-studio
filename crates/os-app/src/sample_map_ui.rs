@@ -12,9 +12,12 @@ use os_session::instrument_capture::{self as capture, Mapping};
 use crate::{app::App, dialog::{Body, Field, Then}, project_forms::Form};
 
 pub const TITLE: &str = "Create instrument from samples";
-pub const LABELS: [&str; 7] = ["Lowest key", "Highest key", "Root key", "Lowest velocity", "Highest velocity", "Preview key", "Preview velocity"];
+pub const LABELS: [&str; 9] = [
+    "Lowest key", "Highest key", "Root key", "Lowest velocity", "Highest velocity", "Preview key", "Preview velocity",
+    "Loop start frame", "Loop end (exclusive)",
+];
 pub const ROWS: usize = 5;
-const PREVIEW_TIME: Duration = Duration::from_secs(4);
+const PREVIEW_TIME: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Draft {
@@ -45,6 +48,15 @@ impl Draft {
         let mut zone = self.zones.get(self.selected).ok_or("Add an audio sample to map")?.clone();
         (zone.low, zone.high, zone.root) = (self.value(0)?, self.value(1)?, self.value(2)?);
         zone.velocity = [self.value(3)?, self.value(4)?];
+        let start = self.fields[7].text.trim();
+        let end = self.fields[8].text.trim();
+        zone.loop_frames = match (start, end) {
+            ("", "") => None,
+            _ => {
+                let error = "Enter both loop frames as whole numbers, or clear both to disable looping";
+                Some([start.parse::<u32>().map_err(|_| error)?, end.parse::<u32>().map_err(|_| error)?])
+            }
+        };
         zone.validate()?;
         Ok(zone)
     }
@@ -68,6 +80,9 @@ impl Draft {
             let values = [zone.low, zone.high, zone.root, low, high, key, velocity];
             for (field, value) in self.fields.iter_mut().zip(values) {
                 field.set(&value.to_string());
+            }
+            for (i, field) in self.fields[7..].iter_mut().enumerate() {
+                field.set(&zone.loop_frames.map_or_else(String::new, |frames| frames[i].to_string()));
             }
         }
         self.focus = None;
@@ -182,11 +197,11 @@ pub fn audition(app: &mut App) {
         return;
     }
     let params = (|| -> Result<_, String> { Ok((draft.mappings()?, draft.value(5)?, draft.value(6)?)) })();
-    let result = params.and_then(|(zones, key, velocity)| capture::preview(&app.state.session, &zones, key, velocity));
+    let result = params.and_then(|(zones, key, velocity)| capture::preview(&zones, key, velocity));
     match result {
-        Ok(project) => {
+        Ok(sample) => {
             app.state.browser_play = None;
-            app.state.session.transport.preview_for(project, Some(PREVIEW_TIME));
+            app.state.session.transport.preview_sample(sample);
             if let Some(draft) = top(app) {
                 draft.auditioning = Some(Instant::now() + PREVIEW_TIME);
                 draft.status = None;
@@ -250,9 +265,12 @@ mod tests {
         assert_eq!(draft.zones[0].low, 55);
         draft.fields[0].set("60");
         draft.fields[3].set("64");
+        draft.fields[7].set("32");
+        draft.fields[8].set("96");
         let enter = Key::Named(NamedKey::Enter);
         app.dialog_key(&enter, false, false);
-        assert_eq!(top(&mut app).unwrap().mappings().unwrap()[1].velocity, [64, 127]);
+        let mapping = top(&mut app).unwrap().mappings().unwrap().remove(1);
+        assert_eq!((mapping.velocity, mapping.loop_frames), ([64, 127], Some([32, 96])));
         assert_eq!(app.state.session.history.done, history);
         let target = dir.join("Mapped.sf2");
         crate::dialog::fake::answer(Some(target.clone()));

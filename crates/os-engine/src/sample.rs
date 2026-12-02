@@ -712,6 +712,11 @@ impl SampleLibrary {
         SampleLibrary { factory_dir, ..Default::default() }
     }
 
+    /// Supply a pre-rendered sound to a temporary preview engine without a file or shared-cache entry.
+    pub fn with_sample(path: &str, sample: Arc<Sample>) -> Self {
+        Self { cache: HashMap::from([(path.to_owned(), Some(sample))]), ..Self::default() }
+    }
+
     /// The FL Studio install folder on this machine, if one is found: the folder named by the environment
     /// variable `OPENSTUDIO_FACTORY`, else the default install location (on macOS the newest
     /// `/Applications/FL Studio ....app`, whose install folder is `Contents/Resources/FL`), else (off Windows)
