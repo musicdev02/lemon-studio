@@ -362,6 +362,8 @@ pub enum Command {
         #[serde(default)]
         threaded: Option<bool>,
     },
+    /// The input port a wrapped effect processes on its main bus. Zero takes the effect track's own audio.
+    SetSlotMainInput { track: u32, slot: u8, port: u32 },
 
     // ----- Patterns
     /// A copy of pattern number `from` (an empty one when the project holds none with that number) as pattern number
@@ -1553,6 +1555,7 @@ impl Command {
             Command::AddEffect { .. } => "Add effect",
             Command::RemoveEffect { .. } => "Remove effect",
             Command::SetSlot { .. } => "Effect slot",
+            Command::SetSlotMainInput { .. } => "Main input",
             Command::AddPattern { .. } => "Add pattern",
             Command::CopyPattern { .. } => "Make unique",
             Command::ShiftPatterns { by, .. } => if *by > 0 { "Insert pattern" } else { "Delete pattern" },
@@ -1707,7 +1710,8 @@ impl Command {
             Command::SetTrack { track, name: None, color: None, volume: None, pan: None, stereo: None, enabled: Some(_), polarity: None, swap: None, effects_enabled: None, separator: None, dock: None, threaded: None, latency_in: None, latency_out: None, audio_in: None, audio_out: None, rec_source: None, monitor: None, armed: None } => {
                 Taken::Track(Box::new(p.mixer[track_place_muted(p, *track)?].clone()))
             }
-            Command::SetTrack { track, .. } | Command::ResetTrack { track } | Command::SetEq { track, .. } | Command::SetSlot { track, .. } => {
+            Command::SetTrack { track, .. } | Command::ResetTrack { track } | Command::SetEq { track, .. } | Command::SetSlot { track, .. }
+            | Command::SetSlotMainInput { track, .. } => {
                 Taken::Track(Box::new(p.mixer[track_place(p, *track)?].clone()))
             }
             Command::AddEffect { track, .. } | Command::RemoveEffect { track, .. } | Command::LoadTrackState { track, .. } => {
@@ -2745,6 +2749,13 @@ impl Command {
                     if !crate::project_plugins::set_slot_sidechain(s.project.get_mut(), &s.plugins, t, slot, port as usize) {
                         return Err("This effect has no sidechain input".into());
                     }
+                }
+                none
+            }
+            Command::SetSlotMainInput { track, slot, port } => {
+                let t = track_number(&s.project, track)?;
+                if !crate::project_plugins::set_slot_main_input(s.project.get_mut(), &s.plugins, t, slot, port as usize) {
+                    return Err("This effect does not use the wrapper's main input".into());
                 }
                 none
             }

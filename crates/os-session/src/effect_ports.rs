@@ -159,11 +159,11 @@ mod tests {
     use os_engine::{Engine, PlayMode, SampleLibrary};
     use os_model::{Id, Note, SlotPlugin};
 
-    #[test]
-    fn vocodex_routes_two_external_wavs_without_replacing_the_dry_track() {
-        const RATE: u32 = 44100;
-        const TONES: [f64; 3] = [250.0, 1000.0, 3200.0];
-        let dir = std::env::temp_dir().join(format!("lemon-dual-vocoder-{}", std::process::id()));
+    const RATE: u32 = 44100;
+    const TONES: [f64; 3] = [250.0, 1000.0, 3200.0];
+
+    fn input_wavs(name: &str) -> (std::path::PathBuf, Project) {
+        let dir = std::env::temp_dir().join(format!("lemon-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut project = crate::projects::test_project();
         project.channels.truncate(3);
@@ -182,15 +182,38 @@ mod tests {
             track.routes = vec![1];
             track.send_levels = vec![(1, 0.0)];
         }
+        (dir, project)
+    }
+
+    fn vocoder_state(modulator: i32, carrier: i32) -> Vec<u8> {
+        let mut raw = dsp::default_state();
+        let at = dsp::settings_at(&raw).unwrap();
+        for (id, value) in [(dsp::MOD_INPUT, modulator), (dsp::CAR_INPUT, carrier), (dsp::WET, 0), (dsp::MOD, 12800),
+            (dsp::CAR, 6400), (dsp::MOD_HP, 0), (dsp::CAR_LP, 65536)]
+        {
+            raw[at + 4 * id..at + 4 * id + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        raw
+    }
+
+    fn amplitudes(mut engine: Engine) -> [f64; 3] {
+        let out = engine.render_all(512);
+        let range = out[17640..35280].iter().step_by(2);
+        TONES.map(|hz| {
+            let (real, imag) = range.clone().enumerate().fold((0.0, 0.0), |(real, imag), (i, &value)| {
+                let (sin, cos) = (std::f64::consts::TAU * hz * i as f64 / f64::from(RATE)).sin_cos();
+                (real + f64::from(value) * cos, imag + f64::from(value) * sin)
+            });
+            real.hypot(imag) * 2.0 / range.len() as f64
+        })
+    }
+
+    #[test]
+    fn vocodex_routes_two_external_wavs_without_replacing_the_dry_track() {
+        let (dir, project) = input_wavs("dual-vocoder");
 
         let render = |modulator: i32, carrier: i32, mix, hosted| {
-            let mut raw = dsp::default_state();
-            let at = dsp::settings_at(&raw).unwrap();
-            for (id, value) in [(dsp::MOD_INPUT, modulator), (dsp::CAR_INPUT, carrier), (dsp::WET, 0), (dsp::MOD, 12800),
-                (dsp::CAR, 6400), (dsp::MOD_HP, 0), (dsp::CAR_LP, 65536)]
-            {
-                raw[at + 4 * id..at + 4 * id + 4].copy_from_slice(&value.to_le_bytes());
-            }
+            let raw = vocoder_state(modulator, carrier);
             let mut project = project.clone();
             project.mixer[1].slots[0] = Some(SlotPlugin { id: Id::NONE, name: VOCODEX_FILE_NAME.into(), state: raw.clone() });
             project.mixer[1].slot_mix[0] = mix;
@@ -205,15 +228,7 @@ mod tests {
                 assert_eq!(plugins.recreation_file_state(crate::plugins::fx_key(1, 0), VOCODEX_FILE_NAME), Some(raw));
                 attach_effects(&mut engine, &project, plugins.effects());
             }
-            let out = engine.render_all(512);
-            let range = out[17640..35280].iter().step_by(2);
-            TONES.map(|hz| {
-                let (real, imag) = range.clone().enumerate().fold((0.0, 0.0), |(real, imag), (i, &value)| {
-                    let (sin, cos) = (std::f64::consts::TAU * hz * i as f64 / f64::from(RATE)).sin_cos();
-                    (real + f64::from(value) * cos, imag + f64::from(value) * sin)
-                });
-                real.hypot(imag) * 2.0 / range.len() as f64
-            })
+            amplitudes(engine)
         };
 
         for hosted in [false, true] {
@@ -223,6 +238,56 @@ mod tests {
             assert!(own < 1e-4 && voice > 0.02 && carrier > 2.0 * voice, "swapped, hosted {hosted}, own {own}, voice {voice}, carrier {carrier}");
             assert!(render(1, 2, 0.5, hosted)[0] > 0.07, "the original track remains in the mix control's dry path");
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn wrapped_vocoder_main_and_sidechain_choices_survive_save_and_reopen() {
+        use crate::control::{Command, host::host_commands, run_in, settle_in};
+        use crate::plugins::{LEMON_VOCODER, Plugins, fx_key};
+        use crate::{project_io, project_plugins, session::Session, settings_file::SettingsStore, transport::Transport};
+
+        let new_session = |project| {
+            let mut s = Session::new(project, Transport::new(None), SettingsStore::memory());
+            s.plugins = Plugins::builtins();
+            s.plugins.set_rate(RATE);
+            s
+        };
+        let (dir, project) = input_wavs("wrapped-vocoder");
+        let mut s = new_session(project);
+        settle_in(&mut s);
+        let track = s.project.mixer[1].id.0;
+        run_in(&mut s, vec![Command::AddEffect { track, slot: Some(0), plugin: LEMON_VOCODER.into() }]).unwrap();
+        host_commands(&mut s);
+        let key = fx_key(1, 0);
+        let blob = crate::plugins::recreation_state_from_fl(LEMON_VOCODER, &vocoder_state(0, 1)).unwrap();
+        assert!(s.plugins.set_state(key, &blob));
+
+        let main = |port| Command::SetSlotMainInput { track, slot: 0, port };
+        let sidechain = |port| Command::SetSlot { track, slot: 0, enabled: None, mix: None, name: None, color: None,
+            sidechain: Some(port), auto_bypass: None, threaded: None };
+        let (_, undo) = run_in(&mut s, vec![sidechain(2), main(1)]).unwrap();
+        assert_eq!(slot_ports(&s.project, 1, 0), (1, 2));
+        run_in(&mut s, undo).unwrap();
+        assert_eq!(slot_ports(&s.project, 1, 0), (0, 0));
+        run_in(&mut s, vec![main(1), sidechain(0)]).unwrap();
+        assert_eq!(slot_ports(&s.project, 1, 0), (1, 0));
+        run_in(&mut s, vec![sidechain(2), main(0)]).unwrap();
+        assert_eq!(slot_ports(&s.project, 1, 0), (0, 2));
+        run_in(&mut s, vec![main(1)]).unwrap();
+
+        let path = dir.join("vocoding.lemon");
+        let (saved, message) = project_io::save(&mut s, &path);
+        assert!(saved.is_ok(), "{message}");
+        let mut reopened = new_session(Project::default());
+        project_io::open_headless(&mut reopened, &path).unwrap();
+        project_plugins::sync_wrapped(&mut reopened);
+        assert_eq!(slot_ports(&reopened.project, 1, 0), (1, 2));
+        assert_eq!(reopened.plugins.descriptor(key).unwrap().name, LEMON_VOCODER);
+        let mut engine = Engine::new(&reopened.project, &mut SampleLibrary::new(None), RATE, PlayMode::Pattern(1));
+        attach_effects(&mut engine, &reopened.project, reopened.plugins.effects());
+        let [own, voice, carrier] = amplitudes(engine);
+        assert!(own < 1e-4 && carrier > 0.02 && voice > 2.0 * carrier, "own {own}, voice {voice}, carrier {carrier}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

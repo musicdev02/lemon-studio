@@ -187,6 +187,8 @@ pub enum MCmd {
     /// Sidechain input ▸ (Lemon Studio's own): the input of the current track a hosted plugin's sidechain bus hears,
     /// counted from 1, 0 for none (spec: audio/sidechain.md "Hosted plugins' input buses").
     SlotSidechain(u8, usize),
+    /// Main input ▸ for a wrapped effect. Zero keeps the effect track's input.
+    SlotMainInput(u8, usize),
     /// A track's audio input and output as stored (-1: none), its record source and its monitor mode (spec:
     /// audio/track-io.md §1.6).
     Input(u16, i32),
@@ -1339,7 +1341,7 @@ pub fn slot_menu(app: &App, slot: u8, x: f32, y: f32) -> Popup {
     // CPU: the plugin's switches, as in its window menu (spec: ui/plugin-window.md "CPU", audio/auto-bypass.md).
     let key = crate::plugins::fx_key(s.selected_mixer, slot);
     let cpu = crate::edit::playlist::plugin_cpu(&s.session, key).unwrap_or_default();
-    let items = vec![
+    let mut items = vec![
         PItem::sub("Replace", replace),
         PItem::new("Delete...", mx(MCmd::SlotDelete(slot))),
         PItem::sep(),
@@ -1360,6 +1362,12 @@ pub fn slot_menu(app: &App, slot: u8, x: f32, y: f32) -> Popup {
         PItem::new("Link all parameters...", Cmd::Remote(crate::remote::RCmd::LinkAll(crate::plugins::fx_key(s.selected_mixer, slot)))),
         PItem::new("Show all parameters", Cmd::Param(crate::params::PCmd::Browse(crate::plugins::fx_key(s.selected_mixer, slot)))),
         PItem::sub("Sidechain input", sidechain_items(s, slot)),
+    ];
+    if crate::project_plugins::slot_has_main_input(&s.session.project, &s.session.plugins, s.selected_mixer, slot) {
+        let main = slot_input_items(s, slot, 0, "Own track", |port| MCmd::SlotMainInput(slot, port));
+        items.push(PItem::sub("Main input", main));
+    }
+    items.extend([
         PItem::head("CPU"),
         PItem::new("Allow threaded processing", Cmd::PluginCpu(key, false)).mark(Mark::Check(cpu.threaded)),
         PItem::new("Auto-bypass when silent", Cmd::PluginCpu(key, true)).mark(Mark::Check(cpu.smart_disable)),
@@ -1377,8 +1385,7 @@ pub fn slot_menu(app: &App, slot: u8, x: f32, y: f32) -> Popup {
         PItem::sep(),
         scaling_menu(app, slot),
         PItem::new("Help", mx(MCmd::SlotHelp(slot))),
-    ];
-    let mut items = items;
+    ]);
     if let Some((target, name, value)) = app.automation_target(&crate::app::Action::Mix(MHit::SlotLed(slot))) {
         items.push(PItem::new("Slot switch automation...", Cmd::OpenAutomationMenu(target, name, value)));
     }
@@ -1393,13 +1400,17 @@ pub fn slot_menu(app: &App, slot: u8, x: f32, y: f32) -> Popup {
 
 /// Sidechain input ▸: "None" and the current track's inputs by name, the slot's choice marked.
 fn sidechain_items(s: &State, slot: u8) -> Vec<PItem> {
+    slot_input_items(s, slot, 1, "None", |port| MCmd::SlotSidechain(slot, port))
+}
+
+fn slot_input_items(s: &State, slot: u8, bus: usize, default: &str, command: impl Fn(usize) -> MCmd) -> Vec<PItem> {
     let t = s.selected_mixer;
     let now = track(&s.session, t).and_then(|m| m.slots.get(usize::from(slot))?.as_ref()).filter(|p| p.name == os_flp::wrapper::WRAPPER).map_or(0, |p| {
-        os_flp::wrapper::input_ports(&p.state).get(1).map_or(0, |&p| p.max(0) as usize)
+        os_flp::wrapper::input_ports(&p.state).get(bus).map_or(0, |&p| p.max(0) as usize)
     });
-    let mut items = vec![PItem::new("None", Cmd::Mixer(MCmd::SlotSidechain(slot, 0))).mark(Mark::Radio(now == 0))];
+    let mut items = vec![PItem::new(default, Cmd::Mixer(command(0))).mark(Mark::Radio(now == 0))];
     for (i, n) in inputs(&s.session, t).into_iter().enumerate() {
-        items.push(PItem::new(format!("{}. {}", i + 1, name(&s.session, n)), Cmd::Mixer(MCmd::SlotSidechain(slot, i + 1))).mark(Mark::Radio(now == i + 1)));
+        items.push(PItem::new(format!("{}. {}", i + 1, name(&s.session, n)), Cmd::Mixer(command(i + 1))).mark(Mark::Radio(now == i + 1)));
     }
     items
 }
@@ -1854,6 +1865,11 @@ fn run_now(app: &mut App, c: MCmd) -> Option<String> {
             let t = s.selected_mixer;
             let c = id_of(s, t).map(|track| Command::SetSlot { track, slot, enabled: None, mix: None, name: None, color: None, sidechain: Some(port as u32), auto_bypass: None, threaded: None });
             c.and_then(|c| apply(s, "Sidechain input", vec![c]))
+        }
+        MCmd::SlotMainInput(slot, port) => {
+            track_ids(s);
+            let c = id_of(s, s.selected_mixer).map(|track| Command::SetSlotMainInput { track, slot, port: port as u32 });
+            c.and_then(|c| apply(s, "Main input", vec![c]))
         }
     };
     app.invalidate();
@@ -2767,8 +2783,22 @@ mod tests {
         assert_eq!(wrapper::decode(&state(&a)), Some(plugin));
         assert_eq!(labels(&a)[2].1, true);
         assert_eq!(crate::effect_ports::slot_ports(&a.state.session.project, 1, 0), (0, 2));
+
+        let main_menu = |a: &App| slot_menu(a, 0, 0.0, 0.0).items.into_iter().find(|item| item.label == "Main input").unwrap().children;
+        let choices = main_menu(&a);
+        assert_eq!(choices[0].label, "Own track");
+        assert_eq!(choices[0].mark, Mark::Radio(true));
+        let Cmd::Mixer(command) = choices[1].cmd.clone() else { panic!("expected a mixer action") };
+        assert_eq!(run(&mut a, command), None);
+        assert_eq!(wrapper::input_ports(&state(&a)), [1, 2]);
+        assert_eq!(main_menu(&a)[1].mark, Mark::Radio(true));
+        assert_eq!(run(&mut a, MCmd::SlotSidechain(0, 0)), None);
+        assert_eq!(wrapper::input_ports(&state(&a)), [1, 0]);
+        assert_eq!(labels(&a)[0].1, true);
+
         track_mut(&mut a.state.session, 1).unwrap().slots[1] = Some(os_model::SlotPlugin { id: os_model::Id::NONE, name: "Fruity Limiter".into(), state: vec![] });
         assert!(run(&mut a, MCmd::SlotSidechain(1, 1)).is_some());
+        assert!(slot_menu(&a, 1, 0.0, 0.0).items.iter().all(|item| item.label != "Main input"));
     }
 
     // spec: ui/mixer-track-commands.md §1

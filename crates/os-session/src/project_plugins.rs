@@ -212,11 +212,30 @@ pub fn wrapped_slot(s: &SlotPlugin) -> Option<PluginRef> {
     (s.name == WRAPPER).then(|| wrapper::decode(&s.state)).flatten()
 }
 
+/// Whether the slot edits its inputs through the wrapper, including a newly added hosted effect.
+pub fn slot_has_main_input(project: &Project, plugins: &Plugins, track: u16, slot: u8) -> bool {
+    let Some(s) = project.mixer.iter().find(|m| m.index == track).and_then(|m| m.slots.get(usize::from(slot))?.as_ref()) else { return false };
+    if s.name == WRAPPER {
+        return wrapper::Records::parse(&s.state).is_some();
+    }
+    let key = crate::plugins::fx_key(track, slot);
+    plugins.descriptor(key).is_some_and(|d| is_wrapped(&d) && !plays_fl_slot(project, key, &d))
+}
+
+/// Sets the main input used for effect processing. Port zero takes the effect track's own audio.
+pub fn set_slot_main_input(proj: &mut Project, plugins: &Plugins, track: u16, slot: u8, port: usize) -> bool {
+    slot_has_main_input(proj, plugins, track, slot) && set_slot_port(proj, plugins, track, slot, 0, port)
+}
+
 /// Sets the sidechain port (the first auxiliary input bus) of the hosted plugin in mixer slot `slot` of track `track`:
 /// the number of the track's input it listens to, 0 for none. A slot that does not hold a wrapped plugin yet becomes
 /// one, as a save makes it. `false` when the slot holds no wrapped plugin (spec: audio/sidechain.md "Hosted plugins'
 /// input buses").
 pub fn set_slot_sidechain(proj: &mut Project, plugins: &Plugins, track: u16, slot: u8, port: usize) -> bool {
+    set_slot_port(proj, plugins, track, slot, 1, port)
+}
+
+fn set_slot_port(proj: &mut Project, plugins: &Plugins, track: u16, slot: u8, bus: usize, port: usize) -> bool {
     let key = crate::plugins::fx_key(track, slot);
     let Some(s) = proj.mixer.iter_mut().find(|m| m.index == track).and_then(|m| m.slots.get_mut(usize::from(slot))?.as_mut()) else {
         return false;
@@ -226,7 +245,7 @@ pub fn set_slot_sidechain(proj: &mut Project, plugins: &Plugins, track: u16, slo
         s.state = wrapper::encode(None, &plugin_ref(&d, plugins.state(key).unwrap_or_default()));
         s.name = WRAPPER.into();
     }
-    let Some(state) = wrapper::set_input_port(&s.state, 1, i32::try_from(port).unwrap_or(0)) else { return false };
+    let Some(state) = wrapper::set_input_port(&s.state, bus, i32::try_from(port).unwrap_or(0)) else { return false };
     s.state = state;
     true
 }
