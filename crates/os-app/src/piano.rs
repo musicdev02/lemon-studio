@@ -835,6 +835,19 @@ pub fn select_range(s: &mut State, a: u32, b: u32) {
     s.piano.range = if b > a { Some((a, b)) } else { None };
 }
 
+/// Select notes by the preview keyboard's inclusive pitch band, within any existing ruler range.
+pub(crate) fn select_pitches(s: &mut State, a: u16, b: u16, base: &[usize]) {
+    let Some(ch) = channel(s) else { return };
+    let pitches = a.min(b)..=a.max(b);
+    let mut sel: Vec<_> = notes(&s.session).iter().enumerate().filter_map(|(i, n)| {
+        (n.channel == ch && pitches.contains(&n.key) && s.piano.range.is_none_or(|(from, to)| (from..to).contains(&n.position))).then_some(i)
+    }).collect();
+    sel.extend_from_slice(base);
+    sel.sort_unstable();
+    sel.dedup();
+    s.piano.select_filtered(s.pattern(), ch, sel);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SpaceEdit {
     Insert { slice: bool },
