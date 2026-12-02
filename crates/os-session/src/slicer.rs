@@ -367,6 +367,7 @@ mod tests {
         std::fs::write(&wave, wav).unwrap();
         let (mut state, _) = lemon_slicer::file_state(wave.to_str().unwrap(), State::default()).unwrap();
         assert_eq!(state.slices.iter().map(|slice| slice.start).collect::<Vec<_>>(), [0, 32, 33]);
+        state.slices[2].flags |= 1;
         state.set_i32(H_DECAY, 0);
         state.set_switch(T_DECLICK, false);
         state.set_switch(T_AUTO_FIT, false);
@@ -386,7 +387,9 @@ mod tests {
         let (_, project, _) = project_io::read(&native).unwrap();
         let mut reopened = session(project);
         sync_slicer(&mut reopened);
-        assert_eq!(reopened.plugins.slicer_file_state(row), Some(data));
+        let reopened_state = reopened.plugins.slicer_file_state(row).unwrap();
+        assert_eq!(reopened_state, data);
+        let reopened_state = State::parse(&reopened_state).unwrap();
 
         let notes = {
             let mut player = reopened.plugins.hosted[&row].plugin.lock().unwrap();
@@ -399,12 +402,20 @@ mod tests {
                 }).collect::<Vec<_>>()
             })
         };
+        let source = os_engine::sample::load_shared(&wave).unwrap();
+        let exported = dir.join("Reversed slice.wav");
+        lemon_slicer::dsp::write_slice_wav(&mut std::fs::File::create(&exported).unwrap(), &source, &reopened_state, 2).unwrap();
+        let exported = os_engine::sample::load_shared(&exported).unwrap();
+        assert_eq!((exported.frames(), exported.rate), (31, 48000));
+        let nonzero: Vec<_> = exported.left.iter().copied().zip(exported.right.iter().copied()).enumerate()
+            .filter_map(|(frame, (l, r))| (l != 0.0 || r != 0.0).then_some((frame, l, r))).collect();
         drop(reopened);
         drop(original);
         crate::plugins::sweep_retired();
         std::fs::remove_dir_all(dir).unwrap();
-        eprintln!("Hosted marker-defined stereo frames: {notes:?}");
-        assert_eq!(notes, [vec![(31, 0.25, -0.5)], vec![(0, -0.375, 0.625)], vec![(0, 0.75, 0.875)]]);
+        eprintln!("Hosted marker-defined stereo frames: {notes:?}, exported reversed slice: {nonzero:?}");
+        assert_eq!(notes, [vec![(31, 0.25, -0.5)], vec![(0, -0.375, 0.625)], vec![(30, 0.75, 0.875)]]);
+        assert_eq!(nonzero, notes[2]);
     }
 
     /// `OS_SLICER_FLP=<a.flp>;<b.flp> cargo test -p os-session corpus_slicer -- --ignored`: every Fruity Slicer channel of

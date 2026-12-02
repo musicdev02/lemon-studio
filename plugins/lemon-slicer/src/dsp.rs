@@ -29,6 +29,31 @@ pub struct Span {
     pub reversed: bool,
 }
 
+impl Span {
+    fn for_slice(state: &State, frames: usize, index: usize) -> Option<Self> {
+        let slice = state.slices.get(index)?;
+        let start = (slice.start as usize).min(frames);
+        let next = state.slices.get(index + 1).map_or(frames, |s| (s.start as usize).min(frames)).max(start);
+        Some(Self { start, next, reversed: slice.reversed() })
+    }
+}
+
+/// Write the selected source interval in its playback direction at the source's sample rate.
+pub fn write_slice_wav(out: &mut impl std::io::Write, sample: &Sample, state: &State, index: usize) -> std::io::Result<()> {
+    let span = Span::for_slice(state, sample.frames(), index)
+        .filter(|span| span.next > span.start)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "The selected slice has no audio"))?;
+    let frames = span.next - span.start;
+    os_engine::wav::write_f32_stereo_header(out, sample.rate, frames as u64)?;
+    let read = SliceRead { sample, start: span.start, end: span.next, reversed: span.reversed };
+    for frame in 0..frames {
+        for sample in read.at(frame as f64) {
+            out.write_all(&sample.to_le_bytes())?;
+        }
+    }
+    Ok(())
+}
+
 /// What the voices play: the sample, its slices and which slice each key plays.
 #[derive(Clone, Debug)]
 pub struct Kit {
@@ -42,14 +67,7 @@ pub struct Kit {
 impl Kit {
     pub fn new(sample: Arc<Sample>, st: &State) -> Self {
         let frames = sample.frames();
-        let n = st.slices.len();
-        let spans = (0..n)
-            .map(|i| {
-                let start = (st.slices[i].start as usize).min(frames);
-                let next = st.slices.get(i + 1).map_or(frames, |s| (s.start as usize).min(frames)).max(start);
-                Span { start, next, reversed: st.slices[i].reversed() }
-            })
-            .collect();
+        let spans = (0..st.slices.len()).filter_map(|i| Span::for_slice(st, frames, i)).collect();
         let mut keys = [None; 128];
         for (k, slot) in keys.iter_mut().enumerate() {
             *slot = st.slice_for(k as i32).and_then(|i| u16::try_from(i).ok());

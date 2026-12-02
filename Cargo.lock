@@ -2155,6 +2155,7 @@ dependencies = [
  "os-ui",
  "rfd",
  "serde_json",
+ "tempfile",
  "tiny-skia",
  "windows-sys 0.61.2",
 ]

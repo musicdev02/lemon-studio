@@ -13,6 +13,8 @@
 
 use std::hash::BuildHasher;
 use std::any::Any;
+use std::io::{self, BufWriter, Write};
+use std::path::Path;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::Arc;
 
@@ -139,6 +141,7 @@ pub enum Cmd {
     Method(i32),
     Dump(dump::Mode),
     AutoDump,
+    SaveSlice,
     /// The chosen slice's root key (−1 = its own).
     Root(i32),
 }
@@ -150,6 +153,7 @@ pub enum MenuReq {
     Method,
     Dump,
     Key,
+    SliceAudio,
     About,
 }
 
@@ -171,6 +175,7 @@ pub enum Act {
     /// Ask the host for an automation clip of parameter `index` (host link).
     Automate(usize),
     OpenDialog,
+    SaveSlice(usize),
     /// Send these notes to the host for the channel's current pattern (host link `Notes`).
     Notes(Vec<NoteOut>),
 }
@@ -344,14 +349,18 @@ impl Logic {
             (Target::Slicing, Btn::Left | Btn::Right) if has => acts.push(Act::Menu(MenuReq::Slicing, view::SLICE.x, view::SLICE.bottom())),
             (Target::Method, Btn::Left | Btn::Right) => acts.push(Act::Menu(MenuReq::Method, view::METHOD.x, view::METHOD.bottom())),
             (Target::Dump, Btn::Left | Btn::Right) => acts.push(Act::Menu(MenuReq::Dump, view::DUMP.x, view::DUMP.bottom())),
-            (Target::Well, Btn::Left) if has => {
+            (Target::Well, Btn::Left | Btn::Right) if has => {
                 let st = self.state();
                 let i = slice_at(&st, view::frame_at(x, self.frames()));
                 if i < st.slices.len() {
                     self.view.chosen = i;
-                    self.view.pressed = Some(Target::Well);
-                    let key = u8::try_from(st.key_of(i)).ok().filter(|&k| k < 128);
-                    self.play(key);
+                    if btn == Btn::Right {
+                        acts.push(Act::Menu(MenuReq::SliceAudio, x, y));
+                    } else {
+                        self.view.pressed = Some(Target::Well);
+                        let key = u8::try_from(st.key_of(i)).ok().filter(|&k| k < 128);
+                        self.play(key);
+                    }
                 }
             }
             (Target::Key, Btn::Left | Btn::Right) if !self.state().slices.is_empty() => acts.push(Act::Menu(MenuReq::Key, view::KEY_BOX.x, view::KEY_BOX.bottom())),
@@ -522,6 +531,9 @@ impl Logic {
                     m.submenu(&format!("Octave {oct}"), sub, Cmd::None);
                 }
             }
+            MenuReq::SliceAudio => {
+                m.add(MenuItem::item("Save slice as WAV…"), Cmd::SaveSlice);
+            }
             MenuReq::About => {
                 m.head("Lemon Slicer", Cmd::None);
                 m.add(MenuItem::item(&format!("Version {}", env!("CARGO_PKG_VERSION"))).enabled(false), Cmd::None);
@@ -555,6 +567,7 @@ impl Logic {
                 st.set_switch(T_AUTO_DUMP, !st.switch(T_AUTO_DUMP));
                 self.commit(&st);
             }
+            Cmd::SaveSlice => return vec![Act::SaveSlice(self.chosen(&self.state()))],
             Cmd::Root(k) => {
                 let mut st = self.state();
                 let i = self.chosen(&st);
@@ -660,6 +673,28 @@ impl Logic {
         self.auto_dump()
     }
 
+    fn save_slice(&mut self, index: usize, path: &Path) {
+        let result = (|| {
+            let source = self.shared.sample().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "The loop file is unavailable"))?;
+            let path = if path.extension().is_none() { path.with_extension("wav") } else { path.to_path_buf() };
+            let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+            let mut staged = tempfile::Builder::new().prefix(".lemon-slice-").tempfile_in(parent)?;
+            {
+                let mut writer = BufWriter::new(staged.as_file_mut());
+                crate::dsp::write_slice_wav(&mut writer, &source, &self.state(), index)?;
+                writer.flush()?;
+            }
+            staged.as_file().sync_all()?;
+            staged.persist_noclobber(path).map_err(|e| e.error)?;
+            Ok::<_, io::Error>(())
+        })();
+        self.hint = match result {
+            Ok(()) => format!("Saved slice {}", index + 1),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => "A file with that name already exists".into(),
+            Err(error) => format!("Could not save slice ({error})"),
+        };
+    }
+
     /// The waveform's columns for the well (made again when the sample changes).
     fn peaks(&mut self) -> &[(f32, f32)] {
         let v = self.shared.kit_version.load(Ordering::Acquire);
@@ -710,6 +745,7 @@ pub fn peaks(left: &[f32], right: &[f32], cols: usize) -> Vec<(f32, f32)> {
 
 #[cfg(windows)]
 mod win32 {
+    use std::path::PathBuf;
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicIsize, Ordering};
     use std::sync::Arc;
@@ -721,7 +757,7 @@ mod win32 {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::UI::Controls::Dialogs::{GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OPENFILENAMEW};
+    use windows_sys::Win32::UI::Controls::Dialogs::{GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OPENFILENAMEW};
     use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -994,10 +1030,16 @@ mod win32 {
                         os_hostlink::to_host(self.hwnd as isize, os_hostlink::Cmd::Automate, i as isize);
                     }
                     Act::OpenDialog => {
-                        if let Some(path) = file_dialog(self.hwnd)
-                            && let Some(act) = self.logic.load(&path)
+                        if let Some(path) = file_dialog(self.hwnd, None)
+                            && let Some(act) = self.logic.load(&path.to_string_lossy())
                         {
                             self.run(vec![act]);
+                        }
+                        repaint = true;
+                    }
+                    Act::SaveSlice(index) => {
+                        if let Some(path) = file_dialog(self.hwnd, Some(format!("Slice {}.wav", index + 1))) {
+                            self.logic.save_slice(index, &path);
                         }
                         repaint = true;
                     }
@@ -1051,14 +1093,20 @@ mod win32 {
         }
     }
 
-    /// The open sample dialog; `None` when cancelled or in tests that allow no modal loops.
-    fn file_dialog(owner: HWND) -> Option<String> {
+    /// The native file dialog. Returns None when cancelled.
+    fn file_dialog(owner: HWND, save_name: Option<String>) -> Option<PathBuf> {
         if os_plugkit::no_modal() {
             return None;
         }
         let mut file = vec![0u16; 1024];
-        let filter: Vec<u16> = "Audio files\0*.wav;*.flac;*.ogg;*.wv;*.aif;*.aiff;*.mp3;*.m4a\0All files\0*.*\0\0".encode_utf16().collect();
-        let title = pw::wide("Loop to slice");
+        let save = save_name.is_some();
+        if let Some(name) = save_name {
+            let name = pw::wide(&name);
+            file[..name.len()].copy_from_slice(&name);
+        }
+        let filter: Vec<u16> = if save { "WAV files\0*.wav\0\0" } else { "Audio files\0*.wav;*.flac;*.ogg;*.wv;*.aif;*.aiff;*.mp3;*.m4a\0All files\0*.*\0\0" }.encode_utf16().collect();
+        let title = pw::wide(if save { "Save slice as WAV" } else { "Loop to slice" });
+        let wav = pw::wide("wav");
         unsafe {
             let mut ofn: OPENFILENAMEW = std::mem::zeroed();
             ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
@@ -1067,18 +1115,27 @@ mod win32 {
             ofn.lpstrFile = file.as_mut_ptr();
             ofn.nMaxFile = file.len() as u32;
             ofn.lpstrTitle = title.as_ptr();
-            ofn.Flags = OFN_NOCHANGEDIR | OFN_FILEMUSTEXIST;
-            if GetOpenFileNameW(&mut ofn) == 0 {
+            ofn.Flags = OFN_NOCHANGEDIR;
+            let confirmed = if save {
+                ofn.lpstrDefExt = wav.as_ptr();
+                GetSaveFileNameW(&mut ofn)
+            } else {
+                ofn.Flags |= OFN_FILEMUSTEXIST;
+                GetOpenFileNameW(&mut ofn)
+            };
+            if confirmed == 0 {
                 return None;
             }
         }
         let end = file.iter().position(|&c| c == 0).unwrap_or(file.len());
-        Some(String::from_utf16_lossy(&file[..end]))
+        use std::os::windows::ffi::OsStringExt;
+        Some(PathBuf::from(std::ffi::OsString::from_wide(&file[..end])))
     }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod gui {
+    use std::path::PathBuf;
     use std::sync::atomic::Ordering;
     use std::sync::Arc;
 
@@ -1243,10 +1300,16 @@ mod gui {
                         self.link.to_host(Cmd::Automate, i as isize);
                     }
                     Act::OpenDialog => {
-                        if let Some(path) = file_dialog(&self.win)
-                            && let Some(act) = self.logic.load(&path)
+                        if let Some(path) = file_dialog(&self.win, None)
+                            && let Some(act) = self.logic.load(&path.to_string_lossy())
                         {
                             self.act(vec![act]);
+                        }
+                        self.dirty = true;
+                    }
+                    Act::SaveSlice(index) => {
+                        if let Some(path) = file_dialog(&self.win, Some(format!("Slice {}.wav", index + 1))) {
+                            self.logic.save_slice(index, &path);
                         }
                         self.dirty = true;
                     }
@@ -1269,18 +1332,19 @@ mod gui {
         }
     }
 
-    /// The open sample dialog: the desktop's own (through its portal on Linux; on macOS AppKit's).
-    fn file_dialog(win: &Window) -> Option<String> {
+    /// The desktop's own file dialog (through its portal on Linux; on macOS AppKit's).
+    fn file_dialog(win: &Window, save_name: Option<String>) -> Option<PathBuf> {
         if os_plugkit::no_modal() {
             return None;
         }
-        let path = win.dialog(move || {
-            rfd::FileDialog::new()
-                .set_title("Loop to slice")
-                .add_filter("Audio files", &["wav", "flac", "ogg", "wv", "aif", "aiff", "mp3", "m4a"])
-                .pick_file()
-        });
-        path.flatten().map(|p| p.to_string_lossy().into_owned())
+        win.dialog(move || {
+            let dialog = rfd::FileDialog::new();
+            if let Some(name) = save_name {
+                dialog.set_title("Save slice as WAV").set_file_name(name).add_filter("WAV files", &["wav"]).save_file()
+            } else {
+                dialog.set_title("Loop to slice").add_filter("Audio files", &["wav", "flac", "ogg", "wv", "aif", "aiff", "mp3", "m4a"]).pick_file()
+            }
+        }).flatten()
     }
 }
 
@@ -1348,6 +1412,45 @@ mod tests {
         assert!(l.params.values().to_end);
         assert_eq!(l.hint, "Play to end\ton");
         assert_eq!(l.pick(&MenuReq::Param("toend".into()), Cmd::Automate("toend".into()), 0.0, 0.0), vec![Act::Automate(4)]);
+    }
+
+    #[test]
+    fn the_waveform_menu_exports_only_the_selected_slice_as_a_new_file() {
+        let (mut l, source) = loaded("export-slice");
+        assert!(l.take_edit()); // The source load was an editor change.
+        let dir = tempfile::tempdir().unwrap();
+        let original = std::fs::read(&source).unwrap();
+        let state = l.state().to_bytes();
+        let x = view::WAVE.x + view::WAVE.w * 0.3;
+        let y = view::WAVE.cy();
+        let acts = l.down(x, y, Btn::Right, Mods::default(), false);
+        assert!(acts.contains(&Act::Menu(MenuReq::SliceAudio, x, y)));
+        let acts = l.pick(&MenuReq::SliceAudio, Cmd::SaveSlice, x, y);
+        assert_eq!(acts, [Act::SaveSlice(1)]);
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+
+        l.save_slice(1, &source);
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+        let path = dir.path().join("Selected");
+        l.save_slice(1, &path);
+        assert_eq!(l.hint, "Saved slice 2");
+        let path = path.with_extension("wav");
+        let exported = os_engine::sample::load_shared(&path).unwrap();
+        let sample = l.shared.sample().unwrap();
+        assert_eq!(exported.rate, 44100);
+        assert_eq!(exported.left, sample.left[22050..44100]);
+        assert_eq!(exported.right, sample.right[22050..44100]);
+
+        let complete = std::fs::read(&path).unwrap();
+        l.save_slice(0, &path);
+        assert_eq!(l.hint, "A file with that name already exists");
+        assert_eq!(std::fs::read(&path).unwrap(), complete);
+        l.save_slice(99, &dir.path().join("Empty.wav"));
+        assert!(l.hint.contains("has no audio"));
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+        assert_eq!(l.state().to_bytes(), state);
+        assert!(!l.take_edit());
+        std::fs::remove_file(source).unwrap();
     }
 
     #[test]
