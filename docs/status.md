@@ -89,6 +89,8 @@ limits. Disabled controls show their availability in the hint panel. [Project ro
 - Consolidate renders the full source clips that intersect the selection, including hosted instruments and inserts.
   It mutes the originals after reading back the WAV. The new clip passes through the live master processing.
   Export all arranger tracks writes individual WAVs with matching start and end positions through the hosted mix graph.
+  Zero-send keys and dedicated sidechain or controller sources remain available to the rendered tracks. Isolation is
+  limited when several sources share one mixer insert or drive its routes with automation.
 - Playlist with pattern, audio and automation clips
 - The playlist's bars, ruler and Bar snap follow the project's time signature; a time signature marker starts bars of
   its own length from where it sits
@@ -408,8 +410,9 @@ and Touch controller. Kept with the program's settings, not the project. Which w
   hands on, in the original's arithmetic; the clip's channel window sets them, each change an undo step, and
   projects keep every LFO field
 - The event editor (Edit automation on a control's menu: channel volume and pan, the rack's swing knob, mixer box
-  and LED, a mixer track's fader, pan and equaliser, the tempo, plugin parameters, stereo separation, slot mix, sends and the main knobs) shows the control's events in the selected pattern as its level over time, in the setting's own unit: left
-  drag draws freehand on the global snap, right drag a straight line, Paint (drawing off the snap), Erase,
+  and LED, mixer track levels, sends and effects, tempo, and the main knobs) shows the control's events in the
+  selected pattern in its own unit. A left drag draws freehand on the global snap and a right drag draws a straight
+  line. It also has Paint (drawing off the snap), Erase,
   Interpolate (a drag lays the events under it on a straight line, right drag a smooth one), Select and Zoom (Z:
   a click zooms in about it, a drag on the stretch dragged over, a right click out) tools, the wheel scrolls and Ctrl+wheel zooms; its Edit menu has Cut, Copy, Paste, Select all, Select previous / next
   (Ctrl+Left / Right: the selection moves by its length), Delete, Duplicate (Ctrl+B), Insert space (Ctrl+Ins), Delete
@@ -477,7 +480,8 @@ and Touch controller. Kept with the program's settings, not the project. Which w
 - Lemon Sampler, Lemon Trio (a three-oscillator synth) and Lemon Parametric EQ, also available as VST3
   and CLAP bundles for other hosts
 - Citrus, a six-operator synthesizer (a recreation of Sytrus) with its editor: it plays every Sytrus channel of a
-  project and Sytrus patches, keeping their state byte for byte; also a VST3 and CLAP plugin
+  project and Sytrus patches, preserving their state. It also runs as VST3 and CLAP. The harmonics editor can
+  analyze a single-cycle audio file and export the operator waveform as WAV.
 - Smith, an additive synthesizer (a recreation of Ogun) with a Pith editor: it plays every Ogun channel of a project
   and Ogun patches, keeping their state byte for byte; also a VST3 and CLAP plugin. Its timbre seeds make their own
   random patterns rather than Ogun's, so a patch built on a few surviving harmonics can sound different
@@ -522,41 +526,42 @@ and Touch controller. Kept with the program's settings, not the project. Which w
 - Peak Controller: a project's Fruity Peak Controller slots open as Lemon Peak Controller (VST3 and CLAP, Pith editor)
   and save back unchanged; their controller links (kept byte for byte, formulas included) drive mixer volumes, pans,
   sends and plugin parameters one tick late, as in the original, within the fader's resolution of FL Studio 2026's
-  exports (93 cases). Links can be made and edited in the app. Smoothing is approximated. Imported links from rack controllers such as
-  Envelope Controller and Control Surface are preserved for future support.
+  exports (93 cases). Links can be made and edited in the app. Smoothing is approximated. Imported links from rack
+  controllers such as Envelope Controller and Control Surface are preserved for future support.
 - Drum sampler: a project's FPC channels open as Lemon Drum Sampler (VST3 and CLAP, Pith editor with the 4×4 pad
   grid, banks A and B, the chosen pad's and layer's key, cut groups, volume, pan and tune) with their pads and
   samples, and save back unchanged. It is in the generator list too. Pads play their layers by velocity through
   Lemon Sampler's voices with the original's level, pan and tune laws, cut groups, mute, solo and layers taking
-  turns, measured from FL Studio 2026's renders; a sample is loaded with LOAD or dropped on a pad. Pad volume and pan envelopes apply per voice, and pad output offsets route to mixer buses.
+  turns, measured from FL Studio 2026's renders. Load a sample with LOAD or drop it on a pad. Volume and pan
+  envelopes apply per voice, and pad output offsets route to mixer buses.
 - SoundFont player: a project's Fruity Soundfont Player channels (FL 12's and FL 2026's) open as Lemon SoundFont
   Player (VST3 and CLAP, Pith editor laid out after the original: font, patch, bank and preset, reverb and chorus,
   the envelope sliders, LFO, cutoff and modulation) and save back unchanged. It plays SoundFont 2 files in two modes,
   measured from renders: Classic, the 32-bit player's sound (linear interpolation, its level laws and filter), and
   Modern, the 64-bit player's (its sinc interpolation, level laws, filter, default vibrato and built-in reverb and
-  chorus). A project's mode follows the player that saved it. Effects can feed mixer sends, with separate resampling quality
-  choices for playback and rendering.
+  chorus). A project's mode follows the player that saved it. Effects can feed mixer sends, with separate resampling
+  quality choices for playback and rendering.
 - Formula Controller: a project's Fruity Formula Controller slots open as Lemon Formula Controller (VST3 and CLAP,
   Pith editor with a formula field and its compile status) and save back with their knobs, formula and comments; the
   formula is worked out once per tick and its controller links drive their targets, matching FL Studio 2026's
   exports within the fader's resolution (158 cases: every function, the original's precedence and rounding rules). A
   formula that doesn't compile leaves its targets alone, as in the original. Rand and SeededRand use our own
-  generators, Time counts from the program's start, Date is the UTC day and the mouse reads 0; the comments are kept
-  but not shown
+  generators. Time counts from the program's start, Date is the UTC day and the mouse reads 0. The Comments panel
+  displays imported text and preserves its formatting data until the first changed edit. Edited comments save as plain text.
 - The Stereo Shaper's difference output plays in the mixer (added to the track it names, from the first tick, without
   delay compensation); Lemon Stereo Shaper as a plugin keeps the setting but has no output for it
 - Lemon Parametric EQ plays FL's Parametric EQ 2 in every quality mode, in a project's mixer slots and as a plugin:
   plain, HQ Legacy, HQ+, HQ Enhanced and linear phase (LIN) with its sizes and crossfade speeds. The plugin tells the
-  host LIN's and HQ Enhanced's delay, and Lemon Studio compensates it in a project's mixer slots. Band audition, phase rotation, parameter
-  smoothing and spectrum precision controls are available.
+  host LIN's and HQ Enhanced's delay, and Lemon Studio compensates it in a project's mixer slots. Band audition,
+  phase rotation, parameter smoothing and spectrum precision controls are available.
 - The sampler plays a project's sample settings (start and length, the sample file's loop, the sample
   effects, the channel filter, declicking) and each note's own pan and filter offsets
 - A file of 30 s or more loaded into a sampler channel turns its Keep on disk on (General settings ▸
   Advanced ▸ Auto keep long audio on disk)
 - Lemon Trio's custom shape plays a sample as one period of the oscillator: choosing it opens a file dialog, and
   its sample page shows the wave and loads another. The sample is the channel's (saved with the project, and the
-  channel is named after it while Auto name channels is on). The page accepts file drops when the host provides them. Trio's pan
-  LFO modulates the stereo position.
+  channel is named after it while Auto name channels is on). The page accepts file drops when the host provides them.
+  Trio's pan LFO modulates the stereo position.
 - Keep on disk streams the sample from its file while it plays: only the first moments after each start point and a
   small buffer per voice stay in memory. It applies to uncompressed WAV and AIFF files played as they are; compressed
   files, the sample tools and effects, reverse and the Stretch / Stretch Pro methods keep the sample in memory, and
@@ -759,7 +764,8 @@ and Touch controller. Kept with the program's settings, not the project. Which w
   the driver's own settings
 - On Linux: the sound server (PulseAudio, or PipeWire through pipewire-pulse), ALSA directly, or JACK (Settings > Audio
   ▸ Mode ▸ JACK: a JACK client at the server's rate and buffer length, its ports connected to the system's; with no
-  JACK server running it plays as in shared mode; one stereo pair). Mixer and Quick Record audio were verified against a local JACK server with its dummy backend.
+  JACK server running it plays as in shared mode with one stereo pair). Mixer and Quick Record audio were verified
+  against a local JACK server with its dummy backend.
 - Core Audio on macOS
 - Output device, sample rate and buffer length in Settings > Audio
 - Auto close (Settings > Audio): the output closes while another program is in front, and a playing song pauses
