@@ -1464,6 +1464,11 @@ struct PianoAudition {
     source: Option<ScrubSource>,
 }
 
+enum MousePreview {
+    Key(u8),
+    Score(Note),
+}
+
 pub struct App {
     pub state: State,
     pub(crate) piano_script: Option<crate::piano_script::Pending>,
@@ -1517,15 +1522,12 @@ pub struct App {
     perf_typed: Vec<(KeyCode, u8)>,
     pub typing_octave: i32,
 
-    /// The piano-roll key held with the mouse, sounding as a live note until released: (rack row, key, velocity).
-    mouse_note: Option<(usize, u16, u8)>,
+    /// The piano-roll mouse audition, held until the key changes or the button is released.
+    mouse_note: Option<PianoAudition>,
     /// Notes held by the Playback tool or a chord stamp until the pointer leaves or is released.
     scrub_notes: Vec<PianoAudition>,
     /// When the mixer's cables were last stepped (`None` while they are still).
     cables_at: Option<std::time::Instant>,
-    /// Velocity of the next key the mouse sounds (a keyboard click sets it from the click's x; back to the default
-    /// after use).
-    key_velocity: u8,
     pub remote: crate::remote::Remote,
     /// Step edit's chord being collected from the typing keyboard and MIDI notes (`crate::step_edit`).
     pub step_chord: crate::step_edit::Chord,
@@ -1816,7 +1818,6 @@ impl App {
             mouse_note: None,
             scrub_notes: Vec::new(),
             cables_at: None,
-            key_velocity: TYPING_VELOCITY,
             remote: Default::default(),
             step_chord: crate::step_edit::Chord::default(),
             title_click: None,
@@ -6316,7 +6317,7 @@ impl App {
                         self.draw_note_length(index, n.position);
                     } else {
                         self.finish_piano_pattern_gesture(pattern, history);
-                        self.hold_key(None, false);
+                        self.hold_key(None, None);
                     }
                 }
                 Drag::NoteStretch { pattern, history, x0, span, orig } => {
@@ -6341,7 +6342,7 @@ impl App {
                         if self.state.session.history.done == history {
                             piano::finish_edit_in(&mut self.state, pattern);
                         }
-                        self.hold_key(None, false);
+                        self.hold_key(None, None);
                         self.damage_piano();
                     }
                 }
@@ -6418,8 +6419,7 @@ impl App {
                         let k = g.key_at(y).clamp(0, crate::piano::TOP_KEY);
                         if k != key {
                             self.drag = Some(Drag::PianoKeys { key: k });
-                            self.key_velocity = self.key_click_velocity(x);
-                            self.hold_key(Some(k), true);
+                            self.hold_key(Some(k), Some(MousePreview::Key(self.key_click_velocity(x))));
                         }
                     }
                 }
@@ -7619,7 +7619,7 @@ impl App {
                 (Some(_), Some(r)) => self.damage_rect(r.outset(3.0)),
                 (Some(_), None) => self.invalidate(),
             }
-            self.hold_key(None, false);
+            self.hold_key(None, None);
             if self.state.piano.overlay.take().is_some() {
                 self.damage_piano();
             }
@@ -7628,7 +7628,7 @@ impl App {
         if pressed.is_some() {
             self.invalidate();
         }
-        self.hold_key(None, false);
+        self.hold_key(None, None);
         if matches!(self.drag, Some(Drag::Velocity { .. })) {
             self.state.session.dirty = true;
         }
@@ -7837,10 +7837,8 @@ impl App {
         }
         dirty.extend(rects(&self.state));
         self.damage_notes(&dirty);
-        if let (Some(_), Some((_, o))) = (held, orig.first()) {
-            self.key_velocity = o.velocity;
-            let play = self.audition_note(o);
-            self.hold_key_on(held, play, channel);
+        if let (Some(key), Some((_, note))) = (held, orig.first()) {
+            self.hold_note(Note { key: key as u16, ..*note });
         }
     }
 
@@ -7861,26 +7859,43 @@ impl App {
         (1.0 + 126.0 * ((x - left) / w).clamp(0.0, 1.0)).round() as u8
     }
 
-    /// Light the pressed key and, when enabled, sound it until another key is held or the mouse is released.
-    fn hold_key(&mut self, key: Option<i32>, play: bool) {
-        self.hold_key_on(key, play, piano::channel(&self.state));
+    fn hold_note(&mut self, note: Note) {
+        self.hold_key(Some(i32::from(note.key)), self.audition_note(&note).then_some(MousePreview::Score(note)));
     }
 
-    fn hold_key_on(&mut self, key: Option<i32>, play: bool, channel: Option<u16>) {
+    fn release_piano_mouse_note(&mut self) {
+        if let Some(held) = self.mouse_note.take() {
+            self.state.session.transport.note_off_midi(held.row, held.note.key, held.note.colour());
+        }
+    }
+
+    /// Light the pressed key and, when enabled, sound it until another key is held or the mouse is released.
+    fn hold_key(&mut self, key: Option<i32>, preview: Option<MousePreview>) {
         if self.state.piano.held == key {
             return;
         }
         self.state.piano.held = key;
-        if let Some((row, k, _)) = self.mouse_note.take() {
-            self.state.session.live(crate::session::Live::NoteOff { row, key: k });
-        }
-        let row = channel.and_then(|ch| self.state.session.project.channels.iter().position(|c| c.index == ch));
-        if let (Some(k), true, Some(row)) = (key, play, row) {
-            let k = k.clamp(0, crate::piano::TOP_KEY) as u16;
-            self.sync_live();
-            let velocity = std::mem::replace(&mut self.key_velocity, TYPING_VELOCITY);
-            self.state.session.live(crate::session::Live::NoteOn { row, key: k, velocity, midi: 0 });
-            self.mouse_note = Some((row, k, velocity));
+        self.release_piano_mouse_note();
+        if let (Some(key), Some(preview)) = (key, preview) {
+            let channel = match preview {
+                MousePreview::Key(_) => piano::channel(&self.state),
+                MousePreview::Score(note) => Some(note.channel),
+            };
+            if let Some(row) = channel.and_then(|ch| self.state.session.project.channels.iter().position(|c| c.index == ch)) {
+                self.sync_live();
+                let note = match preview {
+                    MousePreview::Key(velocity) => {
+                        let key = key.clamp(0, piano::TOP_KEY) as u16;
+                        self.state.session.transport.note_on_midi(row, key, velocity, 0);
+                        Note { key, velocity, ..Note::step(self.state.session.project.channels[row].index, 0) }
+                    }
+                    MousePreview::Score(note) => {
+                        self.state.session.transport.audition_note(row, note);
+                        note
+                    }
+                };
+                self.mouse_note = Some(PianoAudition { row, note, source: None });
+            }
         }
         // The keyboard column.
         match self.piano_grid {
@@ -8002,9 +8017,7 @@ impl App {
         self.drag = Some(Drag::NotePaintDrums { last: (tick, key) });
         if let Some(note) = latest {
             s.session.dirty = true;
-            self.key_velocity = note.velocity;
-            let play = self.audition_note(&note);
-            self.hold_key(Some(i32::from(note.key)), play);
+            self.hold_note(note);
             self.damage_piano();
         }
     }
@@ -9076,9 +9089,7 @@ impl App {
     /// rows renumbered): no hanging notes.
     pub fn typing_release_all(&mut self) {
         self.step_chord.clear();
-        if let Some((row, key, _)) = self.mouse_note.take() {
-            self.state.session.live(crate::session::Live::NoteOff { row, key });
-        }
+        self.release_piano_mouse_note();
         self.scrub_release();
         for (_, note) in std::mem::take(&mut self.perf_typed) {
             self.perform_note(note, TYPING_VELOCITY, false);
@@ -9225,8 +9236,7 @@ impl App {
         if resize.is_some() {
             self.resize_cursor = true;
         } else {
-            self.key_velocity = original.velocity;
-            self.hold_key_on(Some(i32::from(original.key)), self.audition_note(&original), Some(original.channel));
+            self.hold_note(original);
         }
     }
 
@@ -9292,9 +9302,7 @@ impl App {
                     let len = n.length;
                     s.session.dirty = true;
                     self.drag = Some(Drag::NotePaint { key, start, len });
-                    self.key_velocity = n.velocity;
-                    let play = self.audition_note(&n);
-                    self.hold_key(Some(key), play);
+                    self.hold_note(n);
                     self.damage_piano();
                     return;
                 }
@@ -9385,9 +9393,7 @@ impl App {
                 } else {
                     Drag::NoteMove { x0: x, y0: y, orig: vec![(i, n)] }
                 });
-                self.key_velocity = n.velocity;
-                let play = self.audition_note(&n);
-                self.hold_key(Some(i32::from(n.key)), play);
+                self.hold_note(n);
                 // Held without a move, the new note's type cycles (Click-and-hold & special gesture functions).
                 if !draw_length {
                     self.hold_start(crate::hold::Kind::NewNote);
@@ -9421,9 +9427,7 @@ impl App {
                     self.resize_cursor = true;
                     Drag::NoteResize { x0: x, orig, edge }
                 } else {
-                    self.key_velocity = n.velocity;
-                    let play = self.audition_note(&n);
-                    self.hold_key(Some(i32::from(n.key)), play);
+                    self.hold_note(n);
                     Drag::NoteMove { x0: x, y0: y, orig }
                 });
                 // Shift+drag drags copies of the notes (§8); held without a move, the notes are cloned (Click-and-hold &
@@ -9452,8 +9456,7 @@ impl App {
                     self.damage_piano();
                 } else {
                     self.drag = Some(Drag::PianoKeys { key: k });
-                    self.key_velocity = self.key_click_velocity(x);
-                    self.hold_key(Some(k), true);
+                    self.hold_key(Some(k), Some(MousePreview::Key(self.key_click_velocity(x))));
                 }
             }
             _ => {}
@@ -19901,12 +19904,12 @@ mod tests {
         let (mut app, mut c) = piano_with_note(37);
         let key = piano::notes(&app.state.session)[0].key;
         app.mouse_down();
-        assert_eq!(app.mouse_note.map(|n| (n.1, n.2)), Some((key, 37)));
+        assert_eq!(app.mouse_note.map(|n| (n.note.key, n.note.velocity)), Some((key, 37)));
         app.mouse_move(500.0, 400.0);
         frame(&mut app, &mut c, None);
         let moved = app.mouse_note.unwrap();
-        assert_ne!(moved.1, key, "dragged to another key");
-        assert_eq!(moved.2, 37, "the dragged note keeps its velocity");
+        assert_ne!(moved.note.key, key, "dragged to another key");
+        assert_eq!(moved.note.velocity, 37, "the dragged note keeps its velocity");
         app.mouse_up();
         assert_eq!(app.mouse_note, None);
     }
@@ -19974,7 +19977,7 @@ mod tests {
         let r = hit_rect(&app, &Action::PianoKeys);
         app.mouse_move(r.cx(), g.note_rect(&voice).unwrap().cy());
         app.mouse_down();
-        assert_eq!(app.mouse_note.map(|n| (n.0, n.1)), Some((row, voice.key)), "the preview keyboard still works");
+        assert_eq!(app.mouse_note.map(|n| (n.row, n.note.key)), Some((row, voice.key)), "the preview keyboard still works");
         app.mouse_up();
 
         let toggle = |app: &mut App, canvas: &mut Canvas, marked| {
@@ -19989,7 +19992,7 @@ mod tests {
         };
         toggle(&mut app, &mut canvas, false);
         press(&mut app, &voice);
-        assert_eq!(app.mouse_note, Some((row, voice.key, voice.velocity)));
+        assert_eq!(app.mouse_note.map(|n| (n.row, n.note.key, n.note.velocity)), Some((row, voice.key, voice.velocity)));
         app.mouse_up();
         assert!(app.mouse_note.is_none());
         press(&mut app, &slide);
@@ -20032,9 +20035,11 @@ mod tests {
     }
 
     #[test]
-    fn piano_playback_tool_rearticulates_on_same_key_source_changes() {
+    fn piano_playback_and_draw_audition_use_score_notes() {
         use crate::device::sim;
         use crate::keys::Key;
+        use os_engine::{PlayMode, scheduled_notes};
+        use os_model::{Clip, ClipSource};
         use std::time::{Duration, Instant};
 
         struct RestoreDevice(Option<sim::Config>);
@@ -20048,6 +20053,7 @@ mod tests {
         let (mut app, mut canvas) = piano_with_note(64);
         let row = app.state.selected_channel;
         let ch = piano::channel(&app.state).unwrap();
+        let pattern = app.state.pattern();
         let path = std::env::temp_dir().join(format!("lemon-piano-scrub-{}.wav", std::process::id()));
         let wave: Vec<f32> = (0..48000 * 3)
             .flat_map(|i| [0.4 * (std::f32::consts::TAU * (i % 240) as f32 / 240.0).sin(); 2])
@@ -20058,9 +20064,12 @@ mod tests {
         let tuned = Note { fine_pitch: 130, pan: 96, group: 3, ..note(120, 96, 100) };
         let overlap = Note { position: 192, ..tuned };
         piano::pattern_mut(&mut app.state.session).notes = vec![note(24, 96, 32), tuned, overlap];
+        crate::edit::playlist::arr_mut(&mut app.state.session).clips = vec![Clip::new(500, 384, 0, ClipSource::Pattern(pattern))];
         app.mark_saved();
-        let notes = |app: &App| piano::notes(&app.state.session).iter().map(|n| (*n, n.id.0)).collect::<Vec<_>>();
+        let notes = |app: &App| app.state.session.project.pattern(pattern).unwrap().notes.iter().map(|n| (*n, n.id.0)).collect::<Vec<_>>();
+        let schedule = |app: &App| scheduled_notes(&app.state.session.project, PlayMode::Song);
         let before = notes(&app);
+        let before_audio = schedule(&app);
         let history = app.state.session.history.done;
         app.key(&Key::Character("y".into()), false, false);
         frame(&mut app, &mut canvas, None);
@@ -20084,7 +20093,7 @@ mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
-            panic!("no rendered audio from the Playback tool");
+            panic!("no rendered Piano Roll audition");
         };
         let current = |app: &App, i: usize| {
             assert_eq!(app.scrub_notes.len(), 1);
@@ -20119,6 +20128,45 @@ mod tests {
         assert_eq!(notes(&app), before);
         assert_eq!(app.state.session.history.done, history);
         assert!(!app.unsaved());
+
+        app.key(&Key::Character("p".into()), false, false);
+        frame(&mut app, &mut canvas, None);
+        let _ = app.state.session.transport.take_peaks();
+        let x = geom.x_of(144.0);
+        app.mouse_move(x, y);
+        app.mouse_down();
+        let (_, drawn) = heard(&app);
+        assert!((drawn - pitched).abs() <= 1.0, "Draw must audition the score pitch heard by Playback: {drawn} vs {pitched}");
+        let (left, right) = app.state.session.transport.take_peaks();
+        assert!(right > 1.5 * left, "the Draw preview must keep the score pan: {left} / {right}");
+        app.mouse_move(x, y - 2.0 * geom.row);
+        let (_, moved_pitch) = heard(&app);
+        assert!((untuned / moved_pitch - 2.0f32.powf(3.0 / 12.0)).abs() < 0.008, "the moved key adds two semitones to the note's fine pitch");
+        app.mouse_up();
+        let mut moved = before.clone();
+        moved[1].0.key += 2;
+        assert_eq!(notes(&app), moved);
+        let mut audio = before_audio.clone();
+        audio[1].3 += 2;
+        assert_eq!(schedule(&app), audio);
+        assert_eq!(app.state.session.history.done, history + 1);
+
+        frame(&mut app, &mut canvas, None);
+        let keys = hit_rect(&app, &Action::PianoKeys);
+        app.mouse_move(keys.cx(), y);
+        app.mouse_down();
+        let (_, plain) = heard(&app);
+        assert!((plain - untuned).abs() <= 1.0, "the preview keyboard uses its own neutral pitch");
+        app.mouse_up();
+
+        let project_path = std::env::temp_dir().join(format!("lemon-piano-draw-audition-{}.lemon", std::process::id()));
+        app.save_to(project_path.clone());
+        let mut reopened = App::new(None);
+        crate::project_io::open_headless(&mut reopened.state.session, &project_path).unwrap();
+        assert_eq!((notes(&reopened), schedule(&reopened)), (moved, audio));
+        std::fs::remove_file(project_path).unwrap();
+        app.undo_key(false);
+        assert_eq!((notes(&app), schedule(&app), app.state.session.history.done), (before, before_audio, history));
         std::fs::remove_file(path).unwrap();
     }
 
@@ -21804,7 +21852,7 @@ mod tests {
         let name = crate::piano_tools::channel_name(&app.state, target_row);
         assert!(app.hint.starts_with(name.as_str()));
         app.mouse_down();
-        assert_eq!(app.mouse_note, Some((target_row, 60, 78)), "the uppermost ghost auditions on its own channel");
+        assert_eq!(app.mouse_note.map(|n| (n.row, n.note.key, n.note.velocity)), Some((target_row, 60, 78)), "the uppermost ghost auditions on its own channel");
         hover(&mut app, 176.0);
         app.mouse_up();
         frame(&mut app, &mut canvas, None);
@@ -24032,7 +24080,7 @@ mod tests {
         // The dragged note's key is lit on the keyboard while held.
         assert_eq!(app.state.piano.held, Some(i32::from(key0) + 4));
         // It sounds at that key until the button is released, not for a fixed preview length.
-        assert_eq!(app.mouse_note.map(|n| n.1), Some(key0 + 4));
+        assert_eq!(app.mouse_note.map(|n| n.note.key), Some(key0 + 4));
         // (The overview mini-map refreshes on release, so compare the keyboard column only.)
         frame(&mut app, &mut b, None);
         let g = app.piano_geom().unwrap();
@@ -24073,11 +24121,11 @@ mod tests {
         step(&mut app, &mut a, |ap| { ap.mouse_move(kx, g.y_of(72) + 8.0); });
         step(&mut app, &mut a, |ap| ap.mouse_down());
         assert_eq!(app.state.piano.held, Some(72));
-        assert_eq!(app.mouse_note.map(|n| n.1), Some(72));
+        assert_eq!(app.mouse_note.map(|n| n.note.key), Some(72));
         for key in [71, 70, 69] {
             step(&mut app, &mut a, |ap| { ap.mouse_move(kx, g.y_of(key) + 8.0); });
             assert_eq!(app.state.piano.held, Some(key));
-            assert_eq!(app.mouse_note.map(|n| i32::from(n.1)), Some(key), "only the key under the mouse sounds");
+            assert_eq!(app.mouse_note.map(|n| i32::from(n.note.key)), Some(key), "only the key under the mouse sounds");
         }
         frame(&mut app, &mut b, None);
         assert_same(&a, &b, "keyboard drag");
@@ -29174,7 +29222,7 @@ mod tests {
         assert_eq!((rows(&app), app.state.session.history.done), (before, history));
         app.mouse_move(x, y(67));
         app.mouse_down();
-        assert_eq!(app.mouse_note.map(|n| n.1), Some(67));
+        assert_eq!(app.mouse_note.map(|n| n.note.key), Some(67));
         app.mouse_up();
     }
 
