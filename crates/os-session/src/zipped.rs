@@ -31,10 +31,25 @@ const STORED: &[&str] = &["mp3", "ogg", "flac", "m4a", "aac", "opus", "zip"];
 /// A zip being unzipped or written: the panel's title and file, and the bytes done of the total.
 pub struct Zipping {
     pub rx: Receiver<Result<Done, String>>,
-    pub title: &'static str,
+    pub job: Job,
     pub name: String,
     pub done: Arc<AtomicU64>,
     pub total: Arc<AtomicU64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Job {
+    Import,
+    Export,
+}
+
+impl Job {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Import => "Unzipping project",
+            Self::Export => "Zipping project",
+        }
+    }
 }
 
 pub enum Done {

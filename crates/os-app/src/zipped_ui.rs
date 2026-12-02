@@ -18,7 +18,7 @@ use crate::dialog::{spans, Kind, Then};
 use crate::zipped::*;
 
 /// Starts `job` on a thread of its own, behind the panel.
-fn run(app: &mut App, title: &'static str, file: &Path, job: impl FnOnce(&AtomicU64, &AtomicU64) -> Result<Done, String> + Send + 'static) {
+fn run(app: &mut App, kind: Job, file: &Path, job: impl FnOnce(&AtomicU64, &AtomicU64) -> Result<Done, String> + Send + 'static) {
     let (tx, rx) = channel();
     let (done, total) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
     let (d, t) = (done.clone(), total.clone());
@@ -26,11 +26,11 @@ fn run(app: &mut App, title: &'static str, file: &Path, job: impl FnOnce(&Atomic
         let _ = tx.send(job(&d, &t));
     });
     if let Err(e) = spawned {
-        app.state.message = Some(format!("{title} failed: {e}"));
+        app.state.message = Some(format!("{} failed: {e}", kind.title()));
         return;
     }
     let name = file.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-    app.state.session.zipping = Some(Zipping { rx, title, name, done, total });
+    app.state.session.zipping = Some(Zipping { rx, job: kind, name, done, total });
     app.invalidate();
 }
 
@@ -41,7 +41,7 @@ pub fn import(app: &mut App, zip: PathBuf) {
     }
     let fallback = crate::user_dir::theme_dir().map(|d| d.join(UNZIP_DIR));
     let z = zip.clone();
-    run(app, "Unzipping project", &zip, move |done, total| unzip(&z, fallback.as_deref(), done, total).map(Done::Unzipped));
+    run(app, Job::Import, &zip, move |done, total| unzip(&z, fallback.as_deref(), done, total).map(Done::Unzipped));
 }
 
 /// FILE > Export zipped project...: a Save dialog for the .zip, in the project's folder, named after it.
@@ -101,7 +101,7 @@ pub fn export(app: &mut App, zip: PathBuf) {
         }
     };
     let z = zip.clone();
-    run(app, "Zipping project", &zip, move |done, total| {
+    run(app, Job::Export, &zip, move |done, total| {
         write_zip(&z, &flp, &pack, done, total)?;
         Ok(Done::Zipped { zip: z, samples: pack.files.len(), missing: pack.missing })
     });
@@ -132,8 +132,8 @@ pub fn tick(app: &mut App) {
             }
         }
         Err(e) => {
-            let what = if z.title.starts_with("Unzip") { "Could not open " } else { "Could not write " };
-            app.tell(Kind::Warning, z.title, spans(&[what, &z.name, &format!(": {e}")]));
+            let what = if z.job == Job::Import { "Could not open " } else { "Could not write " };
+            app.tell(Kind::Warning, z.job.title(), spans(&[what, &z.name, &format!(": {e}")]));
         }
     }
     app.invalidate();
@@ -143,7 +143,7 @@ pub fn tick(app: &mut App) {
 pub fn paint(c: &mut os_ui::Canvas, t: &os_theme::Palette, z: &Zipping) {
     let total = z.total.load(Ordering::Relaxed);
     let p = if total == 0 { 0.0 } else { (z.done.load(Ordering::Relaxed) as f64 / total as f64).min(1.0) as f32 };
-    crate::loading_ui::panel(c, t, z.title, &format!("{}   {:.0} %", z.name, p * 100.0), p);
+    crate::loading_ui::panel(c, t, z.job.title(), &format!("{}   {:.0} %", z.name, p * 100.0), p);
 }
 
 #[cfg(test)]
@@ -160,6 +160,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    fn wait_for_worker(app: &mut App) {
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.state.session.zipping.is_some() {
+            assert!(std::time::Instant::now() < limit, "the ZIP worker should finish");
+            tick(app);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 
     /// Two equal-length samples of the same name keep their identities through native save and archive reopen,
@@ -217,22 +226,14 @@ mod tests {
         assert_eq!(archived.channels[rows[0]].sample_path.as_deref(), Some("./Kick_2.wav"));
         assert_eq!(archived.channels[rows[1]].sample_path.as_deref(), Some("./Kick_3.wav"));
         assert_eq!(archived.channels[rows[2]].sample_path.as_deref(), sources[2].to_str());
-        let wait = |app: &mut App| {
-            let limit = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while app.state.session.zipping.is_some() {
-                assert!(std::time::Instant::now() < limit, "the ZIP worker should finish");
-                tick(app);
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-        };
         export(&mut app, zip.clone());
-        wait(&mut app);
+        wait_for_worker(&mut app);
         assert!(app.state.message.as_deref().is_some_and(|message| message.starts_with("Exported ")));
         app.dialog_click(crate::dialog::DHit::Button(0));
         assert_eq!(names(&zip), vec!["Song.lemon", "Kick_2.wav", "Kick_3.wav"]);
         assert!(!d.join("out").join("Song.zip.part").exists());
         app.open(zip);
-        wait(&mut app);
+        wait_for_worker(&mut app);
         let resolved = |row: usize| PathBuf::from(crate::plugins::resolve_sample(&settings, app.state.session.project.channels[row].sample_path.as_deref().unwrap()));
         let unzipped = d.join("out").join("Song");
         assert_eq!(resolved(rows[0]), unzipped.join("Kick_2.wav"));
@@ -242,5 +243,62 @@ mod tests {
         assert_eq!(crate::missing_ui::missing_samples(&app.state), [(rows[2], sources[2].to_string_lossy().into_owned())]);
         os_engine::sample::set_search_folders(Vec::new());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_pending_zip_import_cannot_replace_a_project_opened_after_it() {
+        let d = temp("open-handoff");
+        let seed = |base: &str, level: f32, tempo: f64| {
+            let wave = d.join(format!("{base}.wav"));
+            os_engine::wav::write_f32_stereo(&mut File::create(&wave).unwrap(), 44_100, &[level; 512]).unwrap();
+            let mut app = App::new(None);
+            let settings = app.state.session.settings.clone();
+            app.state.session.project = crate::locked::Locked::new(crate::projects::empty_project(&settings));
+            app.state.session.file = None;
+            crate::control::command::Command::AddAudioClip {
+                path: wave.to_str().unwrap().into(), track: 1, position: 0, mixer: None,
+            }.apply(&mut app.state.session).unwrap();
+            app.state.set_tempo(tempo);
+            let project = d.join(format!("{base}.lemon"));
+            assert!(app.save_to_result(project.clone()));
+            (app, project)
+        };
+        let (_, later) = seed("Later", -0.25, 142.0);
+        let later_bytes = std::fs::read(&later).unwrap();
+        let (mut app, _) = seed("Archived", 0.25, 111.0);
+        let zip = d.join("Package.zip");
+        export(&mut app, zip.clone());
+        app.drop_file(later.clone());
+        assert!(app.state.session.zipping.is_some(), "the previous project's export can finish");
+        wait_for_worker(&mut app);
+        assert!(zip.is_file());
+
+        app.drop_file(zip);
+        let extracted = d.join("Package/Archived.lemon");
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !extracted.is_file() {
+            assert!(std::time::Instant::now() < limit, "the first project's extraction should finish");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(app.state.session.zipping.is_some(), "the extracted project's result has not been handled");
+        let broken = d.join("Broken.lemon");
+        std::fs::write(&broken, b"incomplete project").unwrap();
+        app.drop_file(broken);
+        assert!(app.state.session.zipping.is_some(), "an unsuccessful native open leaves the import pending");
+        app.drop_file(later.clone());
+        assert_eq!(app.state.tempo(), 142.0);
+        app.state.set_tempo(153.0);
+        wait_for_worker(&mut app);
+
+        assert_eq!(app.state.session.path.as_deref(), Some(later.as_path()));
+        assert_eq!(app.state.tempo(), 153.0);
+        assert!(app.unsaved());
+        assert_eq!(std::fs::read(&later).unwrap(), later_bytes);
+        let stored = app.state.session.project.channels[0].sample_path.as_deref().unwrap();
+        let path = crate::plugins::resolve_sample(&app.state.session.settings, stored);
+        assert_eq!(os_engine::sample::load_shared(Path::new(&path)).unwrap().left[0], -0.25);
+        assert_eq!(os_engine::sample::load_shared(&extracted.with_extension("wav")).unwrap().left[0], 0.25);
+        os_engine::sample::set_thread_search_folders(Vec::new());
+        std::fs::remove_dir_all(d).unwrap();
     }
 }
