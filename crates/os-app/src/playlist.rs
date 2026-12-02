@@ -435,6 +435,7 @@ pub enum Cmd {
     MarkerAction(usize, u8),
     ClipMute(usize),
     ClipRecordingTake(os_model::RecordingTake),
+    ClipCompTake(usize),
     ClipDelete(usize),
     ClipUnique(usize),
     /// An audio clip as heard (trims, fades, gain, the channel's settings) rendered to a new sample, which it then plays.
@@ -2959,6 +2960,12 @@ pub fn press_grid(app: &mut App, grid: Rect, right: bool) {
     // Automation points: drag, add, menu (Draw / Paint / Select tools) (§8).
     if let Some(ci) = hit {
         let c = clips(&s.session)[ci];
+        // Open the title strip's menu before checking double-clicks on the clip body.
+        let r = g.clip_rect(&c);
+        if !right && x < r.x + 14.0 && y < r.y + TITLE_H && r.w > 20.0 {
+            s.playlist.popup = Some(clip_menu(s, ci, r.x, r.y + TITLE_H));
+            return;
+        }
         // Double-clicking an audio clip opens its channel's sampler and selects that channel in the rack (§9); a
         // pattern clip makes its pattern the current one and opens the piano roll (§2b, as FL does). Which modifier
         // opens what on an audio clip is General ▸ Input ▸ Manage shortcuts' (`crate::shortcuts::clip_double_click`):
@@ -3027,12 +3034,6 @@ pub fn press_grid(app: &mut App, grid: Rect, right: bool) {
                 app.invalidate();
                 return;
             }
-        }
-        // The title strip's icon opens the clip menu (§10).
-        let r = g.clip_rect(&c);
-        if !right && x < r.x + 14.0 && y < r.y + TITLE_H && r.w > 20.0 {
-            s.playlist.popup = Some(clip_menu(&s.session, ci, r.x, r.y + TITLE_H));
-            return;
         }
     }
 
@@ -4717,20 +4718,24 @@ pub fn run(app: &mut App, cmd: Cmd) -> Option<String> {
             clips(&s.session).get(i).map(|c| c.id.0).and_then(|id| set_handle(s, id, h, value))
         }
         Cmd::ClipMute(i) => {
-            if let Some(take) = clips(&s.session).get(i).filter(|c| c.muted).and_then(|c| c.recording) {
-                crate::follow::around(s, |s| crate::track_rec::activate_take(&mut s.session, take));
-            } else {
-                arr_edit(s, ARRANGER_EDIT, |s| {
-                    if let Some(c) = arr_mut(&mut s.session).clips.get_mut(i) {
-                        c.muted = !c.muted;
-                    }
-                });
+            if let Some(clip) = clips(&s.session).get(i).filter(|c| c.muted && c.recording.is_some()) {
+                let span = (clip.position, clip.end());
+                return comp_recording_take(s, i, span);
             }
+            arr_edit(s, ARRANGER_EDIT, |s| {
+                if let Some(c) = arr_mut(&mut s.session).clips.get_mut(i) {
+                    c.muted = !c.muted;
+                }
+            });
             None
         }
         Cmd::ClipRecordingTake(take) => {
             crate::follow::around(s, |s| crate::track_rec::activate_take(&mut s.session, take))
                 .then(|| format!("Active recording take {}", take.lane))
+        }
+        Cmd::ClipCompTake(i) => {
+            let Some(range) = s.playlist.range else { return Some("Select a time range on the Playlist ruler first".into()) };
+            comp_recording_take(s, i, range)
         }
         Cmd::ClipDelete(i) => {
             arr_edit(s, ARRANGER_EDIT, |s| delete(s, vec![i]));
@@ -6024,7 +6029,25 @@ fn channel_sample(s: &crate::session::Session, index: u16) -> Option<&str> {
     s.project.channel(index)?.sample_path.as_deref().filter(|path| !path.is_empty())
 }
 
-pub fn clip_menu(s: &crate::session::Session, i: usize, x: f32, y: f32) -> Popup {
+fn comp_recording_take(s: &mut State, i: usize, range: (u32, u32)) -> Option<String> {
+    clip_ids(s);
+    match crate::track_rec::comp_take(&s.session, i, range) {
+        Ok(Some(clips)) => {
+            let clips = clips.iter().map(|clip| {
+                let mut input = crate::control::command::ClipIn::of(clip, &s.session.project);
+                input.copy_timeline_length(clip);
+                input
+            }).collect();
+            arr_apply(s, "Comp recording take", vec![Command::SetClips { clips }])
+                .or_else(|| Some("Recording take promoted".into()))
+        }
+        Ok(None) => None,
+        Err(message) => Some(message.into()),
+    }
+}
+
+pub fn clip_menu(state: &State, i: usize, x: f32, y: f32) -> Popup {
+    let s = &state.session;
     let c = clips(s)[i];
     let head = match source_kind(s, c.source) {
         PickKind::Pattern => "Pattern clip",
@@ -6054,11 +6077,16 @@ pub fn clip_menu(s: &crate::session::Session, i: usize, x: f32, y: f32) -> Popup
                         *lanes.entry(take.lane).or_insert(false) |= !clip.muted;
                     }
                 }
+                let comped = lanes.values().filter(|&&active| active).count() > 1;
                 let choices = lanes.into_iter().map(|(lane, active)| {
                     let take = os_model::RecordingTake { group: recording.group, lane };
-                    PItem::new(format!("Take {lane}"), Cmd::ClipRecordingTake(take)).mark(Mark::Radio(active))
+                    let mark = if comped { Mark::Check(active) } else { Mark::Radio(active) };
+                    PItem::new(format!("Take {lane}"), Cmd::ClipRecordingTake(take)).mark(mark)
                 }).collect();
                 items.push(PItem::sub("Recording takes", choices));
+                let promote = PItem::new("Use take in time selection", Cmd::ClipCompTake(i));
+                let intersects = state.playlist.range.and_then(|range| crate::track_rec::take_comp_span(s, i, range)).is_some();
+                items.push(if intersects { promote } else { promote.off() });
             }
             items.push(PItem::new("Properties...", Cmd::ClipProperties(i)));
             items.push(PItem::sub("Fades and gain", [
@@ -6216,6 +6244,144 @@ mod tests {
         let mut app = App::new(None);
         app.state.session.project = crate::locked::Locked::new(crate::projects::test_project());
         app
+    }
+
+    #[test]
+    fn recording_take_comps_only_the_covered_selection_and_reopens() {
+        use os_model::RecordingTake;
+        let mut studio = app();
+        let dir = std::env::temp_dir().join(format!("lemon-take-comp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rate = 48_000;
+        let wav = |name: &str, f: &dyn Fn(u32) -> f32| {
+            let path = dir.join(name);
+            let audio: Vec<_> = (0..rate).flat_map(|frame| [f(frame); 2]).collect();
+            os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&path).unwrap(), rate, &audio).unwrap();
+            path
+        };
+        let first = wav("Take 1.wav", &|_| 0.2);
+        let second = wav("Take 2.wav", &|frame| 0.4 + frame as f32 / 120_000.0);
+        studio.state.set_tempo(120.0);
+        studio.state.playlist_bar_w = 384.0;
+        let old = add_audio_clip(&mut studio.state, &first.to_string_lossy(), 0, 0).unwrap();
+        let take = add_audio_clip(&mut studio.state, &second.to_string_lossy(), 1, 24).unwrap();
+        {
+            let project = studio.state.session.project.get_mut();
+            project.auto_crossfades = Some(false);
+            let clips = &mut project.arrangement_mut().unwrap().clips;
+            let active = &mut clips[old];
+            active.recording = Some(RecordingTake { group: 1, lane: 1 });
+            active.length = 192;
+            active.timeline_length = Some(192);
+            active.set_fade_in(Some((40.0, 0.5)));
+            active.set_fade_out(Some((80.0, -0.75)));
+            let alternate = &mut clips[take];
+            alternate.recording = Some(RecordingTake { group: 1, lane: 2 });
+            alternate.muted = true;
+            alternate.length = 132;
+            alternate.timeline_length = Some(132);
+            alternate.window = Some((125.0, 812.5));
+            alternate.set_fade_in(Some((20.0, 0.25)));
+            alternate.set_fade_out(Some((20.0, -0.25)));
+        }
+        run(&mut studio, Cmd::SetClipHandle(take, Handle::Gain, -4.0));
+        let render = |state: &State| {
+            let mut engine = os_engine::Engine::with_instruments(
+                &crate::rack::play_project(state),
+                &mut os_engine::SampleLibrary::default(),
+                rate,
+                os_engine::PlayMode::Song,
+                &[],
+            );
+            engine.render_all(512).into_iter().step_by(2).collect::<Vec<_>>()
+        };
+        let before = clips(&studio.state.session).to_vec();
+        let old_audio = render(&studio.state);
+        let grid = Rect::new(150.0, 100.0, 850.0, 360.0);
+        let g = PGeom::new(&studio.state, grid);
+        let (start, end) = (g.x_of(48.0), g.x_of(168.0));
+        let title = g.clip_rect(&before[take]);
+        studio.mouse = (title.x + 6.0, title.y + 4.0);
+        press_grid(&mut studio, grid, false);
+        let promote = |state: &State| {
+            state.playlist.popup.as_ref().unwrap().items.iter()
+                .find(|item| item.label == "Use take in time selection").unwrap().clone()
+        };
+        assert!(!promote(&studio.state).enabled);
+        studio.alt = true;
+        studio.mouse = (start, grid.y - 6.0);
+        press_ruler(&mut studio, grid, true);
+        let Drag::Pl(drag) = studio.drag.take().unwrap() else { panic!("ruler time selection") };
+        studio.mouse.0 = end;
+        drag_move(&mut studio, drag.clone(), grid);
+        drag_end(&mut studio, drag, grid);
+        assert_eq!(studio.state.playlist.range, Some((48, 168)));
+        studio.alt = false;
+        studio.mouse = (title.x + 6.0, title.y + 4.0);
+        press_grid(&mut studio, grid, false);
+        let promote = promote(&studio.state);
+        assert!(promote.enabled);
+        let choice = promote.cmd;
+        assert!(run(&mut studio, choice.clone()).unwrap().contains("promoted"));
+        let after = clips(&studio.state.session).to_vec();
+        assert_eq!(after.len(), 5);
+        assert_eq!((after[old].id.0, after[take].id.0), (before[old].id.0, before[take].id.0));
+        let audible_at = |tick| after.iter().find(|c| !c.muted && c.position <= tick && tick < c.end()).unwrap();
+        let (left, comp, right) = (audible_at(0), audible_at(48), audible_at(156));
+        assert_eq!((left.position, comp.position, right.position), (0, 48, 156));
+        assert_eq!((left.length, comp.length, right.length), (48, 108, 36));
+        assert_eq!([left.window, comp.window, right.window], [Some((0.0, 250.0)), Some((250.0, 812.5)), Some((812.5, 1000.0))]);
+        let comp_gain = comp.gain();
+        assert_eq!(comp_gain, before[take].gain());
+        assert_eq!(left.fade_in(), before[old].fade_in());
+        assert_eq!(right.fade_out(), before[old].fade_out());
+        assert_eq!(comp.fade_in(), None);
+        assert_eq!(comp.fade_out(), before[take].fade_out());
+        let s = &mut studio.state.session;
+        s.set_tempo(60.0);
+        let fits = audio_fits(s).unwrap();
+        assert_eq!(fits.values().flatten().map(|fit| fit.ticks).collect::<Vec<_>>(), [96.0, 96.0]);
+        s.set_tempo(120.0);
+        let mut fitted = s.project.arrangements.clone();
+        assert!(!fit_clips(&mut fitted, &fits), "measured pieces keep their musical span when audio fits are rebuilt");
+        let comp_audio = render(&studio.state);
+        assert!((comp_audio[12064] - (0.4 + 12064.0 / 120000.0) * comp_gain).abs() < 0.003);
+        assert!((comp_audio[24000] - 0.6 * comp_gain).abs() < 0.003);
+        for &frame in &[400, 11_000, 39_200, 46_000] {
+            assert!((comp_audio[frame] - old_audio[frame]).abs() < 1e-4, "frame {frame}");
+        }
+
+        // Repeating the command on the original left fragment has no selected overlap and adds no undo step.
+        assert!(run(&mut studio, choice).is_none());
+        assert_eq!(crate::history_ui::undo(&mut studio.state).as_deref(), Some("Comp recording take"));
+        assert_eq!(clips(&studio.state.session), before);
+        assert_eq!(crate::history_ui::redo(&mut studio.state).as_deref(), Some("Comp recording take"));
+        assert_eq!(clips(&studio.state.session), after);
+        let path = dir.join("Comp.lemon");
+        crate::project_io::save(&mut studio.state.session, &path).0.unwrap();
+        let mut reopened = app();
+        crate::project_io::open_headless(&mut reopened.state.session, &path).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while reopened.state.session.loading.is_some() && std::time::Instant::now() < deadline {
+            crate::project_io::host_tick(&mut reopened.state.session);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(reopened.state.session.loading.is_none());
+        let mut after_by_id = after;
+        after_by_id.sort_by_key(|c| c.id.0);
+        let mut reopened_by_id = clips(&reopened.state.session).to_vec();
+        reopened_by_id.sort_by_key(|c| c.id.0);
+        let fields = |c: &Clip| (c.id.0, c.position, c.length, c.muted, c.recording, c.timeline_length, c.window, c.fade_in(), c.fade_out(), c.gain());
+        assert_eq!(after_by_id.iter().map(fields).collect::<Vec<_>>(), reopened_by_id.iter().map(fields).collect::<Vec<_>>());
+        assert_eq!(render(&reopened.state), comp_audio);
+        let muted_piece = clips(&reopened.state.session).iter().position(|c| c.id.0 == before[take].id.0).unwrap();
+        run(&mut reopened, Cmd::ClipMute(muted_piece));
+        let twice = render(&reopened.state);
+        assert!((twice[9000] - (0.4 + 9000.0 / 120000.0) * comp_gain).abs() < 0.003);
+        assert_eq!(twice[39064], comp_audio[39064], "unmuting a fragment preserves the rest of the comp");
+        assert_eq!(crate::history_ui::undo(&mut reopened.state).as_deref(), Some("Comp recording take"));
+        assert_eq!(render(&reopened.state), comp_audio);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -449,14 +449,14 @@ fn natural_audio_rate(s: &crate::session::Session, channel: &os_model::Channel) 
     channel.sound.stretch_time().is_none() && (audio_speed(s, ClipSource::Channel(channel.index)) - 1.0).abs() < 1e-9
 }
 
-/// Source units per clip tick. A measured, whole-sample placement uses its actual sample length for display.
+/// Source units per clip tick. A measured placement uses the duration of its sample or explicit source window.
 pub fn clip_to_src(s: &crate::session::Session, c: &Clip, ticks: f64) -> f64 {
-    if let (Some(length), None, ClipSource::Channel(ch)) = (c.timeline_length, c.window, c.source)
+    if let (Some(length), ClipSource::Channel(ch)) = (c.timeline_length, c.source)
         && let Some(channel) = channel_of(s, ch).filter(|ch| natural_audio_rate(s, ch))
     {
-        let secs = sample_secs(s, channel);
-        if secs > 0.0 {
-            return ticks * secs * 1000.0 / f64::from(length.max(1));
+        let ms = c.window.map_or_else(|| sample_secs(s, channel) * 1000.0, |(a, b)| b - a);
+        if ms > 0.0 {
+            return ticks * ms / f64::from(length.max(1));
         }
     }
     to_src(s, c.source, ticks)
@@ -1045,8 +1045,8 @@ pub fn fit_clips(arrangements: &mut [os_model::Arrangement], fits: &Fits) -> boo
         for c in &mut a.clips {
             let ClipSource::Channel(ch) = c.source else { continue };
             let Some(&Some(fit)) = fits.get(&ch) else { continue };
-            let len = match (c.timeline_length, c.window, fit.natural_rate) {
-                (Some(length), None, true) => length,
+            let len = match (c.timeline_length, fit.natural_rate) {
+                (Some(length), true) => length,
                 _ => {
                     let (w0, w1) = c.window.unwrap_or((0.0, fit.ms));
                     // Scale from the whole length so a point at half a tick rounds up.

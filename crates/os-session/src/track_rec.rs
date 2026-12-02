@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
+use os_model::{Clip, ClipSource, Id};
 
 use crate::capture::{PunchRanges, RecordedTake, Recorder, Ring, TakeStart};
 use crate::edit::playlist::{self, Brush, TRACKS};
@@ -422,6 +423,91 @@ pub fn activate_take(s: &mut Session, take: os_model::RecordingTake) -> bool {
     s.touched.repaint = true;
     s.dirty = true;
     true
+}
+
+/// The part of the time selection that this pass can replace. A short pass leaves earlier audio beyond its end.
+pub fn take_comp_span(s: &Session, index: usize, (start, end): (u32, u32)) -> Option<(u32, u32)> {
+    let clip = playlist::clips(s).get(index)?;
+    clip.recording?;
+    let start = start.max(clip.position);
+    let end = end.min(clip.end());
+    (start < end).then_some((start, end))
+}
+
+/// Builds a range promotion on the recorded rows. The caller can apply the result with one arrangement command.
+pub fn comp_take(s: &Session, index: usize, selection: (u32, u32)) -> Result<Option<Vec<Clip>>, &'static str> {
+    let Some((start, end)) = take_comp_span(s, index, selection) else { return Ok(None) };
+    let clips = playlist::clips(s);
+    let donor = clips[index];
+    let group = donor.recording.unwrap().group;
+    let track = playlist::track_info(s, donor.track);
+    if track.is_some_and(|track| !track.enabled || track.locked) {
+        return Err("Enable and unlock the take's Playlist track first");
+    }
+    let has_audio = |clip: &Clip| match clip.source {
+        ClipSource::Channel(ch) => s.project.channel(ch).is_some_and(|channel| playlist::sample_secs(s, channel) > 0.0),
+        ClipSource::Pattern(_) => false,
+    };
+    if !has_audio(&donor) {
+        return Err("The recording sample is unavailable");
+    }
+    let mut out = clips.to_vec();
+    for (i, &clip) in clips.iter().enumerate() {
+        let position = start.max(clip.position);
+        let limit = end.min(clip.end());
+        let mute = i != index;
+        let track = playlist::track_info(s, clip.track);
+        if !clip.recording.is_some_and(|take| take.group == group)
+            || position >= limit || clip.muted == mute || track.is_some_and(|track| !track.enabled)
+        {
+            continue;
+        }
+        if track.is_some_and(|track| track.locked) {
+            return Err("Unlock the affected recording take tracks first");
+        }
+        if (position != clip.position || limit != clip.end()) && !has_audio(&clip) {
+            return Err("An overlapping take's recording sample is unavailable");
+        }
+        let bounds = [(clip.position, position, clip.muted), (position, limit, mute), (limit, clip.end(), clip.muted)];
+        for (part, (a, b, muted)) in bounds.into_iter().filter(|(a, b, _)| a < b).enumerate() {
+            let mut piece = take_piece(s, clip, a, b);
+            piece.muted = muted;
+            if part == 0 {
+                out[i] = piece;
+            } else {
+                piece.id = Id::NONE;
+                piece.set_id(0);
+                out.push(piece);
+            }
+        }
+    }
+    Ok((out != clips).then_some(out))
+}
+
+fn take_piece(s: &Session, original: Clip, start: u32, end: u32) -> Clip {
+    if start == original.position && end == original.end() {
+        return original;
+    }
+    let (source_start, source_end) = playlist::window(s, &original);
+    let source_at = |tick| {
+        if tick == original.end() {
+            source_end
+        } else {
+            source_start + playlist::clip_to_src(s, &original, f64::from(tick - original.position))
+        }
+    };
+    let mut piece = original;
+    (piece.position, piece.length) = (start, end - start);
+    piece.window = Some((source_at(start), source_at(end)));
+    piece.timeline_length = (original.timeline_length == Some(original.length)).then_some(piece.length);
+    // Like Slice, retain each fade at its original edge. The new joins have separate fade handles.
+    if start != original.position {
+        piece.set_fade_in(None);
+    }
+    if end != original.end() {
+        piece.set_fade_out(None);
+    }
+    piece
 }
 
 #[cfg(test)]

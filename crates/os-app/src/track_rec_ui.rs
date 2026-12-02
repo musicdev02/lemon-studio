@@ -186,7 +186,7 @@ mod tests {
         assert_eq!(clips.iter().map(|clip| clip.muted).collect::<Vec<_>>(), [true, false, true]);
         let take = clips[0].recording.unwrap();
         let index = crate::playlist::clips(&app.state.session).len() - 3;
-        let menu = crate::playlist::clip_menu(&app.state.session, index, 0.0, 0.0);
+        let menu = crate::playlist::clip_menu(&app.state, index, 0.0, 0.0);
         let choose = menu.items.iter().find(|item| item.label == "Recording takes").unwrap();
         assert_eq!(choose.children[0].cmd, crate::playlist::Cmd::ClipRecordingTake(take));
         let paths: Vec<_> = app.state.session.project.channels[channels..].iter().filter_map(|c| c.sample_path.clone()).collect();

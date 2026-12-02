@@ -22626,7 +22626,7 @@ mod tests {
         let i = pl::add_audio_clip(&mut app.state, &wav.to_string_lossy(), 1, 0).expect("audio clip added");
         let rows = app.state.session.project.channels.len();
         let os_model::ClipSource::Channel(ch) = pl::clips(&app.state.session)[i].source else { panic!("an audio clip") };
-        assert!(pl::clip_menu(&app.state.session, i, 0.0, 0.0).items.iter().any(|it| it.cmd == pl::Cmd::ClipUniqueSample(i)));
+        assert!(pl::clip_menu(&app.state, i, 0.0, 0.0).items.iter().any(|it| it.cmd == pl::Cmd::ClipUniqueSample(i)));
 
         pl::run(&mut app, pl::Cmd::ClipUnique(i));
         assert_eq!(app.state.session.project.channels.len(), rows + 1);
