@@ -441,22 +441,28 @@ mod output_tests {
     #[cfg(feature = "stock-stereo-shaper")]
     #[test]
     fn saving_immediately_commits_the_mixers_latest_parameter_edit() {
-        use crate::control::take_back_in;
-        let session = |p| Session::new(p, crate::transport::Transport::new(None), crate::settings_file::SettingsStore::memory());
+        use crate::control::{host::host_commands, take_back_in};
+        let session = |p| {
+            let mut session = Session::new(p, crate::transport::Transport::new(None), crate::settings_file::SettingsStore::memory());
+            session.plugins.effects = crate::plugins::builtin_effects();
+            session.plugins.set_rate(48_000);
+            session
+        };
         let mut s = session(crate::projects::test_project());
-        s.plugins.effects = crate::plugins::builtin_effects();
         settle_in(&mut s);
         let track = s.project.mixer[1].id.0;
         let (added, _) = run_in(&mut s, vec![Command::AddEffect { track, slot: Some(0), plugin: "Lemon Stereo Shaper".into() }]).unwrap();
         let owner = added[0]["slot"].as_u64().unwrap() as u32;
+        host_commands(&mut s);
+        let key = fx_key(1, 0);
         let read = |s: &Session| {
-            let key = fx_key(1, 0);
-            let param = s.plugins.param_infos(key).into_iter().find(|p| p.name == "Left").unwrap();
+            let param = s.plugins.param_infos(key).into_iter().find(|p| p.name == "Left").expect("hosted Stereo Shaper Left parameter");
             (param.id, s.plugins.param_value(key, param.id).unwrap())
         };
         let (param, value) = read(&s);
         assert_eq!(value, 0.75);
         let (_, undo) = run_in(&mut s, vec![Command::SetParam { owner, param, value: 0.5, from: Some(value) }]).unwrap();
+        host_commands(&mut s);
         assert_eq!(read(&s).1, 0.5);
 
         let dir = tempfile::tempdir().unwrap();
@@ -466,10 +472,16 @@ mod output_tests {
             assert!(saved.is_ok(), "{message}");
             let mut fresh = session(Project::default());
             crate::project_io::open_headless(&mut fresh, &file).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !fresh.plugins.hosted.contains_key(&key) && std::time::Instant::now() < deadline {
+                crate::project_io::host_tick(&mut fresh);
+                std::thread::yield_now();
+            }
             read(&fresh).1
         };
         assert_eq!(reopened(&mut s, "Edited.lemon"), 0.5, "save requires no audio or idle delay");
         take_back_in(&mut s, undo);
+        host_commands(&mut s);
         assert_eq!(reopened(&mut s, "Undone.lemon"), 0.75);
     }
     struct AuxEffect(Descriptor, Option<Vec<u8>>);
