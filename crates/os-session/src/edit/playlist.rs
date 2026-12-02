@@ -466,7 +466,8 @@ pub fn clip_to_src(s: &crate::session::Session, c: &Clip, ticks: f64) -> f64 {
 /// Call within the edit that created the clip so its placement and span undo together.
 pub fn preserve_timeline_length(s: &mut crate::session::Session, index: usize, length: u32) -> bool {
     let Some(clip) = clips(s).get(index) else { return false };
-    if length == 0 || source_kind(s, clip.source) != PickKind::Audio {
+    let ClipSource::Channel(channel) = clip.source else { return false };
+    if length == 0 || !channel_of(s, channel).is_some_and(|channel| channel.kind == ChannelKind::AudioClip) {
         return false;
     }
     let clip = &mut arr_mut(s).clips[index];

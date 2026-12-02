@@ -21372,6 +21372,18 @@ mod tests {
         assert_eq!(stored(&app).length, 192);
         let (start_ms, end_ms) = pl::window(&app.state.session, &clip);
         assert!(start_ms == 0.0 && (500.0..505.0).contains(&end_ms), "actual sample window {start_ms}..{end_ms}");
+        let wav = std::path::Path::new(message.strip_prefix("Consolidated to ").unwrap());
+        let wave = os_engine::sample::load(wav).unwrap();
+        let mut engine = os_engine::Engine::new(&crate::rack::play_project(&app.state), &mut os_engine::SampleLibrary::default(), wave.rate, PlayMode::Song);
+        let mut live = Vec::new();
+        while engine.tick_position() < 288.0 {
+            let (samples, tick, _, _, _) = engine.next_tick().unwrap();
+            if tick >= 96.0 {
+                live.extend(samples.chunks_exact(2).map(|frame| frame[0]));
+            }
+        }
+        assert_eq!(live.len(), wave.left.len());
+        assert!(live.iter().zip(&wave.left).all(|(live, written)| (live - written).abs() < 1e-4));
         assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Consolidate"));
         assert_eq!(pl::clips(&app.state.session).len(), 2);
         assert!(!pl::clips(&app.state.session)[0].muted);
