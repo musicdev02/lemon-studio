@@ -59,6 +59,7 @@ pub enum NCmd {
     FitNotes,
     EventPanel,
     NewNoteFlag(crate::note_properties::Flag),
+    ArticulateGate(u8),
 }
 
 fn item(label: &'static str, c: NCmd) -> PItem {
@@ -162,6 +163,7 @@ pub fn tools_menu(s: &State, x: f32, y: f32) -> Popup {
         item("Quick quantize start times", Quantize { strength: 100, starts_only: true }).key("Shift+Q"),
         item("Quantize...", Dialog(Tool::Quantize)).key("Alt+Q"),
         item("Quick legato", Legato).key("Ctrl+L"),
+        item("Articulate...", Dialog(Tool::Articulate)),
         item("Quick chop", QuickChop).key("Ctrl+U"),
         item("Chop...", Dialog(Tool::Chop)).key("Alt+U"),
         item("Strum...", Strum).key("Alt+S"),
@@ -531,6 +533,13 @@ pub fn run(app: &mut App, cmd: NCmd) -> Option<String> {
         }
         NCmd::NewNoteFlag(flag) => {
             flag.toggle(s.piano.last_controls.get_or_insert_with(|| Note::step(0, 0)));
+            return None;
+        }
+        NCmd::ArticulateGate(gate) => {
+            if s.shown(crate::app::Win::PianoDlg) && s.piano_dlg.tool == crate::piano_dlg::Tool::Articulate {
+                s.piano_dlg.articulation.gate = gate.clamp(1, 125);
+                crate::piano_dlg::preview(s);
+            }
             return None;
         }
     };

@@ -3676,7 +3676,7 @@ impl App {
                     edit.sel = true;
                 }
             }
-            Act::Options | Act::KeyMenu | Act::ScaleMenu | Act::SnapMenu | Act::PeriodMenu | Act::TrashMenu | Act::ShapeMenu | Act::TemplateMenu | Act::DurMenu => {
+            Act::Options | Act::KeyMenu | Act::ScaleMenu | Act::SnapMenu | Act::PeriodMenu | Act::TrashMenu | Act::ShapeMenu | Act::TemplateMenu | Act::DurMenu | Act::GateMenu => {
                 let (x, y) = self.mouse;
                 let items = match a {
                     Act::KeyMenu => dlg::key_menu(dlg::key_scale(&s.piano_dlg).0),
@@ -3688,6 +3688,7 @@ impl App {
                     Act::TemplateMenu if s.piano_dlg.tool == dlg::Tool::Chop => crate::chop::pattern_menu(&s.piano_dlg.chop_pat.0, &crate::chop::folder()),
                     Act::TemplateMenu => crate::quantize::template_menu(&s.piano_dlg.quant_tpl.0, &crate::quantize::folder()),
                     Act::DurMenu => crate::quantize::mode_menu(&s.piano_dlg.quant),
+                    Act::GateMenu => dlg::gate_menu(&s.piano_dlg.articulation),
                     _ => dlg::options_menu(),
                 };
                 s.playlist.popup = Some(crate::playlist::Popup { x, y, items, sub: None, scroll: [0; 2] });
@@ -16584,6 +16585,32 @@ mod tests {
         assert_eq!(hits(&app).len(), 3);
         app.undo_key(false);
         assert!(hits(&app).is_empty());
+    }
+
+    #[test]
+    fn piano_articulate_previews_gates_and_undoes_after_accept() {
+        use crate::piano_dlg::{Act, Tool as Dialog};
+        use crate::piano_tools::NCmd;
+        use crate::playlist::Cmd;
+        let (mut app, mut c) = piano_with_note(100);
+        let note = piano::notes(&app.state.session)[0];
+        let next = Note { position: note.position + 80, key: note.key + 4, ..note };
+        piano::pattern_mut(&mut app.state.session).notes.push(next);
+        app.state.piano.select(app.state.pattern(), note.channel, vec![0]);
+        crate::playlist::run(&mut app, Cmd::Piano(NCmd::Dialog(Dialog::Articulate)));
+        let changed = |app: &App| piano::notes(&app.state.session).iter().find(|n| n.position == note.position).unwrap().length;
+        assert_eq!(changed(&app), (note.length * 75 + 50) / 100);
+        frame(&mut app, &mut c, None);
+        let next_onset = hit_rect(&app, &Action::PianoDlg(Act::GateToOnset));
+        click(&mut app, &mut c, next_onset);
+        assert_eq!(changed(&app), 60);
+        app.act(Action::CloseWin(Win::PianoDlg));
+        assert_eq!(piano::notes(&app.state.session), [note, next]);
+        crate::playlist::run(&mut app, Cmd::Piano(NCmd::Dialog(Dialog::Articulate)));
+        app.act(Action::PianoDlg(Act::Accept));
+        assert_eq!(changed(&app), (note.length * 75 + 50) / 100);
+        app.undo_key(false);
+        assert_eq!(piano::notes(&app.state.session), [note, next]);
     }
 
     /// A clicked note sounds at its own velocity, and keeps it when dragged to other keys (issue #384).

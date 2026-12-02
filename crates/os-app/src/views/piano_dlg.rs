@@ -24,7 +24,7 @@ use crate::piano_dlg::{self as dlg, Act, KB_W, KEY_W, Knob, Tool};
 use crate::views::piano::{TOP_KEY, is_black, key_name};
 
 /// Each dialog's size, by `Tool::index`; Limit's with both sections open.
-const SIZES: [(f32, f32); Tool::COUNT] = [(198.0, 241.0), (162.0, 160.0), (172.0, 277.0), (432.0, 295.0), (172.0, 245.0), (212.0, 323.0), (281.0, 309.0), (281.0, 296.0), (281.0, 439.0), (382.0, 266.0)];
+const SIZES: [(f32, f32); Tool::COUNT] = [(198.0, 241.0), (162.0, 160.0), (172.0, 277.0), (432.0, 295.0), (172.0, 245.0), (212.0, 323.0), (281.0, 309.0), (281.0, 296.0), (281.0, 439.0), (382.0, 266.0), (250.0, 145.0)];
 
 /// The panel heights under Limit's two section headers (piano-limit.md §1): a collapsed section's comes off the window.
 const PANELS: [f32; 2] = [67.0, 110.0];
@@ -96,6 +96,7 @@ pub fn paint(ui: &mut Ui, s: &State, _f: &FrameInfo) {
         Tool::Chop => chop(ui, s, x0, y0),
         Tool::Randomize => rand(ui, s, x0, y0),
         Tool::Properties => properties(ui, s, x0, y0),
+        Tool::Articulate => articulate(ui, s, x0, y0),
     }
 
     // Reset, Accept.
@@ -105,6 +106,26 @@ pub fn paint(ui: &mut Ui, s: &State, _f: &FrameInfo) {
         super::button_face(ui, r, if hov { Look::Hover } else { Look::Off });
         label(ui, lf, r.cx(), r.cy(), 0, if hov { t.tx(0xffffff) } else { t.text }, name);
     }
+}
+
+fn articulate(ui: &mut Ui, s: &State, x: f32, y: f32) {
+    let f = Font::new(15);
+    let t = ui.t;
+    let set = s.piano_dlg.articulation;
+    label(ui, f, x + 18.0, y + 48.0, -1, t.text, "Gate length");
+    phrase_menu(ui, Rect::new(x + 120.0, y + 37.0, 110.0, 22.0), Act::GateMenu, &format!("{}%", set.gate), "Set the note length as a percentage");
+    let r = Rect::new(x + 13.0, y + 67.0, 218.0, 22.0);
+    let hover = ui.hit(r, Action::PianoDlg(Act::GateToOnset), "Use the time to the next note as the length before gating");
+    led(ui, x + 20.0, r.cy(), set.to_onset, hover, false);
+    label(ui, f, x + 31.0, r.cy(), -1, t.text, "Fit to next onset");
+}
+
+fn phrase_menu(ui: &mut Ui, r: Rect, act: Act, name: &str, hint: &'static str) {
+    let t = ui.t;
+    let hover = ui.hit(r, Action::PianoDlg(act), hint);
+    super::button_face(ui, r, if hover { Look::Hover } else { Look::Off });
+    label(ui, Font::new(14), r.x + 8.0, r.cy(), -1, t.text, name);
+    kit::triangle(ui.c, r.right() - 9.0, r.cy(), 4.0, Dir::Down, t.glyph);
 }
 
 fn properties(ui: &mut Ui, s: &State, x: f32, y: f32) {

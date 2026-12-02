@@ -32,11 +32,12 @@ pub enum Tool {
     Chop,
     Randomize,
     Properties,
+    Articulate,
 }
 
 impl Tool {
     /// How many there are (`Ui::pos`).
-    pub const COUNT: usize = 10;
+    pub const COUNT: usize = 11;
 
     pub fn title(self) -> &'static str {
         match self {
@@ -50,6 +51,7 @@ impl Tool {
             Tool::Chop => "Piano roll - chopper",
             Tool::Randomize => "Piano roll - randomizer",
             Tool::Properties => "Note properties",
+            Tool::Articulate => "Piano roll - articulate",
         }
     }
 
@@ -76,6 +78,7 @@ impl Tool {
             Tool::Chop => "Piano roll chop",
             Tool::Randomize => "Piano roll randomize",
             Tool::Properties => "Piano roll note properties",
+            Tool::Articulate => "Piano roll articulate",
         }
     }
 
@@ -91,6 +94,7 @@ impl Tool {
             Tool::Chop => "chopped",
             Tool::Randomize => "randomized",
             Tool::Properties => "updated note properties",
+            Tool::Articulate => "articulated notes",
         }
     }
 
@@ -199,6 +203,8 @@ pub enum Act {
     Scroll,
     PropertyField(crate::note_properties::Field),
     PropertyFlag(crate::note_properties::Flag),
+    GateMenu,
+    GateToOnset,
     Reset,
     Accept,
 }
@@ -238,6 +244,7 @@ pub struct Ui {
     pub chop_pat: chop::ChopPattern,
     pub rand: randomize::Settings,
     pub properties: Option<crate::note_properties::Draft>,
+    pub articulation: crate::piano_phrasing::Articulation,
     /// Limit's collapsed sections (`Act::Collapse`); a view setting, kept as it is.
     pub collapsed: [bool; 2],
     /// Limit's keyboard view: px from C0's left edge to the view's.
@@ -253,6 +260,7 @@ pub struct Ui {
     kept_chop: chop::Settings,
     kept_chop_pat: chop::ChopPattern,
     kept_rand: randomize::Settings,
+    kept_articulation: crate::piano_phrasing::Articulation,
     /// The Control lane Scale levels was last accepted on (its Center follows a new lane).
     kept_lane: Option<Lane>,
     /// Scale levels or LFO opened from the event editor's Tools: it works on the editor's control (event-editor.md §4).
@@ -451,6 +459,7 @@ pub fn open(s: &mut State, tool: Tool) {
         // The seeds go on from where they are (piano-randomize.md §2).
         Tool::Randomize => d.rand = randomize::Settings { pattern_seed: d.rand.pattern_seed, levels_seed: d.rand.levels_seed, ..d.kept_rand },
         Tool::Properties => return,
+        Tool::Articulate => d.articulation = d.kept_articulation,
     }
     preview(s);
 }
@@ -563,6 +572,16 @@ fn run(s: &mut State, step: Option<&'static str>) -> bool {
     let d = &s.piano_dlg;
     match d.tool {
         Tool::Properties => false,
+        Tool::Articulate => {
+            let set = d.articulation;
+            let ch = piano::channel(s);
+            let mut onsets: Vec<u32> = piano::notes(&s.session).iter().filter(|n| Some(n.channel) == ch && !n.muted() && !n.slide())
+                .map(|n| n.position).collect();
+            onsets.sort_unstable();
+            onsets.dedup();
+            let unit = u32::from((s.session.project.ppq / 4).max(1));
+            crate::piano_tools::apply_as(s, |_, notes| set.apply(notes, &onsets, unit), step)
+        }
         Tool::Flam => {
             let set = d.flam;
             let off = set.offset(u32::from(s.session.project.ppq.max(4)), s.tempo());
@@ -762,6 +781,7 @@ pub fn accept(s: &mut State) -> String {
         Tool::Chop => (d.kept_chop, d.kept_chop_pat) = (d.chop, d.chop_pat.clone()),
         Tool::Randomize => d.kept_rand = d.rand,
         Tool::Properties => {}
+        Tool::Articulate => d.kept_articulation = d.articulation,
     }
     let step = if on_events { crate::events::EDIT } else { tool.step() };
     if run(s, Some(step)) {
@@ -815,8 +835,10 @@ pub fn act(s: &mut State, a: Act) {
             Tool::Chop => (d.chop, d.chop_pat) = (chop::Settings::default(), chop::ChopPattern::default()),
             Tool::Randomize => d.rand = d.rand.reset(),
             Tool::Properties => return,
+            Tool::Articulate => d.articulation = Default::default(),
         },
         Act::RandPattern => d.rand.pattern = !d.rand.pattern,
+        Act::GateToOnset => d.articulation.to_onset = !d.articulation.to_onset,
         Act::RandLevels => d.rand.levels = !d.rand.levels,
         Act::Porta => d.rand.porta = !d.rand.porta,
         Act::Glue => d.rand.glue = !d.rand.glue,
@@ -882,6 +904,12 @@ pub fn scale_menu(scale: usize) -> Vec<PItem> {
 /// Limit's Snap ▸ menu.
 pub fn snap_menu(set: &limit::Settings) -> Vec<PItem> {
     limit::Snap::ALL.iter().map(|&m| PItem::new(m.name(), Cmd::Limit(LCmd::Snap(m))).mark(Mark::Radio(set.snap == m))).collect()
+}
+
+pub fn gate_menu(set: &crate::piano_phrasing::Articulation) -> Vec<PItem> {
+    [25, 50, 75, 90, 100, 110, 125].into_iter().map(|gate| {
+        PItem::new(format!("{gate}%"), Cmd::Piano(crate::piano_tools::NCmd::ArticulateGate(gate))).mark(Mark::Radio(set.gate == gate))
+    }).collect()
 }
 
 /// A pick from Limit's menus, or Randomize's Key and scale: it previews at once.
