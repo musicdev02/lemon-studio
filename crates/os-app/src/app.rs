@@ -2721,14 +2721,19 @@ impl App {
     fn save_new_version(&mut self) {
         let Some(path) = self.state.session.path.clone() else { return self.save(true) };
         let stem = path.file_stem().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-        let (base, n) = match stem.rsplit_once('_') {
-            Some((b, d)) if !b.is_empty() && !d.is_empty() && d.chars().all(|c| c.is_ascii_digit()) => (b.to_string(), d.parse::<u32>().unwrap_or(1)),
-            _ => (stem.clone(), 1),
-        };
+        let numbered = stem.rsplit_once('_')
+            .filter(|(base, digits)| !base.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|(base, digits)| digits.parse::<u64>().ok()?.checked_add(1).map(|next| (base, next)));
+        let (base, next) = numbered.unwrap_or((stem.as_str(), 2));
         let dir = path.parent().map(PathBuf::from).unwrap_or_default();
         let ext = crate::project_files::EXT;
-        let target = (n + 1..).map(|k| dir.join(format!("{base}_{k}.{ext}"))).find(|p| !p.exists()).expect("a free name");
-        self.save_to(target);
+        let Some(target) = (next..=u64::MAX).map(|k| dir.join(format!("{base}_{k}.{ext}")))
+            .find(|p| p.symlink_metadata().is_err())
+        else {
+            self.state.message = Some("Save failed: no free version number".into());
+            return;
+        };
+        self.save_to_kind(target, &mut |_| {}, WriteKind::NewProject);
     }
 
     /// The built-in recreations write their settings into the model as the file's own plugin state: Lemon Parametric
@@ -17631,6 +17636,67 @@ mod tests {
         assert_eq!(app.state.session.path.as_deref(), Some(dir.join("Song_3.lemon").as_path()));
         assert!(dir.join("Song_2.lemon").exists() && dir.join("Song_3.lemon").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_new_version_skips_a_dangling_numbered_path() {
+        let dir = std::env::temp_dir().join(format!("lemon-version-occupied-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("Song.lemon");
+        let link = dir.join("Song_2.lemon");
+        let absent = dir.join("Other project.lemon");
+        std::os::unix::fs::symlink(&absent, &link).unwrap();
+        let wave = dir.join("Take.wav");
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&wave).unwrap(), 44100, &[0.25; 8192]).unwrap();
+        let mut app = App::new(None);
+        app.state.session.project.get_mut().channels[0].sample_path = Some(wave.to_str().unwrap().into());
+        assert!(app.save_to_result(source.clone()));
+        let previous = std::fs::read(&source).unwrap();
+        app.state.set_tempo(141.0);
+        app.act(Action::MenuItem(0, views::menus::FILE_SAVE_VERSION));
+        let version = dir.join("Song_3.lemon");
+        assert_eq!(app.state.session.path.as_deref(), Some(version.as_path()));
+        assert!(!app.unsaved());
+        assert_eq!(std::fs::read_link(&link).unwrap(), absent);
+        assert!(!absent.exists());
+        assert_eq!(std::fs::read(source).unwrap(), previous);
+        let reopened = App::new(Some(version));
+        assert_eq!(reopened.state.tempo(), 141.0);
+        let stored = reopened.state.session.project.channels[0].sample_path.as_deref().unwrap();
+        assert_eq!(os_engine::sample::load_shared(std::path::Path::new(stored)).unwrap().left[0], 0.25);
+        os_engine::sample::set_thread_search_folders(Vec::new());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn save_new_version_preserves_a_path_created_during_serialization() {
+        let dir = std::env::temp_dir().join(format!("lemon-version-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("Song.lemon");
+        let target = dir.join("Song_2.lemon");
+        let mut app = App::new(None);
+        assert!(app.save_to_result(source.clone()));
+        let saved = std::fs::read(&source).unwrap();
+        app.state.set_tempo(141.0);
+        let project = app.state.session.project.clone();
+        let history = app.state.session.history.done;
+        assert!(!app.save_to_kind(target.clone(), &mut |_| {
+            std::fs::write(&target, &saved).unwrap();
+        }, WriteKind::NewProject));
+        assert_eq!(std::fs::read(&source).unwrap(), saved);
+        assert_eq!(std::fs::read(&target).unwrap(), saved);
+        assert_eq!(app.state.session.path.as_deref(), Some(source.as_path()));
+        assert_eq!(app.state.session.project, project);
+        assert_eq!(app.state.session.history.done, history);
+        assert!(app.unsaved());
+        app.act(Action::MenuItem(0, views::menus::FILE_SAVE_VERSION));
+        let version = dir.join("Song_3.lemon");
+        assert_eq!(app.state.session.path.as_deref(), Some(version.as_path()));
+        assert_eq!(crate::project_io::read(&version).unwrap().1.tempo, Some(141.0));
+        assert_eq!(std::fs::read(target).unwrap(), saved);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Projects save as .lemon files that open again; one opened from an FLP is never saved over: Save asks for a name,

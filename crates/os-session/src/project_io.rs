@@ -72,6 +72,7 @@ pub fn store_builtin_states(ses: &mut Session) {
 #[derive(Clone, Copy)]
 pub enum WriteKind<'a> {
     Project,
+    NewProject,
     FolderRename(&'a crate::project_files::FolderMedia),
     Copy,
     Archive,
@@ -79,7 +80,7 @@ pub enum WriteKind<'a> {
 
 impl WriteKind<'_> {
     pub fn is_project(self) -> bool {
-        matches!(self, Self::Project | Self::FolderRename(_))
+        matches!(self, Self::Project | Self::NewProject | Self::FolderRename(_))
     }
 }
 
@@ -128,7 +129,7 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut
     let relocated = match kind {
         WriteKind::Archive => Ok(Vec::new()),
         WriteKind::FolderRename(media) => media.apply(&mut proj),
-        WriteKind::Project | WriteKind::Copy => rebase_package_media(
+        WriteKind::Project | WriteKind::NewProject | WriteKind::Copy => rebase_package_media(
             &mut proj, &ses.settings, ses.path.as_deref().or(ses.template_source.as_deref()), target,
         ),
     };
@@ -170,6 +171,10 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut
         })
         .and_then(|()| file.to_bytes().map_err(|e| e.to_string()))
         .and_then(|b| {
+            if matches!(kind, WriteKind::NewProject) {
+                return crate::replace_file::create_new(target, &b)
+                    .map(|()| b.len() as u64).map_err(|e| format!("{}: {e}", target.display()));
+            }
             if !matches!(kind, WriteKind::Archive) {
                 backup_error = crate::backup::keep_overwritten(
                     target, crate::data_folder::backup_folder_for(&ses.settings, &proj, Some(target)),
