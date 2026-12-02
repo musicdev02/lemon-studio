@@ -1785,11 +1785,19 @@ impl Plugin {
 // passes through unchanged.
 impl os_engine::HostedEffect for Plugin {
     fn process_fx(&mut self, rate: u32, left: &mut [f32], right: &mut [f32]) {
-        self.effect(rate, left, right, None);
+        self.effect(rate, left, right, None, &mut []);
     }
 
     fn process_fx_keyed(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], key: (&[f32], &[f32])) {
-        self.effect(rate, left, right, Some(key));
+        self.effect(rate, left, right, Some(key), &mut []);
+    }
+
+    fn extra_outputs_fx(&self) -> usize {
+        self.outs.len().saturating_sub(1)
+    }
+
+    fn process_fx_extra(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], key: Option<(&[f32], &[f32])>, extra: &mut [f32]) {
+        self.effect(rate, left, right, key, extra);
     }
 
     fn reset_fx(&mut self) {
@@ -1807,7 +1815,8 @@ impl os_engine::HostedEffect for Plugin {
 
 impl Plugin {
     /// An effect's block: `left` / `right` processed in place, `key` for its first auxiliary input bus.
-    fn effect(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], key: Option<(&[f32], &[f32])>) {
+    fn effect(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], key: Option<(&[f32], &[f32])>, extra: &mut [f32]) {
+        extra.fill(0.0);
         if self.rate != rate {
             self.wanted_rate.store(rate, Ordering::Release);
             self.shared.attention.raise();
@@ -1828,6 +1837,7 @@ impl Plugin {
             ir.extend_from_slice(&right[at..at + n]);
             let key = key.map(|(a, b)| (&a[at..at + n], &b[at..at + n]));
             self.process_chunk(&mut left[at..at + n], &mut right[at..at + n], Some((&mut il[..], &mut ir[..])), key);
+            self.take_extra(extra, left.len(), at, n);
             at += n;
         }
         self.fx_in = (il, ir);

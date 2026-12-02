@@ -505,6 +505,32 @@ mod separate {
     }
 
     #[test]
+    fn a_hosted_effect_outputs_its_auxiliary_bus() {
+        use os_host::Library as _;
+        let probe = Arc::new(Probe::default());
+        probe.aux_output.store(true, Ordering::Release);
+        let m = test_module(&probe);
+        let id = m.plugins()[0].id.clone();
+        let p = m.create(&id).unwrap();
+        let mut p = p.lock().unwrap();
+        assert!(p.desc().is_effect());
+        assert!(p.activate(48000));
+        assert_eq!(p.extra_outputs_fx(), 1);
+        let n = MAX_FRAMES as usize + 17;
+        let (mut l, mut r) = ones(n);
+        let mut aux = vec![9.0; 4 * n];
+        p.process_fx_extra(48000, &mut l, &mut r, None, &mut aux);
+        assert!(l.iter().chain(&r).any(|&v| v != 0.0));
+        assert!(aux[..n].iter().all(|&v| v == 0.5));
+        assert!(aux[n..2 * n].iter().all(|&v| v == -0.5));
+        assert!(aux[2 * n..].iter().all(|&v| v == 0.0));
+        p.process_fx_extra(44100, &mut l, &mut r, None, &mut aux);
+        assert!(aux.iter().all(|&v| v == 0.0));
+        p.process_fx(48000, &mut l, &mut r);
+        assert!(l.iter().chain(&r).any(|&v| v != 0.0));
+    }
+
+    #[test]
     fn lists_only_audio_classes() {
         let probe = Arc::new(Probe::default());
         let m = test_module(&probe);

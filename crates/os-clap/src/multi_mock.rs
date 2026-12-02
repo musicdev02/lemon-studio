@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -19,6 +20,7 @@ use clap_sys::process::{clap_process, clap_process_status, CLAP_PROCESS_CONTINUE
 use clap_sys::version::CLAP_VERSION;
 
 pub const ID: &CStr = c"org.lemonstudio.test.multi";
+pub const EFFECT_ID: &CStr = c"org.lemonstudio.test.multi-effect";
 
 struct Shared<T>(T);
 // SAFETY: read-only tables of static strings.
@@ -39,16 +41,28 @@ static DESC: Shared<clap_plugin_descriptor> = Shared(clap_plugin_descriptor {
     features: FEATURES.0.as_ptr(),
 });
 
-unsafe extern "C" fn port_count(_: *const clap_plugin, is_input: bool) -> u32 {
+static EFFECT_FEATURES: Shared<[*const c_char; 2]> = Shared([c"audio-effect".as_ptr(), ptr::null()]);
+static EFFECT_DESC: Shared<clap_plugin_descriptor> = Shared(clap_plugin_descriptor {
+    id: EFFECT_ID.as_ptr(),
+    name: c"Multi Effect Test".as_ptr(),
+    features: EFFECT_FEATURES.0.as_ptr(),
+    ..DESC.0
+});
+
+fn effect(p: *const clap_plugin) -> bool {
+    unsafe { std::ptr::eq((*p).desc, &EFFECT_DESC.0) }
+}
+
+unsafe extern "C" fn port_count(p: *const clap_plugin, is_input: bool) -> u32 {
     if is_input {
-        0
+        u32::from(effect(p))
     } else {
         2
     }
 }
 
-unsafe extern "C" fn port_get(_: *const clap_plugin, index: u32, is_input: bool, info: *mut clap_audio_port_info) -> bool {
-    if is_input || index > 1 {
+unsafe extern "C" fn port_get(p: *const clap_plugin, index: u32, is_input: bool, info: *mut clap_audio_port_info) -> bool {
+    if index >= unsafe { port_count(p, is_input) } {
         return false;
     }
     let i = unsafe { &mut *info };
@@ -93,7 +107,13 @@ unsafe extern "C" fn process(_: *const clap_plugin, p: *const clap_process) -> c
                 (_, 0) => 0.5,
                 _ => -0.5,
             };
-            unsafe { std::slice::from_raw_parts_mut(ch, n) }.fill(v);
+            let output = unsafe { std::slice::from_raw_parts_mut(ch, n) };
+            if k == 0 && p.audio_inputs_count > 0 {
+                let input = unsafe { std::slice::from_raw_parts(*(*p.audio_inputs).data32.add(c), n) };
+                output.iter_mut().zip(input).for_each(|(dst, src)| *dst = 2.0 * src);
+            } else {
+                output.fill(v);
+            }
         }
     }
     CLAP_PROCESS_CONTINUE
@@ -108,16 +128,21 @@ unsafe extern "C" fn get_extension(_: *const clap_plugin, id: *const c_char) -> 
 }
 
 unsafe extern "C" fn count(_: *const clap_plugin_factory) -> u32 {
-    1
+    2
 }
 
-unsafe extern "C" fn descriptor(_: *const clap_plugin_factory, _: u32) -> *const clap_plugin_descriptor {
-    &DESC.0
+unsafe extern "C" fn descriptor(_: *const clap_plugin_factory, i: u32) -> *const clap_plugin_descriptor {
+    match i {
+        0 => &DESC.0,
+        1 => &EFFECT_DESC.0,
+        _ => ptr::null(),
+    }
 }
 
-unsafe extern "C" fn create(_: *const clap_plugin_factory, _host: *const clap_host, _id: *const c_char) -> *const clap_plugin {
+unsafe extern "C" fn create(_: *const clap_plugin_factory, _host: *const clap_host, id: *const c_char) -> *const clap_plugin {
+    let desc = if unsafe { CStr::from_ptr(id) } == EFFECT_ID { &EFFECT_DESC.0 } else { &DESC.0 };
     Box::into_raw(Box::new(clap_plugin {
-        desc: &DESC.0,
+        desc,
         plugin_data: ptr::null_mut(),
         init: Some(yes),
         destroy: Some(destroy),

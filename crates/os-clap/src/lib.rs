@@ -2453,7 +2453,7 @@ impl Plugin {
 // activated it at the stream's rate the sound passes through unchanged.
 impl os_engine::HostedEffect for Plugin {
     fn process_fx(&mut self, rate: u32, left: &mut [f32], right: &mut [f32]) {
-        self.effect(rate, left, right, None);
+        self.effect(rate, left, right, None, &mut []);
     }
 
     fn param_range_fx(&self, index: usize) -> Option<(f64, f64)> {
@@ -2461,7 +2461,15 @@ impl os_engine::HostedEffect for Plugin {
     }
 
     fn process_fx_keyed(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], key: (&[f32], &[f32])) {
-        self.effect(rate, left, right, Some(key));
+        self.effect(rate, left, right, Some(key), &mut []);
+    }
+
+    fn extra_outputs_fx(&self) -> usize {
+        self.aux_outs.len()
+    }
+
+    fn process_fx_extra(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], key: Option<(&[f32], &[f32])>, extra: &mut [f32]) {
+        self.effect(rate, left, right, key, extra);
     }
 
     fn reset_fx(&mut self) {
@@ -2493,7 +2501,8 @@ fn control_value(bend: u16, fine: Option<u8>) -> f32 {
 
 impl Plugin {
     /// An effect's block: `left` / `right` processed in place, `key` for its sidechain port.
-    fn effect(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], key: Option<(&[f32], &[f32])>) {
+    fn effect(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], key: Option<(&[f32], &[f32])>, extra: &mut [f32]) {
+        extra.fill(0.0);
         if self.rate != rate {
             self.wanted_rate.store(rate, Ordering::Release);
             self.host_data.attention.raise();
@@ -2525,6 +2534,7 @@ impl Plugin {
             ir.extend_from_slice(&right[at..at + n]);
             let key = key.map(|(a, b)| (&a[at..at + n], &b[at..at + n]));
             self.process_chunk_in(&mut left[at..at + n], &mut right[at..at + n], Some((&mut il[..], &mut ir[..])), key);
+            self.take_extra(extra, left.len(), at, n);
             at += n;
         }
         self.fx_in = (il, ir);
@@ -2677,6 +2687,32 @@ mod tests {
         p.audio_ports = ptr::null();
         p.read_ports();
         assert_eq!((p.ins, p.outs), (2, 2));
+    }
+
+    #[test]
+    fn a_hosted_effect_outputs_its_auxiliary_bus() {
+        use os_host::Library as _;
+        let entry = (&multi_mock::ENTRY as *const clap_plugin_entry).cast();
+        let lib = unsafe { Library::from_entry(entry, Path::new("Multi Test.clap")) }.unwrap();
+        let p = lib.create(multi_mock::EFFECT_ID.to_str().unwrap()).unwrap();
+        let mut p = p.lock().unwrap();
+        assert!(p.desc().is_effect());
+        assert!(p.activate(48000));
+        assert_eq!(p.extra_outputs_fx(), 1);
+        let n = MAX_FRAMES as usize + 17;
+        let (mut l, mut r) = (vec![0.25; n], vec![-0.125; n]);
+        let mut aux = vec![9.0; 4 * n];
+        p.process_fx_extra(48000, &mut l, &mut r, None, &mut aux);
+        assert!(l.iter().all(|&v| v == 0.5) && r.iter().all(|&v| v == -0.25));
+        assert!(aux[..n].iter().all(|&v| v == 0.5));
+        assert!(aux[n..2 * n].iter().all(|&v| v == -0.5));
+        assert!(aux[2 * n..].iter().all(|&v| v == 0.0));
+        // Silent extras on a rate mismatch, including data left from the previous block.
+        p.process_fx_extra(44100, &mut l, &mut r, None, &mut aux);
+        assert!(aux.iter().all(|&v| v == 0.0));
+        assert!(l.iter().all(|&v| v == 0.5) && r.iter().all(|&v| v == -0.25));
+        p.process_fx(48000, &mut l, &mut r);
+        assert!(l.iter().all(|&v| v == 1.0) && r.iter().all(|&v| v == -0.5));
     }
 
     /// A second output port is the plugin's first extra output, by its port's name: `process` leaves it out, and

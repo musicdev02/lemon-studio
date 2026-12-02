@@ -224,6 +224,20 @@ impl<P: Plugin> HostedEffect for Guarded<P> {
         self.run((), |p| p.process_fx_keyed(rate, left, right, key));
         self.meter.add(t0.elapsed());
     }
+    fn extra_outputs_fx(&self) -> usize {
+        self.look(0, |p| p.extra_outputs_fx())
+    }
+    fn process_fx_extra(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], key: Option<(&[f32], &[f32])>, extra: &mut [f32]) {
+        let t0 = Instant::now();
+        let returned = self.run(false, |p| {
+            p.process_fx_extra(rate, left, right, key, extra);
+            true
+        });
+        self.meter.add(t0.elapsed());
+        if !returned {
+            extra.fill(0.0);
+        }
+    }
     fn reset_fx(&mut self) {
         self.run((), |p| p.reset_fx())
     }
@@ -419,6 +433,14 @@ mod tests {
             self.maybe_crash();
             l.iter_mut().chain(r.iter_mut()).for_each(|v| *v *= 2.0);
         }
+        fn extra_outputs_fx(&self) -> usize {
+            1
+        }
+
+        fn process_fx_extra(&mut self, rate: u32, l: &mut [f32], r: &mut [f32], _: Option<(&[f32], &[f32])>, extra: &mut [f32]) {
+            extra.fill(0.5);
+            self.process_fx(rate, l, r);
+        }
     }
 
     impl Plugin for Crashy {
@@ -493,7 +515,11 @@ mod tests {
         let before = attention.count();
         crash.store(true, Ordering::Relaxed);
         let (mut l, mut r) = ([0.25f32; 4], [0.25f32; 4]);
-        p.lock().unwrap().process_fx(48000, &mut l, &mut r);
+        let mut aux = [9.0; 8];
+        assert_eq!(p.lock().unwrap().extra_outputs_fx(), 1);
+        p.lock().unwrap().process_fx_extra(48000, &mut l, &mut r, None, &mut aux);
+        assert_eq!(aux, [0.0; 8], "the faulting block carries no half-written auxiliary audio");
+        assert_eq!(p.lock().unwrap().extra_outputs_fx(), 0);
         assert_eq!(p.lock().unwrap().stopped(), Some(0xC000_0005));
         assert!(attention.count() > before, "the UI hears of the stop without polling");
         crash.store(false, Ordering::Relaxed);

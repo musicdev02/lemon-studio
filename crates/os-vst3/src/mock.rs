@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -50,6 +51,7 @@ pub struct Probe {
     pub latency: AtomicU32,
     /// The controller has the extra parameter.
     pub extra: AtomicBool,
+    pub aux_output: AtomicBool,
     /// Gain points the processor received (offset, value), in order.
     pub gain_points: Mutex<Vec<(i32, f64)>>,
     /// The controller object, for simulating edits in its editor.
@@ -269,21 +271,21 @@ impl IComponent for Component {
         kNotImplemented
     }
 
-    unsafe fn get_bus_count(&self, type_: MediaType, _dir: BusDirection) -> i32 {
-        // One stereo audio input and output, no event buses.
-        i32::from(type_ == 0)
+    unsafe fn get_bus_count(&self, type_: MediaType, dir: BusDirection) -> i32 {
+        // One stereo audio input and output, and optionally a second stereo output.
+        if type_ != 0 { 0 } else { 1 + i32::from(dir == 1 && self.probe.aux_output.load(Ordering::Acquire)) }
     }
 
     unsafe fn get_bus_info(&self, type_: MediaType, dir: BusDirection, index: i32, info: *mut BusInfo) -> tresult {
-        if type_ != 0 || index != 0 {
+        if index < 0 || index >= unsafe { self.get_bus_count(type_, dir) } {
             return kInvalidArgument;
         }
         let info = unsafe { &mut *info };
         info.media_type = 0;
         info.direction = dir;
         info.channel_count = 2;
-        copy_w(&mut info.name, if dir == 0 { "In" } else { "Out" });
-        info.bus_type = 0;
+        copy_w(&mut info.name, if index != 0 { "Aux" } else if dir == 0 { "In" } else { "Out" });
+        info.bus_type = index;
         info.flags = 1;
         kResultOk
     }
@@ -381,7 +383,7 @@ impl IAudioProcessor for Component {
         let n = d.num_samples.max(0) as usize;
         let mut peak = 0f32;
         let mut g = self.gain.get();
-        if n > 0 && d.num_inputs == 1 && d.num_outputs == 1 {
+        if n > 0 && d.num_inputs == 1 && d.num_outputs > 0 {
             unsafe {
                 let (ib, ob) = (&*d.inputs, &*d.outputs);
                 for c in 0..2 {
@@ -398,6 +400,13 @@ impl IAudioProcessor for Component {
                     }
                     g = gc;
                 }
+            }
+        }
+        if n > 0 && d.num_outputs == 2 {
+            unsafe {
+                let aux = (*d.outputs.add(1)).buffers as *mut *mut f32;
+                std::slice::from_raw_parts_mut(*aux, n).fill(0.5);
+                std::slice::from_raw_parts_mut(*aux.add(1), n).fill(-0.5);
             }
         }
         if let Some(&(_, v)) = points.last() {
