@@ -46,6 +46,26 @@ Autosave timer) and the plugins of the last scan as the window's app would. The 
 `~/Library/Application Support/Lemon Studio/` on macOS, `~/.config/Lemon Studio/` on Linux (`$XDG_CONFIG_HOME` when
 set) and `%APPDATA%\Lemon Studio\` on Windows; `OPENSTUDIO_USER_DIR` overrides it.
 
+## Applying a batch in the piano roll
+
+The piano roll's Options and Tools menus both offer **Apply note commands (JSON)…**. Choose a JSON file containing
+an array of `add_notes` and `set_notes` commands. The batch uses the open pattern and channel. Omit their IDs to make
+the file reusable, or supply IDs that match the open piano roll. Note positions and lengths use the project's ticks.
+
+```json
+[
+  {"op": "add_notes", "notes": [
+    {"position": 0, "length": 48, "key": 60},
+    {"position": 48, "length": 48, "key": 67, "velocity": 108, "release": 96}
+  ]}
+]
+```
+
+`add_notes` adds new notes. `set_notes` replaces the open channel's notes in this pattern. It can keep existing note
+IDs returned by the `notes` method. The whole batch is one Undo step, and an invalid command rolls back the entire
+batch. For a script that reads live project data or calls other project methods, run the client against the local
+socket described above.
+
 ## Levels
 
 | Level | Allows |

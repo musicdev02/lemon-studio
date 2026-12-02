@@ -2363,6 +2363,15 @@ impl App {
                     self.midi_file_chosen(p, piano);
                 }
             }
+            Then::NoteBatch(target) => {
+                if let Some(path) = file {
+                    let result = crate::note_batch::apply_file(&mut self.state, target, &path);
+                    self.say(match result {
+                        Ok(count) => format!("Applied {count} piano note commands"),
+                        Err(error) => format!("Could not apply note commands: {error}"),
+                    });
+                }
+            }
             Then::MidiExport(piano) => {
                 if let Some(p) = file {
                     self.midi_export_chosen(p, piano);

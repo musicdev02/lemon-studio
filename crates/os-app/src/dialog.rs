@@ -121,6 +121,7 @@ pub enum Then {
     ClientSave(PathBuf),
     /// The MIDI file to import (`crate::midi_file`); true: from the piano roll.
     MidiImport(bool),
+    NoteBatch(crate::note_batch::Target),
     /// Where to export a MIDI file; true: the piano roll's channel.
     MidiExport(bool),
     /// File ▸ FL Studio factory content folder: the folder picked (`App::set_factory_folder`).

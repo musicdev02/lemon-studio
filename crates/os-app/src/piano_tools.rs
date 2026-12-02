@@ -61,6 +61,7 @@ pub enum NCmd {
     NewNoteFlag(crate::note_properties::Flag),
     ArticulateGate(u8),
     RiffChange(crate::piano_phrasing::RiffChange),
+    ImportNoteBatch,
 }
 
 fn item(label: &'static str, c: NCmd) -> PItem {
@@ -126,6 +127,7 @@ pub fn options_menu(s: &State, x: f32, y: f32) -> Popup {
         PItem::head("File"),
         PItem::new("Import MIDI file...", Cmd::MidiImport(true)),
         PItem::new("Export as MIDI file...", Cmd::MidiExport(true)),
+        item("Apply note commands (JSON)...", ImportNoteBatch),
         PItem::head("Edit"),
         item("Note properties...", Properties),
         item("Duplicate", Duplicate).key("Ctrl+B"),
@@ -155,6 +157,7 @@ pub fn tools_menu(s: &State, x: f32, y: f32) -> Popup {
         PItem::head("File"),
         PItem::new("Import MIDI file...", Cmd::MidiImport(true)),
         PItem::new("Export as MIDI file...", Cmd::MidiExport(true)),
+        item("Apply note commands (JSON)...", ImportNoteBatch),
         PItem::head("Edit"),
         item("Duplicate", Duplicate).key("Ctrl+B"),
         item("Glue", Glue).key("Ctrl+G"),
@@ -549,6 +552,10 @@ pub fn run(app: &mut App, cmd: NCmd) -> Option<String> {
                 s.piano_dlg.riff.change(change);
                 crate::piano_dlg::preview(s);
             }
+            return None;
+        }
+        NCmd::ImportNoteBatch => {
+            crate::note_batch::choose(app);
             return None;
         }
     };
