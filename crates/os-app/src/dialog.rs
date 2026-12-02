@@ -136,7 +136,7 @@ pub enum Then {
     SaveTemplate,
     /// FILE ▸ Save to new project folder...: the folder the new project folder goes in.
     NewProjectFolder,
-    /// The Delete unused files question: Yes deletes these files, then saves the project.
+    /// The Delete unused files question: Yes saves the project before deleting these confirmed unused files.
     DeleteUnused(Vec<PathBuf>),
     /// The External input question for this mixer track: Yes switches it to External input only (spec:
     /// audio/track-io.md §1.4).
@@ -168,6 +168,8 @@ pub enum Next {
     ImportMidi(PathBuf),
     /// FILE ▸ Revert to last backup: this backup opened as the project (`crate::project_files`).
     Revert(PathBuf),
+    /// Clean up an imported project after it has been saved to a native file.
+    CleanUp,
     /// FILE ▸ New from template ▸: a new project from this template file (None: Empty).
     Template(Option<PathBuf>),
 }

@@ -2198,6 +2198,7 @@ impl App {
             Next::Open(p) => self.open(p),
             Next::ImportMidi(p) => self.import_pending(p),
             Next::Revert(b) => self.revert_from(b),
+            Next::CleanUp => self.delete_unused_confirm(true),
             Next::Template(f) => self.new_from_pick(f),
         }
         self.invalidate();

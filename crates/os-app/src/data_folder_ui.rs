@@ -49,10 +49,13 @@ pub fn path_text(s: &State) -> String {
     folder(s).map_or_else(|| NONE_TEXT.to_string(), |d| format!("{}{}", d.display(), std::path::MAIN_SEPARATOR))
 }
 
-/// Whether Rename can be used: the project has a data folder and was saved (spec: ui/data-folder.md §1).
+/// Whether the native project has a saved data folder to rename (spec: ui/data-folder.md §1).
 pub fn can_rename(s: &State) -> bool {
-    s.session.path.is_some() && choice(&s.session.project) != DataFolder::NONE && folder(s).is_some()
+    s.session.path.as_deref().is_some_and(|p| !crate::project_files::is_flp(p))
+        && choice(&s.session.project) != DataFolder::NONE && folder(s).is_some()
 }
+
+pub(crate) const RENAME_IMPORT_HINT: &str = "Save a Lemon Studio project before renaming it";
 
 /// What a save writes into event 202 (`App::write_project`): the data folder in use, which for "relative" is the
 /// project file's folder, whatever 202 said (spec: ui/data-folder.md §2: "the next save wrote that folder into 202").
@@ -228,6 +231,9 @@ impl App {
     /// to the backups, as on any save). A name that is taken is refused with a message, and nothing changes.
     pub fn rename_project(&mut self, name: &str, folder_name: Option<&str>) {
         let Some(file) = self.state.session.path.clone() else { return };
+        if crate::project_files::is_flp(&file) {
+            return self.tell(Kind::Info, "Rename project", spans(&[RENAME_IMPORT_HINT]));
+        }
         // The folder's rename (old, new), where the project file is after it, and its new name.
         let folder_move = match folder_name.map(str::trim) {
             Some(f) => {
@@ -466,7 +472,7 @@ mod tests {
         assert_eq!(choice(&app.state.session.project), DataFolder::RELATIVE);
         assert_eq!(app.state.message.as_deref(), Some("Data folder: Store data relative to the project file"));
         // Saved: Rename and Copy work; the path shows the folder.
-        app.save_to(dir.join("p.flp"));
+        app.save_to(dir.join("p.lemon"));
         app.paint(&mut c, None);
         let r = hit(&app, &Action::Settings(SAct::Button(RENAME))).expect("Rename works");
         assert_eq!(app.hits.iter().rev().find(|h| h.rect == r).unwrap().hint, RENAME_HINT);
@@ -475,12 +481,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A project saved as `<dir>/<name>/<name>.flp` with "relative": its data folder is `<dir>/<name>`.
-    fn saved_with_folder(dir: &Path, name: &str) -> App {
+    /// A project saved under its own folder with the relative data-folder choice.
+    fn saved_with_folder(dir: &Path, name: &str, extension: &str) -> App {
         let mut app = App::new(None);
         app.set_data_folder_choice(DataFolder::RELATIVE);
         std::fs::create_dir_all(dir.join(name)).unwrap();
-        app.save_to(dir.join(name).join(format!("{name}.flp")));
+        app.save_to(dir.join(name).join(format!("{name}.{extension}")));
         assert_eq!(folder(&app.state), Some(dir.join(name)));
         app
     }
@@ -499,7 +505,7 @@ mod tests {
     #[test]
     fn copy_used_samples() {
         let dir = scratch("copy");
-        let mut app = saved_with_folder(&dir, "song");
+        let mut app = saved_with_folder(&dir, "song", "flp");
         let kick = dir.join("lib").join("kick.wav");
         file(&kick, 12);
         app.state.session.project.get_mut().channels[0].sample_path = Some(kick.to_string_lossy().into_owned());
@@ -540,7 +546,7 @@ mod tests {
     #[test]
     fn the_folder_button() {
         let dir = scratch("pick");
-        let mut app = saved_with_folder(&dir, "song");
+        let mut app = saved_with_folder(&dir, "song", "flp");
         let kick = dir.join("lib").join("kick.wav");
         file(&kick, 12);
         app.state.session.project.get_mut().channels[0].sample_path = Some(kick.to_string_lossy().into_owned());
@@ -571,6 +577,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn renaming_an_imported_flp_preserves_the_source() {
+        let dir = scratch("rename-import");
+        let original = dir.join("Original.flp");
+        let mut seed = App::new(None);
+        seed.set_data_folder_choice(DataFolder::RELATIVE);
+        seed.save_to(original.clone());
+        let bytes = std::fs::read(&original).unwrap();
+        let mut app = App::new(Some(original.clone()));
+        assert_eq!(folder(&app.state).as_deref(), Some(dir.as_path()));
+        assert!(!can_rename(&app.state));
+        app.rename_project("Renamed", None);
+        assert_eq!(std::fs::read(&original).unwrap(), bytes);
+        assert_eq!(app.state.session.path.as_ref(), Some(&original));
+        assert!(!dir.join("Renamed.flp").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Rename (spec: ui/data-folder.md §6): the form holds the names (the project's selected), Rename asks for
     /// confirmation; Yes renames the folder and the file in it, the samples inside follow, and the project is saved (the
     /// replaced file goes to Backup). A name that is taken is refused and nothing changes; unticked, only the file is
@@ -580,11 +604,11 @@ mod tests {
         use crate::project_forms::{Form, Rename};
         use crate::keys::{Key, NamedKey};
         let dir = scratch("rename");
-        let mut app = saved_with_folder(&dir, "t2spec");
+        let mut app = saved_with_folder(&dir, "t2spec", "lemon");
         let kick = dir.join("t2spec").join(SAMPLES_DIR).join("kick.wav");
         file(&kick, 12);
         app.state.session.project.get_mut().channels[0].sample_path = Some(kick.to_string_lossy().into_owned());
-        app.save_to(dir.join("t2spec").join("t2spec.flp"));
+        app.save_to(dir.join("t2spec").join("t2spec.lemon"));
         app.open_rename();
         let form = |app: &App| match &app.state.dialogs.last().unwrap().body {
             crate::dialog::Body::Project(Form::Rename(f)) => f.clone(),
@@ -600,10 +624,10 @@ mod tests {
         assert_eq!(top_msg(&app).map(|m| (m.0, m.1)), Some(("Confirmation".into(), "Are you sure you want to rename this project and its data folder?".into())));
         app.dialog_click(crate::dialog::DHit::Button(0));
         let new = dir.join("T3");
-        assert!(!dir.join("t2spec").exists() && new.join("T3.flp").is_file() && !new.join("t2spec.flp").exists());
-        assert_eq!(app.state.session.path, Some(new.join("T3.flp")));
+        assert!(!dir.join("t2spec").exists() && new.join("T3.lemon").is_file() && !new.join("t2spec.lemon").exists());
+        assert_eq!(app.state.session.path, Some(new.join("T3.lemon")));
         let moved = new.join(SAMPLES_DIR).join("kick.wav");
-        let opened = App::new(Some(new.join("T3.flp")));
+        let opened = App::new(Some(new.join("T3.lemon")));
         assert_eq!(opened.state.session.project.channels[0].sample_path.as_deref(), Some(moved.to_string_lossy().as_ref()));
         assert_eq!(opened.state.session.project.data_folder.clone().unwrap().folder, folder_text(&new), "the save wrote the folder");
         let backups: Vec<String> = std::fs::read_dir(new.join(BACKUP_DIR)).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
@@ -612,7 +636,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("Taken")).unwrap();
         app.rename_project("Taken", Some("Taken"));
         assert_eq!(top_msg(&app).map(|m| m.0), Some(Rename::TITLE.to_string()));
-        assert!(new.join("T3.flp").is_file() && app.state.session.path == Some(new.join("T3.flp")));
+        assert!(new.join("T3.lemon").is_file() && app.state.session.path == Some(new.join("T3.lemon")));
         app.dialog_click(crate::dialog::DHit::Button(0));
         // Unticked: only the file.
         app.open_rename();
@@ -621,7 +645,7 @@ mod tests {
         app.key(&Key::Named(NamedKey::Enter), false, false);
         assert_eq!(top_msg(&app).map(|m| m.1), Some("Are you sure you want to rename this project?".into()));
         app.dialog_click(crate::dialog::DHit::Button(0));
-        assert!(new.join("T4.flp").is_file() && !new.join("T3.flp").exists());
+        assert!(new.join("T4.lemon").is_file() && !new.join("T3.lemon").exists());
         // Cancel and an empty name do nothing.
         app.open_rename();
         app.key(&Key::Named(NamedKey::Backspace), false, false);
@@ -630,7 +654,7 @@ mod tests {
         app.dialog_click(crate::dialog::DHit::Button(0));
         app.key(&Key::Named(NamedKey::Escape), false, false);
         assert!(app.state.dialogs.is_empty());
-        assert!(new.join("T4.flp").is_file());
+        assert!(new.join("T4.lemon").is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -639,7 +663,7 @@ mod tests {
     fn the_rename_form_is_drawn() {
         let Ok(mut c) = os_ui::Canvas::new(1920, 1080, 1.0) else { return };
         let dir = scratch("rename_ui");
-        let mut app = saved_with_folder(&dir, "p");
+        let mut app = saved_with_folder(&dir, "p", "lemon");
         app.open_settings(settings::PROJECT);
         app.paint(&mut c, None);
         let r = hit(&app, &Action::Settings(SAct::Button(RENAME))).expect("Rename works");
@@ -669,7 +693,7 @@ mod tests {
             view::rows(&app.state)
         };
         assert!(!shown(&mut app).iter().any(|r| r.key == key), "no data folder: no entry");
-        let mut app = saved_with_folder(&dir, "song");
+        let mut app = saved_with_folder(&dir, "song", "flp");
         file(&dir.join("song").join(SAMPLES_DIR).join("kick.wav"), 4);
         let rows = shown(&mut app);
         let i = rows.iter().position(|r| r.key == key).expect("Project data");

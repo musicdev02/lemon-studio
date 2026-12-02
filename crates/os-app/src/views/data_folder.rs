@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -49,14 +50,19 @@ pub fn paint_row(ui: &mut Ui, s: &State, row: &Row, g: Rect, x0: f32, y: f32, h:
             ui.c.text(f, b.right() + 8.0, ty, if hov { t.glyph } else { t.text }, label);
         }
         Row::DataFolder => {
-            // Rename: greyed without a data folder or for a project never saved.
+            // Rename requires a saved native project with a data folder.
             let b = Rect::new(x0, y + 4.0, 76.0, 24.0);
             let on = crate::data_folder_ui::can_rename(s);
             let hov = if on {
                 ui.hit(b, Action::Settings(SAct::Button(RENAME)), RENAME_HINT)
             } else {
                 // Greyed: the hint shows, a click acts as on the page's body.
-                ui.hit(b, Action::Settings(SAct::Body), RENAME_HINT);
+                let hint = if s.session.path.as_deref().is_some_and(crate::project_files::is_flp) {
+                    crate::data_folder_ui::RENAME_IMPORT_HINT
+                } else {
+                    RENAME_HINT
+                };
+                ui.hit(b, Action::Settings(SAct::Body), hint);
                 false
             };
             button_face(ui, b, hov);

@@ -161,12 +161,18 @@ impl App {
         crate::data_folder_ui::reread(&self.state);
     }
 
-    /// FILE / TOOLS ▸ Delete unused files and save project: the data folder's files the project does not use
-    /// (`unused_files`) are listed in a Yes / No question; Yes saves the project before deleting them. With none, it only saves. A
-    /// data folder that holds other project files is not looked in.
+    /// FILE / TOOLS ▸ Clean up and save. An imported FLP first needs a native save.
     pub fn delete_unused_ask(&mut self) {
+        self.delete_unused_confirm(false);
+    }
+
+    /// Asks about the unused files in the data folder, or saves directly if none were found.
+    pub(crate) fn delete_unused_confirm(&mut self, already_saved: bool) {
         const TITLE: &str = "Clean up";
         let Some(path) = self.state.session.path.clone() else { return };
+        if is_flp(&path) {
+            return self.save_file_dialog(Some(Next::CleanUp));
+        }
         let dir = crate::data_folder_ui::folder(&self.state).filter(|d| d.is_dir());
         if let Some(d) = dir.as_ref().filter(|d| shared_folder(d, &path)) {
             let text = spans(&["The data folder ", &d.display().to_string(), " holds other projects too: no files were deleted."]);
@@ -174,7 +180,7 @@ impl App {
         }
         let files = dir.as_deref().map(|d| unused_files(d, &media_files(&self.state.session))).unwrap_or_default();
         if files.is_empty() {
-            if self.save_to_result(path) {
+            if already_saved || self.save_to_result(path) {
                 self.prefix_message("No unused files");
             }
             return;
@@ -198,7 +204,7 @@ impl App {
         }
         let Some(path) = self.state.session.path.clone() else { return };
         let Some(dir) = crate::data_folder_ui::folder(&self.state) else { return };
-        if shared_folder(&dir, &path) || !self.save_to_result(path) {
+        if is_flp(&path) || shared_folder(&dir, &path) || !self.save_to_result(path) {
             return;
         }
         let current = unused_files(&dir, &media_files(&self.state.session));
@@ -342,7 +348,7 @@ mod tests {
         assert_eq!(found, [dir.join("Recorded").join("take 1.wav"), dir.join("Samples").join("old.wav"), dir.join("Samples").join("sub").join("deep.wav")]);
         // The project in the folder, with a channel on old.wav.
         let mut app = App::new(None);
-        let song = dir.join("song.flp");
+        let song = dir.join("song.lemon");
         app.state.session.project.get_mut().data_folder = Some(DataFolder { choice: DataFolder::RELATIVE, folder: String::new() });
         app.save_to(song.clone());
         if let Some(ch) = app.state.session.project.get_mut().channels.first_mut() {
@@ -367,6 +373,33 @@ mod tests {
         app.delete_unused_ask();
         assert!(app.modal_open() && dir.join("Samples").join("again.wav").is_file());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_of_an_import_saves_a_native_copy() {
+        let dir = scratch("cleanup_import");
+        let original = dir.join("Original.flp");
+        let converted = dir.join("Converted.lemon");
+        App::new(None).save_to(original.clone());
+        let bytes = std::fs::read(&original).unwrap();
+        let mut app = App::new(Some(original.clone()));
+        assert_eq!(app.state.session.path.as_ref(), Some(&original));
+        app.state.set_tempo(149.0);
+
+        let (_, count) = crate::dialog::fake::shown();
+        crate::dialog::fake::answer(None);
+        app.delete_unused_ask();
+        assert_eq!(crate::dialog::fake::shown().1, count + 1);
+        assert_eq!(std::fs::read(&original).unwrap(), bytes);
+        assert!(app.unsaved());
+
+        crate::dialog::fake::answer(Some(converted.clone()));
+        app.delete_unused_ask();
+        assert_eq!(app.state.session.path.as_ref(), Some(&converted));
+        assert_eq!(crate::project_io::read(&converted).unwrap().1.tempo, Some(149.0));
+        assert_eq!(std::fs::read(&original).unwrap(), bytes);
+        assert!(!app.unsaved());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
