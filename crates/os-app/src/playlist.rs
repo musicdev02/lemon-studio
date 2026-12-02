@@ -719,6 +719,55 @@ pub enum ThemeCmd {
     Show(usize),
 }
 
+/// The point's identity and the units and value shown when its edit began.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PointValueEdit {
+    channel: u32,
+    point: u32,
+    pub unit: PointUnit,
+    shown: f64,
+}
+
+impl PointValueEdit {
+    fn open(s: &mut State, ch: u16, i: usize) -> Option<Self> {
+        crate::control_ui::settle_ids(s);
+        let channel = s.session.project.channel(ch)?.id.0;
+        let automation = s.session.project.automation(ch)?;
+        let point = automation.points.get(i)?;
+        Some(Self { channel, point: point.id.0, unit: point_unit(automation), shown: point.value })
+    }
+
+    fn text(self) -> String {
+        match self.unit {
+            PointUnit::Bpm => format!("{:.3} BPM", auto_tempo(self.shown)),
+            PointUnit::Pitch { min, max } => format!("{:+.0} cents", min + ((max - min) * self.shown).round_ties_even()),
+            PointUnit::Normalized => format!("{:.1}%", self.shown * 100.0),
+        }
+    }
+
+    fn accept(self, s: &mut State, text: &str) -> Result<(), &'static str> {
+        if text == self.text() {
+            return Ok(());
+        }
+        let ch = s.session.project.channels.iter().find(|channel| channel.id.0 == self.channel)
+            .ok_or("This automation clip is gone")?.index;
+        let auto = s.session.project.automation(ch).ok_or("This automation clip is gone")?;
+        let i = auto.points.iter().position(|point| point.id.0 == self.point).ok_or("This automation point is gone")?;
+        if point_unit(auto) != self.unit {
+            return Err("The point's units changed. Open its value editor again.");
+        }
+        let value = parse_point_value(self.unit, text).ok_or(match self.unit {
+            PointUnit::Normalized => "Enter a percentage or a normalized value",
+            PointUnit::Bpm => "Enter BPM or a percentage",
+            PointUnit::Pitch { .. } => "Enter cents, semitones, or a percentage",
+        })?;
+        if value != auto.points[i].value {
+            auto_edit(s, ch, |s| set_point_value(&mut s.session, ch, i, value));
+        }
+        Ok(())
+    }
+}
+
 /// What an inline text box edits.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum EditTarget {
@@ -731,7 +780,7 @@ pub enum EditTarget {
     /// Add two...: the base name of the markers at the time selection's start and end (§7a).
     MarkerTwo(u32, u32),
     InternalMapping(u32),
-    PointValue(u16, usize),
+    PointValue(PointValueEdit),
     ClipHandleValue(u32, Handle),
     PatternName(u16),
     /// Mixer track name (spec: ui/mixer.md §2) and a mixer slot's plugin name (§7).
@@ -2264,7 +2313,11 @@ pub fn auto_tempo(v: f64) -> f64 {
 /// The text shown for an automation value: the target's own unit where known (spec: audio/voice-levels.md "Values
 /// from automation").
 pub fn value_text(s: &State, ch: u16, v: f64) -> String {
-    let tgt = s.session.project.automation(ch).and_then(|a| a.target()).map(target::decode);
+    let auto = s.session.project.automation(ch);
+    if auto.is_some_and(|a| a.targets.len() > 1 && point_unit(a) == PointUnit::Normalized) {
+        return format!("{:.0}%", v * 100.0);
+    }
+    let tgt = auto.and_then(|a| a.target()).map(target::decode);
     match tgt {
         Some(target::Target::Tempo) => format!("{:.3} BPM", auto_tempo(v)),
         Some(target::Target::ChannelPan(_) | target::Target::MixerPan(_)) => crate::knobs::pan_text(((v - 0.5) * 2.0) as f32),
@@ -3937,13 +3990,7 @@ pub fn start_edit(s: &mut State, target: EditTarget, at: (f32, f32)) {
         EditTarget::MarkerName(i) => markers(&s.session).get(i).map(|m| m.name.clone()).unwrap_or_default(),
         EditTarget::NewMarker(_) | EditTarget::MarkerBase(_) | EditTarget::MarkerTwo(..) => String::new(),
         EditTarget::InternalMapping(target) => crate::automation_ui::mapping_text(s, target),
-        EditTarget::PointValue(ch, i) => {
-            let v = s.session.project.automation(ch).and_then(|a| a.points.get(i)).map_or(0.0, |p| p.value);
-            match s.session.project.automation(ch).and_then(|a| a.target()).map(target::decode) {
-                Some(target::Target::Tempo) => format!("{:.3}", auto_tempo(v)),
-                _ => format!("{:.1}%", v * 100.0),
-            }
-        }
+        EditTarget::PointValue(point) => point.text(),
         EditTarget::PatternName(n) => source_name(&s.session, ClipSource::Pattern(n)),
         EditTarget::MixerName(n) => crate::edit::mixer::name(&s.session, n),
         EditTarget::SlotName(t, k) => crate::edit::mixer::slot_name(&s.session, t, k).unwrap_or_default(),
@@ -4004,7 +4051,7 @@ pub fn commit_edit(s: &mut State) {
             return;
         }
     }
-    if !matches!(e.target, EditTarget::NoteProperty(_) | EditTarget::ScriptNumber(_) | EditTarget::InternalMapping(_)) {
+    if !matches!(e.target, EditTarget::NoteProperty(_) | EditTarget::ScriptNumber(_) | EditTarget::InternalMapping(_) | EditTarget::PointValue(_)) {
         snapshot(&mut s.session);
     }
     let text = e.text.trim().to_string();
@@ -4059,10 +4106,9 @@ pub fn commit_edit(s: &mut State) {
         EditTarget::InternalMapping(target) => {
             s.message = crate::automation_ui::set_mapping(s, target, Some(e.text), None);
         }
-        EditTarget::PointValue(ch, i) => {
-            if let Some(v) = parse_value(&s.session, ch, &text) {
-                let beat = s.session.project.automation(ch).and_then(|a| a.points.get(i)).map_or(0.0, |p| p.beat);
-                auto_edit(s, ch, |s| move_point(&mut s.session, ch, i, beat, v));
+        EditTarget::PointValue(point) => {
+            if let Err(error) = point.accept(s, &text) {
+                s.message = Some(error.into());
             }
         }
         EditTarget::MixerName(n) => {
@@ -4456,9 +4502,13 @@ pub fn run(app: &mut App, cmd: Cmd) -> Option<String> {
             return Some(m);
         }
         Cmd::PointValue(ch, i) => {
-            let at = app.mouse;
-            start_edit(&mut app.state, EditTarget::PointValue(ch, i), at);
-            app.invalidate();
+            if let Some(point) = PointValueEdit::open(&mut app.state, ch, i) {
+                start_edit(&mut app.state, EditTarget::PointValue(point), app.mouse);
+                if let Some(edit) = &mut app.state.playlist.edit {
+                    edit.sel = true;
+                }
+                app.invalidate();
+            }
             return None;
         }
         Cmd::ClipPreview(i) => {
@@ -4854,8 +4904,8 @@ pub fn run(app: &mut App, cmd: Cmd) -> Option<String> {
             None
         }
         Cmd::PointPaste(ch, i) => {
-            let (Some(v), Some(beat)) = (s.value_clip, s.session.project.automation(ch).and_then(|a| a.points.get(i)).map(|p| p.beat)) else { return None };
-            auto_edit(s, ch, |s| move_point(&mut s.session, ch, i, beat, v));
+            let Some(v) = s.value_clip else { return None };
+            auto_edit(s, ch, |s| set_point_value(&mut s.session, ch, i, v));
             None
         }
         Cmd::PointMode(ch, i, m) => {
@@ -5663,7 +5713,7 @@ pub fn key(app: &mut App, key: &crate::keys::Key, ctrl: bool, alt: bool) -> bool
                 }
                 e.text.push_str(if let Key::Character(c) = key { c } else { " " });
             }
-            Key::Character(c) if c.eq_ignore_ascii_case("a") && matches!(e.target, EditTarget::TypeIn(..) | EditTarget::InternalMapping(_)) => e.sel = !e.text.is_empty(),
+            Key::Character(c) if c.eq_ignore_ascii_case("a") && matches!(e.target, EditTarget::TypeIn(..) | EditTarget::InternalMapping(_) | EditTarget::PointValue(_)) => e.sel = !e.text.is_empty(),
             _ => {}
         }
         app.invalidate();

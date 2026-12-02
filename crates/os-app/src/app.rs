@@ -15774,6 +15774,126 @@ mod tests {
         assert_eq!(app.state.session.project.automation(ch).unwrap().points[0].value, 0.25);
     }
 
+    #[test]
+    fn automation_point_units_apply_undo_and_reopen_with_exact_playback() {
+        use crate::keys::{Key, NamedKey};
+        use crate::playlist as pl;
+        use os_model::{Clip, ClipSource, Note, target};
+
+        let dir = std::env::temp_dir().join(format!("lemon-point-units-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("Tone.wav");
+        let stereo: Vec<_> = (0..48_000).flat_map(|i| [(i as f32 * 0.07).sin() * 0.25; 2]).collect();
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&wav).unwrap(), 48_000, &stereo).unwrap();
+        let mut p = test_project();
+        p.channels[0].sample_path = Some(wav.to_string_lossy().into_owned());
+        p.channels[0].misc.main_pitch = true;
+        p.channels[0].misc.pitch_range = 2;
+        p.patterns[0].notes = vec![Note { length: 96, ..Note::step(0, 0) }];
+        let mut arr = os_flp::project::default_arrangement();
+        arr.clips.push(Clip::new(0, 384, 0, ClipSource::Pattern(1)));
+        p.arrangements = vec![arr];
+        let mut app = App::new(None);
+        app.state.session.project = crate::locked::Locked::new(p);
+
+        let begin = |app: &mut App, channel, point| {
+            let menu = pl::point_menu(&app.state, channel, point, 0.0, 0.0);
+            let i = menu.items.iter().position(|item| item.label == "Enter value..." && item.enabled).unwrap();
+            app.state.playlist.popup = Some(menu);
+            app.act(Action::PlPopup(i));
+            app.state.playlist.edit.as_ref().unwrap().text.clone()
+        };
+        let apply = |app: &mut App, text: &str| {
+            assert!(app.state.playlist.edit.as_ref().unwrap().sel);
+            for ch in text.chars() {
+                app.key(&Key::Character(ch.to_string()), false, false);
+            }
+            app.key(&Key::Named(NamedKey::Enter), false, false);
+        };
+        let value = |app: &App, channel| app.state.session.project.automation(channel).unwrap().points[0].value;
+        let initial = 0.331_234_567;
+        let tempo = pl::create_automation(&mut app.state, target::TEMPO, "Tempo", initial);
+        let point = &mut app.state.session.project.get_mut().automation_mut(tempo).unwrap().points[0];
+        point.beat = 0.125;
+        point.tension = -0.25;
+        let steps = app.state.session.history.done();
+        assert!(begin(&mut app, tempo, 0).ends_with(" BPM"));
+        app.key(&Key::Named(NamedKey::Enter), false, false);
+        assert_eq!(value(&app, tempo), initial);
+        assert_eq!(app.state.session.history.done(), steps);
+        begin(&mut app, tempo, 0);
+        apply(&mut app, "50%");
+        assert_eq!(value(&app, tempo), 0.5);
+        let point = app.state.session.project.automation(tempo).unwrap().points[0];
+        assert_eq!((point.beat, point.tension), (0.125, -0.25));
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Arranger edit"));
+        assert_eq!(value(&app, tempo), initial);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some("Arranger edit"));
+        begin(&mut app, tempo, 0);
+        apply(&mut app, "0.625");
+        assert_eq!(value(&app, tempo), 0.625);
+        for point in 0..2 {
+            begin(&mut app, tempo, point);
+            apply(&mut app, if point == 0 { "120" } else { "120 bpm" });
+        }
+        assert_eq!(value(&app, tempo), pl::tempo_value(120.0));
+
+        let pitch_target = target::channel(0, target::CHANNEL_PITCH);
+        let channel_pitch = pl::create_automation(&mut app.state, pitch_target, "Channel pitch", 0.5);
+        let main_pitch = pl::create_automation(&mut app.state, target::MAIN_PITCH, "Main pitch", 0.5);
+        for point in 0..2 {
+            assert_eq!(begin(&mut app, channel_pitch, point), "+0 cents");
+            apply(&mut app, "+7 ST");
+            assert_eq!(begin(&mut app, main_pitch, point), "+0 cents");
+            apply(&mut app, "-300 cents");
+        }
+        assert_eq!(value(&app, channel_pitch), 5500.0 / 9600.0);
+        assert_eq!(value(&app, main_pitch), 900.0 / 2400.0);
+
+        let id = app.state.session.project.channel(channel_pitch).unwrap().id.0;
+        let command = crate::control::command::Command::SetAutomationTargets { channel: id, targets: vec![pitch_target, target::MAIN_PITCH] };
+        assert_eq!(begin(&mut app, channel_pitch, 0), "+700 cents");
+        crate::control_ui::command(&mut app.state, command.name(), None, vec![command]).unwrap();
+        let steps = app.state.session.history.done();
+        apply(&mut app, "12 st");
+        assert!(app.state.message.as_deref().is_some_and(|m| m.contains("units changed")));
+        assert_eq!(app.state.session.history.done(), steps);
+        assert_eq!(pl::value_text(&app.state, channel_pitch, value(&app, channel_pitch)), "57%");
+        assert_eq!(begin(&mut app, channel_pitch, 0), "57.3%");
+        apply(&mut app, "100 cents");
+        assert!(app.state.message.as_deref().is_some_and(|m| m.contains("normalized")));
+        assert_eq!(app.state.session.history.done(), steps);
+        begin(&mut app, channel_pitch, 0);
+        apply(&mut app, "0.625");
+        assert_eq!(value(&app, channel_pitch), 0.625);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Arranger edit"));
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Automation clip targets"));
+        assert_eq!(value(&app, channel_pitch), 5500.0 / 9600.0);
+
+        let path = dir.join("Points.lemon");
+        assert!(app.save_to_result(path.clone()));
+        app.open(path);
+        let reopened = &app.state.session.project;
+        let render = |p: &os_model::Project| {
+            let mut engine = os_engine::Engine::new(p, &mut os_engine::SampleLibrary::new(None), 48_000, os_engine::PlayMode::Song);
+            let mut out = Vec::new();
+            assert!(!engine.render_ticks(12, &mut out));
+            assert_eq!(engine.tempo(), 120.0);
+            out
+        };
+        let actual = render(reopened);
+        assert!(actual.iter().any(|s| s.abs() > 0.01));
+        let mut expected = (**reopened).clone();
+        expected.automations.iter_mut().filter(|a| a.channel == channel_pitch || a.channel == main_pitch).for_each(|a| a.targets.clear());
+        expected.init_controls.retain(|c| c.target != pitch_target && c.target != target::MAIN_PITCH);
+        expected.channels[0].pitch_cents = 700;
+        expected.main_pitch = Some(-300);
+        assert!(actual == render(&expected), "automation renders at the same pitch as the exact static cents");
+        expected.main_pitch = Some(0);
+        assert!(actual != render(&expected), "main pitch automation contributes to the rendered result");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// The CPU panel opens Settings > Audio; its combos open menus over the window and a choice becomes the audio
     /// settings (spec: ui/main-window.md "CPU panel", ui/settings.md "Audio").
     #[test]

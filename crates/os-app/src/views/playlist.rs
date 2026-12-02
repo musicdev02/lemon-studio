@@ -1666,6 +1666,11 @@ pub fn paint_overlays(ui: &mut Ui, s: &State) {
         let r = Rect::new(e.at.0, e.at.1, width, 20.0);
         let hint = match e.target {
             pl::EditTarget::InternalMapping(_) => "Mapping formula using Input, such as 1-Input. Enter applies, Esc cancels.",
+            pl::EditTarget::PointValue(point) => match point.unit {
+                pl::PointUnit::Normalized => "Percentage or normalized value (0 to 1). Enter applies, Esc cancels.",
+                pl::PointUnit::Bpm => "Beats per minute, a percentage, or a normalized value (0 to 1). Enter applies, Esc cancels.",
+                pl::PointUnit::Pitch { .. } => "Cents (700 cents), semitones (+7 st), or a percentage. Enter applies, Esc cancels.",
+            },
             pl::EditTarget::TrackHeight(_) => "Height in pixels. Enter applies, Esc cancels",
             pl::EditTarget::MixerInsert(_) => "How many mixer tracks to insert: type a number, Enter inserts, Esc cancels",
             pl::EditTarget::MixerGroup(_) => "Group name: type, Enter creates the group, Esc cancels",

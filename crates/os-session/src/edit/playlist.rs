@@ -778,6 +778,13 @@ pub fn move_point(s: &mut crate::session::Session, ch: u16, i: usize, beat: f64,
     s.dirty = true;
 }
 
+/// A typed or pasted value leaves the point's time and curve settings intact.
+pub fn set_point_value(s: &mut crate::session::Session, ch: u16, i: usize, value: f64) {
+    if let Some(point) = s.project.get_mut().automation_mut(ch).and_then(|a| a.points.get_mut(i)) {
+        point.value = value.clamp(0.0, 1.0);
+    }
+}
+
 /// Point `i`'s tension, -1..1 (a drag's live change; the drag's end applies `set_points`).
 pub fn set_point_tension(s: &mut crate::session::Session, ch: u16, i: usize, t: f32) {
     if let Some(p) = s.project.get_mut().automation_mut(ch).and_then(|a| a.points.get_mut(i)) {
@@ -817,17 +824,62 @@ pub fn delete_point(s: &mut crate::session::Session, ch: u16, i: usize) {
     }
 }
 
-/// Parse a typed value (percent, BPM or 0..1) back to 0..1.
-pub fn parse_value(s: &crate::session::Session, ch: u16, text: &str) -> Option<f64> {
-    let t = text.trim().trim_end_matches('%').trim_end_matches("BPM").trim();
-    let v: f64 = t.parse().ok()?;
-    let tgt = s.project.automation(ch).and_then(|a| a.target()).map(target::decode);
-    Some(match tgt {
-        Some(target::Target::Tempo) => tempo_value(v),
-        _ if v > 1.0 || text.contains('%') => v / 100.0,
-        _ => v,
-    })
-    .map(|v| v.clamp(0.0, 1.0))
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PointUnit {
+    Normalized,
+    Bpm,
+    Pitch { min: f64, max: f64 },
+}
+
+/// Native units are meaningful only when every destination agrees on the same mapping.
+pub fn point_unit(automation: &Automation) -> PointUnit {
+    let unit = |word| {
+        let decoded = target::decode(word);
+        match decoded {
+            target::Target::Tempo => PointUnit::Bpm,
+            target::Target::MainPitch | target::Target::ChannelPitch(_) => {
+                let (min, max) = target::point_range(decoded).unwrap();
+                PointUnit::Pitch { min, max }
+            }
+            _ => PointUnit::Normalized,
+        }
+    };
+    let Some((&first, rest)) = automation.targets.split_first() else { return PointUnit::Normalized };
+    let first = unit(first);
+    if rest.iter().all(|&word| unit(word) == first) { first } else { PointUnit::Normalized }
+}
+
+/// Parse the point editor's units. Explicit percentages always refer to the normalized curve.
+pub fn parse_point_value(unit: PointUnit, text: &str) -> Option<f64> {
+    use crate::typein::{number, strip_suffix_ci};
+
+    let text = text.trim();
+    if text.ends_with('%') {
+        return number(text).map(|(v, _)| (v / 100.0).clamp(0.0, 1.0));
+    }
+    if unit == PointUnit::Bpm {
+        let bare = strip_suffix_ci(text, "bpm");
+        let (v, percent) = number(bare)?;
+        if percent {
+            return None;
+        }
+        let normalized = bare.len() == text.len() && (0.0..=1.0).contains(&v);
+        return Some(if normalized { v } else { tempo_value(v) });
+    }
+    if let PointUnit::Pitch { min, max } = unit {
+        for (suffix, scale) in [
+            ("semitones", 100.0), ("semitone", 100.0), ("st", 100.0),
+            ("cents", 1.0), ("cent", 1.0), ("ct", 1.0), ("c", 1.0),
+        ] {
+            let bare = strip_suffix_ci(text, suffix);
+            if bare.len() < text.len() {
+                let (pitch, percent) = number(bare)?;
+                return (!percent).then(|| ((pitch * scale - min) / (max - min)).clamp(0.0, 1.0));
+            }
+        }
+    }
+    let (v, _) = number(text)?;
+    Some((if v > 1.0 { v / 100.0 } else { v }).clamp(0.0, 1.0))
 }
 
 /// Milliseconds of a fade per tick at the tempo.
