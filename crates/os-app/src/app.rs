@@ -1066,10 +1066,10 @@ pub enum Drag {
     /// General ▸ Display's PPI ruler, pressed at `x0` while it showed `n0` (`crate::ppi::dragged`).
     Ppi { x0: f32, n0: u16 },
     /// Theme ▸ Adjustments knob `i`, pressed at height `y0` at position `p0` (`crate::theme_adjust`).
-    ThemeKnob { i: usize, y0: f32, p0: f32, preview: std::rc::Rc<crate::theme_adjust::KnobPreview> },
+    ThemeKnob { i: usize, y0: f32, p0: f32, preview: std::rc::Rc<crate::theme_adjust::ThemePreview> },
     /// The colour picker's saturation / brightness square and hue strip (their rects).
-    PickSv(Rect),
-    PickHue(Rect),
+    PickSv(Rect, std::rc::Rc<crate::theme_adjust::ThemePreview>),
+    PickHue(Rect, std::rc::Rc<crate::theme_adjust::ThemePreview>),
 }
 
 impl State {
@@ -5911,14 +5911,14 @@ impl App {
             SAct::PickSv | SAct::PickHue => {
                 let r = self.hits.iter().rev().find(|h| h.action == Action::Settings(a.clone())).map(|h| h.rect);
                 let Some(r) = r else { return };
-                self.theme_mark(crate::theme_library::Step::Other);
+                let preview = self.begin_theme_preview();
                 let (x, y) = self.mouse;
                 if a == SAct::PickSv {
                     self.picker_sv(r, x, y);
-                    self.drag = Some(Drag::PickSv(r));
+                    self.drag = Some(Drag::PickSv(r, preview));
                 } else {
                     self.picker_hue(r, y);
-                    self.drag = Some(Drag::PickHue(r));
+                    self.drag = Some(Drag::PickHue(r, preview));
                 }
                 return;
             }
@@ -6579,8 +6579,8 @@ impl App {
                 Drag::PrefSlider { label, x: x0, w } => self.pref_slider_drag(label, x0, w),
                 Drag::Ppi { x0, n0 } => self.ppi_set(crate::ppi::dragged(n0, x - x0, self.px_scale)),
                 Drag::ThemeKnob { i, y0, p0, .. } => self.theme_knob_drag(i, y0, p0, y),
-                Drag::PickSv(r) => self.picker_sv(r, x, y),
-                Drag::PickHue(r) => self.picker_hue(r, y),
+                Drag::PickSv(r, _) => self.picker_sv(r, x, y),
+                Drag::PickHue(r, _) => self.picker_hue(r, y),
                 Drag::Tempo { y0, t0, step } => {
                     // Rounded to the box's thousandths, so repeated steps don't drift.
                     let t = self.set_tempo(((t0 + f64::from(y0 - y).round() * step) * 1000.0).round() / 1000.0);
@@ -7572,8 +7572,7 @@ impl App {
             Some(Drag::Touch) => self.touch_hold(None),
             Some(Drag::Events(st)) => self.events_release(st),
             Some(Drag::BarEdge { .. }) => self.state.piano.bar_span = None,
-            Some(Drag::ThemeKnob { preview, .. }) => self.finish_theme_knob(&preview, true),
-            Some(Drag::PickSv(_) | Drag::PickHue(_)) => self.theme_store(),
+            Some(Drag::ThemeKnob { preview, .. } | Drag::PickSv(_, preview) | Drag::PickHue(_, preview)) => self.finish_theme_preview(&preview, true),
             _ => {}
         }
         if had_overlay {
@@ -8482,7 +8481,7 @@ impl App {
             return;
         }
         // Esc cancels a theme preview or a browser drag (spec: ui/browser.md §3).
-        if matches!(key, Key::Named(NamedKey::Escape)) && (self.cancel_theme_knob() || self.browser_cancel()) {
+        if matches!(key, Key::Named(NamedKey::Escape)) && (self.cancel_theme_preview() || self.browser_cancel()) {
             return;
         }
         // The Remote control settings box takes Esc (drops it) and Enter (accepts).
