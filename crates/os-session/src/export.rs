@@ -74,6 +74,8 @@ pub struct Options {
     pub tempo: bool,
     /// The file manager opens on the first file when done.
     pub reveal: bool,
+    /// Create a render output exclusively when another file can claim its name during rendering.
+    pub create_new: bool,
     /// MP3 files start with a LAME / Info frame giving the encoder's delay and padding, so gapless players trim them.
     /// FL and Lemon Studio play every frame, the Info frame as 1152 frames of silence (audio/sampler.md), so off is
     /// a file that sits earlier in a DAW and on is one that plays seamlessly elsewhere.
@@ -104,6 +106,7 @@ impl Default for Options {
             note_markers: false,
             tempo: false,
             reveal: false,
+            create_new: false,
             mp3_gapless: true,
         }
     }
@@ -519,7 +522,16 @@ fn encode(o: &Options, f: usize, path: &Path, audio: &[f32], rate: u32, meta: &M
         }
         _ => ogg_bytes(audio, ch, rate, o.ogg_kbps).map_err(err)?,
     };
-    std::fs::write(path, bytes).map_err(|e| err(e.to_string()))
+    if !o.create_new {
+        return std::fs::write(path, bytes).map_err(|e| err(e.to_string()));
+    }
+    let mut file = std::fs::File::create_new(path).map_err(|e| err(e.to_string()))?;
+    if let Err(e) = std::io::Write::write_all(&mut file, &bytes) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(err(e.to_string()));
+    }
+    Ok(())
 }
 
 /// A WAV file: PCM at 16 or 24 bits (dithered when `dither`), IEEE float at 32; with `cue `, `LIST`/`adtl`, `smpl` and

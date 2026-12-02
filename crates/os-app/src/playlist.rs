@@ -5330,6 +5330,7 @@ fn render_job(s: &State, dir: &Path, name: &str, a: u32, b: u32, master_fx: bool
     let mut j = crate::pattern_render_ui::job(s, dir, name);
     j.options.tail = crate::export::Tail::Cut;
     j.options.master_fx = master_fx;
+    j.options.create_new = true;
     j.span = Some((u64::from(a), u64::from(b)));
     j.tempo = (s.session.project.tick_tempo(s.tempo()), f64::from(b - a) / f64::from(s.session.project.ppq.max(1)));
     j
@@ -5337,6 +5338,20 @@ fn render_job(s: &State, dir: &Path, name: &str, a: u32, b: u32, master_fx: bool
 
 fn render_dir(s: &State) -> PathBuf {
     s.session.path.as_ref().and_then(|p| p.parent()).map(|d| d.join("Rendered")).unwrap_or_else(|| std::env::temp_dir().join("Lemon Studio").join("Rendered"))
+}
+
+fn stems_dir(root: &Path, stem: &str) -> std::io::Result<PathBuf> {
+    use crate::pattern_render::{FILE_NAME_BYTES, filename_prefix};
+    (1..).find_map(|n| {
+        let suffix = if n == 1 { " tracks".into() } else { format!(" tracks #{n}") };
+        let prefix = filename_prefix(stem, FILE_NAME_BYTES - suffix.len());
+        let dir = root.join(format!("{prefix}{suffix}"));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => Some(Ok(dir)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+            Err(e) => Some(Err(e)),
+        }
+    }).unwrap_or_else(|| Err(std::io::Error::other("no available output folder")))
 }
 
 fn automation_source(project: &os_model::Project, source: ClipSource) -> bool {
@@ -5367,18 +5382,9 @@ pub fn export_tracks(app: &mut App) -> String {
     if let Err(e) = std::fs::create_dir_all(&root) {
         return format!("Export tracks: {e}");
     }
-    let stem = format!("{stem} tracks");
-    let dir = match (1..).find_map(|n| {
-        let dir = root.join(if n == 1 { stem.clone() } else { format!("{stem} #{n}") });
-        match std::fs::create_dir(&dir) {
-            Ok(()) => Some(Ok(dir)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
-            Err(e) => Some(Err(e)),
-        }
-    }) {
-        Some(Ok(dir)) => dir,
-        Some(Err(e)) => return format!("Export tracks: {e}"),
-        None => return "Export tracks: no available output folder".into(),
+    let dir = match stems_dir(&root, &stem) {
+        Ok(dir) => dir,
+        Err(e) => return format!("Export tracks: {e}"),
     };
     let before = Box::new((*s.session.project).clone());
     let path = s.session.path.clone();
@@ -5548,7 +5554,9 @@ pub fn consolidate(app: &mut App) -> String {
 
 /// Place the decoded WAV and mute its sources in the same undo step.
 fn consolidate_place(s: &mut State, a: u32, b: u32, used: &[u32], file: &Path) -> String {
-    let path = file.to_string_lossy().into_owned();
+    let Some(path) = file.to_str().map(str::to_owned) else {
+        return format!("Consolidate: kept the WAV at {} because its path cannot be stored as a project sample", file.display());
+    };
     if s.session.samples.wave(&s.session.settings, &path).is_none() {
         return format!("Consolidate: could not read back {}", file.display());
     }
@@ -6197,6 +6205,80 @@ mod tests {
         let mut app = App::new(None);
         app.state.session.project = crate::locked::Locked::new(crate::projects::test_project());
         app
+    }
+
+    #[test]
+    fn arranger_output_names_fit_with_unicode_and_collision_suffixes() {
+        let app = app();
+        let root = std::env::temp_dir().join(format!("lemon-stem-names-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let project = root.join(format!("{}.lemon", "P".repeat(249)));
+        std::fs::File::create(&project).unwrap();
+        let title = project.file_stem().unwrap().to_str().unwrap();
+        let first = stems_dir(&root, title).unwrap();
+        let second = stems_dir(&root, title).unwrap();
+        assert_ne!(first, second);
+        assert!(second.file_name().unwrap().to_str().unwrap().ends_with(" tracks #2"));
+        assert_eq!(stems_dir(&root, "Song").unwrap(), root.join("Song tracks"));
+
+        let label = format!("01 {}", "音".repeat(96));
+        let stem = crate::pattern_render::file_stem(&second, &label);
+        assert!(stem.starts_with("01 音"));
+        let job = render_job(&app.state, &second, &stem, 0, 96, true);
+        let files = crate::export::write(&job, 44_100, vec![0.25; 200], Vec::new(), 100).unwrap();
+        assert!(os_engine::sample::load(&files[0]).is_ok());
+        let next = crate::pattern_render::file_stem(&second, &label);
+        assert!(next.ends_with(" #2"));
+        assert!(format!("{next}.wav").len() <= crate::pattern_render::FILE_NAME_BYTES);
+        assert_eq!(crate::pattern_render::file_stem(&second, "02 Guitar"), "02 Guitar");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn arranger_output_keeps_a_file_created_after_choosing_the_name() {
+        let app = app();
+        let dir = std::env::temp_dir().join(format!("lemon-render-name-collision-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stem = crate::pattern_render::file_stem(&dir, "Consolidated");
+        let job = render_job(&app.state, &dir, &stem, 0, 96, false);
+        let path = job.file(crate::export::WAV);
+        assert!(!path.exists());
+        let mut file = std::fs::File::create_new(&path).unwrap();
+        os_engine::wav::write_f32_stereo(&mut file, 44_100, &[0.125, 0.125]).unwrap();
+        drop(file);
+        let before = std::fs::read(&path).unwrap();
+
+        assert!(crate::export::write(&job, 44_100, vec![0.5; 200], Vec::new(), 100).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), before);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn arranger_output_placement_rejects_a_lossy_alias() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let mut app = app();
+        let root = std::env::temp_dir().join(format!("lemon-render-non-unicode-{}", std::process::id()));
+        let dir = std::ffi::OsString::from_vec(b"Render\xff".to_vec());
+        let output = root.join(dir).join("Consolidated.wav");
+        let alias = PathBuf::from(output.to_string_lossy().into_owned());
+        assert_ne!(output, alias);
+        for (path, value) in [(&output, 0.25), (&alias, 0.75)] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut file = std::fs::File::create_new(path).unwrap();
+            os_engine::wav::write_f32_stereo(&mut file, 44_100, &[value, value]).unwrap();
+        }
+        let s = &mut app.state;
+        arr_mut(&mut s.session).clips.push(Clip::new(0, 96, 0, ClipSource::Pattern(1)));
+        clip_ids(s);
+        let existing = clips(&s.session)[0];
+
+        let message = consolidate_place(s, 0, 96, &[existing.id.0], &output);
+        assert!(message.contains("path cannot be stored"));
+        assert_eq!(clips(&s.session), [existing]);
+        assert!(output.is_file());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

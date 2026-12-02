@@ -21,6 +21,18 @@ pub const TITLE: &str = "Render as audio clip";
 pub const QUICK: &str = "Render to audio clip";
 pub const REPLACE: &str = "Render and replace";
 
+/// A component can hold 255 bytes on common Unix filesystems or 255 UTF-16 units on Windows.
+pub const FILE_NAME_BYTES: usize = 255;
+
+/// The longest prefix that fits in `bytes` without splitting a UTF-8 character.
+pub fn filename_prefix(name: &str, bytes: usize) -> &str {
+    let mut end = name.len().min(bytes);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    &name[..end]
+}
+
 /// A render under way: what to do with the file once it is written.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pending {
@@ -30,15 +42,16 @@ pub struct Pending {
 }
 
 /// The file name (without extension) for pattern `name` in `dir` (§2): the name with the characters a file name
-/// cannot hold as `_`, `Pattern` for an empty one; ` #2`, ` #3`... when the WAV is already there (a render never
-/// overwrites a file a channel may be playing).
+/// cannot hold as `_`, `Pattern` for an empty one; ` #2`, ` #3`... when the WAV is already there.
 pub fn file_stem(dir: &Path, name: &str) -> String {
     let safe: String = name.chars().map(|c| if c.is_control() || r#"<>:"/\|?*"#.contains(c) { '_' } else { c }).collect();
     let safe = safe.trim().trim_end_matches('.').trim_end().to_string();
     let safe = if safe.is_empty() { "Pattern".to_string() } else { safe };
-    let free = |stem: &str| !dir.join(format!("{stem}.wav")).exists();
-    if free(&safe) {
-        return safe;
+    let stem = |suffix: &str| format!("{}{suffix}", filename_prefix(&safe, FILE_NAME_BYTES - ".wav".len() - suffix.len()));
+    let free = |name: &str| !dir.join(format!("{name}.wav")).exists();
+    let first = stem("");
+    if free(&first) {
+        return first;
     }
-    (2..).map(|k| format!("{safe} #{k}")).find(|n| free(n)).unwrap_or(safe)
+    (2..).map(|k| stem(&format!(" #{k}"))).find(|n| free(n)).unwrap_or(first)
 }
