@@ -59,8 +59,12 @@ limits. Disabled controls show their availability in the hint panel. [Project ro
   key and velocity before publishing the bank. Both workflows open the bank in a new Lemon SoundFont Player channel
   in one Undo step.
 - Edit a Lemon-authored SoundFont bank from the rack. Set the exact boundaries of a sustain loop or organize matching
-  zones into independent cycle groups. Lemon plays each group in list order. Standard SoundFont players can choose
-  the fixed takes as alternate programs.
+  zones into independent cycle groups. Set per-zone attenuation, pan and tuning. Lemon plays each group in list
+  order. Standard SoundFont players can choose the fixed takes as alternate programs. Opening a bank and previewing
+  its zones run in the background. Cancelling an export keeps the mapping available for another attempt.
+- **Split children** assigns Layer children successive keys beginning at the split start key. Each child plays at its
+  original pitch on the assigned key. **Reset children** restores the normal root and keyboard range. Both operations
+  are saved with the project and each takes one Undo step.
 - Select unused channels and Purge unused audio clips (TOOLS menu and the rack's menu; purge asks first)
 - Deleting channels or a pattern asks first, unless the box's Remember my choice was ticked or the question
   is turned off in General settings ▸ Hints and warnings ▸ Manage messages
@@ -87,13 +91,15 @@ limits. Disabled controls show their availability in the hint panel. [Project ro
   arpeggiate, flam, claw machine (trash, stretch, time distribution), flip, scale levels, limit (key / scale, range,
   transpose), LFO (sine, triangle or square into any event lane, Start to End ramps, a channel lane's control points)
   and randomize (a new melody from a key or scale, or random levels, each with its own seed)
-- Vertical zoom and ghost channels; a double right-click on a ghost note opens its channel. Notes of one key that lie
-  over each other show a stack of edges above the top one (Lemon Studio's own)
+- Vertical zoom and ghost channels. Options ▸ Editable ghost notes (Ctrl+Alt+V) lets Draw move or resize a visible
+  ghost note on its channel in the current pattern. Double right-click opens the ghost note's channel. Stacked
+  notes show edges above the top one.
 - Resizable event panel: drag the splitter, double-click it to hide or show the panel (remembered)
 - Pattern time markers, saved with the project
 - Step edit (toolbar, OPTIONS menu, Ctrl+E): with the transport stopped, typing-keyboard and MIDI notes are
   written at the song position a chord at a time, one main-snap step long, and the position moves on a step; in
-  SONG mode they go where the current pattern plays at the song position
+  SONG mode they go where the current pattern plays at the song position. Keypad `/` steps back. Keypad `*` skips
+  a step or extends the held chord by one step.
 
 ## ✅ Song arrangement
 
@@ -472,7 +478,9 @@ and Touch controller. Kept with the program's settings, not the project. Which w
 - Edit clip destinations in the clip's panel. Start with a control's menu or create a free clip from ADD and assign
   one or more targets. Internal controller links to Peak and Formula outputs can be edited and persist in native saves.
 - **Control Surface** hosts named faders, knobs, latching or momentary switches, and X/Y pads with two separately
-  linkable outputs. A layout supports up to 32 controls.
+  linkable outputs. A layout supports up to 32 controls. Link clips, events, MIDI or internal controllers to the
+  inputs. The open surface shows both axes and other controls at their audible positions during song and pattern
+  playback. Stopping displays the saved positions.
   Save and apply reusable layout presets from the editor or mixer slot. A preset keeps the output IDs of unique
   controls with matching names and types. Undo restores the previous controls and their routes together.
 - Single-control **MIDI Learn** pins a device input to a control in the project. **Override global mapping** stores
