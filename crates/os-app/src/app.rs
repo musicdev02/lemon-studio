@@ -2060,8 +2060,6 @@ impl App {
             s.session.project.write_if(|p| { pattern.swap(p); false });
         }
         let kept = crate::project_io::Kept::of(&s.session);
-        // A file saved over is kept as an "overwritten on" backup (spec: ui/settings-choices.md "Backup files").
-        crate::backup::keep_overwritten(target, crate::data_folder::backup_folder(&self.state.session, Some(target)));
         crate::project_io::store_samplers(&mut self.state.session);
         // What the save writes into the project from the interface (below) reaches playback like any edit: the engine
         // holds the project as it is.

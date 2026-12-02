@@ -7,7 +7,8 @@
 //! old file's place in one rename. A crash, a full disk or a lost power part-way leaves the old file as it was, never
 //! half of the new one.
 
-use std::io::Write;
+use std::fs::{File, Permissions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -17,22 +18,42 @@ static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
 /// replaced. The old file's permissions carry over.
 pub fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let target = if path.is_symlink() { std::fs::canonicalize(path)? } else { path.to_path_buf() };
-    let tmp = beside(&target);
-    let mut f = std::fs::File::create_new(&tmp)?;
+    let permissions = std::fs::metadata(&target).ok().map(|m| m.permissions());
+    staged_write(&target, permissions, |f| f.write_all(bytes))
+}
+
+/// Copies a file through the same durable staging used by a native save, without holding its bytes in memory.
+pub(crate) fn copy(source: &Path, target: &Path) -> io::Result<()> {
+    let mut source = File::open(source)?;
+    let permissions = source.metadata()?.permissions();
+    staged_write(target, Some(permissions), |out| io::copy(&mut source, out).map(|_| ()))
+}
+
+fn staged_write(target: &Path, permissions: Option<Permissions>, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+    let tmp = beside(target);
+    let mut f = File::create_new(&tmp)?;
     let written = (|| {
-        f.write_all(bytes)?;
+        write(&mut f)?;
+        if let Some(permissions) = permissions {
+            f.set_permissions(permissions)?;
+        }
         f.sync_all()?;
         drop(f);
-        if let Ok(m) = std::fs::metadata(&target) {
-            std::fs::set_permissions(&tmp, m.permissions())?;
-        }
-        std::fs::rename(&tmp, &target)
+        std::fs::rename(&tmp, target)
     })();
     if written.is_err() {
+        #[cfg(windows)]
+        if let Ok(meta) = std::fs::metadata(&tmp) {
+            let mut permissions = meta.permissions();
+            if permissions.readonly() {
+                permissions.set_readonly(false);
+                let _ = std::fs::set_permissions(&tmp, permissions);
+            }
+        }
         let _ = std::fs::remove_file(&tmp);
         return written;
     }
-    // The rename itself reaches the disk with the folder (Unix; elsewhere the rename is enough).
+    // Flush the directory entry after the rename where the platform allows a directory handle.
     #[cfg(unix)]
     if let Some(dir) = target.parent().and_then(|d| std::fs::File::open(if d.as_os_str().is_empty() { Path::new(".") } else { d }).ok()) {
         let _ = dir.sync_all();
@@ -98,6 +119,24 @@ mod tests {
         assert_eq!(std::fs::read(&p).unwrap(), b"old");
         assert!(!std::fs::read_dir(&d).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().ends_with(".tmp")), "nothing left beside it");
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn an_interrupted_stream_does_not_publish_a_partial_backup() {
+        let d = dir("short-read");
+        let backup = d.join("previous.lemon");
+        let result = staged_write(&backup, None, |f| {
+            f.write_all(b"partial")?;
+            Err(io::ErrorKind::UnexpectedEof.into())
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
+        let original = d.join("current.lemon");
+        std::fs::write(&original, b"previous project bytes").unwrap();
+        copy(&original, &backup).unwrap();
+        assert_eq!(std::fs::read(&backup).unwrap(), b"previous project bytes");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2);
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     /// A symlink stays a link to the file it points to, which gets the new bytes; the file's permissions stay.

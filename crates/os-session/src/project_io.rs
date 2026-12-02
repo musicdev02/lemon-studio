@@ -138,6 +138,7 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut
     if crate::project_files::is_flp(target) && crate::remote::project_links(ses).next().is_some() {
         lost.push("project MIDI links");
     }
+    let mut backup_error = None;
     // Added mixer tracks are written before the hidden last track (spec: flp/events/mixer.md "Adding tracks").
     let result = os_flp::project::apply(&proj, &mut file)
         .map_err(|e| e.to_string())
@@ -156,13 +157,21 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut
             crate::project_io::lemon_or_flp(&mut file, target, extra)
         })
         .and_then(|()| file.to_bytes().map_err(|e| e.to_string()))
-        .and_then(|b| crate::replace_file::replace(target, &b).map(|()| b.len() as u64).map_err(|e| e.to_string()));
-    let message = match &result {
+        .and_then(|b| {
+            if kind != WriteKind::Archive {
+                backup_error = crate::backup::keep_overwritten(target, crate::data_folder::backup_folder(ses, Some(target))).err();
+            }
+            crate::replace_file::replace(target, &b).map(|()| b.len() as u64).map_err(|e| e.to_string())
+        });
+    let mut message = match &result {
         Ok(_) if lost.is_empty() => format!("Saved {}", target.display()),
         Ok(_) => format!("Saved {} (not stored yet: {})", target.display(), lost.join(", ")),
         Err(e) => format!("Save failed: {e}"),
     };
     if result.is_ok() {
+        if let Some(error) = backup_error {
+            message.push_str(&format!(". Could not keep the previous version ({error})"));
+        }
         crate::history::protect_recorded_files(ses);
         // The saved file now holds the channels and mixer tracks in model order, and the plugins as written.
         crate::project_io::settle_origins(ses.project.get_mut());
@@ -515,6 +524,28 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
     use os_flp::{Chunk, ChunkBody, Event, Tag, Value, lemon};
+
+    #[test]
+    fn headless_replacement_keeps_the_previous_project_bytes() {
+        let root = std::env::temp_dir().join(format!("lemon-headless-overwritten-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let backup_root = root.join("Backup");
+        crate::backup::TEST_DIR.with(|d| *d.borrow_mut() = Some(backup_root.clone()));
+        let target = root.join("Song.lemon");
+        let st = crate::settings_file::SettingsStore::memory();
+        let mut ses = Session::new(crate::projects::default_project(&st), crate::transport::Transport::new(None), st);
+        assert!(save(&mut ses, &target).0.is_ok());
+        let previous = std::fs::read(&target).unwrap();
+        ses.project.get_mut().info.title = Some("First edit".into());
+        assert!(save(&mut ses, &target).0.is_ok());
+        let backup_dir = crate::backup::project_folder(&backup_root, &target);
+        let records: Vec<_> = std::fs::read_dir(backup_dir).unwrap().map(|e| e.unwrap().path()).collect();
+        assert_eq!(records.len(), 1);
+        assert_eq!(std::fs::read(&records[0]).unwrap(), previous);
+        assert_eq!(read(&target).unwrap().1.info.title.as_deref(), Some("First edit"));
+        crate::backup::TEST_DIR.with(|d| *d.borrow_mut() = None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn native_save_preserves_future_extension_payloads_and_header() {

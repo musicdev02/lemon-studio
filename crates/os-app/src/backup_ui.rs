@@ -207,6 +207,27 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn saving_reports_when_the_previous_version_could_not_be_backed_up() {
+        let dir = scratch("blocked-backup");
+        std::fs::create_dir_all(&dir).unwrap();
+        let blocked = dir.join("Backup");
+        std::fs::write(&blocked, b"another file").unwrap();
+        TEST_DIR.with(|d| *d.borrow_mut() = Some(blocked.clone()));
+        let song = dir.join("Song.lemon");
+        let mut app = App::new(None);
+        app.save_to(song.clone());
+        app.state.set_tempo(149.0);
+        app.save_to(song.clone());
+
+        assert_eq!(crate::project_io::read(&song).unwrap().1.tempo, Some(149.0));
+        assert!(!app.unsaved());
+        assert_eq!(std::fs::read(blocked).unwrap(), b"another file");
+        let message = app.state.message.as_deref().unwrap();
+        assert!(message.starts_with("Saved") && message.contains("Could not keep the previous version"), "{message}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// File ▸ Backup: Autosave and Location are live combos, Maximum a live value box the wheel moves within 1 to 999.
     #[test]
     fn the_file_page() {

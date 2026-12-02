@@ -123,14 +123,16 @@ pub fn prune(dir: &Path, name: &str, max: usize) {
 }
 
 /// Before the project is saved over `target`: an existing file there is copied to the backup folder `dir` as
-/// `<name> (overwritten on ...).flp` (a copy of that name made earlier in the same minute is kept).
-pub fn keep_overwritten(target: &Path, dir: Option<PathBuf>) {
-    let Some(dir) = dir.filter(|_| target.is_file()) else { return };
+/// `<name> (overwritten on ...).lemon` (a copy of that name made earlier in the same minute is kept).
+pub fn keep_overwritten(target: &Path, dir: Option<PathBuf>) -> std::io::Result<()> {
+    let Some(dir) = dir.filter(|_| target.is_file()) else { return Ok(()) };
     let dir = project_folder(&dir, target);
     let to = dir.join(file_name(&project_name(Some(target)), "overwritten", chrono::Local::now().naive_local()));
-    if !to.exists() && std::fs::create_dir_all(&dir).is_ok() {
-        let _ = std::fs::copy(target, to);
+    if to.is_file() {
+        return Ok(());
     }
+    std::fs::create_dir_all(&dir)?;
+    crate::replace_file::copy(target, &to)
 }
 
 /// Whether the Autosave timer ran out (it follows the interval set: Never stops it).
