@@ -1655,6 +1655,14 @@ pub fn play_in(ses: &mut crate::session::Session, sel: Option<(u32, u32)>, bars:
     crate::track_rec::prepare(ses, ses.song_pos);
     let mode = if song { PlayMode::Song } else { PlayMode::Pattern(ses.pattern()) };
     ses.transport.play_counted(&p, mode, start, bars);
+    if bars > 0 && ses.transport.playing() {
+        let (beat_ticks, beats_per_bar) = os_engine::engine::precount_meter(&p, mode, start as u64);
+        let tempo = p.tick_tempo(ses.tempo().max(1.0));
+        let beat = f64::from(beat_ticks) / f64::from(p.ppq.max(1)) * 60.0 / tempo;
+        let beats = bars * u32::from(beats_per_bar);
+        ses.rec.count = Some(crate::record::CountIn { from: std::time::Instant::now(), beat, beats });
+        ses.rec.shown = beats;
+    }
 }
 
 impl App {
