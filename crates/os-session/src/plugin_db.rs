@@ -1196,8 +1196,8 @@ mod tests {
         d
     }
 
-    /// Discovery (§4): .clap files (bundles on macOS) and .vst3 bundles, recursively, not inside bundles; standard folders only for their
-    /// format; switched-off folders and built-in Lemon plugin files (also by their earlier "Open" names) are skipped.
+    /// Discovery (§4): recursively finds enabled formats without inspecting their bundles; standard folders only
+    /// for their format, and switched-off folders and built-in Lemon plugin files are skipped.
     #[test]
     fn discovery_finds_plugin_files() {
         let d = temp("discover");
@@ -1209,6 +1209,7 @@ mod tests {
         w("added/Vendor/Synth.clap");
         w("added/Vendor/Deep/Er/Fx.vst3");
         w("added/Bundle.vst3/Contents/x86_64-win/Bundle.vst3");
+        #[cfg(feature = "vst3")]
         w("added/Bundle.vst3/Contents/x86_64-win/Inner.clap");
         w("added/Lemon Sampler.clap");
         w("added/Open Parametric EQ 2.vst3/Contents/x86_64-win/Open Parametric EQ 2.vst3");
@@ -1226,11 +1227,17 @@ mod tests {
         ];
         let found = discover(&dirs, Vec::new());
         let names: Vec<(String, Format)> = found.iter().map(|f| (f.path.strip_prefix(&d).unwrap().to_string_lossy().replace('\\', "/"), f.format)).collect();
-        let mut want = vec![("clap/OnlyClap.clap".to_string(), Format::Clap), ("added/Bundle.vst3".to_string(), Format::Vst3)];
+        let mut want = vec![("clap/OnlyClap.clap".to_string(), Format::Clap)];
+        if cfg!(feature = "vst3") {
+            want.push(("added/Bundle.vst3".to_string(), Format::Vst3));
+        }
         if cfg!(target_os = "macos") {
             want.push(("added/Mac/Keys.clap".to_string(), Format::Clap));
         }
-        want.extend([("added/Vendor/Deep/Er/Fx.vst3".to_string(), Format::Vst3), ("added/Vendor/Synth.clap".to_string(), Format::Clap)]);
+        if cfg!(feature = "vst3") {
+            want.push(("added/Vendor/Deep/Er/Fx.vst3".to_string(), Format::Vst3));
+        }
+        want.push(("added/Vendor/Synth.clap".to_string(), Format::Clap));
         assert_eq!(names, want);
         let _ = std::fs::remove_dir_all(&d);
     }

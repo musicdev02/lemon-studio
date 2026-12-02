@@ -737,12 +737,38 @@ mod tests {
     }
 
 
-    /// Every Lemon effect is compiled in: `FILE_MAPPED`, then `LINKED_EFFECTS` in that order, each an effect from this program.
+    /// The enabled Lemon effects are compiled in, in catalogue order.
     #[test]
-    fn every_lemon_effect_is_built_in() {
+    fn enabled_lemon_effects_are_built_in() {
+        use crate::plugins::{FILE_MAPPED, LINKED_EFFECTS};
+
         let fx = crate::plugins::builtin_effects();
         let names: Vec<&str> = fx.iter().map(|a| a.desc.name.as_str()).collect();
-        let want: Vec<&str> = crate::plugins::FILE_MAPPED.into_iter().chain(crate::plugins::LINKED_EFFECTS).collect();
+        let enabled: [bool; FILE_MAPPED.len() + LINKED_EFFECTS.len()] = [
+            cfg!(feature = "stock-parametric-eq-2"),
+            cfg!(feature = "stock-pulp-filter"),
+            cfg!(feature = "stock-press"),
+            cfg!(feature = "stock-limiter"),
+            cfg!(feature = "stock-reverb"),
+            cfg!(feature = "stock-delay"),
+            cfg!(feature = "stock-soft-clipper"),
+            cfg!(feature = "stock-fast-distortion"),
+            cfg!(feature = "stock-balance"),
+            cfg!(feature = "stock-stereo-enhancer"),
+            cfg!(feature = "stock-transient-processor"),
+            cfg!(feature = "stock-chorus"),
+            cfg!(feature = "stock-stereo-shaper"),
+            cfg!(feature = "stock-filter"),
+            true, // Tesla
+            cfg!(feature = "stock-flanger"),
+            cfg!(feature = "stock-phaser"),
+            cfg!(feature = "stock-peak-controller"),
+            cfg!(feature = "stock-formula-controller"),
+            cfg!(feature = "stock-vocoder"),
+            cfg!(feature = "stock-drop"),
+        ];
+        let want: Vec<_> = FILE_MAPPED.into_iter().chain(LINKED_EFFECTS).zip(enabled)
+            .filter_map(|(name, enabled)| enabled.then_some(name)).collect();
         assert_eq!(names, want);
         for a in &fx {
             assert!(is_builtin(&a.desc), "{}", a.desc.name);
