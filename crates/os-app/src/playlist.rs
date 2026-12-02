@@ -3624,18 +3624,7 @@ pub fn drag_end(app: &mut App, d: PlDrag, grid: Rect) {
         }
         PlDrag::ZoomBox { x0, y0 } => zoom_to(app, grid, x0, y0),
         PlDrag::Playback => app.state.session.transport.stop(),
-        PlDrag::SongPos => {
-            // The song jumps to the new position; a running pattern goes on as the song from there, a paused one
-            // stops, as with the PAT / SONG switch (§7, audio/transport.md).
-            if app.state.session.transport.playing() {
-                if app.state.session.transport.song() || !app.state.session.transport.paused() {
-                    let p = app.state.session.song_pos;
-                    app.play_song_from(p);
-                } else {
-                    app.state.session.transport.stop();
-                }
-            }
-        }
+        PlDrag::SongPos => app.song_pos_release(),
         PlDrag::ResizeL { .. } | PlDrag::ResizeR { .. } if !s.playlist.stretch_base.is_empty() => {
             // Stretched channels: their Lemon Sampler takes the new stretch settings (§9b).
             for (ch, _) in std::mem::take(&mut s.playlist.stretch_base) {

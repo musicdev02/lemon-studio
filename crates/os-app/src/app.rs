@@ -25622,6 +25622,54 @@ mod tests {
         }
     }
 
+    #[test]
+    fn playlist_ruler_queues_the_released_position_for_a_quantized_song_jump() {
+        use crate::device::sim;
+        use crate::playlist::{self as pl, Cmd, PGeom};
+        use os_model::{Clip, ClipSource};
+        use std::time::{Duration, Instant};
+
+        struct RestoreDevice(Option<sim::Config>);
+        impl Drop for RestoreDevice {
+            fn drop(&mut self) {
+                sim::set(self.0);
+            }
+        }
+        let _restore = RestoreDevice(sim::config());
+        sim::set(Some(sim::STANDARD));
+        let mut app = App::new(None);
+        app.state.session.project = crate::locked::Locked::new(test_project());
+        let beat = u32::from(app.state.session.project.ppq);
+        let target = 8 * beat;
+        let selection = (0, 16 * beat);
+        pl::arr_mut(&mut app.state.session).clips = vec![Clip::new(0, selection.1, 0, ClipSource::Pattern(1))];
+        app.play_song_from(0);
+        let generation = app.state.session.transport.generation_for_tests();
+        app.state.playlist.range = Some(selection);
+        pl::run(&mut app, Cmd::JumpQuantize(1));
+
+        let grid = Rect::new(0.0, 60.0, 800.0, 400.0);
+        app.pl_grid = Some(grid);
+        let geometry = PGeom::new(&app.state, grid);
+        app.mouse = (geometry.x_of((target - beat) as f32), grid.y - 10.0);
+        pl::press_ruler(&mut app, grid, false);
+        app.mouse_move(geometry.x_of(target as f32), grid.y - 10.0);
+        assert_eq!(app.state.session.song_pos, target);
+        assert_eq!(app.state.session.transport.loop_range(), None);
+        assert!(app.state.session.transport.tick() < f64::from(target - beat));
+        app.mouse_up();
+
+        let tp = &app.state.session.transport;
+        assert_eq!(tp.generation_for_tests(), generation, "the ruler must not restart playback");
+        assert_eq!(tp.loop_range(), Some(selection));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while tp.tick() < f64::from(target) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(tp.tick() >= f64::from(target), "the released position should be reached on the beat");
+        tp.stop();
+    }
+
     /// The playlist's time markers (spec: ui/playlist.md §7a): the ▸ menu's Time markers items and the marker menus,
     /// what they add, Move content (FL's measured case), the actions and the time signature dialog, Delete in the
     /// time selection, undo, position order, the song position on a click and on opening.

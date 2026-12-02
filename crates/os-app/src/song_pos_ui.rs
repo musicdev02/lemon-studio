@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -95,6 +96,7 @@ impl App {
             let p = self.state.session.song_pos;
             // With Quantize song jumps the playing song goes on to the next unit, then jumps there (ui/playlist.md §7a).
             if let Some(unit) = crate::playlist::jump_unit(&self.state).filter(|_| tp.song() && !tp.paused()) {
+                tp.set_loop(self.state.playlist.range);
                 tp.jump_on(unit, p);
             } else if tp.song() || !tp.paused() {
                 self.play_song_from(p);
