@@ -472,6 +472,21 @@ const NOTE_OFF_EVENT: u16 = 1;
 const NOTE_EXPRESSION_VALUE_EVENT: u16 = 4;
 const TUNING_TYPE_ID: u32 = 2;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ParamSource {
+    Automation,
+    Midi,
+    BendReset,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct QueuedParam {
+    offset: u32,
+    id: u32,
+    value: f64,
+    source: ParamSource,
+}
+
 /// A running VST 3 instance.
 pub struct Plugin {
     // Interface pointers first: they are released (in this order) before the module.
@@ -547,8 +562,8 @@ pub struct Plugin {
     bend: Option<os_engine::TuningBend>,
     bend_range: u32,
     note_tuning: bool,
-    /// Automation values (frame offset, id, normalized) for the next process call.
-    auto: Vec<(u32, u32, f64)>,
+    /// Scheduled automation and mapped MIDI values waiting for processing.
+    auto: Vec<QueuedParam>,
     /// Unit id -> group path (IUnitInfo).
     units: Vec<(i32, String)>,
     latency: u32,
@@ -1023,7 +1038,7 @@ impl Plugin {
             params.add(id, 0, value);
         }
         if include_automation {
-            for &(_, id, value) in &self.auto {
+            for &QueuedParam { id, value, .. } in &self.auto {
                 params.add(id, 0, value);
             }
         }
@@ -1089,14 +1104,14 @@ impl Plugin {
         if steps > 0 {
             v = (v * f64::from(steps)).round() / f64::from(steps);
         }
-        self.auto.push((offset, id, v));
+        self.auto.push(QueuedParam { offset, id, value: v, source: ParamSource::Automation });
         self.shared.attention.raise();
     }
 
     /// This chunk's automation (offset < `n`), after the host edits at offset 0.
     fn fill_auto(&self, n: u32) {
         let pin = self.params_in.get();
-        for &(offset, id, value) in &self.auto {
+        for &QueuedParam { offset, id, value, .. } in &self.auto {
             if offset < n {
                 pin.add(id, offset as i32, value);
             }
@@ -1107,7 +1122,7 @@ impl Plugin {
     /// relative to the next block even when this one failed.
     fn advance_auto(&mut self, n: u32, valid: bool) {
         let out = &mut self.from_processor;
-        self.auto.retain_mut(|(offset, id, value)| {
+        self.auto.retain_mut(|QueuedParam { offset, id, value, .. }| {
             if *offset >= n {
                 *offset -= n;
                 return true;
@@ -1760,6 +1775,25 @@ impl Plugin {
         }
         self.queue.push(Note { time: offset, kind: NoteKind::On, key, velocity: velocity.clamp(0.0, 1.0), ch, scheduled });
     }
+
+    /// VST3 delivers MIDI CC, channel pressure and pitch bend through the parameter assigned by IMidiMapping.
+    fn mapped_midi(&mut self, offset: u32, bytes: [u8; 3], source: ParamSource) {
+        let (d1, d2) = (bytes[1] & 0x7F, bytes[2] & 0x7F);
+        let (cc, value) = match bytes[0] & 0xF0 {
+            0xB0 => (usize::from(d1), f64::from(d2) / 127.0),
+            0xD0 => (128, f64::from(d1) / 127.0),
+            0xE0 => (129, f64::from(u16::from(d1) | u16::from(d2) << 7) / 16383.0),
+            _ => return,
+        };
+        let channel = usize::from(bytes[0] & 0x0F);
+        let Some(controls) = self.midi_map.get(channel) else { return };
+        let id = controls[cc];
+        if id == u32::MAX || self.auto.len() >= MAX_AUTO {
+            return;
+        }
+        self.auto.push(QueuedParam { offset, id, value, source });
+        self.shared.attention.raise();
+    }
 }
 
 impl os_engine::Instrument for Plugin {
@@ -1801,10 +1835,12 @@ impl os_engine::Instrument for Plugin {
             }
         }
         self.ledger.clear();
+        // Live MIDI ends at this transport boundary. Keep project automation and a recenter queued by an earlier
+        // reset, since Stop and Play can both reset before the plug-in processes another block.
+        self.auto.retain(|param| param.source != ParamSource::Midi);
         if let Some(m) = self.bend.as_mut().and_then(|b| b.reset()) {
-            os_engine::Instrument::midi(self, 0, m);
+            self.mapped_midi(0, m, ParamSource::BendReset);
         }
-        // Automation still waiting is a value the parameter should have: it is kept for the next block / flush.
         if self.processing {
             unsafe { self.processor.set_processing(0) };
             self.processing = false;
@@ -1842,21 +1878,7 @@ impl os_engine::Instrument for Plugin {
     /// the parameters its controller maps them to (IMidiMapping); other messages, and controllers it maps nowhere, are
     /// dropped.
     fn midi(&mut self, offset: u32, bytes: [u8; 3]) {
-        let (d1, d2) = (bytes[1] & 0x7F, bytes[2] & 0x7F);
-        let (cc, v) = match bytes[0] & 0xF0 {
-            0xB0 => (usize::from(d1), f64::from(d2) / 127.0),
-            0xD0 => (128, f64::from(d1) / 127.0),
-            0xE0 => (129, f64::from(u16::from(d1) | u16::from(d2) << 7) / 16383.0),
-            _ => return,
-        };
-        let channel = usize::from(bytes[0] & 0x0F);
-        let Some(controls) = self.midi_map.get(channel) else { return };
-        let id = controls[cc];
-        if id == u32::MAX || self.auto.len() >= MAX_AUTO {
-            return;
-        }
-        self.auto.push((offset, id, v));
-        self.shared.attention.raise();
+        self.mapped_midi(offset, bytes, ParamSource::Midi);
     }
 
     fn capture_note_output(&mut self, enabled: bool) -> bool {

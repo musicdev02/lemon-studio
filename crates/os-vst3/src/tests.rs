@@ -1036,6 +1036,27 @@ mod separate {
     }
 
     #[test]
+    fn repeated_reset_keeps_the_pitch_bend_recenter() {
+        let probe = Arc::new(Probe::default());
+        let (_m, mut plugin) = instance(&probe);
+        assert!(plugin.activate(48000));
+        plugin.midi_map = vec![[u32::MAX; 130]];
+        plugin.midi_map[0][129] = crate::mock::GAIN;
+        plugin.bend = Some(os_engine::TuningBend::default());
+        plugin.tune(0, 60, 3.0);
+        let (mut left, mut right) = ones(16);
+        plugin.process_fx(48000, &mut left, &mut right);
+        assert!(left[0] > 1.1, "the sounding bend reached the mapped gain");
+
+        plugin.reset();
+        plugin.reset();
+        (left, right) = ones(16);
+        plugin.process_fx(48000, &mut left, &mut right);
+        let center = (2.0 * 8192.0 / 16383.0) as f32;
+        assert_eq!((left[0], right[15]), (center, center));
+    }
+
+    #[test]
     fn restart_requests_are_handled_on_idle() {
         let probe = Arc::new(Probe::default());
         let (_m, mut p) = instance(&probe);
@@ -1712,7 +1733,6 @@ fn installed_generated_notes_keep_offsets_across_native_chunks() {
 #[test]
 fn an_installed_vst3_instrument_receives_each_channels_mapped_midi() {
     use os_engine::Instrument as _;
-    use vst3_sys::vst::{IParameterChanges, IParamValueQueue};
     let Some(path) = std::env::var_os("OS_VST3_MIDI_CHANNEL_FIXTURE") else { return };
     let module = Module::load(Path::new(&path)).unwrap();
     let mut plugin = Plugin::new(&module, &module.plugins()[0].id).unwrap();
@@ -1731,17 +1751,53 @@ fn an_installed_vst3_instrument_receives_each_channels_mapped_midi() {
         plugin.midi(offset as u32, raw);
     }
     plugin.process(48000, &mut [0.0; 64], &mut [0.0; 64]);
+    let got = processor_input_points(&plugin);
+    eprintln!("MIDI Inverter mapped packets (parameter ID, offset, value) {got:?}; native assignments {expected:?}");
+    assert_eq!(got, expected);
+}
+
+#[test]
+fn reset_drops_pending_midi_and_preserves_project_automation_for_an_installed_vst3() {
+    use os_engine::Instrument as _;
+    let Some(path) = std::env::var_os("OS_VST3_MIDI_CHANNEL_FIXTURE") else { return };
+    let module = Module::load(Path::new(&path)).unwrap();
+    let mut plugin = Plugin::new(&module, &module.plugins()[0].id).unwrap();
+    assert!(plugin.activate(48000));
+    let mapping = plugin.controller.as_ref().unwrap().cast::<dyn IMidiMapping>().unwrap();
+    let mapped_id = |cc| {
+        let mut id = u32::MAX;
+        assert_eq!(unsafe { mapping.get_midi_controller_assignment(0, 0, cc, &mut id) }, kResultOk);
+        id
+    };
+    let live = mapped_id(74);
+    let automated = mapped_id(75);
+    let index = plugin.param_ids.iter().position(|&(id, _)| id == automated).unwrap();
+    plugin.midi(37, [0xb0, 74, 127]);
+    plugin.param(41, index as u32, 0.75);
+    plugin.process(48000, &mut [0.0; 16], &mut [0.0; 16]);
+    plugin.reset();
+    plugin.reset();
+    plugin.process(48000, &mut [0.0; 64], &mut [0.0; 64]);
+    let after_reset = processor_input_points(&plugin);
+    eprintln!("MIDI Inverter input after Stop/Play {after_reset:?}");
+    assert_eq!(after_reset, [(automated, 25, 0.75)]);
+
+    plugin.midi(9, [0xb0, 74, 127]);
+    plugin.process(48000, &mut [0.0; 64], &mut [0.0; 64]);
+    assert_eq!(processor_input_points(&plugin), [(live, 9, 1.0)]);
+}
+
+fn processor_input_points(plugin: &Plugin) -> Vec<(u32, i32, f64)> {
+    use vst3_sys::vst::{IParameterChanges, IParamValueQueue};
     let parameters = plugin.params_in.get();
-    let got: Vec<_> = unsafe {
+    unsafe {
         (0..parameters.get_parameter_count()).map(|i| {
             let queue = parameters.get_parameter_data(i).upgrade().unwrap();
             let (mut offset, mut value) = (0, 0.0);
             assert_eq!(queue.get_point(0, &mut offset, &mut value), kResultOk);
             (queue.get_parameter_id(), offset, value)
         }).collect()
-    };
-    eprintln!("MIDI Inverter mapped packets (parameter ID, offset, value) {got:?}; native assignments {expected:?}");
-    assert_eq!(got, expected);
+    }
 }
 
 /// The notes among a processor's output events: ons, offs and a note on of velocity 0 as an off; other events are
