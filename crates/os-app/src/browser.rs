@@ -478,26 +478,43 @@ impl App {
 
     /// A press on the browser's splitter: drags it; a double click gives the browser its default width (spec §9).
     fn browser_split_press(&mut self) {
-        let now = crate::anim::now();
-        let s = &mut self.state;
-        let double = s.browser_split_click.is_some_and(|t| now.duration_since(t).as_millis() < 400);
-        s.browser_split_click = if double { None } else { Some(now) };
-        if double {
-            s.browser_w = crate::views::BROWSER_W;
-            save_width(s.browser_w);
-            return self.invalidate();
-        }
-        self.drag = Some(Drag::BrowserSplit { dx: self.mouse.0 - crate::views::browser_w(&self.state) });
+        self.drag = Some(Drag::BrowserSplit {
+            dx: self.mouse.0 - crate::views::browser_w(&self.state),
+            click: Some(crate::anim::now()),
+        });
     }
 
     /// The splitter dragged so that the browser (its splitter included) ends at `right`: whole px, from its default width
     /// to half the window. Everything right of it moves, so the whole frame is repainted.
     pub fn browser_split_drag(&mut self, right: f32) {
         let s = &mut self.state;
+        // Count horizontal motion before clamping: pushing against an edge is still a drag.
+        if right != crate::views::browser_w(s) {
+            if let Some(Drag::BrowserSplit { click, .. }) = &mut self.drag {
+                *click = None;
+            }
+            s.browser_split_click = None;
+        }
         let w = right.min(s.screen.0 / 2.0).max(crate::views::BROWSER_W).round();
         if w != s.browser_w {
             s.browser_w = w;
             self.invalidate();
+        }
+    }
+
+    /// Persists the dragged width or checks for a second completed click.
+    pub(crate) fn browser_split_release(&mut self, click: Option<std::time::Instant>) {
+        let s = &mut self.state;
+        let Some(now) = click else {
+            save_width(s.browser_w);
+            return;
+        };
+        if s.browser_split_click.take().is_some_and(|t| now.duration_since(t).as_millis() < 400) {
+            s.browser_w = crate::views::BROWSER_W;
+            save_width(s.browser_w);
+            self.invalidate();
+        } else {
+            s.browser_split_click = Some(now);
         }
     }
 

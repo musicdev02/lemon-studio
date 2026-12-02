@@ -992,7 +992,7 @@ pub enum Drag {
     /// `h` = the height the grid and the panel share.
     PianoSplit { dy: f32, top: f32, h: f32 },
     /// The browser's splitter: `dx` = grab offset from the browser's right edge (spec: ui/browser.md §9).
-    BrowserSplit { dx: f32 },
+    BrowserSplit { dx: f32, click: Option<std::time::Instant> },
     /// Monitor debug panel slider.
     MonParam(usize),
     /// Cable physics debug panel slider.
@@ -6534,7 +6534,7 @@ impl App {
                         self.damage_piano();
                     }
                 }
-                Drag::BrowserSplit { dx } => self.browser_split_drag(x - dx),
+                Drag::BrowserSplit { dx, .. } => self.browser_split_drag(x - dx),
                 Drag::SongPosHold { .. } => {}
                 Drag::PrefSlider { label, x: x0, w } => self.pref_slider_drag(label, x0, w),
                 Drag::Ppi { x0, n0 } => self.ppi_set(crate::ppi::dragged(n0, x - x0, self.px_scale)),
@@ -7524,7 +7524,7 @@ impl App {
             Some(Drag::SongPos { .. }) => self.song_pos_release(),
             Some(Drag::Bar(d)) => self.bar_drop(d),
             Some(Drag::PianoSplit { .. }) => crate::piano_split::save(self.state.piano.split),
-            Some(Drag::BrowserSplit { .. }) => crate::browser::save_width(self.state.browser_w),
+            Some(Drag::BrowserSplit { click, .. }) => self.browser_split_release(click),
             Some(Drag::Marker) if self.state.session.transport.playing() && !self.state.session.transport.song() => {
                 self.start_playback();
             }
@@ -20185,6 +20185,7 @@ mod tests {
     #[test]
     fn browser_splitter_resizes_the_browser() {
         let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
+        crate::time::set_clock(true);
         let mut app = App::new(None);
         frame(&mut app, &mut c, None);
         let split = hit_rect(&app, &Action::BrowserSplitter);
@@ -20198,6 +20199,9 @@ mod tests {
             app.mouse_up();
             frame(app, c, None);
         };
+        drag(&mut app, &mut c, -500.0);
+        assert_eq!(app.state.browser_w, 209.0, "a drag against the clamp leaves the width alone");
+        crate::time::advance(50);
         drag(&mut app, &mut c, 150.0);
         assert_eq!(app.state.browser_w, 359.0);
         assert_eq!(app.state.work_rect().x, 359.0);
@@ -20207,13 +20211,25 @@ mod tests {
         assert_eq!(app.state.browser_w, 209.0, "not narrower than the default");
         drag(&mut app, &mut c, 2000.0);
         assert_eq!(app.state.browser_w, 960.0, "at most half the window");
+
+        let s = hit_rect(&app, &Action::BrowserSplitter);
+        app.mouse_move(s.cx(), s.cy());
+        app.mouse_down();
+        app.mouse_up();
+        crate::time::advance(50);
+        drag(&mut app, &mut c, -100.0);
+        assert_eq!(app.state.browser_w, 860.0, "a click followed by a drag still resizes");
+
         let s = hit_rect(&app, &Action::BrowserSplitter);
         app.mouse_move(s.cx(), s.cy());
         for _ in 0..2 {
             app.mouse_down();
+            app.mouse_move(s.cx(), s.cy());
             app.mouse_up();
+            crate::time::advance(50);
         }
         assert_eq!(app.state.browser_w, 209.0, "a double click: the default width");
+        crate::time::set_clock(false);
     }
 
     /// A selected sample shows its waveform panel above the footer in place of the info panel (spec: ui/browser.md
