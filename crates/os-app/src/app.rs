@@ -1389,11 +1389,10 @@ impl State {
     }
 
     pub fn hide(&mut self, w: Win) {
-        let closes_tool = w == Win::PianoRoll && self.shown(Win::PianoDlg) && !self.piano_dlg.on_events;
-        if closes_tool {
-            crate::piano_dlg::cancel(self);
+        if w == Win::PianoRoll {
+            crate::piano_dlg::cancel_note_tool(self);
         }
-        self.z.retain(|&o| o != w && !(closes_tool && o == Win::PianoDlg));
+        self.z.retain(|&o| o != w);
     }
 
     /// Whether `w` is in front of everything that could cover it: the top window for floating

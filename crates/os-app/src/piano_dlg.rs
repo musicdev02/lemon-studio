@@ -13,7 +13,7 @@
 
 use os_model::{ControlPoint, Note};
 
-use crate::app::State;
+use crate::app::{State, Win};
 use crate::piano::{self, Lane};
 use crate::playlist::{Cmd, Mark, PItem};
 use crate::{chop, chords, claw, flam, flip, levels, lfo, limit, quantize, randomize};
@@ -886,6 +886,14 @@ impl Ui {
 pub fn cancel(s: &mut State) {
     restore(s);
     s.piano_dlg.discard_preview();
+}
+
+/// Before another editor writes notes, put back the piano tool's live audition and close its dialog.
+pub(crate) fn cancel_note_tool(s: &mut State) {
+    if s.shown(Win::PianoDlg) && !s.piano_dlg.on_events {
+        cancel(s);
+        s.hide(Win::PianoDlg);
+    }
 }
 
 impl Ui {
