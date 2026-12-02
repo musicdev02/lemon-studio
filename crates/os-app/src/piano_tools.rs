@@ -279,8 +279,7 @@ fn zoom_key(app: &mut App, notches: f32) -> bool {
 }
 
 /// Shift+I / R / M / C (spec: ui/piano-keys.md §4 rules 11 and 14): invert the selection among the channel's notes,
-/// select one of them or about half of them at random, or the ones of the current colour (the colour group new notes
-/// get, from the last note touched).
+/// select one of them or about half of them at random, or the ones of the active colour group.
 fn pick(app: &mut App, letter: &str) -> bool {
     let s = &mut app.state;
     let Some(ch) = piano::channel(s) else { return true };
@@ -289,8 +288,6 @@ fn pick(app: &mut App, letter: &str) -> bool {
     let mine: Vec<usize> = (0..all.len()).filter(|&i| all[i].channel == ch).collect();
     let mut rng = s.piano.rng;
     let one = |rng: &mut u64| mine.get((next(rng) % mine.len().max(1) as u64) as usize).copied();
-    let colour = |n: &Note| n.group & 0x0F; // the colour group: byte 19's low nibble
-    let now = s.piano.last_controls.map_or(0, |n| colour(&n));
     let new: Vec<usize> = match letter {
         "i" => mine.iter().copied().filter(|i| !sel.contains(i)).collect(),
         "r" => one(&mut rng).into_iter().collect(),
@@ -298,7 +295,7 @@ fn pick(app: &mut App, letter: &str) -> bool {
             let half: Vec<usize> = mine.iter().copied().filter(|_| next(&mut rng) & 1 == 1).collect();
             if half.is_empty() { one(&mut rng).into_iter().collect() } else { half }
         }
-        _ => mine.iter().copied().filter(|&i| colour(&all[i]) == now).collect(),
+        _ => mine.iter().copied().filter(|&i| all[i].colour() == s.piano.colour).collect(),
     };
     s.piano.rng = rng;
     s.piano.select(s.pattern(), ch, new);

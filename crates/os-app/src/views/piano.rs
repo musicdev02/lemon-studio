@@ -387,7 +387,7 @@ fn toolbar(ui: &mut Ui, s: &State, r: Rect, shift: f32) {
     let ox = r.x - 209.0 + shift;
     let items: [(f32, Icon, &'static str, Action); 15] = [
         (222.0, Icon::ArrowRight, "Piano roll options", Action::PianoOptionsMenu),
-        (242.0, Icon::MidiControl, "Piano roll tools: quantize, chop, glue, strum, arpeggiate, randomize...", Action::PianoToolsMenu)),
+        (242.0, Icon::MidiControl, "Piano roll tools: quantize, chop, glue, strum, arpeggiate, randomize...", Action::PianoToolsMenu),
         (263.0, Icon::Magnet, "", Action::PianoSnapMenu),
         (283.0, Icon::Note, "Note properties", Action::PianoProperties),
         (305.0, Icon::Blend, "Scale and chord helpers", Action::PianoHelpersMenu),
