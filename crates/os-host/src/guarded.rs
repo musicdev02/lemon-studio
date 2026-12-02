@@ -222,6 +222,9 @@ impl<P: Plugin> Instrument for Guarded<P> {
 }
 
 impl<P: Plugin> HostedEffect for Guarded<P> {
+    fn process_requested_fx(&self) -> bool {
+        self.module.crashed().is_none() && self.inner.process_requested_fx()
+    }
     fn process_fx(&mut self, rate: u32, left: &mut [f32], right: &mut [f32]) {
         // A crash midway leaves the block as far as the plugin got; later blocks pass through untouched.
         let t0 = Instant::now();

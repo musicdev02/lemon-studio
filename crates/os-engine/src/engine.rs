@@ -5438,6 +5438,7 @@ fn run_slot(
     let smart = fx.smart && auto;
     let quiet_in = smart && auto_bypass::silent(buf) && key.is_none_or(auto_bypass::silent) && main.is_none_or(auto_bypass::silent)
         && fx.aux_inputs.iter().all(|input| auto_bypass::silent(&input.audio));
+    let mut waking = false;
     if smart {
         let hold = match &fx.fx {
             Fx::Own(e, _) => e.quiet_hold(),
@@ -5447,8 +5448,11 @@ fn run_slot(
         let aux_wait = u32::try_from(aux_wait).unwrap_or(u32::MAX);
         let delay = fx.delay.saturating_add(aux_wait);
         if fx.quiet.skip(quiet_in, hold.map(|h| auto_bypass::hold_frames(h, rate, delay))) {
-            fx.aux_outputs.iter_mut().for_each(HostedOutput::clear);
-            return true;
+            waking = matches!(&fx.fx, Fx::Hosted(h) if h.try_lock().is_ok_and(|h| h.process_requested_fx()));
+            if !waking {
+                fx.aux_outputs.iter_mut().for_each(HostedOutput::clear);
+                return true;
+            }
         }
     }
     let mut loud_extra = false;
@@ -5498,11 +5502,16 @@ fn run_slot(
         Fx::Hosted(h) => {
             // An instance still busy elsewhere after the tick's wait passes the sound through for this tick (a
             // poisoned one always does).
-            let Some(mut h) = lock_busy(h, until, wait, export) else {
-                *missed += u64::from(!h.is_poisoned());
+            let plugin = if waking { h.try_lock().ok() } else { lock_busy(h, until, wait, export) };
+            let Some(mut h) = plugin else {
                 fx.fresh |= fresh;
-                fx.quiet.note(false, n);
                 fx.aux_outputs.iter_mut().for_each(HostedOutput::clear);
+                // An editor may take the lock after the wake check. Retry on the next silent tick.
+                if waking {
+                    return true;
+                }
+                *missed += u64::from(!h.is_poisoned());
+                fx.quiet.note(false, n);
                 return false;
             };
             if fresh {

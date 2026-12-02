@@ -1015,4 +1015,51 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn a_silent_effect_processes_one_requested_block_when_its_lock_is_available() {
+        #[derive(Default)]
+        struct Effect {
+            requested: bool,
+            calls: usize,
+        }
+        impl crate::HostedEffect for Effect {
+            fn process_requested_fx(&self) -> bool { self.requested }
+            fn process_fx(&mut self, _: u32, _: &mut [f32], _: &mut [f32]) {
+                self.requested = false;
+                self.calls += 1;
+            }
+        }
+        let mut p = project(&[1], 2);
+        p.mixer[1].slot_cpu[0].smart_disable = true;
+        p.patterns[0].notes[0].position = 900;
+        for offline in [false, true] {
+            let effect = Arc::new(Mutex::new(Effect::default()));
+            let mut e = engine(&p, Vec::new(), false);
+            e.set_effect(1, 0, effect.clone());
+            let render = |e: &mut Engine, ticks| {
+                if offline {
+                    e.render_ticks(ticks, &mut Vec::new());
+                } else {
+                    for _ in 0..ticks {
+                        e.next_tick().unwrap();
+                    }
+                }
+            };
+            render(&mut e, 810);
+            assert!(e.slot_bypassed(1, 0));
+            let mut held = effect.lock().unwrap();
+            let before = held.calls;
+            held.requested = true;
+            render(&mut e, 1);
+            assert!(e.slot_bypassed(1, 0));
+            assert_eq!(held.calls, before);
+            drop(held);
+            render(&mut e, 1);
+            assert!(!e.slot_bypassed(1, 0));
+            render(&mut e, 4);
+            assert!(e.slot_bypassed(1, 0));
+            assert_eq!(effect.lock().unwrap().calls, before + 1);
+        }
+    }
 }

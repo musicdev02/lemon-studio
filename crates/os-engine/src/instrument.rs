@@ -453,6 +453,10 @@ pub type EffectInput<'a> = (&'a [f32], &'a [f32]);
 /// sound through unchanged).
 // spec: ui/mixer.md §7 (effect slots)
 pub trait HostedEffect: Send {
+    /// Whether a silent slot owes the host a processing block. This check must never wait or call plug-in code.
+    fn process_requested_fx(&self) -> bool {
+        false
+    }
     /// Processes `left.len()` frames at `rate` in place.
     fn process_fx(&mut self, rate: u32, left: &mut [f32], right: &mut [f32]);
     /// `process_fx` with the slot's sidechain input `key` (left, right; as long as `left`) for the plugin's first

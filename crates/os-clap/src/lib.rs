@@ -685,6 +685,8 @@ pub struct Plugin {
     /// The delay it reports, read on the UI thread after each activation and when it says it changed (the extension
     /// is main-thread only): the engine reads this copy after each block.
     latency_now: u32,
+    /// A parameter-only flush that still needs an audio block to apply DSP changes in an effect.
+    needs_effect_block: bool,
     /// The render extension (offline or realtime), if the plugin has one.
     render: *const clap_plugin_render,
     offline: bool,
@@ -1097,6 +1099,7 @@ impl Plugin {
                 out_bufs: Vec::new(),
                 latency,
                 latency_now: 0,
+                needs_effect_block: false,
                 render,
                 offline: false,
                 voice_info,
@@ -1268,6 +1271,11 @@ impl Plugin {
             if let Some(f) = (*self.params).flush {
                 let _audio = (self.rate != 0).then(AudioCallback::enter);
                 f(self.plugin, &ins, &outs);
+                // A flush carries values, but never audio. A sleeping effect can need one block to apply its new DSP
+                // settings (including a latency change).
+                if self.rate != 0 && (!self.pvals.is_empty() || self.param_out[before..].iter().any(|e| matches!(e, OutEv::Value(..)))) {
+                    self.needs_effect_block = true;
+                }
             }
         }
         self.take_note_ends(before);
@@ -2513,6 +2521,10 @@ impl Plugin {
 // spec: ui/mixer.md §7 (effect slots): a CLAP effect processes a mixer track in place. Until the UI thread has
 // activated it at the stream's rate the sound passes through unchanged.
 impl os_engine::HostedEffect for Plugin {
+    fn process_requested_fx(&self) -> bool {
+        self.needs_effect_block || self.host_data.process.load(Ordering::Acquire) || !self.param_queue.is_empty() || !self.auto.is_empty()
+    }
+
     fn process_fx(&mut self, rate: u32, left: &mut [f32], right: &mut [f32]) {
         self.effect(rate, left, right, &[], &mut []);
     }
@@ -2581,7 +2593,7 @@ impl Plugin {
         }
         // Quiet input (and a quiet sidechain) to a sleeping effect passes through as it is.
         let quiet = |s: &[f32]| s.iter().all(|v| v.abs() <= QUIET);
-        if self.asleep() && quiet(left) && quiet(right)
+        if !self.needs_effect_block && self.asleep() && quiet(left) && quiet(right)
             && aux.iter().zip(&self.aux_in_names).all(|(input, name)| name.is_none() || input.is_none_or(|(a, b)| quiet(a) && quiet(b)))
         {
             self.song = None;
@@ -2592,6 +2604,9 @@ impl Plugin {
         let song = self.song.take();
         let max = self.max_frames as usize;
         let mut at = 0;
+        if !left.is_empty() {
+            self.needs_effect_block = false;
+        }
         while at < left.len() {
             let n = (left.len() - at).min(max);
             self.chunk_song = song.map(|s| s.advanced(at as u64, rate));

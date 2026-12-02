@@ -522,6 +522,8 @@ pub struct Plugin {
     from_processor: Vec<(u32, f64)>,
     /// Host / editor edits have waited for a `process` call since then (a flush is due without a stream).
     pending_since: Option<Instant>,
+    /// A parameter-only flush that still needs a block with audio frames to apply DSP changes.
+    needs_effect_block: bool,
     /// (id, step count) of each parameter in list order: the position is the automation index. A parameter whose
     /// info could not be read keeps its place with id `u32::MAX` (VST 3's "no parameter").
     param_ids: Vec<(u32, i32)>,
@@ -637,6 +639,7 @@ impl Plugin {
                 fx_in: (Vec::new(), Vec::new()),
                 from_processor: Vec::with_capacity(256),
                 pending_since: None,
+                needs_effect_block: false,
                 param_ids: Vec::new(),
                 known_ids: Vec::new(),
                 midi_map: Vec::new(),
@@ -938,6 +941,7 @@ impl Plugin {
                 None => self.pending_since = Some(Instant::now()),
                 Some(t) if t.elapsed().as_millis() >= 50 => {
                     self.flush();
+                    self.needs_effect_block = true;
                     self.pending_since = None;
                 }
                 _ => {}
@@ -1832,6 +1836,10 @@ impl Plugin {
 // spec: ui/mixer.md §7 (effect slots): until the UI thread has activated the effect at the stream's rate, the sound
 // passes through unchanged.
 impl os_engine::HostedEffect for Plugin {
+    fn process_requested_fx(&self) -> bool {
+        self.needs_effect_block || !self.auto.is_empty() || self.shared.to_processor.try_lock().is_ok_and(|queue| !queue.is_empty())
+    }
+
     fn process_fx(&mut self, rate: u32, left: &mut [f32], right: &mut [f32]) {
         self.effect(rate, left, right, &[], &mut []);
     }
@@ -1880,6 +1888,9 @@ impl Plugin {
         let song = self.song.take();
         let max = self.max_frames as usize;
         let mut at = 0;
+        if !left.is_empty() {
+            self.needs_effect_block = false;
+        }
         while at < left.len() {
             let n = (left.len() - at).min(max);
             self.set_context(song.map(|s| s.advanced(at as u64, rate)));
