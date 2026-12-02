@@ -294,14 +294,27 @@ impl Engine {
         t == 0 || self.tracks[t].effects.iter().any(|f| f.on)
     }
 
-    /// At the start of a tick, before its values arrive: when a delay changed during the last tick, or an insert's
-    /// slots all went off (or one came on again), the pads are worked out again now (spec: "When the delays change
-    /// during a song").
+    /// At the start of a tick, before its values arrive: when a delay changed or an insert's slots all went off
+    /// (or one came on again), the pads are worked out again (spec: "When the delays change during a song").
     pub(super) fn check_delays(&mut self) {
         if std::mem::take(&mut self.pdc.switched) && (0..self.tracks.len()).any(|t| self.pdc.any_on.get(t).is_some_and(|&on| on != self.slots_on(t))) {
             self.pdc.due = true;
         }
-        if self.pdc.due && !self.pdc.first {
+        if self.pdc.first {
+            return;
+        }
+        // A skipped slot never reaches the after-process latency check. An editor can still update its host's
+        // report. Read it before audio returns, without waiting for a plugin that is busy on another thread.
+        for fx in self.tracks.iter_mut().flat_map(|t| &mut t.effects).filter(|f| f.on && f.skipped) {
+            if let Fx::Hosted(host) = &fx.fx
+                && let Ok(host) = host.try_lock()
+            {
+                let delay = host.reported_delay_fx();
+                self.pdc.due |= delay != fx.delay;
+                fx.delay = delay;
+            }
+        }
+        if self.pdc.due {
             self.plan_delays();
         }
     }
@@ -953,5 +966,53 @@ mod tests {
         e.pdc.switched = true;
         e.next_tick();
         assert_eq!(e.tracks[2].routes[0].pad.len(), 0);
+    }
+
+    #[test]
+    fn a_silent_bypassed_slot_realigns_parallel_paths_before_the_next_note() {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        const FIRST: usize = 810;
+        const SECOND: usize = 1650;
+        const WINDOW: usize = 6;
+        let mut p = project(&[1, 2], 3);
+        p.mixer[1].slot_cpu[0].smart_disable = true;
+        p.mixer[1].pan = Some(-1.0);
+        p.mixer[2].pan = Some(1.0);
+        p.patterns[0].notes = [FIRST, SECOND].into_iter().flat_map(|tick| {
+            (0..2).map(move |channel| Note { length: 8, ..Note::step(channel, tick as u32) })
+        }).collect();
+
+        for offline in [false, true] {
+            let effect = Arc::new(Mutex::new(Late::new(0)));
+            let mut e = engine(&p, Vec::new(), false);
+            e.set_effect(1, 0, effect.clone());
+            let render = |e: &mut Engine, ticks| {
+                let mut out = Vec::new();
+                if offline {
+                    e.render_ticks(ticks, &mut out);
+                } else {
+                    for _ in 0..ticks {
+                        out.extend_from_slice(e.next_tick().unwrap().0);
+                    }
+                }
+                out
+            };
+            render(&mut e, FIRST);
+            for (delay, following_silence) in [(2 * TICK + 17, SECOND - FIRST - WINDOW), (0, 0)] {
+                assert!(e.slot_bypassed(1, 0));
+                // The editor changed a cached report and the actual delay after the previously skipped block.
+                {
+                    let mut fx = effect.lock().unwrap();
+                    fx.line = vec![[0.0; 2]; delay].into();
+                    fx.reports.store(delay as u32, Relaxed);
+                }
+                let note = render(&mut e, WINDOW);
+                assert_eq!(onset(&note), delay, "offline {offline}, newly reported delay {delay}");
+                assert!(note.chunks_exact(2).all(|pair| (pair[0] + pair[1]).abs() < 1e-6));
+                assert_eq!(e.tracks[2].routes[0].pad.len(), delay);
+                render(&mut e, following_silence);
+            }
+        }
     }
 }
