@@ -60,6 +60,7 @@ const CONTROL_SURFACE_XY: &str = "X/Y Control Surface pads";
 const CONTROL_SURFACE_EXPANDED: &str = "Expanded Control Surface layouts";
 const CONTAINER_AUDIO_ROUTING: &str = "Container audio routing";
 const CONTAINER_AUXILIARY_AUDIO: &str = "Container auxiliary audio routes";
+const CONTAINER_AUXILIARY_OUTPUTS: &str = "Container auxiliary outputs";
 const CONTAINER_NOTE_INPUTS: &str = "Container note inputs";
 const CONTAINER_MACROS: &str = "Container macros";
 const CONTAINER_NOTE_ROUTES: &str = "Container note routing";
@@ -68,7 +69,8 @@ const PROJECT_EXPRESSIVE_MIDI: &str = "Project expressive MIDI links";
 const PROJECT_NRPN: &str = "Project NRPN links";
 pub const FEATURES: &[&str] = &[
     CONTROL_SURFACE, CONTROL_SURFACE_LAYOUT, CONTROL_SURFACE_TYPES, CONTROL_SURFACE_MOMENTARY, CONTROL_SURFACE_EXPANDED, CONTROL_SURFACE_XY,
-    CONTROL_SURFACE_AUTOMATION, CONTAINER_AUDIO_ROUTING, CONTAINER_AUXILIARY_AUDIO, CONTAINER_NOTE_INPUTS, CONTAINER_MACROS, CONTAINER_NOTE_ROUTES,
+    CONTROL_SURFACE_AUTOMATION, CONTAINER_AUDIO_ROUTING, CONTAINER_AUXILIARY_AUDIO, CONTAINER_AUXILIARY_OUTPUTS,
+    CONTAINER_NOTE_INPUTS, CONTAINER_MACROS, CONTAINER_NOTE_ROUTES,
     PROJECT_MIDI, PROJECT_EXPRESSIVE_MIDI, PROJECT_NRPN,
 ];
 
@@ -124,7 +126,7 @@ fn used(s: &crate::session::Session) -> Vec<&'static str> {
         .filter(|slot| slot.name == crate::container::CONTAINER).map(|slot| slot.state.as_slice());
     let channels = p.channels.iter().filter(|ch| crate::container::is_container_channel(ch))
         .filter_map(|ch| ch.plugin_state.as_deref());
-    let mut container_features = [false; 5];
+    let mut container_features = [false; 6];
     for bytes in slots.chain(channels).filter(|b| crate::container::version(b).is_some_and(|v| v >= 5)) {
         if let Some((_, wiring)) = crate::container::decode_routed(bytes) {
             container_features[0] |= wiring.audio.is_some();
@@ -132,9 +134,11 @@ fn used(s: &crate::session::Session) -> Vec<&'static str> {
             container_features[2] |= !wiring.macros.is_empty();
             container_features[3] |= !wiring.note_routes.is_empty();
             container_features[4] |= wiring.uses_auxiliary_audio();
+            container_features[5] |= wiring.output_buses() > 0;
         }
     }
-    features.extend([CONTAINER_AUDIO_ROUTING, CONTAINER_NOTE_INPUTS, CONTAINER_MACROS, CONTAINER_NOTE_ROUTES, CONTAINER_AUXILIARY_AUDIO]
+    features.extend([CONTAINER_AUDIO_ROUTING, CONTAINER_NOTE_INPUTS, CONTAINER_MACROS, CONTAINER_NOTE_ROUTES,
+        CONTAINER_AUXILIARY_AUDIO, CONTAINER_AUXILIARY_OUTPUTS]
         .into_iter().zip(container_features).filter_map(|(name, used)| used.then_some(name)));
     if crate::remote::project_links(s).next().is_some() {
         features.push(PROJECT_MIDI);

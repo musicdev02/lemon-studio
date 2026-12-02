@@ -31,6 +31,7 @@ impl From<ContainerAudioRouteIn> for crate::container::AudioRoute {
     fn from(route: ContainerAudioRouteIn) -> Self {
         use crate::container::AudioEndpoint;
         let port = |id, bus, boundary| match (id, bus) {
+            (0, Some(bus)) if boundary == AudioEndpoint::Output => AudioEndpoint::OutputAux(bus),
             (id, Some(bus)) => AudioEndpoint::MemberAux(id, bus),
             (0, None) => boundary,
             (id, None) => AudioEndpoint::Member(id),
@@ -46,7 +47,7 @@ impl From<ContainerAudioRouteIn> for crate::container::AudioRoute {
 impl From<crate::container::AudioRoute> for ContainerAudioRouteIn {
     fn from(route: crate::container::AudioRoute) -> Self {
         let bus = |endpoint| match endpoint {
-            crate::container::AudioEndpoint::MemberAux(_, bus) => Some(bus),
+            crate::container::AudioEndpoint::MemberAux(_, bus) | crate::container::AudioEndpoint::OutputAux(bus) => Some(bus),
             _ => None,
         };
         Self {

@@ -17,13 +17,15 @@ pub enum AudioEndpoint {
     /// The member's auxiliary input or output, numbered from zero after its main stereo pair.
     MemberAux(u32, u8),
     Output,
+    /// A separate stereo pair exposed by the container, numbered from zero after its main pair.
+    OutputAux(u8),
 }
 
 impl AudioEndpoint {
     pub fn member(self) -> Option<u32> {
         match self {
             Self::Member(id) | Self::MemberAux(id, _) => Some(id),
-            Self::Input | Self::Output => None,
+            Self::Input | Self::Output | Self::OutputAux(_) => None,
         }
     }
 }
@@ -127,6 +129,7 @@ impl Graph {
         let lookup = |endpoint| {
             let (base, bus) = match endpoint {
                 AudioEndpoint::MemberAux(id, bus) => (AudioEndpoint::Member(id), usize::from(bus) + 1),
+                AudioEndpoint::OutputAux(bus) => (AudioEndpoint::Output, usize::from(bus) + 1),
                 other => (other, 0),
             };
             if bus > MAX_HOSTED_AUX_INPUTS {
@@ -142,7 +145,7 @@ impl Graph {
         let mut output_counts = vec![0; count];
         let mut needed = vec![0usize; count];
         for route in routes {
-            if route.from == AudioEndpoint::Output || route.to == AudioEndpoint::Input {
+            if matches!(route.from, AudioEndpoint::Output | AudioEndpoint::OutputAux(_)) || route.to == AudioEndpoint::Input {
                 return Err("Connect audio from an output to an input");
             }
             if !(0.0..=1.0).contains(&route.gain) {
@@ -222,6 +225,10 @@ impl Graph {
         self.leaving[self.output]
     }
 
+    pub(super) fn output_buses(&self) -> usize {
+        self.input_buses[self.output].len()
+    }
+
     pub(super) fn adopt_buffers(&mut self, old: &mut Graph) {
         // Nodes still refer to the same members. Keep the delay history of cables that stayed connected.
         if self.ids != old.ids {
@@ -263,6 +270,7 @@ impl Graph {
         left: &mut [f32],
         right: &mut [f32],
         mut key: Option<(&[f32], &[f32])>,
+        outputs: &mut [f32],
     ) {
         let frames = left.len().min(right.len());
         let auto = crate::engine::auto_bypass::enabled();
@@ -321,5 +329,14 @@ impl Graph {
         }
         left[..frames].copy_from_slice(&self.signals[self.output].main[0]);
         right[..frames].copy_from_slice(&self.signals[self.output].main[1]);
+        if frames > 0 {
+            for (dest, pair) in outputs.chunks_exact_mut(2 * frames).zip(&self.input_buses[self.output]) {
+                if let Some([left, right]) = pair {
+                    let (l, r) = dest.split_at_mut(frames);
+                    l.copy_from_slice(left);
+                    r.copy_from_slice(right);
+                }
+            }
+        }
     }
 }

@@ -40,6 +40,7 @@ fn audio_route_name(s: &State, t: u16, k: u8, endpoint: AudioEndpoint, list: &[M
     match endpoint {
         AudioEndpoint::Input => "Input".into(),
         AudioEndpoint::Output => "Output".into(),
+        AudioEndpoint::OutputAux(bus) => format!("Auxiliary {}", usize::from(bus) + 1),
         AudioEndpoint::Member(id) => title(id).into(),
         AudioEndpoint::MemberAux(id, bus) => {
             let name = auxiliary_audio_ports(&s.session, t, k, id, true).get(usize::from(bus)).and_then(Option::as_deref);
@@ -500,6 +501,7 @@ impl App {
                 return;
             }
             CAct::AuxiliaryAudioPorts(id, output) => return self.container_auxiliary_audio_menu(id, output),
+            CAct::ContainerAudioOutputs => return self.container_outputs_menu(),
             CAct::RestoreSerial => {
                 if audio_routes(&self.state.session, t, k).is_some()
                     && let Some(id) = container_id(&mut self.state, t, k)
@@ -582,6 +584,7 @@ impl App {
             Action::Container(CAct::Open(i) | CAct::Menu(i)) => self.container_act(CAct::Menu(i)),
             Action::Container(CAct::AudioDestination(to)) => self.container_audio_menu(to),
             Action::Container(CAct::AuxiliaryAudioPorts(id, output)) => self.container_auxiliary_audio_menu(id, output),
+            Action::Container(CAct::ContainerAudioOutputs) => self.container_outputs_menu(),
             Action::Container(CAct::NoteRouteMenu(from)) => self.container_note_menu(from),
             Action::Container(CAct::MacroMenu(id)) | Action::Knob(KnobId::Macro(_, _, id)) => self.container_act(CAct::MacroMenu(id)),
             Action::Knob(id @ KnobId::Member(..)) => self.state.playlist.popup = knob_menu(&self.state, id, x, y),
@@ -610,6 +613,39 @@ impl App {
         }
         if items.is_empty() {
             items.push(PItem::head("No incoming audio cables"));
+        }
+        let (x, y) = self.mouse;
+        self.state.playlist.popup = Some(Popup { x, y, items, sub: None, scroll: [0; 2] });
+        self.invalidate();
+    }
+
+    fn container_outputs_menu(&mut self) {
+        use crate::{mixer::MCmd, playlist::Mark};
+        let (t, k) = self.state.container.at;
+        let s = &self.state;
+        let Some(list) = members(&s.session, t, k) else { return };
+        let routes = shown_audio_routes(s, t, k, &list);
+        let mut items = vec![PItem::head("Container outputs")];
+        let mut unused = Vec::new();
+        for bus in 0..os_engine::MAX_HOSTED_AUX_INPUTS as u8 {
+            let to = AudioEndpoint::OutputAux(bus);
+            let wired = routes.iter().any(|route| route.to == to);
+            let name = audio_route_name(s, t, k, to, &list);
+            let item = PItem::new(name, Cmd::Mixer(MCmd::ChooseContainerAudioPort(to, false))).mark(Mark::Check(wired));
+            if wired {
+                items.push(item);
+            } else if s.container.route_from.is_some() {
+                unused.push(item);
+            }
+        }
+        if !unused.is_empty() {
+            items.push(unused.remove(0));
+            if !unused.is_empty() {
+                items.push(PItem::sub("More outputs", unused));
+            }
+        }
+        if items.len() == 1 {
+            items.push(PItem::head("Select a source to connect an auxiliary output"));
         }
         let (x, y) = self.mouse;
         self.state.playlist.popup = Some(Popup { x, y, items, sub: None, scroll: [0; 2] });
@@ -1069,6 +1105,111 @@ mod tests {
         let items = a.state.playlist.popup.take().unwrap().items;
         assert!(items.iter().any(|it| it.label.contains("Difference") && leaf(&it.children, "Disconnect").is_some()));
         let _ = std::fs::remove_file(path);
+    }
+
+    #[cfg(feature = "stock-stereo-shaper")]
+    #[test]
+    fn container_output_feeds_a_mixer_bus_after_undo_and_reopen() {
+        use crate::app::Action;
+        use AudioEndpoint::{MemberAux, OutputAux};
+        use os_engine::{Engine, PlayMode, SampleLibrary};
+
+        const RATE: u32 = 48_000;
+        let dir = std::env::temp_dir().join(format!("lemon-container-output-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("Source.wav");
+        let samples: Vec<_> = (0..16_000).flat_map(|i| {
+            let wave = (std::f32::consts::TAU * i as f32 / 96.0).sin();
+            [wave * 0.25, wave * -0.125]
+        }).collect();
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&wav).unwrap(), RATE, &samples).unwrap();
+        let mut project = crate::projects::test_project();
+        project.channels[0].mixer_track = 2;
+        project.channels[0].sample_path = Some(wav.to_string_lossy().into_owned());
+        project.patterns[0].notes.push(os_model::Note { length: 96, ..os_model::Note::step(0, 0) });
+        project.mixer[2].routes.push(3);
+        project.mixer[2].send_levels.push((3, 0.0));
+        let mut a = App::new(None);
+        a.state.session.project = crate::locked::Locked::new(project);
+        a.reset_hosted();
+        a.state.session.plugins.effects = crate::plugins::builtin_effects();
+        a.state.session.plugins.set_rate(RATE);
+        let render = |app: &App| {
+            let s = &app.state.session;
+            let mut engine = Engine::new(&s.project, &mut SampleLibrary::new(None), RATE, PlayMode::Pattern(1));
+            crate::effect_ports::attach_effects(&mut engine, &s.project, s.plugins.effects());
+            engine.render_all(512)[8192..24_000].to_vec()
+        };
+        let reference = render(&a);
+        assert!(reference.iter().step_by(2).any(|v| v.abs() > 0.1));
+        let shaper = a.state.session.plugins.effect_index("Lemon Stereo Shaper").unwrap();
+        crate::mixer::select(&mut a.state, 2, false);
+        run(&mut a, MCmd::AddEffect(0, shaper));
+        tick(&mut a);
+        crate::playlist::run(&mut a, Cmd::Mixer(MCmd::Wrap(0, false)));
+        tick(&mut a);
+        let key = member_key(&a.state.session, fx_key(2, 0), 1).unwrap();
+        let left = a.state.session.plugins.param_infos(key).into_iter().find(|p| p.name == "Left").unwrap().id;
+        assert!(a.state.session.plugins.hosted[&key].plugin.lock().unwrap().set_param(left, 0.5));
+        let main_only = render(&a);
+        for (main, input) in main_only.chunks_exact(2).zip(reference.chunks_exact(2)) {
+            assert!(main[0].abs() < 1e-6 && (main[1] - input[1]).abs() < 1e-6);
+        }
+
+        let mut canvas = os_ui::Canvas::new(1280, 720, 1.0).unwrap();
+        let click = |app: &mut App, canvas: &mut os_ui::Canvas, control| {
+            app.paint(canvas, None);
+            let rect = app.hits.iter().rev().find(|h| h.action == Action::Container(control)).unwrap().rect;
+            app.mouse_move(rect.cx(), rect.cy());
+            app.mouse_down();
+            app.mouse_up();
+        };
+        let choose = |app: &mut App, label: &str| {
+            let popup = app.state.playlist.popup.take().unwrap();
+            let command = leaf(&popup.items, label).expect("the requested Container port");
+            assert!(crate::playlist::run(app, command).is_none());
+        };
+        show(&mut a.state, 2, 0);
+        click(&mut a, &mut canvas, CAct::Panel(Panel::Audio));
+        click(&mut a, &mut canvas, CAct::AuxiliaryAudioPorts(1, true));
+        choose(&mut a, "Difference");
+        click(&mut a, &mut canvas, CAct::ContainerAudioOutputs);
+        choose(&mut a, "Auxiliary 3");
+        tick(&mut a);
+        assert!(audio_routes(&a.state.session, 2, 0).unwrap().contains(
+            &AudioRoute { from: MemberAux(1, 0), to: OutputAux(2), gain: 1.0 }));
+        assert_eq!(render(&a), main_only);
+        let menu = crate::mixer::slot_menu(&a, 0, 0.0, 0.0);
+        let output = menu.items.iter().find(|item| item.label == "Output (Auxiliary 3)").unwrap();
+        let command = Cmd::Mixer(MCmd::SlotOutput(0, 2, Some(3)));
+        assert!(output.children.iter().any(|item| item.cmd == command && item.enabled));
+        assert!(crate::playlist::run(&mut a, command).is_none());
+        tick(&mut a);
+        let assert_restored = |app: &App| {
+            let got = render(app);
+            assert!(got.iter().zip(&reference).all(|(actual, original)| (actual - original).abs() < 1e-6));
+        };
+        assert_restored(&a);
+        assert_eq!(crate::history_ui::undo(&mut a.state).as_deref(), Some("Effect output"));
+        tick(&mut a);
+        assert_eq!(render(&a), main_only);
+        assert_eq!(crate::history_ui::redo(&mut a.state).as_deref(), Some("Effect output"));
+        tick(&mut a);
+        assert_restored(&a);
+
+        let path = dir.join("Auxiliary Container.lemon");
+        a.save_to(path.clone());
+        let mut back = App::new(None);
+        back.state.session.plugins.effects = crate::plugins::builtin_effects();
+        back.state.session.plugins.set_rate(RATE);
+        back.open(path.clone());
+        tick(&mut back);
+        assert_eq!(back.state.session.path.as_deref(), Some(path.as_path()));
+        let bytes = state_in(&back.state.session.project, 2, 0).unwrap();
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 10);
+        assert_eq!(crate::effect_ports::slot_output(&back.state.session.project, 2, 0, 2), Some(3));
+        assert_restored(&back);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

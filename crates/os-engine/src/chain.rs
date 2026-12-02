@@ -378,11 +378,12 @@ impl Chain {
         }
     }
 
-    fn run(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], mut key: Option<(&[f32], &[f32])>) {
+    fn run(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], mut key: Option<EffectInput<'_>>, outputs: &mut [f32]) {
         self.apply_macro_pending();
         self.events.flush_releases(&self.members);
+        outputs.fill(0.0);
         if let Some(graph) = self.graph.as_mut() {
-            return graph.run(&mut self.members, &mut self.dry, &mut self.events, rate, left, right, key);
+            return graph.run(&mut self.members, &mut self.dry, &mut self.events, rate, left, right, key, outputs);
         }
         let auto = auto_bypass::enabled();
         for member in &mut self.members {
@@ -498,6 +499,10 @@ impl Chain {
     fn delay(&self) -> u32 {
         self.graph.as_ref().map_or_else(|| self.members.iter().map(|m| m.delay).fold(0, u32::saturating_add), graph::Graph::delay)
     }
+
+    fn output_buses(&self) -> usize {
+        self.graph.as_ref().map_or(0, graph::Graph::output_buses)
+    }
 }
 
 /// Validate saved routes without creating any plugin instances.
@@ -527,11 +532,20 @@ pub fn serial_audio_routes(ids: impl IntoIterator<Item = u32>) -> Vec<AudioRoute
 
 impl HostedEffect for Chain {
     fn process_fx(&mut self, rate: u32, left: &mut [f32], right: &mut [f32]) {
-        self.run(rate, left, right, None);
+        self.run(rate, left, right, None, &mut []);
     }
 
     fn process_fx_keyed(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], key: (&[f32], &[f32])) {
-        self.run(rate, left, right, Some(key));
+        self.run(rate, left, right, Some(key), &mut []);
+    }
+
+    fn extra_outputs_fx(&self) -> usize {
+        self.output_buses()
+    }
+
+    fn process_fx_extra(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], key: Option<EffectInput<'_>>, extra: &mut [f32]) -> bool {
+        self.run(rate, left, right, key, extra);
+        true
     }
 
     fn reset_fx(&mut self) {
@@ -626,10 +640,18 @@ impl Instrument for Chain {
     }
 
     fn process(&mut self, rate: u32, left: &mut [f32], right: &mut [f32]) {
+        self.process_extra(rate, left, right, &mut []);
+    }
+
+    fn extra_outputs(&self) -> usize {
+        self.output_buses()
+    }
+
+    fn process_extra(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], extra: &mut [f32]) {
         left.fill(0.0);
         right.fill(0.0);
-        self.run(rate, left, right, None);
-        self.sounding = left.iter().chain(right.iter()).any(|x| x.abs() > QUIET);
+        self.run(rate, left, right, None, extra);
+        self.sounding = left.iter().chain(right.iter()).chain(extra.iter()).any(|x| x.abs() > QUIET);
     }
 
     /// While an instrument inside rings, or the chain's last block was not silent (an effect's tail).
@@ -916,6 +938,37 @@ mod tests {
         assert_eq!(impulse(&mut chain, 2), [0.0, 0.0, 0.0, 0.0, 0.0, 1.25, 0.0, 0.0]);
         chain.reset_fx();
         assert_eq!(impulse(&mut chain, 2), [0.0, 0.0, 0.0, 0.0, 0.0, 1.25, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn container_outputs_keep_sparse_pairs_and_share_latency() {
+        use AudioEndpoint::{Input, Member as Port, Output, OutputAux};
+        let mut c = Chain::new(vec![Member::new(4, Late::shared(0.5, 3), 1.0, 0.0)]);
+        let cable = |from, to, gain| AudioRoute { from, to, gain };
+        let routes = [
+            cable(Input, Output, 0.25),
+            cable(Input, Port(4), 1.0),
+            cable(Port(4), OutputAux(2), 1.0),
+        ];
+        c.set_audio_routes(Some(&routes)).unwrap();
+        assert_eq!(c.extra_outputs_fx(), 3);
+        assert_eq!(Instrument::extra_outputs(&c), 3);
+        let source = [0.25, 0.5, 0.75, 1.0, 0.125, 0.0];
+        let mut l = source;
+        let mut r = source.map(|v| -v);
+        let mut outputs = [9.0; 36];
+        assert!(c.process_fx_extra(48_000, &mut l, &mut r, None, &mut outputs));
+        assert_eq!(c.reported_delay_fx(), 3);
+        assert_eq!(l, [0.0, 0.0, 0.0, 0.0625, 0.125, 0.1875]);
+        assert_eq!(r, l.map(|v| -v));
+        assert_eq!(outputs[..24], [0.0; 24]);
+        assert_eq!(outputs[24..30], l.map(|v| 2.0 * v));
+        assert_eq!(outputs[30..36], r.map(|v| 2.0 * v));
+        assert!(c.set_audio_routes(Some(&[cable(OutputAux(2), Port(4), 1.0)])).is_err());
+        c.set_audio_routes(None).unwrap();
+        assert_eq!(c.extra_outputs_fx(), 0);
+        c.process_fx_extra(48_000, &mut l, &mut r, None, &mut outputs);
+        assert_eq!(outputs, [0.0; 36]);
     }
 
     #[test]
