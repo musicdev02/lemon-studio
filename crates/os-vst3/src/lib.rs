@@ -485,6 +485,8 @@ struct QueuedParam {
     id: u32,
     value: f64,
     source: ParamSource,
+    /// A point scheduled ahead belongs to an audio block, even when preceding blocks reduce its offset to zero.
+    waits_for_audio: bool,
 }
 
 /// A running VST 3 instance.
@@ -999,7 +1001,7 @@ impl Plugin {
         }
         // Edits only reach a processor in `process`: without a stream, flush them with an empty block so the sound
         // and the saved state follow (spec §5).
-        let waiting = !self.auto.is_empty() || self.shared.to_processor.lock().is_ok_and(|q| !q.is_empty());
+        let waiting = self.auto.iter().any(|p| !p.waits_for_audio) || self.shared.to_processor.lock().is_ok_and(|q| !q.is_empty());
         if !waiting || self.idle_flush_refused {
             self.pending_since = None;
         } else if self.rate != 0 {
@@ -1019,14 +1021,15 @@ impl Plugin {
         }
     }
 
-    /// Sends a snapshot of pending edits without audio. An idle flush can include waiting automation; a save only
-    /// requests manual edits. Remove the snapshot only after the processor accepts it.
-    fn flush_pending_parameters(&mut self, include_automation: bool) -> bool {
+    /// Sends a snapshot of pending edits without audio. Idle can include immediate points from the process queue;
+    /// a save only requests manual edits. Remove the snapshot only after the processor accepts it.
+    fn flush_pending_parameters(&mut self, include_immediate: bool) -> bool {
         let waiting = match self.shared.to_processor.lock() {
             Ok(q) => q.clone(),
             Err(_) => return false,
         };
-        if waiting.is_empty() && (!include_automation || self.auto.is_empty()) {
+        let immediate = self.auto.iter().filter(|p| !p.waits_for_audio);
+        if waiting.is_empty() && (!include_immediate || immediate.clone().next().is_none()) {
             return true;
         }
         if self.rate == 0 {
@@ -1037,8 +1040,8 @@ impl Plugin {
         for &(id, value) in &waiting {
             params.add(id, 0, value);
         }
-        if include_automation {
-            for &QueuedParam { id, value, .. } in &self.auto {
+        if include_immediate {
+            for &QueuedParam { id, value, .. } in immediate {
                 params.add(id, 0, value);
             }
         }
@@ -1047,8 +1050,8 @@ impl Plugin {
         if !applied {
             return false;
         }
-        if include_automation {
-            self.auto.clear();
+        if include_immediate {
+            self.auto.retain(|p| p.waits_for_audio);
         }
         // Newer values arriving during the callback still belong to the next audio block.
         self.shared.to_processor.lock().is_ok_and(|mut queue| {
@@ -1104,7 +1107,7 @@ impl Plugin {
         if steps > 0 {
             v = (v * f64::from(steps)).round() / f64::from(steps);
         }
-        self.auto.push(QueuedParam { offset, id, value: v, source: ParamSource::Automation });
+        self.auto.push(QueuedParam { offset, id, value: v, source: ParamSource::Automation, waits_for_audio: offset != 0 });
         self.shared.attention.raise();
     }
 
@@ -1791,7 +1794,7 @@ impl Plugin {
         if id == u32::MAX || self.auto.len() >= MAX_AUTO {
             return;
         }
-        self.auto.push(QueuedParam { offset, id, value, source });
+        self.auto.push(QueuedParam { offset, id, value, source, waits_for_audio: offset != 0 });
         self.shared.attention.raise();
     }
 }

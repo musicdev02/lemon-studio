@@ -608,6 +608,28 @@ fn an_installed_vst3_effect_accepts_and_saves_a_stopped_edit() {
 }
 
 #[test]
+fn an_installed_vst3_idle_flush_keeps_automation_at_its_audio_offset() {
+    use os_engine::HostedEffect as _;
+    use os_host::Plugin as _;
+    let Some(path) = std::env::var_os("OS_VST3_IDLE_SAVE_FIXTURE") else { return };
+    let module = Module::load(Path::new(&path)).unwrap();
+    let mut plugin = Plugin::new(&module, &module.plugins()[0].id).unwrap();
+    assert!(plugin.activate(48000));
+    let (index, gain) = (0..plugin.param_count()).filter_map(|i| plugin.param_info(i).map(|p| (i, p)))
+        .find(|(_, p)| p.name == "Gain").unwrap();
+    assert!(plugin.set_param(gain.id, 0.25));
+    plugin.param_fx(37, index as u32, 0.75);
+    plugin.pending_since = Some(Instant::now() - std::time::Duration::from_millis(60));
+    plugin.idle();
+    let idle = processor_input_points(&plugin);
+    plugin.process_fx(48000, &mut [0.25; 64], &mut [0.25; 64]);
+    let audio = processor_input_points(&plugin);
+    eprintln!("Moist Gain parameter packets, stopped {idle:?}, first audio block {audio:?}");
+    assert_eq!(idle, [(gain.id, 0, 0.25)]);
+    assert_eq!(audio, [(gain.id, 37, 0.75)]);
+}
+
+#[test]
 fn installed_eq_saves_a_queued_edit_without_advancing_automation() {
     use os_host::Plugin as _;
     let Some(path) = std::env::var_os("OS_VST3_PLUGIN") else { return };
@@ -705,6 +727,24 @@ mod separate {
         assert!(saved.is_none(), "an unapplied edit must not serialize as if it succeeded");
         plugin.idle();
         assert_eq!(plugin.param_value(GAIN), Some(0.875));
+    }
+
+    #[test]
+    fn idle_keeps_a_timed_parameter_waiting_at_the_next_block_boundary() {
+        let probe = Arc::new(Probe::default());
+        let (_m, mut plugin) = instance(&probe);
+        assert!(plugin.activate(48000));
+        plugin.param_fx(32, 0, 0.875);
+        let (mut left, mut right) = ones(32);
+        plugin.process_fx(48000, &mut left, &mut right);
+        assert_eq!((left[31], right[31]), (1.0, 1.0));
+
+        plugin.pending_since = Some(Instant::now() - std::time::Duration::from_millis(60));
+        plugin.idle();
+        (left, right) = ones(32);
+        plugin.process_fx(48000, &mut left, &mut right);
+        assert_eq!((left[0], right[31]), (1.75, 1.75));
+        assert_eq!(processor_input_points(&plugin), [(GAIN, 0, 0.875)]);
     }
 
     #[test]
