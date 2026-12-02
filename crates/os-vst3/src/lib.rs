@@ -52,6 +52,7 @@ const RELOAD_COMPONENT: i32 = 1;
 const IO_CHANGED: i32 = 2;
 const LATENCY_CHANGED: i32 = 8;
 const PARAM_TITLES_CHANGED: i32 = 16;
+const MIDI_CC_ASSIGNMENTS_CHANGED: i32 = 32;
 
 // `ProcessContext::state` flags (spec §5).
 const PLAYING: u32 = 1 << 1;
@@ -538,9 +539,9 @@ pub struct Plugin {
     param_ids: Vec<(u32, i32)>,
     /// The ids of `param_ids`, sorted: `known` searches them (a plugin can have thousands of parameters).
     known_ids: Vec<u32>,
-    /// The parameter the controller maps each MIDI controller to (IMidiMapping, MIDI channel 1): controllers 0..127,
-    /// then channel pressure (128) and pitch bend (129); `u32::MAX` = none (spec: ui/midi-settings.md §4).
-    midi_map: Vec<u32>,
+    /// MIDI controller assignments (IMidiMapping) by channel of event input bus zero: CC 0..127, channel pressure
+    /// (128) and pitch bend (129). A controller without an assignment has `u32::MAX`.
+    midi_map: Vec<[u32; 130]>,
     /// Glides as pitch bend (through `midi_map`) for a plug-in whose controller lists no tuning note expression (spec:
     /// audio/channel-voices.md); `None`: glides are tuning expressions. `bend_range` survives a new reading.
     bend: Option<os_engine::TuningBend>,
@@ -827,14 +828,6 @@ impl Plugin {
         if let Ok(mut a) = self.shared.automatable.lock() {
             *a = automatable;
         }
-        self.midi_map.clear();
-        if let Some(m) = c.cast::<dyn IMidiMapping>() {
-            for cc in 0..130i16 {
-                let mut id = u32::MAX;
-                let ok = unsafe { m.get_midi_controller_assignment(0, 0, cc, &mut id) } == kResultOk;
-                self.midi_map.push(if ok { id } else { u32::MAX });
-            }
-        }
         // A plug-in that lists the tuning expression takes glides as one; another glides by pitch bend when it maps
         // pitch bend to a parameter, else not at all.
         let tuning = c.cast::<dyn INoteExpressionController>().is_some_and(|x| unsafe {
@@ -844,7 +837,23 @@ impl Plugin {
             })
         });
         self.note_tuning = tuning;
-        self.bend = (!tuning && self.midi_map.get(129).is_some_and(|&id| id != u32::MAX)).then(|| {
+        self.refresh_midi_map();
+    }
+
+    fn refresh_midi_map(&mut self) {
+        self.midi_map.clear();
+        if let Some(m) = self.controller.as_ref().and_then(|c| c.cast::<dyn IMidiMapping>()) {
+            for channel in 0..16 {
+                let controls = std::array::from_fn(|cc| {
+                    let mut id = u32::MAX;
+                    let ok = unsafe { m.get_midi_controller_assignment(0, channel, cc as i16, &mut id) } == kResultOk;
+                    if ok { id } else { u32::MAX }
+                });
+                self.midi_map.push(controls);
+            }
+        }
+        let has_bend = self.midi_map.first().is_some_and(|controls| controls[129] != u32::MAX);
+        self.bend = (!self.note_tuning && has_bend).then(|| {
             let mut b = os_engine::TuningBend::default();
             b.set_range(self.bend_range);
             b
@@ -965,6 +974,8 @@ impl Plugin {
         }
         if flags & (RELOAD_COMPONENT | PARAM_TITLES_CHANGED) != 0 {
             self.refresh_param_ids();
+        } else if flags & MIDI_CC_ASSIGNMENTS_CHANGED != 0 {
+            self.refresh_midi_map();
         }
         if let Some(c) = &self.controller {
             for (id, v) in self.from_processor.drain(..) {
@@ -1838,7 +1849,9 @@ impl os_engine::Instrument for Plugin {
             0xE0 => (129, f64::from(u16::from(d1) | u16::from(d2) << 7) / 16383.0),
             _ => return,
         };
-        let Some(&id) = self.midi_map.get(cc) else { return };
+        let channel = usize::from(bytes[0] & 0x0F);
+        let Some(controls) = self.midi_map.get(channel) else { return };
+        let id = controls[cc];
         if id == u32::MAX || self.auto.len() >= MAX_AUTO {
             return;
         }

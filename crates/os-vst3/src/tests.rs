@@ -1013,6 +1013,29 @@ mod separate {
     }
 
     #[test]
+    fn a_channel_specific_controller_changes_audio_and_refreshes_on_restart() {
+        let probe = Arc::new(Probe::default());
+        probe.midi_channel.store(5, Ordering::Release);
+        let (_m, mut plugin) = instance(&probe);
+        assert!(plugin.activate(48000));
+        plugin.midi(2, [0xb0, 74, 0]);
+        plugin.midi(7, [0xb4, 74, 127]);
+        let (mut left, mut right) = ones(64);
+        plugin.process_fx(48000, &mut left, &mut right);
+        assert_eq!((left[6], left[7]), (1.0, 2.0));
+
+        probe.midi_channel.store(10, Ordering::Release);
+        probe.controller().restart(1 << 5); // kMidiCCAssignmentChanged
+        plugin.idle();
+        assert!(plugin.processing);
+        plugin.midi(2, [0xb4, 74, 0]);
+        plugin.midi(11, [0xb9, 74, 0]);
+        (left, right) = ones(64);
+        plugin.process_fx(48000, &mut left, &mut right);
+        assert_eq!((left[10], left[11]), (2.0, 0.0));
+    }
+
+    #[test]
     fn restart_requests_are_handled_on_idle() {
         let probe = Arc::new(Probe::default());
         let (_m, mut p) = instance(&probe);
@@ -1684,6 +1707,41 @@ fn installed_generated_notes_keep_offsets_across_native_chunks() {
     eprintln!("native MIDI Inverter offsets {offsets:?}");
     assert_eq!(offsets, [(3, 65, 13, true), (MAX_FRAMES + 7, 67, 13, true), (MAX_FRAMES + 13, 67, 13, false)]);
     assert!(notes[1].voice.is_some() && notes[2].releases(&notes[1]));
+}
+
+#[test]
+fn an_installed_vst3_instrument_receives_each_channels_mapped_midi() {
+    use os_engine::Instrument as _;
+    use vst3_sys::vst::{IParameterChanges, IParamValueQueue};
+    let Some(path) = std::env::var_os("OS_VST3_MIDI_CHANNEL_FIXTURE") else { return };
+    let module = Module::load(Path::new(&path)).unwrap();
+    let mut plugin = Plugin::new(&module, &module.plugins()[0].id).unwrap();
+    assert!(plugin.activate(48000));
+    let mapping = plugin.controller.as_ref().unwrap().cast::<dyn IMidiMapping>().unwrap();
+    let mut expected = Vec::new();
+    for (offset, controller, raw, value) in [
+        (7, 74, [0xb4, 74, 100], 100.0 / 127.0),
+        (19, 128, [0xd5, 85, 0], 85.0 / 127.0),
+        (31, 129, [0xe9, 127, 95], 12287.0 / 16383.0),
+    ] {
+        let mut id = u32::MAX;
+        let channel = i16::from(raw[0] & 15);
+        assert_eq!(unsafe { mapping.get_midi_controller_assignment(0, channel, controller, &mut id) }, kResultOk);
+        expected.push((id, offset, value));
+        plugin.midi(offset as u32, raw);
+    }
+    plugin.process(48000, &mut [0.0; 64], &mut [0.0; 64]);
+    let parameters = plugin.params_in.get();
+    let got: Vec<_> = unsafe {
+        (0..parameters.get_parameter_count()).map(|i| {
+            let queue = parameters.get_parameter_data(i).upgrade().unwrap();
+            let (mut offset, mut value) = (0, 0.0);
+            assert_eq!(queue.get_point(0, &mut offset, &mut value), kResultOk);
+            (queue.get_parameter_id(), offset, value)
+        }).collect()
+    };
+    eprintln!("MIDI Inverter mapped packets (parameter ID, offset, value) {got:?}; native assignments {expected:?}");
+    assert_eq!(got, expected);
 }
 
 /// The notes among a processor's output events: ons, offs and a note on of velocity 0 as an off; other events are

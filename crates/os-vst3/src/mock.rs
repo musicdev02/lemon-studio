@@ -23,7 +23,7 @@ use vst3_sys::base::{
 };
 use vst3_sys::utils::SharedVstPtr;
 use vst3_sys::vst::{
-    BusDirection, BusInfo, IAttributeList, IAudioProcessor, IComponent, IComponentHandler, IConnectionPoint, IContextMenu, IContextMenuTarget, IEditController,
+    BusDirection, BusInfo, IAttributeList, IAudioProcessor, IComponent, IComponentHandler, IConnectionPoint, IContextMenu, IContextMenuTarget, IEditController, IMidiMapping,
     IHostApplication, IMessage, IParamValueQueue, IParameterChanges, IoMode, MediaType, ParameterInfo, ProcessData, ProcessModes, ProcessSetup, RoutingInfo,
     SpeakerArrangement, TChar,
 };
@@ -55,6 +55,8 @@ pub struct Probe {
     pub aux_inputs: AtomicBool,
     pub transport_gate: AtomicBool,
     pub reject_process: AtomicBool,
+    /// Assigns CC 74 to Gain on this one-based MIDI channel. Zero disables the map.
+    pub midi_channel: AtomicU32,
     pub refuse_offline: AtomicBool,
     pub edit_during_restore: AtomicBool,
     /// The processor received these process modes and frame counts (zero for a parameter flush).
@@ -497,7 +499,7 @@ impl IConnectionPoint for Component {
 
 // ---- edit controller ----
 
-#[VST3(implements(IEditController, IConnectionPoint))]
+#[VST3(implements(IEditController, IConnectionPoint, IMidiMapping))]
 pub struct Controller {
     probe: Arc<Probe>,
     handler: RefCell<Option<VstPtr<dyn IComponentHandler>>>,
@@ -587,6 +589,18 @@ impl IPluginBase for Controller {
     unsafe fn terminate(&self) -> tresult {
         self.probe.log("ctrl.terminate");
         *self.handler.borrow_mut() = None;
+        kResultOk
+    }
+}
+
+impl IMidiMapping for Controller {
+    unsafe fn get_midi_controller_assignment(&self, bus: i32, channel: i16, cc: i16, id: *mut u32) -> tresult {
+        if bus != 0 || cc != 74 || u32::try_from(i32::from(channel) + 1).ok() != Some(self.probe.midi_channel.load(Ordering::Acquire))
+            || id.is_null()
+        {
+            return kResultFalse;
+        }
+        unsafe { *id = GAIN };
         kResultOk
     }
 }
