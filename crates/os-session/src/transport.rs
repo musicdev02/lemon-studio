@@ -1651,9 +1651,15 @@ impl Drop for FeedThread {
     }
 }
 
-/// The feeder renders for the device: it runs above the UI.
-#[cfg(windows)]
+/// The mixer and feeder request elevated priority when it is enabled at startup.
 pub fn raise_priority() {
+    if crate::mix_threads::high_priority() {
+        request_high_priority();
+    }
+}
+
+#[cfg(windows)]
+fn request_high_priority() {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
     unsafe {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
@@ -1662,7 +1668,7 @@ pub fn raise_priority() {
 
 /// macOS: the user-interactive class keeps the feeder on the performance cores.
 #[cfg(target_os = "macos")]
-pub fn raise_priority() {
+fn request_high_priority() {
     // SAFETY: changes the calling thread's own QoS class.
     unsafe {
         libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
@@ -1672,20 +1678,23 @@ pub fn raise_priority() {
 /// Linux: real-time priority, by itself or through rtkit (`crate::rt`); at normal priority when neither allows it. The
 /// mixing threads (`crate::mix_threads`) take it too.
 #[cfg(target_os = "linux")]
-pub fn raise_priority() {
+fn request_high_priority() {
     if let Err(e) = crate::rt::promote(crate::rt::tid()) {
         crate::dropout_log::write(&format!("mixing thread: normal priority ({e})"));
     }
 }
 
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-pub fn raise_priority() {}
+fn request_high_priority() {}
 
 /// The feeder's priority; on Linux it is also named the feeder for the dropout log (`crate::rt::Role`).
 #[cfg(target_os = "linux")]
 fn raise_feeder_priority() {
     let tid = crate::rt::tid();
     crate::rt::set_role(crate::rt::Role::Feeder, tid);
+    if !crate::mix_threads::high_priority() {
+        return;
+    }
     match crate::rt::promote(tid) {
         Ok(()) => crate::dropout_log::write("feeder: real-time priority"),
         Err(e) => {

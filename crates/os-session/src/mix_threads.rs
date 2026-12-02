@@ -8,13 +8,25 @@
 //! Audio ▸ CPU's switches, "Multithreaded mixer processing", "Multithreaded instrument processing" and "Extra cores only
 //! when needed", which engines read every tick.
 
-use crate::prefs::{MULTITHREADED_AUTO, MULTITHREADED_GENERATORS, MULTITHREADED_MIXER};
+use crate::prefs::{MIXING_PRIORITY, MULTITHREADED_AUTO, MULTITHREADED_GENERATORS, MULTITHREADED_MIXER};
 use os_engine::parallel::{self, Pool};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static RAISE_PRIORITY: AtomicBool = AtomicBool::new(true);
+
+fn requests_high_priority(st: &crate::settings_file::Store) -> bool {
+    crate::prefs::index_in(st, &MIXING_PRIORITY) == 0
+}
+
+pub(crate) fn high_priority() -> bool {
+    RAISE_PRIORITY.load(Ordering::Relaxed)
+}
 
 /// Starts the pool and applies the switches. `OS_MIX_THREADS=n` sets the number of workers (0: the program renders on
 /// one thread).
 pub fn start(st: &crate::settings_file::SettingsStore) {
+    RAISE_PRIORITY.store(st.read(requests_high_priority), Ordering::Relaxed);
     apply(st);
     let workers = match std::env::var("OS_MIX_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
         Some(n) => n,
@@ -26,6 +38,19 @@ pub fn start(st: &crate::settings_file::SettingsStore) {
     // The workers render for the device as the feeder thread does, so they run at its priority.
     let init: parallel::ThreadInit = Arc::new(crate::transport::raise_priority);
     parallel::set_global(Some(Pool::new(workers, Some(init))));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings_file::Store;
+
+    #[test]
+    fn mixing_priority_defaults_to_the_existing_scheduler_request() {
+        for (text, high) in [("", true), ("mixing_priority=Highest", true), ("mixing_priority=Normal", false)] {
+            assert_eq!(requests_high_priority(&Store::parse(text)), high);
+        }
+    }
 }
 
 /// Applies the two switches as set (at startup, and when either is clicked).

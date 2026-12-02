@@ -67,7 +67,8 @@ impl App {
             crate::app::lift_windows(&mut self.state, dy);
         }
         self.invalidate();
-        Some(format!("{}: {}", c.label, choice(c)))
+        let restart = if c.key == MIXING_PRIORITY.key { " (applies after restart)" } else { "" };
+        Some(format!("{}: {}{restart}", c.label, choice(c)))
     }
 }
 
@@ -555,6 +556,15 @@ mod tests {
         app.paint(&mut c, None);
         assert!(app.hits.iter().any(|h| h.hint == "Tick alignment is unavailable with the current audio engine"));
         assert!(!app.hits.iter().any(|h| h.action == Action::Settings(SAct::Check(ALIGN_TICK_LENGTHS.label))));
+        assert!(app.hits.iter().any(|h| h.hint == "Adaptive mixer priority under CPU load is unavailable"));
+        assert!(app.hits.iter().any(|h| h.hint == "Playback uses the mixer position. Driver timing is unavailable."));
+        let r = app.hits.iter().find(|h| matches!(h.action, Action::Settings(SAct::Combo(l, ..)) if l == MIXING_PRIORITY.label)).unwrap().rect;
+        click(&mut app, &mut c, r);
+        let item = hit_rect(&app, &Action::PlPopup(1));
+        click(&mut app, &mut c, item);
+        assert_eq!(choice(&MIXING_PRIORITY), "Normal");
+        assert_eq!(app.state.message.as_deref(), Some("Priority: Normal (applies after restart)"));
+        set_choice(&MIXING_PRIORITY, MIXING_PRIORITY.default);
         for k in [&AUTO_CLOSE, &SMART_DISABLE] {
             let was = check(k);
             let r = hit_rect(&app, &Action::Settings(SAct::Check(k.label)));

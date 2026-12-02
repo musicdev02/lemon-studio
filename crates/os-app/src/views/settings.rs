@@ -675,7 +675,7 @@ pub fn page(tab: usize, s: &State) -> Vec<Group> {
                     vec![
                         List(vec![("Output devices", 0.0)], listed.map(|d| vec![d]).collect(), 4),
                         Check2("Mix at buffer boundaries", false, "Triple buffer", false),
-                        combo("Highest", 96.0, "Priority"),
+                        combo("Highest", 96.0, crate::prefs::MIXING_PRIORITY.label),
                         Check("Avoid dropouts under load", true),
                         combo("Mixer", 96.0, "Playback tracking"),
                     ],
@@ -1373,6 +1373,9 @@ fn paint_group(ui: &mut Ui, s: &State, gr: &Group, r: Rect, open: bool, clip: Re
 /// A check showing `on`; one that is not `enabled` (not in `LIVE`) is greyed out.
 fn check(ui: &mut Ui, key: &'static str, on: bool, x: f32, cy: f32, enabled: bool) {
     use crate::prefs as p;
+    if key == "Avoid dropouts under load" {
+        return disabled_check(ui, key, on, x, cy, "Adaptive mixer priority under CPU load is unavailable");
+    }
     let unavailable = match key {
         k if k == p::ALIGN_TICK_LENGTHS.label => Some("Tick alignment is unavailable with the current audio engine"),
         k if k == p::SILENT_STARTUP.label => Some("Lemon Studio starts without playing a sound"),
@@ -1406,6 +1409,10 @@ fn check(ui: &mut Ui, key: &'static str, on: bool, x: f32, cy: f32, enabled: boo
 /// greyed out, and its hit only shows `hint` (a click and the wheel act as on the page's body).
 fn check_greyed(ui: &mut Ui, key: &'static str, x: f32, cy: f32, hint: &'static str) {
     let on = crate::prefs::find_check(key).is_some_and(crate::prefs::check);
+    disabled_check(ui, key, on, x, cy, hint);
+}
+
+fn disabled_check(ui: &mut Ui, key: &'static str, on: bool, x: f32, cy: f32, hint: &'static str) {
     let t = ui.t;
     let tw = ui.c.text_width(Font::new(13), key);
     let hr = Rect::new(x - 8.0, cy - 9.0, tw + 26.0, 18.0);
@@ -1546,7 +1553,12 @@ fn paint_row_at(ui: &mut Ui, s: &State, group: &'static str, row: &Row, g: Rect,
                 ui.hit(r, Action::Settings(SAct::Body), hint);
                 return;
             }
-            let hov = ui.hit(b, Action::Settings(SAct::Combo(label, b.x, b.bottom())), "");
+            let hint = if *label == crate::prefs::MIXING_PRIORITY.label {
+                "Mixer and feeder thread priority. Changes apply after restart."
+            } else {
+                ""
+            };
+            let hov = ui.hit(b, Action::Settings(SAct::Combo(label, b.x, b.bottom())), hint);
             kit::combo(ui.c, t, b, v, f, kit::State::hover(hov));
             // Project's "Set as" combo has no label beside it.
             if *label != SET_AS {
@@ -1556,7 +1568,11 @@ fn paint_row_at(ui: &mut Ui, s: &State, group: &'static str, row: &Row, g: Rect,
         // Other combos and value boxes do not work yet. A combo keeps showing its value, greyed out.
         Row::Combo(v, w, label) => {
             let b = Rect::new(x0, y + 3.0, *w, 21.0);
-            ui.off(b, name_of(label, group));
+            if *label == "Playback tracking" {
+                ui.hit(b, Action::Settings(SAct::Body), "Playback uses the mixer position. Driver timing is unavailable.");
+            } else {
+                ui.off(b, name_of(label, group));
+            }
             kit::combo(ui.c, t, b, v, f, kit::State::NORMAL);
             let lw = ui.c.text(f, b.right() + 8.0, ty, t.text, label);
             grey(ui, Rect::new(b.x, b.y, b.w + 8.0 + lw, b.h));
