@@ -468,7 +468,7 @@ fn choke(v: &mut Voices, r: &Rules, e: &Event, out: &mut Vec<(usize, u32, Note)>
 /// A note's end.
 fn note_end(v: &mut Voices, r: &Rules, e: &Event, out: &mut Vec<(usize, u32, Note)>) {
     if r.mono {
-        let Some(at) = v.list.iter().position(|n| n.key == e.key && e.scheduled.is_none_or(|id| n.scheduled == Some(id))) else { return };
+        let Some(at) = v.list.iter().position(|n| n.key == e.key && n.scheduled == e.scheduled) else { return };
         let own = v.sounding.is_some_and(|(_, own)| own == e.key);
         // A one-shot voice has no note end: its own note stays listed while it sounds.
         if own && r.one_shot {
@@ -495,8 +495,9 @@ fn note_end(v: &mut Voices, r: &Rules, e: &Event, out: &mut Vec<(usize, u32, Not
         }
         return;
     }
-    // The oldest held voice of the key; a note whose voice a cut or the limit ended has nothing left to end.
-    if let Some(i) = v.pool.iter().position(|p| p.sent == e.key && p.state == State::Held && e.scheduled.is_none_or(|id| p.scheduled == Some(id))) {
+    // Release the addressed voice, or the oldest unnamed voice of the key for an ordinary live note or preview.
+    // A voice already ended by a cut or the limit has nothing left to end.
+    if let Some(i) = v.pool.iter().position(|p| p.sent == e.key && p.state == State::Held && p.scheduled == e.scheduled) {
         end_voice(v, r, i, e, out);
     }
 }
@@ -645,6 +646,19 @@ mod tests {
         assert_eq!(ends, vec![(64, 60), (65, 62)]);
         // The ended notes' own note offs reach nothing.
         assert!(tick(&r, &mut v, &[Event::off(0, 0, 60), Event::off(0, 0, 62)], 100).is_empty());
+    }
+
+    #[test]
+    fn a_plain_live_release_keeps_a_tagged_voice_on_its_key() {
+        let rules = [Rules::default()];
+        let mut voices = [Voices::default()];
+        let on = Event::on(0, 0, 60, 0.8);
+        let named = Event { scheduled: Some(5), ..on };
+        tick(&rules, &mut voices, &[named, on], 100);
+        let off = Event::off(0, 0, 60);
+        assert_eq!(tick(&rules, &mut voices, &[off], 100), [(0, 0, Note::Off(60))]);
+        let named = Event { scheduled: Some(5), ..off };
+        assert_eq!(tick(&rules, &mut voices, &[named], 100), [(0, 0, Note::ScheduledOff { key: 60, id: 5, velocity: None })]);
     }
 
     #[test]

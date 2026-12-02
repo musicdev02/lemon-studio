@@ -16,7 +16,7 @@
 //       audio/channel-envelopes.md (volume and pitch envelopes), audio/time-stretch.md
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
@@ -133,6 +133,13 @@ struct Trigger {
 /// What a scheduled note or audio clip is known by when an edited project's engine takes over during playback
 /// (`Engine::continue_from`): its channel (a layer's child: the layer), its key, and the tick it starts at before swing.
 type Origin = (usize, u16, u64);
+
+/// The destination channel, source keyboard note ID, generated onset and pitch.
+type LiveNoteKey = (usize, u32, u32, u16);
+
+fn live_note_key(channel: usize, note: &os_model::Note) -> LiveNoteKey {
+    (channel, note.id.0, note.position, note.key)
+}
 
 /// A scheduled note release, an audio clip choke, or the end of a timed preview.
 #[derive(Debug, Clone, Copy)]
@@ -1244,7 +1251,9 @@ pub struct Engine {
     rack_live: channel_notes::LiveNotes,
     rack_events: Vec<channel_notes::LiveEvent>,
     /// The children that received a live layer note (layer, source ID, start tick and sounding key).
-    rack_live_children: HashMap<(usize, u32, u32, u16), Vec<(usize, f64)>>,
+    rack_live_children: HashMap<LiveNoteKey, Vec<(usize, f64)>>,
+    /// The IDs sent to the host. One key can contain several voices, such as zero-time echoes at the same pitch.
+    rack_live_hosted: HashMap<LiveNoteKey, VecDeque<u32>>,
     /// Live notes due later (`notes_for`): start tick, channel, key, velocity 0..=1, end tick.
     inst_later: Vec<(u64, usize, u8, f32, u64)>,
     /// Controller messages for instrument channels waiting for the next tick (channel, message; `Engine::midi`).
@@ -1827,6 +1836,7 @@ impl Engine {
             rack_live: channel_notes::LiveNotes::default(),
             rack_events: Vec::new(),
             rack_live_children: HashMap::new(),
+            rack_live_hosted: HashMap::new(),
             inst_later: Vec::new(),
             inst_midi: Vec::with_capacity(64),
             inst_events: Vec::with_capacity(64),
@@ -2246,6 +2256,7 @@ impl Engine {
         self.relaunch_clips |= self.inst_offs.iter().any(|o| o.voice.is_some());
         self.inst_offs.clear();
         self.inst_later.clear();
+        self.rack_live_hosted.clear();
         let channels = &self.channels;
         self.sounding.retain(|&(c, _, _)| channels.get(c).is_none_or(|ch| ch.instrument.0.is_none()));
         for v in &mut self.note_voices {
@@ -2788,6 +2799,8 @@ impl Engine {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             _ => false,
         };
+        self.rack_live_hosted = std::mem::take(&mut old.rack_live_hosted);
+        self.rack_live_hosted.retain(|&(channel, _, _, _), _| same(channel));
         let owed: Vec<usize> = old.inst_owed.iter().enumerate().map(|(c, &o)| if same(c) { o } else { 0 }).collect();
         let mut missed = std::mem::take(&mut old.inst_missed);
         missed.retain(|m| same(m.0));
@@ -3351,7 +3364,7 @@ impl Engine {
             let note = event.note;
             let playing = event.started;
             if let Some(layer) = self.channels.get_mut(channel).and_then(|ch| ch.layer.as_mut()) {
-                let id = (channel, note.id.0, note.position, note.key);
+                let id = live_note_key(channel, &note);
                 if playing {
                     let mut picked = layer.places(&mut self.rng).map(|i| (layer.children[i], layer.gain(i))).collect::<Vec<_>>();
                     picked.retain(|&(i, _)| self.channels.get(i).is_some_and(|ch|
@@ -3380,10 +3393,19 @@ impl Engine {
         }
         if ch.instrument.0.is_some() {
             let key = note.key.min(127) as u8;
+            let source = live_note_key(channel, &note);
             let mut event = if playing {
-                notes::Event::on(channel, 0, key, f32::from(note.velocity) / 128.0)
+                let id = self.next_voice;
+                self.next_voice = id.wrapping_add(1);
+                self.rack_live_hosted.entry(source).or_default().push_back(id);
+                notes::Event { scheduled: Some(id), ..notes::Event::on(channel, 0, key, f32::from(note.velocity) / 128.0) }
             } else {
-                notes::Event::off(channel, 0, key)
+                let std::collections::hash_map::Entry::Occupied(mut active) = self.rack_live_hosted.entry(source) else { return };
+                let id = active.get_mut().pop_front().expect("a queued live voice");
+                if active.get().is_empty() {
+                    active.remove();
+                }
+                notes::Event { scheduled: Some(id), ..notes::Event::off(channel, 0, key) }
             };
             event.layer = via.map(|v| v.layer);
             if playing {
@@ -9952,6 +9974,57 @@ mod tests {
         let events: Vec<_> = trace.log.iter().map(|&(frame, on, key, _)| (frame / 250, on, key)).collect();
         assert_eq!(events, [(24, true, 60), (30, false, 60), (48, true, 63), (54, false, 63), (72, true, 66), (78, false, 66)]);
         assert!(trace.held.is_empty());
+    }
+
+    #[test]
+    fn live_generated_note_releases_its_own_voice_over_the_same_pattern_pitch() {
+        #[derive(Default)]
+        struct Addressed {
+            on: Vec<(u32, u8, u8)>,
+            off: Vec<(u32, u8)>,
+        }
+        impl Instrument for Addressed {
+            fn note_on(&mut self, _: u32, _: u8, _: f32) {}
+            fn note_off(&mut self, _: u32, _: u8) {}
+            fn scheduled_note_start(&mut self, _: u32, key: u8, _: f32, _: f32, levels: crate::NoteLevels, id: u32) {
+                self.on.push((id, key, levels.channel));
+            }
+            fn scheduled_note_off(&mut self, _: u32, key: u8, _: Option<u8>, id: u32) {
+                self.off.push((id, key));
+            }
+            fn process(&mut self, _: u32, _: &mut [f32], _: &mut [f32]) {}
+        }
+        let mut p = project(vec![long_note(0, 96, 0)], Vec::new());
+        p.channels[0].kind = ChannelKind::Plugin;
+        p.channels[0].misc.shift = 1.0;
+        let trace = Arc::new(Mutex::new(Addressed::default()));
+        let make = || Engine::with_instruments(&p, &mut SampleLibrary::default(), 48000, PlayMode::Pattern(1), &[(0, trace.clone())]);
+        let mut e = make();
+        while e.tick < 30 {
+            e.render_tick();
+        }
+        e.note_on_midi(0, 60, 100, 7);
+        while e.tick < 58 {
+            e.render_tick();
+        }
+        let mut replacement = make();
+        replacement.continue_from(&mut e);
+        e = replacement;
+        e.note_off(0, 60);
+        while e.tick < 100 {
+            e.render_tick();
+        }
+        let (pattern, live) = {
+            let t = trace.lock().unwrap();
+            let [(pattern, 60, 0), (live, 60, 7)] = &t.on[..] else { panic!("incorrect starts: {:?}", t.on) };
+            assert_ne!(pattern, live);
+            assert_eq!(t.off, [(*live, 60)]);
+            (*pattern, *live)
+        };
+        while e.tick <= 120 {
+            e.render_tick();
+        }
+        assert_eq!(trace.lock().unwrap().off, [(live, 60), (pattern, 60)]);
     }
 
     #[test]
