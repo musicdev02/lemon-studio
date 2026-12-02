@@ -264,14 +264,18 @@ mod tests {
         app.state.session.transport.pretend_at(0.0, true);
         app.state.session.rec.armed = true;
         app.one_click_tick();
+        app.state.session.transport.pretend_input_tick(0, 0, 48000);
         capture().push(4800, |_, _| 0.25);
+        app.state.session.transport.pretend_input_tick(19, 4750, 48000);
 
         app.state.session.transport.stop();
         crate::one_click::finish_if_stopped(&mut app.state.session);
         app.one_click_begin(input, None, false).unwrap();
         app.state.session.transport.pretend_at(0.0, true);
         app.one_click_tick();
+        app.state.session.transport.pretend_input_tick(0, 0, 48000);
         capture().push(4800, |_, _| 0.75);
+        app.state.session.transport.pretend_input_tick(19, 4750, 48000);
         app.one_click_tick();
         assert_eq!(app.state.session.project.channels.len(), channels);
 
