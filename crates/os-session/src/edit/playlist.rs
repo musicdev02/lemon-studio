@@ -594,25 +594,30 @@ pub fn split(s: &mut crate::session::Session, i: usize, tick: u32) -> Option<usi
     if tick <= c.position || tick >= c.end() {
         return None;
     }
-    let (w0, w1) = window(s, &c);
-    let left_len = tick - c.position;
-    let cut = clip_to_src(s, &c, f64::from(left_len));
-    let mut left = c;
-    left.timeline_length = None;
-    left.length = left_len;
-    left.window = Some((w0, w0 + cut));
-    let mut right = c;
-    right.timeline_length = None;
-    right.position = tick;
-    right.length = c.end() - tick;
-    right.window = Some((w0 + cut, w1.max(w0 + cut)));
+    let audio = source_kind(s, c.source) == PickKind::Audio;
+    let (left, mut right) = if let ClipSource::Channel(channel) = c.source
+        && audio && c.timeline_length == Some(c.length)
+    {
+        let timing = crate::track_rec::take_timing(s, channel);
+        (
+            crate::track_rec::take_piece(s, c, c.position, tick, timing.as_ref()),
+            crate::track_rec::take_piece(s, c, tick, c.end(), timing.as_ref()),
+        )
+    } else {
+        let (w0, w1) = window(s, &c);
+        let left_len = tick - c.position;
+        let cut = w0 + clip_to_src(s, &c, f64::from(left_len));
+        let mut left = Clip { length: left_len, window: Some((w0, cut)), timeline_length: None, ..c };
+        let mut right = Clip { position: tick, length: c.end() - tick, window: Some((cut, w1.max(cut))), timeline_length: None, ..c };
+        // The fades belong to the original outside edges, as with the grid Chop edit.
+        if audio {
+            left.set_fade_out(None);
+            right.set_fade_in(None);
+        }
+        (left, right)
+    };
     right.id = os_model::Id::NONE;
     right.set_id(0);
-    // The fades belong to the original outside edges, as with the grid Chop edit.
-    if source_kind(s, c.source) == PickKind::Audio {
-        left.set_fade_out(None);
-        right.set_fade_in(None);
-    }
     let a = arr_mut(s);
     a.clips[i] = left;
     a.clips.push(right);

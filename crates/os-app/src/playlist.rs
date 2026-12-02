@@ -93,7 +93,12 @@ pub fn arr_commit(s: &mut State, extra: Vec<Command>) -> bool {
     let p = &s.session.project;
     let mut commands = Vec::new();
     if clips_changed {
-        commands.push(Command::SetClips { clips: clips1.iter().map(|c| crate::control::command::ClipIn::of(c, p)).collect() });
+        let clips = clips1.iter().map(|clip| {
+            let mut input = crate::control::command::ClipIn::of(clip, p);
+            input.copy_timeline_length(clip);
+            input
+        }).collect();
+        commands.push(Command::SetClips { clips });
     }
     if markers_changed {
         commands.push(Command::SetMarkers { markers: markers1.iter().map(crate::control::command::MarkerIn::of).collect() });
@@ -386,6 +391,7 @@ pub enum Cmd {
     Mute(bool),
     MakeUnique,
     InsertSpace,
+    SliceInsertSpace,
     DeleteSpace,
     /// Shift+G / Alt+G (§3a): group the selected clips / take their groups apart.
     GroupClips,
@@ -1565,14 +1571,12 @@ pub fn paste(s: &mut State) {
     s.session.dirty = true;
 }
 
-/// Ctrl+Insert: insert the time selection's length of empty space at its start (all tracks); without a time
-/// selection, one bar at the song position (§5, OS).
-pub fn insert_space(s: &mut State) -> (u32, u32) {
+/// Insert the selection's length at its start. Slice and insert also splits the clips spanning that boundary.
+fn insert_space(s: &mut State, slice_overlaps: bool) {
     let (r0, r1) = s.playlist.range.filter(|r| r.1 > r.0).unwrap_or_else(|| (s.session.song_pos, s.session.song_pos + bar(&s.session)));
     let len = r1 - r0;
-    let ids: Vec<usize> = clips(&s.session).iter().enumerate().filter(|(_, c)| c.position < r0 && c.end() > r0).map(|(i, _)| i).collect();
-    for i in ids {
-        split(&mut s.session, i, r0);
+    if slice_overlaps {
+        slice(&mut s.session, r0, 0, TRACKS - 1);
     }
     let arr = arr_mut(&mut s.session);
     for c in &mut arr.clips {
@@ -1586,7 +1590,6 @@ pub fn insert_space(s: &mut State) -> (u32, u32) {
         }
     }
     s.session.dirty = true;
-    (r0, r1)
 }
 
 /// Ctrl+Delete: remove the time selection and pull later clips left.
@@ -2364,6 +2367,7 @@ pub fn options_menu(s: &State, x: f32, y: f32) -> Popup {
                 PItem::new("Unmute", Cmd::Mute(false)).key("Shift+Alt+M"),
                 PItem::sep(),
                 PItem::new("Insert space", Cmd::InsertSpace).key("Ctrl+Ins"),
+                PItem::new("Slice and insert space", Cmd::SliceInsertSpace).key("Ctrl+Alt+Ins"),
                 PItem::new("Delete space", Cmd::DeleteSpace).key("Ctrl+Del"),
             ],
         ),
@@ -4604,8 +4608,16 @@ pub fn run(app: &mut App, cmd: Cmd) -> Option<String> {
             }
         }
         Cmd::InsertSpace => {
-            arr_edit(s, ARRANGER_EDIT, insert_space);
+            arr_edit(s, ARRANGER_EDIT, |s| insert_space(s, false));
             None
+        }
+        Cmd::SliceInsertSpace => {
+            if s.playlist.range.is_none_or(|(a, b)| a >= b) {
+                Some("Slice and insert space needs a time selection in the Playlist ruler".into())
+            } else {
+                arr_edit(s, ARRANGER_EDIT, |s| insert_space(s, true));
+                None
+            }
         }
         // Nothing to group: no step.
         Cmd::GroupClips => match arr_edit(s, ARRANGER_EDIT, group_clips) {
@@ -5766,6 +5778,7 @@ pub fn key(app: &mut App, key: &crate::keys::Key, ctrl: bool, alt: bool) -> bool
         }
         Key::Named(NamedKey::Delete) if ctrl_only => Cmd::DeleteSpace,
         Key::Named(NamedKey::Insert) if ctrl_only => Cmd::InsertSpace,
+        Key::Named(NamedKey::Insert) if ctrl && alt && !shift => Cmd::SliceInsertSpace,
         Key::Named(NamedKey::Delete) if !ctrl && !alt && !shift => Cmd::Delete,
         Key::Named(NamedKey::PageUp) => Cmd::ZoomIn,
         Key::Named(NamedKey::PageDown) => Cmd::ZoomOut,
@@ -6515,6 +6528,143 @@ mod tests {
         app.key_on(None, &Key::Named(NamedKey::Insert), true, false);
         let after = clips(&app.state.session)[0];
         assert_eq!((after.position, after.track, after.source), (768, 3, ClipSource::Pattern(2)));
+    }
+
+    #[test]
+    fn slice_insert_space_splits_at_the_ruler_and_keeps_the_measured_source() {
+        use crate::app::Win;
+        use crate::keys::{Key, NamedKey};
+
+        const RATE: u32 = 48_000;
+        const CUT: u32 = 120;
+        const RESUME: u32 = 192;
+        let dir = std::env::temp_dir().join(format!("lemon-slice-insert-space-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("Recorded take.wav");
+        // The first beat was captured at 120 BPM and the second at 240 BPM. The lmpt chunk records each boundary.
+        let frames_at = |tick: u32| tick.min(96) * 250 + tick.saturating_sub(96) * 125;
+        let frames = frames_at(192);
+        let clock_bytes = 12 + 4 * 193;
+        let mut wav = Vec::new();
+        os_engine::wav::write_f32_stereo_header_with_trailing_bytes(&mut wav, RATE, u64::from(frames), 8 + clock_bytes).unwrap();
+        for frame in 0..frames {
+            let level = 0.10 + frame as f32 / 100_000.0;
+            for _ in 0..2 {
+                wav.extend_from_slice(&level.to_le_bytes());
+            }
+        }
+        wav.extend_from_slice(b"lmpt");
+        for value in [clock_bytes, 1, RATE, 96].into_iter().chain((0..=192).map(frames_at)) {
+            wav.extend_from_slice(&value.to_le_bytes());
+        }
+        std::fs::write(&source, wav).unwrap();
+
+        let mut app = app();
+        app.state.z = vec![Win::Playlist];
+        app.state.set_tempo(120.0);
+        app.state.session.project.get_mut().ppq = 96;
+        app.state.session.project.get_mut().auto_crossfades = Some(false);
+        let audio = add_audio_clip(&mut app.state, &source.to_string_lossy(), 0, 0).unwrap();
+        assert!(preserve_timeline_length(&mut app.state.session, audio, 192));
+        let take = os_model::RecordingTake { group: 7, lane: 1 };
+        let section = &mut arr_mut(&mut app.state.session).clips[audio];
+        section.recording = Some(take);
+        section.set_fade_out(Some((10.0, 0.0)));
+
+        let target = target::mixer(4, target::MIXER_VOLUME);
+        let row = automation_channel(&mut app.state, target, "Send volume", vec![AutoPoint::new(0.0, 0.1), AutoPoint::new(2.0, 0.9)]);
+        let auto = ClipSource::Channel(app.state.session.project.channels[row].index);
+        let arrangement = arr_mut(&mut app.state.session);
+        arrangement.clips.extend([Clip::new(0, 192, 1, auto), Clip::new(216, 384, 2, ClipSource::Pattern(1))]);
+        arrangement.markers = vec![sig(96, 7, 8), sig(156, 5, 8), TimeMarker::new(216, "Following section")];
+        crate::control_ui::settle_ids(&mut app.state);
+        let before = clips(&app.state.session).to_vec();
+        let before_markers = markers(&app.state.session).to_vec();
+        let steps = app.state.session.history.done();
+        let key = Key::Named(NamedKey::Insert);
+        app.key_on(None, &key, true, true);
+        assert_eq!(app.state.session.history.done(), steps, "slice and insert requires a time selection");
+        let grid = Rect::new(150.0, 100.0, 850.0, 360.0);
+        let geom = PGeom::new(&app.state, grid);
+        app.alt = true;
+        app.mouse = (geom.x_of(CUT as f32), grid.y - 6.0);
+        press_ruler(&mut app, grid, true);
+        let Drag::Pl(drag) = app.drag.take().unwrap() else { panic!("ruler time selection") };
+        app.mouse.0 = geom.x_of(RESUME as f32);
+        drag_move(&mut app, drag.clone(), grid);
+        drag_end(&mut app, drag, grid);
+        app.alt = false;
+        assert_eq!(app.state.playlist.range, Some((CUT, RESUME)));
+
+        let menu = options_menu(&app.state, 0.0, 0.0);
+        let edit_menu = menu.items.iter().find(|item| item.label == "Edit").unwrap();
+        assert!(edit_menu.children.iter().any(|item| item.cmd == Cmd::SliceInsertSpace && item.key == "Ctrl+Alt+Ins"));
+        app.key_on(None, &key, true, true);
+        let after = clips(&app.state.session).to_vec();
+        let after_markers = markers(&app.state.session).to_vec();
+        assert_eq!(after.len(), 5, "Ctrl+Alt+Insert splits both clips that cross the selection start");
+        assert_eq!(app.state.session.history.done(), steps + 1);
+        let pieces = |track| after.iter().filter(|c| c.track == track).collect::<Vec<_>>();
+        let audio = pieces(0);
+        assert_eq!((audio[0].position, audio[0].length, audio[0].window, audio[0].timeline_length),
+            (0, CUT, Some((0.0, 562.5)), Some(CUT)));
+        assert_eq!((audio[1].position, audio[1].length, audio[1].window, audio[1].timeline_length),
+            (RESUME, RESUME - CUT, Some((562.5, 750.0)), Some(RESUME - CUT)));
+        assert_eq!((audio[0].recording, audio[1].recording, audio[0].fade_out(), audio[1].fade_out()),
+            (Some(take), Some(take), None, before[0].fade_out()));
+        let automation = pieces(1);
+        assert_eq!((automation[0].window, automation[1].position, automation[1].window),
+            (Some((0.0, 1.25)), RESUME, Some((1.25, 2.0))));
+        assert_eq!(pieces(2)[0].position, 288);
+        assert_eq!(after_markers.iter().map(|m| (m.id.0, m.position)).collect::<Vec<_>>(),
+            before_markers.iter().zip([96, 228, 288]).map(|(m, tick)| (m.id.0, tick)).collect::<Vec<_>>());
+        let bars = Bars::new(&app.state.session);
+        assert_eq!((bars.floor(200), bars.floor(230), bars.next_grid(228, None)), (96, 228, Some(468)));
+        assert_eq!(audio[0].id.0, before[0].id.0);
+        assert_ne!(audio[0].id.0, audio[1].id.0);
+        let play = |state: &State| {
+            let mut engine = os_engine::Engine::new(&crate::rack::play_project(state), &mut os_engine::SampleLibrary::default(), RATE, os_engine::PlayMode::Song);
+            engine.set_span(0, 300);
+            engine.render_all(512)
+        };
+        let rendered = play(&app.state);
+        assert_ne!(rendered[2 * 250 * 100], 0.0);
+        assert_eq!(rendered[2 * 250 * 150], 0.0);
+        assert!((rendered[2 * 250 * RESUME as usize] - 0.370).abs() < 1e-4);
+
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(ARRANGER_EDIT));
+        assert_eq!(clips(&app.state.session), before);
+        assert_eq!(markers(&app.state.session), before_markers);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(ARRANGER_EDIT));
+        assert_eq!(clips(&app.state.session), after);
+        assert_eq!(markers(&app.state.session), after_markers);
+        let path = dir.join("Inserted space.lemon");
+        crate::project_io::save(&mut app.state.session, &path).0.unwrap();
+        let mut reopened = self::app();
+        crate::project_io::open_headless(&mut reopened.state.session, &path).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while reopened.state.session.loading.is_some() && std::time::Instant::now() < deadline {
+            crate::project_io::host_tick(&mut reopened.state.session);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(reopened.state.session.loading.is_none());
+        let reopened_clips = clips(&reopened.state.session);
+        let fields = |c: &Clip| (c.id.0, c.position, c.length, c.recording, c.timeline_length, c.window, c.fade_out());
+        for clip in &after {
+            assert!(reopened_clips.iter().any(|c| fields(c) == fields(clip)));
+        }
+        assert_eq!(markers(&reopened.state.session), after_markers);
+        assert_eq!(play(&reopened.state), rendered);
+
+        // Plain Insert moves the following clips and markers with the same span, leaving the overlapping clips whole.
+        crate::history_ui::undo(&mut app.state).unwrap();
+        app.state.playlist.range = Some((CUT, RESUME));
+        app.key_on(None, &key, true, false);
+        let moved = clips(&app.state.session);
+        assert_eq!(moved.len(), 3);
+        assert_eq!((&moved[..2], moved[2].position), (&before[..2], 288));
+        assert_eq!(markers(&app.state.session), after_markers);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
