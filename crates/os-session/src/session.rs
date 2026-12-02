@@ -295,7 +295,9 @@ pub enum Live {
     /// A note starts: `key` sounds at `velocity`, on MIDI channel `midi` (0..15) for a hosted instrument (MIDI channel
     /// through, spec: ui/channel-rack.md §18).
     NoteOn { row: usize, key: u16, velocity: u8, midi: u8 },
-    NoteOff { row: usize, key: u16, midi: u8 },
+    NoteOff { row: usize, key: u16 },
+    /// Release an input whose MIDI channel passed through to its hosted voice.
+    NoteOffMidi { row: usize, key: u16, midi: u8 },
     /// A controller message (not a note) where a live note would go: a hosted instrument gets it as it is, another
     /// channel bends by pitch bend over ±`bend_cents` (spec: ui/midi-settings.md §4).
     Midi { row: usize, bytes: [u8; 3], bend_cents: f64 },
@@ -314,7 +316,8 @@ impl Session {
     pub fn live(&mut self, l: Live) {
         match l {
             Live::NoteOn { row, key, velocity, midi } => self.transport.note_on_midi(row, key, velocity, midi),
-            Live::NoteOff { row, key, midi } => self.transport.note_off_midi(row, key, midi),
+            Live::NoteOff { row, key } => self.transport.note_off(row, key),
+            Live::NoteOffMidi { row, key, midi } => self.transport.note_off_midi(row, key, midi),
             Live::Midi { row, bytes, bend_cents } => self.transport.midi(row, bytes, bend_cents),
         }
     }

@@ -283,7 +283,7 @@ fn start(s: &mut Session, src: Src, key: u8, row: usize, play: u16, vel: u8, ext
 }
 
 fn end(s: &mut Session, h: Held, release: u8, at: Instant, then: &mut Vec<Then>) {
-    s.live(Live::NoteOff { row: h.row, key: h.play, midi: h.output_channel });
+    s.live(Live::NoteOffMidi { row: h.row, key: h.play, midi: h.output_channel });
     then.push(Then::Up { src: h.src, release, at });
 }
 
