@@ -5284,6 +5284,47 @@ fn consolidate_track(s: &State, a: u32, b: u32) -> Option<u16> {
     })
 }
 
+fn unavailable_source(s: &State, project: &os_model::Project, selected: &[u32]) -> Option<String> {
+    let mut channels = std::collections::BTreeSet::new();
+    for clip in project.arrangement()?.clips.iter().filter(|clip| selected.contains(&clip.id.0)) {
+        match clip.source {
+            ClipSource::Channel(ch) => { channels.insert(ch); }
+            ClipSource::Pattern(n) => {
+                let (start, end) = clip.window.unwrap_or((0.0, f64::from(project.pattern_length(n))));
+                channels.extend(project.pattern(n).into_iter().flat_map(|p| p.notes.iter())
+                    .filter(|n| !n.muted() && f64::from(n.position) < end
+                        && (f64::from(n.position) >= start || (project.play_truncated && f64::from(n.position.saturating_add(n.length)) > start)))
+                    .map(|n| n.channel));
+            }
+        }
+    }
+
+    let mut remaining: Vec<u16> = channels.iter().copied().collect();
+    let instruments = s.session.plugins.instruments();
+    while let Some(index) = remaining.pop() {
+        let Some((row, ch)) = project.channels.iter().enumerate().find(|(_, ch)| ch.index == index && ch.enabled) else { continue };
+        for &child in &ch.layer_children {
+            if channels.insert(child) {
+                remaining.push(child);
+            }
+        }
+        let name = || source_name(&s.session, ClipSource::Channel(index));
+        if ch.kind == ChannelKind::Plugin && !instruments.iter().any(|(r, _)| *r == row) {
+            return Some(format!("the instrument for {} is unavailable", name()));
+        }
+        if ch.kind.is_sampler() {
+            if let Some(path) = &ch.sample_path {
+                let path = crate::plugins::resolve_sample(&s.session.settings, path);
+                let path = Path::new(&path);
+                if lemon_sampler::stream::length(path).is_none() && os_engine::sample::load_shared(path).is_err() {
+                    return Some(format!("the sample for {} could not be read", name()));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Tools > Consolidate. A time selection chooses overlapping clips; render them in full so replacing them preserves
 /// their sound on either side of the selection.
 pub fn consolidate(app: &mut App) -> String {
@@ -5318,6 +5359,9 @@ pub fn consolidate(app: &mut App) -> String {
     let before = Box::new((*s.session.project).clone());
     let path = s.session.path.clone();
     let mut p = crate::rack::play_project(s);
+    if let Some(problem) = unavailable_source(s, &p, &used) {
+        return format!("Consolidate: {problem}");
+    }
     let mut only = clips(&s.session).to_vec();
     only.retain(|c| used.contains(&c.id.0) || automation_source(&p, c.source));
     if let Some(arr) = p.arrangement_mut() {
@@ -6090,6 +6134,23 @@ mod tests {
         assert_eq!(clips(&s.session).len(), 2);
         assert!(clips(&s.session).iter().all(|c| !c.muted));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn playlist_consolidate_preserves_a_clip_whose_host_is_unavailable() {
+        let mut app = app();
+        let s = &mut app.state;
+        let ch = &mut s.session.project.get_mut().channels[0];
+        ch.kind = ChannelKind::Plugin;
+        ch.plugin = Some("Unavailable instrument".into());
+        let index = ch.index;
+        s.session.project.get_mut().patterns[0].notes.push(os_model::Note::step(index, 0));
+        arr_mut(&mut s.session).clips = vec![Clip::new(0, 96, 0, ClipSource::Pattern(1))];
+        s.playlist.sel = vec![0];
+
+        assert!(consolidate(&mut app).contains("unavailable"));
+        assert!(app.state.session.export.is_none());
+        assert!(!clips(&app.state.session)[0].muted);
     }
 
     #[test]

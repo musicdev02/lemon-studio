@@ -785,7 +785,12 @@ impl Transport {
         self.shared.state.store(STOPPED, Ordering::Release);
         self.shared.export_permille.store(0, Ordering::Relaxed);
         self.shared.exporting.store(true, Ordering::Release);
-        let _ = self.tx.send(Cmd::Export(Box::new(project.clone()), mode, rate, Box::new(job)));
+        if self.tx.send(Cmd::Export(Box::new(project.clone()), mode, rate, Box::new(job))).is_err() {
+            if let Ok(mut result) = self.shared.export_result.lock() {
+                *result = Some(Err("The audio renderer stopped".into()));
+            }
+            self.shared.exporting.store(false, Ordering::Release);
+        }
     }
 
     /// The running export's progress, or its outcome once (then `Idle` again).
