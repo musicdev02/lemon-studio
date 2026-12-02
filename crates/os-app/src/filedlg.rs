@@ -502,6 +502,9 @@ impl FileDlg {
                     self.go(p);
                     return Outcome::Stay;
                 }
+                if matches!(self.then, Then::SaveTemplate) && let Some(root) = crate::templates::root() {
+                    p = crate::project_files_ui::template_target(&root, &p);
+                }
                 if p.exists() {
                     if self.new_file {
                         self.status = Some("Choose a new file name".into());

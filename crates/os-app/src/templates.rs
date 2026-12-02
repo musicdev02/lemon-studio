@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -46,12 +47,14 @@ pub struct Category {
     pub templates: Vec<String>,
 }
 
-/// Template `name`'s file in category `cat`: `<name>.lemon`, else an existing `<name>.flp` (spec: flp/lemon-format.md
-/// "Templates").
+pub(crate) fn native_file_in(root: &Path, cat: &str, name: &str) -> PathBuf {
+    root.join(cat).join(name).join(format!("{name}.{}", crate::project_files::EXT))
+}
+
+/// The template to open in this category, preferring `<name>.lemon` and falling back to an existing `<name>.flp`.
 pub fn file_in(root: &Path, cat: &str, name: &str) -> PathBuf {
-    let dir = root.join(cat).join(name);
-    let lemon = dir.join(format!("{name}.{}", crate::project_files::EXT));
-    let flp = dir.join(format!("{name}.flp"));
+    let lemon = native_file_in(root, cat, name);
+    let flp = lemon.with_extension("flp");
     if !lemon.is_file() && flp.is_file() { flp } else { lemon }
 }
 
