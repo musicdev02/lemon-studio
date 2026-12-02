@@ -302,6 +302,7 @@ impl Plugin for LemonSoundfont {
                 NoteEvent::NoteOn { note, velocity, voice_id, channel, .. } => self.engine.note_on_channel(channel, note, velocity, voice_id),
                 NoteEvent::NoteOff { note, voice_id, channel, .. } => self.engine.note_off_channel(channel, note, voice_id),
                 NoteEvent::PolyTuning { note, voice_id, tuning, .. } => self.engine.set_tuning(note, voice_id, f64::from(tuning)),
+                NoteEvent::PolyPan { note, voice_id, channel, pan, .. } => self.engine.set_note_pan(channel, note, voice_id, pan),
                 NoteEvent::MidiPitchBend { value, .. } => self.engine.edit_controls(|c| c.bend = value * 2.0 - 1.0),
                 NoteEvent::MidiChannelPressure { pressure, .. } => self.engine.edit_controls(|c| c.pressure = pressure),
                 NoteEvent::MidiCC { cc: 120 | 123, .. } | NoteEvent::Choke { .. } => self.engine.all_off(),

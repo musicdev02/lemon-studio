@@ -519,6 +519,7 @@ pub struct Voice {
     released: bool,
     mode: Mode,
     gain: f64,
+    zone_pan: f32,
     pan: (f64, f64),
     tuning: f64,
     vol: VolEnv,
@@ -641,7 +642,8 @@ impl Voice {
             mode.velocity_gain(velb)
         };
         let gain = f64::from(mode.gain()) * f64::from(velocity_gain) * att;
-        let (pl, pr) = mode.pan_gains(gv(g::PAN) as f32);
+        let zone_pan = (gv(g::PAN) as f32).clamp(-500.0, 500.0);
+        let (pl, pr) = mode.pan_gains(zone_pan);
         let mut v = Voice {
             key,
             id,
@@ -666,6 +668,7 @@ impl Voice {
             released: false,
             mode,
             gain,
+            zone_pan,
             pan: (f64::from(pl), f64::from(pr)),
             tuning,
             vol,
@@ -1071,6 +1074,24 @@ impl Engine {
             if !sustained && !v.sostenuto {
                 v.release();
             }
+        }
+    }
+
+    /// Sets the note expression's pan offset from the voice's SoundFont zone pan.
+    pub fn set_note_pan(&mut self, channel: u8, key: u8, id: Option<i32>, pan: f32) {
+        if !pan.is_finite() {
+            return;
+        }
+        let offset = pan.clamp(-1.0, 1.0) * 500.0;
+        let matches = |v: &Voice| {
+            v.channel < PREVIEW_CHANNEL
+                && (channel == v.channel || channel == u8::MAX)
+                && (key == v.key || key == u8::MAX)
+                && (id.is_none() || v.id == id)
+        };
+        for v in self.voices.iter_mut().filter(|v| matches(v)) {
+            let (l, r) = v.mode.pan_gains(v.zone_pan + offset);
+            v.pan = (f64::from(l), f64::from(r));
         }
     }
 
@@ -1485,6 +1506,31 @@ mod tests {
         run(&mut e, 512);
         e.note_off_channel(2, 60, Some(3));
         assert_eq!(status(&e), [(false, false, true)]);
+    }
+
+    #[test]
+    fn note_pan_offsets_the_zone_only_for_matching_addresses() {
+        for mode in [Mode::Classic, Mode::Modern] {
+            let mut e = engine(&[16384; 8000], 44100, &[(g::PAN as u16, 150)], mode);
+            for (channel, id) in [(2, 1), (2, 2), (5, 3), (PREVIEW_CHANNEL, 4)] {
+                e.note_on_channel(channel, 60, 100.0 / 128.0, Some(id));
+            }
+            let gains = |pan| {
+                let (l, r) = mode.pan_gains(pan);
+                (f64::from(l), f64::from(r))
+            };
+            let actual = |e: &Engine| e.voices.iter().map(|v| v.pan).collect::<Vec<_>>();
+            let zone = gains(150.0);
+            e.set_note_pan(2, 60, Some(1), -0.3);
+            assert_eq!(actual(&e), [gains(0.0), zone, zone, zone]);
+            e.set_note_pan(5, 60, Some(1), 1.0);
+            e.set_note_pan(2, 61, Some(1), 1.0);
+            assert_eq!(actual(&e), [gains(0.0), zone, zone, zone]);
+            e.set_note_pan(2, u8::MAX, None, 0.5);
+            assert_eq!(actual(&e), [gains(400.0), gains(400.0), zone, zone]);
+            e.set_note_pan(u8::MAX, u8::MAX, None, 0.0);
+            assert_eq!(actual(&e), [zone; 4]);
+        }
     }
 
     /// The release falls 96 dB per release time.

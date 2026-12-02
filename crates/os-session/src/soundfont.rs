@@ -517,4 +517,66 @@ mod tests {
         }
         assert!(damper_tail[0] > 0.05 && damper_tail[1] < 1e-6 && after == [0.0; 2], "pedal lift should let the release finish");
     }
+
+    #[cfg(feature = "stock-soundfont")]
+    #[test]
+    fn reopened_soundfont_patterns_keep_the_pan_of_each_overlapping_note() {
+        use crate::capture_font::{self, Zone};
+        use crate::{project_io, session::Session};
+        use lemon_soundfont::{sf2::g, state::State};
+        use os_engine::{Engine, PlayMode, SampleLibrary};
+        use os_model::Note;
+
+        let dir = std::env::temp_dir().join(format!("lemon-sf2-pattern-pan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Centered sine.sf2");
+        let wave: Vec<_> = (0..36000).map(|i| (i as f32 * std::f32::consts::TAU * 440.0 / 48000.0).sin() * 0.15).collect();
+        let zone = Zone { low: 60, high: 60, root: 60, rate: 48000, loop_frames: None, velocity: [0, 127],
+            cycle_group: 0, tone: Default::default(), left: wave.clone(), right: wave };
+        let mut bank = capture_font::encode("Centered sine", &[zone]).unwrap();
+        let table = bank.windows(4).rposition(|w| w == b"igen").unwrap() + 8;
+        let size = u32::from_le_bytes(bank[table - 4..table].try_into().unwrap()) as usize;
+        for generator in bank[table..table + size].chunks_exact_mut(4) {
+            if u16::from_le_bytes(generator[..2].try_into().unwrap()) == g::PAN as u16 {
+                generator[2..].fill(0);
+            }
+        }
+        std::fs::write(&path, bank).unwrap();
+        let session = |project| {
+            let mut s = Session::new(project, crate::transport::Transport::new(None), crate::settings_file::SettingsStore::memory());
+            s.plugins = Plugins::builtins();
+            s.plugins.set_rate(48000);
+            s
+        };
+        let mut state = State::default();
+        state.set_path(path.to_str().unwrap());
+        let bytes = state.to_bytes();
+        let mut s = session(crate::projects::test_project());
+        let row = crate::projects::add_plugin_channel_in(&mut s, FILE_NAME, "Centered sine".into(), bytes.clone());
+        s.project.get_mut().tempo = Some(120.0);
+        s.project.get_mut().patterns[0].notes = vec![
+            Note { key: 60, length: 96, pan: 0, ..Note::step(row as u16, 0) },
+            Note { key: 60, length: 96, pan: 128, ..Note::step(row as u16, 48) },
+        ];
+        let native = dir.join("Opposite pans.lemon");
+        let snapshot = s.project.clone();
+        project_io::write_in(&mut s, &native, snapshot, Vec::new(), project_io::WriteKind::Project, &mut |_| {}).0.unwrap();
+        let (_, reopened, _) = project_io::read(&native).unwrap();
+        let mut r = session(reopened);
+        assert_eq!(r.project.patterns[0].notes.iter().map(|n| n.pan).collect::<Vec<_>>(), [0, 128]);
+        sync_soundfont(&mut r);
+        let got = Engine::with_instruments(&r.project, &mut SampleLibrary::default(), 48000, PlayMode::Pattern(1),
+            &r.plugins.instruments()).render_all(512);
+        let peaks = |start: usize| got[2 * start..2 * (start + 2048)].chunks_exact(2)
+            .fold([0.0f32; 2], |p, s| [p[0].max(s[0].abs()), p[1].max(s[1].abs())]);
+        let (first, both, second) = (peaks(4096), peaks(16384), peaks(28672));
+        assert_eq!(r.plugins.soundfont_file_state(row), Some(bytes));
+        drop(r);
+        drop(s);
+        crate::plugins::sweep_retired();
+        std::fs::remove_dir_all(dir).unwrap();
+        eprintln!("SoundFont note pan stereo peaks: first {first:?}, overlap {both:?}, second {second:?}");
+        assert!(first[0] > 0.1 && first[1] < 1e-6 && second[0] < 1e-6 && second[1] > 0.1);
+        assert!((both[0] - first[0]).abs() < 0.01 && (both[1] - second[1]).abs() < 0.01);
+    }
 }
