@@ -17,7 +17,7 @@
 
 <p>
   <a href="https://getlemonstudio.app/"><b>Website</b></a> ·
-  <a href="https://getlemonstudio.app/download/"><b>Download</b></a> ·
+  <a href="https://github.com/tomasedisonn80/LM-STUDIO/actions/runs/46918825369#artifacts"><b>Download</b></a> ·
   <a href="https://getlemonstudio.app/wiki/"><b>Wiki</b></a> ·
   <a href="https://discord.gg/yC2uCuGs3M"><b>Discord</b></a>
 </p>
@@ -130,10 +130,13 @@ The CI workflow covers Windows, Linux and macOS.
 
 ### Download
 
-**No builds have been released yet.** The first ones are coming soon, and they'll be on the
-[download page](https://getlemonstudio.app/download/). They update themselves, but they aren't signed, so your system may
-stop them the first time. The [install guide](https://getlemonstudio.app/wiki/getting-started/install/) says how to open
-them.
+These `codex-dex` previews are for manual installation. Downloading a build requires a GitHub account. The build artifacts expire on March 2, 2027.
+
+| Platform | Download |
+|---|---|
+| Windows x64 | [Build status](https://github.com/tomasedisonn80/LM-STUDIO/actions/runs/46918825369) |
+| macOS Apple silicon | [Build status](https://github.com/tomasedisonn80/LM-STUDIO/actions/runs/46918825369) |
+| Linux x64 | [Download ZIP](https://github.com/tomasedisonn80/LM-STUDIO/actions/runs/46918825369/artifacts/15628425285) |
 
 ### Build from source
 
