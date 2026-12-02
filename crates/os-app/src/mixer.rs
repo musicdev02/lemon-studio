@@ -158,7 +158,7 @@ pub enum MCmd {
     RenderWave(u16),
     /// Route the selected tracks to `dst`: only = drop their other routes, side = sidechain (level 0).
     Route { dst: u16, only: bool, side: bool },
-    /// Layout menu: Wide (the only layout drawn; the others are greyed out).
+    /// Layout menu: the arrangement and size of insert strips.
     Layout(u8),
     /// Options ▸ Cable physics: open / close the cables' debug panel (Lemon Studio's own).
     CablePhysics,
@@ -255,9 +255,37 @@ pub enum MCmd {
     InsertState(u16, std::path::PathBuf),
 }
 
-pub const LAYOUTS: [&str; 8] = ["Compact", "Compact 2", "Compact alt", "Wide", "Wide 2", "Wide 3", "Wide alt", "Extra large"];
-/// Index of "Wide" (the only layout drawn).
+#[derive(Clone, Copy)]
+pub(crate) struct StripLayout {
+    pub name: &'static str,
+    pub width: f32,
+    pub meter: f32,
+    pub mirror: bool,
+}
+
+const LAYOUTS: [StripLayout; 8] = [
+    StripLayout { name: "Compact", width: 34.0, meter: 12.0, mirror: false },
+    StripLayout { name: "Compact 2", width: 38.0, meter: 14.0, mirror: false },
+    StripLayout { name: "Compact alt", width: 40.0, meter: 14.0, mirror: true },
+    StripLayout { name: "Wide", width: 44.0, meter: 16.0, mirror: false },
+    StripLayout { name: "Wide 2", width: 54.0, meter: 20.0, mirror: false },
+    StripLayout { name: "Wide 3", width: 64.0, meter: 24.0, mirror: false },
+    StripLayout { name: "Wide alt", width: 64.0, meter: 24.0, mirror: true },
+    StripLayout { name: "Extra large", width: 80.0, meter: 32.0, mirror: false },
+];
+/// Index of the default layout and the fixed master strip.
 pub const WIDE: u8 = 3;
+const LAYOUT_KEY: &str = "mixer_strip_layout";
+
+pub(crate) fn strip_layout(index: u8) -> StripLayout {
+    LAYOUTS.get(usize::from(index)).copied().unwrap_or(LAYOUTS[usize::from(WIDE)])
+}
+
+fn saved_layout() -> u8 {
+    crate::settings_file::store().get(LAYOUT_KEY)
+        .and_then(|name| LAYOUTS.iter().position(|layout| layout.name == name))
+        .map_or(WIDE, |index| index as u8)
+}
 
 /// Mixer state that is not project data.
 pub struct MixerUi {
@@ -286,6 +314,12 @@ pub struct MixerUi {
     pub faders: FaderGroup,
     /// The track Shift+wheel last moved, and where the mouse was then (`wheel_move`).
     pub move_grab: Option<(u16, (f32, f32))>,
+}
+
+impl MixerUi {
+    pub fn strip_width(&self) -> f32 {
+        strip_layout(self.layout).width
+    }
 }
 
 /// What drags on selected faders keep while the selection lasts (spec: ui/mixer.md §4): each selected track's level at
@@ -318,7 +352,7 @@ pub const WAVE_LEN: usize = 600;
 
 impl Default for MixerUi {
     fn default() -> Self {
-        MixerUi { sel: Vec::new(), layout: WIDE, meters: Vec::new(),
+        MixerUi { sel: Vec::new(), layout: saved_layout(), meters: Vec::new(),
             meter_cfg: Default::default(), meter_at: None, solo: None, wheel_grab: None, waveforms: false, waves: Vec::new(), extra: true,
             faders: FaderGroup::default(), move_grab: None }
     }
@@ -1321,15 +1355,15 @@ pub fn options_menu(s: &State, x: f32, y: f32) -> Popup {
     Popup { x, y, items, sub: None, scroll: [0; 2] }
 }
 
-/// Layout combo menu (§6.4): only Wide is drawn, the other layouts are greyed out.
+/// Choose the insert strip layout. The master and effects panel stay in place.
 pub fn layout_menu(s: &State, x: f32, y: f32) -> Popup {
     let mut items = Vec::new();
-    for (i, &l) in LAYOUTS.iter().enumerate() {
+    for (i, l) in LAYOUTS.iter().enumerate() {
         if i == 7 {
             items.push(PItem::sep());
         }
         let on = Mark::Radio(s.mixer.layout == i as u8);
-        items.push(if i as u8 == WIDE { PItem::new(l, Cmd::Mixer(MCmd::Layout(i as u8))) } else { PItem::not_yet(l) }.mark(on));
+        items.push(PItem::new(l.name, Cmd::Mixer(MCmd::Layout(i as u8))).mark(on));
     }
     Popup { x, y, items, sub: None, scroll: [0; 2] }
 }
@@ -1635,6 +1669,7 @@ pub fn external_only(s: &mut State, t: u16) {
 
 fn run_now(app: &mut App, c: MCmd) -> Option<String> {
     let at = app.mouse;
+    let mixer_view = app.bar(crate::app::Scroll::MixerX).map(|bar| bar.view);
     let s = &mut app.state;
     // The commands below name tracks by id.
     crate::control_ui::settle_ids(s);
@@ -1789,8 +1824,28 @@ fn run_now(app: &mut App, c: MCmd) -> Option<String> {
             app.open_track_render(tracks);
             return None;
         }
-        // Wide is the layout shown; the others are greyed out in the menu.
-        MCmd::Layout(_) => None,
+        MCmd::Layout(index) => {
+            let layout = LAYOUTS.get(usize::from(index))?;
+            let previous = crate::views::mixer::docks(s);
+            let old_width = strip_layout(s.mixer.layout).width;
+            let scroll = mixer_view.map_or(s.mixer_scroll, |view| s.mixer_scroll.min((previous.widths[1] + old_width - view).max(0.0)));
+            let guide = previous.parts[1].iter().rev().find(|e| e.1 <= scroll);
+            s.mixer.layout = index;
+            let next = crate::views::mixer::docks(s);
+            // Keep the same insert at the left edge when the track pitch changes.
+            if let Some(&(track, at, _)) = guide
+                && let Some((_, new_at)) = next.place(track)
+            {
+                s.mixer_scroll = new_at + (scroll - at) / old_width * layout.width;
+            }
+            if let Some(view) = mixer_view {
+                let adjusted = (view + previous.widths[0] + previous.widths[2] - next.widths[0] - next.widths[2]).max(0.0);
+                s.mixer_scroll = s.mixer_scroll.min((next.widths[1] + layout.width - adjusted).max(0.0));
+            }
+            s.session.settings.write(LAYOUT_KEY, layout.name);
+            s.cables.get_mut().clear();
+            Some(format!("Mixer layout: {}", layout.name))
+        }
         MCmd::CablePhysics => {
             let c = s.cables.get_mut();
             c.debug = !c.debug;
@@ -2180,8 +2235,8 @@ impl App {
         // The master and the docked strips are fixed; a middle one scrolls into the mixer's last painted view.
         let place = crate::views::mixer::docks(&self.state).place(t).filter(|&(p, _)| p == 1);
         if let (Some(bar), Some((_, left))) = (self.bar(crate::app::Scroll::MixerX), place) {
-            let w = crate::views::mixer::STRIP_W;
-            let scroll = self.state.mixer_scroll;
+            let w = self.state.mixer.strip_width();
+            let scroll = self.state.mixer_scroll.min(bar.max);
             if left < scroll {
                 self.scroll_set(crate::app::Scroll::MixerX, left);
             } else if left + w > scroll + bar.view {
@@ -2401,6 +2456,51 @@ mod tests {
         assert_eq!(cmd("Save preset as..."), (true, Cmd::Preset(crate::presets::PCmd::SaveAs(key))));
         let p = m.items.iter().find(|i| i.label == "Presets" && !i.head).unwrap();
         assert!(p.enabled, "a submenu of the plugin's presets (empty here: no plugin is hosted)");
+    }
+
+    #[test]
+    fn insert_layouts_resize_controls_preserve_docks_and_persist() {
+        use crate::app::{Action, Scroll, Win};
+        use os_ui::{Canvas, Rect};
+
+        let mut a = app();
+        let ws = &mut a.state.wins[Win::Mixer.slot().unwrap()];
+        (ws.maxed, ws.rect) = (false, Rect::new(100.0, 100.0, 900.0, 500.0));
+        a.state.z = vec![Win::Mixer];
+        let mut canvas = Canvas::new(1920, 1080, 1.0).unwrap();
+        run(&mut a, MCmd::Dock(2, os_model::DOCK_LEFT));
+        run(&mut a, MCmd::Dock(4, os_model::DOCK_RIGHT));
+        a.mark_saved();
+        let history = a.state.session.history.done;
+        let hit = |app: &App, action: Action| app.hits.iter().rev().find(|h| h.action == action).unwrap().rect;
+
+        for (i, layout) in LAYOUTS.iter().enumerate() {
+            let action = MCmd::Layout(i as u8);
+            let menu = layout_menu(&a.state, 0.0, 0.0);
+            assert!(menu.items.iter().any(|item| item.enabled && item.cmd == Cmd::Mixer(action.clone())));
+            run(&mut a, action);
+            a.scroll_set(Scroll::MixerX, 0.0);
+            a.paint(&mut canvas, None);
+            let master = hit(&a, Action::Mix(MHit::Strip(0)));
+            let left = hit(&a, Action::Mix(MHit::Strip(2)));
+            let right = hit(&a, Action::Mix(MHit::Strip(4)));
+            let first = hit(&a, Action::Mix(MHit::Strip(1)));
+            let fader = hit(&a, Action::Fader(1));
+            assert_eq!(master.w, 44.0);
+            assert_eq!((left.w, first.w, right.w), (layout.width, layout.width, layout.width));
+            assert_eq!((left.x, first.x), (master.right(), left.right() + 9.0));
+            assert_eq!(fader.cx() < first.cx(), layout.mirror);
+            assert_eq!(fader.intersect(&first), fader);
+        }
+
+        // The insert at the left edge survives a width change when the new view still has room to scroll.
+        let guide = crate::views::mixer::docks(&a.state).place(7).unwrap().1;
+        a.scroll_set(Scroll::MixerX, guide);
+        run(&mut a, MCmd::Layout(5));
+        assert_eq!(a.state.mixer_scroll, crate::views::mixer::docks(&a.state).place(7).unwrap().1);
+        assert_eq!(MixerUi::default().layout, 5);
+        assert_eq!(a.state.session.history.done, history);
+        assert!(!a.unsaved());
     }
 
     fn app() -> App {

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
-//! Mixer window (wide layout: strips plus the selected track's slot panel).
+//! Mixer window: insert strips, a fixed master and the selected track's slot panel.
 // spec: ui/main-window.md §7 (layout), ui/mixer.md (controls, hints, routing look); fader law: audio/gain-laws.md
 
 use std::f32::consts::PI;
@@ -34,6 +34,7 @@ pub struct Docks {
 
 pub fn docks(s: &State) -> Docks {
     let mut d = Docks { parts: Default::default(), widths: [0.0; 3] };
+    let width = s.mixer.strip_width();
     for n in 1..=mx::inserts(&s.session) {
         let (dock, sep) = mx::track(&s.session, n).map_or((os_model::DOCK_MIDDLE, false), |m| (m.dock.min(os_model::DOCK_RIGHT), m.separator));
         let p = usize::from(dock);
@@ -42,7 +43,7 @@ pub fn docks(s: &State) -> Docks {
             d.widths[p] += SEP_W;
         }
         d.parts[p].push((n, d.widths[p], gap));
-        d.widths[p] += STRIP_W;
+        d.widths[p] += width;
     }
     d
 }
@@ -267,6 +268,9 @@ pub fn paint(ui: &mut Ui, s: &State, r: Rect, f: &FrameInfo) {
     // ui/mixer.md §6.1 "Group, Layout and CPU entries").
     let docks = docks(s);
     let area = docks.area(strips);
+    let width = s.mixer.strip_width();
+    let content = docks.widths[1] + width;
+    let scroll = s.mixer_scroll.min((content - area.w).max(0.0));
     let gap = area.x - MASTER_GAP;
     ui.c.fill_rect(Rect::new(gap, client.y, MASTER_GAP, client.h), ui.t.s(0x1a1e20));
     for k in 0..3 {
@@ -275,20 +279,20 @@ pub fn paint(ui: &mut Ui, s: &State, r: Rect, f: &FrameInfo) {
     let (sep_top, sep_bottom) = (ly.y(HEAD_Y0), bottom - 18.0);
     ui.c.push_clip(area);
     for &(n, off, gap) in &docks.parts[1] {
-        let left = area.x + off - s.mixer_scroll;
-        if left + STRIP_W < area.x || left - SEP_W > area.right() {
+        let left = area.x + off - scroll;
+        if left + width <= area.x || left - SEP_W >= area.right() {
             continue;
         }
         if gap {
             separator(ui, left, sep_top, sep_bottom);
         }
-        strip(ui, s, n, left, bottom, f, &ly);
+        strip(ui, s, n, left, bottom, f, &ly, area.intersect(&strips));
     }
     // "+" after the last strip, at the fader handle's height (spec: ui/mixer.md §1).
-    let px = area.x + docks.widths[1] - s.mixer_scroll + 14.0;
+    let px = area.x + docks.widths[1] - scroll + 14.0;
     let pb = Rect::new(px - 9.0, ly.y(HANDLE_0DB) - 9.0, 18.0, 18.0);
     if px < area.right() + 10.0 {
-        let hov = ui.hit(pb, Action::Mix(MHit::Add), "Add more tracks");
+        let hov = ui.hit_in(area, pb, Action::Mix(MHit::Add), "Add more tracks");
         if hov && lemon {
             ui.c.fill_rrect(pb, lk::r_btn(ui.t), ui.t.button_hi);
         } else if hov {
@@ -298,21 +302,23 @@ pub fn paint(ui: &mut Ui, s: &State, r: Rect, f: &FrameInfo) {
         icons::draw(ui.c, Icon::Plus, pb.inset(3.0), ink);
     }
     ui.c.pop_clip();
-    strip(ui, s, 0, r.x + 44.0, bottom, f, &ly);
+    strip(ui, s, 0, r.x + 44.0, bottom, f, &ly, strips);
     for (p, x0) in [(0, strips.x + MASTER_END), (2, area.right())] {
         for &(n, off, gap) in &docks.parts[p] {
             if gap {
                 separator(ui, x0 + off, sep_top, sep_bottom);
             }
-            strip(ui, s, n, x0 + off, bottom, f, &ly);
+            strip(ui, s, n, x0 + off, bottom, f, &ly, strips);
         }
     }
 
     // Horizontal scroll bar under the strips.
     let sb = Rect::new(area.x + 13.0, bottom - 14.0, area.w - 20.0, 9.0);
-    super::scrollbar(ui, sb, false, s.mixer_scroll, area.w, docks.widths[1] + STRIP_W, crate::app::Scroll::MixerX);
+    if sb.w > 0.0 {
+        super::scrollbar(ui, sb, false, scroll, area.w, content, crate::app::Scroll::MixerX);
+    }
     chevron(ui, area.x + 5.0, bottom - 9.5, false, ui.t.s(0x5d6366));
-    cables(ui, s, strips, &docks, bottom);
+    cables(ui, s, strips, &docks, scroll, bottom);
 
     slot_panel(ui, s, Rect::new(r.right() - panel_w, r.y, panel_w, r.h));
     resize_zones(ui, s, Win::Mixer, outer);
@@ -320,9 +326,12 @@ pub fn paint(ui: &mut Ui, s: &State, r: Rect, f: &FrameInfo) {
 
 /// The routing cables (spec: ui/mixer.md §5): one from the current track's ⬇ into each of its send knobs, sagging
 /// and swinging (crate::cable). Sockets on strips scrolled out of view still hold their cable's end.
-fn cables(ui: &mut Ui, s: &State, strips: Rect, docks: &Docks, bottom: f32) {
+fn cables(ui: &mut Ui, s: &State, strips: Rect, docks: &Docks, scroll: f32, bottom: f32) {
     let area = docks.area(strips);
-    let socket_x = |n: u16| docks.x(n, strips, s.mixer_scroll).unwrap_or(area.x) + 22.0;
+    let socket_x = |n: u16| {
+        let half = if n == 0 { STRIP_W } else { s.mixer.strip_width() } / 2.0;
+        docks.x(n, strips, scroll).unwrap_or(area.x) + half
+    };
     // Only the middle strips scroll: what is on the others is not clipped to the scrolling part.
     let fixed = |n: u16| !docks.scrolls(n);
     // Each cable is plugged in under the middle of its ⬇ and its knob, which are drawn again over the cables' ends.
@@ -400,10 +409,12 @@ fn title_tools(ui: &mut Ui, s: &State, r: Rect) {
     let hov = ui.hit(pb, Action::Mix(MHit::AddAfter), "Add a new track after the selected track");
     let ink = ui.hover_ink(hov, pb, ui.t.tx(0xc4ccd0), ui.t.tx(0xffffff));
     icons::draw(ui.c, Icon::Plus, Rect::new(r.x + 110.0 + px, y - 7.0, 14.0, 14.0), ink);
-    let lb = Rect::new(r.x + 130.0 + px, r.y + 2.0, 50.0, 20.0);
+    let layout = mx::strip_layout(s.mixer.layout).name;
+    let font = Font::new(17);
+    let lb = Rect::new(r.x + 130.0 + px, r.y + 2.0, ui.c.text_width(font, layout) + 10.0, 20.0);
     let hov = ui.hit(lb, Action::Mix(MHit::Layout), "Mixer layout");
     let ink = ui.hover_ink(hov, lb, ui.t.tx(0xb8c4cb), ui.t.tx(0xffffff));
-    ui.c.text(Font::new(17), r.x + 134.0 + px, r.y + 2.0, ink, "Wide");
+    ui.c.text(font, r.x + 134.0 + px, r.y + 2.0, ink, layout);
 }
 
 fn mix(a: Color, b: Color, t: f32) -> Color {
@@ -492,15 +503,23 @@ fn meter_bar(ui: &mut Ui, x: f32, w: f32, bottom: f32, db: f32, hold: f32, cfg: 
     }
 }
 
-/// One strip; `left` is its left edge (44 px pitch). Columns: knobs at +22, meter / fader at +32,
-/// name and small controls at +12 (spec §7).
-fn strip(ui: &mut Ui, s: &State, n: u16, left: f32, bottom: f32, f: &FrameInfo, ly: &Ly) {
+/// One strip. The fixed master uses Wide, while inserts take the selected layout.
+fn strip(ui: &mut Ui, s: &State, n: u16, left: f32, bottom: f32, _: &FrameInfo, ly: &Ly, view: Rect) {
+    let layout = mx::strip_layout(if n == 0 { mx::WIDE } else { s.mixer.layout });
+    let width = layout.width;
+    let clip = Rect::new(left, ly.y(HEAD_Y0), width, bottom - ly.y(HEAD_Y0)).intersect(&view);
+    if clip.is_empty() {
+        return;
+    }
+    ui.c.push_clip(clip);
     let t = ui.t;
     let track = s.session.project.mixer.iter().find(|m| m.index == n);
     let selected = s.selected_mixer == n;
     let also = !selected && mx::is_selected(s, n);
-    let (kx, mx, sx) = (left + 22.0, left + 32.0, left + 12.0);
-    let _ = f;
+    let edge = (width * (12.0 / STRIP_W)).max(9.5);
+    let (left_column, right_column) = (left + edge, left + width - edge);
+    let (sx, mx) = if layout.mirror { (right_column, left_column) } else { (left_column, right_column) };
+    let kx = left + width / 2.0;
 
     // Body and the strip divider.
     // The current strip's body is a shade lighter (measured: 0x26292b vs 0x232527); an armed one is tinted (0x312236 vs
@@ -515,20 +534,20 @@ fn strip(ui: &mut Ui, s: &State, n: u16, left: f32, bottom: f32, f: &FrameInfo, 
     let lemon = super::lemon(ui);
     if lemon {
         // Lemon (spec: ui/lemon-design.md §8): each strip is a rounded card on the dark gap colour.
-        let card = Rect::new(left, ly.y(HEAD_Y1) + 1.0, STRIP_W, bottom - ly.y(HEAD_Y1) - 1.0);
+        let card = Rect::new(left, ly.y(HEAD_Y1) + 1.0, width, bottom - ly.y(HEAD_Y1) - 1.0);
         ui.c.fill_rect(card, ui.t.s(0x131517));
         ui.c.fill_rrect(Rect::new(card.x + 1.5, card.y + 1.0, card.w - 3.0, card.h - 4.0), lk::r_panel(t), body);
     } else {
-        ui.c.fill_rect(Rect::new(left, ly.y(HEAD_Y1) + 1.0, STRIP_W, bottom - ly.y(HEAD_Y1) - 1.0), body);
-        ui.c.fill_rect(Rect::new(left + STRIP_W - 1.0, ly.y(HEAD_Y1) + 1.0, 1.0, bottom - ly.y(HEAD_Y1) - 1.0), ui.t.s(0x1c1f21));
+        ui.c.fill_rect(Rect::new(left, ly.y(HEAD_Y1) + 1.0, width, bottom - ly.y(HEAD_Y1) - 1.0), body);
+        ui.c.fill_rect(Rect::new(left + width - 1.0, ly.y(HEAD_Y1) + 1.0, 1.0, bottom - ly.y(HEAD_Y1) - 1.0), ui.t.s(0x1c1f21));
     }
     // The whole strip selects (Ctrl adds, Shift renames); controls register on top of it (spec: ui/mixer.md §2).
-    ui.hit(Rect::new(left, ly.y(HEAD_Y0), STRIP_W, bottom - ly.y(HEAD_Y0)), Action::Mix(MHit::Strip(n)), mx::name(&s.session, n));
-    let hov = ui.hovering(Rect::new(left, ly.y(HEAD_Y0), STRIP_W, ly.y(PANEL_Y1) - ly.y(HEAD_Y0)));
+    ui.hit(clip, Action::Mix(MHit::Strip(n)), mx::name(&s.session, n));
+    let hov = ui.hovering(Rect::new(left, ly.y(HEAD_Y0), width, ly.y(PANEL_Y1) - ly.y(HEAD_Y0)).intersect(&clip));
 
     // Header number (insert strips only; the master's "M" sits in the fixed header band).
     if n != 0 {
-        let hr = Rect::new(left, ly.y(HEAD_Y0), STRIP_W, ly.y(HEAD_Y1) - ly.y(HEAD_Y0) + 1.0);
+        let hr = Rect::new(left, ly.y(HEAD_Y0), width, ly.y(HEAD_Y1) - ly.y(HEAD_Y0) + 1.0);
         ui.c.fill_rect(hr, ui.t.s(0x2b2e30));
         if selected && lemon {
             lk::lit_in(ui.c, ui.t, Rect::new(hr.x + 3.0, hr.y + 2.0, hr.w - 6.0, hr.h - 4.0), lk::r_btn(t), false);
@@ -541,7 +560,7 @@ fn strip(ui: &mut Ui, s: &State, n: u16, left: f32, bottom: f32, f: &FrameInfo, 
             }
             ui.c.pop_clip();
         }
-        let number = Rect::new(left, ly.y(HEAD_Y0), STRIP_W, 21.0);
+        let number = Rect::new(left, ly.y(HEAD_Y0), width, 21.0);
         let c = if selected && lemon {
             lk::ink_on_lit(ui.t)
         } else if selected {
@@ -554,33 +573,35 @@ fn strip(ui: &mut Ui, s: &State, n: u16, left: f32, bottom: f32, f: &FrameInfo, 
     }
 
     // Dark head panel (name, LED, pan) with a rounded bottom.
-    ui.c.fill_rrect(Rect::new(left + 1.0, ly.y(PANEL_Y0), STRIP_W - 2.0, ly.y(PANEL_Y1) - ly.y(PANEL_Y0)), 9.0, ui.t.s(0x1d1f21));
-    ui.c.fill_rect(Rect::new(left + 1.0, ly.y(PANEL_Y0), STRIP_W - 2.0, 12.0), ui.t.s(0x1d1f21));
+    ui.c.fill_rrect(Rect::new(left + 1.0, ly.y(PANEL_Y0), width - 2.0, ly.y(PANEL_Y1) - ly.y(PANEL_Y0)), 9.0, ui.t.s(0x1d1f21));
+    ui.c.fill_rect(Rect::new(left + 1.0, ly.y(PANEL_Y0), width - 2.0, 12.0), ui.t.s(0x1d1f21));
 
     // Meter slot with its tick marks; the selected strip gets a green frame.
-    let meter = Rect::new(mx - 7.5, ly.y(METER_Y0), 16.0, ly.y(METER_Y1) - ly.y(METER_Y0));
+    let meter = Rect::new(mx - layout.meter / 2.0 + 0.5, ly.y(METER_Y0), layout.meter, ly.y(METER_Y1) - ly.y(METER_Y0));
+    let stereo = Rect::new(meter.x + 2.0, meter.y + 2.0, meter.w - 4.0, meter.h - 4.0);
     if lemon {
         ui.c.fill_rrect(meter, lk::r_small(t), ui.t.s(0x191d1e));
-        ui.c.fill_rrect(Rect::new(meter.x + 2.0, meter.y + 2.0, 12.0, meter.h - 4.0), 2.5, ui.t.s(0x232729));
+        ui.c.fill_rrect(stereo, 2.5, ui.t.s(0x232729));
     } else {
         ui.c.fill_rrect(meter, 2.0, ui.t.s(0x191d1e));
-        ui.c.fill_rect(Rect::new(meter.x + 2.0, meter.y + 2.0, 11.0, meter.h - 4.0), ui.t.s(0x232729));
+        ui.c.fill_rect(Rect { w: stereo.w - 1.0, ..stereo }, ui.t.s(0x232729));
     }
     for y in [181.0, 230.0, 278.0, 327.0, 375.0, 423.0] {
-        ui.c.fill_rect(Rect::new(meter.x + 3.0, ly.y(y), 9.0, 1.0), ui.t.s(0x111315));
+        ui.c.fill_rect(Rect::new(meter.x + 3.0, ly.y(y), meter.w - 7.0, 1.0), ui.t.s(0x111315));
     }
     // Per-track peak meter (spec: ui/mixer.md §9): two 6 px bars on the same scale as the "C" column.
-    ui.live(Live::Meter, meter);
+    ui.live(Live::Meter, meter.intersect(&clip));
     if s.mixer.waveforms {
-        wave(ui, s, n, Rect::new(meter.x + 2.0, meter.y + 2.0, 12.0, meter.h - 4.0));
+        wave(ui, s, n, stereo);
     } else if let Some(m) = s.mixer.meters.get(usize::from(n)) {
         let cfg = &s.mixer.meter_cfg;
         let (top, bot) = (meter.y + 2.0, meter.bottom() - 2.0);
         let floor = cfg.v[meters::k::FLOOR_DB];
         let alt = crate::prefs::check(&crate::prefs::ALTERNATE_METER_SCALE);
         let ys = |db: f32| bot - meters::frac(db, floor, alt) * (bot - top);
+        let bar_width = stereo.w / 2.0;
         for i in 0..2 {
-            meter_bar(ui, meter.x + 2.0 + 6.0 * i as f32, 6.0, bot, m.db[i], m.hold[i], cfg, &ys);
+            meter_bar(ui, stereo.x + bar_width * i as f32, bar_width, bot, m.db[i], m.hold[i], cfg, &ys);
         }
     }
     if selected {
@@ -601,15 +622,16 @@ fn strip(ui: &mut Ui, s: &State, n: u16, left: f32, bottom: f32, f: &FrameInfo, 
         icons::draw(ui.c, ic, Rect::new(sx - 9.0, meter.bottom() - 12.0, 12.0, 12.0), name_c);
     }
     let lead = if icon.is_some() { 15.0 } else { 0.0 };
-    ui.c.push_clip(Rect::new(left + 2.0, ly.y(PANEL_Y0), 20.0, ly.y(METER_Y1) - ly.y(PANEL_Y0)));
+    let name_left = (sx - 10.0).max(left + 1.0);
+    ui.c.push_clip(Rect::new(name_left, ly.y(PANEL_Y0), 20.0, ly.y(METER_Y1) - ly.y(PANEL_Y0)));
     ui.c.text_vertical(Font::new(15), sx - 7.0, meter.bottom() - 1.0 - lead, name_c, &name);
     ui.c.pop_clip();
 
     let enabled = track.is_none_or(|m| m.enabled);
-    ui.hit(Rect::new(kx - 7.0, ly.y(LED_Y) - 7.0, 14.0, 14.0), Action::Mix(MHit::Led(n)), "Mute / solo");
+    ui.hit_in(clip, Rect::new(kx - 7.0, ly.y(LED_Y) - 7.0, 14.0, 14.0), Action::Mix(MHit::Led(n)), "Mute / solo");
     led(ui, kx, ly.y(LED_Y), enabled);
     let pan = KnobId::MixPan(n);
-    ui.hit(Rect::new(kx - 14.0, ly.y(PAN_Y) - 14.0, 28.0, 28.0), Action::Knob(pan), s.knob_text(pan));
+    ui.hit_in(clip, Rect::new(kx - 14.0, ly.y(PAN_Y) - 14.0, 28.0, 28.0), Action::Knob(pan), s.knob_text(pan));
     mixer_knob(ui, kx, ly.y(PAN_Y), 10.5, 15.0, s.knob_at(pan, kx, ly.y(PAN_Y), 16.0), Some(true));
 
     // Reverse polarity (⇕) and swap left / right (⇔) buttons, lit when on, then the separation knob (§4).
@@ -621,20 +643,20 @@ fn strip(ui: &mut Ui, s: &State, n: u16, left: f32, bottom: f32, f: &FrameInfo, 
         let top = ly.y(TRACK_Y0);
         let (sep_y, swap_y, ring_y) = (top + SEP_Y - TRACK_Y0, top + SWAP_Y - TRACK_Y0, top + RING_Y - TRACK_Y0);
         let pr = Rect::new(sx - 8.0, sep_y - 8.0, 16.0, 16.0);
-        let hp = ui.hit(pr, Action::Mix(MHit::Polarity(n)), "Reverse polarity");
+        let hp = ui.hit_in(clip, pr, Action::Mix(MHit::Polarity(n)), "Reverse polarity");
         let mut g = Glyph::new();
         g.polygon(&[(sx - 5.0, sep_y - 1.5), (sx, sep_y - 6.0), (sx + 5.0, sep_y - 1.5)]);
         g.polygon(&[(sx - 5.0, sep_y + 1.5), (sx, sep_y + 6.0), (sx + 5.0, sep_y + 1.5)]);
         ui.c.glyph(if pol { ui.t.h(0xf3b234) } else if hp { ui.t.tx(0xffffff) } else { ui.t.tx(0xb7c3ca) }, &g);
         let wr = Rect::new(sx - 8.0, swap_y - 8.0, 16.0, 16.0);
-        let hw = ui.hit(wr, Action::Mix(MHit::Swap(n)), "Swap left & right channels");
+        let hw = ui.hit_in(clip, wr, Action::Mix(MHit::Swap(n)), "Swap left & right channels");
         let mut g = Glyph::new();
         g.polygon(&[(sx - 1.0, swap_y - 6.0), (sx - 7.0, swap_y), (sx - 1.0, swap_y + 6.0)]);
         g.polygon(&[(sx + 1.5, swap_y - 6.0), (sx + 7.5, swap_y), (sx + 1.5, swap_y + 6.0)]);
         ui.c.glyph(if swp { Color::rgb(0x5fb6f0) } else if hw { ui.t.tx(0xffffff) } else { ui.t.tx(0xb7c3ca) }, &g);
         ui.c.fill_rect(Rect::new(sx - 0.5, swap_y - 6.0, 1.0, 12.0), ui.t.s(0x5a6266));
         let sep = KnobId::MixSep(n);
-        ui.hit(Rect::new(sx - 9.0, ring_y - 9.0, 18.0, 18.0), Action::Knob(sep), s.knob_text(sep));
+        ui.hit_in(clip, Rect::new(sx - 9.0, ring_y - 9.0, 18.0, 18.0), Action::Knob(sep), s.knob_text(sep));
         mixer_knob(ui, sx, ring_y, 6.0, 9.5, s.knob_at(sep, sx, ring_y, 10.0), Some(true));
     }
 
@@ -659,7 +681,7 @@ fn strip(ui: &mut Ui, s: &State, n: u16, left: f32, bottom: f32, f: &FrameInfo, 
             ui.c.fill_rect(Rect::new(mx - 1.0, hy, 2.0, track_y1 - hy), ui.t.a(0x8ec63a));
         }
     }
-    let hov = ui.hit(Rect::new(mx - 9.0, ly.y(TRACK_Y0) - 5.0, 18.0, track_y1 - ly.y(TRACK_Y0) + 10.0), Action::Fader(n), mx::level_text("Volume", f64::from(v)));
+    let hov = ui.hit_in(clip, Rect::new(mx - 9.0, ly.y(TRACK_Y0) - 5.0, 18.0, track_y1 - ly.y(TRACK_Y0) + 10.0), Action::Fader(n), mx::level_text("Volume", f64::from(v)));
     fader_handle(ui, mx, hy, selected, hov);
 
     // Input pin: not available yet, greyed out. The latency clock under it sets the track latency (right click); the
@@ -677,14 +699,14 @@ fn strip(ui: &mut Ui, s: &State, n: u16, left: f32, bottom: f32, f: &FrameInfo, 
     // Orange on the master and on a track with a latency setting (spec: ui/mixer.md §4).
     let lat = track.map_or(0.0, |m| m.latency_out);
     let clock = Rect::new(sx - 8.0, by - 125.0, 16.0, 16.0);
-    let hov = ui.hit(clock, Action::Mix(MHit::Latency(n)), format!("Track latency  {}", mx::latency_text(lat)));
+    let hov = ui.hit_in(clip, clock, Action::Mix(MHit::Latency(n)), format!("Track latency  {}", mx::latency_text(lat)));
     let clk = ui.hover_ink(hov, clock, if master || lat != 0.0 { ui.t.h(0xf09a28) } else { ui.t.tx(0xc4d4e0) }, ui.t.tx(0xffffff));
     let mut g = Glyph::new();
     g.ring(sx, by - 117.0, 6.0, 1.6).rect(sx - 0.7, by - 121.0, 1.4, 4.5).rect(sx - 0.7, by - 117.7, 3.5, 1.4);
     ui.c.glyph(clk, &g);
     let hint = if armed { format!("Record to: {}", crate::track_rec_ui::armed_file(s, n)) } else { "Arm disk recording".into() };
     let arm = Rect::new(sx - 7.0, by - 107.0, 14.0, 14.0);
-    let hov = ui.hit(arm, Action::Mix(MHit::Arm(n)), hint);
+    let hov = ui.hit_in(clip, arm, Action::Mix(MHit::Arm(n)), hint);
     if armed {
         // An orange-red ring about 8 px across with a 3 px hole.
         ui.c.stroke_circle(sx, by - 100.0, 2.75, 2.5, ui.t.h(0xff633f));
@@ -704,16 +726,16 @@ fn strip(ui: &mut Ui, s: &State, n: u16, left: f32, bottom: f32, f: &FrameInfo, 
         // Send knob (fader law) with its arc, the green "^" that removes the route; its cable is drawn with the others.
         let ky = by - 40.0;
         let id = KnobId::Send(cur, n);
-        ui.hit(Rect::new(kx - 13.0, ky - 13.0, 26.0, 26.0), Action::Knob(id), s.knob_text(id));
+        ui.hit_in(clip, Rect::new(kx - 13.0, ky - 13.0, 26.0, 26.0), Action::Knob(id), s.knob_text(id));
         send_knob(ui, s, n, kx, ky, level);
         let ur = Rect::new(kx - 6.0, by - 61.0, 12.0, 8.0);
-        let hov = ui.hit(ur, Action::Mix(MHit::Unroute(n)), format!("Remove the send from {cur_name} to {}", mx::name(&s.session, n)));
+        let hov = ui.hit_in(clip, ur, Action::Mix(MHit::Unroute(n)), format!("Remove the send from {cur_name} to {}", mx::name(&s.session, n)));
         let ink = ui.hover_ink(hov, ur, t.accent, ui.t.tx(0xffffff));
         ui.c.fill_polygon(&[(kx - 4.0, by - 55.0), (kx, by - 59.0), (kx + 4.0, by - 55.0)], ink);
     } else if !(master && cur == 0) {
         let hint = format!("Enable send from {cur_name} to {}  Ctrl/Shift", mx::name(&s.session, n));
         let route = Rect::new(kx - 8.0, ay - 8.0, 16.0, 14.0);
-        let hov = ui.hit(route, Action::Mix(MHit::Route(n)), hint);
+        let hov = ui.hit_in(clip, route, Action::Mix(MHit::Route(n)), hint);
         let mut g = Glyph::new();
         g.polygon(&[(kx - 6.5, ay + 3.0), (kx, ay - 3.5), (kx + 6.5, ay + 3.0)]);
         let ink = ui.hover_ink(hov, route, ui.t.tx(0xd8e0e6), t.accent);
@@ -722,6 +744,7 @@ fn strip(ui: &mut Ui, s: &State, n: u16, left: f32, bottom: f32, f: &FrameInfo, 
             ui.c.fill_polygon(&[(kx - 3.5, ay - 9.0), (kx, ay - 12.5), (kx + 3.5, ay - 9.0)], ui.t.h(0xf09a28));
         }
     }
+    ui.c.pop_clip();
 }
 
 /// The current track's green ⬇ (centred on `ay`): where its cables leave.
