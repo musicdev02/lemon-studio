@@ -379,3 +379,53 @@ pub fn settle_origins(p: &mut Project) {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use os_flp::{Chunk, ChunkBody, Event, Tag, Value, lemon};
+
+    #[test]
+    fn imported_project_keeps_unknown_data_through_session_save_and_failed_open() {
+        let dir = std::env::temp_dir().join(format!("lemon-project-io-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("source.flp");
+        let target = dir.join("target.lemon");
+        let corrupt = dir.join("broken.lemon");
+        let st = crate::settings_file::SettingsStore::memory();
+        let mut file = os_flp::project::create(&crate::projects::default_project(&st)).unwrap();
+        let unknown = Chunk { tag: Tag(*b"Xtra"), body: ChunkBody::Raw(vec![0xde, 0xad]) };
+        file.chunks.push(unknown.clone());
+        let bytes = file.to_bytes().unwrap();
+        std::fs::write(&source, &bytes).unwrap();
+        let transport = crate::transport::Transport::new(None);
+        let mut ses = Session::new(Project::default(), transport, st);
+        open_headless(&mut ses, &source).unwrap();
+        ses.project.get_mut().arrangements.push(os_flp::project::default_arrangement());
+        let (result, message) = save(&mut ses, &target);
+        assert!(result.is_ok(), "{message}");
+        assert_eq!(std::fs::read(&source).unwrap(), bytes);
+        let (mut saved, p, _) = read(&target).unwrap();
+        assert!(lemon::is_lemon(&saved));
+        assert_eq!(p.arrangements.len(), 1);
+        assert!(saved.chunks.contains(&unknown));
+
+        let keep = Event::new(255, Value::var([0xca, 0xfe]));
+        lemon::to_lemon(&mut saved, &[keep.clone()]).unwrap();
+        std::fs::write(&target, saved.to_bytes().unwrap()).unwrap();
+        open_headless(&mut ses, &target).unwrap();
+        assert!(save(&mut ses, &target).0.is_ok());
+        let (saved, _, _) = read(&target).unwrap();
+        assert_eq!(lemon::data(&saved, keep.id).as_deref(), keep.data());
+
+        let mut broken = saved.clone();
+        let extra = broken.chunks.iter_mut().find(|c| c.tag == lemon::EXTRA).unwrap();
+        extra.body = ChunkBody::Raw(vec![255, 0x80]);
+        std::fs::write(&corrupt, broken.to_bytes().unwrap()).unwrap();
+        let error = open_headless(&mut ses, &corrupt).unwrap_err();
+        assert!(error.contains("invalid Lemon Studio project data"), "{error}");
+        assert_eq!(ses.path.as_deref(), Some(target.as_path()));
+        assert!(ses.file.as_ref().unwrap().chunks.contains(&unknown));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
