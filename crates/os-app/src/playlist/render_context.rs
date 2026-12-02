@@ -58,7 +58,7 @@ fn controller_tracks(project: &Project) -> BTreeSet<usize> {
     }).collect()
 }
 
-/// The sources of saved main and key inputs, in the engine's mixer-input order. A native Limiter or Vocodex
+/// The sources of saved audio and key inputs, in the engine's mixer-input order. A native Limiter or Vocodex
 /// uses the final cable when its index is beyond the list. Hosted wrapper ports have no fallback.
 fn effect_inputs(project: &Project) -> (Vec<BTreeSet<usize>>, Vec<BTreeSet<usize>>) {
     let mut main_inputs = vec![BTreeSet::new(); project.mixer.len().max(1)];
@@ -82,7 +82,12 @@ fn effect_inputs(project: &Project) -> (Vec<BTreeSet<usize>>, Vec<BTreeSet<usize
             }
             if key > 0 {
                 let source = incoming.get(key - 1).or_else(|| (limiter || vocoder).then(|| incoming.last()).flatten());
-                key_inputs[t].extend(source);
+                // Vocodex can mix the carrier or modulator directly into its output, including from a zero-level send.
+                if vocoder {
+                    main_inputs[t].extend(source);
+                } else {
+                    key_inputs[t].extend(source);
+                }
             }
         }
     }
@@ -308,6 +313,18 @@ mod tests {
 
         assert_eq!(project.arrangement().unwrap().clips, [selected]);
         assert_eq!(project.mixer[2].send_levels, [(1, 0.0)]);
+    }
+
+    #[test]
+    fn a_vocodex_carrier_can_be_heard_from_a_zero_send() {
+        let mut project = keyed_project();
+        let slot = project.mixer[1].slots[0].as_mut().unwrap();
+        slot.name = crate::effect_ports::VOCODEX_FILE_NAME.into();
+        slot.state = os_engine::effects::vocoder::default_state();
+
+        isolate(&mut project, |_| false);
+
+        assert!(project.arrangement().unwrap().clips.is_empty());
     }
 
     #[test]
