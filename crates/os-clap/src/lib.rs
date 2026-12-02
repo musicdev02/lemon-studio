@@ -2316,6 +2316,7 @@ impl os_engine::Instrument for Plugin {
 
     fn reset(&mut self) {
         self.queue.clear();
+        self.midi_queue.clear();
         self.sounding = false;
         self.ledger.clear();
         if let Some(m) = self.bend.as_mut().and_then(|b| b.reset()) {
@@ -3030,6 +3031,47 @@ mod tests {
         p.note_off(0, 60);
         p.process_fx(48000, &mut l, &mut r);
         assert_eq!(p.notes.iter().map(|n| (n.key, n.channel)).collect::<Vec<_>>(), [(60, 3)]);
+    }
+
+    #[test]
+    fn reset_drops_queued_midi_and_keeps_the_bend_recenter() {
+        use crate::mono_mock::ENTRY;
+        let entry = (&ENTRY as *const clap_plugin_entry).cast();
+        let library = unsafe { Library::from_entry(entry, Path::new("Mono Test.clap")) }.unwrap();
+        let mut plugin = Plugin::new(&library, &library.plugins[0].id).unwrap();
+        assert!(plugin.activate(48000));
+        let mut bend = os_engine::TuningBend::default();
+        let pitch = bend.tune(60, 3.0).unwrap();
+        plugin.bend = Some(bend);
+        plugin.midi(40, pitch);
+        plugin.midi(73, [0x90, 60, 100]);
+        plugin.midi(80, [0xb0, 64, 127]);
+        plugin.reset();
+        assert_eq!(plugin.midi_queue, [(0, [0xe0, 0, 64])]);
+    }
+
+    #[test]
+    fn an_installed_note_effect_drops_midi_from_before_reset() {
+        use os_host::Library as _;
+        let Some(path) = std::env::var_os("OS_CLAP_MIDI_RESET_FIXTURE") else { return };
+        let library = Library::load(Path::new(&path)).unwrap();
+        let shared = library.clone().create(&library.plugins()[0].id).unwrap();
+        let mut plugin = shared.lock().unwrap();
+        assert!(plugin.activate(48000) && plugin.capture_note_output(true));
+        plugin.midi(37, [0x92, 60, 96]);
+        let (mut left, mut right) = ([0.0; 64], [0.0; 64]);
+        plugin.process(48000, &mut left[..16], &mut right[..16]);
+        let mut notes = Vec::new();
+        assert!(plugin.drain_note_output(&mut notes) && notes.is_empty());
+        plugin.reset();
+        plugin.process(48000, &mut left, &mut right);
+        assert!(plugin.drain_note_output(&mut notes) && notes.is_empty(), "old MIDI replayed: {notes:?}");
+
+        plugin.midi(9, [0x93, 61, 100]);
+        plugin.process(48000, &mut left, &mut right);
+        assert!(plugin.drain_note_output(&mut notes));
+        assert_eq!(notes.len(), 1);
+        assert_eq!((notes[0].offset, notes[0].key, notes[0].channel, notes[0].on), (9, 66, 12, true));
     }
 
     /// A note's own levels (`use_note_levels`): the pan as a pan note expression with the note's id right after its
