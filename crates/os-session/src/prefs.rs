@@ -212,10 +212,10 @@ pub const AUTOMATION_AT_PLAYBACK_POSITION: Check =
 /// Startup project".
 pub const AUTO_SELECT_LINKED: Check = Check { key: "auto_select_linked_modules", label: "Select linked controls automatically", default: true };
 
-/// General ▸ Miscellaneous: stored and shown only. FL showed no change on native plugin windows; it has no effect until
-/// hosted plugin windows get a toolbar (spec: ui/settings-choices.md, as above).
+/// General ▸ Miscellaneous: whether new plugin editor frames show their channel strip.
+/// The default keeps the strip visible, and the frame's gear can change it after opening.
 pub const HIDE_PLUGIN_TOOLBAR: Check =
-    Check { key: "hide_plugin_window_toolbar", label: "Hide plugin window strip by default", default: true };
+    Check { key: "hide_plugin_window_toolbar", label: "Hide plugin window strip by default", default: false };
 
 /// General ▸ Miscellaneous: a sample or channel preset loaded into an existing channel renames the channel after the
 /// file (`rack::auto_name`); off, the channel keeps its name. Spec: ui/settings-choices.md "Miscellaneous: naming,

@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -470,8 +471,8 @@ impl EditorHost {
         };
         // Create the frame at a provisional size, embed the editor, then fit the frame to the editor's real size.
         let w = self.frames.open(owner, info, (560.0, 437.0), scale, pos, e.detached)?;
-        // Mixer effects have no channel strip (spec: ui/mixer.md §7).
-        if row >= FX_KEY {
+        // Mixer effects have no channel strip. The preference sets the starting view for new channel frames.
+        if row >= FX_KEY || crate::prefs::check(&crate::prefs::HIDE_PLUGIN_TOOLBAR) {
             w.set_strip(false);
         }
         // The editor takes the frame's scale (on Linux the X server's, not the main window's).
@@ -986,6 +987,19 @@ mod frame_tests {
         assert!(!p.lock().unwrap().open, "the editor closed with its window");
         assert!(log.borrow().iter().any(|l| l == "close 1"), "{:?}", log.borrow());
         assert!(!host.editor_open());
+    }
+
+    #[test]
+    fn newly_opened_instrument_frames_can_hide_the_strip() {
+        let log: Log = Default::default();
+        let mut host = EditorHost::default();
+        host.frames = Box::new(Recording(log.clone()));
+        let mut pl = Plugins::default();
+        pl.hosted.insert(0, Hosted::new(Arc::new(Mutex::new(Editing { desc: desc(), open: false }))));
+        crate::prefs::set_check(&crate::prefs::HIDE_PLUGIN_TOOLBAR, true);
+        host.open_window(&mut pl, 0, info("Keys")).unwrap();
+        assert!(log.borrow().iter().any(|l| l == "strip false"));
+        crate::prefs::set_check(&crate::prefs::HIDE_PLUGIN_TOOLBAR, false);
     }
 
     /// Without the program's frames (`NoFrames`) a window does not open, and the host says so.

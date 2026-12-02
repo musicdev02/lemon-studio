@@ -791,7 +791,7 @@ pub fn page(tab: usize, s: &State) -> Vec<Group> {
                 Check("Alternate meter scale", false),
                 Check("Show startup splash screen", true),
                 Check("Restore previous state after solo", false),
-                Check("Hide plugin window strip by default", true),
+                Check(crate::prefs::HIDE_PLUGIN_TOOLBAR.label, crate::prefs::HIDE_PLUGIN_TOOLBAR.default),
                 Check("Silent startup", false),
                 Check("Monophonic painting in piano roll", false),
                 Check("Create automation clips at the playback position", true),
@@ -1493,6 +1493,10 @@ fn paint_row_at(ui: &mut Ui, s: &State, group: &'static str, row: &Row, g: Rect,
         #[cfg(not(all(plugin_windows, any(windows, target_os = "macos"))))]
         Row::Check(k, _) if *k == crate::prefs::TYPING_PRIORITY_OFF.label => {
             check_greyed(ui, k, x0 + 10.0, cy, "Plugin keyboard priority requires plugin windows on Windows or macOS")
+        }
+        #[cfg(not(plugin_windows))]
+        Row::Check(k, _) if *k == crate::prefs::HIDE_PLUGIN_TOOLBAR.label => {
+            check_greyed(ui, k, x0 + 10.0, cy, "Plugin windows are disabled in this build")
         }
         // A check that is not available yet shows its default, greyed out.
         Row::Check(k, d) => check(ui, k, *d, x0 + 10.0, cy, live(k)),
