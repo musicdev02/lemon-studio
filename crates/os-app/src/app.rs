@@ -13710,6 +13710,49 @@ mod tests {
         assert_eq!(positions(&app), original);
     }
 
+    #[test]
+    fn rack_graph_edits_and_undo_start_from_committed_piano_notes() {
+        use crate::piano_dlg::Tool;
+        use crate::piano_tools::NCmd;
+        use crate::playlist::Cmd;
+
+        let mut app = App::new(None);
+        app.state.selected_channel = 0;
+        app.state.raise(Win::PianoRoll);
+        let pattern = app.state.pattern();
+        let channel = app.state.session.project.channels[0].index;
+        let step = crate::rack::per_step(&app.state.session);
+        crate::edit::patterns::pat_mut(&mut app.state.session, pattern).notes = vec![Note { length: 96, ..Note::step(channel, step * 2) }];
+        app.mark_saved();
+        let note = |app: &App| app.state.session.project.pattern(pattern).unwrap().notes[0];
+        let original = note(&app);
+        let count = app.state.session.history.done();
+        app.state.piano.select(pattern, channel, vec![0]);
+        crate::playlist::run(&mut app, Cmd::Piano(NCmd::Dialog(Tool::Articulate)));
+        assert!(app.state.shown(Win::PianoDlg));
+        assert_eq!(note(&app).length, 72);
+        assert_eq!(app.state.session.history.done(), count);
+
+        app.state.raise(Win::ChannelRack);
+        app.state.rack.graph_open = true;
+        app.state.rack.graph_tab = crate::rack::Tab::Shift;
+        let bars = views::rack::graph_bars(&app.state).unwrap();
+        app.mouse = (bars.x + 4.0 + views::rack::STEP_W * 2.0, bars.bottom());
+        app.rack_graph_press(true);
+        app.rack_graph_at((app.mouse.0, bars.y));
+        app.mouse_up();
+        let edited = Note { position: step * 3 - 1, ..original };
+        assert!(!app.state.shown(Win::PianoDlg));
+        assert_eq!(note(&app), edited);
+        assert_eq!(note(&app).id.0, original.id.0);
+        assert_eq!(app.state.session.history.done(), count + 1);
+        assert!(crate::history_ui::undo(&mut app.state).is_some());
+        assert_eq!(note(&app), original);
+        assert_eq!(note(&app).id.0, original.id.0);
+        assert!(crate::history_ui::redo(&mut app.state).is_some());
+        assert_eq!(note(&app), edited);
+    }
+
     fn hit_rect(app: &App, a: &Action) -> Rect {
         app.hits.iter().rev().find(|h| &h.action == a).map(|h| h.rect).unwrap_or_else(|| panic!("no hit for {a:?}"))
     }
