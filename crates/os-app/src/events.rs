@@ -12,7 +12,7 @@ use os_model::{AutoMode, AutoPoint};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-use crate::app::{App, State, Win};
+use crate::app::{Action, App, State, Win};
 use crate::piano;
 use crate::playlist::{Cmd, Mark, PItem, Popup, Snap};
 use crate::snap::EditorSnap;
@@ -1326,8 +1326,17 @@ impl App {
         let c = match key {
             Key::Named(NamedKey::ArrowLeft) if ctrl && !alt => EvCmd::SelectPrev,
             Key::Named(NamedKey::ArrowRight) if ctrl && !alt => EvCmd::SelectNext,
-            Key::Named(NamedKey::PageUp) if !ctrl && !alt => EvCmd::ZoomIn,
-            Key::Named(NamedKey::PageDown) if !ctrl && !alt => EvCmd::ZoomOut,
+            Key::Named(key @ (NamedKey::PageUp | NamedKey::PageDown)) if !ctrl && !alt => {
+                let factor = if matches!(key, NamedKey::PageUp) { ZOOM_STEP } else { 1.0 / ZOOM_STEP };
+                let (x, y) = self.mouse;
+                if self.top_hit(x, y).is_some_and(|hit| matches!(hit.action, Action::Events(EvAct::Graph | EvAct::Ruler))) {
+                    zoom_about(&mut self.state, factor, x);
+                } else {
+                    zoom(&mut self.state, factor);
+                }
+                self.damage_win(Win::Events);
+                return true;
+            }
             _ if shift && !ctrl && !alt && self.shift_digit(key, 5) => EvCmd::ZoomSelection,
             Key::Named(NamedKey::Delete) if !ctrl && !alt => EvCmd::Delete,
             Key::Named(NamedKey::Delete) if ctrl && !alt => EvCmd::DeleteSpace,
@@ -1491,6 +1500,68 @@ mod tests {
         assert_ne!(surface.pixmap.pixels()[y * 820 + x], centered, "the marker moves with the current pattern position");
         assert_eq!(app.state.session.history.at(), history);
         assert_eq!(points(&app.state), original);
+    }
+
+    #[test]
+    fn event_keyboard_zoom_keeps_the_tick_at_the_cursor() {
+        use crate::keys::{Key, NamedKey};
+        use crate::views::events::{graph, tick_at};
+        use os_model::target::{MAIN_VOLUME, TEMPO};
+
+        let mut app = App::new(None);
+        app.state.session.project = crate::locked::Locked::new(test_project());
+        app.edit_events(MAIN_VOLUME, "Main volume", 0.8, None);
+        set_value(&mut app.state, 80, 10000);
+        app.state.events.scroll = 25.0;
+        app.edit_events_window(TEMPO, "Tempo", 0.5, None);
+        set_value(&mut app.state, 236, 600_000);
+        app.state.events.scroll = 140.0;
+        app.state.events.px_per_beat = 96.0;
+        app.state.events.sel = Some((214, 240));
+        app.set_detached(Win::Events, true);
+        let mut canvas = Canvas::new(820, 360, 1.0).unwrap();
+        app.paint_detached(Win::Events, &mut canvas);
+        let (x, y) = app.on_surface(Win::Events, |app| {
+            let g = graph(&app.state);
+            (g.x + 96.0, g.cy())
+        });
+        app.on_surface(Win::Events, |app| app.mouse_move(x, y));
+        let read_tick = |app: &mut App| app.on_surface(Win::Events, |app| tick_at(&app.state, x));
+        assert_eq!(read_tick(&mut app), 236.0);
+        let history = app.state.session.history.at();
+        let up = Key::Named(NamedKey::PageUp);
+        let down = Key::Named(NamedKey::PageDown);
+
+        app.key_on(Some(Win::Events), &up, false, false);
+        assert_eq!(app.state.events.px_per_beat, 144.0);
+        assert!((read_tick(&mut app) - 236.0).abs() < 1e-6, "the event stays under the cursor");
+        assert_eq!(app.state.events.scroll, 172.0);
+        app.on_surface(Win::Events, |app| app.mouse_move(x, graph(&app.state).y - 8.0));
+        app.key_on(Some(Win::Events), &down, false, false);
+        assert_eq!((app.state.events.px_per_beat, app.state.events.scroll), (96.0, 140.0));
+        for _ in 0..10 {
+            app.key_on(Some(Win::Events), &up, false, false);
+        }
+        assert_eq!(app.state.events.px_per_beat, ZOOM.1);
+        assert!((read_tick(&mut app) - 236.0).abs() < 1e-6);
+        for _ in 0..20 {
+            app.key_on(Some(Win::Events), &down, false, false);
+        }
+        assert_eq!((app.state.events.px_per_beat, app.state.events.scroll), (ZOOM.0, 0.0));
+        assert_eq!(app.state.events_back.as_ref().unwrap().scroll, 25.0);
+        assert_eq!(app.state.events.sel, Some((214, 240)));
+        assert_eq!(app.state.session.history.at(), history);
+        assert_eq!(points(&app.state), [(236, 600_000)]);
+        assert_eq!(points_of(&app.state, MAIN_VOLUME), [(80, 10000)]);
+
+        let mut engine = os_engine::Engine::new(&app.state.session.project, &mut os_engine::SampleLibrary::default(), 48_000, os_engine::PlayMode::Pattern(1));
+        for _ in 0..236 {
+            engine.next_tick().unwrap();
+        }
+        assert_eq!(engine.tempo(), 130.0);
+        assert_eq!(engine.next_tick().unwrap().1, 236.0);
+        assert_eq!(engine.tempo(), 600.0);
+        assert_eq!(engine.next_tick().unwrap().4, 50);
     }
 
     #[test]
