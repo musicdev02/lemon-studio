@@ -323,7 +323,11 @@ pub fn in_pattern(notes: Vec<Note>, template: &Template, set: &Settings, project
         Template::Score(score) => return quantize(notes, score, set, ppq),
         Template::Snap(i) => snap(*i).1,
     };
-    let regions = project.pattern_bars(pattern);
+    let regions = if matches!(grid, Grid::Step(_)) {
+        vec![(0, ppq * 4, ppq)]
+    } else {
+        crate::piano::bar_regions(project, pattern)
+    };
     apply_grid(notes, set, ppq, |x, _| Some(grid_nearest(x, grid, ppq, &regions)))
 }
 
@@ -335,10 +339,10 @@ struct Hit {
 }
 
 /// Nearest grid line, with ties toward the earlier line. A meter marker ends one region and anchors the next.
-fn grid_nearest(x: i64, grid: Grid, ppq: u32, regions: &[(u32, u32, (u16, u16))]) -> Hit {
+fn grid_nearest(x: i64, grid: Grid, ppq: u32, regions: &[(u32, u32, u32)]) -> Hit {
     let i = regions.partition_point(|&(start, _, _)| i64::from(start) <= x).saturating_sub(1);
-    let (start, bar, (beats, _)) = regions[i];
-    let (pulse, parts) = grid_spacing(grid, ppq, bar, beats);
+    let (start, bar, beat) = regions[i];
+    let (pulse, parts) = grid_spacing(grid, ppq, bar, beat);
     let start = i64::from(start);
     let index = (x - start) * parts / pulse;
     let end = regions.get(i + 1).map_or(i64::MAX, |r| i64::from(r.0));
@@ -346,8 +350,8 @@ fn grid_nearest(x: i64, grid: Grid, ppq: u32, regions: &[(u32, u32, (u16, u16))]
     let (lo, hi) = (at(index), at(index + 1));
     let (nearest, next) = if x - lo <= hi - x { (lo, hi) } else { (hi, at(index + 2)) };
     let length = if nearest == end {
-        let (_, bar, (beats, _)) = regions[i + 1];
-        let (pulse, parts) = grid_spacing(grid, ppq, bar, beats);
+        let (_, bar, beat) = regions[i + 1];
+        let (pulse, parts) = grid_spacing(grid, ppq, bar, beat);
         let full = rounded_grid_offset(1, pulse, parts);
         regions.get(i + 2).map_or(full, |r| full.min(i64::from(r.0) - end))
     } else {
@@ -356,10 +360,10 @@ fn grid_nearest(x: i64, grid: Grid, ppq: u32, regions: &[(u32, u32, (u16, u16))]
     Hit { at: nearest, length, levels: None }
 }
 
-fn grid_spacing(grid: Grid, ppq: u32, bar: u32, beats: u16) -> (i64, i64) {
+fn grid_spacing(grid: Grid, ppq: u32, bar: u32, beat: u32) -> (i64, i64) {
     let (pulse, parts) = match grid {
         Grid::Bar => (bar, 1),
-        Grid::Beat(parts) => ((bar / u32::from(beats.max(1))).max(1), parts),
+        Grid::Beat(parts) => (beat, parts),
         // The editor's step is a sixteenth, even when a beat is an eighth.
         Grid::Step(parts) => (ppq, 4 * parts),
     };
@@ -565,7 +569,7 @@ mod tests {
     #[test]
     fn snap_fractional_ticks_and_meter_boundary_lengths() {
         // A third of 97 ticks rounds to alternating lengths. A marker can end a grid cell partway through it.
-        let regions = [(0, 388, (4, 4)), (69, 485, (5, 4))];
+        let regions = [(0, 388, 97), (69, 485, 97)];
         let hit = |x| {
             let hit = grid_nearest(x, Grid::Beat(3), 97, &regions);
             (hit.at, hit.length)
@@ -577,10 +581,10 @@ mod tests {
         assert_eq!(hit(69), (69, 32));
 
         // Several subdivisions of a short beat can land on one tick. Every tick is then a valid start.
-        let hit = grid_nearest(100, Grid::Step(4), 4, &[(0, 12, (6, 8))]);
+        let hit = grid_nearest(100, Grid::Step(4), 4, &[(0, 12, 2)]);
         assert_eq!((hit.at, hit.length), (100, 1));
 
-        let compound = [(0, 288, (6, 8)), (335, 480, (5, 4))];
+        let compound = [(0, 288, 48), (335, 480, 96)];
         let hit = |x, grid| {
             let hit = grid_nearest(x, grid, 96, &compound);
             (hit.at, hit.length)

@@ -7330,8 +7330,14 @@ impl App {
     pub fn drag_notes(&mut self, x0: f32, y0: f32, orig: &[(usize, Note)], resize: bool) {
         let Some(g) = self.piano_geom() else { return };
         let (x, y) = self.mouse;
-        let unit = crate::piano_snap::unit(&self.state).unwrap_or(1);
-        let from = orig.first().map_or(0, |&(_, o)| if resize { o.position + o.length.max(unit) } else { o.position });
+        let grid = crate::piano_snap::Grid::new(&self.state, &g.bars);
+        let min_len = |tick| grid.map_or(1, |grid| {
+            let (lo, hi) = grid.cell(tick);
+            (hi - lo).max(1)
+        });
+        let from = orig.first().map_or(0, |&(_, note)| {
+            if resize { note.position.saturating_add(note.length.max(min_len(note.position))) } else { note.position }
+        });
         let skip: Vec<usize> = orig.iter().map(|&(i, _)| i).collect();
         let mut dt = crate::piano_snap::delta(&self.state, &g, from, (x - x0) / g.ppt, self.alt, &skip);
         let mut held = None;
@@ -7347,8 +7353,9 @@ impl App {
             for &(i, o) in orig {
                 if let Some(n) = p.notes.get_mut(i) {
                     // The shortest note a resize leaves is one unit (spec: ui/piano-snap.md §8).
-                    let len = i64::from(o.length.max(unit)) + dt;
-                    n.length = len.max(i64::from(unit)) as u32;
+                    let minimum = i64::from(min_len(o.position));
+                    let len = i64::from(o.length).max(minimum) + dt;
+                    n.length = len.clamp(minimum, i64::from(u32::MAX)) as u32;
                 }
             }
             let first = orig.first().and_then(|&(i, _)| p.notes.get(i)).map(|n| n.length);
@@ -7642,8 +7649,8 @@ impl App {
         let lane = self.state.piano.lane;
         let (Some(ch), Some(param)) = (piano::channel(&self.state), lane.param()) else { return };
         let (a, b) = (last_x.min(x), last_x.max(x));
-        let from = crate::piano_snap::cell(&self.state, g.tick_at(a));
-        let to = crate::piano_snap::cell(&self.state, g.tick_at(b));
+        let from = crate::piano_snap::cell(&self.state, &g, g.tick_at(a));
+        let to = crate::piano_snap::cell(&self.state, &g, g.tick_at(b));
         if piano::erase_controls(&mut self.state.session, ch, param, from, to) > 0 {
             self.damage_rect(panel);
         }
@@ -7657,15 +7664,13 @@ impl App {
         if lane.is_channel() {
             let (Some(ch), Some(param)) = (piano::channel(&self.state), lane.param()) else { return };
             let center = self.state.piano.pitch_center;
-            let t0 = crate::piano_snap::cell(&self.state, g.tick_at(last_x));
-            let t1 = crate::piano_snap::cell(&self.state, g.tick_at(x));
+            let t0 = crate::piano_snap::cell(&self.state, &g, g.tick_at(last_x));
+            let t1 = crate::piano_snap::cell(&self.state, &g, g.tick_at(x));
             // A point is set when the cursor enters a snap unit (its value is the path height at the
             // unit's start, as in FL's captured ramps) and on the press; staying inside a unit keeps it.
             // Without a unit, one point at the pointer (spec: ui/piano-snap.md §8).
-            let (lo, hi, step) = match crate::piano_snap::unit(&self.state) {
-                Some(u) => (t0.min(t1), t0.max(t1), u),
-                None => (t1, t1, 1),
-            };
+            let grid = crate::piano_snap::Grid::new(&self.state, &g.bars);
+            let (lo, hi) = if grid.is_some() { (t0.min(t1), t0.max(t1)) } else { (t1, t1) };
             let press = last_x == x && last_y == y;
             let mut t = lo;
             loop {
@@ -7678,7 +7683,7 @@ impl App {
                 if t >= hi {
                     break;
                 }
-                t += step;
+                t = grid.map_or(hi, |grid| grid.cell(t).1);
             }
             self.damage_rect(panel);
             return;
@@ -8636,12 +8641,13 @@ impl App {
     fn piano_arrow(&mut self, k: crate::keys::NamedKey, ctrl: bool, alt: bool) {
         use crate::keys::NamedKey::*;
         let Some(g) = self.piano_geom() else { return };
-        let step = i64::from(crate::piano_snap::unit(&self.state).unwrap_or(1));
         let left = k == ArrowLeft;
+        let idx = piano::targets(&self.state);
+        let at = idx.first().and_then(|&i| piano::notes(&self.state.session).get(i)).map_or(0, |note| note.position);
+        let step = crate::piano_snap::Grid::new(&self.state, &g.bars).map_or(if left { -1 } else { 1 }, |grid| grid.advance(at, left));
         let (dt, dk) = match (k, ctrl, self.shift, alt) {
             (ArrowLeft | ArrowRight, true, true, false) => {
-                let idx = piano::targets(&self.state);
-                if piano::rotate(&mut self.state, &idx, if left { -step } else { step }) {
+                if piano::rotate(&mut self.state, &idx, step) {
                     self.state.session.dirty = true;
                 }
                 return;
@@ -8650,8 +8656,7 @@ impl App {
             (_, _, _, true) | (ArrowUp | ArrowDown, true, true, _) | (ArrowLeft | ArrowRight, true, false, _) => return,
             (ArrowUp, true, false, _) => (0, 12),
             (ArrowDown, true, false, _) => (0, -12),
-            (ArrowLeft, false, true, _) => (-step, 0),
-            (ArrowRight, false, true, _) => (step, 0),
+            (ArrowLeft | ArrowRight, false, true, _) => (step, 0),
             (ArrowUp, false, true, _) => (0, 1),
             (ArrowDown, false, true, _) => (0, -1),
             (ArrowLeft | ArrowRight, false, false, _) => {
@@ -8662,7 +8667,6 @@ impl App {
             }
             _ => return,
         };
-        let idx = piano::targets(&self.state);
         if piano::shift(&mut self.state, &idx, dt, dk) {
             self.state.session.dirty = true;
         }
@@ -20387,6 +20391,87 @@ mod tests {
         app.state.piano.reset();
         app.state.session.pat_pos = 0;
         assert_eq!(app.state.piano.snap, EditorSnap::Grid(Snap::None));
+    }
+
+    #[test]
+    fn piano_snap_and_quick_quantize_use_the_ruler_meter() {
+        use crate::keys::Key;
+        use crate::piano_tools::NCmd;
+        use crate::playlist::{Cmd, Snap};
+        use crate::snap::EditorSnap;
+        use os_model::TimeMarker;
+
+        let (mut app, mut canvas) = piano_with_note(100);
+        let (pattern, ch) = (app.state.pattern(), piano::channel(&app.state).unwrap());
+        let signature = |position, numerator| TimeMarker {
+            kind: TimeMarker::SIGNATURE, numerator, denominator: 8, ..TimeMarker::new(position, "Meter")
+        };
+        let data = piano::pattern_mut(&mut app.state.session);
+        data.notes.clear();
+        data.markers = vec![signature(0, 7), signature(355, 5)];
+        let pick = |app: &mut App, snap| { crate::playlist::run(app, Cmd::Piano(NCmd::Snap(snap))); };
+        let draw = |app: &mut App, canvas: &mut Canvas, at| {
+            frame(app, canvas, None);
+            let g = app.piano_geom().unwrap();
+            click(app, canvas, Rect::new(g.x_of(at), g.y_of(60) + g.row / 2.0, 0.0, 0.0));
+        };
+        let notes = |app: &App| piano::notes(&app.state.session).iter().map(|note| (*note, note.id.0)).collect::<Vec<_>>();
+        let base = app.state.session.history.done;
+        pick(&mut app, EditorSnap::Grid(Snap::Bar));
+        draw(&mut app, &mut canvas, 345.0);
+        assert_eq!(notes(&app)[0].0.position, 336);
+        assert_eq!(app.state.session.history.done, base + 1);
+        let g = app.piano_geom().unwrap();
+        let (x, y) = (g.x_of(342.0), g.y_of(60) + g.row / 2.0);
+        app.mouse_move(x, y);
+        app.mouse_down();
+        app.mouse_move(x + 20.0 * g.ppt, y);
+        app.mouse_up();
+        assert_eq!(notes(&app)[0].0.position, 355);
+        assert_eq!(app.state.session.history.done, base + 2);
+        app.undo_key(false);
+        assert_eq!(notes(&app)[0].0.position, 336);
+        app.undo_key(false);
+        assert!(notes(&app).is_empty());
+
+        draw(&mut app, &mut canvas, 590.0);
+        assert_eq!(notes(&app)[0].0.position, 595, "the next bar is 240 ticks after the 5/8 marker");
+        app.undo_key(false);
+
+        pick(&mut app, EditorSnap::Grid(Snap::Beat));
+        draw(&mut app, &mut canvas, 401.0);
+        assert_eq!(notes(&app)[0].0.position, 403);
+        app.undo_key(false);
+        pick(&mut app, EditorSnap::Grid(Snap::Step));
+        draw(&mut app, &mut canvas, 401.0);
+        assert_eq!(notes(&app)[0].0.position, 408, "steps stay globally sixteenth-note aligned");
+        app.undo_key(false);
+
+        let mut original = Note { key: 60, length: 62, velocity: 87, release: 39, fine_pitch: 124, ..Note::step(ch, 349) };
+        original.set_colour(6);
+        original.set_porta(true);
+        piano::pattern_mut(&mut app.state.session).notes = vec![original, Note::step(ch, 480)];
+        app.mark_saved();
+        app.state.piano.select(pattern, ch, vec![0]);
+        pick(&mut app, EditorSnap::Grid(Snap::Beat));
+        frame(&mut app, &mut canvas, None);
+        let base = notes(&app);
+        let history = app.state.session.history.done;
+        for starts_only in [true, false] {
+            app.shift = starts_only;
+            app.key(&Key::Character("q".into()), !starts_only, false);
+            app.shift = false;
+            let mut want = base.clone();
+            want[0].0.position = 355;
+            if !starts_only {
+                want[0].0.length = 48;
+            }
+            assert_eq!(notes(&app), want);
+            assert_eq!(app.state.session.history.done, history + 1);
+            app.undo_key(false);
+            assert_eq!(notes(&app), base);
+            app.state.piano.select(pattern, ch, vec![0]);
+        }
     }
 
     /// The main toolbar's snap panel (spec: ui/global-snap.md): the combo's menu, right-click and wheel, the magnet

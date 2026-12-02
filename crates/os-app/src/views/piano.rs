@@ -582,31 +582,40 @@ fn keyboard(ui: &mut Ui, l: &Layout, g: &Geom, lit: &[i32]) {
     ui.c.fill_rect(Rect::new(k.right() + 1.0, l.grid.y, 1.0, k.h), ui.t.s(0x000000));
 }
 
-/// Vertical step / beat / bar lines over `area`, in `line(fill)` colors per horizontal band.
+fn visible_lines(g: &Geom, area: Rect, origin: u32, end: u32, stride: u32) -> impl Iterator<Item = u32> {
+    let start = (g.scroll_x as u32).max(origin);
+    let first = origin.saturating_add((start - origin).div_ceil(stride).saturating_mul(stride));
+    let limit = end.min((g.scroll_x + area.w / g.ppt).ceil() as u32);
+    (first..limit).step_by(stride as usize)
+}
+
+/// Draw the fixed step lines and the bar and beat lines of each time-signature region.
 fn columns(ui: &mut Ui, g: &Geom, area: Rect, bands: &[(f32, f32, Color)], bar: Color) {
     let stroke = super::settings::grid_stroke(ui.c.scale);
-    let step = g.step as f32 * g.ppt;
-    let show_steps = step >= 5.0;
-    let beat_px = g.beat as f32 * g.ppt;
-    let first = (g.scroll_x / g.step as f32).floor() as i64;
-    let last = ((g.scroll_x + area.w / g.ppt) / g.step as f32).ceil() as i64;
-    for i in first.max(0)..=last {
-        let tick = (i * i64::from(g.step)) as u32;
-        let x = g.x_of(tick as f32).floor();
-        if x < area.x || x >= area.right() {
-            continue;
-        }
-        // The pattern's own bars and beats (spec: ui/pattern-time-signature.md §2: 3/8, a bar every 6 steps).
-        let (on_bar, on_beat) = g.line_at(tick);
-        if on_bar {
-            ui.c.fill_rect(Rect::new(x, area.y, stroke, area.h), bar);
-        } else if on_beat && beat_px >= 4.0 {
-            for &(y, h, c) in bands {
-                ui.c.fill_rect(Rect::new(x, y, stroke, h), sub(ui.t, c, 0x12));
+    let mut band_lines = |unit, origin, end, shade| {
+        for tick in visible_lines(g, area, origin, end, unit) {
+            let x = g.x_of(tick as f32).floor();
+            if x >= area.x && x < area.right() {
+                for &(y, h, c) in bands {
+                    ui.c.fill_rect(Rect::new(x, y, stroke, h), sub(ui.t, c, shade));
+                }
             }
-        } else if show_steps {
-            for &(y, h, c) in bands {
-                ui.c.fill_rect(Rect::new(x, y, stroke, h), sub(ui.t, c, 0x0a));
+        }
+    };
+    if g.step as f32 * g.ppt >= 5.0 {
+        band_lines(g.step, 0, u32::MAX, 0x0a);
+    }
+    for (i, &(start, _, beat)) in g.bars.iter().enumerate() {
+        if beat as f32 * g.ppt >= 4.0 {
+            band_lines(beat, start, g.bars.get(i + 1).map_or(u32::MAX, |r| r.0), 0x12);
+        }
+    }
+    for (i, &(start, length, _)) in g.bars.iter().enumerate() {
+        let end = g.bars.get(i + 1).map_or(u32::MAX, |r| r.0);
+        for tick in visible_lines(g, area, start, end, length) {
+            let x = g.x_of(tick as f32).floor();
+            if x >= area.x && x < area.right() {
+                ui.c.fill_rect(Rect::new(x, area.y, stroke, area.h), bar);
             }
         }
     }

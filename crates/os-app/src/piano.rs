@@ -260,12 +260,17 @@ pub struct Geom {
     pub bars: Vec<(u32, u32, u32)>,
 }
 
+pub fn bar_regions(project: &os_model::Project, pattern: u16) -> Vec<(u32, u32, u32)> {
+    project.pattern_bars(pattern).into_iter()
+        .map(|(start, bar, (num, _))| (start, bar, (bar / u32::from(num.max(1))).max(1)))
+        .collect()
+}
+
 impl Geom {
     pub fn new(s: &State, grid: Rect) -> Geom {
         let ppq = u32::from(s.session.project.ppq.max(4));
         // A beat is the signature's note value: a quarter in 4/4, an eighth in 3/8.
-        let bars: Vec<(u32, u32, u32)> =
-            s.session.project.pattern_bars(s.pattern()).into_iter().map(|(start, bar, (num, _))| (start, bar, (bar / u32::from(num.max(1))).max(1))).collect();
+        let bars = bar_regions(&s.session.project, s.pattern());
         Geom {
             grid,
             ppt: s.piano.px_per_beat / ppq as f32,
@@ -280,6 +285,7 @@ impl Geom {
     }
 
     /// Whether `tick` is on a bar line and on a beat line of the pattern's grid.
+    #[cfg(test)]
     pub fn line_at(&self, tick: u32) -> (bool, bool) {
         let &(start, bar, beat) = self.bars.iter().rev().find(|r| r.0 <= tick).unwrap_or(&self.bars[0]);
         let d = tick.saturating_sub(start);

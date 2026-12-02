@@ -402,26 +402,33 @@ pub fn run(app: &mut App, cmd: NCmd) -> Option<String> {
     let s = &mut app.state;
     // Quick quantize, Discard lengths and Quick chop use the piano roll's snap (spec: ui/piano-snap.md §6,
     // ui/global-snap.md §3).
-    let unit = crate::piano_snap::unit(s);
     let done = |changed: bool, what: &str| if changed { format!("Piano roll: {what}") } else { format!("Piano roll: {what}: nothing to change") };
     let msg = match cmd {
         NCmd::Quantize { strength, starts_only } => {
             let k = f32::from(strength.min(100)) / 100.0;
             // Without a unit ((none), Events, Markers) nothing changes.
-            let ch = unit.is_some_and(|u| apply(s, |_, ns| ns.into_iter().map(|n| quantize(n, u, k, starts_only)).collect()));
-            done(ch, if starts_only { "quantized start times" } else { "quantized" })
+            let bars = piano::bar_regions(&s.session.project, s.pattern());
+            let changed = crate::piano_snap::Grid::new(s, &bars)
+                .is_some_and(|grid| apply(s, |_, ns| ns.into_iter().map(|n| grid.quantize(n, k, starts_only)).collect()));
+            done(changed, if starts_only { "quantized start times" } else { "quantized" })
         }
         NCmd::Legato => {
             let end = piano::pattern_end(&s.session);
             done(apply(s, |_, ns| legato(ns, end)), "legato")
         }
-        NCmd::QuickChop => done(apply(s, |_, ns| chop_from_start(ns, unit.unwrap_or(1))), "chopped"),
+        NCmd::QuickChop => {
+            let unit = crate::piano_snap::unit(s).unwrap_or(1);
+            done(apply(s, |_, ns| chop_from_start(ns, unit)), "chopped")
+        },
         NCmd::Mute(on) => {
             let f = |ns: Vec<Note>| ns.into_iter().map(|mut n| { n.set_muted(on); n }).collect();
             done(apply(s, |_, ns| f(ns)), if on { "muted" } else { "unmuted" })
         }
         NCmd::Glue => done(apply(s, |_, ns| glue(ns)), "glued"),
-        NCmd::DiscardLengths => done(apply(s, |_, ns| ns.into_iter().map(|n| Note { length: unit.unwrap_or(0), ..n }).collect()), "discarded lengths"),
+        NCmd::DiscardLengths => {
+            let length = crate::piano_snap::unit(s).unwrap_or(0);
+            done(apply(s, |_, ns| ns.into_iter().map(|n| Note { length, ..n }).collect()), "discarded lengths")
+        },
         NCmd::Duplicate => {
             duplicate(s);
             return None;
@@ -728,20 +735,6 @@ fn len_of(n: &Note, step: u32) -> u32 {
     if n.length == 0 { step } else { n.length }
 }
 
-/// Move the start `k` (0..=1) of the way to the nearest `step` line; unless `starts_only`, round the length to
-/// whole steps the same way (at least one step).
-pub fn quantize(mut n: Note, step: u32, k: f32, starts_only: bool) -> Note {
-    let st = step as f32;
-    let pos = n.position as f32;
-    n.position = (pos + ((pos / st).round() * st - pos) * k).round().max(0.0) as u32;
-    if !starts_only && n.length > 0 {
-        let len = n.length as f32;
-        let q = ((len / st).round() * st).max(st);
-        n.length = (len + (q - len) * k).round().max(1.0) as u32;
-    }
-    n
-}
-
 /// Each note lasts until the next later start among `notes`, the last ones until `end` (the pattern's end); slide notes
 /// keep their length and are no next start (spec: ui/piano-keys.md §4 rule 5).
 pub fn legato(notes: Vec<Note>, end: u32) -> Vec<Note> {
@@ -815,11 +808,14 @@ mod tests {
 
     #[test]
     fn quantize_moves_to_the_grid() {
-        let n = quantize(note(30, 40, 60), 24, 1.0, false);
+        let mut app = App::new(None);
+        app.state.piano.snap = crate::snap::EditorSnap::Grid(crate::playlist::Snap::Step);
+        let grid = crate::piano_snap::Grid::new(&app.state, &[(0, 384, 96)]).unwrap();
+        let n = grid.quantize(note(30, 40, 60), 1.0, false);
         assert_eq!((n.position, n.length), (24, 48));
-        let n = quantize(note(30, 40, 60), 24, 1.0, true);
+        let n = grid.quantize(note(30, 40, 60), 1.0, true);
         assert_eq!((n.position, n.length), (24, 40), "start times only");
-        let n = quantize(note(40, 10, 60), 24, 0.5, false);
+        let n = grid.quantize(note(40, 10, 60), 0.5, false);
         assert_eq!((n.position, n.length), (44, 17), "half way: 40 -> 48, 10 -> 24");
     }
 

@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -42,9 +43,102 @@ fn ppq(s: &State) -> u32 {
     u32::from(s.session.project.ppq.max(4))
 }
 
-/// The current setting's unit at the piano roll's zoom.
+/// A snap choice on the ruler's time-signature regions. Fixed subdivisions of a step retain their own zero anchor.
+#[derive(Clone, Copy)]
+pub struct Grid<'a> {
+    snap: Snap,
+    ppq: u32,
+    px_per_beat: f32,
+    bars: &'a [(u32, u32, u32)],
+}
+
+impl<'a> Grid<'a> {
+    pub fn new(s: &State, bars: &'a [(u32, u32, u32)]) -> Option<Self> {
+        let snap = s.piano.snap.grid(s.global_snap.now)?;
+        (snap != Snap::None).then_some(Self { snap, ppq: ppq(s), px_per_beat: s.piano.px_per_beat, bars })
+    }
+
+    /// The cell size and the origin and end of the region that owns it.
+    fn region(self, tick: u32) -> (u32, u32, u32) {
+        let i = self.bars.partition_point(|&(start, _, _)| start <= tick).saturating_sub(1);
+        let (start, bar, beat) = self.bars[i];
+        let end = self.bars.get(i + 1).map_or(u32::MAX, |next| next.0);
+        let fixed = |unit: u32| (0, u32::MAX, unit.max(1));
+        let meter = |unit: u32| (start, end, unit.max(1));
+        match self.snap {
+            Snap::Line | Snap::Cell => {
+                let step = self.ppq / 4;
+                let pixels = |unit| unit as f32 * self.px_per_beat / self.ppq as f32;
+                if self.px_per_beat >= NO_LINE_PPB {
+                    fixed(1)
+                } else if pixels(step) >= LINE_MIN_PX {
+                    fixed(step)
+                } else if pixels(beat / 2) >= LINE_MIN_PX {
+                    meter(beat / 2)
+                } else if pixels(beat) >= LINE_MIN_PX {
+                    meter(beat)
+                } else {
+                    meter(bar)
+                }
+            }
+            Snap::Bar => meter(bar),
+            Snap::Beat => meter(beat),
+            Snap::HalfBeat => meter(beat / 2),
+            Snap::ThirdBeat => meter(beat / 3),
+            Snap::QuarterBeat => meter(beat / 4),
+            Snap::SixthBeat => meter(beat / 6),
+            _ => fixed(self.snap.ticks(self.ppq, 0.0)),
+        }
+    }
+
+    pub fn unit(self, tick: u32) -> u32 {
+        self.region(tick).2
+    }
+
+    /// The grid lines at or before, and strictly after, this tick when another line fits.
+    pub fn cell(self, tick: u32) -> (u32, u32) {
+        let (origin, end, unit) = self.region(tick);
+        let lo = origin + (tick - origin) / unit * unit;
+        (lo, lo.saturating_add(unit).min(end))
+    }
+
+    /// A one-cell move, keeping the original offset inside its cell.
+    pub fn advance(self, tick: u32, left: bool) -> i64 {
+        let (at, next) = self.cell(tick);
+        if left {
+            if at == 0 { -i64::from(self.unit(tick)) } else { i64::from(self.cell(at - 1).0) - i64::from(at) }
+        } else {
+            i64::from(next - at)
+        }
+    }
+
+    fn nearest(self, tick: f64, tie_later: bool) -> u32 {
+        let tick = tick.clamp(0.0, f64::from(u32::MAX));
+        let (lo, hi) = self.cell(tick as u32);
+        let (before, after) = (tick - f64::from(lo), f64::from(hi) - tick);
+        if before < after || (before == after && !tie_later) { lo } else { hi }
+    }
+
+    pub fn quantize(self, mut note: os_model::Note, strength: f32, starts_only: bool) -> os_model::Note {
+        let start = self.nearest(f64::from(note.position), true);
+        let move_toward = |from: u32, to: u32| {
+            let from = f64::from(from);
+            (from + (f64::from(to) - from) * f64::from(strength)).round() as u32
+        };
+        note.position = move_toward(note.position, start);
+        if !starts_only && note.length != 0 {
+            let end = u64::from(start) + u64::from(note.length);
+            let after = self.nearest(end as f64, true).max(self.cell(start).1);
+            note.length = move_toward(note.length, (after - start).max(1)).max(1);
+        }
+        note
+    }
+}
+
+/// The current setting's nominal unit at the play-start marker.
 pub fn unit(s: &State) -> Option<u32> {
-    unit_of(s.piano.snap, s.global_snap.now, ppq(s), s.piano.px_per_beat)
+    let bars = piano::bar_regions(&s.session.project, s.pattern());
+    Grid::new(s, &bars).map(|grid| grid.unit(s.session.pat_pos))
 }
 
 /// What Events and Markers catch (§3): the starts and ends of the pattern's notes (the other channels' too while
@@ -85,9 +179,9 @@ pub fn place(s: &State, g: &Geom, tick: f32, alt: bool) -> u32 {
     if let Some(c) = catch(&targets(s, &[]), t, g.ppt) {
         return c;
     }
-    match unit(s) {
-        Some(u) if s.piano.snap.grid(s.global_snap.now) == Some(Snap::Cell) => t as u32 / u * u,
-        Some(u) => (t / u as f32).round() as u32 * u,
+    match Grid::new(s, &g.bars) {
+        Some(grid) if grid.snap == Snap::Cell => grid.cell(t as u32).0,
+        Some(grid) => grid.nearest(f64::from(t), true),
         None => t as u32,
     }
 }
@@ -101,17 +195,22 @@ pub fn delta(s: &State, g: &Geom, from: u32, dt: f32, alt: bool, skip: &[usize])
     if let Some(c) = catch(&targets(s, skip), from as f32 + dt, g.ppt) {
         return i64::from(c) - i64::from(from);
     }
-    match unit(s) {
-        Some(u) => (dt / u as f32).round() as i64 * i64::from(u),
-        None => dt.round() as i64,
+    let Some(grid) = Grid::new(s, &g.bars) else { return dt.round() as i64 };
+    let (origin, end, unit) = grid.region(from);
+    let at = grid.cell(from).0;
+    let target = f64::from(at) + f64::from(dt);
+    // Keep the anchor's offset. Only crossing a meter region changes the size of the grid cell.
+    if origin == 0 && end == u32::MAX || target < 0.0 {
+        return (dt / unit as f32).round() as i64 * i64::from(unit);
     }
+    i64::from(grid.nearest(target, dt >= 0.0)) - i64::from(at)
 }
 
 /// The start of the unit `tick` is in (the tick itself without a unit): the event panel's channel lanes set a
 /// point in every unit the pointer crosses (§8).
-pub fn cell(s: &State, tick: f32) -> u32 {
-    let t = tick.max(0.0) as u32;
-    unit(s).map_or(t, |u| t - t % u)
+pub fn cell(s: &State, g: &Geom, tick: f32) -> u32 {
+    let tick = tick.max(0.0) as u32;
+    Grid::new(s, &g.bars).map_or(tick, |grid| grid.cell(tick).0)
 }
 
 /// The Snap menu (§2). The caller opens it 11 px left of and below the button's centre (§1).
@@ -140,7 +239,9 @@ pub fn set(s: &mut State, p: EditorSnap) -> String {
 
 /// Pick a stock note length: the next notes drawn get it, the snap is unchanged (§7).
 pub fn set_length(s: &mut State, sn: Snap) -> String {
-    s.piano.last_len = sn.ticks(ppq(s), 0.0);
+    let bars = piano::bar_regions(&s.session.project, s.pattern());
+    let grid = Grid { snap: sn, ppq: ppq(s), px_per_beat: s.piano.px_per_beat, bars: &bars };
+    s.piano.last_len = grid.unit(s.session.pat_pos);
     format!("New notes: {}", sn.label())
 }
 
