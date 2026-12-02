@@ -64,10 +64,71 @@ pub enum Overlay {
     Marquee(Rect),
     /// Zoom tool: the box to zoom to.
     ZoomBox(Rect),
-    /// Slice tool: the cut time (ticks).
-    Slice(u32),
+    /// Slice tool: the same cut shown during the drag and applied on release.
+    Slice(SliceCut),
     /// Playback tool: the scrub line (ticks).
     Scrub(f32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SliceCut {
+    Full(u32),
+    Line { line: SliceLine, alt: bool },
+}
+
+/// A cut segment in ticks and fractional pitches, where an integer pitch is a row's centre.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SliceLine {
+    pub from: (f32, f32),
+    pub to: (f32, f32),
+}
+
+impl SliceLine {
+    fn point(self, t: f32) -> (f32, f32) {
+        (self.from.0 + t * (self.to.0 - self.from.0), self.from.1 + t * (self.to.1 - self.from.1))
+    }
+
+    /// The parameters where the segment is inside the given tick and pitch ranges.
+    fn intersection(self, ticks: (f32, f32), pitches: (f32, f32)) -> Option<(f32, f32)> {
+        let interval = |a: f32, b: f32, (lo, hi): (f32, f32)| -> Option<(f32, f32)> {
+            if a == b {
+                return (lo <= a && a <= hi).then_some((0.0, 1.0));
+            }
+            let (x, y) = ((lo - a) / (b - a), (hi - a) / (b - a));
+            Some((x.min(y), x.max(y)))
+        };
+        let x = interval(self.from.0, self.to.0, ticks)?;
+        let y = interval(self.from.1, self.to.1, pitches)?;
+        let (lo, hi) = (x.0.max(y.0).max(0.0), x.1.min(y.1).min(1.0));
+        (lo <= hi).then_some((lo, hi))
+    }
+
+    pub(crate) fn visible(self, g: &Geom) -> Option<SliceLine> {
+        let start = g.slice_point(g.grid.x, g.grid.bottom());
+        let end = g.slice_point(g.grid.right(), g.grid.y);
+        let (lo, hi) = self.intersection((start.0, end.0), (start.1, end.1))?;
+        Some(SliceLine { from: self.point(lo), to: self.point(hi) })
+    }
+
+    fn tick_on(self, n: &Note) -> Option<f32> {
+        let pitch = f32::from(n.key);
+        let start = n.position as f32;
+        let end = (u64::from(n.position) + u64::from(n.length)) as f32;
+        let (lo, hi) = self.intersection((start, end), (pitch - 0.5, pitch + 0.5))?;
+        let dy = self.to.1 - self.from.1;
+        if dy == 0.0 && self.from.1 == pitch - 0.5 {
+            return None;
+        }
+        let t = if dy == 0.0 { (lo + hi) * 0.5 } else { ((pitch - self.from.1) / dy).clamp(lo, hi) };
+        let (tick, actual_pitch) = self.point(t);
+        if lo == hi && (actual_pitch - 0.5).ceil() != pitch {
+            return None;
+        }
+        // Near a corner, the row centre can project onto a note's edge. Use the interior overlap instead.
+        let inside = |tick| start < tick && tick < end;
+        let tick = if inside(tick) { tick } else { self.point((lo + hi) * 0.5).0 };
+        inside(tick).then_some(tick)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -363,6 +424,14 @@ impl Geom {
 
     pub fn tick_at(&self, x: f32) -> f32 {
         self.scroll_x + (x - self.grid.x) / self.ppt
+    }
+
+    pub(crate) fn slice_point(&self, x: f32, y: f32) -> (f32, f32) {
+        (self.tick_at(x), (self.y_of(0) + self.row * 0.5 - y) / self.row)
+    }
+
+    pub(crate) fn slice_pixel(&self, (tick, pitch): (f32, f32)) -> (f32, f32) {
+        (self.x_of(tick), self.y_of(0) + self.row * (0.5 - pitch))
     }
 
     /// Top of `key`'s row (`row - 1` px of fill, then the separator).
@@ -792,23 +861,37 @@ pub fn shift(s: &mut State, idx: &[usize], dt: i64, dk: i32) -> bool {
 
 /// Cut this channel's notes that span `tick` in two (Slice tool, §9). Returns how many were cut.
 pub fn slice(s: &mut State, tick: u32) -> usize {
+    let cut = slice_positions(s, |_| Some(tick));
+    split_at(s, &cut)
+}
+
+pub(crate) fn slice_line_positions(s: &State, g: &Geom, line: SliceLine, alt: bool) -> Vec<(usize, u32)> {
+    let place = crate::piano_snap::placement(s, g, alt);
+    slice_positions(s, |n| line.tick_on(n).map(&place))
+}
+
+fn slice_positions(s: &State, tick: impl Fn(&Note) -> Option<u32>) -> Vec<(usize, u32)> {
     let ch = channel(s);
-    let cut: Vec<usize> = notes(&s.session)
-        .iter()
-        .enumerate()
-        .filter(|(_, n)| Some(n.channel) == ch && n.length > 0 && n.position < tick && tick < n.position + n.length)
-        .map(|(i, _)| i)
-        .collect();
+    notes(&s.session).iter().enumerate().filter(|(_, n)| Some(n.channel) == ch && n.length > 0).filter_map(|(i, n)| {
+        let at = tick(n)?;
+        (n.position < at && at - n.position < n.length).then_some((i, at))
+    }).collect()
+}
+
+pub(crate) fn split_at(s: &mut State, cut: &[(usize, u32)]) -> usize {
     if cut.is_empty() {
         return 0;
     }
-    snapshot(&mut s.session);
+    crate::control_ui::settle_ids(s);
+    snapshot_as(&mut s.session, "Slice Piano roll notes");
     let p = pattern_mut(&mut s.session);
-    for &i in &cut {
+    for &(i, tick) in cut {
         let n = p.notes[i];
-        p.notes[i].length = tick - n.position;
-        p.notes.push(Note { position: tick, length: n.position + n.length - tick, ..n });
+        let left = tick - n.position;
+        p.notes[i].length = left;
+        p.notes.push(Note { position: tick, length: n.length - left, id: os_model::Id::NONE, ..n });
     }
+    crate::control_ui::settle_ids(s);
     s.piano.clear_selection();
     finish_edit(s);
     cut.len()

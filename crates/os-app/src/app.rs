@@ -1010,7 +1010,7 @@ pub enum Drag {
     /// Select tool marquee from (x0, y0); `base` = selection kept (Ctrl adds).
     Marquee { x0: f32, y0: f32, base: Vec<usize> },
     /// Slice tool line, Zoom tool box, Playback scrub.
-    Slice,
+    Slice { from: (f32, f32), pattern: u16, channel: u16 },
     ZoomBox { x0: f32, y0: f32 },
     Scrub { tick: f32 },
     /// Ruler: move the play-start marker; right-drag a time selection from `t0`.
@@ -6211,10 +6211,9 @@ impl App {
                     }
                     self.damage_piano();
                 }
-                Drag::Slice => {
+                Drag::Slice { from, pattern, channel } => {
                     if let Some(g) = self.piano_geom() {
-                        let t = crate::piano_snap::place(&self.state, &g, g.tick_at(x), self.alt);
-                        self.state.piano.overlay = Some(Overlay::Slice(t));
+                        self.state.piano.overlay = self.piano_slice_cut(&g, from, pattern, channel).map(Overlay::Slice);
                     }
                     self.damage_piano();
                 }
@@ -7472,11 +7471,15 @@ impl App {
         }
         let had_overlay = self.state.piano.overlay.take().is_some();
         match self.drag.clone() {
-            Some(Drag::Slice) => {
+            Some(Drag::Slice { from, pattern, channel }) => {
                 if let Some(g) = self.piano_geom() {
-                    let t = crate::piano_snap::place(&self.state, &g, g.tick_at(self.mouse.0), self.alt);
-                    if piano::slice(&mut self.state, t) > 0 {
-                        self.state.session.dirty = true;
+                    match self.piano_slice_cut(&g, from, pattern, channel) {
+                        Some(piano::SliceCut::Full(tick)) => { piano::slice(&mut self.state, tick); }
+                        Some(piano::SliceCut::Line { line, alt }) => {
+                            let cut = piano::slice_line_positions(&self.state, &g, line, alt);
+                            piano::split_at(&mut self.state, &cut);
+                        }
+                        None => {}
                     }
                 }
             }
@@ -8919,6 +8922,25 @@ impl App {
         g.note_rect(note).map(|r| (index, r, row))
     }
 
+    fn piano_slice_cut(&self, g: &Geom, from: (f32, f32), pattern: u16, channel: u16) -> Option<piano::SliceCut> {
+        if self.state.pattern() != pattern || piano::channel(&self.state) != Some(channel) {
+            return None;
+        }
+        let to = g.slice_point(self.mouse.0, self.mouse.1);
+        let place = || crate::piano_snap::place(&self.state, g, to.0, self.alt);
+        if self.shift || from == to {
+            return Some(piano::SliceCut::Full(place()));
+        }
+        let mut line = piano::SliceLine { from, to }.visible(g)?;
+        let vertical = from.0 == to.0;
+        if vertical {
+            let tick = place() as f32;
+            line.from.0 = tick;
+            line.to.0 = tick;
+        }
+        Some(piano::SliceCut::Line { line, alt: self.alt || vertical })
+    }
+
     fn start_ghost_drag(&mut self, x: f32, y: f32) {
         crate::piano_dlg::cancel_note_tool(&mut self.state);
         let Some((index, rect, _)) = self.editable_ghost(x, y) else { return };
@@ -9016,8 +9038,10 @@ impl App {
                     return;
                 }
                 Tool::Slice => {
-                    self.drag = Some(Drag::Slice);
-                    self.state.piano.overlay = Some(Overlay::Slice(crate::piano_snap::place(&self.state, &g, g.tick_at(x), self.alt)));
+                    crate::piano_dlg::cancel_note_tool(s);
+                    let (from, pattern) = (g.slice_point(x, y), s.pattern());
+                    self.drag = Some(Drag::Slice { from, pattern, channel: ch });
+                    self.state.piano.overlay = self.piano_slice_cut(&g, from, pattern, ch).map(Overlay::Slice);
                     self.damage_piano();
                     return;
                 }
@@ -18225,6 +18249,135 @@ mod tests {
         assert_eq!(rows(&app), groove, "the imported 96-tick score cycles across the pattern's meter changes");
         app.act(Action::CloseWin(Win::PianoDlg));
         assert_eq!(rows(&app), original);
+    }
+
+    #[test]
+    fn piano_slice_gesture_cuts_only_the_visible_crossings_with_snap_and_alt() {
+        use crate::keys::Key;
+        use crate::playlist::Snap;
+        use crate::snap::EditorSnap;
+        use os_engine::{Engine, PlayMode, SampleLibrary};
+        use os_model::{ChannelKind, Envelope};
+
+        let (mut app, mut canvas) = piano_with_note(100);
+        let pattern = app.state.pattern();
+        let row = app.state.selected_channel;
+        let other = app.state.session.project.channels.iter().enumerate().find(|(i, _)| *i != row).unwrap().1.index;
+        let channel = &mut app.state.session.project.get_mut().channels[row];
+        channel.kind = ChannelKind::Sampler;
+        channel.sample_path = None;
+        channel.plugin = None;
+        channel.plugin_state = None;
+        channel.enabled = true;
+        channel.mixer_track = 0;
+        channel.envelopes[Envelope::VOLUME] = Envelope {
+            enabled: true, delay: 100, attack: 100, hold: 100, decay: 100, sustain: 128, release: 100,
+            ..Envelope::default()
+        };
+        let ch = channel.index;
+        let make = |key, pan| {
+            let mut n = Note { key, pan, length: 144, release: 36, fine_pitch: 127, velocity: 94, ..Note::step(ch, 0) };
+            n.set_colour(6);
+            n
+        };
+        let mut ghost = Note { position: 12, channel: other, ..make(64, 0) };
+        ghost.set_muted(true);
+        piano::pattern_mut(&mut app.state.session).notes = vec![
+            make(70, 128), make(67, 0), make(64, 0), make(61, 0), make(58, 128), ghost,
+            Note { position: 135, length: 24, ..make(64, 0) },
+        ];
+        app.mark_saved();
+        let notes = |app: &App| piano::notes(&app.state.session).iter().map(|n| (*n, n.id.0)).collect::<Vec<_>>();
+        let original = notes(&app);
+        let history = app.state.session.history.done;
+        let render_voice = |app: &App| {
+            let mut lib = SampleLibrary::new(None);
+            let mut engine = Engine::new(&app.state.session.project, &mut lib, 24000, PlayMode::Pattern(pattern));
+            let mut stereo = Vec::new();
+            engine.render_ticks(180, &mut stereo);
+            stereo.chunks_exact(2).map(|f| f[1]).collect::<Vec<_>>()
+        };
+        let unsliced = render_voice(&app);
+        assert!(unsliced.iter().any(|x| x.abs() > 0.01));
+        app.key(&Key::Character("c".into()), false, false);
+        assert_eq!(app.state.piano.tool, Tool::Slice);
+        frame(&mut app, &mut canvas, None);
+        let g = app.piano_geom().unwrap();
+        let y = |key| g.y_of(key) + g.row * 0.5;
+        let point = |tick, key| (g.x_of(tick), y(key));
+
+        let verify = |app: &App, cuts: &[(u16, u32)]| {
+            let now = notes(app);
+            assert_eq!(now.len(), original.len() + cuts.len());
+            assert_eq!(now.iter().map(|v| v.1).collect::<std::collections::HashSet<_>>().len(), now.len());
+            for &(n, id) in &original {
+                let (head, _) = *now.iter().find(|v| v.1 == id).unwrap();
+                if let Some((_, cut)) = cuts.iter().find(|&&(key, cut)| n.channel == ch && key == n.key && n.position < cut && cut < n.position + n.length) {
+                    assert_eq!(head, Note { length: cut - n.position, ..n });
+                    let tail = now.iter().find(|(piece, _)| piece.channel == ch && piece.key == n.key && piece.position == *cut).unwrap();
+                    assert_eq!(tail.0, Note { position: *cut, length: n.position + n.length - cut, ..n });
+                    assert!(tail.1 != 0 && !original.iter().any(|v| v.1 == tail.1));
+                } else {
+                    assert_eq!(head, n);
+                }
+            }
+        };
+        let drag = |app: &mut App, from: (f32, f32), to: (f32, f32)| {
+            app.mouse_move(from.0, from.1);
+            app.mouse_down();
+            app.mouse_move(to.0, to.1);
+        };
+        let exact = [(67, 39), (64, 75), (61, 111)];
+        let snapped = [(67, 48), (64, 72), (61, 120)];
+        for (snap, alt, hits) in [(Snap::None, false, exact), (Snap::Step, false, snapped), (Snap::Step, true, exact)] {
+            app.state.piano.snap = EditorSnap::Grid(snap);
+            app.alt = alt;
+            frame(&mut app, &mut canvas, None);
+            let clean = canvas.pixmap.clone();
+            drag(&mut app, point(39.0, 67), point(111.0, 61));
+            let Some(Overlay::Slice(piano::SliceCut::Line { line, .. })) = app.state.piano.overlay else { panic!("the drag previews a segment") };
+            assert!((line.from.0 - 39.0).abs() < 0.01 && (line.to.0 - 111.0).abs() < 0.01);
+            assert!((line.from.1 - 67.0).abs() < 0.01 && (line.to.1 - 61.0).abs() < 0.01);
+            assert_eq!(notes(&app), original, "the preview leaves the project intact");
+            frame(&mut app, &mut canvas, None);
+            let pixel = |p: &tiny_skia::Pixmap, tick, key| p.pixel(g.x_of(tick).round() as u32, y(key).round() as u32);
+            assert_ne!(pixel(&canvas.pixmap, 75.0, 64), pixel(&clean, 75.0, 64));
+            assert_eq!(pixel(&canvas.pixmap, 111.0, 70), pixel(&clean, 111.0, 70));
+            app.mouse_up();
+            assert!(app.state.piano.overlay.is_none());
+            verify(&app, &hits);
+            assert_eq!(render_voice(&app), unsliced);
+            assert_eq!(app.state.session.history.done, history + 1);
+            app.undo_key(false);
+            assert_eq!(notes(&app), original);
+        }
+
+        crate::history_ui::ctrl_shift_z(&mut app.state);
+        let written = notes(&app);
+        let path = std::env::temp_dir().join(format!("lemon-piano-slice-line-{}.lemon", std::process::id()));
+        app.save_to(path.clone());
+        let mut reopened = App::new(None);
+        crate::project_io::open_headless(&mut reopened.state.session, &path).unwrap();
+        reopened.state.set_pattern(pattern);
+        assert_eq!(notes(&reopened), written);
+        assert_eq!(render_voice(&reopened), unsliced);
+        std::fs::remove_file(path).unwrap();
+        app.undo_key(false);
+        assert_eq!(notes(&app), original);
+
+        app.alt = false;
+        frame(&mut app, &mut canvas, None);
+        let x = g.x_of(40.0);
+        drag(&mut app, (x, y(64) - g.row * 0.25), (x, y(64) + g.row * 0.25));
+        app.mouse_up();
+        verify(&app, &[(64, 48)]);
+        app.undo_key(false);
+        assert_eq!(notes(&app), original);
+        frame(&mut app, &mut canvas, None);
+        drag(&mut app, (x, g.grid.y + 1.0), (x, g.grid.bottom() + 10.0));
+        app.mouse_up();
+        verify(&app, &[(70, 48), (67, 48), (64, 48), (61, 48), (58, 48)]);
+        assert_eq!(app.state.session.history.done, history + 1);
     }
 
     #[test]
