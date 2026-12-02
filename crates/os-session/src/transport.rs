@@ -115,6 +115,8 @@ pub struct Shared {
     pattern: AtomicU16,
     /// The song's loop points, start << 32 | end in ticks (0 = the whole song): the playlist's time selection.
     loop_range: AtomicU64,
+    /// A selection revision in the high word and its audible wraps in the low word.
+    loop_traversal: AtomicU64,
     /// A quantized song jump for the playing song: unit << 32 | target in ticks (0 = none; `jump_on`).
     jump: AtomicU64,
     /// Paused by a Marker pause: its tick + 1 (0 = not); after Resume, the same for the app to take as the playback's
@@ -411,6 +413,7 @@ struct Pace {
     frames: u64,
     at: Instant,
     rate: u32,
+    wrapped: bool,
 }
 
 /// How far back `Transport::tick_at` reaches: a message older than this is placed this far back.
@@ -423,12 +426,12 @@ impl Pace {
         if self.rate == 0 || length <= 0.0 { 1.0 } else { (now.saturating_duration_since(self.at).as_secs_f64() / length).min(1.0) }
     }
 
-    /// The position heard by `now`, moving from the block's start to its end. A pattern that wrapped in the block is
-    /// at the end at once (the wrap lies somewhere inside).
+    /// The position heard by `now`, moving from the block's start to its end. When playback wraps inside the block,
+    /// use its resulting tick instead of interpolating across the wrap.
     fn at(&self, now: Instant) -> (u64, f64) {
         let s = self.share(now);
         let frame = self.from.0 + ((self.to.0.saturating_sub(self.from.0)) as f64 * s) as u64;
-        let tick = if self.to.1 >= self.from.1 { self.from.1 + (self.to.1 - self.from.1) * s } else { self.to.1 };
+        let tick = if !self.wrapped && self.to.1 >= self.from.1 { self.from.1 + (self.to.1 - self.from.1) * s } else { self.to.1 };
         (frame, tick)
     }
 
@@ -525,6 +528,18 @@ impl InputRecordingClock {
 }
 
 impl Shared {
+    fn add_loop_wraps(&self, published: u64, wraps: u32) {
+        let revision = published >> 32;
+        let mut current = published;
+        while current >> 32 == revision {
+            let next = (revision << 32) | u64::from((current as u32).wrapping_add(wraps));
+            match self.loop_traversal.compare_exchange_weak(current, next, Ordering::Release, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(value) => current = value,
+            }
+        }
+    }
+
     /// Back to the start: position, meters and lit keys.
     fn rewind(&self, tick: f64) {
         self.position.store(0, Ordering::Relaxed);
@@ -569,6 +584,14 @@ impl Watch {
         let t = f64::from_bits(self.0.tempo.load(Ordering::Relaxed));
         (self.state() != State::Stopped && t > 0.0).then_some(t)
     }
+}
+
+/// The selected time loop and the wraps heard since it was selected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LoopTraversal {
+    pub range: (u32, u32),
+    pub revision: u32,
+    pub wraps: u32,
 }
 
 enum Cmd {
@@ -895,13 +918,22 @@ impl Transport {
     /// from the next tick it renders, also while playing.
     pub fn set_loop(&self, range: Option<(u32, u32)>) {
         let packed = range.filter(|&(a, b)| b > a).map_or(0, |(a, b)| u64::from(a) << 32 | u64::from(b));
-        self.shared.loop_range.store(packed, Ordering::Relaxed);
+        if self.shared.loop_range.load(Ordering::Relaxed) != packed {
+            self.shared.loop_range.store(packed, Ordering::Relaxed);
+            let revision = (self.shared.loop_traversal.load(Ordering::Relaxed) >> 32) as u32;
+            self.shared.loop_traversal.store(u64::from(revision.wrapping_add(1)) << 32, Ordering::Release);
+        }
     }
 
     /// The loop points last set (`set_loop`).
     pub fn loop_range(&self) -> Option<(u32, u32)> {
         let r = self.shared.loop_range.load(Ordering::Relaxed);
         (r != 0).then(|| ((r >> 32) as u32, r as u32))
+    }
+
+    pub(crate) fn loop_traversal(&self) -> Option<LoopTraversal> {
+        let stamp = self.shared.loop_traversal.load(Ordering::Acquire);
+        self.loop_range().map(|range| LoopTraversal { range, revision: (stamp >> 32) as u32, wraps: stamp as u32 })
     }
 
     /// The playing song jumps to tick `to` when it reaches the next multiple of `unit` ticks (the playlist's Quantize
@@ -1311,6 +1343,12 @@ impl Transport {
         self.shared.state.store(PLAYING, Ordering::Release);
         self.shared.song.store(song, Ordering::Relaxed);
         self.shared.tick.store(tick.to_bits(), Ordering::Relaxed);
+    }
+
+    /// Test the UI between two observations that straddle a whole transport loop.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn pretend_loop_wraps(&self, wraps: u32) {
+        self.shared.add_loop_wraps(self.shared.loop_traversal.load(Ordering::Relaxed), wraps);
     }
 
     /// Give capture the position of a simulated output tick.
@@ -3083,6 +3121,8 @@ struct Renderer {
     shared: Arc<Shared>,
     /// The engine it plays (`Slot::epoch`).
     epoch: u64,
+    /// The last audible tick mark, tagged with the selected loop revision and the current engine.
+    loop_cursor: LoopCursor,
     /// Output gain, ramped toward 1 (playing) or 0 (another engine was handed in) by `step` per frame.
     gain: f32,
     step: f32,
@@ -3098,11 +3138,37 @@ struct Renderer {
     peak: f32,
 }
 
+#[derive(Default)]
+struct LoopCursor {
+    range: u64,
+    revision: u64,
+    engine: u64,
+    last: Option<(u64, u64)>,
+}
+
+impl LoopCursor {
+    fn watch(&mut self, range: u64, stamp: u64, engine: u64) {
+        let revision = stamp >> 32;
+        if (self.range, self.revision, self.engine) != (range, revision, engine) {
+            *self = Self { range, revision, engine, last: None };
+        }
+    }
+
+    fn visit(&mut self, tick: u64, frame: u64) -> bool {
+        if self.range == 0 || self.last.is_some_and(|(_, previous)| frame <= previous) {
+            return false;
+        }
+        let last = self.last.replace((tick, frame));
+        let (start, end) = (self.range >> 32, self.range & 0xffff_ffff);
+        tick == start && last.is_some_and(|(previous, _)| previous + 1 == end)
+    }
+}
+
 impl Renderer {
     fn new(queue: Arc<Queue>, ctl: Arc<Ctl>, shared: Arc<Shared>, rate: u32) -> Renderer {
         let step = (1.0 / (f64::from(rate.max(1)) * FADE_SECONDS)) as f32;
         let other = Vec::with_capacity(queue.w * 2 * 8192);
-        Renderer { queue, wake: None, inline: None, ctl, shared, epoch: 0, gain: 1.0, step, tap: false, detach: Arc::new(AtomicBool::new(false)), asked: None, other, peak: 0.0 }
+        Renderer { queue, wake: None, inline: None, ctl, shared, epoch: 0, loop_cursor: LoopCursor::default(), gain: 1.0, step, tap: false, detach: Arc::new(AtomicBool::new(false)), asked: None, other, peak: 0.0 }
     }
 
     /// Renders one block (see `render_block`) and copies it to the monitor tap, unless it played nothing.
@@ -3203,7 +3269,13 @@ impl Renderer {
         // Every stream frees the tick records it has played (`heard`); only playback publishes where it is, and not
         // from what an engine before left (the next publishes from its start).
         let active = self.ctl.report.load(Ordering::Relaxed) && !switching && !self.detach.load(Ordering::Acquire);
-        let heard = if active && self.shared.state.load(Ordering::Relaxed) == PLAYING
+        let running = active && self.shared.state.load(Ordering::Relaxed) == PLAYING;
+        let loop_range = if running && self.shared.song.load(Ordering::Relaxed) { self.shared.loop_range.load(Ordering::Relaxed) } else { 0 };
+        let stamp = if loop_range == 0 { 0 } else { self.shared.loop_traversal.load(Ordering::Acquire) };
+        self.loop_cursor.watch(loop_range, stamp, self.epoch);
+        let mut wraps = 0;
+        let mut visit = |tick, frame| wraps += u32::from(self.loop_cursor.visit(tick, frame));
+        let heard = if running
             && let Ok(mut timing) = self.shared.input_recording.try_lock()
             && let Some(clock) = timing.as_mut()
         {
@@ -3212,7 +3284,12 @@ impl Renderer {
             let ahead = if clock.input_rate.is_none() { (stereo.len() / w) as u64 } else { 0 };
             let captured = (capture.frames().saturating_sub(ahead), capture.dropped());
             let rate = self.shared.sample_rate.load(Ordering::Relaxed);
-            self.queue.heard_with(|tick, frame| clock.tick(tick, frame, read, rate, captured))
+            self.queue.heard_with(|tick, frame| {
+                visit(tick, frame);
+                clock.tick(tick, frame, read, rate, captured);
+            })
+        } else if loop_range != 0 {
+            self.queue.heard_with(visit)
         } else {
             self.queue.heard()
         };
@@ -3220,9 +3297,12 @@ impl Renderer {
             if let Some((frame, tick)) = heard {
                 self.shared.position.store(frame, Ordering::Relaxed);
                 self.shared.tick.store(tick.to_bits(), Ordering::Relaxed);
+                if wraps != 0 && self.shared.loop_range.load(Ordering::Relaxed) == loop_range {
+                    self.shared.add_loop_wraps(stamp, wraps);
+                }
                 if let Ok(mut p) = self.shared.pace.try_lock() {
                     let rate = self.shared.sample_rate.load(Ordering::Relaxed);
-                    *p = Some(Pace { from: from.unwrap_or((frame, tick)), to: (frame, tick), read: (read, read + (got / w) as u64), frames: (got / w) as u64, at: Instant::now(), rate });
+                    *p = Some(Pace { from: from.unwrap_or((frame, tick)), to: (frame, tick), read: (read, read + (got / w) as u64), frames: (got / w) as u64, at: Instant::now(), rate, wrapped: wraps != 0 });
                 }
             }
         }
@@ -3277,6 +3357,35 @@ impl Source for Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_playback_block_reports_each_audible_selection_wrap() {
+        let queue = Arc::new(Queue::new(2));
+        let shared = Arc::new(Shared::default());
+        let ctl = Arc::new(Ctl::default());
+        ctl.report.store(true, Ordering::Relaxed);
+        shared.song.store(true, Ordering::Relaxed);
+        shared.state.store(PLAYING, Ordering::Relaxed);
+        shared.loop_range.store(4 << 32 | 6, Ordering::Relaxed);
+        shared.loop_traversal.store(1 << 32, Ordering::Relaxed);
+        let mut renderer = Renderer::new(queue.clone(), ctl, shared.clone(), 48_000);
+        for tick in [4, 5, 4, 5, 4, 5] {
+            queue.push(&[0.0; 8], f64::from(tick), 0, false, 4);
+        }
+        assert!(renderer.render_block(&mut [0.0; 44]));
+        assert_eq!(shared.loop_traversal.load(Ordering::Relaxed), 1 << 32 | 2);
+        assert!(renderer.render_block(&mut [0.0; 4]));
+        assert_eq!(shared.loop_traversal.load(Ordering::Relaxed), 1 << 32 | 2, "an already heard tick is skipped");
+        shared.loop_range.store(8 << 32 | 9, Ordering::Relaxed);
+        shared.loop_traversal.store(2 << 32, Ordering::Relaxed);
+        shared.add_loop_wraps(1 << 32, 1);
+        assert_eq!(shared.loop_traversal.load(Ordering::Relaxed), 2 << 32, "a prior selection cannot publish a wrap");
+        for _ in 0..3 {
+            queue.push(&[0.0; 8], 8.0, 0, false, 4);
+        }
+        assert!(renderer.render_block(&mut [0.0; 24]));
+        assert_eq!(shared.loop_traversal.load(Ordering::Relaxed), 2 << 32 | 2, "each turn of a one-tick loop counts");
+    }
 
     #[test]
     fn input_recording_detects_multiple_wraps_inside_one_output_block() {
@@ -4207,7 +4316,7 @@ mod tests {
     #[test]
     fn the_position_moves_through_the_block() {
         let t0 = Instant::now();
-        let p = Pace { from: (1000, 10.0), to: (5800, 14.0), read: (0, 4800), frames: 4800, at: t0, rate: 48000 };
+        let p = Pace { from: (1000, 10.0), to: (5800, 14.0), read: (0, 4800), frames: 4800, at: t0, rate: 48000, wrapped: false };
         assert_eq!(p.at(t0), (1000, 10.0));
         assert_eq!(p.at(t0 + Duration::from_millis(25)), (2200, 11.0));
         assert_eq!(p.played(t0 + Duration::from_millis(25)), 1200);

@@ -914,8 +914,9 @@ mod tests {
         };
         position(&mut app, 60);
         app.midi_notes(vec![note(0, true)]);
-        position(&mut app, 280);
         position(&mut app, 110);
+        app.state.session.transport.pretend_loop_wraps(1);
+        position(&mut app, 115);
         position(&mut app, 120);
         app.midi_notes(vec![note(0, false)]);
         position(&mut app, 140);

@@ -15,6 +15,7 @@ use os_model::{Clip, ClipSource, Id, Project};
 
 use crate::edit::playlist::{clips, clip_to_src, start_marker, track_info, window, TRACKS};
 use crate::session::Session;
+use crate::transport::LoopTraversal;
 
 /// How far ahead of its start a launched clip's copies are placed, in bars of 4 beats (Lemon Studio's design: the
 /// engine plays what it is given; a trigger, a stop or an edit places them again).
@@ -61,7 +62,7 @@ pub const GRID: (u16, usize) = (10, 12);
 pub struct Capture {
     from: u32,
     last: u32,
-    looping: Option<(u32, u32)>,
+    looping: Option<LoopTraversal>,
     tracks: BTreeMap<u16, Vec<Heard>>,
 }
 
@@ -257,12 +258,25 @@ pub fn observe(s: &mut Session, now: u32, checkpoint: bool) {
     if s.rec.count.is_some() {
         return;
     }
-    let looping = crate::record::Opt::Loop.on(&s.settings).then(|| s.transport.loop_range()).flatten();
+    let looping = crate::record::Opt::Loop.on(&s.settings).then(|| s.transport.loop_traversal()).flatten();
     let mut take = s.perform.capture.take().unwrap_or(Capture { from: now, last: now, looping, tracks: BTreeMap::new() });
-    if now < take.last {
-        let wrapped = looping.filter(|&(a, b)| Some((a, b)) == take.looping && a <= now && now < b && take.last <= b);
-        hear(s, &mut take.tracks, take.from, wrapped.map_or(take.last, |r| r.1));
-        take.from = wrapped.map_or(now, |r| r.0);
+    let wraps = take.looping.zip(looping).and_then(|(prior, current)| {
+        let (a, b) = current.range;
+        if prior.range != current.range || prior.revision != current.revision || now < a || now >= b {
+            return None;
+        }
+        let crossed = current.wraps.wrapping_sub(prior.wraps);
+        (crossed > 0).then_some((a, b, crossed))
+    });
+    if let Some((a, b, crossed)) = wraps {
+        hear(s, &mut take.tracks, take.from, b);
+        if crossed > 1 {
+            hear(s, &mut take.tracks, a, b);
+        }
+        take.from = a;
+    } else if now < take.last {
+        hear(s, &mut take.tracks, take.from, take.last);
+        take.from = now;
     }
     if checkpoint {
         hear(s, &mut take.tracks, take.from, now);
