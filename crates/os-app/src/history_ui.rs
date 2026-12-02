@@ -96,6 +96,67 @@ mod tests {
     use super::*;
     use crate::app::App;
 
+    #[test]
+    fn reset_empty_tracks_is_one_undo_and_keeps_track_ids_on_reopen() {
+        use crate::control::command::Command;
+        use crate::views::menus::{item_at, MenuCmd, TOOLS_MENU};
+        use os_model::PlaylistTrack;
+
+        let dir = std::env::temp_dir().join(format!("lemon-reset-empty-tracks-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wave = dir.join("Take.wav");
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&wave).unwrap(), 44100, &[0.25; 8192]).unwrap();
+        let mut studio = App::new(None);
+        let project = crate::projects::empty_project(&studio.state.session.settings);
+        studio.state.session.project = crate::locked::Locked::new(project);
+        Command::AddAudioClip { path: wave.to_str().unwrap().into(), track: 1, position: 0, mixer: None }
+            .apply(&mut studio.state.session).unwrap();
+        let tracks = &mut studio.state.session.project.get_mut().arrangement_mut().unwrap().tracks;
+        tracks[0].name = Some("Recorded take".into());
+        tracks[1].name = Some("Spare mic".into());
+        tracks[1].height = Some(60);
+        tracks[2].name = Some("Spare keys".into());
+        tracks[2].enabled = false;
+        let get_tracks = |app: &App| -> [PlaylistTrack; 3] {
+            let tracks = &app.state.session.project.arrangement().unwrap().tracks;
+            std::array::from_fn(|i| tracks[i].clone())
+        };
+        let ids = |tracks: &[PlaylistTrack; 3]| -> [u32; 3] { std::array::from_fn(|i| tracks[i].id.0) };
+        studio.mark_saved();
+        let before = get_tracks(&studio);
+        let expected_ids = ids(&before);
+        assert!(expected_ids.iter().all(|&id| id != 0));
+        let history = studio.state.session.history.done;
+        let item = (0..).map_while(|i| item_at(TOOLS_MENU, i).map(|entry| (i, entry)))
+            .find(|(_, entry)| entry.cmd == MenuCmd::ResetEmptyTracks).unwrap().0;
+        studio.menu_item(TOOLS_MENU, item);
+        let reset = get_tracks(&studio);
+        assert_eq!(reset, [before[0].clone(), PlaylistTrack::new(2), PlaylistTrack::new(3)]);
+        assert_eq!(studio.state.session.history.done, history + 1);
+        assert_eq!(ids(&reset), expected_ids, "reset edits the existing rows");
+
+        assert!(crate::history_ui::undo(&mut studio.state).is_some());
+        assert_eq!(studio.state.session.history.done, history);
+        assert_eq!(get_tracks(&studio), before);
+        assert_eq!(ids(&get_tracks(&studio)), expected_ids);
+        assert!(crate::history_ui::redo(&mut studio.state).is_some());
+        assert_eq!(get_tracks(&studio), reset);
+
+        let path = dir.join("Song.lemon");
+        assert!(studio.save_to_result(path.clone()));
+        let reopened = App::new(Some(path));
+        let reopened_tracks = get_tracks(&reopened);
+        assert_eq!(reopened_tracks, reset);
+        assert_eq!(ids(&reopened_tracks), expected_ids);
+        let mut library = os_engine::SampleLibrary::default();
+        let mut engine = os_engine::Engine::new(&reopened.state.session.project, &mut library, 44100, os_engine::PlayMode::Song);
+        let mut audio = Vec::new();
+        engine.render_ticks(24, &mut audio);
+        assert!(audio.iter().any(|&sample| sample > 0.01));
+        os_engine::sample::set_thread_search_folders(Vec::new());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Step `k` of row `r` on or off in the shown pattern with no step of its own: the edit a step recorded before it
     /// holds.
     fn raw_step(s: &mut crate::app::State, r: usize, k: u32, on: bool) {

@@ -3649,7 +3649,7 @@ impl Command {
             Command::ResetPlaylistTrack { track } => {
                 let t = playlist_track(track)?;
                 let tr = &mut crate::edit::playlist::arr_mut(s).tracks[usize::from(t)];
-                *tr = os_model::PlaylistTrack::new(tr.number);
+                *tr = os_model::PlaylistTrack { id: tr.id, ..os_model::PlaylistTrack::new(tr.number) };
                 none
             }
 
