@@ -134,16 +134,16 @@ mod tests {
             .output()
             .expect("cargo tree runs");
         assert!(out.status.success(), "cargo tree: {}", String::from_utf8_lossy(&out.stderr));
+        let vendor = root().join("vendor");
         let mut v: Vec<String> = String::from_utf8_lossy(&out.stdout)
             .lines()
             .filter_map(|l| {
                 let (head, paren) = l.split_once(" (").unwrap_or((l, ""));
-                // "(*)" marks a crate shown before; a path (the workspace's crates) is not third-party; a git
-                // source is.
+                // "(*)" marks a crate shown before. Workspace paths are ours except for vendored dependencies.
                 let source = paren.split(')').next().unwrap_or("");
                 let ours = !source.is_empty() && source != "*" && !source.starts_with("http") && !source.starts_with("registry");
                 let (name, version) = head.trim().split_once(" v")?;
-                (!ours).then(|| format!("{name} {version}"))
+                (!ours || std::path::Path::new(source).starts_with(&vendor)).then(|| format!("{name} {version}"))
             })
             .collect();
         v.sort();

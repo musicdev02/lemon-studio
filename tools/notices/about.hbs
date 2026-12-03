@@ -11,13 +11,14 @@ Windows, macOS and Linux, each with the licence it declares. Where a crate
 offers a choice, the text below is of the licence Lemon Studio takes it under.
 Crates that only run while building (build scripts and their libraries) are
 listed too.
+The patched pulseaudio crate on Linux is built from vendor/pulseaudio.
 
-{{#each crates}}{{#if package.source}}  {{package.name}} {{package.version}} ({{{license}}})
+{{#each crates}}{{#if (or package.source (eq package.name "pulseaudio"))}}  {{package.name}} {{package.version}} ({{{license}}})
 {{/if}}{{/each}}
 The licence texts follow, each after the crates it covers.
 {{#each licenses}}
 
---- {{{name}}}: {{#each used_by}}{{#if crate.source}}{{crate.name}} {{crate.version}}{{#unless @last}}, {{/unless}}{{/if}}{{/each}}
+--- {{{name}}}: {{#each used_by}}{{#if (or crate.source (eq crate.name "pulseaudio"))}}{{crate.name}} {{crate.version}}{{#unless @last}}, {{/unless}}{{/if}}{{/each}}
 
 {{{text}}}
 {{/each}}
