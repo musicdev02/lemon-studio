@@ -51,7 +51,14 @@ impl App {
         let Some(path) = self.state.session.path.clone() else { return };
         let name = crate::backup::project_name(Some(&path));
         let mut dirs: Vec<PathBuf> = crate::data_folder::backup_folder(&self.state.session, Some(&path)).into_iter().collect();
-        dirs.extend(crate::backup::folder().filter(|d| !dirs.contains(d)));
+        // The Location setting controls new writes. Older backups may be in either folder.
+        let data_backup = crate::data_folder::resolve(&self.state.session.project, Some(&path))
+            .map(|folder| folder.join(crate::data_folder::BACKUP_DIR));
+        for folder in crate::backup::folder().into_iter().chain(data_backup) {
+            if !dirs.contains(&folder) {
+                dirs.push(folder);
+            }
+        }
         let scoped: Vec<_> = dirs.iter().map(|dir| crate::backup::project_folder(dir, &path)).collect();
         let candidates = backup_candidates(&scoped, &name).into_iter().map(|p| (p, false))
             .chain(backup_candidates(&dirs, &name).into_iter().map(|p| (p, true)));
@@ -621,6 +628,68 @@ mod tests {
         assert!(std::fs::read(&paths[0]).unwrap() == versions[1]);
         assert!(std::fs::read(&paths[1]).unwrap() == versions[0]);
         crate::backup::TEST_OVERWRITE_TIME.set(None);
+        crate::backup::TEST_DIR.with(|value| *value.borrow_mut() = None);
+        os_engine::sample::set_thread_search_folders(Vec::new());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn restore_finds_project_data_backups_after_switching_to_the_global_folder() {
+        use crate::app::Action;
+        use crate::data_folder_ui;
+        use crate::prefs::{self, BACKUP_LOCATION};
+        use crate::views::settings::{self, SAct};
+
+        let dir = scratch("revert-backup-location");
+        let global = dir.join("Global backups");
+        let data = dir.join("Data");
+        std::fs::create_dir(&data).unwrap();
+        crate::backup::TEST_DIR.with(|value| *value.borrow_mut() = Some(global.clone()));
+        prefs::set_choice(&BACKUP_LOCATION, 1);
+        let source = dir.join("Song.lemon");
+        let mut app = App::new(None);
+        crate::rack::set_step(&mut app.state, 0, 0, true);
+        for (name, level) in [("Saved.wav", -0.25), ("Autosave.wav", 0.25)] {
+            os_engine::wav::write_f32_stereo(&mut std::fs::File::create(dir.join(name)).unwrap(), 44_100, &[level; 512]).unwrap();
+        }
+        data_folder_ui::put(&mut app.state, Some(DataFolder::SPECIFIED), Some(data.to_str().unwrap().to_owned()));
+        data_folder_ui::put_sample_path(&mut app.state, 0, "./Saved.wav");
+        app.state.set_tempo(120.0);
+        assert!(app.save_to_result(source.clone()));
+        let saved_bytes = std::fs::read(&source).unwrap();
+        data_folder_ui::put_sample_path(&mut app.state, 0, "./Autosave.wav");
+        app.state.set_tempo(130.0);
+        let backup = app.write_backup(at(12, 3, 11, 0)).unwrap().unwrap();
+        assert!(backup.starts_with(data.join(crate::data_folder::BACKUP_DIR)));
+        let backup_bytes = std::fs::read(&backup).unwrap();
+
+        app.open_settings(settings::FILE);
+        app.act(Action::Settings(SAct::Combo(BACKUP_LOCATION.label, 100.0, 100.0)));
+        let choices = &app.state.playlist.popup.as_ref().unwrap().items;
+        let global_choice = choices.iter().position(|row| row.label == BACKUP_LOCATION.choices[0]).unwrap();
+        app.act(Action::PlPopup(global_choice));
+        drop(app);
+
+        let mut reopened = App::new(Some(source.clone()));
+        assert_eq!(reopened.state.session.settings.index(&BACKUP_LOCATION), 0);
+        reopened.revert_to_backup();
+        assert_eq!(reopened.state.tempo(), 130.0, "Restore should find the original data-folder backup after changing where new backups go");
+        let project = &reopened.state.session.project;
+        let mut library = os_engine::sample::SampleLibrary::default();
+        let mut engine = os_engine::Engine::new(project, &mut library, 44_100, os_engine::PlayMode::Pattern(project.patterns[0].number));
+        let audio = engine.render_all(256);
+        let peak = audio.iter().copied().fold(0.0_f32, f32::max);
+        assert!(peak > 0.01, "the restored pattern should play the autosaved positive sample");
+        assert!(std::fs::read(&source).unwrap() == saved_bytes);
+        assert!(std::fs::read(&backup).unwrap() == backup_bytes);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while reopened.loading() {
+            assert!(std::time::Instant::now() < deadline, "the restored project should finish opening");
+            reopened.tick();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(reopened.write_backup(at(12, 3, 11, 1)).unwrap().unwrap().starts_with(&global));
+        prefs::set_choice(&BACKUP_LOCATION, BACKUP_LOCATION.default);
         crate::backup::TEST_DIR.with(|value| *value.borrow_mut() = None);
         os_engine::sample::set_thread_search_folders(Vec::new());
         std::fs::remove_dir_all(dir).unwrap();
