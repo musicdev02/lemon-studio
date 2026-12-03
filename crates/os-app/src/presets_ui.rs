@@ -13,13 +13,13 @@ use crate::playlist::{Cmd, Mark, PItem, Popup};
 use crate::presets::*;
 
 /// Original presets organized by sound, using the same bundled files as each instrument's preset list.
-pub(crate) const SOUNDS: &[(&str, &str, &[&str])] = &[
-    ("Bass", "Lemon Trio", &["Copper Sub"]),
-    ("Bells", "Smith", &["Lattice Bell"]),
-    ("Keys", "Smith", &["Felt Keys"]),
-    ("Leads", "Lemon Trio", &["Paper Reed"]),
-    ("Pads", "Smith", &["Glass Choir"]),
-    ("Synths", "Lemon Trio", &["Tidal Arc"]),
+pub(crate) const SOUNDS: &[(&str, &[(&str, &str)])] = &[
+    ("Bass", &[("Lemon Trio", "Copper Sub")]),
+    ("Bells", &[("Smith", "Lattice Bell")]),
+    ("Keys", &[("Smith", "Felt Keys"), ("Citrus", "Ripple Keys")]),
+    ("Leads", &[("Lemon Trio", "Paper Reed"), ("Citrus", "Phase Ink")]),
+    ("Pads", &[("Smith", "Glass Choir"), ("Citrus", "Drift Glass")]),
+    ("Synths", &[("Lemon Trio", "Tidal Arc")]),
 ];
 
 pub(crate) fn sound_path(category: &str, plugin: &str, title: &str) -> PathBuf {
@@ -439,11 +439,12 @@ mod tests {
         let mut app = App::new(None);
         app.state.session.plugins = crate::plugins::Plugins::builtins();
         app.state.session.plugins.set_rate(44_100);
-        for &(category, name, sounds) in SOUNDS {
-            let index = sound_index(&app.state, name).unwrap();
-            for sound in sounds {
-                let path = sound_path(category, name, sound);
-                assert_eq!(uid_of(&path).unwrap(), app.state.session.plugins.available[index].desc.uid());
+        for &(category, sounds) in SOUNDS {
+            for &(name, sound) in sounds {
+                if let Some(index) = sound_index(&app.state, name) {
+                    let path = sound_path(category, name, sound);
+                    assert_eq!(uid_of(&path).unwrap(), app.state.session.plugins.available[index].desc.uid());
+                }
             }
         }
         let menu = menus::ADD_MENU;
@@ -505,6 +506,20 @@ mod tests {
         pending_tick(&mut app);
         assert_eq!(app.state.session.plugins.preset_name(trio).as_deref(), Some("Paper Reed"));
         let _ = render(&app.state.session, trio);
+
+        #[cfg(feature = "stock-citrus")]
+        {
+            let keys = view::rows(&app.state).into_iter().filter(|row| row.label == "Keys" && row.depth == 1).count();
+            assert_eq!(keys, 1, "one category contains sounds from both instruments");
+            choose(&mut app, "Ripple Keys");
+            app.browser_cmd(load);
+            assert_eq!(app.state.session.project.channels.len(), start + 3);
+            let citrus = app.state.selected_channel;
+            app.host_commands();
+            pending_tick(&mut app);
+            assert_eq!(app.state.session.plugins.preset_name(citrus).as_deref(), Some("Ripple Keys"));
+            let _ = render(&app.state.session, citrus);
+        }
 
         let dir = tmp("sound-catalogue");
         let path = dir.join("Sounds.lemon");

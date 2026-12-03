@@ -549,12 +549,13 @@ pub fn sound_at(row: &Row) -> Option<&Path> {
 }
 
 fn sound_rows(s: &State, root: &str, cat: u8, out: &mut Vec<Row>) {
-    for &(category, plugin, sounds) in crate::presets_ui::SOUNDS {
-        if crate::presets_ui::sound_index(s, plugin).is_none() || !section(s, root, category, Icon::Folder, cat, out) {
+    for &(category, sounds) in crate::presets_ui::SOUNDS {
+        let mut sounds = sounds.iter().filter(|(plugin, _)| crate::presets_ui::sound_index(s, plugin).is_some()).peekable();
+        if sounds.peek().is_none() || !section(s, root, category, Icon::Folder, cat, out) {
             continue;
         }
         let folder = format!("{root}/{category}");
-        for &label in sounds {
+        for &(plugin, label) in sounds {
             let path = crate::presets_ui::sound_path(category, plugin, label);
             let active = s.session.plugins.presets.get(&s.selected_channel) == Some(&path);
             out.push(Row {

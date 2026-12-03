@@ -774,6 +774,49 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "stock-citrus")]
+    #[test]
+    fn citrus_factory_sounds_play_distinct_original_patches() {
+        use crate::{session::Session, settings_file::SettingsStore, transport::Transport};
+
+        let mut project = crate::projects::test_project();
+        project.channels[0].kind = os_model::ChannelKind::Plugin;
+        project.channels[0].plugin = Some(crate::citrus::FILE_NAME.into());
+        let mut session = Session::new(project, Transport::new(None), SettingsStore::memory());
+        session.plugins.available = crate::plugins::builtin();
+        session.plugins.set_rate(44_100);
+        let citrus = session.plugins.index_of(crate::citrus::CITRUS).unwrap();
+        session.plugins.create(0, citrus).unwrap();
+        crate::control::settle_in(&mut session);
+        let factory = factory(&session.settings, crate::citrus::CITRUS);
+        let mut signals: Vec<Vec<f32>> = Vec::new();
+        for path in ["Keys/Ripple Keys", "Leads/Phase Ink", "Pads/Drift Glass"] {
+            let title = path.split_once('/').unwrap().1;
+            let preset = factory.iter().find(|preset| preset.name == path).unwrap();
+            assert_eq!(load_with(&mut session, 0, &preset.path, false), Some(format!("Preset: {title}")));
+            let mut plugin = session.plugins.hosted[&0].plugin.lock().unwrap();
+            let state = citrus::fl_from_plugin_state(&plugin.save_state().unwrap()).unwrap();
+            assert_eq!(citrus::state::State::from_bytes(&state).unwrap().name, title);
+            let (mut left, mut right) = (vec![0.0; 44_100], vec![0.0; 44_100]);
+            plugin.note_on(0, 60, 0.8);
+            plugin.process(44_100, &mut left, &mut right);
+            assert!(left.iter().chain(&right).all(|v| v.is_finite()));
+            let peak = left.iter().chain(&right).map(|v| v.abs()).fold(0.0f32, f32::max);
+            assert!(peak > 0.025 && peak < 1.0, "{title}: peak {peak}");
+            let stereo = left.iter().zip(&right).map(|(l, r)| (l - r).abs()).fold(0.0f32, f32::max);
+            let early = left[..2205].iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            eprintln!("{title}: peak {peak:.4}, first 50ms peak {early:.4}, maximum stereo difference {stereo:.4}");
+            assert!(path.starts_with("Keys") || stereo > 0.025, "{title}: stereo difference {stereo}");
+            if path.starts_with("Pads") {
+                assert!(early < peak * 0.3, "{title}: early peak {early}, full peak {peak}");
+            }
+            for previous in &signals {
+                assert!(left.iter().zip(previous).any(|(a, b)| (a - b).abs() > 0.05), "{title}");
+            }
+            signals.push(left);
+        }
+    }
+
     #[cfg(feature = "stock-step-gate")]
     #[test]
     fn step_gate_preset_plays_from_bar_position_and_reopens_with_automation() {

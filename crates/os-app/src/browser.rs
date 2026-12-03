@@ -314,7 +314,7 @@ impl App {
                 }
                 s.browser_open.insert(key.clone());
                 if j == Jump::Sounds {
-                    for &(category, _, _) in crate::presets_ui::SOUNDS {
+                    for &(category, _) in crate::presets_ui::SOUNDS {
                         s.browser_open.insert(format!("{key}/{category}"));
                     }
                 }
