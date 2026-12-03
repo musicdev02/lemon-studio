@@ -1479,6 +1479,58 @@ mod separate {
     }
 
     #[test]
+    fn vst3_stop_clears_playing_context_before_a_stopped_edit_is_saved() {
+        let module = if let Some(path) = std::env::var_os("OS_VST3_STOP_CONTEXT_FIXTURE") {
+            Module::load(Path::new(&path)).unwrap()
+        } else {
+            let probe = Arc::new(Probe::default());
+            probe.editor_gesture.store(true, Ordering::Release);
+            probe.defer_playing_flush.store(true, Ordering::Release);
+            test_module(&probe)
+        };
+        let id = &module.plugins()[0].id;
+        let mut plugin = Plugin::new(&module, id).unwrap();
+        assert!(plugin.activate(48_000));
+        let song = os_engine::TransportInfo {
+            playing: true, tempo: 120.0, frame: 24_000, beats: 1.0, bar_start: 0.0, bar: 0,
+            numerator: 4, denominator: 4, looping: Some((0.0, 4.0)),
+        };
+        plugin.transport_fx(&song);
+        let (mut l, mut r) = ([0.25; 64], [-0.125; 64]);
+        plugin.process_fx(48_000, &mut l, &mut r);
+        assert_eq!((l[0], r[0]), (0.25, -0.125));
+        assert_eq!(plugin.context.state & (PLAYING | CYCLE_ACTIVE), PLAYING | CYCLE_ACTIVE);
+
+        // Stop before another block can deliver the clock update queued from playback.
+        plugin.transport_fx(&os_engine::TransportInfo { frame: 48_000, beats: 2.0, ..song });
+        plugin.param_fx(32, 0, 0.25);
+        plugin.reset_fx();
+        let parent = std::ptr::dangling_mut::<u8>().cast();
+        assert_eq!(plugin.open_editor(parent, 1.0).unwrap(), (200, 100));
+        assert_eq!(plugin.take_param_events(), [Begin(GAIN), Value(GAIN, 0.75)]);
+        let state = plugin.save_state_now().unwrap();
+        let flags = plugin.context.state & (PLAYING | CYCLE_ACTIVE);
+
+        l.fill(0.25);
+        r.fill(-0.125);
+        plugin.process_fx(48_000, &mut l, &mut r);
+        let (first, point) = ((l[0], r[0]), (l[32], r[32]));
+        eprintln!("VST3 stopped editor flush flags {flags:#x}, first audio {first:?}, automation {point:?}");
+        assert_eq!(first, (0.375, -0.1875));
+        assert_eq!(point, (0.125, -0.0625));
+        assert_eq!(flags, 0);
+        assert_eq!(plugin.context.project_time_music, 1.0);
+        assert_eq!(processor_input_points(&plugin), [(GAIN, 32, 0.25)]);
+
+        let mut reopened = Plugin::new(&module, id).unwrap();
+        assert!(reopened.load_state(&state) && reopened.activate(48_000));
+        l.fill(0.25);
+        r.fill(-0.125);
+        reopened.process_fx(48_000, &mut l, &mut r);
+        assert_eq!((l, r), ([0.375; 64], [-0.1875; 64]));
+    }
+
+    #[test]
     fn the_transport_reaches_the_process_context() {
         let probe = Arc::new(Probe::default());
         let (_m, mut p) = instance(&probe);

@@ -70,6 +70,7 @@ pub struct Probe {
     /// Exposes a note output that sends events only after the host activates it.
     pub event_output: AtomicBool,
     pub transport_gate: AtomicBool,
+    pub defer_playing_flush: AtomicBool,
     pub reject_process: AtomicBool,
     /// Require a successful start and decline the first one for each component.
     pub strict_start: AtomicBool,
@@ -249,6 +250,7 @@ pub struct Component {
     peer: RefCell<Option<VstPtr<dyn IConnectionPoint>>>,
     /// Normalized gain: 0.5 = 0 dB, output = input * 2 * gain.
     gain: Cell<f64>,
+    deferred_gain: Cell<Option<f64>>,
     event_output_active: Cell<bool>,
     refuse_first_start: Cell<bool>,
     processing: Cell<bool>,
@@ -259,7 +261,7 @@ pub struct Component {
 impl Component {
     fn new(probe: &Arc<Probe>) -> Box<Component> {
         Component::allocate(
-            probe.clone(), RefCell::new(None), RefCell::new(None), Cell::new(0.5), Cell::new(false),
+            probe.clone(), RefCell::new(None), RefCell::new(None), Cell::new(0.5), Cell::new(None), Cell::new(false),
             Cell::new(probe.strict_start.load(Ordering::Acquire)), Cell::new(false), RefCell::default(), Live::new(probe),
         )
     }
@@ -489,6 +491,22 @@ impl IAudioProcessor for Component {
         }
         self.probe.gain_points.lock().unwrap().extend_from_slice(&points);
         let n = d.num_samples.max(0) as usize;
+        if self.probe.defer_playing_flush.load(Ordering::Acquire) {
+            // Queue a parameter-only edit to the next bar while playing. When stopped, apply it immediately.
+            const PLAYING: u32 = 1 << 1;
+            let active_bar = unsafe { d.context.as_ref() }.is_some_and(|c| c.state & PLAYING != 0 && c.project_time_music < 4.0);
+            if n == 0 && active_bar {
+                if let Some(&(_, gain)) = points.last() {
+                    self.deferred_gain.set(Some(gain));
+                }
+                return kResultOk;
+            }
+            if !active_bar {
+                if let Some(gain) = self.deferred_gain.take() {
+                    self.gain.set(gain);
+                }
+            }
+        }
         if n > 0 && self.probe.preset_changes_outputs.load(Ordering::Acquire)
             && d.num_outputs != unsafe { self.get_bus_count(0, 1) }
         {
