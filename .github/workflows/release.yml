@@ -409,9 +409,15 @@ jobs:
           }
           same_app_source() {
             [[ "$1" =~ ^[0-9a-f]{40}$ ]]
+            # The retained packages omit Tesla's Win32 callback that needed its command qualified.
             gh api "repos/$GITHUB_REPOSITORY/compare/$1...$CANDIDATE" | jq -e '
               (.status == "ahead" or .status == "identical") and
-              all(.files[]; .filename == ".github/workflows/release.yml")
+              all(.files[]; .filename == ".github/workflows/release.yml" or
+                (.filename == "plugins/tesla/src/editor.rs" and
+                  (.patch | split("\n") | map(select(startswith("+") or startswith("-")))) == [
+                    "-                                self.logic.send_stems(&folder, || os_hostlink::to_host(self.hwnd as isize, Cmd::Audio, 0) == 1);",
+                    "+                                self.logic.send_stems(&folder, || os_hostlink::to_host(self.hwnd as isize, os_hostlink::Cmd::Audio, 0) == 1);"
+                  ]))
             ' >/dev/null
           }
           if [ "$overrides" != '{}' ]; then

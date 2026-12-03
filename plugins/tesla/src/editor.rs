@@ -3617,7 +3617,7 @@ mod win32 {
                         let name = self.logic.save_name();
                         if let Some(path) = file_dialog(self.hwnd, Some(&name)) {
                             if let Some(folder) = self.logic.export_stems(&path).filter(|_| insert) {
-                                self.logic.send_stems(&folder, || os_hostlink::to_host(self.hwnd as isize, Cmd::Audio, 0) == 1);
+                                self.logic.send_stems(&folder, || os_hostlink::to_host(self.hwnd as isize, os_hostlink::Cmd::Audio, 0) == 1);
                             }
                         }
                         repaint = true;
