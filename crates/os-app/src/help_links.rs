@@ -57,6 +57,7 @@ const PLUGIN_PAGES: [(&str, &str); 31] = [
     ("Lemon Drop", "effects/lemon-drop"),
     ("Lemon Step Gate", "https://github.com/ItsAlphaNeon/Lemon-Studio/blob/codex-dex/docs/plugins/lemon-step-gate.md"),
     ("Lemon Vocal Harmony", "https://github.com/ItsAlphaNeon/Lemon-Studio/blob/codex-dex/docs/plugins/lemon-vocal-harmony.md"),
+    ("Lemon Step Repeat", "https://github.com/ItsAlphaNeon/Lemon-Studio/blob/codex-dex/docs/plugins/lemon-step-repeat.md"),
     ("Lemon Peak Controller", "controllers/lemon-peak-controller"),
     ("Lemon Formula Controller", "controllers/lemon-formula-controller"),
     ("Tesla", "tools/tesla"),

@@ -715,6 +715,8 @@ pub struct Plugin {
     latency_now: u32,
     /// A parameter-only flush that still needs an audio block to apply DSP changes in an effect.
     needs_effect_block: bool,
+    /// An effect that needs the transport clock and silent audio blocks to maintain its playback state.
+    clocked_effect: bool,
     /// The render extension (offline or realtime), if the plugin has one.
     render: *const clap_plugin_render,
     offline: bool,
@@ -1109,7 +1111,9 @@ impl Plugin {
             let ranges = params::read_ranges(params, plugin);
             #[cfg(all(unix, not(target_os = "macos")))]
             std::mem::forget(run_guard);
+            let clocked_effect = desc.is_effect() && desc.features.iter().any(|f| f == "lemonstudio:clocked-effect");
             Ok(Plugin {
+                clocked_effect,
                 linked: lib._lib.is_none(),
                 desc,
                 plugin,
@@ -2737,7 +2741,8 @@ impl Plugin {
 // activated it at the stream's rate the sound passes through unchanged.
 impl os_engine::HostedEffect for Plugin {
     fn process_requested_fx(&self) -> bool {
-        self.needs_effect_block || self.host_data.process.load(Ordering::Acquire) || !self.param_queue.is_empty() || !self.auto.is_empty()
+        self.clocked_effect || self.needs_effect_block || self.host_data.process.load(Ordering::Acquire)
+            || !self.param_queue.is_empty() || !self.auto.is_empty()
     }
 
     fn process_fx(&mut self, rate: u32, left: &mut [f32], right: &mut [f32]) {
@@ -2808,7 +2813,7 @@ impl Plugin {
         }
         // Quiet input (and a quiet sidechain) to a sleeping effect passes through as it is.
         let quiet = |s: &[f32]| s.iter().all(|v| v.abs() <= QUIET);
-        if !self.needs_effect_block && self.asleep() && quiet(left) && quiet(right)
+        if !self.clocked_effect && !self.needs_effect_block && self.asleep() && quiet(left) && quiet(right)
             && aux.iter().zip(&self.aux_in_names).all(|(input, name)| name.is_none() || input.is_none_or(|(a, b)| quiet(a) && quiet(b)))
         {
             self.song = None;

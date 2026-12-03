@@ -35,6 +35,8 @@ pub mod stereo_enhancer;
 pub mod stereo_shaper;
 pub mod step_gate;
 mod step_gate_dsp;
+pub mod step_repeat;
+mod step_repeat_dsp;
 pub mod ticks;
 pub mod transient_processor;
 pub mod view;
@@ -373,7 +375,7 @@ impl<K: Kind> Vst3Plugin for SmallFx<K> {
 mod tests {
     use super::*;
 
-    pub const SPECS: [&Spec; 14] = [
+    pub const SPECS: [&Spec; 15] = [
         soft_clipper::SPEC,
         fast_distortion::SPEC,
         balance::SPEC,
@@ -388,6 +390,7 @@ mod tests {
         formula_controller::SPEC,
         vocoder::SPEC,
         step_gate::SPEC,
+        step_repeat::SPEC,
     ];
 
     /// Every effect: ids unique, starts inside the ranges, a control per setting, the plugin ids distinct.
@@ -423,6 +426,7 @@ mod tests {
             <flanger::LemonFlanger as ClapPlugin>::CLAP_ID,
             <phaser::LemonPhaser as ClapPlugin>::CLAP_ID,
             <step_gate::LemonStepGate as ClapPlugin>::CLAP_ID,
+            <step_repeat::LemonStepRepeat as ClapPlugin>::CLAP_ID,
         ];
         let classes = [
             <soft_clipper::LemonSoftClipper as Vst3Plugin>::VST3_CLASS_ID,
@@ -436,6 +440,7 @@ mod tests {
             <flanger::LemonFlanger as Vst3Plugin>::VST3_CLASS_ID,
             <phaser::LemonPhaser as Vst3Plugin>::VST3_CLASS_ID,
             <step_gate::LemonStepGate as Vst3Plugin>::VST3_CLASS_ID,
+            <step_repeat::LemonStepRepeat as Vst3Plugin>::VST3_CLASS_ID,
         ];
         for i in 0..ids.len() {
             for j in i + 1..ids.len() {

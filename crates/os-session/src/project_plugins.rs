@@ -864,6 +864,7 @@ mod tests {
             cfg!(feature = "stock-drop"),
             cfg!(feature = "stock-step-gate"),
             true, // Lemon Vocal Harmony
+            true, // Lemon Step Repeat
         ];
         let want: Vec<_> = FILE_MAPPED.into_iter().chain(LINKED_EFFECTS).zip(enabled)
             .filter_map(|(name, enabled)| enabled.then_some(name)).collect();
@@ -950,6 +951,85 @@ mod tests {
         assert_eq!(after.0, before.0);
         assert!((after.1 - before.1).abs() < 0.001 && (after.2 - before.2).abs() < 0.001);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn step_repeat_plays_previous_stereo_input_and_reopens_with_its_direction() {
+        use crate::{control::command::Command, plugins, project_io, session::Session, settings_file::SettingsStore, transport::Transport};
+        use os_engine::TransportInfo;
+
+        const RATE: u32 = 48_000;
+        const STEP: usize = 6000;
+        let name = lemon_small_fx::step_repeat::NAME;
+        let new = |project| {
+            let mut ses = Session::new(project, Transport::new(None), SettingsStore::memory());
+            ses.plugins = plugins::Plugins::builtins();
+            ses.plugins.set_rate(RATE);
+            ses
+        };
+        let mut session = new(crate::projects::test_project());
+        session.control.settle(session.project.get_mut());
+        let track = session.project.mixer[1].id.0;
+        Command::AddEffect { track, slot: Some(0), plugin: name.into() }.apply(&mut session).unwrap();
+        project_io::host_tick(&mut session);
+        let key = plugins::fx_key(1, 0);
+        {
+            let mut plugin = session.plugins.hosted[&key].plugin.lock().unwrap();
+            for (name, value) in [("Direction", 1.0), ("Edge fade", 0.0)] {
+                let id = (0..plugin.param_count()).filter_map(|i| plugin.param_info(i))
+                    .find(|param| param.name == name).unwrap().id;
+                assert!(plugin.set_param(id, value));
+            }
+            plugin.idle();
+        }
+
+        let active = 1040..1850;
+        let first_left: Vec<_> = (0..STEP).map(|frame| {
+            if active.contains(&frame) { (frame + 1) as f32 / 10_000.0 } else { 0.0 }
+        }).collect();
+        let first_right: Vec<_> = (0..STEP).map(|frame| {
+            if active.contains(&frame) { (STEP - frame) as f32 / -20_000.0 } else { 0.0 }
+        }).collect();
+        let render = |ses: &Session| {
+            let mut plugin = ses.plugins.hosted[&key].plugin.lock().unwrap();
+            assert_eq!(plugin.reported_delay_fx(), 0);
+            assert!(plugin.process_requested_fx(), "the mixer cannot auto-bypass a clocked capture");
+            plugin.reset_fx();
+            let source = TransportInfo {
+                playing: true, tempo: 120.0, frame: 0, beats: 0.0, bar_start: 0.0, bar: 0,
+                numerator: 4, denominator: 4, looping: None,
+            };
+            let mut left = first_left.clone();
+            let mut right = first_right.clone();
+            left.resize(STEP * 2, 0.0);
+            right.resize(STEP * 2, 0.0);
+            for (chunk, (left, right)) in left.chunks_mut(293).zip(right.chunks_mut(293)).enumerate() {
+                let at = (chunk * 293) as u64;
+                plugin.transport_fx(&source.advanced(at, RATE));
+                plugin.process_fx(RATE, left, right);
+            }
+            (left, right)
+        };
+        let audio = render(&session);
+        for (input, rendered) in [(&first_left, &audio.0), (&first_right, &audio.1)] {
+            assert_eq!(input, &rendered[..STEP]);
+            let error = rendered[STEP..].iter().zip(input.iter().rev())
+                .map(|(actual, expected)| (actual - expected).abs()).fold(0.0f32, f32::max);
+            assert!(error < 1e-6, "reverse PCM distance: {error}");
+        }
+        let onset = audio.0[STEP..].iter().position(|sample| sample.abs() > 1e-4).unwrap() + STEP;
+        assert_eq!(onset, 2 * STEP - active.end);
+        eprintln!("sparse reverse first nonzero frame: {onset}, amplitude: {:.3}", audio.0[onset]);
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("Repeat.lemon");
+        let (saved, notice) = project_io::save(&mut session, &path);
+        assert!(saved.is_ok(), "{notice}");
+        let mut reopened = new(Project::default());
+        project_io::open_headless(&mut reopened, &path).unwrap();
+        sync_wrapped(&mut reopened);
+        reopened.plugins.set_offline(true);
+        assert!(render(&reopened) == audio, "reopened direction, wet mix and dry signal");
     }
 
     /// A wrapped plugin is found by class id, else by file and name, else by name.
