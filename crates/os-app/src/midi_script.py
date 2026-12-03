@@ -50,11 +50,53 @@ class Daw:
         self.send_message(0x90 if on else 0x80, channel, note, velocity)
 
 
-def install_public_modules(daw, input_name):
+def install_public_modules(daw, input_name, transport_snapshot):
     transport = ModuleType("transport")
     transport.start = daw.play
     transport.stop = daw.stop
     transport.isPlaying = lambda: daw._playing
+
+    song = transport_snapshot["song"]
+    timelines = (transport_snapshot["pattern"], transport_snapshot["arrangement"])
+
+    def toggle_mode():
+        nonlocal song
+        song = not song
+        daw._add(action="transport_mode", song=song)
+
+    def song_length(mode):
+        if mode != 2:
+            raise ValueError("getSongLength supports absolute ticks (mode 2)")
+        return timelines[song]["length"]
+
+    def song_pos(mode=-1):
+        timeline = timelines[song]
+        if mode == 2:
+            return timeline["position"]
+        if mode != -1:
+            raise ValueError("getSongPos supports normalized position (-1) or absolute ticks (2)")
+        return min(1.0, timeline["position"] / timeline["length"]) if timeline["length"] else 0.0
+
+    def seek(position, mode=-1):
+        timeline = timelines[song]
+        length = timeline["length"]
+        if not length:
+            raise ValueError("The current playback timeline is empty")
+        if mode not in (-1, 2):
+            raise ValueError("setSongPos supports normalized position (-1) or absolute ticks (2)")
+        limit = 1 if mode == -1 else length
+        if type(position) not in (int, float) or not 0 <= position <= limit or not math.isfinite(position):
+            raise ValueError(f"Playback position must be finite and between 0 and {limit}")
+        ticks = math.floor((position * length if mode == -1 else position) + 0.5)
+        ticks = min(ticks, length - 1)
+        daw._add(action="transport_position", song=song, ticks=ticks)
+        timeline["position"] = ticks
+
+    transport.getLoopMode = lambda: int(song)
+    transport.setLoopMode = toggle_mode
+    transport.getSongPos = song_pos
+    transport.setSongPos = seek
+    transport.getSongLength = song_length
 
     def midi_out_msg(*values):
         if len(values) == 1:
@@ -88,6 +130,7 @@ def install_public_modules(daw, input_name):
     midi.MIDI_CHANAFTERTOUCH = 0xD0
     midi.MIDI_PITCHBEND = 0xE0
     midi.PIM_None = 0
+    midi.SONGLENGTH_ABSTICKS = 2
     sys.modules.update(transport=transport, device=device, midi=midi)
 
 
@@ -196,7 +239,7 @@ def run(payload):
     try:
         scope = {"__name__": "__main__", "__file__": payload["filename"]}
         daw = Daw(payload["has_output"], payload["playing"], payload["state"])
-        install_public_modules(daw, payload["input_name"])
+        install_public_modules(daw, payload["input_name"], payload["transport"])
         install_mixer(daw, payload["mixer"])
         handled = []
         with contextlib.redirect_stdout(console), contextlib.redirect_stderr(console):

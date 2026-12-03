@@ -26,6 +26,7 @@ use crate::{
 };
 
 mod mixer;
+mod transport;
 
 const MAX_WAITING: usize = 64;
 const MAX_COMMANDS: usize = 128;
@@ -57,6 +58,7 @@ struct Batch {
     result: Receiver<Result<(Report, Arc<str>), String>>,
     deferred: Vec<Option<Ev>>,
     mixer: Arc<mixer::Snapshot>,
+    transport: transport::Snapshot,
 }
 
 struct Callback {
@@ -112,6 +114,8 @@ enum Command {
     Play,
     Stop,
     TogglePlay,
+    TransportMode { song: bool },
+    TransportPosition { song: bool, ticks: u32 },
     MixerSelect { track: u16, scroll: bool },
     MixerSet { track: u16, volume: Option<f64>, pan: Option<f64>, muted: Option<bool> },
     SendMessage { midi_id: u8, channel: u8, data1: u8, data2: u8 },
@@ -123,6 +127,7 @@ enum Effect {
     TogglePlay,
     Send([u8; 3]),
     Mixer(mixer::Edit),
+    Navigation(transport::Edit),
 }
 
 impl Command {
@@ -131,6 +136,8 @@ impl Command {
             Self::Play => Effect::Play,
             Self::Stop => Effect::Stop,
             Self::TogglePlay => Effect::TogglePlay,
+            Self::TransportMode { song } => Effect::Navigation(transport::Edit::Mode(song)),
+            Self::TransportPosition { song, ticks } => Effect::Navigation(transport::Edit::Position { song, ticks }),
             Self::MixerSelect { track, scroll } => Effect::Mixer(mixer::Edit::Select { track, scroll }),
             Self::MixerSet { track, volume, pan, muted } => Effect::Mixer(mixer::Edit::levels(track, volume, pan, muted)?),
             Self::SendMessage { midi_id, channel, data1, data2 } => {
@@ -182,7 +189,9 @@ pub(crate) fn start(app: &mut App, ports: Ports, path: PathBuf) {
         pending: None, waiting: VecDeque::new(), cancelled: Arc::default(),
         consume_cc: false, state: Default::default(), port, opened: Instant::now(),
     };
-    controller.launch(Vec::new(), output_enabled(app), playing(app), mixer::Snapshot::take(&mut app.state));
+    let mixer = mixer::Snapshot::take(&mut app.state);
+    let transport = transport::Snapshot::take(&app.state);
+    controller.launch(Vec::new(), output_enabled(app), playing(app), mixer, transport);
     app.state.midi.script_label = Some("Checking script…".into());
     app.midi_script = Some(controller);
     app.invalidate();
@@ -309,6 +318,13 @@ pub(crate) fn tick(app: &mut App) {
             Ok(effects) => effects,
             Err(error) => return fail(app, error, &report.output),
         };
+        let navigation = effects.iter().filter_map(|effect| match effect {
+            Effect::Navigation(edit) => Some(edit),
+            _ => None,
+        });
+        if let Err(error) = batch.transport.validate(&app.state, navigation) {
+            return fail(app, error, &report.output);
+        }
         let snapshot = Arc::clone(&batch.mixer);
         let edits = effects.iter().filter_map(|effect| match effect {
             Effect::Mixer(edit) => Some(edit),
@@ -344,7 +360,9 @@ pub(crate) fn tick(app: &mut App) {
     let Some(controller) = &mut app.midi_script else { return };
     if controller.pending.is_none() && !controller.waiting.is_empty() {
         let events = controller.waiting.drain(..).collect();
-        controller.launch(events, has_output, playing, mixer::Snapshot::take(&mut app.state));
+        let mixer = mixer::Snapshot::take(&mut app.state);
+        let transport = transport::Snapshot::take(&app.state);
+        controller.launch(events, has_output, playing, mixer, transport);
     }
 }
 
@@ -362,6 +380,11 @@ fn apply(app: &mut App, effects: Vec<Effect>) {
             Effect::TogglePlay => app.act(Action::Play),
             Effect::Send(bytes) => feedback.push(bytes),
             Effect::Mixer(_) => {},
+            Effect::Navigation(transport::Edit::Mode(song)) => {
+                app.act(Action::PatSong(song));
+                app.invalidate();
+            }
+            Effect::Navigation(transport::Edit::Position { ticks, .. }) => app.set_song_pos(ticks, true),
         }
     }
     if !feedback.is_empty() && let Some(port) = output(app) {
@@ -371,7 +394,10 @@ fn apply(app: &mut App, effects: Vec<Effect>) {
 }
 
 impl Controller {
-    fn launch(&mut self, callbacks: Vec<Callback>, has_output: bool, playing: bool, mixer: mixer::Snapshot) {
+    fn launch(
+        &mut self, callbacks: Vec<Callback>, has_output: bool, playing: bool,
+        mixer: mixer::Snapshot, transport: transport::Snapshot,
+    ) {
         let (tx, rx) = mpsc::channel();
         let path = self.path.clone();
         let source = self.source.clone();
@@ -382,7 +408,7 @@ impl Controller {
         let (events, deferred): (Vec<_>, Vec<_>) = callbacks.into_iter().map(|call| (call.event, call.defer)).unzip();
         let initial = self.source.is_none();
         let mixer = Arc::new(mixer);
-        self.pending = Some(Batch { result: rx, deferred, mixer: Arc::clone(&mixer) });
+        self.pending = Some(Batch { result: rx, deferred, mixer: Arc::clone(&mixer), transport });
         let _ = std::thread::spawn(move || {
             let reply = (|| {
                 let source = source.map_or_else(|| script_python::load(&path), Ok)?;
@@ -396,6 +422,7 @@ impl Controller {
                     "events": events,
                     "state": state,
                     "mixer": &*mixer,
+                    "transport": transport,
                 });
                 let report = script_python::run(include_str!("midi_script.py"), &input, 64 * 1024, RUN_LIMIT, &cancelled, LOG)?;
                 Ok((report, source))
@@ -873,6 +900,103 @@ def OnMidiMsg(event):
         assert_eq!(generation(&app), initial);
         assert_eq!(app.state.session.history.done, user_history);
         assert!(app.state.script_output.page(25).any(|line| line.contains("finite and between -1 and 1")));
+    }
+
+    const TRANSPORT_RIG: &str = r#"
+import midi
+import transport
+
+def OnMidiMsg(event):
+    if event.midiId != 0xB0:
+        return
+    if event.data1 == 33:
+        assert transport.getLoopMode() == 0
+        assert transport.getSongLength(midi.SONGLENGTH_ABSTICKS) == 384
+        transport.setLoopMode()
+        assert transport.getLoopMode() == 1
+        assert transport.getSongLength(midi.SONGLENGTH_ABSTICKS) == 768
+        transport.setSongPos(0.5)
+        assert transport.getSongPos(midi.SONGLENGTH_ABSTICKS) == 384
+        transport.start()
+    elif event.data1 == 34:
+        assert transport.getLoopMode() == 1
+        transport.stop()
+        transport.setSongPos(480, midi.SONGLENGTH_ABSTICKS)
+        assert transport.getSongPos() == 0.625
+    elif event.data1 == 35:
+        assert transport.getSongPos(midi.SONGLENGTH_ABSTICKS) == 480
+        transport.setLoopMode()
+        transport.setSongPos(1)
+        assert transport.getSongPos(midi.SONGLENGTH_ABSTICKS) == 383
+    elif event.data1 == 36:
+        transport.setSongPos(0.5)
+        transport.start()
+    elif event.data1 == 37:
+        transport.setSongPos(float("nan"))
+        transport.start()
+"#;
+
+    fn transport_app() -> App {
+        use os_model::{Clip, ClipSource};
+        let mut app = simulated_app();
+        app.act(Action::PatSong(false));
+        crate::edit::patterns::pat_mut(&mut app.state.session, 1).length = Some(384);
+        crate::edit::playlist::arr_mut(&mut app.state.session).clips = vec![Clip::new(384, 384, 0, ClipSource::Pattern(1))];
+        app.mark_saved();
+        app
+    }
+
+    #[test]
+    fn controller_transport_changes_mode_and_seeks_through_normal_transport() {
+        if !have_python() { return; }
+        let fixture = Fixture::new(TRANSPORT_RIG);
+        let mut app = transport_app();
+        selected_fixture(&mut app, &fixture);
+        let initial = generation(&app);
+        let history = app.state.session.history.done;
+        let idle = |app: &App| app.midi_script.as_ref().is_some_and(|c| c.pending.is_none() && c.waiting.is_empty());
+
+        message(&mut app, "Controls", [0xb1, 33, 127]);
+        wait(&mut app, tick, idle);
+        assert!(app.state.song_mode());
+        assert_eq!(app.state.session.song_pos, 384);
+        assert_eq!(generation(&app), initial + 1);
+        message(&mut app, "Controls", [0xb1, 34, 127]);
+        wait(&mut app, tick, idle);
+        assert_eq!(app.state.session.song_pos, 480);
+        assert_eq!(generation(&app), initial + 2);
+        message(&mut app, "Controls", [0xb1, 35, 127]);
+        wait(&mut app, tick, idle);
+        assert!(!app.state.song_mode());
+        assert_eq!((app.state.session.pat_pos, app.state.session.song_pos), (383, 480));
+        assert_eq!(generation(&app), initial + 2);
+        assert_eq!(app.state.session.history.done, history);
+        assert!(!app.unsaved());
+    }
+
+    #[test]
+    fn controller_navigation_rejects_stale_and_invalid_positions() {
+        if !have_python() { return; }
+        let fixture = Fixture::new(TRANSPORT_RIG);
+        let mut app = transport_app();
+        selected_fixture(&mut app, &fixture);
+        let initial = generation(&app);
+
+        message(&mut app, "Controls", [0xb1, 36, 127]);
+        tick(&mut app);
+        assert!(app.midi_script.as_ref().unwrap().pending.is_some());
+        app.set_song_pos(80, true);
+        wait(&mut app, tick, |app| app.midi_script.is_none());
+        assert_eq!(app.state.session.pat_pos, 80);
+        assert_eq!(generation(&app), initial);
+        assert!(app.state.script_output.page(25).any(|line| line.contains("position or timeline changed")));
+
+        selected_fixture(&mut app, &fixture);
+        message(&mut app, "Controls", [0xb1, 37, 127]);
+        wait(&mut app, tick, |app| app.midi_script.is_none());
+        assert_eq!(app.state.session.pat_pos, 80);
+        assert_eq!(generation(&app), initial);
+        assert!(app.state.script_output.page(25).any(|line| line.contains("Playback position must be finite")));
     }
 
     #[cfg(all(feature = "midi-io", unix))]

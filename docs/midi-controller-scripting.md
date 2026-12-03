@@ -82,6 +82,19 @@ def OnMidiMsg(event):
             device.midiOutMsg(midi.MIDI_CONTROLCHANGE, event.midiChan, 20, event.data2)
 ```
 
+### Transport navigation
+
+The transport module also reads and moves the song-position slider. Its range ends at the current pattern's end in PAT mode or at the last clip's end in SONG mode.
+
+| Call | Supported behavior |
+| --- | --- |
+| `transport.getLoopMode()`, `transport.setLoopMode()` | Read or toggle PAT (0) and SONG (1), as the toolbar switch does |
+| `transport.getSongPos(mode=-1)` | Read position within the current mode. Use default mode `-1` for 0–1, or `midi.SONGLENGTH_ABSTICKS` (2) for project ticks. |
+| `transport.setSongPos(position, mode=-1)` | Move to a finite normalized position or project tick. The end maps to the final playable tick. |
+| `transport.getSongLength(midi.SONGLENGTH_ABSTICKS)` | Read the full slider length in project ticks. An empty arrangement has length 0. |
+
+The read snapshot uses the playback cursor when the current mode is playing, and the stored position otherwise. Reads in a batch see earlier script seeks and mode switches. The app applies seeks and mode changes through its regular transport controls, including song-jump quantization when enabled. An empty timeline cannot seek. A mode, timebase, target timeline, range, or stored position that changed while a requested seek was queued causes the batch to be rejected. The supported time units are normalized position and absolute ticks.
+
 ### Mixer controls
 
 Import `mixer` to read or change the visible mixer tracks. Track 0 is Master, and the hidden Current utility track is outside this snapshot.

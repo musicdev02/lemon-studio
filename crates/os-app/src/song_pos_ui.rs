@@ -16,7 +16,11 @@ use crate::song_pos::*;
 /// The range in ticks: the song's length (the end of the last clip) in SONG mode, `None` while the playlist is empty
 /// (the slider is disabled); the current pattern's length in PAT mode (§2).
 pub fn range(s: &State) -> Option<u32> {
-    if s.song_mode() {
+    range_in(s, s.song_mode())
+}
+
+pub(crate) fn range_in(s: &State, song: bool) -> Option<u32> {
+    if song {
         crate::edit::playlist::clips(&s.session).iter().map(|c| c.end()).max().filter(|&e| e > 0)
     } else {
         Some(crate::edit::notes::pattern_length(&s.session, s.pattern()).max(1))
