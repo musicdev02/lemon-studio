@@ -1579,6 +1579,11 @@ impl Plugin {
         if self.host_data.latency.swap(false, Ordering::AcqRel) && self.rate != 0 {
             self.read_latency();
         }
+        self.refresh_audio_setup();
+    }
+
+    /// Services requested activation and port changes on the main thread.
+    fn refresh_audio_setup(&mut self) {
         let wanted = self.wanted_rate.swap(0, Ordering::AcqRel);
         let restart = self.host_data.restart.swap(false, Ordering::AcqRel);
         if wanted != 0 && wanted != self.rate {
@@ -1737,6 +1742,13 @@ impl Plugin {
             // so the UI can close an open edit, and leave scheduled timeline automation in its own queue.
             self.param_queue.clear();
             self.param_out.retain(|event| !matches!(event, OutEv::Value(..)));
+            // A preset can request reactivation, or announce a new layout while inactive. Complete that setup
+            // before the caller can render or inspect the new output ports.
+            if self.host_data.restart.load(Ordering::Acquire)
+                || (self.rate == 0 && self.host_data.audio_ports_changed.load(Ordering::Acquire))
+            {
+                self.refresh_audio_setup();
+            }
             self.host_data.attention.raise();
         }
         restored
@@ -3327,6 +3339,54 @@ mod tests {
             }
         }.unwrap();
         lib.create(multi_mock::LAYOUT_ID.to_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn clap_preset_audio_restart_is_ready_before_the_first_block() {
+        use os_engine::HostedEffect as _;
+        use os_host::Plugin as _;
+        let lib = match std::env::var_os("OS_CLAP_PRESET_IO_FIXTURE") {
+            Some(path) => Library::load(Path::new(&path)),
+            None => {
+                let entry = (&multi_mock::ENTRY as *const clap_plugin_entry).cast();
+                unsafe { Library::from_entry(entry, Path::new("Preset I-O Test.clap")) }
+            }
+        }.unwrap();
+        let state = |gain: &[u8]| [&(gain.len() as u64).to_le_bytes()[..], gain].concat();
+        for active in [true, false] {
+            let mut effect = Plugin::new(&lib, multi_mock::LAYOUT_ID.to_str().unwrap()).unwrap();
+            if active {
+                assert!(effect.activate(48_000));
+                effect.process_fx(48_000, &mut [0.25; 64], &mut [-0.125; 64]);
+            }
+            assert_eq!(effect.extra_outputs_fx(), 0);
+            effect.param_fx(97, 0, 0.125);
+            assert!(effect.load_state(&state(b"0.5")));
+            let names = effect.extra_output_names();
+            assert!(active || effect.activate(48_000));
+
+            let (mut l, mut r) = ([0.25; 64], [-0.125; 64]);
+            let mut aux = [9.0; 128];
+            assert!(effect.process_fx_buses(48_000, &mut l, &mut r, &[], &mut aux));
+            eprintln!("CLAP first block after active={active} preset: {names:?}, main {:?}, aux {:?}", (l[0], r[0]), (aux[0], aux[64]));
+            assert_eq!(names, ["Snare"]);
+            assert_eq!((l, r), ([0.125; 64], [-0.0625; 64]));
+            assert_eq!((&aux[..64], &aux[64..]), (&[0.5; 64][..], &[-0.5; 64][..]));
+
+            l.fill(0.25);
+            r.fill(-0.125);
+            assert!(effect.process_fx_buses(48_000, &mut l, &mut r, &[], &mut aux));
+            let points: Vec<_> = effect.pvals.iter().map(|p| (p.header.time, p.param_id, p.value)).collect();
+            assert_eq!(points, [(33, multi_mock::GAIN, 0.25)]);
+            assert_eq!((l[63], r[63]), (0.0625, -0.03125));
+
+            assert!(effect.load_state(&state(b"2")));
+            assert_eq!(effect.extra_outputs_fx(), 0);
+            l.fill(0.25);
+            r.fill(-0.125);
+            assert!(effect.process_fx_buses(48_000, &mut l, &mut r, &[], &mut aux));
+            assert_eq!((l, r, aux), ([0.5; 64], [-0.25; 64], [0.0; 128]));
+        }
     }
 
     #[test]

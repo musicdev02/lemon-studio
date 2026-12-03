@@ -169,13 +169,7 @@ unsafe fn apply_gain(plugin: *const clap_plugin, input: *const clap_input_events
             if header.space_id == CLAP_CORE_EVENT_SPACE_ID && header.type_ == CLAP_EVENT_PARAM_VALUE {
                 let event = &*std::ptr::from_ref(header).cast::<clap_event_param_value>();
                 if event.param_id == GAIN {
-                    let state = gain_state(plugin);
-                    state.value = event.value;
-                    if state.active && state.can_change_layout && (state.value < 1.0) != state.extra_output {
-                        ((*state.host).request_restart.unwrap())(state.host);
-                    } else if !state.active {
-                        update_layout(state);
-                    }
+                    set_gain(gain_state(plugin), event.value);
                 }
             }
         }
@@ -249,7 +243,7 @@ unsafe extern "C" fn load(plugin: *const clap_plugin, stream: *const clap_istrea
         return false;
     }
     let Some(value) = std::str::from_utf8(&text[..len as usize]).ok().and_then(|s| s.parse().ok()) else { return false; };
-    unsafe { *gain(plugin) = value };
+    set_gain(unsafe { gain_state(plugin) }, value);
     true
 }
 
@@ -321,6 +315,17 @@ unsafe extern "C" fn deactivate_layout(p: *const clap_plugin) {
     let state = unsafe { gain_state(p) };
     state.active = false;
     update_layout(state);
+}
+
+fn set_gain(state: &mut GainState, value: f64) {
+    state.value = value;
+    if state.can_change_layout && (value < 1.0) != state.extra_output {
+        if state.active {
+            unsafe { ((*state.host).request_restart.unwrap())(state.host) };
+        } else {
+            update_layout(state);
+        }
+    }
 }
 
 fn update_layout(state: &mut GainState) {
