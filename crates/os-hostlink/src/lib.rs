@@ -140,6 +140,14 @@ pub fn post_audio(path: &str, to: AudioTo) {
     }
 }
 
+/// Withdraws one audio file after its notification was refused. True when the host has not taken it yet.
+pub fn cancel_audio(path: &str) -> bool {
+    let Ok(mut outbox) = OUTBOX.lock() else { return false };
+    let Some(index) = outbox.iter().position(|(queued, _)| queued == path) else { return false };
+    outbox.remove(index);
+    true
+}
+
 /// Host (or a plugin whose message went unanswered): the files posted since the last call, oldest first.
 pub fn take_audio() -> Vec<(String, AudioTo)> {
     OUTBOX.lock().map(|mut o| std::mem::take(&mut *o)).unwrap_or_default()
