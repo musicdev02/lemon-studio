@@ -866,7 +866,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "vst2"))]
     fn native_virtual_midi_port_plays_a_vst2_from_a_saved_midi_out_track() {
         use crate::control::{Command, run_in, settle_in};
         use crate::lemon_midi_out::{self as midi, Live, MidiOutInstrument};
