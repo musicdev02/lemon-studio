@@ -316,6 +316,7 @@ pub const SOURCE_CODE: &str = "Source code";
 /// About: which build this is and how it is kept up to date (`crate::update`).
 fn update_lines() -> Vec<Row> {
     let how = match (crate::version::CHANNEL, crate::update::enabled()) {
+        (Some("beta"), _) => "Beta build. Install newer beta downloads manually.".to_string(),
         (Some("nightly"), true) => "A nightly build of main. It updates itself from the nightly releases.".to_string(),
         (Some(_), true) => format!("It updates itself from the {} releases.", crate::version::releases()),
         _ => "Built from its source code: it doesn't update itself (git pull, then build it again).".to_string(),

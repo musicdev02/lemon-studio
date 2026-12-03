@@ -47,7 +47,7 @@ const SKIPPED_KEY: &str = "update_skipped_version";
 
 /// Whether this build updates itself: a release build carrying its updater.
 pub fn enabled() -> bool {
-    CHANNEL.is_some() && UPDATER.is_some()
+    matches!(CHANNEL, Some("stable" | "nightly")) && UPDATER.is_some()
 }
 
 /// `<user folder>/Updates/<channel>`: the updater, the download, the outcome of the last update. A folder per channel:

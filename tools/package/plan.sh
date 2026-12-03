@@ -9,6 +9,7 @@
 #   GITHUB_REF, GITHUB_REF_NAME   what the run is on: a tag vMAJOR.MINOR.PATCH, or main for a nightly
 #   FORCE=true                    a nightly even if main has not moved
 #   DRY_RUN=true                  a rehearsal: builds but publishes nothing, so it may run on any branch
+#   BETA_CANDIDATE=<full SHA>     package the checked-out codex-dex commit for manual beta distribution
 #   REHEARSE_TAG=v1.2.3           with DRY_RUN: plan as that tag, which need not exist yet
 #
 # Prints what it decided, and writes channel, version, tag, previous, sha and skip to $GITHUB_OUTPUT.
@@ -27,7 +28,17 @@ fi
 
 sha=$(git rev-parse HEAD)
 skip=false
-if [[ "$ref" == refs/tags/* ]]; then
+if [ -n "${BETA_CANDIDATE:-}" ]; then
+    if [ "$ref" != refs/heads/codex-dex ] || [ "${DRY_RUN:-}" != true ] || [ "$sha" != "$BETA_CANDIDATE" ]; then
+        echo "::error::Beta packaging requires a codex-dex package-only run at the exact verified commit"
+        exit 1
+    fi
+    channel=beta
+    version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml | tr -d '\r')
+    [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+    tag=codex-dex-beta-${sha:0:8}
+    previous=
+elif [[ "$ref" == refs/tags/* ]]; then
     channel=stable
     tag=$name
     if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then

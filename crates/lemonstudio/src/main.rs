@@ -1802,7 +1802,9 @@ pub fn run() {
     let first = std::env::args_os().nth(1);
     match first.as_deref().and_then(std::ffi::OsStr::to_str) {
         Some("--version" | "-V") => {
-            println!("{} {}", os_session::version::NAME, os_session::version::VERSION);
+            use os_session::version;
+            let shown = if version::CHANNEL == Some("beta") { version::staged() } else { version::VERSION };
+            println!("{} {shown}", version::NAME);
             return;
         }
         Some("--help" | "-h") => {

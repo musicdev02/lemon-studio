@@ -36,6 +36,10 @@ on:
         description: "Package codex-dex previews without the release updater"
         type: boolean
         default: false
+      beta_candidate:
+        description: Full SHA of the locally verified codex-dex beta candidate
+        type: string
+        default: ""
       preview_source_run:
         description: "Use the source revision from this codex-dex preview run"
         type: string
@@ -84,6 +88,15 @@ jobs:
         if: inputs.branch_preview
         run: test "$GITHUB_REF" = refs/heads/codex-dex
 
+      - name: Check beta scope
+        if: inputs.beta_candidate != ''
+        env:
+          BRANCH_PREVIEW: ${{ inputs.branch_preview }}
+          SOURCE_RUN: ${{ inputs.preview_source_run }}
+        run: |
+          test "$BRANCH_PREVIEW" = true
+          test -z "$SOURCE_RUN"
+
       - name: Validate preview source
         id: recovery
         if: inputs.preview_source_run != ''
@@ -119,6 +132,7 @@ jobs:
           FORCE: ${{ inputs.force }}
           DRY_RUN: ${{ inputs.dry_run || inputs.branch_preview }}
           REHEARSE_TAG: ${{ inputs.rehearse_tag }}
+          BETA_CANDIDATE: ${{ inputs.beta_candidate }}
         run: bash tools/package/plan.sh
 
   build:
@@ -171,7 +185,10 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${{ inputs.branch_preview }}" = true ]; then
-            unset LEMON_CHANNEL LEMON_VERSION LEMON_UPDATE_KEY
+            unset LEMON_UPDATE_KEY
+            if [ "$LEMON_CHANNEL" != beta ]; then
+              unset LEMON_CHANNEL LEMON_VERSION
+            fi
           else
             ext=""; [ "$RUNNER_OS" = Windows ] && ext=.exe
             export LEMON_UPDATER="$GITHUB_WORKSPACE/target/release/lemonstudio-updater$ext"
@@ -210,7 +227,7 @@ jobs:
           fi
 
       - name: Build the plugins
-        if: inputs.preview_source_run == ''
+        if: inputs.preview_source_run == '' && needs.plan.outputs.channel != 'beta'
         run: cargo run --release --locked -p bundle-plugins
 
       - name: Package
@@ -240,7 +257,7 @@ jobs:
               ditto -c -k --keepParent "target/bundled/$app.app" "dist/LemonStudio-$v-$PLATFORM.zip"
               ;;
           esac
-          if [ -n "${{ needs.plan.outputs.source_sha }}" ]; then exit 0; fi
+          if [ -n "${{ needs.plan.outputs.source_sha }}" ] || [ "$LEMON_CHANNEL" = beta ]; then exit 0; fi
           p="plugins/LemonStudio-Plugins-$v"
           for b in target/bundled/*.vst3; do cp -R "$b" "$p/VST3/"; done
           for b in target/bundled/*.clap; do cp -R "$b" "$p/CLAP/"; done
@@ -252,6 +269,33 @@ jobs:
             *) (cd plugins && zip -qry "../dist/LemonStudio-Plugins-$v-$PLATFORM.zip" "LemonStudio-Plugins-$v") ;;
           esac
           ls -l dist
+
+      - name: Verify the packaged beta executable
+        if: needs.plan.outputs.channel == 'beta'
+        env:
+          OPENSTUDIO_USER_DIR: ${{ runner.temp }}/lemon-beta
+        run: |
+          set -euo pipefail
+          expected="Lemon Studio $LEMON_VERSION (beta)"
+          case "$RUNNER_OS" in
+            Windows)
+              test -s dist/LemonStudio.exe
+              ./dist/LemonStudio.exe --version
+              ;;
+            Linux)
+              version=$(APPIMAGE_EXTRACT_AND_RUN=1 ./dist/LemonStudio.AppImage --version)
+              test "$version" = "$expected"
+              ;;
+            macOS)
+              check=$(mktemp -d)
+              ditto -x -k "dist/LemonStudio-$LEMON_VERSION-$PLATFORM.zip" "$check"
+              app="$check/Lemon Studio.app"
+              codesign --verify "$app"
+              executable="$app/Contents/MacOS/lemonstudio"
+              test "$(lipo -archs "$executable")" = arm64
+              test "$("$executable" --version)" = "$expected"
+              ;;
+          esac
 
       - uses: actions/upload-artifact@v4
         with:

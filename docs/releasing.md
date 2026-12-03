@@ -136,6 +136,16 @@ The website's download buttons come alive at its next rebuild, 05:30 UTC each ni
 An update needs two builds. With the first nightly installed on each system, publish a second by hand with *force*, and
 check that each one offers it, installs it and starts again.
 
+## Packaging a codex-dex beta
+
+After the Linux verification passes, dispatch Release on `codex-dex` with **Branch preview** enabled and
+**Beta candidate** set to the full SHA that passed. The plan requires that exact checkout. One run
+produces the Windows executable, Linux AppImage, and Apple silicon app ZIP. The packaging jobs check
+that the packaged executables start, and the macOS job verifies the bundle signature and architecture.
+
+Review all three artifacts before publishing the GitHub prerelease named `codex-dex-beta-<short SHA>`.
+Set the tag to the verified source commit. Beta packages are installed and updated manually.
+
 ## Making a tagged release
 
 1. Set `version` under `[workspace.package]` in `Cargo.toml`, e.g. `0.1.0`, run `cargo check` so that `Cargo.lock`

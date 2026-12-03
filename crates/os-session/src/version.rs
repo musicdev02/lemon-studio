@@ -5,7 +5,7 @@
 //! Which Lemon Studio this is. The release workflow (`.github/workflows/release.yml`) builds with `LEMON_CHANNEL`
 //! (`nightly` or `stable`) and `LEMON_VERSION` set: a nightly's version is dated, `YEAR.MONTH.DAY.N`; a tagged
 //! release's is semantic, `MAJOR.MINOR.PATCH` (the workspace's `version`), and while its major version is 0 it is an
-//! alpha. A build from source has neither: it is the workspace's version and belongs to no channel, so it never updates
+//! alpha. A manual beta uses the `beta` channel. A build from source has neither: it is the workspace's version and belongs to no channel, so it never updates
 //! itself (`crate::update`).
 
 /// This build's version.
@@ -14,7 +14,7 @@ pub const VERSION: &str = match option_env!("LEMON_VERSION") {
     None => env!("CARGO_PKG_VERSION"),
 };
 
-/// The release channel this build came from: `nightly` or `stable`; None for a build from source.
+/// The release channel: `nightly`, `stable` or a manually installed `beta`. None for a build from source.
 pub const CHANNEL: Option<&str> = option_env!("LEMON_CHANNEL");
 
 /// Whether this is a nightly build, which has its own name, icon and splash.
@@ -36,6 +36,7 @@ pub fn text() -> &'static str {
 fn releases_of(channel: Option<&str>, version: &str) -> &'static str {
     match channel {
         Some("nightly") => "nightly",
+        Some("beta") => "beta",
         _ if version.starts_with("0.") => "alpha",
         _ => "stable",
     }
@@ -51,6 +52,7 @@ pub fn releases() -> &'static str {
 fn stage_of(channel: Option<&str>, version: &str) -> Option<&'static str> {
     match channel {
         Some("stable") => (releases_of(channel, version) == "alpha").then_some("alpha"),
+        Some("beta") => Some("beta"),
         _ => Some("pre-alpha"),
     }
 }
@@ -81,6 +83,7 @@ mod tests {
         assert_eq!(stage_of(Some("stable"), "0.1.0"), Some("alpha"));
         assert_eq!(stage_of(Some("stable"), "0.12.3"), Some("alpha"));
         assert_eq!(stage_of(Some("stable"), "1.0.0"), None);
+        assert_eq!(stage_of(Some("beta"), "0.0.1"), Some("beta"));
         assert_eq!(stage_of(Some("stable"), "10.0.0"), None);
         assert_eq!(stage_of(Some("nightly"), "2026.11.8.1"), Some("pre-alpha"));
         assert_eq!(stage_of(None, "0.0.1"), Some("pre-alpha"));

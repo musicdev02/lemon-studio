@@ -25,7 +25,7 @@ fails=0
 run() {
     local out=$work/out
     : >"$out"
-    if (cd "$work/repo" && env -u FORCE -u DRY_RUN -u REHEARSE_TAG GITHUB_OUTPUT="$out" "$@" bash "$plan" >/dev/null 2>&1); then
+    if (cd "$work/repo" && env -u FORCE -u DRY_RUN -u REHEARSE_TAG -u BETA_CANDIDATE GITHUB_OUTPUT="$out" "$@" bash "$plan" >/dev/null 2>&1); then
         tr -d '\r' <"$out" | grep -E '^(channel|version|tag|previous|skip)=' | sed 's/^[a-z]*=//' | paste -sd' ' -
     else
         echo failed
@@ -94,6 +94,14 @@ tag() { echo "GITHUB_REF=refs/tags/$1 GITHUB_REF_NAME=$1"; }
     git commit -q --allow-empty -m three
     expect "a tag off main is refused" failed $(tag v0.1.0)
     expect "but can be rehearsed" "stable 0.1.0 v0.1.0 v0.0.9 false" $(tag v0.1.0) DRY_RUN=true
+
+    git switch -q -c codex-dex
+    sha=$(git rev-parse HEAD)
+    beta="GITHUB_REF=refs/heads/codex-dex GITHUB_REF_NAME=codex-dex"
+    expect "beta packages the verified SHA" "beta 0.1.0 codex-dex-beta-${sha:0:8}  false" $beta DRY_RUN=true BETA_CANDIDATE="$sha"
+    expect "beta rejects a different SHA" failed $beta DRY_RUN=true BETA_CANDIDATE="$(git rev-parse HEAD^)"
+    expect "beta rejects main" failed $main DRY_RUN=true BETA_CANDIDATE="$sha"
+    expect "beta requires package-only mode" failed $beta BETA_CANDIDATE="$sha"
 }
 
 # The manifest: the app's three programs, not the plugin zips or anything else.
