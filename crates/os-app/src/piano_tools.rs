@@ -43,6 +43,7 @@ pub enum NCmd {
     PreviewDuringPlayback,
     ResizeFromLeft,
     AddMarker,
+    PatternLength { pattern: u16, tick: u32, explicit: bool },
     TimeSignature,
     /// The magnet button's menus (spec: ui/piano-snap.md): the snap setting, a stock length for new notes.
     Snap(crate::snap::EditorSnap),
@@ -89,6 +90,26 @@ fn item(label: &'static str, c: NCmd) -> PItem {
 fn marker_menu_item(s: &State) -> PItem {
     let marker = item("Add time marker", NCmd::AddMarker).key("Alt+T");
     if s.song_mode() { marker.off() } else { marker }
+}
+
+fn marker_pattern(s: &State, pattern: u16, tick: u32) -> Option<&os_model::Pattern> {
+    if s.song_mode() || s.pattern() != pattern {
+        return None;
+    }
+    s.session.project.pattern(pattern)
+        .filter(|p| p.length == Some(tick) || p.markers.iter().any(|m| m.position == tick))
+}
+
+/// The right-click menu for a pattern's ruler marker.
+pub fn marker_menu(s: &State, pattern: u16, tick: u32, x: f32, y: f32) -> Option<Popup> {
+    let p = marker_pattern(s, pattern, tick)?;
+    let set = item("Set pattern length here", NCmd::PatternLength { pattern, tick, explicit: true });
+    let reset = item("Reset pattern length to Auto", NCmd::PatternLength { pattern, tick, explicit: false });
+    let items = vec![
+        if tick == 0 || p.length == Some(tick) { set.off() } else { set },
+        if p.length.is_none() { reset.off() } else { reset },
+    ];
+    Some(Popup { x, y, items, sub: None, scroll: [0; 2] })
 }
 
 /// Colour names and swatches for the sixteen stored note groups. Group zero uses the theme's default note colour.
@@ -545,6 +566,22 @@ pub fn run(app: &mut App, cmd: NCmd) -> Option<String> {
             let transport = &s.session.transport;
             let tick = if transport.playing() && !transport.song() { transport.tick() as u32 } else { s.session.pat_pos };
             return Some(add_marker(app, tick));
+        }
+        NCmd::PatternLength { pattern, tick, explicit } => {
+            let p = marker_pattern(s, pattern, tick)?;
+            let length = explicit.then_some(tick);
+            if length == Some(0) || p.length == length {
+                return None;
+            }
+            crate::piano_dlg::cancel_tool(s);
+            let old = s.session.project.pattern_length(pattern);
+            let name = if explicit { "Set Piano roll pattern length" } else { "Reset Piano roll pattern length" };
+            crate::control_ui::edit_app(app, name, crate::control::command::Region::Project, |app| {
+                let session = &mut app.state.session;
+                crate::edit::patterns::pat_mut(session, pattern).length = length;
+                crate::edit::playlist::refit_pattern_clips(session, pattern, old);
+            });
+            return Some(length.map_or_else(|| "Pattern length set to Auto".into(), |tick| format!("Pattern length set to {tick} ticks")));
         }
         NCmd::TimeSignature => {
             if !s.song_mode() {

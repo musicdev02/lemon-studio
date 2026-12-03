@@ -167,7 +167,8 @@ fn targets(s: &State, skip: &[usize]) -> Vec<u32> {
                 .flat_map(|(_, n)| [n.position, n.position + piano::shown_len(&s.session, n)])
                 .collect()
         }
-        EditorSnap::Markers => s.session.project.pattern(s.pattern()).map_or(Vec::new(), |p| p.markers.iter().map(|m| m.position).collect()),
+        EditorSnap::Markers => s.session.project.pattern(s.pattern())
+            .map_or(Vec::new(), |p| p.markers.iter().map(|m| m.position).chain(p.length).collect()),
         _ => Vec::new(),
     }
 }

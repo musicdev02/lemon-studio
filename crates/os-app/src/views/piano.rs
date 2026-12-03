@@ -176,9 +176,17 @@ pub fn paint(ui: &mut Ui, s: &State, r: Rect, f: &FrameInfo) {
 
     overview(ui, s, &l, &g, notes, ch);
     // A time-signature marker shows its signature (spec: ui/pattern-time-signature.md §2).
-    let markers: Vec<(u32, String)> =
-        s.session.project.pattern(s.pattern()).map_or(&[][..], |p| &p.markers).iter().map(|m| (m.position, super::playlist::marker_label(m))).collect();
-    ruler(ui, &l, &g, range, s.session.pat_pos, &markers);
+    let mut markers: Vec<(u32, String)> = pat.map_or(&[][..], |p| p.markers.as_slice()).iter()
+        .map(|m| (m.position, super::playlist::marker_label(m))).collect();
+    if let Some(end) = pat.and_then(|p| p.length) {
+        if let Some((_, label)) = markers.iter_mut().rfind(|(tick, _)| *tick == end) {
+            *label = format!("{label} · End");
+        } else {
+            markers.push((end, "Pattern end".into()));
+            markers.sort_by_key(|(tick, _)| *tick);
+        }
+    }
+    ruler(ui, &l, &g, range, s.session.pat_pos, (!s.song_mode()).then_some(s.pattern()), &markers);
     if let Some((_, end)) = piano::stretch_span(&s.session, &sel) {
         stretch_handle(ui, &l, &g, end);
     }
@@ -510,7 +518,7 @@ fn stretch_handle(ui: &mut Ui, l: &Layout, g: &Geom, end: u32) {
     ui.c.polyline(&[(x + 2.0, y - 3.0), (x + 5.0, y), (x + 2.0, y + 3.0)], 1.0, ink);
 }
 
-fn ruler(ui: &mut Ui, l: &Layout, g: &Geom, range: Option<(f32, f32)>, marker: u32, markers: &[(u32, String)]) {
+fn ruler(ui: &mut Ui, l: &Layout, g: &Geom, range: Option<(f32, f32)>, marker: u32, pattern: Option<u16>, markers: &[(u32, String)]) {
     let t = ui.t;
     ui.hit(Rect::new(l.grid.x, l.ruler.y, l.grid.w, l.ruler.h), Action::PianoRuler, "Drag: move the play start - right-drag: select a time range");
     // The content keeps to the bottom 19 px; small scroll bars make the ruler taller, the extra band plain.
@@ -519,7 +527,8 @@ fn ruler(ui: &mut Ui, l: &Layout, g: &Geom, range: Option<(f32, f32)>, marker: u
     ui.c.fill_rect(Rect::new(rr.x, rr.y, rr.w, 17.0), t.ruler);
     ui.c.fill_rect(Rect::new(rr.x, rr.y + 17.0, rr.w, 1.0), ui.t.s(0x16191c));
     ui.c.fill_rect(Rect::new(rr.x, rr.y + 18.0, rr.w, 1.0), ui.t.s(0x090c0f));
-    ui.c.push_clip(Rect::new(l.grid.x, rr.y, l.grid.w, rr.h));
+    let marker_band = Rect::new(l.grid.x, rr.y, l.grid.w, rr.h);
+    ui.c.push_clip(marker_band);
     // Time selection: red band (§10, colours sampled from FL).
     if let Some((x0, x1)) = range {
         let b = Rect::span(x0, x1, rr.y + 1.0, rr.y + 19.0);
@@ -547,6 +556,10 @@ fn ruler(ui: &mut Ui, l: &Layout, g: &Geom, range: Option<(f32, f32)>, marker: u
         }
         let w = ui.c.text_width(Font::new(12), name) + 8.0;
         let tab = Rect::new(x, rr.y + 1.0, w, 15.0);
+        let hit = tab.intersect(&marker_band);
+        if hit.w > 0.0 && let Some(pattern) = pattern {
+            ui.hit(hit, Action::PianoMarker { pattern, tick }, "Right-click to set the pattern length");
+        }
         ui.c.fill_rect(tab, t.window_title);
         ui.c.fill_rect(Rect::new(x, rr.y + 1.0, 1.0, rr.h - 1.0), t.text);
         ui.c.text(Font::new(12), x + 4.0, rr.y + 2.0, t.text, name);
