@@ -42,6 +42,8 @@ mod asio;
 mod wasapi;
 #[cfg(all(target_os = "linux", feature = "device"))]
 mod sound_server;
+#[cfg(all(test, target_os = "linux", feature = "device"))]
+pub(crate) use sound_server::test_stream;
 pub mod system_input;
 pub mod sim;
 
@@ -1301,8 +1303,7 @@ mod tests {
             times[100], times[197], times[199]);
     }
 
-    /// Opens independent PulseAudio input/output streams. The capture failure notification is injected, but both
-    /// opens and their callbacks go through the real sound server. Run with a disposable sound server and sink.
+    /// The server terminates only our capture stream. Run with a disposable PulseAudio server and sink.
     #[cfg(all(target_os = "linux", feature = "device"))]
     #[test]
     #[ignore]
@@ -1329,8 +1330,16 @@ mod tests {
             assert!(input.written.load(Ordering::Acquire) > before, "the input callback delivered frames");
         };
         wait_for_capture();
-        device.open.as_ref().unwrap().input.as_ref().unwrap().fail_for_test();
-        assert_eq!(device.sync_inputs().as_deref(), Some("The audio input stopped"));
+        let previous = test_stream(true, true).expect("a native capture stream");
+        let start = Instant::now();
+        loop {
+            if let Some(message) = device.sync_inputs() {
+                assert_eq!(message, "The audio input stopped");
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(3), "the server stopped the input stream");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert!(device.open.as_ref().unwrap().input.is_none());
         assert!(device.sync_inputs().is_none(), "no repeated message before retry");
         let start = std::time::Instant::now();
@@ -1339,9 +1348,11 @@ mod tests {
             device.sync_inputs();
         }
         wait_for_capture();
+        let resumed = test_stream(true, false).expect("a new native capture stream");
+        assert_ne!(resumed, previous);
         assert_eq!(device.open.as_ref().unwrap().info, output);
         assert_eq!(super::opens(), opens);
-        eprintln!("Capture resumed at {} Hz on the same {} output", output.rate, output.host);
+        eprintln!("Capture {previous} reopened as {resumed} at {} Hz on the same {} output", output.rate, output.host);
     }
 
     /// The Buffer length menu's lengths per mode (spec: audio/wasapi-low-latency.md 4.3): only those that change

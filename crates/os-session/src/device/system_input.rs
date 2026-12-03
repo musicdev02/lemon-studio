@@ -146,10 +146,6 @@ impl SystemInput {
         self.failed.load(Ordering::Acquire)
     }
 
-    #[cfg(all(test, feature = "device", target_os = "linux"))]
-    pub(super) fn fail_for_test(&self) {
-        self.failed.store(true, Ordering::Release);
-    }
 }
 
 /// Audio input is not in this build: opening the input device fails.

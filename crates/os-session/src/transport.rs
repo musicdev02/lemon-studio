@@ -4947,6 +4947,59 @@ mod tests {
         t.stop();
     }
 
+    /// Pulse terminates the native playback stream while leaving the server running. This requires a private server.
+    #[cfg(all(target_os = "linux", feature = "device"))]
+    #[test]
+    #[ignore]
+    fn linux_reopens_after_the_sound_server_terminates_playback() {
+        use os_model::{Arrangement, ChannelKind, Clip, ClipSource};
+
+        assert!(std::env::var_os("PULSE_SERVER").is_some());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Signed stereo.wav");
+        let mut file = std::fs::File::create(&path).unwrap();
+        os_engine::wav::write_f32_stereo(&mut file, 48_000, &[0.25, -0.125].repeat(48_000 * 4)).unwrap();
+        drop(file);
+
+        let mut project = crate::projects::test_project();
+        project.tempo = Some(120.0);
+        project.channels[0].kind = ChannelKind::AudioClip;
+        project.channels[0].sample_path = Some(path.to_string_lossy().into_owned());
+        project.arrangements = vec![Arrangement {
+            clips: vec![Clip::new(0, u32::from(project.ppq) * 8, 0, ClipSource::Channel(project.channels[0].index))],
+            ..Default::default()
+        }];
+        let settings = crate::settings_file::SettingsStore::memory();
+        let mut log = crate::audio_log::Log::default();
+        log.tick(&settings);
+        let t = Transport::new(None);
+        t.play(&project, PlayMode::Song, 0.0);
+        wait_for(|| t.tick() > 16.0 && t.peaks().0 > 0.1);
+        assert!(t.opened().is_some_and(|o| o.host == "PulseAudio"));
+        let before = t.tick();
+        assert!(before > 16.0 && t.peaks().0 > 0.1);
+
+        log.tick(&settings);
+        let count = log.audio().0.len();
+        let opens = t.device_opens();
+        let previous = crate::device::test_stream(false, true).expect("the test process has a native playback stream");
+        wait_for(|| t.device_opens() > opens && t.tick() > before + 16.0 && t.peaks().0 > 0.1);
+        let resumed = crate::device::test_stream(false, false);
+        let progress = t.tick();
+        // A broken backend can block joining its output worker indefinitely. Do not join it when reporting a failure
+        // in this ignored, single-process test.
+        if t.device_opens() != opens + 1 || progress <= before + 16.0 || resumed.is_none_or(|id| id == previous) {
+            std::mem::forget(t);
+            panic!("Playback did not recover after native sink-input {previous} stopped: {resumed:?}, tick {before} to {progress}");
+        }
+
+        log.tick(&settings);
+        let (left, right) = log.audio();
+        assert!(left[count..].iter().zip(&right[count..]).any(|(&l, &r)| l > 0.1 && r < -0.05 && (r / l + 0.5).abs() < 1e-6));
+        eprintln!("PulseAudio sink-input {previous} reopened as {}, preserving signed stereo; tick {before:.2} to {progress:.2}", resumed.unwrap());
+        t.stop();
+    }
+
     /// An ASIO driver plays the playback at its own buffer length, and stays open once nothing plays (needs a driver:
     /// `LEMON_TEST_ASIO` names it, else FL Studio ASIO or the first one installed).
     #[cfg(windows)]

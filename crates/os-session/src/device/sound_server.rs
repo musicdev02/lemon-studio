@@ -101,6 +101,27 @@ fn try_heal() -> Result<Vec<String>, Box<dyn std::error::Error>> {
     Ok(healed)
 }
 
+/// Linux native tests act only on Pulse streams of this process.
+#[cfg(test)]
+pub(crate) fn test_stream(capture: bool, kill: bool) -> Option<u32> {
+    let mut connection = Conn::open().unwrap()?;
+    let clients: protocol::ClientInfoList = connection.ask(Command::GetClientInfoList).unwrap();
+    let name = format!("cpal-pulseaudio-{}", std::process::id());
+    let ours = |id| clients.iter().any(|client| id == Some(client.index) && client.name.to_bytes() == name.as_bytes());
+    let index = if capture {
+        let inputs: protocol::SourceOutputInfoList = connection.ask(Command::GetSourceOutputInfoList).unwrap();
+        inputs.into_iter().find(|input| ours(input.client_index))?.index
+    } else {
+        let outputs: protocol::SinkInputInfoList = connection.ask(Command::GetSinkInputInfoList).unwrap();
+        outputs.into_iter().find(|output| ours(output.client_index))?.index
+    };
+    if kill {
+        let command = if capture { Command::KillSourceOutput(index) } else { Command::KillSinkInput(index) };
+        connection.act(command).unwrap();
+    }
+    Some(index)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
