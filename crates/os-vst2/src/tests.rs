@@ -380,6 +380,56 @@ fn native_vst2_automation_sees_the_transport_of_its_own_piece() {
 }
 
 #[test]
+fn vst2_live_cycle_edits_notify_the_processor_from_the_first_sample() {
+    use abi::time::*;
+    let module = if let Some(path) = std::env::var_os("OS_VST2_LOOP_NOTIFY_FIXTURE") {
+        Module::load(Path::new(&path)).unwrap()
+    } else {
+        module(mock::cycle_sync_gain_main, "Cycle Sync Fixture.dll")
+    };
+    let mut plugin = Plugin::new(&module, &id_text(GAIN_ID)).unwrap();
+    assert!(plugin.activate(48_000));
+    let mut song = os_engine::TransportInfo {
+        playing: true, tempo: 120.0, frame: 0, beats: 0.0, bar_start: 0.0, bar: 0,
+        numerator: 4, denominator: 4, looping: None,
+    };
+    let render = |plugin: &mut Plugin, song: &os_engine::TransportInfo| {
+        plugin.transport_fx(song);
+        let (mut l, mut r) = ([0.25; 64], [-0.125; 64]);
+        plugin.process_fx(48_000, &mut l, &mut r);
+        (l, r, plugin.inst.shared.time().flags)
+    };
+    let (l, r, initial) = render(&mut plugin, &song);
+    assert_eq!((l[0], r[0]), (0.25, -0.125));
+    assert_eq!(initial & (PLAYING | TRANSPORT_CHANGED), PLAYING | TRANSPORT_CHANGED);
+    song = song.advanced(64, 48_000);
+    song.looping = Some((0.0, 4.0));
+    plugin.param_fx(32, 0, 0.75);
+    let (l, r, second_piece) = render(&mut plugin, &song);
+    eprintln!("VST2 first live loop block at samples 0 and 32 {:?}", [(l[0], r[0]), (l[32], r[32])]);
+    assert_eq!((&l[..32], &r[..32]), (&[0.125; 32][..], &[-0.0625; 32][..]));
+    assert_eq!((&l[32..], &r[32..]), (&[0.1875; 32][..], &[-0.09375; 32][..]));
+    assert_eq!(second_piece & (PLAYING | TRANSPORT_CHANGED | CYCLE_ACTIVE), PLAYING | CYCLE_ACTIVE);
+
+    song = song.advanced(64, 48_000);
+    let (l, r, unchanged) = render(&mut plugin, &song);
+    assert_eq!((l[0], r[0]), (0.1875, -0.09375));
+    assert_eq!(unchanged & TRANSPORT_CHANGED, 0);
+
+    song = song.advanced(64, 48_000);
+    song.looping = Some((0.0, 2.0));
+    let (l, r, resized) = render(&mut plugin, &song);
+    assert_eq!((l[0], r[0]), (0.09375, -0.046875));
+    assert_eq!(resized & (PLAYING | TRANSPORT_CHANGED | CYCLE_ACTIVE), PLAYING | TRANSPORT_CHANGED | CYCLE_ACTIVE);
+
+    song = song.advanced(64, 48_000);
+    song.looping = None;
+    let (l, r, disabled) = render(&mut plugin, &song);
+    assert_eq!((l[0], r[0]), (0.375, -0.1875));
+    assert_eq!(disabled & (PLAYING | TRANSPORT_CHANGED | CYCLE_ACTIVE), PLAYING | TRANSPORT_CHANGED);
+}
+
+#[test]
 fn the_transport_reaches_the_plugin() {
     use abi::time::*;
     let (_m, mut p) = synth();

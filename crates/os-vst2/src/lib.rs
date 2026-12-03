@@ -762,11 +762,13 @@ impl Plugin {
     }
 
     /// The transport the plugin reads during the piece starting at frame `at`: the engine's (`song`) while playing,
-    /// else stopped where it was. A change of playing, or the first piece after a stop, is flagged as a transport change.
+    /// else stopped where it was. Playback and cycle mode changes, including edits to an active cycle's range,
+    /// are flagged on the first piece that sees them.
     fn set_time(&mut self, song: Option<os_engine::TransportInfo>, at: u32, rate: u32) {
         use abi::time::*;
         let mut t = self.inst.shared.time();
-        let was_playing = t.flags & PLAYING != 0;
+        let previous_flags = t.flags;
+        let previous_cycle = (t.cycle_start_pos, t.cycle_end_pos);
         t.sample_rate = f64::from(rate);
         t.flags &= !(PLAYING | CYCLE_ACTIVE | TRANSPORT_CHANGED);
         match song.map(|s| s.advanced(u64::from(at), rate)) {
@@ -794,7 +796,9 @@ impl Plugin {
             None => {}
         }
         let restarted = std::mem::take(&mut self.restarted);
-        if (t.flags & PLAYING != 0) != was_playing || restarted {
+        let mode_changed = (t.flags ^ previous_flags) & (PLAYING | CYCLE_ACTIVE) != 0;
+        let cycle_moved = t.flags & CYCLE_ACTIVE != 0 && previous_cycle != (t.cycle_start_pos, t.cycle_end_pos);
+        if mode_changed || cycle_moved || restarted {
             t.flags |= TRANSPORT_CHANGED;
         }
         self.inst.shared.set_time(t);
