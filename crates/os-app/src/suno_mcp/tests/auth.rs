@@ -8,9 +8,12 @@ use url::Url;
 
 use super::*;
 
-fn callback(target: &Url, state: &str, code: &str) -> String {
+fn callback(target: &Url, state: &str, code: &str, issuer: Option<&str>) -> String {
     let mut url = target.clone();
     url.query_pairs_mut().append_pair("state", state).append_pair("code", code);
+    if let Some(issuer) = issuer {
+        url.query_pairs_mut().append_pair("iss", issuer);
+    }
     let mut stream = TcpStream::connect(("127.0.0.1", url.port().unwrap())).unwrap();
     let to = format!("{}?{}", url.path(), url.query().unwrap());
     write!(stream, "GET {to} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", url.port().unwrap())
@@ -26,6 +29,7 @@ fn suno_panel_signs_in_by_url_with_oauth_pkce_and_bound_callback() {
     listener.set_nonblocking(true).unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let endpoint = format!("{base}/mcp");
+    let issuer = base.clone();
     let (send_parameters, parameters) = mpsc::channel();
     let server = thread::spawn(move || {
         let (stream, req) = receive(&listener);
@@ -56,6 +60,9 @@ fn suno_panel_signs_in_by_url_with_oauth_pkce_and_bound_callback() {
         assert!(req.line.starts_with("POST /register "));
         assert_eq!(req.body["token_endpoint_auth_method"], "none");
         assert_eq!(req.body["client_name"], "Lemon Studio");
+        assert_eq!(req.body["application_type"], "native");
+        assert_eq!(req.body["grant_types"], json!(["authorization_code", "refresh_token"]));
+        assert_eq!(req.body["scope"], "music read");
         let registered_redirect = req.body["redirect_uris"][0].as_str().unwrap().to_owned();
         respond(stream, "201 Created", "application/json", "", br#"{"client_id":"test-client"}"#);
 
@@ -75,7 +82,7 @@ fn suno_panel_signs_in_by_url_with_oauth_pkce_and_bound_callback() {
             "200 OK",
             "application/json",
             "",
-            br#"{"access_token":"fixture-oauth-token","token_type":"Bearer"}"#,
+            br#"{"access_token":"fixture-oauth-token","token_type":"Bearer","expires_in":900,"refresh_token":"fixture-refresh-token"}"#,
         );
 
         let (stream, req) = receive(&listener);
@@ -95,6 +102,34 @@ fn suno_panel_signs_in_by_url_with_oauth_pkce_and_bound_callback() {
         assert_eq!(req.body["method"], "tools/list");
         assert_eq!(req.headers["mcp-session-id"], "authorized");
         write_value(stream, "", &req, json!({"tools":[{"name":"generate_music"}]}));
+
+        let (stream, req) = receive(&listener);
+        assert_eq!(req.body["method"], "tools/call");
+        assert_eq!(req.headers["authorization"], "Bearer fixture-oauth-token");
+        respond(stream, "401 Unauthorized", "application/json", "", b"{}");
+        let original_call = req.body;
+
+        let (stream, req) = receive(&listener);
+        assert!(req.line.starts_with("POST /token "));
+        assert!(!req.headers.contains_key("authorization"));
+        let form: BTreeMap<_, _> = url::form_urlencoded::parse(&req.bytes).into_owned().collect();
+        assert_eq!(form["grant_type"], "refresh_token");
+        assert_eq!(form["refresh_token"], "fixture-refresh-token");
+        assert_eq!(form["client_id"], "test-client");
+        assert_eq!(form["resource"], format!("{base}/mcp"));
+        respond(
+            stream,
+            "200 OK",
+            "application/json",
+            "",
+            br#"{"access_token":"renewed-oauth-token","token_type":"Bearer","expires_in":900}"#,
+        );
+
+        let (stream, req) = receive(&listener);
+        assert_eq!(req.body, original_call);
+        assert_eq!(req.headers["authorization"], "Bearer renewed-oauth-token");
+        assert_eq!(req.headers["mcp-session-id"], "authorized");
+        write_value(stream, "", &req, json!({"content":[{"type":"text","text":"Renewed generation"}]}));
     });
     let mut app = App::new(None);
     app.act(Action::ToggleWin(Win::Suno));
@@ -117,9 +152,18 @@ fn suno_panel_signs_in_by_url_with_oauth_pkce_and_bound_callback() {
     assert_eq!(parameters["code_challenge_method"], "S256");
     send_parameters.send((parameters["code_challenge"].clone(), parameters["state"].clone())).unwrap();
     let redirect = Url::parse(&parameters["redirect_uri"]).unwrap();
-    assert!(callback(&redirect, "forged-state", "forged-code").starts_with("HTTP/1.1 400"));
-    assert!(callback(&redirect, &parameters["state"], "accepted-authorization-code").starts_with("HTTP/1.1 200"));
+    assert!(callback(&redirect, "forged-state", "forged-code", None).starts_with("HTTP/1.1 400"));
+    assert!(
+        callback(&redirect, &parameters["state"], "forged-code", Some("https://other.invalid"))
+            .starts_with("HTTP/1.1 400")
+    );
+    assert!(
+        callback(&redirect, &parameters["state"], "accepted-authorization-code", Some(&issuer))
+            .starts_with("HTTP/1.1 200")
+    );
     wait_for(&mut app, |panel| panel.connected && panel.tools.len() == 1);
     assert!(!app.state.suno.has_token());
+    app.act(Action::Suno(Act::Call));
+    wait_for(&mut app, |panel| panel.result.as_ref().is_some_and(|r| r.text == "Renewed generation"));
     server.join().unwrap();
 }

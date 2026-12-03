@@ -13,6 +13,8 @@ use serde_json::{Value, json};
 use ureq::http::{HeaderMap, Uri};
 use ureq::tls::{Certificate, RootCerts, TlsConfig, TlsProvider};
 
+use super::oauth::Credentials;
+
 const PROTOCOLS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_RPC_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_TOOLS: usize = 256;
@@ -58,7 +60,7 @@ pub(crate) struct Tool {
 pub(super) struct Client {
     agent: ureq::Agent,
     uri: String,
-    token: String,
+    credentials: Credentials,
     version: Option<String>,
     session: Option<String>,
     next_id: u64,
@@ -104,20 +106,16 @@ pub(super) fn agent(destination: &Uri, seconds: u64, redirects: u32) -> ureq::Ag
 }
 
 impl Client {
-    pub fn connect(url: &str, token: &str) -> Result<(Self, Vec<Tool>), Failure> {
+    pub fn connect(url: &str, credentials: Credentials) -> Result<(Self, Vec<Tool>), Failure> {
         let url = url.trim();
-        let token = token.trim();
         let destination = uri(url)?;
-        if !token.is_empty() && destination.scheme_str() != Some("https") && !loopback(&destination) {
+        if !credentials.access.is_empty() && destination.scheme_str() != Some("https") && !loopback(&destination) {
             return Err("Use HTTPS for a server that requires an access token".into());
-        }
-        if token.len() > 16_384 || token.bytes().any(|byte| !byte.is_ascii_graphic()) {
-            return Err("The access token must be a single line without spaces".into());
         }
         let mut client = Self {
             agent: agent(&destination, 120, 0),
             uri: url.to_owned(),
-            token: token.to_owned(),
+            credentials,
             version: None,
             session: None,
             next_id: 1,
@@ -149,8 +147,8 @@ impl Client {
 
     fn open_legacy_stream(&mut self) -> Result<(), Failure> {
         let mut request = self.agent.get(&self.uri).header("Accept", "text/event-stream");
-        if !self.token.is_empty() {
-            request = request.header("Authorization", format!("Bearer {}", self.token));
+        if !self.credentials.access.is_empty() {
+            request = request.header("Authorization", format!("Bearer {}", self.credentials.access));
         }
         let response = request
             .config()
@@ -220,7 +218,15 @@ impl Client {
         self.request("resources/read", json!({"uri": uri})).map(|(result, _)| result).map_err(Failure::message)
     }
 
-    fn send(&self, data: &Value) -> Result<ureq::http::Response<ureq::Body>, Failure> {
+    fn send(&mut self, data: &Value) -> Result<ureq::http::Response<ureq::Body>, Failure> {
+        let refreshed = self.credentials.refresh_if_due()?;
+        match self.send_once(data) {
+            Err(Failure::Authorize(_)) if !refreshed && self.credentials.refresh()? => self.send_once(data),
+            result => result,
+        }
+    }
+
+    fn send_once(&self, data: &Value) -> Result<ureq::http::Response<ureq::Body>, Failure> {
         let mut request = self
             .agent
             .post(&self.uri)
@@ -232,8 +238,8 @@ impl Client {
         if let Some(session) = &self.session {
             request = request.header("Mcp-Session-Id", session.as_str());
         }
-        if !self.token.is_empty() {
-            request = request.header("Authorization", format!("Bearer {}", self.token));
+        if !self.credentials.access.is_empty() {
+            request = request.header("Authorization", format!("Bearer {}", self.credentials.access));
         }
         let response =
             request.config().http_status_as_error(false).build().send(data.to_string()).map_err(network_error)?;

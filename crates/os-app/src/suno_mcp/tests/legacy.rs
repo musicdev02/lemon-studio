@@ -54,8 +54,9 @@ fn accepts_legacy_event_transport_and_keeps_authorization_on_origin() {
         respond(post, "202 Accepted", "text/plain", "", b"");
         event(&mut stream, &request, json!({"status":"complete"}));
     });
+    let credentials = oauth::Credentials::manual("legacy-token").unwrap();
     let (mut client, tools) =
-        client::Client::connect(&endpoint, "legacy-token").unwrap_or_else(|error| panic!("{}", error.message()));
+        client::Client::connect(&endpoint, credentials).unwrap_or_else(|error| panic!("{}", error.message()));
     assert_eq!(tools[0].name, "status");
     assert_eq!(client.call("status", json!({"task":"test"})).unwrap()["status"], "complete");
     server.join().unwrap();
@@ -67,7 +68,7 @@ fn refuses_a_cross_origin_legacy_post_endpoint() {
     listener.set_nonblocking(true).unwrap();
     let endpoint = format!("http://{}/sse", listener.local_addr().unwrap());
     let server = thread::spawn(move || expect_old_server(&listener, "https://other.invalid/messages"));
-    match client::Client::connect(&endpoint, "legacy-token") {
+    match client::Client::connect(&endpoint, oauth::Credentials::manual("legacy-token").unwrap()) {
         Err(error) => assert!(error.message().contains("another origin")),
         Ok(_) => panic!("cross-origin legacy endpoint was accepted"),
     }

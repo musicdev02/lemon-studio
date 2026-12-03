@@ -21,6 +21,76 @@ const CLIENT_DOCUMENT: &str =
     "https://raw.githubusercontent.com/tomasedisonn80/LM-STUDIO/refs/heads/codex-dex/tools/package/mcp-client.json";
 const MAX_METADATA: u64 = 256 * 1024;
 
+pub(super) struct Credentials {
+    pub access: String,
+    renewal: Option<Renewal>,
+}
+
+struct Renewal {
+    endpoint: Url,
+    resource: Url,
+    client_id: String,
+    refresh_token: String,
+    refresh_at: Option<Instant>,
+}
+
+impl Credentials {
+    pub fn manual(token: &str) -> Result<Self, String> {
+        let access = token.trim();
+        if access.len() > 16_384 || access.bytes().any(|byte| !byte.is_ascii_graphic()) {
+            return Err("The access token must be a single line without spaces".into());
+        }
+        Ok(Self { access: access.to_owned(), renewal: None })
+    }
+
+    pub fn refresh_if_due(&mut self) -> Result<bool, String> {
+        let due = self.renewal.as_ref().and_then(|renewal| renewal.refresh_at).is_some_and(|at| at <= Instant::now());
+        if due { self.refresh() } else { Ok(false) }
+    }
+
+    pub fn refresh(&mut self) -> Result<bool, String> {
+        let Some(renewal) = &mut self.renewal else { return Ok(false) };
+        let form = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs([
+                ("grant_type", "refresh_token"),
+                ("client_id", renewal.client_id.as_str()),
+                ("refresh_token", renewal.refresh_token.as_str()),
+                ("resource", renewal.resource.as_str()),
+            ])
+            .finish();
+        let token = post(&renewal.endpoint, "application/x-www-form-urlencoded", form).map_err(|error| {
+            format!("Could not refresh sign-in. {error}. Disconnect and sign in again if the problem persists.")
+        })?;
+        self.access = access_token(&token)?;
+        if let Some(refresh_token) = refresh_token(&token) {
+            renewal.refresh_token = refresh_token.to_owned();
+        }
+        renewal.refresh_at = refresh_at(&token);
+        Ok(true)
+    }
+}
+
+fn access_token(response: &Value) -> Result<String, String> {
+    if !response["token_type"].as_str().is_some_and(|kind| kind.eq_ignore_ascii_case("bearer")) {
+        return Err("The OAuth provider did not return a Bearer token".into());
+    }
+    response["access_token"]
+        .as_str()
+        .filter(|token| !token.is_empty() && token.len() <= 16_384 && token.bytes().all(|byte| byte.is_ascii_graphic()))
+        .map(str::to_owned)
+        .ok_or_else(|| "The OAuth provider did not return a valid access token".into())
+}
+
+fn refresh_token(response: &Value) -> Option<&str> {
+    response["refresh_token"].as_str().filter(|token| !token.is_empty() && token.len() <= 16_384)
+}
+
+fn refresh_at(response: &Value) -> Option<Instant> {
+    let seconds = response["expires_in"].as_u64()?;
+    let early = (seconds / 5).min(30);
+    Instant::now().checked_add(Duration::from_secs(seconds - early))
+}
+
 #[derive(Default)]
 pub(super) struct Challenge {
     metadata: Option<String>,
@@ -186,7 +256,7 @@ pub(super) fn sign_in(
     challenge: Challenge,
     open_browser: impl FnOnce(String) -> bool,
     mut cancelled: impl FnMut() -> bool,
-) -> Result<String, String> {
+) -> Result<Credentials, String> {
     let resource = auth_url(endpoint, true)?;
     let local = loopback(&resource);
     let discovery = resource_metadata(&resource, &challenge, local)?;
@@ -218,35 +288,41 @@ pub(super) fn sign_in(
             "This provider requires a pre-registered OAuth client. An access token can connect directly.".into()
         );
     }
-    let port = if register.is_some() { 0 } else { CALLBACK_PORT };
+    let port = if metadata_client { CALLBACK_PORT } else { 0 };
     let listener =
         TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(|_| "Could not open the local sign-in callback")?;
     listener.set_nonblocking(true).map_err(|_| "Could not configure the local sign-in callback")?;
     let port = listener.local_addr().map_err(|_| "Could not read the local sign-in port")?.port();
     let redirect = format!("http://127.0.0.1:{port}{CALLBACK}");
-    let client_id = if let Some(register) = register {
-        let registration = post(
-            &register,
-            "application/json",
-            json!({
-                "client_name":"Lemon Studio", "redirect_uris":[redirect],
-                "grant_types":["authorization_code"], "response_types":["code"], "token_endpoint_auth_method":"none"
-            })
-            .to_string(),
-        )?;
+    let offered = list(&discovery["scopes_supported"]);
+    let scope = challenge.scope.or_else(|| (!offered.is_empty()).then(|| offered.join(" ")));
+    let client_id = if metadata_client {
+        CLIENT_DOCUMENT.to_owned()
+    } else if let Some(register) = register {
+        let supported_grants = list(&oauth["grant_types_supported"]);
+        let mut grant_types = vec!["authorization_code"];
+        if supported_grants.is_empty() || supported_grants.contains(&"refresh_token") {
+            grant_types.push("refresh_token");
+        }
+        let mut request = json!({
+            "client_name":"Lemon Studio", "redirect_uris":[redirect], "application_type":"native",
+            "grant_types":grant_types, "response_types":["code"], "token_endpoint_auth_method":"none"
+        });
+        if let Some(scope) = &scope {
+            request["scope"] = scope.as_str().into();
+        }
+        let registration = post(&register, "application/json", request.to_string())?;
         registration["client_id"]
             .as_str()
             .filter(|id| !id.is_empty())
             .ok_or("The OAuth provider did not register the client")?
             .to_owned()
     } else {
-        CLIENT_DOCUMENT.to_owned()
+        return Err("The OAuth provider does not support registering this client".into());
     };
     let verifier = random_value()?;
     let state = random_value()?;
     let code_challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-    let offered = list(&discovery["scopes_supported"]);
-    let scope = challenge.scope.or_else(|| (!offered.is_empty()).then(|| offered.join(" ")));
     {
         let mut query = authorize.query_pairs_mut();
         query
@@ -264,7 +340,7 @@ pub(super) fn sign_in(
     if cancelled() || !open_browser(authorize.into()) {
         return Err("Sign-in was cancelled".into());
     }
-    let code = receive_code(listener, port, &state, &mut cancelled)?;
+    let code = receive_code(listener, port, &state, &issuer, &mut cancelled)?;
     let form = url::form_urlencoded::Serializer::new(String::new())
         .extend_pairs([
             ("grant_type", "authorization_code"),
@@ -276,20 +352,22 @@ pub(super) fn sign_in(
         ])
         .finish();
     let token = post(&exchange, "application/x-www-form-urlencoded", form)?;
-    if !token["token_type"].as_str().is_some_and(|kind| kind.eq_ignore_ascii_case("bearer")) {
-        return Err("The OAuth provider did not return a Bearer token".into());
-    }
-    token["access_token"]
-        .as_str()
-        .filter(|token| !token.is_empty())
-        .map(str::to_owned)
-        .ok_or_else(|| "The OAuth provider did not return an access token".into())
+    let access = access_token(&token)?;
+    let renewal = refresh_token(&token).map(|refresh_token| Renewal {
+        endpoint: exchange,
+        resource: resource_id,
+        client_id,
+        refresh_token: refresh_token.to_owned(),
+        refresh_at: refresh_at(&token),
+    });
+    Ok(Credentials { access, renewal })
 }
 
 fn receive_code(
     listener: TcpListener,
     port: u16,
     state: &str,
+    issuer: &Url,
     cancelled: &mut impl FnMut() -> bool,
 ) -> Result<String, String> {
     let deadline = Instant::now() + Duration::from_secs(240);
@@ -318,6 +396,13 @@ fn receive_code(
         if callback.path() != CALLBACK || states.len() != 1 || states[0] != state {
             callback_response(&mut stream, false);
             continue;
+        }
+        let mut issuers = callback.query_pairs().filter_map(|(key, value)| (key == "iss").then_some(value));
+        if let Some(advertised) = issuers.next() {
+            if issuers.next().is_some() || Url::parse(&advertised).ok().as_ref() != Some(issuer) {
+                callback_response(&mut stream, false);
+                continue;
+            }
         }
         if callback.query_pairs().any(|(key, _)| key == "error") {
             callback_response(&mut stream, false);

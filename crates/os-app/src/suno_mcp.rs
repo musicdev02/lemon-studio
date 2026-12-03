@@ -346,30 +346,32 @@ impl Worker {
         std::thread::Builder::new()
             .name("Suno MCP".into())
             .spawn(move || {
-                let token = if let Some(challenge) = challenge {
-                    match oauth::sign_in(
+                let credentials = if let Some(challenge) = challenge {
+                    oauth::sign_in(
                         &url,
                         challenge,
                         |url| events.send(Event::Browser(url)).is_ok(),
                         || matches!(commands.try_recv(), Err(TryRecvError::Disconnected)),
-                    ) {
-                        Ok(token) => token,
-                        Err(error) => {
-                            let _ = events.send(Event::Connected(Err(error)));
-                            return;
-                        }
-                    }
+                    )
                 } else {
-                    token
+                    oauth::Credentials::manual(&token)
                 };
-                let mut client = match client::Client::connect(&url, &token) {
+                let credentials = match credentials {
+                    Ok(credentials) => credentials,
+                    Err(error) => {
+                        let _ = events.send(Event::Connected(Err(error)));
+                        return;
+                    }
+                };
+                let anonymous = credentials.access.is_empty();
+                let mut client = match client::Client::connect(&url, credentials) {
                     Ok((client, tools)) => {
                         if events.send(Event::Connected(Ok(tools))).is_err() {
                             return;
                         }
                         client
                     }
-                    Err(client::Failure::Authorize(challenge)) if token.is_empty() => {
+                    Err(client::Failure::Authorize(challenge)) if anonymous => {
                         let _ = events.send(Event::NeedsSignIn(challenge));
                         return;
                     }
