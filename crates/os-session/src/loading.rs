@@ -278,6 +278,114 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_imported_aiff_sampler_sustains_its_forward_loop_after_native_reopen() {
+        use crate::{plugins::Plugins, project_io, session::Session};
+        use os_engine::{Engine, PlayMode};
+        use os_model::{ChannelSound, Note, Pattern, Project};
+
+        fn chunk(form: &mut Vec<u8>, id: &[u8; 4], data: &[u8]) {
+            form.extend(id);
+            form.extend((data.len() as u32).to_be_bytes());
+            form.extend(data);
+            if data.len() % 2 != 0 {
+                form.push(0);
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let audio = dir.path().join("Sustain.aiff");
+        let mut media = b"FORM\0\0\0\0AIFF".to_vec();
+        // Mono, 2048 frames, 16 bits, 48000 Hz in the AIFF 80-bit extended representation.
+        chunk(&mut media, b"COMM", &[0, 1, 0, 0, 8, 0, 0, 16, 0x40, 0x0e, 0xbb, 0x80, 0, 0, 0, 0, 0, 0]);
+        let mut pcm = vec![0; 8];
+        for frame in 0..2048 {
+            let value: i16 = match frame {
+                0..512 => 16384,
+                512..1024 => 8192,
+                _ => -16384,
+            };
+            pcm.extend(value.to_be_bytes());
+        }
+        chunk(&mut media, b"SSND", &pcm);
+        // Sustain mode 1 names marker 3 as the start and marker 7 as the exclusive end.
+        chunk(&mut media, b"INST", &[60, 0, 0, 127, 1, 127, 0, 0, 0, 1, 0, 3, 0, 7, 0, 0, 0, 0, 0, 0]);
+        let mut markers = 2u16.to_be_bytes().to_vec();
+        markers.extend([0, 3, 0, 0, 2, 0, 1, b'A']);
+        markers.extend([0, 7, 0, 0, 4, 0, 2, b'B', b'C', 0]);
+        chunk(&mut media, b"MARK", &markers);
+        let form_len = (media.len() - 8) as u32;
+        media[4..8].copy_from_slice(&form_len.to_be_bytes());
+        std::fs::write(&audio, &media).unwrap();
+
+        let mut project = crate::projects::test_project();
+        project.channels.truncate(3);
+        project.tempo = Some(120.0);
+        project.patterns.clear();
+        let flags = [ChannelSound::USE_LOOP, 0, ChannelSound::USE_LOOP | ChannelSound::KEEP_ON_DISK];
+        for (row, flags) in flags.into_iter().enumerate() {
+            let channel = &mut project.channels[row];
+            channel.mixer_track = 0;
+            channel.sample_path = Some(audio.to_str().unwrap().to_owned());
+            channel.sound.declick = 0;
+            channel.sound.sampler_flags = Some(flags);
+            project.patterns.push(Pattern {
+                number: row as u16 + 1,
+                notes: vec![Note { key: 60, length: 96, ..Note::step(row as u16, 0) }],
+                ..Pattern::default()
+            });
+        }
+        let imported = dir.path().join("Sampler loops.flp");
+        let mut flp = os_flp::project::create(&project).unwrap();
+        os_flp::project::apply(&project, &mut flp).unwrap();
+        let original = flp.to_bytes().unwrap();
+        std::fs::write(&imported, &original).unwrap();
+
+        let open = |path: &std::path::Path| {
+            let mut ses = Session::new(Project::default(), crate::transport::Transport::new(None),
+                crate::settings_file::SettingsStore::memory());
+            ses.plugins = Plugins::builtins();
+            ses.plugins.set_rate(48000);
+            project_io::open_headless(&mut ses, path).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while tick(&mut ses, false) == Some(false) {
+                assert!(std::time::Instant::now() < deadline, "project load timed out");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert_eq!(ses.hosted_rows.len(), 3);
+            assert_eq!(ses.project.channels.iter().map(|c| c.sound.sampler_flags.unwrap()).collect::<Vec<_>>(), flags);
+            ses
+        };
+        let render = |s: &Session, pattern| {
+            let mut library = crate::transport::host_library(None);
+            Engine::with_instruments(&s.project, &mut library, 48000, PlayMode::Pattern(pattern),
+                &s.plugins.instruments()).render_all(512)
+        };
+        let mut session = open(&imported);
+        let first = render(&session, 1);
+        let one_shot = render(&session, 2);
+        let disk = render(&session, 3);
+        let held = 8000..16000;
+        let min = |pcm: &[f32]| pcm[held.clone()].iter().copied().fold(f32::INFINITY, f32::min);
+        eprintln!("AIFF held-window minima: RAM {}, disk {}, loop disabled {}", min(&first), min(&disk), min(&one_shot));
+        assert!(one_shot[1200..1800].iter().any(|v| *v > 0.01), "the one-shot control must decode the same sample");
+        assert!(one_shot[2400..3000].iter().any(|v| *v < -0.01), "the one-shot must play past the sustain marker");
+        assert!(one_shot[held.clone()].iter().all(|v| *v == 0.0));
+        assert!(min(&first) > 0.01 && min(&disk) > 0.01, "the held note should repeat only the positive sustain region");
+        assert!([&first, &disk].into_iter().all(|pcm| pcm[56000..64000].iter().all(|v| *v == 0.0)),
+            "the loop must stop after the note ends at frame 24000");
+        assert_eq!(lemon_sampler::source_info(&audio).1.file_loop, Some((512, 1023)));
+        let native = dir.path().join("Sampler loops.lemon");
+        let (saved, message) = project_io::save(&mut session, &native);
+        assert!(saved.is_ok(), "{message}");
+        drop(session);
+        let reopened = open(&native);
+        assert_eq!(render(&reopened, 1), first);
+        assert_eq!(render(&reopened, 2), one_shot);
+        assert_eq!(render(&reopened, 3), disk);
+        assert_eq!(std::fs::read(imported).unwrap(), original);
+        assert_eq!(std::fs::read(audio).unwrap(), media);
+    }
+
+    #[test]
     fn a_reopened_realtime_sampler_starts_at_its_looped_offset() {
         use crate::{plugins::Plugins, project_io, session::Session};
         use os_engine::{Engine, PlayMode, SampleLibrary};

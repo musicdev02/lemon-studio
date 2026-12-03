@@ -171,9 +171,8 @@ impl Default for Shared {
     }
 }
 
-/// Whether a sample file has a loop of its own that the voices play while "Use loop points" is on (the `smpl` loop
-/// `source_info` reads): the host's note rules hand such a voice its note's end (`os_engine::SampleLibrary::
-/// loop_reader`).
+/// Whether a sample file has a loop of its own that the voices play while "Use loop points" is on. The host gives
+/// such a voice its note's end (`os_engine::SampleLibrary::loop_reader`).
 pub fn file_loops(path: &Path) -> bool {
     source_info(path).1.file_loop.is_some_and(|(a, b)| b > a)
 }
@@ -183,10 +182,8 @@ pub fn source_bits(path: &Path) -> u32 {
     source_info(path).0
 }
 
-/// A sample file's bit depth as [`source_bits`] gives it, and what the played sample needs from the file beyond its
-/// frames: the first loop of a WAV file's `smpl` chunk (spec: audio/sampler.md "The sample file") and whether the
-/// file is 16-bit mono PCM (audio/precomputed-effects.md "Stereo delay"). A WAV file's chunks are walked without
-/// reading its audio. **(Lemon Studio)** Loops are read from WAV files only (not yet from a WavPack file's wrapper).
+/// A sample file's bit depth as [`source_bits`] gives it, and its synthesis metadata. The loop is the first WAV
+/// `smpl` loop or the forward AIFF/AIFF-C sustain loop. Both formats' chunks are walked without reading their audio.
 pub fn source_info(path: &Path) -> (u32, fx::Source) {
     let mut src = fx::Source::default();
     let Ok(mut f) = std::fs::File::open(path) else {
@@ -231,6 +228,11 @@ pub fn source_info(path: &Path) -> (u32, fx::Source) {
         }
         return (bits, src);
     }
+    if head.len() >= 12 && &head[..4] == b"FORM" && matches!(&head[8..12], b"AIFF" | b"AIFC") {
+        let end = 8 + u64::from(u32::from_be_bytes(head[4..8].try_into().unwrap()));
+        src.file_loop = aiff_sustain_loop(&mut f, end);
+        return (16, src);
+    }
     if head.len() > 22 && &head[0..4] == b"fLaC" {
         // STREAMINFO: bits per sample − 1 sits in 5 bits across bytes 20 and 21 of the file.
         return (u32::from(((head[20] & 1) << 4) | (head[21] >> 4)) + 1, src);
@@ -239,6 +241,83 @@ pub fn source_info(path: &Path) -> (u32, fx::Source) {
         return (32 | 0x100, src);
     }
     (16, src)
+}
+
+/// AIFF Instrument sustain mode 1 references two IDs in the Marker chunk. The file's marker positions describe
+/// boundaries between frames, whereas the sampler uses an inclusive end frame. Release loops have their own mode.
+fn aiff_sustain_loop(file: &mut std::fs::File, form_end: u64) -> Option<(u32, u32)> {
+    if form_end > file.metadata().ok()?.len() {
+        return None;
+    }
+    let mut frames = None;
+    let mut sustain = None;
+    let mut markers = None;
+    let mut pos = 12;
+    while pos + 8 <= form_end {
+        file.seek(SeekFrom::Start(pos)).ok()?;
+        let mut chunk = [0u8; 8];
+        file.read_exact(&mut chunk).ok()?;
+        let len = u64::from(u32::from_be_bytes(chunk[4..8].try_into().unwrap()));
+        let data = pos + 8;
+        pos = data + len + (len & 1);
+        if pos > form_end {
+            return None;
+        }
+        match &chunk[..4] {
+            b"COMM" if len >= 18 => {
+                let mut common = [0; 6];
+                file.read_exact(&mut common).ok()?;
+                frames = Some(u32::from_be_bytes(common[2..6].try_into().unwrap()));
+            }
+            b"INST" if len == 20 => {
+                let mut instrument = [0; 14];
+                file.read_exact(&mut instrument).ok()?;
+                let [0, 1, a, b, c, d] = instrument[8..14] else { return None };
+                sustain = Some((u16::from_be_bytes([a, b]), u16::from_be_bytes([c, d])));
+            }
+            b"MARK" if len >= 2 => markers = Some((data, data + len)),
+            _ => {}
+        }
+        if frames.is_some() && sustain.is_some() && markers.is_some() {
+            break;
+        }
+    }
+    let (start_id, end_id) = sustain?;
+    if start_id == 0 || end_id == 0 || start_id == end_id {
+        return None;
+    }
+    let (start, end) = markers?;
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut count = [0; 2];
+    file.read_exact(&mut count).ok()?;
+    let mut pos = start + 2;
+    let (mut first, mut last) = (None, None);
+    for _ in 0..u16::from_be_bytes(count) {
+        if pos + 8 > end {
+            return None;
+        }
+        file.seek(SeekFrom::Start(pos)).ok()?;
+        let mut marker = [0; 7];
+        file.read_exact(&mut marker).ok()?;
+        // The one-byte Pascal name length and the name together are padded to an even size.
+        let name = 1 + u64::from(marker[6]);
+        pos += 6 + name + (name & 1);
+        if pos > end {
+            return None;
+        }
+        let id = u16::from_be_bytes([marker[0], marker[1]]);
+        let point = u32::from_be_bytes(marker[2..6].try_into().unwrap());
+        let found = match id {
+            id if id == start_id => &mut first,
+            id if id == end_id => &mut last,
+            _ => continue,
+        };
+        if found.replace(point).is_some() {
+            return None;
+        }
+    }
+    let (first, last) = (first?, last?);
+    (last <= frames? && last.saturating_sub(first) >= 2).then(|| (first, last - 1))
 }
 
 thread_local! {
