@@ -248,5 +248,7 @@ contributions that add other installers or packaging are declined.
   needs a paid Apple Developer account. The release notes say how to open them anyway (decided 2026-11-07)
 - [ ] **Plugin crashes contained on macOS and Linux.** Calls into plugins run under a signal guard there, with the
   same handling of a stopped plugin as on Windows (its crash tests pass in CI on both), and so do CLAP and VST3
-  editors' run loop callbacks on Linux. Left: macOS editors, which the system's run loop calls outside any host
-  call: a crash in a plugin's editor on macOS still closes Lemon Studio
+  editors' run loop callbacks on Linux. Eligible installed CLAP and VST3 parameter editors default to a separate
+  process on macOS so their attached windows use the child's AppKit event loop. macOS runtime verification is
+  pending. Built-in and VST2 editors, and editors with isolation turned off, can still receive AppKit callbacks
+  in Lemon Studio's process.

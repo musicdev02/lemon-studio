@@ -289,11 +289,16 @@ limits. Disabled controls show their availability in the hint panel. [Project ro
   compensation. Native projects keep the assignments.
 - Supported CLAP and VST3 effects also expose additional named auxiliary inputs. Choose an existing mixer cable for
   each input. The inputs and outputs can be used together with independent delay compensation.
-- A plugin that crashes is stopped (its slot passes the sound through) instead of closing Lemon Studio. On macOS
-  and Linux this is new, and on macOS a crash in a plugin's editor still closes Lemon Studio
-- The optional **Isolate installed CLAP parameter editors** and **Isolate installed VST3 parameter editors** settings
-  run eligible editor windows in a separate process. On Linux, exposed parameter edits reach the playing plugin
-  with Undo. If the editor exits, the last applied values remain and the slot can open a new editor.
+- A fault caught during a guarded plugin call stops the plugin and lets its mixer slot pass the sound through.
+  Linux also guards the CLAP and VST3 editor callbacks it dispatches.
+- **Isolate installed CLAP parameter editors** and **Isolate installed VST3 parameter editors** run eligible
+  installed editor windows in a separate process. The settings default to enabled on macOS and respect saved
+  choices. On Linux, exposed parameter edits reach the playing plugin with Undo. If the child exits, the last
+  applied values remain and the slot can open a fresh editor.
+- Isolated editors need transferable plugin state to open and mirror exposed parameters. Use **Show all parameters**
+  if the isolated editor cannot open. The macOS window path still needs a runtime check. Lemon Studio probes VST3
+  editor availability in its own process. Built-in and VST2 editors, and editors with isolation turned off, can
+  receive AppKit callbacks there.
 - 32-bit VST2 plugins on Windows, through a bridge: each runs in a 32-bit helper process of its own (carried inside
   the program), with its editor, state, MIDI and automation; one that crashes goes silent and the app carries on
 - Not yet: 32-bit VST3 and CLAP plugins, and Intel-only plugins on Apple silicon (they need a bridge)

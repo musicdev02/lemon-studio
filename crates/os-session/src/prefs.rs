@@ -253,11 +253,15 @@ pub const TYPING_PRIORITY_OFF: Check =
 /// one opened earliest (`Plugins::open_window`). Spec: as above.
 pub const LIMIT_EDITORS: Check = Check { key: "limit_plugin_editors", label: "Limit the number of open plugin editors", default: true };
 
-/// General ▸ Miscellaneous: installed CLAP editors can use a separate window process.
-pub const ISOLATE_CLAP_EDITORS: Check = Check { key: "isolate_clap_editors", label: "Isolate installed CLAP parameter editors", default: false };
+/// General ▸ Miscellaneous: keep installed CLAP parameter editors in a separate process by default on macOS.
+pub const ISOLATE_CLAP_EDITORS: Check = Check {
+    key: "isolate_clap_editors", label: "Isolate installed CLAP parameter editors", default: cfg!(target_os = "macos"),
+};
 
-/// General ▸ Miscellaneous: installed VST3 editors can use a separate window process.
-pub const ISOLATE_VST3_EDITORS: Check = Check { key: "isolate_vst3_editors", label: "Isolate installed VST3 parameter editors", default: false };
+/// General ▸ Miscellaneous: keep installed VST3 parameter editors in a separate process by default on macOS.
+pub const ISOLATE_VST3_EDITORS: Check = Check {
+    key: "isolate_vst3_editors", label: "Isolate installed VST3 parameter editors", default: cfg!(target_os = "macos"),
+};
 
 /// General ▸ Miscellaneous: at start, a borderless window centred on the primary monitor shows the logo mark until the
 /// main window shows (`crate::splash`). A program setting, read at start. Spec: ui/settings-choices.md "Miscellaneous:
@@ -867,6 +871,18 @@ main_gui_scaling = 200%
         assert_eq!(find_combo("Main GUI scaling"), Some(&MAIN_GUI_SCALING));
         assert_eq!(find_check("Use the high-performance power plan"), Some(&TEST_CHECK));
         assert_eq!((find_check("Main GUI scaling"), find_combo("Language"), find_check("")), (None, None, None));
+    }
+
+    #[test]
+    fn editor_isolation_uses_the_platform_default_and_keeps_explicit_choices() {
+        let settings = SettingsStore::memory();
+        for pref in [&ISOLATE_CLAP_EDITORS, &ISOLATE_VST3_EDITORS] {
+            assert_eq!(settings.check(pref), cfg!(target_os = "macos"));
+            settings.set_check(pref, false);
+            assert!(!settings.check(pref));
+            settings.set_check(pref, true);
+            assert!(settings.check(pref));
+        }
     }
 
     /// A slider is stored as a number: unreadable is the default, past the range its end. A value box whose range
