@@ -240,6 +240,8 @@ struct Voice {
     slice: usize,
     /// Frames into the slice (sample frames).
     pos: f64,
+    /// Output frames played, independent of the source cursor's speed.
+    rendered: u64,
     grains: Option<Grains>,
     gain: f32,
     tuning: f64,
@@ -305,7 +307,7 @@ impl Engine {
             self.ended.extend(v.host_address());
         }
         self.clock += 1;
-        self.voices.push(Voice { channel, key, id, slice: usize::from(slice), pos: 0.0, grains: None, gain: velocity.clamp(0.0, 1.0), tuning: 0.0, pan: 0.0, release: None, age: self.clock });
+        self.voices.push(Voice { channel, key, id, slice: usize::from(slice), pos: 0.0, rendered: 0, grains: None, gain: velocity.clamp(0.0, 1.0), tuning: 0.0, pan: 0.0, release: None, age: self.clock });
     }
 
     /// The note ends: its voices fade out.
@@ -365,8 +367,9 @@ impl Engine {
         let native = sr / rate;
         let fit = b.fit_tempo.filter(|t| t.is_finite() && *t > 0.0 && kit.bpm.is_finite() && kit.bpm > 0.0);
         let step = native / (b.stretch * fit.map_or(1.0, |t| kit.bpm / t)).clamp(0.0625, 16.0);
-        let (att, dec) = (b.attack_ms / 1000.0 * sr, b.decay_ms / 1000.0 * sr);
-        let click = if b.declick { DECLICK_S * sr } else { 0.0 };
+        let output_per_source = 1.0 / step;
+        let (att, dec) = (b.attack_ms / 1000.0 * rate, b.decay_ms / 1000.0 * rate);
+        let click = if b.declick { DECLICK_S * rate } else { 0.0 };
         let frames = s.frames();
         let mut i = 0;
         while i < self.voices.len() {
@@ -390,8 +393,9 @@ impl Engine {
                     break;
                 }
                 let mut g = v.gain;
-                let left_of = len - v.pos;
-                for (fade, at) in [(att, v.pos), (dec, left_of), (click, v.pos), (click, left_of)] {
+                let elapsed = v.rendered as f64;
+                let remaining = (len - v.pos) * output_per_source;
+                for (fade, at) in [(att, elapsed), (dec, remaining), (click, elapsed), (click, remaining)] {
                     if fade > 0.0 && at < fade {
                         g *= (at / fade) as f32;
                     }
@@ -411,6 +415,7 @@ impl Engine {
                 *l += g * sample_l * balance[0];
                 *r += g * sample_r * balance[1];
                 v.pos += step;
+                v.rendered += 1;
             }
             i += 1;
         }

@@ -587,6 +587,67 @@ mod tests {
         assert_eq!(std::fs::read(wave).unwrap(), wav);
     }
 
+    #[test]
+    fn reopened_slicer_time_stretch_keeps_fade_times_in_milliseconds() {
+        use crate::{project_io, session::Session, settings_file::SettingsStore};
+        use lemon_slicer::state::{H_ATTACK, H_DECAY, H_STRETCH, T_AUTO_FIT, T_DECLICK};
+
+        let dir = tempfile::tempdir().unwrap();
+        let wave = dir.path().join("Slicer fade timing.wav");
+        let pcm = [0.25, -0.125].repeat(1024);
+        let mut wav = Vec::new();
+        os_engine::wav::write_f32_stereo(&mut wav, 48000, &pcm).unwrap();
+        std::fs::write(&wave, &wav).unwrap();
+        let session = |project| {
+            let mut s = Session::new(project, crate::transport::Transport::new(None), SettingsStore::memory());
+            s.plugins = Plugins::builtins();
+            s.plugins.set_rate(48000);
+            s
+        };
+
+        let mut measured = Vec::new();
+        for (stretch, frames) in [(-1200, 512), (0, 1024), (1200, 2048)] {
+            let mut state = State::default();
+            state.set_path(wave.to_str().unwrap());
+            state.slices = vec![Slice::at(0)];
+            state.set_switch(T_AUTO_FIT, false);
+            state.set_switch(T_DECLICK, false);
+            state.set_i32(H_ATTACK, 2);
+            state.set_i32(H_DECAY, 2);
+            state.set_i32(H_STRETCH, stretch);
+            let stored = state.to_bytes();
+            let mut original = session(crate::projects::test_project());
+            let row = crate::projects::add_plugin_channel_in(&mut original, FILE_NAME, "Fixed fade".into(), stored.clone());
+            sync_slicer(&mut original);
+            let native = dir.path().join(format!("Slicer fade {stretch}.lemon"));
+            let snapshot = original.project.clone();
+            project_io::write_in(&mut original, &native, snapshot, Vec::new(), project_io::WriteKind::Project, &mut |_| {}).0.unwrap();
+            let (_, model, _) = project_io::read(&native).unwrap();
+            let mut reopened = session(model);
+            sync_slicer(&mut reopened);
+            assert_eq!(reopened.plugins.slicer_file_state(row).unwrap(), stored);
+            let points = {
+                let mut player = reopened.plugins.hosted[&row].plugin.lock().unwrap();
+                let (mut left, mut right) = (vec![0.0; frames + 1], vec![0.0; frames + 1]);
+                player.scheduled_note_start(0, 60, 1.0, 0.0, Default::default(), 1);
+                player.process(48000, &mut left, &mut right);
+                [0, 48, 96, frames - 96, frames - 48, frames].map(|i| (left[i], right[i]))
+            };
+            measured.push(points);
+            drop(reopened);
+            drop(original);
+            crate::plugins::sweep_retired();
+        }
+        eprintln!("Reopened Slicer 2 ms fades, stereo at six frame offsets for 50/100/200%: {measured:?}");
+        let expected = [(0.0, 0.0), (0.125, -0.0625), (0.25, -0.125), (0.25, -0.125), (0.125, -0.0625), (0.0, 0.0)];
+        for points in measured {
+            for ((left, right), (l, r)) in points.into_iter().zip(expected) {
+                assert!((left - l).abs() < 1e-6 && (right - r).abs() < 1e-6, "{points:?}");
+            }
+        }
+        assert_eq!(std::fs::read(wave).unwrap(), wav);
+    }
+
     /// `OS_SLICER_FLP=<a.flp>;<b.flp> cargo test -p os-session corpus_slicer -- --ignored`: every Fruity Slicer channel of
     /// the projects comes back byte for byte through Lemon Slicer, and its loop is found.
     #[test]
