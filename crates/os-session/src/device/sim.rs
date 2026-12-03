@@ -265,7 +265,7 @@ pub(super) fn open(c: Config, xruns: &Arc<std::sync::atomic::AtomicU64>) -> Resu
         instead: None,
     };
     let sim = SimOut { stop, thread: Some(thread) };
-    Ok(Open { _stream: Stream::Sim(sim), inbox, outbox, info, note: None, failed: errors.failed, fault: errors.fault, input: None, input_failed: false })
+    Ok(Open { _stream: Stream::Sim(sim), inbox, outbox, info, note: None, failed: errors.failed, fault: errors.fault, input: None, input_retry: None })
 }
 
 #[cfg(test)]

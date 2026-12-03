@@ -1,5 +1,6 @@
 // Copyright (C) 2026 ItsAlphaNeon
 // Copyright (C) 2026 Samrat Dutta
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -24,6 +25,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "device")]
 use cpal::traits::{DeviceTrait, StreamTrait};
@@ -338,6 +340,8 @@ struct Inputs {
     channels: AtomicUsize,
     block: AtomicUsize,
     written: AtomicU64,
+    /// First frame belonging to the current stream. The ring may still contain frames from its predecessor.
+    first: AtomicU64,
     /// Counts the streams opened: a reader of an earlier one is placed again.
     opened: AtomicU64,
 }
@@ -349,18 +353,24 @@ pub const INPUT_CHANNELS: usize = 8;
 
 fn input_ring() -> &'static Inputs {
     static I: OnceLock<Inputs> = OnceLock::new();
-    I.get_or_init(|| Inputs {
-        samples: (0..INPUT_FRAMES * INPUT_CHANNELS).map(|_| AtomicU32::new(0)).collect(),
-        channels: AtomicUsize::new(0),
-        block: AtomicUsize::new(0),
-        written: AtomicU64::new(0),
-        opened: AtomicU64::new(0),
-    })
+    I.get_or_init(Inputs::new)
 }
 
 impl Inputs {
+    fn new() -> Self {
+        Self {
+            samples: (0..INPUT_FRAMES * INPUT_CHANNELS).map(|_| AtomicU32::new(0)).collect(),
+            channels: AtomicUsize::new(0),
+            block: AtomicUsize::new(0),
+            written: AtomicU64::new(0),
+            first: AtomicU64::new(0),
+            opened: AtomicU64::new(0),
+        }
+    }
+
     /// A stream with `channels` inputs and blocks of `block` frames opened (0: closed); readers start again.
     fn open(&self, channels: usize, block: usize) {
+        self.first.store(self.written.load(Ordering::Acquire), Ordering::Release);
         self.block.store(block, Ordering::Relaxed);
         self.opened.fetch_add(1, Ordering::AcqRel);
         self.channels.store(channels.min(INPUT_CHANNELS), Ordering::Release);
@@ -410,7 +420,12 @@ impl os_engine::DeviceInput for InputReader {
     /// input (the device stalled, or a system input's clock runs slower than the output's) or fell twice that far
     /// behind (it runs faster) is placed again: a jump, heard once.
     fn read(&mut self, out: &mut [f32]) {
-        let i = input_ring();
+        self.read_from(input_ring(), out);
+    }
+}
+
+impl InputReader {
+    fn read_from(&mut self, i: &Inputs, out: &mut [f32]) {
         let opened = i.opened.load(Ordering::Acquire);
         let ch = i.channels.load(Ordering::Acquire);
         if ch == 0 || opened != self.opened {
@@ -422,11 +437,12 @@ impl os_engine::DeviceInput for InputReader {
         }
         let frames = (out.len() / ch) as u64;
         let written = i.written.load(Ordering::Acquire);
+        let first = i.first.load(Ordering::Acquire);
         let behind = 2 * i.block.load(Ordering::Relaxed).max(64) as u64 + self.margin + frames;
         let far = (2 * behind).min(INPUT_FRAMES as u64 / 2);
         let at = match self.at {
-            Some(at) if at + frames <= written && written - at <= far => Some(at),
-            _ => written.checked_sub(behind),
+            Some(at) if at >= first && at + frames <= written && written - at <= far => Some(at),
+            _ => written.checked_sub(behind).filter(|&at| at >= first),
         };
         let Some(at) = at else {
             out.fill(0.0);
@@ -560,14 +576,15 @@ pub struct Open {
     /// The stream reported an error it does not recover from (the device went away), and what it said.
     failed: Arc<AtomicBool>,
     fault: Arc<Mutex<Option<String>>>,
-    /// The system's input device, open while a track hears its input or is armed (`OutputDevice::sync_inputs`); `true` once
-    /// it would not open (or stopped), until the output opens again or no track wants it.
+    /// The system's input device, open while a track hears its input or is armed (`OutputDevice::sync_inputs`).
     input: Option<system_input::SystemInput>,
-    input_failed: bool,
+    /// When to try again after a capture failure, without reopening the output.
+    input_retry: Option<Instant>,
 }
 
 /// A mixer track hears its input or is armed (`want_inputs`).
 static INPUT_WANTED: AtomicBool = AtomicBool::new(false);
+const INPUT_RETRY: Duration = Duration::from_secs(1);
 
 /// Whether a mixer track with an input chosen hears it or is armed: the system's input device is open with the output
 /// only then (`OutputDevice::sync_inputs`).
@@ -717,35 +734,36 @@ impl OutputDevice {
     pub fn sync_inputs(&mut self) -> Option<String> {
         let want = INPUT_WANTED.load(Ordering::Relaxed);
         let o = self.open.as_mut().filter(|o| o.info.host != ASIO)?;
-        if o.input.as_ref().is_some_and(|i| i.failed()) {
-            o.input = None;
-            o.input_failed = true;
-            return Some("The audio input stopped".into());
-        }
         if !want {
-            (o.input, o.input_failed) = (None, false);
+            (o.input, o.input_retry) = (None, None);
             return None;
         }
+        if o.input.as_ref().is_some_and(|i| i.failed()) {
+            o.input = None;
+            o.input_retry = Some(Instant::now() + INPUT_RETRY);
+            return Some("The audio input stopped".into());
+        }
         // Another input device chosen, or another system default while none is: the stream moves to it.
-        let now = system_input::info().map(|i| i.name);
-        if o.input.as_ref().is_some_and(|i| now.as_ref().is_some_and(|n| *n != i.name)) {
-            (o.input, o.input_failed) = (None, false);
+        let name = system_input::info().map(|i| i.name);
+        if o.input.as_ref().is_some_and(|i| name.as_ref().is_some_and(|n| *n != i.name)) {
+            (o.input, o.input_retry) = (None, None);
         }
-        // Another input device chosen after one failed to open: that one is tried.
+        // An explicit selection should be tried immediately, even during the delay after a failure.
         if system_input::take_retry() {
-            o.input_failed = false;
+            o.input_retry = None;
         }
-        if o.input.is_some() || o.input_failed {
+        if o.input.is_some() || o.input_retry.is_some_and(|retry| Instant::now() < retry) {
             return None;
         }
         match system_input::open(&AudioCfg::current(), o.info.rate, o.info.fixed) {
             Ok(i) => {
-                o.input = Some(i);
+                (o.input, o.input_retry) = (Some(i), None);
                 None
             }
             Err(e) => {
-                o.input_failed = true;
-                Some(format!("Couldn't open the audio input: {e}"))
+                let first = o.input_retry.is_none();
+                o.input_retry = Some(Instant::now() + INPUT_RETRY);
+                first.then(|| format!("Couldn't open the audio input: {e}"))
             }
         }
     }
@@ -891,7 +909,7 @@ fn wasapi_open(w: wasapi::Opened, host: &'static str, inbox: Arc<Queue>, outbox:
     let i = w.info;
     let fixed = Some(if host == WASAPI_EXCLUSIVE { i.period } else { i.buffer });
     let info = DeviceInfo { host, name: i.name, rate: i.rate, fixed, buffers: Some(i.range), channels: i.channels, inputs: 0, out_names: Vec::new(), in_names: Vec::new(), input_latency: None, rates: Vec::new(), sizes: Vec::new(), latency: i.latency, instead: None };
-    Open { _stream: Stream::Wasapi(w.out), inbox, outbox, info, note: None, failed: errors.failed, fault: errors.fault, input: None, input_failed: false }
+    Open { _stream: Stream::Wasapi(w.out), inbox, outbox, info, note: None, failed: errors.failed, fault: errors.fault, input: None, input_retry: None }
 }
 
 /// The two queues a new stream's callback takes its sources from and hands them back on, and where its errors go.
@@ -907,7 +925,7 @@ fn open_asio(name: &str, cfg: &AudioCfg, xruns: &Arc<AtomicU64>) -> Result<Open,
     let a = asio::open(name, cfg.rate, cfg.buffer, Mix::new(inbox.clone(), outbox.clone()), errors.clone())?;
     let (fixed, buffers) = (Some(a.frames), Some(a.buffers));
     let info = DeviceInfo { host: ASIO, name: name.to_string(), rate: a.rate, fixed, buffers, channels: a.channels, inputs: a.inputs, out_names: a.out_names, in_names: a.in_names, input_latency: a.input_latency, rates: a.rates, sizes: a.sizes, latency: a.latency, instead: None };
-    Ok(Open { _stream: Stream::Asio(a.out), inbox, outbox, info, note: None, failed: errors.failed, fault: errors.fault, input: None, input_failed: false })
+    Ok(Open { _stream: Stream::Asio(a.out), inbox, outbox, info, note: None, failed: errors.failed, fault: errors.fault, input: None, input_retry: None })
 }
 
 /// Opens a Windows (ALSA, Core Audio) device's stream for `cfg`: its device, rate and buffer length, else the
@@ -933,7 +951,7 @@ fn open_system(cfg: &AudioCfg, xruns: &Arc<AtomicU64>) -> Result<Open, String> {
     let stream = stream?;
     stream.play().map_err(|e| e.to_string())?;
     let info = DeviceInfo { host, name: out.name, rate: config.sample_rate, fixed, buffers, channels: config.channels, inputs: 0, out_names: Vec::new(), in_names: Vec::new(), input_latency: None, rates: Vec::new(), sizes: Vec::new(), latency: None, instead: None };
-    Ok(Open { _stream: Stream::Cpal(stream), inbox, outbox, info, note: None, failed: errors.failed, fault: errors.fault, input: None, input_failed: false })
+    Ok(Open { _stream: Stream::Cpal(stream), inbox, outbox, info, note: None, failed: errors.failed, fault: errors.fault, input: None, input_retry: None })
 }
 
 /// Where a stream's errors go (its error callback, which runs off the audio callback).
@@ -1183,6 +1201,71 @@ mod tests {
         let start = heard.iter().position(|&v| v != 0.0).expect("inputs heard");
         assert!(start <= 4 * block as usize, "placed within the first blocks ({start})");
         assert!(heard[start..].windows(2).all(|w| w[1] == w[0] + 1.0), "every frame once, in order, no silence between");
+    }
+
+    #[test]
+    fn a_reopened_input_never_plays_frames_from_the_previous_stream() {
+        let ring = Inputs::new();
+        ring.open(2, 64);
+        for _ in 0..4 {
+            ring.push(64, |channel, _| [0.25, -0.5][channel]);
+        }
+        let mut reader = input_reader(0);
+        let mut frames = [0.0; 16];
+        reader.read_from(&ring, &mut frames);
+        assert_eq!(&frames[..2], &[0.25, -0.5]);
+        ring.open(0, 0);
+        ring.open(2, 64);
+        ring.push(64, |channel, _| [0.5, -0.25][channel]);
+        reader.read_from(&ring, &mut frames);
+        assert_eq!(frames, [0.0; 16]);
+        for _ in 0..2 {
+            ring.push(64, |channel, _| [0.5, -0.25][channel]);
+        }
+        reader.read_from(&ring, &mut frames);
+        assert_eq!(frames.as_slice(), [0.5, -0.25].repeat(8));
+    }
+
+    /// Opens independent PulseAudio input/output streams. The capture failure notification is injected, but both
+    /// opens and their callbacks go through the real sound server. Run with a disposable sound server and sink.
+    #[cfg(all(target_os = "linux", feature = "device"))]
+    #[test]
+    #[ignore]
+    fn linux_capture_reopens_without_restarting_output() {
+        struct ResetInput;
+        impl Drop for ResetInput {
+            fn drop(&mut self) { want_inputs(false); }
+        }
+        let _reset = ResetInput;
+        assert!(std::env::var_os("PULSE_SERVER").is_some());
+        let mut device = OutputDevice::default();
+        let output = device.open().unwrap().info.clone();
+        assert_eq!(output.host, "PulseAudio");
+        let opens = opens();
+        want_inputs(true);
+        assert!(device.sync_inputs().is_none());
+        let wait_for_capture = |before| {
+            let start = std::time::Instant::now();
+            while input_ring().written.load(Ordering::Acquire) <= before && start.elapsed() < std::time::Duration::from_secs(3) {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(input_ring().written.load(Ordering::Acquire) > before, "the input callback delivered frames");
+        };
+        wait_for_capture(input_ring().written.load(Ordering::Acquire));
+        device.open.as_ref().unwrap().input.as_ref().unwrap().fail_for_test();
+        assert_eq!(device.sync_inputs().as_deref(), Some("The audio input stopped"));
+        let stalled_at = input_ring().written.load(Ordering::Acquire);
+        assert!(device.open.as_ref().unwrap().input.is_none());
+        assert!(device.sync_inputs().is_none(), "no repeated message before retry");
+        let start = std::time::Instant::now();
+        while device.open.as_ref().unwrap().input.is_none() && start.elapsed() < std::time::Duration::from_secs(5) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            device.sync_inputs();
+        }
+        wait_for_capture(stalled_at);
+        assert_eq!(device.open.as_ref().unwrap().info, output);
+        assert_eq!(super::opens(), opens);
+        eprintln!("Capture resumed at {} Hz on the same {} output", output.rate, output.host);
     }
 
     /// The Buffer length menu's lengths per mode (spec: audio/wasapi-low-latency.md 4.3): only those that change

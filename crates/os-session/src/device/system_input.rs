@@ -137,9 +137,14 @@ impl Drop for SystemInput {
 }
 
 impl SystemInput {
-    /// The stream stopped for good (it is opened again with the output).
+    /// The stream stopped for good and needs to reopen.
     pub fn failed(&self) -> bool {
         self.failed.load(Ordering::Acquire)
+    }
+
+    #[cfg(all(test, feature = "device", target_os = "linux"))]
+    pub(super) fn fail_for_test(&self) {
+        self.failed.store(true, Ordering::Release);
     }
 }
 
