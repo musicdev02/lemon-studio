@@ -238,3 +238,87 @@ fn handles_inline_audio_and_rejects_unrecognized_downloads() {
     assert!(client::uri("file:///home/user/audio.wav").is_err());
     assert!(client::uri("https://user:secret@host.example/mcp").is_err());
 }
+
+#[test]
+fn a_generation_task_fills_the_status_tool_and_reads_linked_audio() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let directory = tempfile::tempdir().unwrap();
+    crate::user_dir::THEME_DIR.with(|slot| *slot.borrow_mut() = Some(directory.path().to_owned()));
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            crate::user_dir::THEME_DIR.with(|slot| slot.borrow_mut().take());
+        }
+    }
+    let _reset = Reset;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let (stream, req) = receive(&listener);
+        assert_eq!(req.body["method"], "initialize");
+        write_value(
+            stream,
+            "",
+            &req,
+            json!({"protocolVersion": "2025-11-25", "capabilities": {"tools":{}, "resources":{}}}),
+        );
+        let (stream, req) = receive(&listener);
+        assert_eq!(req.body["method"], "notifications/initialized");
+        respond(stream, "202 Accepted", "application/json", "", b"");
+        let (stream, req) = receive(&listener);
+        assert_eq!(req.body["method"], "tools/list");
+        write_value(
+            stream,
+            "",
+            &req,
+            json!({"tools":[
+                {"name":"generate_music", "inputSchema":{"type":"object"}},
+                {"name":"generation_status", "inputSchema":{"type":"object", "properties":{"task_id":{"type":"string"}}}}
+            ]}),
+        );
+        let (stream, req) = receive(&listener);
+        assert_eq!(req.body["params"]["name"], "generate_music");
+        write_value(stream, "", &req, json!({"structuredContent":{"taskId":"job-fixture-07","status":"started"}}));
+        let (stream, req) = receive(&listener);
+        assert_eq!(req.body["params"]["name"], "generation_status");
+        assert_eq!(req.body["params"]["arguments"]["task_id"], "job-fixture-07");
+        write_value(
+            stream,
+            "",
+            &req,
+            json!({"content":[{
+                "type":"resource_link", "name":"Linked audio", "uri":"suno://audio/job-fixture-07", "mimeType":"audio/wav"
+            }]}),
+        );
+        let (stream, req) = receive(&listener);
+        assert_eq!(req.body["method"], "resources/read");
+        assert_eq!(req.body["params"]["uri"], "suno://audio/job-fixture-07");
+        write_value(
+            stream,
+            "",
+            &req,
+            json!({"contents":[{
+                "uri":"suno://audio/job-fixture-07", "mimeType":"audio/wav", "blob":STANDARD.encode(wav())
+            }]}),
+        );
+    });
+    let mut app = App::new(None);
+    app.act(Action::ToggleWin(Win::Suno));
+    enter(&mut app, Field::Url, &endpoint);
+    app.act(Action::Suno(Act::Connect));
+    wait_for(&mut app, |panel| panel.connected && panel.tools.len() == 2);
+    app.act(Action::Suno(Act::Call));
+    wait_for(&mut app, |panel| panel.job_id.is_some());
+    app.act(Action::Suno(Act::Tool(1)));
+    assert_eq!(app.state.suno.arguments, r#"{"task_id":"job-fixture-07"}"#);
+    app.act(Action::Suno(Act::Call));
+    wait_for(&mut app, |panel| panel.result.as_ref().is_some_and(|result| result.audio.len() == 1));
+    assert!(playlist::clips(&app.state.session).is_empty());
+    app.act(Action::Suno(Act::Download));
+    wait_for(&mut app, |panel| panel.downloaded.first().is_some_and(Option::is_some));
+    let audio = app.state.suno.downloaded[0].as_ref().unwrap();
+    assert_eq!((audio.sample.left[0], audio.sample.right[0]), (0.25, -0.125));
+    server.join().unwrap();
+}

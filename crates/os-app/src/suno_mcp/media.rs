@@ -19,6 +19,7 @@ const MAX_AUDIO_ITEMS: usize = 32;
 enum Source {
     Remote(Arc<str>),
     Inline(Arc<str>),
+    Resource(Arc<str>),
 }
 
 #[derive(Clone)]
@@ -31,6 +32,7 @@ pub(crate) struct ResultInfo {
     pub error: bool,
     pub text: String,
     pub audio: Vec<Audio>,
+    pub job_id: Option<Value>,
 }
 
 pub(crate) struct Download {
@@ -40,7 +42,7 @@ pub(crate) struct Download {
 
 impl ResultInfo {
     pub fn new(value: Value) -> Self {
-        let mut result = Self { error: value["isError"] == true, text: String::new(), audio: Vec::new() };
+        let mut result = Self { error: value["isError"] == true, text: String::new(), audio: Vec::new(), job_id: None };
         if let Some(content) = value["content"].as_array() {
             for item in content {
                 if let Some(text) = item["text"].as_str() {
@@ -69,6 +71,11 @@ impl ResultInfo {
             result.text = ids.join("\n");
         }
         result.collect(&value, None, 0);
+        if result.text.is_empty() {
+            if let Some(id) = &result.job_id {
+                result.text = format!("Task ID {id}");
+            }
+        }
         result
     }
 
@@ -93,20 +100,37 @@ impl ResultInfo {
             Value::Object(values) => {
                 let title = value["title"].as_str().or_else(|| value["name"].as_str()).or(title);
                 let audio_mime = value["mimeType"].as_str().is_some_and(|mime| mime.starts_with("audio/"));
+                let linked = value["type"] == "resource_link" && audio_mime;
+                if linked {
+                    if let Some(uri) =
+                        value["uri"].as_str().filter(|uri| uri.len() <= 8_192 && url::Url::parse(uri).is_ok())
+                    {
+                        self.add(title, Source::Resource(Arc::from(uri)));
+                    }
+                }
                 if value["type"] == "audio" || audio_mime {
                     if let Some(data) = value["data"].as_str().or_else(|| value["blob"].as_str()) {
                         self.add(title, Source::Inline(Arc::from(data)));
                     }
                 }
                 for (key, value) in values {
+                    if self.job_id.is_none()
+                        && job_field(key)
+                        && (value.as_str().is_some_and(|id| !id.is_empty() && id.len() <= 512)
+                            || value.is_i64()
+                            || value.is_u64())
+                    {
+                        self.job_id = Some(value.clone());
+                    }
                     let key: String =
                         key.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect();
                     if let Some(url) = value.as_str().filter(|s| s.starts_with("http://") || s.starts_with("https://"))
                     {
-                        let is_audio = matches!(key.as_str(), "audiourl" | "streamaudiourl" | "downloadurl")
-                            || audio_mime && matches!(key.as_str(), "url" | "uri")
-                            || audio_link(url).is_some();
-                        if is_audio && client::uri(url).is_ok() {
+                        let is_audio =
+                            matches!(key.as_str(), "audiourl" | "streamaudiourl" | "downloadurl" | "mp3url" | "wavurl")
+                                || audio_mime && matches!(key.as_str(), "url" | "uri")
+                                || audio_link(url).is_some();
+                        if is_audio && !(linked && key == "uri") && client::uri(url).is_ok() {
                             self.add(title, Source::Remote(Arc::from(url)));
                         }
                     } else if value.is_array() || value.is_object() {
@@ -117,6 +141,11 @@ impl ResultInfo {
             _ => {}
         }
     }
+}
+
+pub(super) fn job_field(key: &str) -> bool {
+    let key: String = key.chars().filter(|ch| ch.is_ascii_alphanumeric()).map(|ch| ch.to_ascii_lowercase()).collect();
+    matches!(key.as_str(), "taskid" | "jobid" | "generationid" | "requestid")
 }
 
 fn audio_link(text: &str) -> Option<&str> {
@@ -130,12 +159,29 @@ fn short(text: &str) -> String {
 }
 
 impl Audio {
+    pub fn resolve(mut self, client: &mut client::Client) -> Result<Self, String> {
+        let Source::Resource(uri) = &self.source else { return Ok(self) };
+        let result = client.resource(uri)?;
+        let blob = result["contents"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find_map(|content| {
+                let matches = content["uri"].as_str() == Some(uri.as_ref());
+                matches.then(|| content["blob"].as_str()).flatten()
+            })
+            .ok_or("The server did not return audio for the selected MCP resource")?;
+        self.source = Source::Inline(Arc::from(blob));
+        Ok(self)
+    }
+
     pub fn download(self, directory: &Path) -> Result<Download, String> {
         let bytes = match self.source {
             Source::Inline(data) if data.len() <= MAX_MEDIA_BYTES * 4 / 3 + 4 => {
                 STANDARD.decode(data.as_bytes()).map_err(|_| "The server returned invalid inline audio")?
             }
             Source::Inline(_) => return Err("The audio is too large".into()),
+            Source::Resource(_) => return Err("This audio first needs to be read from the MCP server".into()),
             Source::Remote(url) => {
                 let uri = client::uri(&url)?;
                 // Audio URLs are independently signed or public. Never forward the MCP access token.

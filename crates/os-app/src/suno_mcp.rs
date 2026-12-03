@@ -60,6 +60,7 @@ pub(crate) struct Panel {
     worker: Option<Worker>,
     challenge: Option<oauth::Challenge>,
     browser: Option<String>,
+    job_id: Option<Value>,
 }
 
 impl Default for Panel {
@@ -81,6 +82,7 @@ impl Default for Panel {
             worker: None,
             challenge: None,
             browser: None,
+            job_id: None,
         }
     }
 }
@@ -103,6 +105,10 @@ impl Panel {
         let mut args = Map::new();
         if let Some(properties) = tool.schema["properties"].as_object() {
             for (name, schema) in properties {
+                if let Some(id) = self.job_id.as_ref().filter(|_| media::job_field(name)) {
+                    args.insert(name.clone(), id.clone());
+                    continue;
+                }
                 let required = tool.schema["required"]
                     .as_array()
                     .is_some_and(|items| items.iter().any(|item| item == name.as_str()));
@@ -154,6 +160,7 @@ impl Panel {
         self.page = 0;
         self.selected = None;
         self.result = None;
+        self.job_id = None;
         self.downloaded.clear();
     }
 
@@ -227,6 +234,9 @@ impl Panel {
                 self.busy = true;
             }
             Event::Result(Ok(result)) => {
+                if !result.error && result.job_id.is_some() {
+                    self.job_id = result.job_id.clone();
+                }
                 self.status = if result.error {
                     "The server reported a tool error".into()
                 } else {
@@ -356,7 +366,10 @@ impl Worker {
                         Request::Call(name, args) => {
                             Event::Result(client.call(&name, args).map(media::ResultInfo::new))
                         }
-                        Request::Download(index, audio, folder) => Event::Downloaded(index, audio.download(&folder)),
+                        Request::Download(index, audio, folder) => Event::Downloaded(
+                            index,
+                            audio.resolve(&mut client).and_then(|audio| audio.download(&folder)),
+                        ),
                     };
                     if events.send(event).is_err() {
                         break;

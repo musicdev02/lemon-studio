@@ -216,6 +216,10 @@ impl Client {
             .map_err(Failure::message)
     }
 
+    pub fn resource(&mut self, uri: &str) -> Result<Value, String> {
+        self.request("resources/read", json!({"uri": uri})).map(|(result, _)| result).map_err(Failure::message)
+    }
+
     fn send(&self, data: &Value) -> Result<ureq::http::Response<ureq::Body>, Failure> {
         let mut request = self
             .agent
