@@ -8274,6 +8274,19 @@ impl App {
         s.piano.last_controls = Some(p.notes[hovered]);
     }
 
+    fn cycle_piano_lane(&mut self, steps: i32) {
+        if steps == 0 || matches!(self.drag, Some(Drag::Velocity { .. } | Drag::ControlErase { .. })) {
+            return;
+        }
+        let lanes = piano::Lane::ALL;
+        let count = lanes.len() as i32;
+        let current = lanes.iter().position(|&lane| lane == self.state.piano.lane).unwrap_or(0) as i32;
+        let next = (current + steps.rem_euclid(count)) % count;
+        self.state.piano.lane = lanes[next as usize];
+        self.state.lane_menu = false;
+        self.damage_piano();
+    }
+
     pub fn wheel(&mut self, dx: f32, dy: f32, shift: bool, ctrl: bool) {
         self.wheel_pause(crate::time::now());
         if self.modal_open() {
@@ -8534,6 +8547,13 @@ impl App {
             let (dx, dy) = if shift || t == Scroll::PlPick { (dx, dy) } else { crate::scroll_speed::scaled(dx, dy) };
             self.scroll_set(t, self.scroll_get(t) - (dy + dx) * step);
             return scroll_win(t);
+        }
+        if area == Some(Action::PianoLaneMenu) {
+            let delta = dx + dy;
+            if delta.is_finite() && delta != 0.0 {
+                self.cycle_piano_lane((-delta.signum() * delta.abs().round().max(1.0)) as i32);
+            }
+            return None;
         }
         // Piano roll (spec: ui/piano-roll.md §3a): Alt+wheel over the ruler zooms time; the keyboard takes the wheel
         // like the grid (scroll, Ctrl = time zoom); the keys zoom with Ctrl+middle-drag.
@@ -8896,6 +8916,18 @@ impl App {
         }
         // The piano roll's editing and tool keys (spec: ui/piano-roll.md §11, ui/piano-keys.md).
         let s = &self.state;
+        if self.shift && !ctrl && !alt && matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("f"))
+            && s.menu_open.is_none() && !s.settings.open && s.playlist.edit.is_none() && s.playlist.popup.is_none() {
+            let focused = if s.is_detached(Win::PianoRoll) {
+                s.surface == Some(Win::PianoRoll) && s.shown(Win::PianoRoll)
+            } else {
+                s.surface.is_none() && !s.no_focus && s.z.iter().rev().find(|&&w| !s.is_detached(w)) == Some(&Win::PianoRoll)
+            };
+            if focused {
+                self.cycle_piano_lane(1);
+                return;
+            }
+        }
         if s.shown(Win::PianoRoll) && s.menu_open.is_none() && !s.settings.open && s.playlist.edit.is_none() && crate::piano_tools::key(self, key, ctrl, alt) {
             return;
         }
@@ -20138,6 +20170,107 @@ mod tests {
 
     fn scrub_levels(app: &App) -> Vec<(usize, u16, u8)> {
         app.scrub_notes.iter().map(|n| (n.row, n.note.key, n.note.velocity)).collect()
+    }
+
+    #[test]
+    fn piano_control_selector_cycles_by_key_and_wheel_before_editing() {
+        use crate::keys::Key;
+        use os_engine::{Engine, PlayMode, SampleLibrary, scheduled_notes};
+        use os_model::{Clip, ClipSource};
+        use piano::Lane;
+
+        let (mut app, mut canvas) = piano_with_note(100);
+        app.state.raise(Win::PianoRoll);
+        let row = app.state.selected_channel;
+        let ch = piano::channel(&app.state).unwrap();
+        let ghost = app.state.session.project.channels[0].index;
+        let pattern = app.state.pattern();
+        let target = Note { key: 60, length: 72, velocity: 84, release: 39, fine_pitch: 122, ..Note::step(ch, 192) };
+        let mut neighbor = Note { key: 67, pan: 41, ..target };
+        neighbor.set_muted(true);
+        let mut ghost = Note { key: 64, channel: ghost, pan: 92, ..target };
+        ghost.set_muted(true);
+        piano::pattern_mut(&mut app.state.session).notes = vec![ghost, neighbor, target];
+        crate::edit::playlist::arr_mut(&mut app.state.session).clips = vec![Clip::new(500, 384, 0, ClipSource::Pattern(pattern))];
+        let wav = std::env::temp_dir().join(format!("lemon-piano-lane-cycle-{}.wav", std::process::id()));
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&wav).unwrap(), 48_000, &[0.25; 24_000]).unwrap();
+        app.state.session.project.get_mut().channels[row].sample_path = Some(wav.to_string_lossy().into_owned());
+        app.mark_saved();
+        let score = |app: &App| app.state.session.project.pattern(pattern).unwrap().notes.iter()
+            .map(|n| (*n, n.id.0)).collect::<Vec<_>>();
+        let gates = |app: &App| scheduled_notes(&app.state.session.project, PlayMode::Song);
+        let render = |app: &App| {
+            let project = crate::rack::play_project(&app.state);
+            Engine::new(&project, &mut SampleLibrary::default(), 48_000, PlayMode::Song).render_all(512)
+        };
+        let original = score(&app);
+        let before = render(&app);
+        let original_gates = gates(&app);
+        let history = app.state.session.history.done;
+        frame(&mut app, &mut canvas, None);
+        let note = hit_rect(&app, &Action::PianoNote(2));
+        app.ctrl = true;
+        click(&mut app, &mut canvas, note);
+        app.ctrl = false;
+        assert_eq!(app.state.piano.selection(pattern, Some(ch)), [2]);
+        assert_eq!(app.state.piano.lane, Lane::Velocity);
+        let cycle = |app: &mut App| {
+            app.shift = true;
+            app.key(&Key::Character("F".into()), false, false);
+            app.shift = false;
+        };
+        cycle(&mut app);
+        assert_eq!(app.state.piano.lane, Lane::Release, "Shift+F advances the control target");
+        frame(&mut app, &mut canvas, None);
+        let button = hit_rect(&app, &Action::PianoLaneMenu);
+        app.mouse_move(button.cx(), button.cy());
+        app.wheel(0.0, 2.0, false, false);
+        assert_eq!(app.state.piano.lane, Lane::Pan, "two scroll-up notches select the earlier lane");
+        app.wheel(0.0, 1.0, false, false);
+        assert_eq!(app.state.piano.lane, Lane::ChanPitch, "the selector wraps around the lane list");
+        app.wheel(0.0, -1.0, false, false);
+        assert_eq!(app.state.piano.lane, Lane::Pan);
+        assert_eq!(score(&app), original);
+        assert_eq!(app.state.session.history.done, history);
+        assert!(!app.unsaved());
+
+        frame(&mut app, &mut canvas, None);
+        let panel = app.piano_panel.unwrap();
+        let x = app.piano_geom().unwrap().x_of(192.0);
+        app.mouse_move(x, Lane::Pan.y_of(panel, 96));
+        app.mouse_down();
+        app.mouse_up();
+        let mut expected = original.clone();
+        expected[2].0.pan = 96;
+        assert_eq!(score(&app), expected, "the next pointer edit uses the selected Pan lane");
+        assert_eq!(app.state.piano.selection(pattern, Some(ch)), [2]);
+        assert_eq!(app.state.session.history.done, history + 1);
+        assert_eq!(gates(&app), original_gates);
+        let rendered = render(&app);
+        let peaks = |data: &[f32]| data.chunks_exact(2).fold((0.0f32, 0.0f32), |(l, r), f| {
+            (l.max(f[0].abs()), r.max(f[1].abs()))
+        });
+        let (l0, r0) = peaks(&before);
+        let (l1, r1) = peaks(&rendered);
+        assert!(l0 > 0.02 && (l0 - r0).abs() < 0.0001);
+        assert!(r1 > l1 * 1.5);
+
+        let file = std::env::temp_dir().join(format!("lemon-piano-lane-cycle-{}.lemon", std::process::id()));
+        app.save_to(file.clone());
+        let mut reopened = App::new(None);
+        crate::project_io::open_headless(&mut reopened.state.session, &file).unwrap();
+        assert_eq!((score(&reopened), gates(&reopened)), (expected, original_gates));
+        assert_eq!(render(&reopened), rendered);
+        std::fs::remove_file(file).unwrap();
+        app.undo_key(false);
+        assert_eq!(score(&app), original);
+        assert_eq!(render(&app), before);
+        assert_eq!(app.state.session.history.done, history);
+
+        app.state.raise(Win::ChannelRack);
+        cycle(&mut app);
+        assert_eq!(app.state.piano.lane, Lane::Pan, "the shortcut respects Piano Roll focus");
+        std::fs::remove_file(wav).unwrap();
     }
 
     #[test]
