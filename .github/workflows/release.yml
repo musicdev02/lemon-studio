@@ -45,9 +45,9 @@ on:
         type: string
         default: ""
       beta_rebuild_platform:
-        description: Platform to rebuild while retaining the other beta packages
+        description: Beta package platforms and Apple silicon runner selection
         type: choice
-        options: [all, windows, macos-arm64-cross]
+        options: [all, all-macos-arm64-cross, windows, macos-arm64-cross]
         default: all
       beta_platform_runs:
         description: JSON object mapping rebuilt platform job names to completed beta packaging run IDs
@@ -71,7 +71,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: ${{ inputs.beta_rebuild_platform != '' && inputs.beta_rebuild_platform != 'all' && format('codex-dex-beta-{0}', inputs.beta_rebuild_platform) || inputs.beta_candidate != '' && 'codex-dex-beta' || inputs.preview_source_run != '' && format('codex-dex-preview-{0}', inputs.preview_platforms) || 'release' }}
+  group: ${{ (inputs.beta_rebuild_platform == 'windows' || inputs.beta_rebuild_platform == 'macos-arm64-cross') && format('codex-dex-beta-{0}', inputs.beta_rebuild_platform) || inputs.beta_candidate != '' && 'codex-dex-beta' || inputs.preview_source_run != '' && format('codex-dex-preview-{0}', inputs.preview_platforms) || 'release' }}
   cancel-in-progress: false
 
 env:
@@ -162,13 +162,13 @@ jobs:
     strategy:
       fail-fast: ${{ !inputs.branch_preview }}
       matrix:
-        include: ${{ fromJSON(needs.plan.outputs.channel == 'beta' && inputs.beta_rebuild_platform == 'windows' && '[{"name":"Windows","os":"windows-latest","platform":"windows-x86_64"}]' || needs.plan.outputs.channel == 'beta' && inputs.beta_rebuild_platform == 'macos-arm64-cross' && '[{"name":"macOS Apple silicon","os":"macos-15-intel","platform":"macos-aarch64"}]' || needs.plan.outputs.channel == 'beta' && '[{"name":"Windows","os":"windows-latest","platform":"windows-x86_64"},{"name":"Linux","os":"ubuntu-22.04","platform":"linux-x86_64"},{"name":"macOS Apple silicon","os":"macos-latest","platform":"macos-aarch64"},{"name":"macOS Intel","os":"macos-15-intel","platform":"macos-x86_64"}]' || inputs.preview_source_run != '' && inputs.preview_platforms == 'macos' && '[{"name":"macOS","os":"macos-15-intel","platform":"macos-aarch64"}]' || inputs.preview_source_run != '' && '[{"name":"Windows","os":"windows-latest","platform":"windows-x86_64"},{"name":"Linux","os":"ubuntu-22.04","platform":"linux-x86_64"}]' || '[{"name":"Windows","os":"windows-latest","platform":"windows-x86_64"},{"name":"Linux","os":"ubuntu-22.04","platform":"linux-x86_64"},{"name":"macOS","os":"macos-latest","platform":"macos-aarch64"}]') }}
+        include: ${{ fromJSON(needs.plan.outputs.channel == 'beta' && inputs.beta_rebuild_platform == 'windows' && '[{"name":"Windows","os":"windows-latest","platform":"windows-x86_64"}]' || needs.plan.outputs.channel == 'beta' && inputs.beta_rebuild_platform == 'macos-arm64-cross' && '[{"name":"macOS Apple silicon","os":"macos-15-intel","platform":"macos-aarch64"}]' || needs.plan.outputs.channel == 'beta' && format('[{{"name":"Windows","os":"windows-latest","platform":"windows-x86_64"}},{{"name":"Linux","os":"ubuntu-22.04","platform":"linux-x86_64"}},{{"name":"macOS Apple silicon","os":"{0}","platform":"macos-aarch64"}},{{"name":"macOS Intel","os":"macos-15-intel","platform":"macos-x86_64"}}]', inputs.beta_rebuild_platform == 'all-macos-arm64-cross' && 'macos-15-intel' || 'macos-latest') || inputs.preview_source_run != '' && inputs.preview_platforms == 'macos' && '[{"name":"macOS","os":"macos-15-intel","platform":"macos-aarch64"}]' || inputs.preview_source_run != '' && '[{"name":"Windows","os":"windows-latest","platform":"windows-x86_64"},{"name":"Linux","os":"ubuntu-22.04","platform":"linux-x86_64"}]' || '[{"name":"Windows","os":"windows-latest","platform":"windows-x86_64"},{"name":"Linux","os":"ubuntu-22.04","platform":"linux-x86_64"},{"name":"macOS","os":"macos-latest","platform":"macos-aarch64"}]') }}
     env:
       LEMON_CHANNEL: ${{ needs.plan.outputs.channel }}
       LEMON_VERSION: ${{ needs.plan.outputs.version }}
       LEMON_UPDATE_KEY: ${{ vars.MINISIGN_PUBLIC_KEY }}
       PLATFORM: ${{ matrix.platform }}
-      BETA_REBUILD_PLATFORM: ${{ inputs.beta_rebuild_platform }}
+      BETA_ARM_CROSS: ${{ needs.plan.outputs.channel == 'beta' && matrix.platform == 'macos-aarch64' && (inputs.beta_rebuild_platform == 'all-macos-arm64-cross' || inputs.beta_rebuild_platform == 'macos-arm64-cross') }}
     defaults:
       run:
         shell: bash
@@ -217,7 +217,7 @@ jobs:
             export LEMON_BRIDGE32="$GITHUB_WORKSPACE/target/i686-pc-windows-msvc/release/lemonstudio-bridge32.exe"
           fi
           if [ "$RUNNER_OS" = macOS ]; then
-            if [ "$RUNNER_ARCH" = X64 ] && { [ -n "${{ needs.plan.outputs.source_sha }}" ] || [ "$BETA_REBUILD_PLATFORM" = macos-arm64-cross ]; }; then
+            if [ "$RUNNER_ARCH" = X64 ] && { [ -n "${{ needs.plan.outputs.source_sha }}" ] || [ "$BETA_ARM_CROSS" = true ]; }; then
               # Apple silicon preview from the separate Intel runner pool.
               log="$RUNNER_TEMP/macos-preview-build.log"
               build_macos_preview() {
@@ -334,7 +334,7 @@ jobs:
                 *) exit 1 ;;
               esac
               test "$(lipo -archs "$executable")" = "$arch"
-              if [ "$BETA_REBUILD_PLATFORM" = macos-arm64-cross ]; then
+              if [ "$BETA_ARM_CROSS" = true ]; then
                 test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$app/Contents/Info.plist")" = "$LEMON_VERSION"
                 echo 'Checked the cross-built Apple silicon bundle architecture, signature and version.'
               else

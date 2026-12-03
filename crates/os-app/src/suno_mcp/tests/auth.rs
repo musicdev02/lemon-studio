@@ -151,6 +151,7 @@ fn suno_panel_signs_in_by_url_with_oauth_pkce_and_bound_callback() {
     assert_eq!(url.path(), "/authorize");
     let parameters: BTreeMap<_, _> = url.query_pairs().into_owned().collect();
     assert_eq!(parameters["response_type"], "code");
+    assert_eq!(parameters["client_id"], "test-client");
     assert_eq!(parameters["scope"], "music read");
     assert_eq!(parameters["code_challenge_method"], "S256");
     send_parameters.send((parameters["code_challenge"].clone(), parameters["state"].clone())).unwrap();

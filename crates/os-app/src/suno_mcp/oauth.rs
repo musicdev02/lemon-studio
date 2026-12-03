@@ -229,19 +229,34 @@ fn resource_metadata(resource: &Url, challenge: &Challenge, local: bool) -> Resu
         .map_err(|_| "The MCP server did not provide OAuth resource metadata".into())
 }
 
-fn issuer_metadata(issuer: &Url) -> Result<Value, String> {
+fn issuer_metadata(
+    issuer: &Url,
+    require_registration: bool,
+    mut fetch: impl FnMut(&Url) -> Result<Value, String>,
+) -> Result<Value, String> {
     let path = normalized_path(issuer);
-    let endpoints = [
+    let standard = [
         format!("/.well-known/oauth-authorization-server{path}"),
         format!("/.well-known/openid-configuration{path}"),
         format!("{path}/.well-known/openid-configuration"),
     ];
+    // Suno publishes its registration metadata beneath the issuer's OAuth path.
+    let suno_discovery = (require_registration && !path.is_empty())
+        .then(|| format!("{path}/.well-known/oauth-authorization-server"));
+    let endpoints = suno_discovery.into_iter().chain(standard);
+    let mut found_issuer = false;
     for endpoint in endpoints {
-        if let Ok(value) = get(&metadata_url(issuer, &endpoint)) {
+        if let Ok(value) = fetch(&metadata_url(issuer, &endpoint)) {
             if value["issuer"].as_str().and_then(|s| Url::parse(s).ok()).is_some_and(|id| &id == issuer) {
-                return Ok(value);
+                found_issuer = true;
+                if !require_registration || value["registration_endpoint"].as_str().is_some_and(|url| !url.is_empty()) {
+                    return Ok(value);
+                }
             }
         }
+    }
+    if found_issuer && require_registration {
+        return Err("Suno did not provide a client registration endpoint. Try signing in again later.".into());
     }
     Err("The OAuth provider did not publish matching authorization metadata".into())
 }
@@ -254,6 +269,10 @@ fn random_value() -> Result<String, String> {
 
 fn list(value: &Value) -> Vec<&str> {
     value.as_array().into_iter().flatten().filter_map(Value::as_str).collect()
+}
+
+fn is_hosted_suno(resource: &Url) -> bool {
+    resource.host_str() == Some("api.suno.com") && normalized_path(resource) == "/mcp"
 }
 
 pub(super) fn sign_in(
@@ -278,7 +297,9 @@ pub(super) fn sign_in(
         .next()
         .ok_or("The MCP server did not name an OAuth provider")?;
     let issuer = auth_url(issuer, local)?;
-    let oauth = issuer_metadata(&issuer)?;
+    // The hosted Suno service rejected URL-based client IDs. Obtain a public client ID from its registration endpoint.
+    let require_registration = is_hosted_suno(&resource);
+    let oauth = issuer_metadata(&issuer, require_registration, get)?;
     if !list(&oauth["code_challenge_methods_supported"]).contains(&"S256") {
         return Err("The OAuth provider does not advertise PKCE with S256".into());
     }
@@ -287,7 +308,7 @@ pub(super) fn sign_in(
     let exchange =
         auth_url(oauth["token_endpoint"].as_str().ok_or("The OAuth provider has no token endpoint")?, local)?;
     let register = oauth["registration_endpoint"].as_str().map(|url| auth_url(url, local)).transpose()?;
-    let metadata_client = oauth["client_id_metadata_document_supported"] == true;
+    let metadata_client = !require_registration && oauth["client_id_metadata_document_supported"] == true;
     if register.is_none() && !metadata_client {
         return Err("This provider does not support browser sign-in for Lemon Studio.".into());
     }
@@ -314,7 +335,8 @@ pub(super) fn sign_in(
         if let Some(scope) = &scope {
             request["scope"] = scope.as_str().into();
         }
-        let registration = post(&register, "application/json", request.to_string())?;
+        let registration = post(&register, "application/json", request.to_string())
+            .map_err(|error| format!("OAuth client registration failed. {error}"))?;
         registration["client_id"]
             .as_str()
             .filter(|id| !id.is_empty())
@@ -460,4 +482,49 @@ fn callback_response(stream: &mut TcpStream, ok: bool) {
         "HTTP/1.1 {code}\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suno_requires_registration_from_its_matching_issuer_document() {
+        let resource = Url::parse("https://api.suno.com/mcp").unwrap();
+        let issuer = Url::parse("https://studio-api-prod.suno.com/api/v2/external/oauth").unwrap();
+        let register = format!("{issuer}/register/");
+        assert!(is_hosted_suno(&resource));
+        assert!(!is_hosted_suno(&Url::parse("https://api.suno.com.example/mcp").unwrap()));
+
+        let mut paths = Vec::new();
+        let result = issuer_metadata(&issuer, true, |url| {
+            paths.push(url.path().to_owned());
+            Ok(match url.path() {
+                "/api/v2/external/oauth/.well-known/oauth-authorization-server" => {
+                    json!({"issuer": "https://different.example", "registration_endpoint": "https://different.example/register"})
+                }
+                "/.well-known/oauth-authorization-server/api/v2/external/oauth" => {
+                    json!({"issuer": issuer.as_str(), "client_id_metadata_document_supported": true})
+                }
+                "/.well-known/openid-configuration/api/v2/external/oauth" => {
+                    json!({"issuer": issuer.as_str(), "registration_endpoint": register,
+                        "client_id_metadata_document_supported": true})
+                }
+                unexpected => panic!("unexpected discovery request {unexpected}"),
+            })
+        })
+        .unwrap();
+        assert_eq!(paths.len(), 3);
+        assert_eq!(result["registration_endpoint"], register);
+    }
+
+    #[test]
+    fn suno_explains_missing_registration_instead_of_sending_a_client_url() {
+        let issuer = Url::parse("https://studio-api-prod.suno.com/api/v2/external/oauth").unwrap();
+        let only_document = |_: &Url| {
+            Ok(json!({"issuer": issuer.as_str(), "client_id_metadata_document_supported": true}))
+        };
+        assert!(issuer_metadata(&issuer, true, only_document).unwrap_err().contains("client registration endpoint"));
+        assert_eq!(issuer_metadata(&issuer, false, only_document).unwrap()["client_id_metadata_document_supported"], true);
+    }
 }
