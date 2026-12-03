@@ -1403,13 +1403,26 @@ pub fn turn_into_clip(s: &mut State) -> Option<String> {
     {
         return Some(format!("Event at tick {tick} has value {value}. Automation clips for this control support {min}–{max}."));
     }
-    let exact_tempo = decoded == os_model::target::Target::Tempo && (tolerance == 0.0 || outside.is_some());
+    let exact = tolerance == 0.0;
+    let exact_tempo = decoded == os_model::target::Target::Tempo && (exact || outside.is_some());
     let (clip, tempo_range) = if exact_tempo {
         let start = (s.session.tempo() * 1000.0).round() as i32;
         match held_tempo_clip(&points, ppq, start) {
             Ok(converted) => converted,
             Err(message) => return Some(message),
         }
+    } else if exact && decoded == os_model::target::Target::MainVolume {
+        let baseline = if points[0].0 > 0 {
+            let start = i32::from(s.session.project.main_volume.unwrap_or(os_model::Project::MAIN_VOLUME_DEFAULT));
+            if !(min..=max).contains(&f64::from(start)) {
+                return Some(format!("The starting Main Volume value {start} is outside the automation clip range {min}–{max}."));
+            }
+            Some((0, level(range, start)))
+        } else {
+            None
+        };
+        let levels = points.iter().map(|&(tick, value)| (tick, level(range, value)));
+        (held_curve(baseline.into_iter().chain(levels), ppq), os_model::TempoRange::LEGACY)
     } else {
         (clip_points(&points, range, ppq, s.events.value, tolerance), os_model::TempoRange::LEGACY)
     };
@@ -1424,7 +1437,6 @@ pub fn turn_into_clip(s: &mut State) -> Option<String> {
 }
 
 /// Convert Tempo events to held levels, widening the range when their values require it.
-/// The walk reads one tick ahead, so each onset sits between the last old sample and the first new one.
 fn held_tempo_clip(
     points: &[(u32, i32)], ppq: u32, start: i32,
 ) -> Result<(Vec<AutoPoint>, os_model::TempoRange), String> {
@@ -1445,21 +1457,32 @@ fn held_tempo_clip(
         max = max.max(value);
     }
     let range = TempoRange::new(min, max).unwrap();
-    let mut clip = Vec::new();
+    let level_of = |value| range.level_of(f64::from(value));
     for (tick, value) in values() {
-        let level = range.level_of(f64::from(value));
-        let handed = os_model::clip_lfo::handed_on(level as f32);
+        let handed = os_model::clip_lfo::handed_on(level_of(value) as f32);
         if range.value_at(handed as f64 / 1_073_741_824.0) != value {
             return Err(unrepresentable(tick, value));
         }
-        let beat = if tick == 0 { 0.0 } else { (f64::from(tick) + 0.5) / f64::from(ppq) };
-        clip.push(AutoPoint { mode: AutoMode::Hold, ..AutoPoint::new(beat, level) });
     }
+    let levels = values().map(|(tick, value)| (tick, level_of(value)));
+    Ok((held_curve(levels, ppq), range))
+}
+
+/// The curve walk reads one tick ahead. Each onset sits between the last old sample and the first new one.
+fn held_curve(levels: impl Iterator<Item = (u32, f64)>, ppq: u32) -> Vec<AutoPoint> {
+    let mut clip = Vec::new();
+    let mut last_tick = 0;
+    let ppq = f64::from(ppq);
+    for (tick, level) in levels {
+        let beat = if tick == 0 { 0.0 } else { (f64::from(tick) + 0.5) / ppq };
+        clip.push(AutoPoint { mode: AutoMode::Hold, ..AutoPoint::new(beat, level) });
+        last_tick = tick;
+    }
+    // Both callers supply a nonempty event lane. Its final tick must still be inside the placement.
     clip[0].flag = 0;
-    let &(tick, _) = points.last().unwrap();
     let final_level = clip.last().unwrap().value;
-    clip.push(AutoPoint::new((f64::from(tick) + 1.0) / f64::from(ppq), final_level));
-    Ok((clip, range))
+    clip.push(AutoPoint::new((f64::from(last_tick) + 1.0) / ppq, final_level));
+    clip
 }
 
 /// A control point of the control at `tick`, for tests.
@@ -2504,6 +2527,74 @@ mod tests {
         assert!(app.save_to_result(path.clone()));
         app.open(path);
         assert_eq!(app.state.session.project.automations[0].tempo_range, TempoRange::LEGACY);
+        assert_eq!(render(&app.state.session.project), before);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn exact_main_volume_conversion_preserves_off_grid_placement_audio() {
+        use crate::playlist::{self as pl, PGeom, PlTool};
+        use os_model::target::MAIN_VOLUME;
+        use os_model::{Clip, ClipSource};
+
+        const START: u32 = 37;
+        let mut app = App::new(None);
+        let mut project = test_project();
+        project.ppq = 100;
+        app.state.session.project = crate::locked::Locked::new(project);
+        let dir = std::env::temp_dir().join(format!("lemon-exact-main-volume-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wave = dir.join("Constant.wav");
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&wave).unwrap(), 48_000, &vec![0.25; 192_000]).unwrap();
+        pl::add_audio_clip(&mut app.state, wave.to_str().unwrap(), 0, 0).unwrap();
+        pl::arr_mut(&mut app.state.session).clips.push(Clip::new(START, 120, 1, ClipSource::Pattern(1)));
+        let start_level = f64::from(app.state.knob(KnobId::MasterVol));
+        app.edit_events(MAIN_VOLUME, "Main Volume", start_level, None);
+        let original = [(11, 6_400), (23, 3_200), (49, 11_111)];
+        for (tick, value) in original {
+            set_value(&mut app.state, tick, value);
+        }
+        let render = |p: &os_model::Project| {
+            let mut e = os_engine::Engine::new(p, &mut os_engine::SampleLibrary::default(), 48_000, os_engine::PlayMode::Song);
+            (0..104).map(|_| {
+                let (audio, _, start, _, length) = e.next_tick().unwrap();
+                (start, length, audio.to_vec())
+            }).collect::<Vec<_>>()
+        };
+        let before = render(&app.state.session.project);
+        assert!(before[46].2.iter().any(|&sample| sample != 0.0));
+        assert_ne!(before[46].2[0], before[50].2[0], "the arranged pattern changes the heard gain");
+
+        choose(&mut app, Some("Conversion sensitivity"), "Exact");
+        choose(&mut app, None, "Turn into automation clip");
+        let source = app.state.playlist.source.unwrap();
+        assert!(points_of(&app.state, MAIN_VOLUME).is_empty());
+
+        app.state.z = vec![Win::Playlist];
+        app.state.playlist_bar_w = 400.0;
+        app.state.playlist.snap = crate::snap::EditorSnap::Grid(pl::Snap::None);
+        let mut canvas = Canvas::new(1920, 1080, 1.0).unwrap();
+        app.paint(&mut canvas, None);
+        app.act(Action::PlTool(PlTool::Draw));
+        let g = PGeom::new(&app.state, app.pl_grid().unwrap());
+        app.mouse_move(g.x_of(START as f32) + 0.25, g.y_of(2) + 10.0);
+        app.mouse_down();
+        app.mouse_up();
+        assert!(pl::clips(&app.state.session).iter().any(|clip| clip.source == source && clip.position == START));
+        let after = render(&app.state.session.project);
+        for (tick, (got, expected)) in after.iter().zip(&before).enumerate() {
+            assert!(got == expected, "PCM differs at project tick {tick} (last sample {} vs {})", got.2.last().unwrap(), expected.2.last().unwrap());
+        }
+        assert!(crate::history_ui::undo(&mut app.state).is_some()); // Placement.
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(TURN_INTO_CLIP));
+        assert_eq!(points_of(&app.state, MAIN_VOLUME), original);
+        assert_eq!(render(&app.state.session.project), before);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(TURN_INTO_CLIP));
+        assert!(crate::history_ui::redo(&mut app.state).is_some());
+
+        let path = dir.join("Exact Main Volume.lemon");
+        assert!(app.save_to_result(path.clone()));
+        app.open(path);
         assert_eq!(render(&app.state.session.project), before);
         std::fs::remove_dir_all(dir).unwrap();
     }
