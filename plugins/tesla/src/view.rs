@@ -212,6 +212,15 @@ pub enum AmpCtl {
     Close,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WarpCtl {
+    Source,
+    Pin(usize),
+    Preview,
+    Apply,
+    Cancel,
+}
+
 /// What a region of the editor does when clicked or dragged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
@@ -236,6 +245,7 @@ pub enum Target {
     Amp(AmpCtl),
     /// The panel behind the Amp controls (eats clicks).
     AmpPanel,
+    Warp(WarpCtl),
 }
 
 #[derive(Clone, Debug)]
@@ -321,6 +331,7 @@ pub struct ViewState {
     pub mouse: Option<(f32, f32)>,
     pub pressed: Option<Target>,
     pub amp: Option<AmpUi>,
+    pub(crate) warp: Option<crate::warp::Draft>,
     /// What the spectral panels draw behind their curve: heights 0 to 1 over the box's columns (Equalize: the range's
     /// spectrum; Clean up: the noise profile).
     pub backdrop: Vec<f32>,
@@ -538,6 +549,10 @@ pub fn paint(c: &mut Canvas, l: &Look, w: u32, h: u32) -> Vec<Hit> {
     bottom(&mut ui, l, &lay);
     if let Some(a) = &l.st.amp {
         amp_panel(&mut ui, a, &lay);
+    }
+    if let Some(warp) = &l.st.warp {
+        ui.hits.clear();
+        warp_panel(&mut ui, l, &lay, warp);
     }
     ui.hits
 }
@@ -1460,6 +1475,74 @@ fn spectral_panel(ui: &mut Ui, a: &AmpUi, lay: &Layout) {
     panel_buttons(ui, a, p);
 }
 
+pub fn warp_parts(lay: &Layout) -> (Rect, Rect, Rect) {
+    let w = (lay.w - 32.0).min(680.0);
+    let h = (lay.h - 64.0).min(360.0);
+    let p = Rect::new((lay.w - w) / 2.0, (lay.h - h) / 2.0, w, h);
+    let lane_h = (h - 169.0) / 2.0;
+    let source = Rect::new(p.x + 20.0, p.y + 79.0, w - 40.0, lane_h);
+    let target = Rect::new(source.x, source.bottom() + 30.0, source.w, lane_h);
+    (p, source, target)
+}
+
+fn warp_panel(ui: &mut Ui, l: &Look, lay: &Layout, warp: &crate::warp::Draft) {
+    let (p, source, dest) = warp_parts(lay);
+    let (start, end) = warp.bounds();
+    let frames = (end - start) as f64;
+    let per_px = frames / source.w as f64;
+    lemon::outlined(ui.c, p, 10.0, Color::rgb(0x15181c), plug::PANEL_LINE);
+    ui.c.text(TITLE, p.x + 20.0, p.y + 13.0, brand::TEXT, "Warp markers");
+    ui.c.text_clip(LABEL, p.x + 20.0, p.y + 38.0, source.w, plug::DIM,
+        "Click the source to add a marker. Drag its destination or right-click it to remove.");
+    for (lane, title, warped) in [(source, "Source", false), (dest, "Destination", true)] {
+        ui.c.text(LABEL, lane.x, lane.y - 17.0, brand::TEXT, title);
+        ui.c.fill_rect(lane, Color::rgb(0x23292f));
+        ui.c.push_clip(lane);
+        let cl = if warped { Color::rgb(0x8dc8ca) } else { LEFT_WAVE };
+        let to_source = |f| if warped { warp.source_at(f) } else { f };
+        for x in 0..lane.w.ceil() as usize {
+            let a = to_source(start as f64 + x as f64 * per_px).floor() as usize;
+            let b = to_source(start as f64 + (x + 1) as f64 * per_px).ceil() as usize;
+            if let Some((lo, hi)) = l.shown.minmax(0, a, b.min(end)) {
+                let y = |v: f32| lane.cy() - v.clamp(-1.0, 1.0) * (lane.h * 0.44);
+                let x = lane.x + x as f32 + 0.5;
+                ui.c.line(x, y(lo), x, y(hi), 1.0, cl);
+            }
+        }
+        ui.c.pop_clip();
+    }
+    ui.hit(source, Target::Warp(WarpCtl::Source));
+    let x_of = |f: usize| frame_x(source, start as f64, per_px, f as f64);
+    for (i, pin) in warp.markers.iter().enumerate() {
+        let (a, b) = (x_of(pin.source), x_of(pin.target));
+        let fixed = i == 0 || i + 1 == warp.markers.len();
+        let t = Target::Warp(WarpCtl::Pin(i));
+        let handle = Rect::new(b - 6.0, dest.y - 5.0, 12.0, dest.h + 10.0);
+        let color = if fixed { plug::DIM } else if ui.state(handle, t, false).hover { SEL } else { FLAG };
+        ui.c.line(a, source.y, a, source.bottom(), 1.0, color);
+        ui.c.line(a, source.bottom(), b, dest.y, 1.0, color);
+        ui.c.line(b, dest.y, b, dest.bottom(), 1.0, color);
+        if !fixed {
+            ui.hit(handle, t);
+            ui.c.fill_circle(b, dest.y + 5.0, 4.0, color);
+        }
+    }
+    if warp.previewing && l.pos >= start as f64 && l.pos < end as f64 {
+        let x = frame_x(dest, start as f64, per_px, l.pos);
+        ui.c.line(x, dest.y, x, dest.bottom(), 1.0, brand::TEXT);
+    }
+    for (i, (ctl, label)) in [
+        (WarpCtl::Cancel, "Cancel"),
+        (WarpCtl::Preview, if warp.previewing { "Stop" } else { "Preview" }),
+        (WarpCtl::Apply, "Apply"),
+    ].into_iter().enumerate() {
+        let r = Rect::new(p.right() - 252.0 + 78.0 * i as f32, p.bottom() - 40.0, 72.0, 27.0);
+        let col = ui.button(r, Target::Warp(ctl), ctl == WarpCtl::Preview && warp.previewing,
+            ctl == WarpCtl::Cancel || warp.changed());
+        ui.c.text_center(LABEL, r, col, label);
+    }
+}
+
 /// Reset, Preview and Accept along a tool panel's bottom, and its close box.
 fn panel_buttons(ui: &mut Ui, a: &AmpUi, p: Rect) {
     let by = p.bottom() - 37.0;
@@ -1730,6 +1813,11 @@ pub fn hint(t: &Target, l: &HintCtx) -> String {
         Target::Mute => "Mute input".into(),
         Target::Format => "Channels / press to convert".into(),
         Target::Wave => String::new(),
+        Target::Warp(WarpCtl::Source) => "Click the source waveform to add a warp marker".into(),
+        Target::Warp(WarpCtl::Pin(_)) => "Drag the destination marker. Right-click to delete.".into(),
+        Target::Warp(WarpCtl::Preview) => "Audition the warp without editing the sample".into(),
+        Target::Warp(WarpCtl::Apply) => "Apply the warp as one Undo step".into(),
+        Target::Warp(WarpCtl::Cancel) => "Discard the warp draft".into(),
         Target::Flag(_) => "Marker / region: drag to move, right-click for options".into(),
         Target::LoopFlag => "Loop: right-click for options".into(),
         Target::Scroll => "Drag to scroll \u{00b7} wheel to zoom".into(),

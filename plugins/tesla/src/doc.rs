@@ -325,6 +325,20 @@ impl Doc {
         true
     }
 
+    /// Applies a warp only while it still refers to this exact sample. The waveform and timed metadata share one
+    /// Undo state and the selection keeps its original duration.
+    pub(crate) fn warp(&mut self, draft: &crate::warp::Draft) -> bool {
+        if draft.version != self.version {
+            return false;
+        }
+        let Some(sample) = draft.render(&self.sample, self.view.clickfree) else { return false };
+        self.push_step("Warp markers");
+        self.version += 1;
+        self.sample = Arc::new(sample);
+        self.env = draft.envelopes(&self.env);
+        true
+    }
+
     /// Runs a tool on every region's range.
     pub fn tool_regions(&mut self, name: &str, f: impl Fn(&mut Sample, usize, usize)) -> bool {
         let regions: Vec<(usize, usize)> = self.sample.cues.iter().filter(|c| c.is_region()).map(|c| (c.pos, c.end())).collect();

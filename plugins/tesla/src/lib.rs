@@ -25,6 +25,7 @@ pub mod state;
 pub mod tools;
 pub mod view;
 pub mod wav;
+mod warp;
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
@@ -66,7 +67,7 @@ pub struct Take {
 pub struct Shared {
     pub doc: Mutex<Doc>,
     /// An editor audition that leaves the document and its undo history intact.
-    audition: Mutex<Option<Sample>>,
+    audition: Mutex<Option<Audition>>,
     pub host_rate: AtomicU32,
     /// The sample the audio thread plays, and the document version it is.
     published: Mutex<Arc<Sample>>,
@@ -154,10 +155,32 @@ impl Default for Shared {
     }
 }
 
+struct Audition {
+    sample: Sample,
+    env: Option<env::Playback>,
+}
+
+impl std::ops::Deref for Audition {
+    type Target = Sample;
+    fn deref(&self) -> &Sample {
+        &self.sample
+    }
+}
+
 impl Shared {
     pub(crate) fn set_audition(&self, sample: Option<Sample>) {
+        self.publish_audition(sample.map(|sample| Audition { sample, env: None }));
+    }
+
+    #[cfg(feature = "editor")]
+    pub(crate) fn audition_with_envelopes(&self, sample: Sample, envelopes: &env::Envs) {
+        let env = env::Playback::new(envelopes, sample.frames(), sample.channels());
+        self.publish_audition(Some(Audition { sample, env: Some(env) }));
+    }
+
+    fn publish_audition(&self, sound: Option<Audition>) {
         if let Ok(mut audition) = self.audition.lock() {
-            *audition = sample;
+            *audition = sound;
         }
     }
 
@@ -452,9 +475,9 @@ impl Player {
 
     /// The two channels at fractional frame `x` as heard: through the panning, volume and stereo separation
     /// envelopes, as the mixdown would make them (Lemon Studio's design).
-    fn frame(&mut self, s: &Sample, x: f64) -> (f32, f32) {
+    fn frame(&mut self, s: &Sample, x: f64, audition_env: Option<&env::Playback>) -> (f32, f32) {
         let (l, r) = (Player::read(s, 0, x), Player::read(s, 1, x));
-        let Some(e) = self.env.as_ref().filter(|e| !e.flat) else { return (l, r) };
+        let Some(e) = audition_env.or(self.env.as_deref()).filter(|e| !e.flat) else { return (l, r) };
         let k = e.at(x);
         let m = match self.env_last {
             Some((last, m)) if last == k => m,
@@ -631,7 +654,9 @@ impl Plugin for Tesla {
         // Playback (or scrubbing) into the track.
         let audition = s.audition.try_lock().ok();
         let document = p.sample.clone();
-        if let Some(smp) = audition.as_deref().and_then(Option::as_ref).or(document.as_deref()) {
+        let audition = audition.as_deref().and_then(Option::as_ref);
+        let preview_env = audition.and_then(|a| a.env.as_ref());
+        if let Some(smp) = audition.map(|a| &a.sample).or(document.as_deref()) {
             let n = smp.frames();
             let step = smp.rate as f64 / host_rate as f64;
             if let (Some(target), true) = (p.scrub, n > 0) {
@@ -639,7 +664,7 @@ impl Plugin for Tesla {
                 let target = target.clamp(0.0, (n - 1) as f64);
                 let v = ((target - p.pos) / frames.max(1) as f64).clamp(-4.0 * step, 4.0 * step);
                 for i in 0..frames {
-                    let (a, b) = p.frame(smp, p.pos);
+                    let (a, b) = p.frame(smp, p.pos, preview_env);
                     l[i] += a;
                     r[i] += b;
                     p.pos = (p.pos + v).clamp(0.0, (n - 1) as f64);
@@ -657,7 +682,7 @@ impl Plugin for Tesla {
                             break;
                         }
                     }
-                    let (a, b) = p.frame(smp, p.pos);
+                    let (a, b) = p.frame(smp, p.pos, preview_env);
                     l[i] += a;
                     r[i] += b;
                     p.pos += step;
@@ -793,12 +818,12 @@ mod tests {
         let mut p = Player::default();
         p.sync(&sh);
         let smp = p.sample.clone().unwrap();
-        assert_eq!(p.frame(&smp, 50.0), (0.5, 0.5), "flat envelopes: as it is");
+        assert_eq!(p.frame(&smp, 50.0, None), (0.5, 0.5), "flat envelopes: as it is");
         // The volume envelope down to the bottom at the end: silence there, half way down at the middle.
         sh.with_doc(|d| d.edit_env("Move envelope point").move_point(env::VOLUME, 101, 2, 100.0, 0.0));
         p.sync(&sh);
-        assert_eq!(p.frame(&smp, 100.0), (0.0, 0.0));
-        let mid = p.frame(&smp, 50.0).0;
+        assert_eq!(p.frame(&smp, 100.0, None), (0.0, 0.0));
+        let mid = p.frame(&smp, 50.0, None).0;
         let mut mixed = (*smp).clone();
         sh.with_doc(|d| env::mixdown(&mut mixed, &d.env));
         assert!((mid - mixed.ch[0][50]).abs() < 1e-6, "{mid} vs {}", mixed.ch[0][50]);
@@ -806,7 +831,7 @@ mod tests {
         // Undone: heard flat again.
         sh.with_doc(|d| d.undo());
         p.sync(&sh);
-        assert_eq!(p.frame(&smp, 100.0), (0.5, 0.5));
+        assert_eq!(p.frame(&smp, 100.0, None), (0.5, 0.5));
     }
 
     #[test]

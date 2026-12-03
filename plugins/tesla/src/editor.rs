@@ -31,7 +31,7 @@ use crate::sample::{Format, Sample};
 use crate::state;
 use crate::spectral::{self, Blur, Clean, Curve, Equalize, Profile};
 use crate::tools::{self, Amp, DrumStretch, Law, Reverb, Stretch};
-use crate::view::{self, AmpCtl, AmpUi, Bt, Hit, Layout, MenuId, Part, Shown, Target, Tr, ViewState};
+use crate::view::{self, AmpCtl, AmpUi, Bt, Hit, Layout, MenuId, Part, Shown, Target, Tr, ViewState, WarpCtl};
 use crate::wav::{self, Depth};
 use crate::{Cmd as Play, Shared, TeslaParams};
 
@@ -145,6 +145,7 @@ pub enum ToolCmd {
     Amp,
     Stretch,
     DrumStretch,
+    Warp,
     Reverb,
     /// The spectral panels, and Acquire noise profile (Clean up's).
     Equalize,
@@ -413,6 +414,7 @@ enum Drag {
     Point { k: usize, i: usize, moved: bool },
     /// A spectral panel's curve point.
     CurvePoint(usize),
+    WarpPin { index: usize, grab: usize, target: usize },
 }
 
 /// What the host saves that the user changes in the editor (`Logic::take_edit`): the document's version, file and
@@ -454,7 +456,9 @@ pub struct Logic {
 
 impl Drop for Logic {
     fn drop(&mut self) {
-        if self.view.amp.is_some_and(|ui| ui.spectral_undo.is_some() && ui.previewing) {
+        if self.view.amp.is_some_and(|ui| ui.spectral_undo.is_some() && ui.previewing)
+            || self.view.warp.as_ref().is_some_and(|warp| warp.previewing)
+        {
             self.shared.send(Play::Pause);
             self.shared.set_audition(None);
         }
@@ -672,6 +676,9 @@ impl Logic {
         self.view.mouse = Some((x, y));
         let Some(t) = self.at(x, y) else { return vec![] };
         self.view.pressed = Some(t);
+        if self.view.warp.is_some() {
+            return self.warp_down(t, x, btn);
+        }
         if self.view.amp.is_some() && !matches!(t, Target::Amp(_) | Target::AmpPanel) {
             // The Amp panel is modal over the editor.
             return vec![Act::Repaint];
@@ -758,9 +765,92 @@ impl Logic {
                 self.drag = Some(Drag::Resize { x, y, w, h });
             }
             Target::Amp(c) => acts.extend(self.amp_down(c, y, dbl)),
-            Target::AmpPanel => {}
+            Target::AmpPanel | Target::Warp(_) => {}
         }
         acts
+    }
+
+    fn warp_frame(draft: &crate::warp::Draft, lane: Rect, x: f32) -> usize {
+        let (a, b) = draft.bounds();
+        let at = ((x - lane.x) / lane.w).clamp(0.0, 1.0);
+        a + (f64::from(at) * (b - a) as f64).round() as usize
+    }
+
+    fn warp_down(&mut self, t: Target, x: f32, btn: Btn) -> Vec<Act> {
+        match (btn, t) {
+            (Btn::Left, Target::Warp(WarpCtl::Source)) => {
+                let (_, source, _) = view::warp_parts(&self.layout());
+                self.stop_warp_preview();
+                if let Some(draft) = &mut self.view.warp {
+                    draft.insert(Self::warp_frame(draft, source, x));
+                }
+            }
+            (Btn::Left, Target::Warp(WarpCtl::Pin(i))) => {
+                self.stop_warp_preview();
+                let (_, _, dest) = view::warp_parts(&self.layout());
+                if let Some(draft) = &self.view.warp {
+                    self.drag = Some(Drag::WarpPin { index: i, grab: Self::warp_frame(draft, dest, x), target: draft.markers[i].target });
+                }
+            }
+            (Btn::Right, Target::Warp(WarpCtl::Pin(i))) => {
+                self.stop_warp_preview();
+                if let Some(draft) = &mut self.view.warp {
+                    draft.remove(i);
+                }
+            }
+            (Btn::Left, Target::Warp(WarpCtl::Preview)) => self.preview_warp(),
+            (Btn::Left, Target::Warp(WarpCtl::Apply)) => self.close_warp(true),
+            (Btn::Left, Target::Warp(WarpCtl::Cancel)) => self.close_warp(false),
+            _ => {}
+        }
+        vec![Act::Repaint]
+    }
+
+    fn preview_warp(&mut self) {
+        if self.view.warp.as_ref().is_some_and(|draft| draft.previewing) {
+            self.stop_warp_preview();
+            return;
+        }
+        let Some(draft) = &self.view.warp else { return };
+        let Some((sample, env)) = self.doc(|d| {
+            if draft.version != d.version {
+                return None;
+            }
+            Some((draft.render(&d.sample, d.view.clickfree)?, draft.envelopes(&d.env)))
+        }) else { return };
+        let (from, end) = draft.bounds();
+        self.shared.audition_with_envelopes(sample, &env);
+        self.shared.send(Play::Play { from, to: end - 1, at: from as f64 });
+        if let Some(draft) = &mut self.view.warp {
+            draft.previewing = true;
+        }
+    }
+
+    fn stop_warp_preview(&mut self) {
+        if let Some(draft) = &mut self.view.warp {
+            if draft.previewing {
+                self.shared.send(Play::Pause);
+                self.shared.set_audition(None);
+                draft.previewing = false;
+            }
+        }
+    }
+
+    fn close_warp(&mut self, apply: bool) {
+        if apply && self.view.warp.as_ref().is_some_and(|draft| !draft.changed()) {
+            return;
+        }
+        self.stop_warp_preview();
+        self.drag = None;
+        if let Some(draft) = self.view.warp.take() {
+            if apply {
+                self.hint = if self.doc(|d| d.warp(&draft)) {
+                    "Applied warp markers".into()
+                } else {
+                    "The sample changed. Open Warp markers again.".into()
+                };
+            }
+        }
     }
 
     fn right(&mut self, t: Target, x: f32, y: f32) -> Vec<Act> {
@@ -1034,6 +1124,16 @@ impl Logic {
                 }
                 self.hint = format!("{}: {}", env::NAMES[k], env::text(k, v));
             }
+            Some(Drag::WarpPin { index, grab, target }) => {
+                let (_, _, dest) = view::warp_parts(&lay);
+                let rate = self.doc(|d| d.sample.rate);
+                if let Some(draft) = &mut self.view.warp {
+                    let now = Self::warp_frame(draft, dest, x);
+                    let at = if now >= grab { target.saturating_add(now - grab) } else { target.saturating_sub(grab - now) };
+                    draft.move_target(index, at);
+                    self.hint = Self::warp_hint(draft.markers[index], rate);
+                }
+            }
             Some(Drag::CurvePoint(i)) => {
                 if let Some(ui) = &mut self.view.amp {
                     let (_, bx, _) = view::spectral_parts(&lay, ui);
@@ -1099,8 +1199,18 @@ impl Logic {
         vec![Act::Repaint]
     }
 
+    fn warp_hint(pin: crate::warp::Marker, rate: u32) -> String {
+        let ms = |frame: usize| frame as f64 * 1000.0 / f64::from(rate.max(1));
+        format!("Source {:.2} ms → Destination {:.2} ms", ms(pin.source), ms(pin.target))
+    }
+
     fn hover_hint(&self, x: f32, y: f32) -> String {
         let Some(t) = self.at(x, y) else { return String::new() };
+        if let Target::Warp(WarpCtl::Pin(i)) = t {
+            if let Some(pin) = self.view.warp.as_ref().and_then(|draft| draft.markers.get(i)).copied() {
+                return Self::warp_hint(pin, self.doc(|d| d.sample.rate));
+            }
+        }
         if self.view.amp.is_some() {
             return match t {
                 Target::Amp(c) => self.amp_hint(c),
@@ -1187,10 +1297,21 @@ impl Logic {
     }
 
     fn run_tool(&mut self, t: ToolCmd) -> Vec<Act> {
+        if t == ToolCmd::Warp {
+            self.view.warp = self.doc(|d| {
+                let (a, b) = d.range()?;
+                crate::warp::Draft::new(d.version, a, b + 1)
+            });
+            if self.view.warp.is_some() {
+                self.shared.send(Play::Pause);
+                self.drag = None;
+            }
+            return vec![Act::Repaint];
+        }
         let thr = self.view.gate.unwrap_or(tools::GATE_DEFAULT);
         let ok = self.doc(|d| match t {
             ToolCmd::Amp | ToolCmd::Stretch | ToolCmd::DrumStretch | ToolCmd::Reverb | ToolCmd::Equalize | ToolCmd::Blur | ToolCmd::CleanUp | ToolCmd::AcquireNoise => false,
-            ToolCmd::VocalIsolate | ToolCmd::Deverb => false,
+            ToolCmd::VocalIsolate | ToolCmd::Deverb | ToolCmd::Warp => false,
             ToolCmd::AcquireThreshold | ToolCmd::TrimAllNoise | ToolCmd::EnvDialog(_) | ToolCmd::Score => false,
             ToolCmd::SmoothPoints => d.env_tool("Turn all points smooth", |e, k, n| e.smooth_all(k, n)),
             ToolCmd::Scratch => d.scratch(),
@@ -2023,6 +2144,14 @@ impl Logic {
 
     /// A key press; empty when the editor doesn't use it (the host gets it).
     pub fn key(&mut self, k: Key, m: Mods) -> Vec<Act> {
+        if self.view.warp.is_some() {
+            match k {
+                Key::Escape => self.close_warp(false),
+                Key::Space => self.preview_warp(),
+                _ => {}
+            }
+            return vec![Act::Repaint];
+        }
         if self.view.amp.is_some() {
             return match k {
                 Key::Escape => {
@@ -2285,6 +2414,7 @@ impl Logic {
                 t(&mut m, "Reverse", "Alt+Left", ToolCmd::Reverse, has);
                 t(&mut m, "Time stretch / pitch shift...", "Alt+T", ToolCmd::Stretch, has);
                 t(&mut m, "Drum(loop) stretch...", "Ctrl+T", ToolCmd::DrumStretch, has);
+                t(&mut m, "Warp markers…", "", ToolCmd::Warp, d.range().is_some_and(|(a, b)| a < b));
                 t(&mut m, "Scratch (envelope)", "", ToolCmd::Scratch, has);
                 m.head("Channels", Cmd::None);
                 t(&mut m, "Swap channels", "", ToolCmd::Swap, has && stereo);
@@ -2726,6 +2856,9 @@ impl Logic {
             if loaded != self.loaded || self.doc(|d| d.version != version) {
                 self.stop_spectral_audition();
             }
+        }
+        if self.view.warp.as_ref().is_some_and(|draft| loaded != self.loaded || self.doc(|d| d.version != draft.version)) {
+            self.close_warp(false);
         }
         if loaded != self.loaded {
             self.loaded = loaded;
@@ -4556,6 +4689,112 @@ mod tests {
         assert!(!l.doc(|d| d.can_undo_mix(1)));
         l.pick(&MenuReq::Main(MenuId::Edit), Cmd::UndoMix(1), 0.0, 0.0);
         assert!(l.hint.ends_with("has another length; use Undo history"), "{}", l.hint);
+    }
+
+    #[test]
+    fn warp_markers_follow_the_waveform_through_preview_undo_and_native_state() {
+        const RATE: u32 = 48_000;
+        const START: usize = 2_000;
+        const END: usize = 26_000;
+        const SOURCE: usize = 14_000;
+        const DEST: usize = 18_000;
+        let signal: Vec<f32> = (0..28_000).map(|frame| {
+            let hz = if frame < SOURCE { 330.0 } else { 550.0 };
+            (std::f64::consts::TAU * hz * frame as f64 / f64::from(RATE)).sin() as f32 * 0.4
+        }).collect();
+        let mut sample = Sample::from_channels(RATE, vec![signal.clone(), signal.iter().map(|v| v * -0.6).collect()], Format::Float32);
+        sample.ch[0][SOURCE] = 0.75;
+        sample.ch[1][SOURCE] = -0.45;
+        sample.add_cue("Vowel", SOURCE, Some(3_000));
+        sample.add_cue("Outside selection", 27_000, None);
+        sample.looped = Some((SOURCE, 25_999));
+        sample.downbeat = SOURCE;
+        let mut editor = logic();
+        load(&mut editor, sample.clone());
+        editor.doc(|d| {
+            d.select(START, END - 1);
+            d.env.insert(env::VOLUME, 28_000, SOURCE as f64, 0.7);
+        });
+        let original_env = editor.doc(|d| d.env.clone());
+        let before_steps = editor.doc(|d| d.history());
+        let menu = MenuReq::Main(MenuId::Tools);
+        let command = editor.menu(&menu).find("Warp markers…").unwrap();
+        assert_eq!(command, Cmd::Tool(ToolCmd::Warp));
+        editor.pick(&menu, command.clone(), 0.0, 0.0);
+        paint(&mut editor);
+
+        let click = |editor: &mut Logic, control, button| {
+            let (x, y) = centre(editor, Target::Warp(control));
+            editor.down(x, y, button, Mods::default(), false);
+            editor.up(button);
+        };
+        let (_, source, target) = view::warp_parts(&editor.layout());
+        let x = |lane: Rect, frame: usize| lane.x + lane.w * (frame - START) as f32 / (END - START) as f32;
+        for frame in [SOURCE, 20_000] {
+            editor.down(x(source, frame), source.cy(), Btn::Left, Mods::default(), false);
+            editor.up(Btn::Left);
+            paint(&mut editor);
+        }
+        click(&mut editor, WarpCtl::Pin(2), Btn::Right);
+        paint(&mut editor);
+        let (pin, y) = centre(&editor, Target::Warp(WarpCtl::Pin(1)));
+        editor.down(pin, y, Btn::Left, Mods::default(), false);
+        editor.moved(x(target, DEST), y, Mods::default());
+        editor.up(Btn::Left);
+        paint(&mut editor);
+        let draft = editor.view.warp.as_ref().unwrap();
+        assert_eq!(draft.markers.len(), 3);
+        assert_eq!(draft.markers[1], crate::warp::Marker { source: SOURCE, target: DEST });
+
+        click(&mut editor, WarpCtl::Preview, Btn::Left);
+        let preview = {
+            let audition = editor.shared.audition.lock().unwrap();
+            audition.as_ref().expect("a separate preview source").sample.clone()
+        };
+        editor.doc(|d| {
+            assert_eq!(*d.sample, sample);
+            assert_eq!(d.history(), before_steps);
+        });
+        assert_eq!(preview.frames(), sample.frames());
+        for (warped, original) in preview.ch.iter().zip(&sample.ch) {
+            assert_eq!(warped[..START], original[..START]);
+            assert_eq!(warped[END..], original[END..]);
+            assert_eq!(warped[DEST], original[SOURCE], "the anchored waveform arrives at its new sample");
+        }
+        let frequency = |a: usize, b: usize| {
+            let crossings = preview.ch[0][a..b].windows(2).filter(|p| p[0] <= 0.0 && p[1] > 0.0).count();
+            crossings as f64 * f64::from(RATE) / (b - a) as f64
+        };
+        assert!((frequency(5000, 15_000) - 330.0).abs() < 7.0);
+        assert!((frequency(19_500, 25_500) - 550.0).abs() < 12.0);
+
+        click(&mut editor, WarpCtl::Apply, Btn::Left);
+        assert!(editor.shared.audition.lock().unwrap().is_none());
+        let saved = editor.shared.saved();
+        assert_eq!(saved.sample, preview);
+        assert_eq!(saved.sample.cues[0].pos, DEST);
+        assert_eq!(saved.sample.cues[0].len, Some(2000));
+        assert_eq!(saved.sample.cues[1], sample.cues[1]);
+        assert_eq!(saved.sample.looped, Some((DEST, END - 1)));
+        assert_eq!(saved.sample.downbeat, DEST);
+        assert!(saved.env.e[env::VOLUME].iter().any(|p| p.pos == DEST as f64 && p.v == 0.7));
+        editor.key(Key::Char('Z'), Mods { ctrl: true, ..Mods::default() });
+        editor.doc(|d| {
+            assert_eq!(*d.sample, sample);
+            assert_eq!(d.env, original_env);
+            assert_eq!(d.history(), before_steps);
+        });
+        editor.key(Key::Char('Y'), Mods { ctrl: true, ..Mods::default() });
+        assert_eq!(editor.shared.saved(), saved);
+        let mut reopened = logic();
+        reopened.shared.restore(state::from_plugin_state(&state::plugin_state(&saved)).unwrap());
+        reopened.poll();
+        assert_eq!(reopened.shared.saved(), saved);
+
+        editor.pick(&menu, command, 0.0, 0.0);
+        editor.key(Key::Escape, Mods::default());
+        assert!(editor.view.warp.is_none());
+        assert_eq!(editor.shared.saved(), saved);
     }
 
     #[test]
