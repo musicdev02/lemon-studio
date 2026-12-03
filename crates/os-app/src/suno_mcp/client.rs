@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -20,6 +20,7 @@ const MAX_PAGES: usize = 16;
 
 pub(super) enum Failure {
     Authorize(super::oauth::Challenge),
+    Http(u16),
     Other(String),
 }
 
@@ -27,6 +28,7 @@ impl Failure {
     pub fn message(self) -> String {
         match self {
             Self::Authorize(_) => "The server denied access. Check the token or sign in again.".into(),
+            Self::Http(status) => format!("MCP server returned HTTP {status}"),
             Self::Other(error) => error,
         }
     }
@@ -60,6 +62,7 @@ pub(super) struct Client {
     version: Option<String>,
     session: Option<String>,
     next_id: u64,
+    legacy_stream: Option<BufReader<ureq::BodyReader<'static>>>,
 }
 
 fn loopback(uri: &Uri) -> bool {
@@ -118,14 +121,21 @@ impl Client {
             version: None,
             session: None,
             next_id: 1,
+            legacy_stream: None,
         };
-        let (result, headers) = client.request(
-            "initialize",
+        let initialize = |protocol| {
             json!({
-                "protocolVersion": PROTOCOLS[0], "capabilities": {},
+                "protocolVersion": protocol, "capabilities": {},
                 "clientInfo": {"name": "Lemon Studio", "version": env!("CARGO_PKG_VERSION")}
-            }),
-        )?;
+            })
+        };
+        let (result, headers) = match client.request("initialize", initialize(PROTOCOLS[0])) {
+            Err(Failure::Http(404 | 405)) => {
+                client.open_legacy_stream()?;
+                client.request("initialize", initialize(PROTOCOLS[3]))?
+            }
+            other => other?,
+        };
         let version = result["protocolVersion"]
             .as_str()
             .filter(|version| PROTOCOLS.contains(version))
@@ -135,6 +145,47 @@ impl Client {
         client.send(&json!({"jsonrpc":"2.0", "method":"notifications/initialized"}))?;
         let tools = client.list_tools()?;
         Ok((client, tools))
+    }
+
+    fn open_legacy_stream(&mut self) -> Result<(), Failure> {
+        let mut request = self.agent.get(&self.uri).header("Accept", "text/event-stream");
+        if !self.token.is_empty() {
+            request = request.header("Authorization", format!("Bearer {}", self.token));
+        }
+        let response = request
+            .config()
+            .http_status_as_error(false)
+            .timeout_global(None)
+            .timeout_recv_response(Some(Duration::from_secs(15)))
+            .timeout_per_read(Some(Duration::from_secs(35)))
+            .build()
+            .call()
+            .map_err(network_error)?;
+        check_http(&response)?;
+        if !is_sse(response.headers()) {
+            return Err("The server does not support either MCP HTTP transport at this URL".into());
+        }
+        let mut stream = BufReader::new(response.into_body().into_reader());
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let mut total = 0;
+        loop {
+            let (kind, data) = next_event(&mut stream, &mut total, deadline)?;
+            if kind != "endpoint" {
+                continue;
+            }
+            let server = url::Url::parse(&self.uri).map_err(|_| "The MCP server URL is invalid")?;
+            let post = server.join(data.trim()).map_err(|_| "The MCP server sent an invalid event endpoint")?;
+            if post.origin() != server.origin()
+                || !post.username().is_empty()
+                || post.password().is_some()
+                || post.fragment().is_some()
+            {
+                return Err("The MCP server advertised an event endpoint on another origin".into());
+            }
+            self.uri = post.to_string();
+            self.legacy_stream = Some(stream);
+            return Ok(());
+        }
     }
 
     fn list_tools(&mut self) -> Result<Vec<Tool>, Failure> {
@@ -182,14 +233,7 @@ impl Client {
         }
         let response =
             request.config().http_status_as_error(false).build().send(data.to_string()).map_err(network_error)?;
-        if response.status().as_u16() == 401 {
-            let header =
-                response.headers().get("www-authenticate").and_then(|value| value.to_str().ok()).unwrap_or_default();
-            return Err(Failure::Authorize(super::oauth::Challenge::parse(header)));
-        }
-        if !response.status().is_success() {
-            return Err(format!("MCP server returned HTTP {}", response.status().as_u16()).into());
-        }
+        check_http(&response)?;
         Ok(response)
     }
 
@@ -198,16 +242,16 @@ impl Client {
         self.next_id += 1;
         let response = self.send(&json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params}))?;
         let (parts, body) = response.into_parts();
-        let sse =
-            parts.headers.get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|v| {
-                v.split(';').next().is_some_and(|v| v.trim().eq_ignore_ascii_case("text/event-stream"))
-            });
-        let input = body.into_reader().take(MAX_RPC_BYTES + 1);
-        let value = if sse {
-            sse_response(BufReader::new(input), id)?
+        let value = if let Some(stream) = &mut self.legacy_stream {
+            sse_response(stream, id)?
+        } else if is_sse(&parts.headers) {
+            sse_response(&mut BufReader::new(body.into_reader()), id)?
         } else {
             let mut bytes = Vec::new();
-            input.take(MAX_RPC_BYTES + 1).read_to_end(&mut bytes).map_err(|_| "Could not read the MCP response")?;
+            body.into_reader()
+                .take(MAX_RPC_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| "Could not read the MCP response")?;
             if bytes.len() as u64 > MAX_RPC_BYTES {
                 return Err("The MCP response was too large".into());
             }
@@ -226,6 +270,29 @@ impl Client {
     }
 }
 
+fn check_http(response: &ureq::http::Response<ureq::Body>) -> Result<(), Failure> {
+    if response.status().as_u16() == 401 {
+        let header = response
+            .headers()
+            .get_all("www-authenticate")
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .find(|header| header.split_whitespace().next().is_some_and(|scheme| scheme.eq_ignore_ascii_case("Bearer")))
+            .unwrap_or_default();
+        return Err(Failure::Authorize(super::oauth::Challenge::parse(header)));
+    }
+    if !response.status().is_success() {
+        return Err(Failure::Http(response.status().as_u16()));
+    }
+    Ok(())
+}
+
+fn is_sse(headers: &HeaderMap) -> bool {
+    headers.get("content-type").and_then(|value| value.to_str().ok()).is_some_and(|value| {
+        value.split(';').next().is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
+    })
+}
+
 pub(super) fn network_error(error: ureq::Error) -> String {
     match error {
         ureq::Error::StatusCode(401 | 403) => "The server denied access. Check the URL and access token.".into(),
@@ -235,33 +302,49 @@ pub(super) fn network_error(error: ureq::Error) -> String {
     }
 }
 
-fn sse_response(mut input: impl BufRead, id: u64) -> Result<Value, String> {
-    let mut data = String::new();
-    let mut line = String::new();
+fn sse_response(input: &mut impl BufRead, id: u64) -> Result<Value, String> {
+    let deadline = Instant::now() + Duration::from_secs(120);
     let mut total = 0;
     loop {
+        let (_, data) = next_event(input, &mut total, deadline)?;
+        if let Ok(value) = serde_json::from_str::<Value>(&data) {
+            if value["id"].as_u64() == Some(id) {
+                return Ok(value);
+            }
+        }
+    }
+}
+
+fn next_event(input: &mut impl BufRead, total: &mut u64, deadline: Instant) -> Result<(String, String), String> {
+    let mut kind = String::new();
+    let mut data = String::new();
+    let mut line = String::new();
+    while Instant::now() < deadline {
         line.clear();
-        let read = input.read_line(&mut line).map_err(|_| "Could not read the MCP event stream")?;
-        total += read as u64;
-        if total > MAX_RPC_BYTES {
+        let read = (&mut *input)
+            .take(MAX_RPC_BYTES - *total + 1)
+            .read_line(&mut line)
+            .map_err(|_| "Could not read the MCP event stream")?;
+        *total += read as u64;
+        if *total > MAX_RPC_BYTES {
             return Err("The MCP event stream was too large".into());
+        }
+        if read == 0 {
+            return Err("The MCP event stream ended before the result".into());
         }
         let field = line.trim_end_matches(['\r', '\n']);
         if field.is_empty() && !data.is_empty() {
-            if let Ok(value) = serde_json::from_str::<Value>(&data) {
-                if value["id"].as_u64() == Some(id) {
-                    return Ok(value);
-                }
-            }
-            data.clear();
+            return Ok((kind, data));
+        } else if field.is_empty() {
+            kind.clear();
+        } else if let Some(event) = field.strip_prefix("event:") {
+            kind = event.trim().to_owned();
         } else if let Some(chunk) = field.strip_prefix("data:") {
             if !data.is_empty() {
                 data.push('\n');
             }
             data.push_str(chunk.strip_prefix(' ').unwrap_or(chunk));
         }
-        if read == 0 {
-            return Err("The MCP event stream ended before the result".into());
-        }
     }
+    Err("The MCP event stream took too long to respond".into())
 }
