@@ -149,6 +149,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "arboard"
+version = "3.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aeb9553e62312c8756a5979254fc6d7da8bbeb5986a1e17037fab932f7037917"
+dependencies = [
+ "clipboard-win",
+ "log",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "parking_lot",
+ "percent-encoding",
+ "windows-sys 0.61.2",
+ "x11rb",
+]
+
+[[package]]
 name = "arrayref"
 version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -670,6 +687,15 @@ checksum = "a76abbdb2907f6fd97fb6bc0b7be96b77d328f2dd9669d1075cc03369ed22154"
 name = "clap-sys"
 version = "0.5.0"
 source = "git+https://github.com/micahrj/clap-sys.git?rev=25d7f53fdb6363ad63fbd80049cb7a42a97ac156#25d7f53fdb6363ad63fbd80049cb7a42a97ac156"
+
+[[package]]
+name = "clipboard-win"
+version = "5.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "052af7878466feccda12ba7a6a67d019d712f296809559b47c12c8cc196d3a9a"
+dependencies = [
+ "error-code",
+]
 
 [[package]]
 name = "combine"
@@ -1232,6 +1258,12 @@ dependencies = [
  "libc",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "error-code"
+version = "3.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b5343afd4a8365a643ac588dab4cf234a190c7f6c88c9f6dd6ffe00837661b7"
 
 [[package]]
 name = "event-listener"
@@ -3087,9 +3119,12 @@ dependencies = [
 name = "os-app"
 version = "0.0.1"
 dependencies = [
+ "arboard",
+ "base64",
  "chrono",
  "citrus",
  "crossbeam-queue",
+ "getrandom 0.4.3",
  "jpeg-decoder",
  "lemon-3x-osc",
  "lemon-balance",
@@ -3134,11 +3169,17 @@ dependencies = [
  "os-ui",
  "press",
  "pulp-filter",
+ "rustls",
+ "rustls-native-certs",
  "serde",
  "serde_json",
+ "sha2",
  "smith",
+ "tempfile",
  "tesla",
  "tiny-skia",
+ "ureq",
+ "url",
  "windows-sys 0.61.2",
  "zip",
 ]

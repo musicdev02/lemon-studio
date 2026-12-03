@@ -1,0 +1,207 @@
+// Copyright (C) 2026 OpenAI
+// SPDX-License-Identifier: GPL-3.0-or-later
+// This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
+
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use super::client;
+
+const MAX_MEDIA_BYTES: usize = 96 * 1024 * 1024;
+const MAX_AUDIO_ITEMS: usize = 32;
+
+#[derive(Clone, PartialEq)]
+enum Source {
+    Remote(Arc<str>),
+    Inline(Arc<str>),
+}
+
+#[derive(Clone)]
+pub(crate) struct Audio {
+    pub title: String,
+    source: Source,
+}
+
+pub(crate) struct ResultInfo {
+    pub error: bool,
+    pub text: String,
+    pub audio: Vec<Audio>,
+}
+
+pub(crate) struct Download {
+    pub path: PathBuf,
+    pub sample: Arc<os_engine::Sample>,
+}
+
+impl ResultInfo {
+    pub fn new(value: Value) -> Self {
+        let mut result = Self { error: value["isError"] == true, text: String::new(), audio: Vec::new() };
+        if let Some(content) = value["content"].as_array() {
+            for item in content {
+                if let Some(text) = item["text"].as_str() {
+                    if result.text.len() < 16_384 {
+                        if !result.text.is_empty() {
+                            result.text.push('\n');
+                        }
+                        result.text.extend(text.chars().take(4_096));
+                    }
+                    if let Ok(inner) = serde_json::from_str::<Value>(text) {
+                        result.collect(&inner, None, 0);
+                    } else {
+                        for url in text.split_whitespace().filter_map(audio_link) {
+                            result.add(None, Source::Remote(Arc::from(url)));
+                        }
+                    }
+                }
+            }
+        }
+        if result.text.is_empty() {
+            let readable = value.get("structuredContent").unwrap_or(&value);
+            let ids: Vec<_> = ["taskId", "task_id", "jobId", "status", "message"]
+                .into_iter()
+                .filter_map(|key| readable[key].as_str().map(|text| format!("{key}: {}", short(text))))
+                .collect();
+            result.text = ids.join("\n");
+        }
+        result.collect(&value, None, 0);
+        result
+    }
+
+    fn add(&mut self, title: Option<&str>, source: Source) {
+        if self.audio.len() >= MAX_AUDIO_ITEMS || self.audio.iter().any(|audio| audio.source == source) {
+            return;
+        }
+        let title = title.filter(|s| !s.is_empty()).map_or_else(|| format!("Audio {}", self.audio.len() + 1), short);
+        self.audio.push(Audio { title, source });
+    }
+
+    fn collect(&mut self, value: &Value, title: Option<&str>, depth: usize) {
+        if depth > 12 || self.audio.len() == MAX_AUDIO_ITEMS {
+            return;
+        }
+        match value {
+            Value::Array(items) => {
+                for item in items.iter().take(256) {
+                    self.collect(item, title, depth + 1);
+                }
+            }
+            Value::Object(values) => {
+                let title = value["title"].as_str().or_else(|| value["name"].as_str()).or(title);
+                let audio_mime = value["mimeType"].as_str().is_some_and(|mime| mime.starts_with("audio/"));
+                if value["type"] == "audio" || audio_mime {
+                    if let Some(data) = value["data"].as_str().or_else(|| value["blob"].as_str()) {
+                        self.add(title, Source::Inline(Arc::from(data)));
+                    }
+                }
+                for (key, value) in values {
+                    let key: String =
+                        key.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect();
+                    if let Some(url) = value.as_str().filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+                    {
+                        let is_audio = matches!(key.as_str(), "audiourl" | "streamaudiourl" | "downloadurl")
+                            || audio_mime && matches!(key.as_str(), "url" | "uri")
+                            || audio_link(url).is_some();
+                        if is_audio && client::uri(url).is_ok() {
+                            self.add(title, Source::Remote(Arc::from(url)));
+                        }
+                    } else if value.is_array() || value.is_object() {
+                        self.collect(value, title, depth + 1);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn audio_link(text: &str) -> Option<&str> {
+    let text = text.trim_matches(['(', ')', '[', ']', '<', '>', '"', '\'', ',', '.']);
+    let uri = client::uri(text).ok()?;
+    crate::browser_index::is_audio_file(uri.path()).then_some(text)
+}
+
+fn short(text: &str) -> String {
+    text.chars().filter(|ch| !ch.is_control()).take(256).collect()
+}
+
+impl Audio {
+    pub fn download(self, directory: &Path) -> Result<Download, String> {
+        let bytes = match self.source {
+            Source::Inline(data) if data.len() <= MAX_MEDIA_BYTES * 4 / 3 + 4 => {
+                STANDARD.decode(data.as_bytes()).map_err(|_| "The server returned invalid inline audio")?
+            }
+            Source::Inline(_) => return Err("The audio is too large".into()),
+            Source::Remote(url) => {
+                let uri = client::uri(&url)?;
+                // Audio URLs are independently signed or public. Never forward the MCP access token.
+                let agent = client::agent(&uri, 180, 5);
+                let response = agent.get(url.as_ref()).call().map_err(client::network_error)?;
+                let mut bytes = Vec::new();
+                response
+                    .into_body()
+                    .into_reader()
+                    .take(MAX_MEDIA_BYTES as u64 + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(|_| "Could not read the downloaded audio")?;
+                bytes
+            }
+        };
+        if bytes.len() > MAX_MEDIA_BYTES {
+            return Err("The audio is too large".into());
+        }
+        let ext = audio_extension(&bytes).ok_or("The response is not a supported audio file")?;
+        let hash = format!("{:x}", Sha256::digest(&bytes));
+        let stem: String =
+            self.title.chars().filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ' ')).take(60).collect();
+        let path = directory.join(format!("{}-{}.{ext}", stem.trim().trim_matches(['-', '_']), &hash[..16]));
+        std::fs::create_dir_all(directory).map_err(|e| format!("Could not prepare the audio folder: {e}"))?;
+        let mut staged = tempfile::Builder::new()
+            .prefix(".suno-")
+            .suffix(&format!(".{ext}"))
+            .tempfile_in(directory)
+            .map_err(|e| format!("Could not open a download file: {e}"))?;
+        staged
+            .write_all(&bytes)
+            .and_then(|_| staged.as_file().sync_all())
+            .map_err(|e| format!("Could not write the audio: {e}"))?;
+        let sample = os_engine::sample::load(staged.path()).map_err(|_| "The downloaded audio could not be decoded")?;
+        if sample.frames() == 0 || sample.rate == 0 {
+            return Err("The downloaded audio is empty".into());
+        }
+        if let Err(error) = staged.persist_noclobber(&path) {
+            if error.error.kind() != std::io::ErrorKind::AlreadyExists
+                || path.is_symlink()
+                || !std::fs::metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() == bytes.len() as u64)
+                || !std::fs::read(&path).is_ok_and(|data| data == bytes)
+            {
+                return Err(format!("Could not save the audio: {}", error.error));
+            }
+        }
+        Ok(Download { path, sample: Arc::new(sample) })
+    }
+}
+
+fn audio_extension(data: &[u8]) -> Option<&'static str> {
+    if (data.starts_with(b"RIFF") || data.starts_with(b"RF64")) && data.get(8..12) == Some(b"WAVE") {
+        Some("wav")
+    } else if data.starts_with(b"ID3")
+        || data.starts_with(&[0xff]) && data.get(1).is_some_and(|byte| byte & 0xe0 == 0xe0)
+    {
+        Some("mp3")
+    } else if data.starts_with(b"fLaC") {
+        Some("flac")
+    } else if data.starts_with(b"OggS") {
+        Some("ogg")
+    } else if data.starts_with(b"FORM") && matches!(data.get(8..12), Some(b"AIFF" | b"AIFC")) {
+        Some("aiff")
+    } else if data.get(4..8) == Some(b"ftyp") {
+        Some("m4a")
+    } else {
+        None
+    }
+}
