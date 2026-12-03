@@ -39,6 +39,8 @@ pub mod ticks;
 pub mod transient_processor;
 pub mod view;
 pub mod vocoder;
+pub mod vocal_harmony;
+mod vocal_harmony_dsp;
 
 use std::marker::PhantomData;
 use std::num::NonZeroU32;
@@ -137,6 +139,8 @@ pub trait Sound: Send {
     fn set_sample_rate(&mut self, rate: u32);
     /// Forgets what the sound holds (a delay line), as at the start of a song.
     fn reset(&mut self);
+    /// Fixed processing latency, in frames at the initialized sample rate.
+    fn latency(&self) -> u32 { 0 }
     /// The transport for effects that derive their phase from the project.
     fn follow_transport(&mut self, _transport: &Transport) {}
     fn process(&mut self, left: &mut [f32], right: &mut [f32]);
@@ -304,7 +308,7 @@ impl<K: Kind> Plugin for SmallFx<K> {
         Some(Box::new(editor::FxEditor::new(K::SPEC, self.params.clone(), self.shared.clone())))
     }
 
-    fn initialize(&mut self, _layout: &AudioIOLayout, config: &BufferConfig, _ctx: &mut impl InitContext<Self>) -> bool {
+    fn initialize(&mut self, _layout: &AudioIOLayout, config: &BufferConfig, ctx: &mut impl InitContext<Self>) -> bool {
         let rate = config.sample_rate.round() as u32;
         self.shared.rate.store(rate, Ordering::Relaxed);
         self.raw_seen = u64::MAX;
@@ -316,6 +320,12 @@ impl<K: Kind> Plugin for SmallFx<K> {
                 d.set(v);
             }
             None => self.dsp = Some((K::SPEC.sound)(rate, v)),
+        }
+        if let Some(dsp) = &self.dsp {
+            let latency = dsp.latency();
+            if latency != 0 {
+                ctx.set_latency_samples(latency);
+            }
         }
         true
     }

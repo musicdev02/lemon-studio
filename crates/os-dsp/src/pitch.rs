@@ -29,25 +29,30 @@ pub fn yin(x: &[f32], rate: u32) -> Option<f64> {
     if 20.0 * rms.max(1e-12).log10() < QUIET_DB {
         return None;
     }
-    let d: Vec<f64> = (0..w)
-        .map(|tau| (0..w).map(|j| (f64::from(x[j]) - f64::from(x[j + tau])).powi(2)).sum())
-        .collect();
-    // Cumulative mean normalized difference.
-    let mut cm = vec![1.0f64; w];
+    // Accumulate the cumulative-mean-normalized difference until the first acceptable local minimum.
+    // Real-time callers avoid both allocation and scanning lags beyond the chosen pitch.
     let mut sum = 0.0;
-    for tau in 1..w {
-        sum += d[tau];
-        cm[tau] = if sum > 0.0 { d[tau] * tau as f64 / sum } else { 1.0 };
+    let (mut before, mut previous) = (1.0, 1.0);
+    let mut found = false;
+    let furthest = w - 1;
+    let estimate = |lag: usize, a: f64, b: f64, c: f64| {
+        let den = a - 2.0 * b + c;
+        let shift = if den.abs() > 1e-12 { (0.5 * (a - c) / den).clamp(-1.0, 1.0) } else { 0.0 };
+        f64::from(rate) / (lag as f64 + shift)
+    };
+    for lag in 1..=furthest {
+        let distance = x[..w].iter().zip(&x[lag..lag + w])
+            .map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2))
+            .sum::<f64>();
+        sum += distance;
+        let cm = if sum > 0.0 { distance * lag as f64 / sum } else { 1.0 };
+        if found && cm >= previous {
+            return Some(estimate(lag - 1, before, previous, cm));
+        }
+        found |= lag >= 2 && cm < YIN_THRESHOLD;
+        (before, previous) = (previous, cm);
     }
-    let mut tau = (2..w).find(|&t| cm[t] < YIN_THRESHOLD)?;
-    while tau + 1 < w && cm[tau + 1] < cm[tau] {
-        tau += 1;
-    }
-    // Parabolic interpolation around the minimum.
-    let (a, b, c) = (cm[tau - 1], cm[tau], cm.get(tau + 1).copied().unwrap_or(cm[tau]));
-    let den = a - 2.0 * b + c;
-    let shift = if den.abs() > 1e-12 { (0.5 * (a - c) / den).clamp(-1.0, 1.0) } else { 0.0 };
-    Some(f64::from(rate) / (tau as f64 + shift))
+    found.then(|| estimate(furthest, before, previous, previous))
 }
 
 /// The MIDI note nearest `hz` (A4 at 440 Hz = 69).

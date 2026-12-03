@@ -844,6 +844,7 @@ mod tests {
             cfg!(feature = "stock-vocoder"),
             cfg!(feature = "stock-drop"),
             cfg!(feature = "stock-step-gate"),
+            true, // Lemon Vocal Harmony
         ];
         let want: Vec<_> = FILE_MAPPED.into_iter().chain(LINKED_EFFECTS).zip(enabled)
             .filter_map(|(name, enabled)| enabled.then_some(name)).collect();
@@ -852,6 +853,84 @@ mod tests {
             assert!(is_builtin(&a.desc), "{}", a.desc.name);
             assert_eq!(a.desc.kind, os_host::Kind::Effect, "{}", a.desc.name);
         }
+    }
+
+    #[test]
+    fn vocal_harmony_is_a_latency_reporting_mixer_effect_that_reopens() {
+        use crate::control::command::Command;
+        use crate::plugins::{fx_key, Plugins};
+        use crate::{project_io, projects, settings_file::SettingsStore, transport::Transport};
+        use std::time::{Duration, Instant};
+
+        const RATE: u32 = 48_000;
+        let name = lemon_small_fx::vocal_harmony::NAME;
+        let new = || {
+            let settings = SettingsStore::memory();
+            let mut ses = crate::session::Session::new(projects::test_project(), Transport::new(None), settings);
+            ses.plugins = Plugins::builtins();
+            ses.plugins.set_rate(RATE);
+            ses
+        };
+        let path = std::env::temp_dir().join(format!("lemon-vocal-harmony-{}.lemon", std::process::id()));
+        let mut session = new();
+        session.control.settle(session.project.get_mut());
+        let track = session.project.mixer[1].id.0;
+        Command::AddEffect { track, slot: Some(0), plugin: name.into() }.apply(&mut session).unwrap();
+        project_io::host_tick(&mut session);
+        let key = fx_key(1, 0);
+        {
+            let mut plugin = session.plugins.hosted[&key].plugin.lock().unwrap();
+            for (name, displayed, steps) in [
+                ("Key", "C", 11), ("Scale", "Major", 2), ("Correction", "100%", 100),
+                ("Harmony interval", "+7 st", 24), ("Harmony level", "45%", 100),
+            ] {
+                let param = (0..plugin.param_count()).filter_map(|i| plugin.param_info(i)).find(|p| p.name == name).unwrap();
+                let value = (0..=steps).map(|i| f64::from(i) / f64::from(steps))
+                    .find(|&v| plugin.param_text(param.id, v).as_deref() == Some(displayed))
+                    .unwrap_or_else(|| panic!("{name} cannot display {displayed}"));
+                assert!(plugin.set_param(param.id, value));
+            }
+            plugin.idle();
+        }
+        let inspect = |session: &crate::session::Session| {
+            let p = &mut session.plugins.hosted[&key].plugin.lock().unwrap();
+            let latency = p.reported_delay_fx();
+            assert!((1000..8000).contains(&latency), "reported CLAP latency: {latency}");
+            p.reset_fx();
+            let mut l: Vec<f32> = (0..RATE * 2)
+                .map(|i| 0.34 * (std::f64::consts::TAU * 429.0 * f64::from(i) / f64::from(RATE)).sin() as f32)
+                .collect();
+            let mut r = l.clone();
+            for (left, right) in l.chunks_mut(263).zip(r.chunks_mut(263)) {
+                p.process_fx(RATE, left, right);
+            }
+            assert!(l[..latency as usize].iter().all(|&v| v == 0.0));
+            let energy = |hz: f64| {
+                let (sine, cosine) = l[48_000..84_000].iter().enumerate().fold((0.0, 0.0), |(s, c), (i, &v)| {
+                    let (sn, cs) = (std::f64::consts::TAU * hz * i as f64 / f64::from(RATE)).sin_cos();
+                    (s + sn * f64::from(v), c + cs * f64::from(v))
+                });
+                sine.hypot(cosine) * 2.0 / 36_000.0
+            };
+            let (lead, harmony) = (energy(440.0), energy(659.255));
+            assert!(lead > 0.15 && harmony > 0.06, "lead={lead}, harmony={harmony}");
+            (latency, lead, harmony)
+        };
+        let before = inspect(&session);
+        project_io::save(&mut session, &path).0.unwrap();
+        let mut reopened = new();
+        project_io::open_headless(&mut reopened, &path).unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while reopened.loading.is_some() && Instant::now() < until {
+            project_io::host_tick(&mut reopened);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(reopened.loading.is_none());
+        assert_eq!(reopened.plugins.descriptor(key).map(|d| d.name), Some(name.into()));
+        let after = inspect(&reopened);
+        assert_eq!(after.0, before.0);
+        assert!((after.1 - before.1).abs() < 0.001 && (after.2 - before.2).abs() < 0.001);
+        std::fs::remove_file(path).unwrap();
     }
 
     /// A wrapped plugin is found by class id, else by file and name, else by name.

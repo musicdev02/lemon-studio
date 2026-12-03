@@ -134,6 +134,16 @@ impl Stream {
         self.st.set_transpose_factor(factor as f32, None);
     }
 
+    /// Reserve stereo scratch for this many output frames before processing starts.
+    pub fn reserve_output(&mut self, frames: usize) {
+        self.out.reserve(frames.saturating_mul(2));
+    }
+
+    /// Keep the spectral formant envelope in place when transposing.
+    pub fn preserve_formants(&mut self) {
+        self.st.set_formant_factor(1.0, true);
+    }
+
     /// Feeds `input` (interleaved stereo) and writes `left.len()` frames out.
     pub fn process(&mut self, input: &[f32], left: &mut [f32], right: &mut [f32]) {
         let n = left.len().min(right.len());
