@@ -583,6 +583,7 @@ and Touch controller. Kept with the program's settings, not the project. Which w
 - **Add > Browse instrument sounds** groups original Citrus, Smith and Lemon Trio presets by category. Load a sound
   into the selected compatible channel or open it on a new channel. [Instrument Sounds guide](plugins/instrument-sounds.md)
 - [Lemon Step Gate](plugins/lemon-step-gate.md) provides a tempo-synchronized 16-step stereo volume pattern.
+  [Lemon Step Repeat](plugins/lemon-step-repeat.md) repeats or reverses the previous beat division using a 16-step pattern.
   [Lemon Vocal Harmony](plugins/lemon-vocal-harmony.md) provides monophonic key and scale correction plus pitched harmony.
 - Lemon Sampler, Lemon Trio (a three-oscillator synth) and Lemon Parametric EQ, also available as VST3
   and CLAP bundles for other hosts
@@ -595,7 +596,7 @@ and Touch controller. Kept with the program's settings, not the project. Which w
 - Lemon Slicer (Fruity Slicer) as a VST3 and CLAP plugin with a Pith editor: it loads a loop and slices it by the
   file's markers, by beats or by transients, plays slice n on C5 + n (pitch, attack, decay, declick, reverse, play to
   end), and dumps the slices to the piano roll as notes. A project's Fruity Slicer channels play and open in it and
-  are saved back byte for byte; a loop newly loaded and sliced in it opens in the original too. The editor supports loop stretch, alternate dump sequences and Auto dump on sample load or timing edits. Slicex channels remain opaque on import.
+  are saved back byte for byte; a loop newly loaded and sliced in it opens in the original too. The editor supports loop stretch, alternate dump sequences and Auto dump on sample load or timing edits. [Two source decks](plugins/lemon-slicer-sources.md) provide independent audio and slice markers with separate note ranges. Imported Slicex channels preserve their original data for recovery.
 - Lemon Limiter (Fruity Limiter: limiter, compressor and noise gate), Lemon Reverb (Fruity Reeverb 2) and Lemon
   Delay (Fruity Delay 3), also VST3 and CLAP plugins. A project's Fruity Reeverb 2, Fruity Delay 3 and Fruity Limiter
   slots play through the same sound (the Limiter's compressor, gate, look-ahead and sidechain included)

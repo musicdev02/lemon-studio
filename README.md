@@ -79,13 +79,13 @@ loads your CLAP, VST3 and VST2 plugins.
 
 ### Built-in plugins
 
-Lemon Studio has 33 built-in plugins. Its instruments and effects also ship as free VST3 and CLAP plugins for other
-DAWs. Use **Add > Browse instrument sounds** to browse and load factory presets. [Instrument Sounds guide](docs/plugins/instrument-sounds.md)
+Lemon Studio has 34 built-in plugins. Many are also available as free VST3 and CLAP plugins for other DAWs. Use
+**Add > Browse instrument sounds** to browse and load factory presets. [Instrument Sounds guide](docs/plugins/instrument-sounds.md)
 
 | Kind | Plugins |
 |---|---|
 | Instruments | Lemon Sampler, Lemon Trio, Citrus, Smith, Lemon Slicer, Lemon Drum Sampler, Lemon SoundFont Player |
-| Effects | Lemon Parametric EQ, Lemon Limiter, Lemon Reverb, Lemon Delay, Lemon Chorus, Lemon Flanger, Lemon Phaser, Lemon Filter, Lemon Vocoder, Lemon Soft Clipper, Lemon Fast Distortion, Lemon Transient Processor, Lemon Balance, Lemon Stereo Enhancer, Lemon Stereo Shaper, Pulp Filter, Press, Lemon Drop, Lemon Step Gate, Lemon Vocal Harmony |
+| Effects | Lemon Parametric EQ, Lemon Limiter, Lemon Reverb, Lemon Delay, Lemon Chorus, Lemon Flanger, Lemon Phaser, Lemon Filter, Lemon Vocoder, Lemon Soft Clipper, Lemon Fast Distortion, Lemon Transient Processor, Lemon Balance, Lemon Stereo Enhancer, Lemon Stereo Shaper, Pulp Filter, Press, Lemon Drop, Lemon Step Gate, Lemon Step Repeat, Lemon Vocal Harmony |
 | Controllers | Lemon Peak Controller, Lemon Formula Controller, Lemon Control Surface |
 | Tools | Tesla, Lemon MIDI Out, Lemon Container |
 
@@ -107,7 +107,7 @@ unsupported FL plugins and files it cannot open. Keep the source project and its
 | Arranger | ✅ | Variable meter, per-clip pitch, pan and reverse, track heights and plugin-aware consolidation and stems |
 | Mixer and routing | ✅ | Up to 500 inserts, eight layouts, sends, sidechains and parallel stereo Containers |
 | Plugin hosting | ✅ | CLAP, VST3 and VST2 with multi-output instruments |
-| Built-in plugins | ✅ | Slicer stretching, drum pad buses and envelopes, Vocoder controls, EQ audition and SoundFont sends |
+| Built-in plugins | ✅ | Dual-source slicing, step gating and repeats, vocal harmony, drum pad buses and SoundFont sends |
 | Automation | ✅ | Editable clip targets, Control Surface, controller links, recorded gestures and an event editor |
 | Recording | ✅ | Mixer and Quick Record audio, loop takes, range comping and playlist punch markers |
 | Audio editing (Tesla) | ✅ | Waveform editing, warp markers, monophonic note tuning and aligned source estimates |
