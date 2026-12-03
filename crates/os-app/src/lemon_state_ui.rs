@@ -202,6 +202,7 @@ mod tests {
             lemon::SOUNDFONT_QUALITY, lemon::VOCODER_CONTOUR, lemon::CLIP_TIMELINE_LENGTHS, lemon::ARP_TEMPLATES,
             lemon::EFFECT_OUTPUTS, lemon::PROJECT_MIDI_LINKS, lemon::PROJECT_EXPRESSIVE_MIDI_LINKS,
             lemon::AUTOMATION_TEMPO_RANGES, lemon::CHANNEL_PITCH_RANGES,
+            lemon::AUTOMATION_LFO_CONTINUATION,
         ]);
         assert_eq!(ids, want);
         let mut back = App::new(None);
