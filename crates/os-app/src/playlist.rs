@@ -9284,6 +9284,98 @@ mod tests {
     }
 
     #[test]
+    fn fallback_sampler_stops_at_the_saved_source_end_of_a_pinned_take() {
+        const RATE: u32 = 48_000;
+        const STARTS: [u32; 3] = [0, 144, 288];
+        const SPAN: u32 = 108;
+        const TRIMMED_FRAMES: usize = 12_000;
+        let dir = std::env::temp_dir().join(format!("lemon-take-source-stop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = app();
+        app.state.set_tempo(120.0);
+        app.state.session.project.get_mut().ppq = 72;
+        app.state.session.project.get_mut().auto_crossfades = Some(false);
+        let mut indexes = Vec::new();
+        for (row, tick) in STARTS.into_iter().enumerate() {
+            let source = dir.join(format!("Take {row}.wav"));
+            write_measured_take_span(&source, RATE, 193);
+            let index = add_audio_clip(&mut app.state, source.to_str().unwrap(), row as u16, tick).unwrap();
+            if row < 2 {
+                assert!(preserve_timeline_length(&mut app.state.session, index, SPAN));
+                let clip = &mut arr_mut(&mut app.state.session).clips[index];
+                clip.window = Some((100.0, 750.0));
+                clip.recording = Some(os_model::RecordingTake { group: row as u32 + 1, lane: 1 });
+                if row == 1 {
+                    let ClipSource::Channel(channel) = clip.source else { panic!("audio take") };
+                    let sound = &mut app.state.session.project.get_mut().channels[usize::from(channel)].sound;
+                    sound.fx.flags |= os_model::SampleFx::REVERSE;
+                    sound.start_offset_bits = 0.125f64.to_bits();
+                }
+            }
+            indexes.push(index);
+        }
+        crate::control_ui::settle_ids(&mut app.state);
+        let new_engine = |app: &App| os_engine::Engine::new(&crate::rack::play_project(&app.state),
+            &mut os_engine::SampleLibrary::default(), RATE, os_engine::PlayMode::Song);
+        let play = |app: &App| {
+            let mut engine = new_engine(app);
+            engine.set_span(0, 432);
+            engine.render_all(512)
+        };
+        let before = play(&app);
+        let steps = app.state.session.history.done();
+        arr_edit(&mut app.state, ARRANGER_EDIT, |s| {
+            for &index in &indexes[..2] {
+                arr_mut(&mut s.session).clips[index].window = Some((100.0, 350.0));
+            }
+        });
+        let after = play(&app);
+        assert_eq!(after.len(), before.len());
+        for (row, start) in [0, 48_000].into_iter().enumerate() {
+            let prefix = 2 * start..2 * (start + TRIMMED_FRAMES);
+            let trimmed = 2 * (start + TRIMMED_FRAMES)..2 * (start + 36_000);
+            assert_eq!(&after[prefix.clone()], &before[prefix]);
+            let expected_first = if row == 0 { 0.148 } else { 0.36809 };
+            assert!((after[2 * start] - expected_first).abs() < 1e-5);
+            assert!(before[trimmed.start] > 0.1);
+            assert!(after[trimmed.clone()].iter().all(|&sample| sample == 0.0),
+                "take {row} still audible at its source end: {}", after[trimmed.start]);
+        }
+        assert_eq!(&after[2 * 36_000..2 * 48_000], &before[2 * 36_000..2 * 48_000]);
+        assert_eq!(&after[2 * 84_000..], &before[2 * 84_000..]);
+        assert!(after[2 * 96_000] > 0.09);
+        for start in STARTS[..2].iter().copied().map(u64::from) {
+            let mut engine = new_engine(&app);
+            engine.set_span(start + 40, start + 48);
+            let skipped = engine.render_all(512);
+            assert!(!skipped.is_empty());
+            assert!(skipped.iter().all(|&sample| sample == 0.0));
+        }
+        assert_eq!(app.state.session.history.done(), steps + 1);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(ARRANGER_EDIT));
+        assert_eq!(play(&app), before);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(ARRANGER_EDIT));
+        assert_eq!(play(&app), after);
+
+        let path = dir.join("Source ends.lemon");
+        crate::project_io::save(&mut app.state.session, &path).0.unwrap();
+        let mut reopened = self::app();
+        crate::project_io::open_headless(&mut reopened.state.session, &path).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while reopened.state.session.loading.is_some() && std::time::Instant::now() < deadline {
+            crate::project_io::host_tick(&mut reopened.state.session);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(reopened.state.session.loading.is_none());
+        for &index in &indexes[..2] {
+            let clip = clips(&reopened.state.session)[index];
+            assert_eq!((clip.timeline_length, clip.window), (Some(SPAN), Some((100.0, 350.0))));
+        }
+        assert_eq!(play(&reopened), after);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn playlist_reverses_the_audible_trim_with_a_sampler_start_offset() {
         fn render(s: &State, hosted: bool, from: u64) -> Vec<f32> {
             let mut library = os_engine::SampleLibrary::default();

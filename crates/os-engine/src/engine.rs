@@ -121,9 +121,8 @@ struct Trigger {
     from: f64,
     /// The same as a fraction of the sample (instrument channels: the sampler plugin starts there).
     start: f32,
-    /// An audio clip's trimmed end as a fraction of the sample (0 = none; instrument channels: the sampler plugin
-    /// ends the voice there).
-    stop: f32,
+    /// An audio clip's trimmed end as a fraction of the sample (0 = none).
+    stop: f64,
     /// Which buffer of the channel it plays: 0 = the channel's sample, `k` = `keyed[k - 1]` (realtime stretch).
     buf: u16,
     /// An audio clip's fades, gain and late-start declick (`None` = plays as it is).
@@ -173,6 +172,11 @@ impl InstrumentEnd {
 }
 
 impl Trigger {
+    // The sampler's START OFFSET shifts both ends of the clip's window.
+    fn source_end(&self, frames: usize, start_offset: f64) -> Option<usize> {
+        (self.stop > 0.0).then(|| (self.stop * frames as f64 + start_offset).round_ties_even().min(frames as f64) as usize)
+    }
+
     fn origin(&self) -> Origin {
         (self.via.map_or(self.channel, |w| w.layer), self.key, self.swing.map_or(self.at, |s| s.base))
     }
@@ -785,6 +789,8 @@ impl ChannelState {
 struct Voice {
     channel: usize,
     pos: f64,
+    /// Explicit audio clip source end, in buffer frames, exclusive.
+    source_end: Option<usize>,
     /// Key rate; times the channel's base rate (so pitch edits reach ringing voices).
     step: f64,
     /// Tick at which the voice is cut (the end of an audio clip), if any.
@@ -1783,7 +1789,7 @@ impl Engine {
                         let at = |s: f64| s * f64::from(r) * state.from_scale;
                         let played = frames as f64 * if state.realtime.is_some() { state.from_scale } else { 1.0 };
                         let from = at(n.from_s);
-                        (from, (from / played) as f32, n.to_s.map_or(0.0, |s| (at(s) / played).max(1e-9) as f32))
+                        (from, (from / played) as f32, n.to_s.map_or(0.0, |s| (at(s) / played).max(1e-9)))
                     }
                     _ => (0.0, 0.0, 0.0),
                 };
@@ -2599,6 +2605,7 @@ impl Engine {
         self.voices.push(Voice {
             channel,
             pos: 0.0,
+            source_end: None,
             step,
             cut: None,
             release_at: None,
@@ -2832,15 +2839,16 @@ impl Engine {
             .filter(|t| t.cut.is_some_and(|c| c > tick))
             .filter_map(|t| {
                 let ch = self.channels.get(t.channel)?;
-                let frames = ch.frames(t.buf)? as f64;
+                let frames = ch.frames(t.buf)?;
                 let since = at - frame(t.tick);
                 let from = t.from + since as f64 * t.rate * ch.base_rate;
                 let total = t.cut.map_or(u64::MAX, |c| frame(c) - frame(t.tick));
                 let plain = ClipShape { since: 0, total, fade_in: 0, fade_out: 0, tension_in: 0.0, tension_out: 0.0, gain: 1.0, declick: 0 };
                 let declick = (LATE_START_SECONDS * f64::from(self.rate)).round() as u64;
                 let shape = Some(ClipShape { since, declick, ..t.shape.unwrap_or(plain) });
-                let offset = if ch.plugin { 0.0 } else { (f64::from(ch.sample_start_offset) * frames).floor() };
-                (from + offset < frames).then(|| Trigger { tick, from, start: (from / frames) as f32, shape, ..*t })
+                let offset = if ch.plugin { 0.0 } else { (f64::from(ch.sample_start_offset) * frames as f64).floor() };
+                let end = if ch.plugin { frames } else { t.source_end(frames, offset).unwrap_or(frames) };
+                (from + offset < end as f64).then(|| Trigger { tick, from, start: (from / frames as f64) as f32, shape, ..*t })
             })
             .collect()
     }
@@ -4376,7 +4384,7 @@ impl Engine {
                     release_velocity: (t.end.is_none() && t.cut.is_none()).then_some(t.release_velocity),
                     scheduled,
                     start: t.start,
-                    end: t.stop,
+                    end: t.stop as f32,
                     fine: t.fine,
                     long: t.end.is_some(),
                     glide: 0,
@@ -4423,15 +4431,16 @@ impl Engine {
         let gain = self.channels[t.channel].start_gain_via(t.vel, t.pan, layer);
         let serial = self.channels[t.channel].serial;
         let channel = &self.channels[t.channel];
+        let frames = channel.frames(t.buf).unwrap_or(0);
         let start_offset = if t.cut.is_some() {
-            let frames = channel.frames(t.buf).unwrap_or(0) as f64;
-            (frames * f64::from(channel.sample_start_offset)).floor()
+            (frames as f64 * f64::from(channel.sample_start_offset)).floor()
         } else {
             0.0
         };
         self.voices.push(Voice {
             channel: t.channel,
             pos: t.from + start_offset,
+            source_end: t.source_end(frames, start_offset),
             step: t.rate,
             cut: t.cut,
             release_at: t.end,
@@ -5007,7 +5016,7 @@ fn render_voice(v: &mut Voice, channels: &[ChannelState], bus: &mut [Vec<f32>], 
 fn render_voice_into(v: &mut Voice, channels: &[ChannelState], out: &mut [f32], span: usize, offset: usize, end: usize, w: f64) -> bool {
     let ch = &channels[v.channel];
     let Some(s) = ch.buffer(v.buf) else { return false };
-    let n = s.frames();
+    let n = v.source_end.unwrap_or_else(|| s.frames()).min(s.frames());
     let glide = ch.ramp.filter(|r| v.serial < r.id);
     // A layer's note: the layer's volume and crossfade gain multiply, its pan and pitch add (spec: audio/note-rules.md
     // "Layer channels").
