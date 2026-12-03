@@ -168,7 +168,15 @@ fn folder_for<R: Read + io::Seek>(archive: &mut zip::ZipArchive<R>, base: &Path,
     for n in 1..100 {
         let dir = if n == 1 { base.join(stem) } else { base.join(format!("{stem} ({n})")) };
         match std::fs::symlink_metadata(&dir) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Some((dir, true)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // An incomplete extraction's reservation can outlive its directory.
+                if std::fs::symlink_metadata(pending_marker(&dir)).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                    || pending_matches(&dir, signature)
+                {
+                    return Some((dir, true));
+                }
+                continue;
+            }
             Ok(m) if m.is_dir() => {}
             _ => continue,
         }

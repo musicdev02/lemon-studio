@@ -211,6 +211,76 @@ mod tests {
         (app, project)
     }
 
+    #[test]
+    fn a_replacement_zip_opens_beside_an_old_extraction_reservation() {
+        use crate::dialog::{Body, DHit};
+
+        let dir = temp("replacement-after-failed-extract");
+        let (mut app, source) = seed_project(&dir, "Song", 0.25, 120.0);
+        let original = std::fs::read(&source).unwrap();
+        let wave = std::fs::read(dir.join("Song.wav")).unwrap();
+        let archive = dir.join("Package.zip");
+        let (project, pack) = prepare(&mut app, &archive).unwrap();
+        let mut broken = Vec::new();
+        os_engine::wav::write_f32_stereo(&mut broken, 44_100, &[0.75; 768]).unwrap();
+        let mut zip = zip::ZipWriter::new(File::create(&archive).unwrap());
+        let stored = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        for (name, data) in [(&*pack.project, &project), ("Song.wav", &wave), ("Damaged.wav", &broken)] {
+            zip.start_file(name, stored).unwrap();
+            zip.write_all(data).unwrap();
+        }
+        drop(zip.finish().unwrap());
+        let mut damaged = std::fs::read(&archive).unwrap();
+        let offset = damaged.windows(broken.len()).position(|bytes| bytes == broken).unwrap();
+        damaged[offset + broken.len() - 1] ^= 1;
+        std::fs::write(&archive, damaged).unwrap();
+
+        let open_archive = |app: &mut App| {
+            app.act(crate::app::Action::MenuItem(0, crate::views::menus::FILE_OPEN));
+            let Body::File(file) = &mut app.state.dialogs.last_mut().unwrap().body else { panic!("project picker") };
+            file.name.set(archive.to_str().unwrap());
+            app.dialog_click(DHit::Accept);
+            assert!(app.state.session.zipping.is_some());
+            wait_for_worker(app);
+        };
+        crate::dialog::fake::live(true);
+        open_archive(&mut app);
+        assert_eq!(app.state.session.path.as_deref(), Some(source.as_path()));
+        assert!(app.modal_open());
+        app.dialog_click(DHit::Button(0));
+        let partial = dir.join("Package");
+        assert_eq!(std::fs::read(partial.join("Song.wav")).unwrap(), wave);
+        assert!(!partial.join("Song.lemon").exists());
+        let marker = std::fs::read_dir(&dir).unwrap().flatten()
+            .find(|e| e.file_name().to_string_lossy().starts_with(".lemon-unzip-")).unwrap().path();
+        let old_marker = std::fs::read(&marker).unwrap();
+        std::fs::remove_dir_all(&partial).unwrap();
+
+        let revision = dir.join("Revision");
+        std::fs::create_dir(&revision).unwrap();
+        let (mut revised, _) = seed_project(&revision, "Song", -0.5, 145.0);
+        export(&mut revised, archive.clone());
+        wait_for_worker(&mut revised);
+        let retry_bytes = std::fs::read(&archive).unwrap();
+
+        open_archive(&mut app);
+        let expected = dir.join("Package (2)").join("Song.lemon");
+        assert_eq!(app.state.session.path.as_deref(), Some(expected.as_path()));
+        assert_eq!(app.state.tempo(), 145.0);
+        let stored_path = app.state.session.project.channels[0].sample_path.as_deref().unwrap();
+        let resolved = crate::plugins::resolve_sample(&app.state.session.settings, stored_path);
+        assert_eq!(Path::new(&resolved), expected.with_file_name("Song.wav"));
+        assert_eq!(std::fs::read(&resolved).unwrap(), std::fs::read(revision.join("Song.wav")).unwrap());
+        assert_eq!(os_engine::sample::load_shared(Path::new(&resolved)).unwrap().left[0], -0.5);
+        assert!(!partial.exists());
+        assert_eq!(std::fs::read(marker).unwrap(), old_marker);
+        assert!(std::fs::read(archive).unwrap() == retry_bytes);
+        assert!(std::fs::read(source).unwrap() == original);
+        crate::dialog::fake::live(false);
+        os_engine::sample::set_thread_search_folders(Vec::new());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Two equal-length samples of the same name keep their identities through native save and archive reopen,
     /// including when a missing source shares that name and the original folders are still reachable.
     #[test]
