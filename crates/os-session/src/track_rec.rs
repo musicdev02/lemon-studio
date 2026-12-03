@@ -588,11 +588,10 @@ fn take_reversed(s: &Session, source: ClipSource) -> bool {
     }
 }
 
-pub(crate) fn slip_take_window(s: &Session, clip: &Clip, shift: f64) -> Option<(f64, f64)> {
+pub(crate) fn slip_take_window(s: &Session, clip: &Clip, window: (f64, f64), shift: f64) -> Option<(f64, f64)> {
     let ClipSource::Channel(ch) = clip.source else { return None };
     let timing = take_timing(s, ch)?;
-    let (start, _) = playlist::window(s, clip);
-    timing.slipped_window(start, shift, clip.length, s.project.ppq, take_reversed(s, clip.source))
+    timing.slipped_window(window, shift, s.project.ppq, take_reversed(s, clip.source))
 }
 
 pub(crate) fn extend_take_window(s: &Session, clip: &Clip, delta: i64) -> Option<(i64, (f64, f64))> {

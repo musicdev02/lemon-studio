@@ -7331,10 +7331,14 @@ mod tests {
     }
 
     fn write_measured_take(path: &Path, rate: u32) {
+        write_measured_take_span(path, rate, 192);
+    }
+
+    fn write_measured_take_span(path: &Path, rate: u32, ticks: u32) {
         // The first beat was captured at 120 BPM and the second at 240 BPM. The lmpt chunk records each boundary.
         let frames_at = |tick: u32| tick.min(96) * 250 + tick.saturating_sub(96) * 125;
-        let frames = frames_at(192);
-        let clock_bytes = 12 + 4 * 193;
+        let frames = frames_at(ticks);
+        let clock_bytes = 12 + 4 * (ticks + 1);
         let mut wav = Vec::new();
         os_engine::wav::write_f32_stereo_header_with_trailing_bytes(&mut wav, rate, u64::from(frames), 8 + clock_bytes).unwrap();
         for frame in 0..frames {
@@ -7344,7 +7348,7 @@ mod tests {
             }
         }
         wav.extend_from_slice(b"lmpt");
-        for value in [clock_bytes, 1, rate, 96].into_iter().chain((0..=192).map(frames_at)) {
+        for value in [clock_bytes, 1, rate, 96].into_iter().chain((0..=ticks).map(frames_at)) {
             wav.extend_from_slice(&value.to_le_bytes());
         }
         std::fs::write(path, wav).unwrap();
@@ -7453,6 +7457,68 @@ mod tests {
             assert_eq!(fields(reopened_clip), fields(clip));
         }
         assert_eq!(play(&reopened.state), rendered);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn slipping_a_full_take_after_rounding_ppq_keeps_the_captured_audio() {
+        const RATE: u32 = 48_000;
+        let dir = std::env::temp_dir().join(format!("lemon-clocked-slip-retime-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("193 ticks.wav");
+        write_measured_take_span(&source, RATE, 193);
+        let mut app = app();
+        app.state.set_tempo(120.0);
+        app.state.session.project.get_mut().ppq = 96;
+        app.state.playlist_bar_w = 384.0;
+        let i = add_audio_clip(&mut app.state, source.to_str().unwrap(), 0, 0).unwrap();
+        assert!(preserve_timeline_length(&mut app.state.session, i, 193));
+        arr_mut(&mut app.state.session).clips[i].recording = Some(os_model::RecordingTake { group: 5, lane: 1 });
+        crate::control_ui::settle_ids(&mut app.state);
+        assert_eq!(run(&mut app, Cmd::Timebase(72)).as_deref(), Some("Timebase: 72 PPQ"));
+        let before = clips(&app.state.session)[i];
+        assert_eq!((before.length, before.timeline_length, before.window), (145, Some(145), None));
+        let play = |app: &App| {
+            let mut engine = os_engine::Engine::new(&crate::rack::play_project(&app.state),
+                &mut os_engine::SampleLibrary::default(), RATE, os_engine::PlayMode::Song);
+            engine.set_span(0, 145);
+            engine.render_all(512)
+        };
+        let audio = play(&app);
+        let steps = app.state.session.history.done();
+        run(&mut app, Cmd::Tool(PlTool::Slip));
+        let grid = Rect::new(150.0, 100.0, 850.0, 360.0);
+        let geom = PGeom::new(&app.state, grid);
+        let r = geom.clip_rect(&before);
+        app.alt = true;
+        app.mouse = (r.x + r.w * 0.4, r.y + r.h * 0.6);
+        press_grid(&mut app, grid, false);
+        let Drag::Pl(drag @ PlDrag::Slip { .. }) = app.drag.take().unwrap() else { panic!("Slip tool drag") };
+        app.mouse.0 -= geom.x_of(24.0) - geom.x_of(0.0);
+        drag_move(&mut app, drag.clone(), grid);
+        drag_end(&mut app, drag, grid);
+        let heard = play(&app);
+        assert!((audio[0] - heard[0]).abs() < 1e-5, "the full recording changed its first sample from {} to {}", audio[0], heard[0]);
+        assert_eq!(heard, audio);
+        assert_eq!(clips(&app.state.session)[i], before);
+        assert_eq!(app.state.session.history.done(), steps, "there is no edit when the window cannot slip");
+
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Project settings"));
+        assert_eq!(clips(&app.state.session)[i].timeline_length, Some(193));
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some("Project settings"));
+        assert_eq!(clips(&app.state.session)[i], before);
+        let path = dir.join("Slipped take.lemon");
+        crate::project_io::save(&mut app.state.session, &path).0.unwrap();
+        let mut reopened = self::app();
+        crate::project_io::open_headless(&mut reopened.state.session, &path).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while reopened.state.session.loading.is_some() && std::time::Instant::now() < deadline {
+            crate::project_io::host_tick(&mut reopened.state.session);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(reopened.state.session.loading.is_none());
+        assert_eq!(clips(&reopened.state.session)[i].timeline_length, Some(145));
+        assert_eq!(play(&reopened), audio);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
