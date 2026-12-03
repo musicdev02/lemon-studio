@@ -181,6 +181,7 @@ pub enum MCmd {
     /// An empty container in place of the slot's plugin (the browser's container entry dropped without Shift,
     /// `App::drop_container_on_slot`).
     AddContainer(u8),
+    RepairPatcherSidechain { owner: u32, source: u32 },
     AddControlSurface,
     ControlBuilder(crate::control_surface_ui::BuilderAction),
     EditSurfaceControl(u32, usize, crate::control_surface_ui::Field),
@@ -1494,6 +1495,8 @@ pub fn slot_menu(app: &App, slot: u8, x: f32, y: f32) -> Popup {
     // A container's members, listed (slice 1 gives them no windows of their own).
     if let Some(list) = crate::container_ui::list_items(s, slot) {
         items.insert(3, PItem::sub("Container", list));
+    } else if let Some(repair) = crate::container_ui::patcher_sidechain_menu(s, slot) {
+        items.insert(3, repair);
     }
     let mut menu = Popup { x, y, items, sub: None, scroll: [0; 2] };
     if let Some(owner) = crate::control_surface_ui::owner_at(s, slot) {
@@ -1964,6 +1967,7 @@ fn run_now(app: &mut App, c: MCmd) -> Option<String> {
             let c = id_of(s, t).map(|track| Command::AddEffect { track, slot: Some(slot), plugin: crate::container::CONTAINER.into() });
             c.and_then(|c| apply(s, "Add effect", vec![c]))
         }
+        MCmd::RepairPatcherSidechain { owner, source } => crate::container_ui::reconnect_patcher_sidechain(s, owner, source),
         MCmd::AddControlSurface => crate::control_surface_ui::add(s),
         MCmd::ControlBuilder(action) => crate::control_surface_ui::run_builder(s, action),
         MCmd::SetSurfaceKind(owner, output, kind) => crate::control_surface_ui::set_kind(s, owner, output, kind),

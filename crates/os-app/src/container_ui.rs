@@ -52,6 +52,45 @@ fn audio_route_name(s: &State, t: u16, k: u8, endpoint: AudioEndpoint, list: &[M
     }
 }
 
+pub(crate) fn patcher_sidechain_menu(s: &State, slot: u8) -> Option<PItem> {
+    use crate::mixer::MCmd;
+
+    let track = crate::mixer::track(&s.session, s.selected_mixer)?;
+    let patcher = track.slots.get(usize::from(slot))?.as_ref()?;
+    let label = patcher_sidechain_label(patcher)?;
+    let mut choices = vec![PItem::head(format!("Imported input · {label}"))];
+    choices.extend(crate::mixer::inputs(&s.session, track.index).into_iter().filter_map(|index| {
+        let source = crate::mixer::track(&s.session, index)?;
+        crate::effect_ports::valid_output(&s.session.project, index, track.index).then(|| {
+            let name = crate::mixer::name(&s.session, index);
+            PItem::new(format!("{index} · {name}"), Cmd::Mixer(MCmd::RepairPatcherSidechain { owner: patcher.id.0, source: source.id.0 }))
+        })
+    }));
+    if choices.len() == 1 {
+        choices.push(PItem::head("Route a mixer track here to use it as the key input"));
+    }
+    Some(PItem::sub("Reconnect Patcher sidechain", choices))
+}
+
+pub(crate) fn reconnect_patcher_sidechain(s: &mut State, owner: u32, source: u32) -> Option<String> {
+    use crate::control::command::{Command, Taken};
+
+    let (track, slot) = match repair_patcher_sidechain(&s.session, owner, source) {
+        Ok(prepared) => prepared,
+        Err(message) => return Some(message),
+    };
+    let t = track.index;
+    let command = Command::Put(Box::new(Taken::Track(Box::new(track))));
+    match crate::control_ui::command(s, "Reconnect Patcher sidechain", None, vec![command]) {
+        Ok(_) => {
+            show(s, t, slot);
+            s.container.panel = Panel::Audio;
+            None
+        }
+        Err(message) => Some(message),
+    }
+}
+
 fn replace_audio_routes(s: &mut State, container: u32, routes: Option<Vec<AudioRoute>>) -> Option<String> {
     use crate::control::command::{Command, ContainerAudioRouteIn};
     let routes = routes.map(|routes| routes.into_iter().map(ContainerAudioRouteIn::from).collect());
@@ -900,11 +939,12 @@ mod tests {
     fn patcher_state_with_key(
         nodes: &[(&str, &str, &[u8])], links: &[(u32, u32, f32)], key: Option<(usize, u32)>,
     ) -> Vec<u8> {
-        patcher_fixture(nodes, links, key, false)
+        patcher_fixture(nodes, links, key, false, &[])
     }
 
     fn patcher_fixture(
         nodes: &[(&str, &str, &[u8])], links: &[(u32, u32, f32)], key: Option<(usize, u32)>, instrument: bool,
+        other_ports: &[(u32, &str)],
     ) -> Vec<u8> {
         let chunk = |id: u32, body: &[u8]| -> Vec<u8> { [&id.to_le_bytes()[..], &(body.len() as u64).to_le_bytes(), body].concat() };
         let utf16 = |s: &str| -> Vec<u8> { s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect() };
@@ -929,7 +969,7 @@ mod tests {
             b.extend(chunk(0, &g));
         }
         let source = if instrument { os_flp::patcher::FL_NOTES } else { os_flp::patcher::FL_AUDIO_IN };
-        for (id, name) in [(1000, source), (1001, os_flp::patcher::FL_AUDIO_OUT)] {
+        for (id, name) in [(1000, source), (1001, os_flp::patcher::FL_AUDIO_OUT)].into_iter().chain(other_ports.iter().copied()) {
             b.extend(chunk(0, &[chunk(1400, &words(&[id, 0, 0, 7, 2, 0, 0])), chunk(1402, &utf16(name)), chunk(1401, &[])].concat()));
         }
         for &(to, from, level) in links {
@@ -2656,6 +2696,119 @@ mod tests {
 
     #[cfg(feature = "stock-limiter")]
     #[test]
+    fn a_preserved_patcher_sidechain_uses_the_chosen_mixer_track_after_repair_and_reopen() {
+        use AudioEndpoint::{InputAux, MemberAux};
+        use os_engine::{Engine, PlayMode, SampleLibrary};
+        use os_engine::effects::dynamics::{COMP_REL, COMP_RATIO, COMP_THRES, LIM_ATT};
+
+        let dir = std::env::temp_dir().join(format!("lemon-patcher-external-key-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut project = crate::projects::test_project();
+        for (i, (name, level)) in [("Main signal", 0.25), ("Key generator", 0.95), ("Quiet key", 0.0)].into_iter().enumerate() {
+            project.mixer[i + 1].name = Some(name.into());
+            let path = dir.join(format!("{name}.wav"));
+            let audio = (0..24_000).flat_map(|frame| {
+                let sample = level * (std::f32::consts::TAU * frame as f32 / 96.0).sin();
+                [sample, sample]
+            }).collect::<Vec<_>>();
+            os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&path).unwrap(), 48_000, &audio).unwrap();
+            project.channels[i].sample_path = Some(path.to_string_lossy().into_owned());
+            project.patterns[0].notes.push(os_model::Note { length: 96, ..os_model::Note::step(i as u16, 0) });
+            if i > 0 {
+                project.mixer[i + 1].routes = vec![1];
+                project.mixer[i + 1].send_levels = vec![(1, 0.0)];
+            }
+        }
+        let mut state = lemon_limiter::params::default_state();
+        for (param, value) in [(COMP_THRES, 170), (COMP_RATIO, 1000), (COMP_REL, 2500), (LIM_ATT, 0)] {
+            lemon_limiter::params::set_field(&mut state, param + 1, value);
+        }
+        state[lemon_limiter::params::SIDECHAIN_BYTE] = 1;
+        let raw = patcher_fixture(
+            &[("Fruity Limiter", "Keyed limiter", &state)],
+            &[(1003, 1000, 0.125), (1012, 1018, 1.0), (1001, 1004, 1.0)],
+            Some((0, 1012)), false, &[(1018, "7 Sidechain")],
+        );
+        project.mixer[1].slots[0] = Some(SlotPlugin {
+            id: Id::NONE, name: os_flp::patcher::PATCHER.into(), state: raw.clone(),
+        });
+        let flp = dir.join("External key.flp");
+        let mut seed = App::new(None);
+        seed.state.session.project = crate::locked::Locked::new(project);
+        assert!(seed.save_to_result(flp.clone()));
+        let open = |path| {
+            let mut app = App::new(None);
+            app.state.session.plugins.effects = crate::plugins::builtin_effects();
+            app.state.session.plugins.set_rate(48_000);
+            app.open(path);
+            tick(&mut app);
+            app
+        };
+        let mut app = open(flp);
+        let original = app.state.session.project.mixer[1].slots[0].clone().unwrap();
+        assert_eq!((&original.name[..], original.state.as_slice()), (os_flp::patcher::PATCHER, raw.as_slice()));
+        assert!(app.state.message.as_deref().is_some_and(|message| message.contains("Reconnect Patcher sidechain")));
+        let unresolved = dir.join("Unresolved.lemon");
+        assert!(app.save_to_result(unresolved.clone()));
+        app = open(unresolved);
+        assert_eq!(app.state.session.project.mixer[1].slots[0], Some(original.clone()));
+        crate::mixer::select(&mut app.state, 1, false);
+        let popup = crate::mixer::slot_menu(&app, 0, 0.0, 0.0);
+        let repair = popup.items.iter().find(|item| item.label == "Reconnect Patcher sidechain").unwrap();
+        assert!(repair.children.iter().any(|item| item.label == "Imported input · 7 Sidechain"));
+        assert!(repair.children.iter().any(|item| item.label == "3 · Quiet key" && item.enabled));
+        let choose = repair.children.iter().find(|item| item.label == "2 · Key generator" && item.enabled).unwrap().cmd.clone();
+        assert!(crate::playlist::run(&mut app, choose).is_none());
+        tick(&mut app);
+        assert_eq!(app.state.container.panel, Panel::Audio);
+        let connected = AudioRoute { from: InputAux(0), to: MemberAux(1, 0), gain: 1.0 };
+        let routes = audio_routes(&app.state.session, 1, 0).unwrap();
+        assert!(routes.contains(&connected));
+        assert_eq!(crate::effect_ports::slot_input_ports(&app.state.session.project, 1, 0), (0, 1, Vec::new()));
+
+        let render = |app: &App| {
+            let session = &app.state.session;
+            let effects = session.plugins.effects();
+            for (_, _, effect) in &effects {
+                effect.lock().unwrap().reset_fx();
+            }
+            let mut engine = Engine::new(&session.project, &mut SampleLibrary::default(), 48_000, PlayMode::Pattern(1));
+            crate::effect_ports::attach_effects(&mut engine, &session.project, effects);
+            engine.render_all(512)[8192..16_384].to_vec()
+        };
+        let ducked = render(&app);
+        let peak = |samples: &[f32]| samples.iter().fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+        assert!(crate::playlist::run(&mut app, Cmd::Mixer(MCmd::SlotSidechain(0, 2))).is_none());
+        tick(&mut app);
+        let quiet = render(&app);
+        eprintln!("Repaired Patcher speaker peak {} with active key, {} with quiet key", peak(&ducked), peak(&quiet));
+        assert!(peak(&ducked) > 1e-4 && peak(&ducked) < 0.5 * peak(&quiet), "selected key {} vs quiet key {}", peak(&ducked), peak(&quiet));
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Sidechain input"));
+        tick(&mut app);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Reconnect Patcher sidechain"));
+        tick(&mut app);
+        assert_eq!(app.state.session.project.mixer[1].slots[0], Some(original));
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some("Reconnect Patcher sidechain"));
+        tick(&mut app);
+        assert_eq!(render(&app), ducked);
+
+        let source = app.state.session.project.mixer[2].id.0;
+        let move_track = crate::control::command::Command::MoveTrack { track: source, to: 4 };
+        crate::control_ui::command(&mut app.state, move_track.name(), None, vec![move_track]).unwrap();
+        tick(&mut app);
+        assert_eq!(crate::effect_ports::slot_input_ports(&app.state.session.project, 1, 0), (0, 2, Vec::new()));
+        assert_eq!(render(&app), ducked);
+        let native = dir.join("Repaired.lemon");
+        assert!(app.save_to_result(native.clone()));
+        let reopened = open(native);
+        assert_eq!(audio_routes(&reopened.state.session, 1, 0), Some(routes));
+        assert_eq!(crate::effect_ports::slot_input_ports(&reopened.state.session.project, 1, 0), (0, 2, Vec::new()));
+        assert_eq!(render(&reopened), ducked);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "stock-limiter")]
+    #[test]
     fn imported_patcher_sidechain_ducks_and_survives_project_reopen() {
         use AudioEndpoint::{Input, MemberAux};
         use os_engine::{HostedEffect, effects::dynamics::{COMP_REL, COMP_RATIO, COMP_THRES, LIM_ATT}};
@@ -2732,7 +2885,7 @@ mod tests {
 
         let raw = lemon_3x_osc::params::default_state();
         let nodes = [("3x Osc", "Played oscillator", raw.as_slice()), ("3x Osc", "Idle oscillator", raw.as_slice())];
-        let patch = patcher_fixture(&nodes, &[(1003, 1000, 1.0), (1001, 1004, 0.5), (1001, 1007, 0.5)], None, true);
+        let patch = patcher_fixture(&nodes, &[(1003, 1000, 1.0), (1001, 1004, 0.5), (1001, 1007, 0.5)], None, true, &[]);
         let dir = std::env::temp_dir().join(format!("lemon-patcher-instrument-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let flp = dir.join("Instrument patch.flp");

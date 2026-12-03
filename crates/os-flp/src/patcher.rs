@@ -72,6 +72,8 @@ pub struct Link {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StereoPort {
     Input,
+    /// A Patcher boundary key input whose mixer source must be chosen separately.
+    ExternalKey,
     Node(usize),
     /// The effect's single sidechain input, separate from its main input.
     NodeKey(usize),
@@ -260,7 +262,22 @@ impl Patch {
     /// Read a graph of stereo effects with main pairs and an optional single key input per effect.
     pub fn stereo_graph(&self) -> Result<StereoGraph, NotChain> {
         let input = self.fl_port(FL_AUDIO_IN).ok_or(NotChain::Instrument)?;
-        self.audio_graph(Some(input), None).map(|graph| graph.audio)
+        self.audio_graph(Some(input), None, None).map(|graph| graph.audio)
+    }
+
+    /// A stereo effect patch with one identifiable external audio key port. The saved text is a label.
+    /// The mixer source is intentionally absent from the result.
+    pub fn external_key_graph(&self) -> Result<(StereoGraph, &str), NotChain> {
+        let input = self.fl_port(FL_AUDIO_IN).ok_or(NotChain::Instrument)?;
+        let mut ports = self.fl_ports.iter().filter(|(port, label)| {
+            (label == "Sidechain" || label.ends_with(" Sidechain")) && self.links.iter().any(|link| link.from == *port)
+        });
+        let (port, label) = ports.next().ok_or(NotChain::Sidechain)?;
+        if ports.next().is_some() || self.fl_ports.iter().filter(|(id, _)| id == port).count() != 1 {
+            return Err(NotChain::Sidechain);
+        }
+        let graph = self.audio_graph(Some(input), None, Some(*port))?;
+        Ok((graph.audio, label))
     }
 
     /// Read a channel patch with direct Notes cables to instruments and stereo paths to its output.
@@ -269,21 +286,25 @@ impl Patch {
         if self.fl_port(FL_AUDIO_IN).is_some() {
             return Err(NotChain::Instrument);
         }
-        self.audio_graph(None, Some(notes))
+        self.audio_graph(None, Some(notes), None)
     }
 
-    fn audio_graph(&self, input: Option<u32>, notes: Option<u32>) -> Result<InstrumentGraph, NotChain> {
+    fn audio_graph(&self, input: Option<u32>, notes: Option<u32>, external_key: Option<u32>) -> Result<InstrumentGraph, NotChain> {
         use std::collections::{HashMap, HashSet};
-        use StereoPort::{Input, Node, NodeKey, Output};
+        use StereoPort::{ExternalKey, Input, Node, NodeKey, Output};
 
         let output = self.fl_port(FL_AUDIO_OUT).ok_or(NotChain::NoPath)?;
-        if input == Some(output) || notes == Some(output) {
+        if input == Some(output) || notes == Some(output) || external_key == Some(output)
+            || (external_key.is_some() && external_key == input)
+        {
             return Err(NotChain::AudioBus);
         }
         let mut by_port = HashMap::new();
         for (index, node) in self.nodes.iter().enumerate() {
             for &(id, kind) in &node.ports {
-                if Some(id) == input || Some(id) == notes || id == output || by_port.insert(id, (index, kind)).is_some() {
+                if Some(id) == input || Some(id) == notes || id == output || Some(id) == external_key
+                    || by_port.insert(id, (index, kind)).is_some()
+                {
                     return Err(NotChain::AudioBus);
                 }
             }
@@ -306,6 +327,8 @@ impl Patch {
                 Ok(if kind == SIDECHAIN_IN { NodeKey(i) } else { Node(i) })
             } else if (Some(id), want) == (input, AUDIO_OUT) || (id, want) == (output, AUDIO_IN) {
                 Ok(boundary)
+            } else if (Some(id), want) == (external_key, AUDIO_OUT) {
+                Ok(ExternalKey)
             } else if self.fl_ports.iter().any(|&(port, _)| port == id) {
                 Err(NotChain::Sidechain)
             } else {
@@ -336,6 +359,9 @@ impl Patch {
             }
             let from = endpoint(link.from, AUDIO_OUT, Input)?;
             let to = endpoint(link.to, AUDIO_IN, Output)?;
+            if from == ExternalKey && !matches!(to, NodeKey(_)) {
+                return Err(NotChain::Sidechain);
+            }
             for port in [from, to] {
                 if let Node(index) | NodeKey(index) = port {
                     members.insert(index);
@@ -560,6 +586,30 @@ mod tests {
             ],
         }));
         assert_eq!(parse(&state(&[source, target(true)], &links)).unwrap().stereo_graph(), Err(NotChain::AudioBus));
+    }
+
+    #[test]
+    fn one_labeled_boundary_key_preserves_its_cable_without_inferring_a_mixer_track() {
+        use StereoPort::{ExternalKey, Input, Node, NodeKey, Output};
+        let input = 1018;
+        let mut patch = parse(&state(&[
+            node(1002, "Fruity Limiter", "Limiter", &[], &[(1003, AUDIO_IN), (1004, AUDIO_OUT), (1005, SIDECHAIN_IN)]),
+        ], &[link(1003, 1000, 1.0), link(1001, 1004, 1.0), link(1005, input, 0.5)])).unwrap();
+        patch.fl_ports.push((input, "7 Sidechain".into()));
+        assert_eq!(patch.stereo_graph(), Err(NotChain::Sidechain));
+        let (graph, label) = patch.external_key_graph().unwrap();
+        assert_eq!(label, "7 Sidechain");
+        assert_eq!(graph.routes, [
+            StereoRoute { from: Input, to: Node(0), level: 1.0 },
+            StereoRoute { from: Node(0), to: Output, level: 1.0 },
+            StereoRoute { from: ExternalKey, to: NodeKey(0), level: 0.5 },
+        ]);
+        patch.links[2].to = 1003;
+        assert_eq!(patch.external_key_graph(), Err(NotChain::Sidechain));
+        patch.links[2].to = 1005;
+        patch.fl_ports.push((1019, "8 Sidechain".into()));
+        patch.links.push(Link { from: 1019, to: 1005, level: 1.0 });
+        assert_eq!(patch.external_key_graph(), Err(NotChain::Sidechain));
     }
 
     #[test]

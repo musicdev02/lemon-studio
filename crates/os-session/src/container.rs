@@ -1030,6 +1030,7 @@ fn patch_routes(graph: &os_flp::patcher::StereoGraph) -> Vec<AudioRoute> {
     use os_flp::patcher::StereoPort;
     let port = |endpoint| match endpoint {
         StereoPort::Input => AudioEndpoint::Input,
+        StereoPort::ExternalKey => AudioEndpoint::InputAux(0),
         StereoPort::Output => AudioEndpoint::Output,
         StereoPort::Node(index) => AudioEndpoint::Member(patch_member_id(&graph.members, index)),
         StereoPort::NodeKey(index) => AudioEndpoint::MemberAux(patch_member_id(&graph.members, index), 0),
@@ -1046,6 +1047,65 @@ fn patch_effect_nodes(patch: &os_flp::patcher::Patch) -> impl Iterator<Item = us
         let has = |kind| node.ports.iter().any(|&(_, port_kind)| port_kind == kind);
         (node.kind == EFFECT_NODE && node.plugin != "Control Surface" && has(AUDIO_IN) && has(AUDIO_OUT)).then_some(index)
     })
+}
+
+fn keep_patch_effects(graph: &mut os_flp::patcher::StereoGraph, patch: &os_flp::patcher::Patch) {
+    graph.members.extend(patch_effect_nodes(patch));
+    graph.members.sort_unstable();
+    graph.members.dedup();
+}
+
+pub fn patcher_sidechain_label(effect: &os_model::SlotPlugin) -> Option<String> {
+    if effect.name != os_flp::patcher::PATCHER {
+        return None;
+    }
+    let patch = os_flp::patcher::parse(&effect.state)?;
+    let (_, label) = patch.external_key_graph().ok()?;
+    Some(label.to_owned())
+}
+
+/// Prepare the repaired track for a single undoable edit. The user supplies the sender's stable mixer ID.
+pub fn repair_patcher_sidechain(
+    s: &crate::session::Session, owner: u32, source: u32,
+) -> Result<(os_model::MixerTrack, u8), String> {
+    if owner == 0 || source == 0 {
+        return Err("The Patcher or its mixer input is unavailable".into());
+    }
+    let project = &s.project;
+    let (track, slot) = project.mixer.iter().find_map(|track| {
+        track.slots.iter().position(|slot| slot.as_ref().is_some_and(|effect| effect.id.0 == owner))
+            .map(|slot| (track, slot))
+    }).ok_or("The Patcher slot is unavailable")?;
+    let effect = track.slots[slot].as_ref().unwrap();
+    if effect.name != os_flp::patcher::PATCHER {
+        return Err("This slot is no longer an imported Patcher".into());
+    }
+    let from = project.mixer.iter().find(|track| track.id.0 == source).ok_or("The source mixer track is unavailable")?;
+    if !crate::effect_ports::valid_output(project, from.index, track.index) {
+        return Err("Route the source mixer track into this Patcher's track first".into());
+    }
+    let patch = os_flp::patcher::parse(&effect.state).ok_or("This Patcher state is unsupported")?;
+    let (mut graph, _) = patch.external_key_graph().map_err(|why| why.text())?;
+    keep_patch_effects(&mut graph, &patch);
+    if graph.members.len() > MAX_MEMBERS {
+        return Err(format!("The Patcher has more than {MAX_MEMBERS} effects"));
+    }
+    let effects = &s.plugins.effects;
+    let list = graph.members.iter().map(|&node| Member {
+        id: patch_member_id(&graph.members, node),
+        ..member_of(&patch.nodes[node], effects)
+    }).collect::<Vec<_>>();
+    let wiring = Wiring {
+        audio: Some(patch_routes(&graph)),
+        slot_inputs: [(1, source)].into(),
+        ..Wiring::default()
+    };
+    validate_wiring(&list, &wiring).map_err(|_| "This Patcher has unsupported audio routes")?;
+    let mut track = track.clone();
+    let effect = track.slots[slot].as_mut().unwrap();
+    effect.name = CONTAINER.into();
+    effect.state = encode_with_wiring(&list, &wiring);
+    Ok((track, slot as u8))
 }
 
 /// Open Patcher slots and channels whose links can be represented as Containers. Import diagnostics
@@ -1075,13 +1135,15 @@ pub fn open_patchers(s: &mut crate::session::Session, effects: &[crate::plugins:
             let mut graph = match patch.stereo_graph() {
                 Ok(graph) => graph,
                 Err(why) => {
-                    left.push(format!("{place} ({})", why.text()));
+                    let detail = match patch.external_key_graph() {
+                        Ok((_, label)) => format!("{label} needs a mixer input. Use Reconnect Patcher sidechain in the slot menu"),
+                        Err(_) => why.text().into(),
+                    };
+                    left.push(format!("{place} ({detail})"));
                     continue;
                 }
             };
-            graph.members.extend(patch_effect_nodes(&patch));
-            graph.members.sort_unstable();
-            graph.members.dedup();
+            keep_patch_effects(&mut graph, &patch);
             let routes = patch_routes(&graph);
             (graph.members, Some(routes))
         };
