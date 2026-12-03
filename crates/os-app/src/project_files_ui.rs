@@ -293,6 +293,7 @@ mod tests {
         let decoy_bytes = std::fs::read(&decoy).unwrap();
         let correct_bytes = std::fs::read(&correct).unwrap();
         let mut seed = App::new(None);
+        crate::rack::set_step(&mut seed.state, 0, 0, true);
         seed.state.session.project.get_mut().channels[0].sample_path = Some("./Take.wav".into());
         assert!(seed.save_to_result(source.clone()));
         let source_bytes = std::fs::read(&source).unwrap();
@@ -348,6 +349,12 @@ mod tests {
         assert_eq!(reopened.state.tempo(), 151.0);
         assert_eq!(resolved(&reopened), correct);
         assert_eq!(os_engine::sample::load_shared(&resolved(&reopened)).unwrap().left[0], 0.25);
+        let project = &reopened.state.session.project;
+        let mut library = os_engine::sample::SampleLibrary::default();
+        let mut engine = os_engine::Engine::new(project, &mut library, 44_100, os_engine::PlayMode::Pattern(project.patterns[0].number));
+        let audio = engine.render_all(256);
+        let peak = audio.iter().copied().fold(0.0_f32, f32::max);
+        assert!(peak > 0.01, "the reopened pattern should play the relinked positive PCM, got peak {peak}");
         assert!(std::fs::read(source).unwrap() == source_bytes);
         assert_eq!(std::fs::read(decoy).unwrap(), decoy_bytes);
         assert_eq!(std::fs::read(correct).unwrap(), correct_bytes);
