@@ -5095,6 +5095,72 @@ mod tests {
         t.stop();
     }
 
+    /// A repeatable larger song on Linux's actual audio backend. Run with a disposable PulseAudio server and sink.
+    #[cfg(all(target_os = "linux", feature = "device"))]
+    #[test]
+    #[ignore]
+    fn linux_dense_session_keeps_audio_after_output_reopen() {
+        use os_model::{Arrangement, ChannelKind, Clip, ClipSource, MixerTrack};
+
+        assert!(std::env::var_os("PULSE_SERVER").is_some());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Stereo source.wav");
+        let mut sample = std::fs::File::create(&path).unwrap();
+        let pcm = [0.006, -0.003].repeat(48_000 * 12);
+        os_engine::wav::write_f32_stereo(&mut sample, 48_000, &pcm).unwrap();
+        drop(sample);
+
+        let tracks = 64;
+        let mut project = crate::projects::test_project();
+        project.tempo = Some(120.0);
+        project.mixer = (0..=tracks).map(MixerTrack::new).collect();
+        project.channels = (0..tracks).map(|index| {
+            let mut channel = crate::projects::sampler_channel(index, "Stereo source", index + 1);
+            channel.kind = ChannelKind::AudioClip;
+            channel.sample_path = Some(path.to_string_lossy().into_owned());
+            channel
+        }).collect();
+        let ticks = 24 * u32::from(project.ppq);
+        project.arrangements = vec![Arrangement {
+            clips: (0..tracks).map(|index| Clip::new(0, ticks, index, ClipSource::Channel(index))).collect(),
+            ..Default::default()
+        }];
+
+        let t = Transport::new(None);
+        t.play(&project, PlayMode::Song, 0.0);
+        wait_for(|| t.tick() > 10.0 && t.peaks().0 > 0.15);
+        assert!(t.opened().is_some_and(|o| o.host == "PulseAudio"), "{:?}", t.opened());
+        let expected = t.peaks();
+        assert!(expected.0 > 0.15 && (expected.1 / expected.0 - 0.5).abs() < 1e-6, "{expected:?}");
+        t.take_ahead();
+        let window = |label| {
+            let before = t.drops();
+            let start = t.seconds();
+            std::thread::sleep(Duration::from_millis(650));
+            let ahead = t.take_ahead().expect("real device callbacks");
+            let after = t.drops();
+            assert!(t.seconds() >= start + 0.3, "playback was stalled");
+            eprintln!("{label}: {} callbacks, longest interval {} us, render-ahead {}..{} frames, engine load {:.1}%",
+                ahead.blocks, ahead.gap, ahead.min, ahead.max, t.load() * 100.0);
+            eprintln!("Dropout deltas: feeder {}, plugin {}, device {}, heard {}",
+                after.feeder - before.feeder, after.plugin - before.plugin, after.device - before.device, after.heard - before.heard);
+        };
+        window("Before reopen");
+
+        let (opens, before) = (t.device_opens(), t.tick());
+        t.fail_device();
+        wait_for(|| t.device_opens() > opens && t.tick() > before + 5.0 && t.peaks().0 > 0.15);
+        assert_eq!(t.device_opens(), opens + 1);
+        assert!(t.playing() && t.tick() > before + 5.0);
+        let after = t.peaks();
+        assert!((after.0 - expected.0).abs() < 1e-6 && (after.1 - expected.1).abs() < 1e-6,
+            "the same stereo signal after reopen: {expected:?} → {after:?}");
+        t.take_ahead();
+        window("After reopen");
+        eprintln!("64-track mixer peaks {:?}, tick {:.2} → {:.2} after reopening", after, before, t.tick());
+        t.stop();
+    }
+
     /// A device-rate and buffer change in Settings reopens active playback at its current position, including Pause.
     /// Run on a disposable PulseAudio server that supports 44.1 kHz and 48 kHz.
     #[cfg(all(target_os = "linux", feature = "device"))]

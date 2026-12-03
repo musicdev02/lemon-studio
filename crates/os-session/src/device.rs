@@ -1267,6 +1267,40 @@ mod tests {
         assert_eq!(frames[31], 0.484375);
     }
 
+    /// Measures the callback's capture ring and playback mix for a larger duplex layout without a driver.
+    #[test]
+    #[ignore]
+    fn wide_duplex_callback_keeps_last_channels_and_uses_reserved_storage() {
+        const CHANNELS: usize = 64;
+        const FRAMES: usize = 512;
+
+        let inputs = Inputs::default();
+        let input = inputs.open(CHANNELS, FRAMES).unwrap();
+        let (mut m, inbox, _) = mix(4);
+        m.set_width_for_device(CHANNELS / 2, FRAMES);
+        for value in [0.125, 0.25, -0.0625] {
+            let (source, _, _) = level(value);
+            assert!(inbox.push(source).is_ok());
+        }
+        let output_buffers = (m.one.as_ptr(), m.sum.as_ptr());
+        let mut times = Vec::with_capacity(200);
+        for _ in 0..200 {
+            let start = Instant::now();
+            input.push(FRAMES, |channel, _| if channel == CHANNELS - 1 { -0.25 } else { 0.125 });
+            let output = m.block(FRAMES);
+            times.push(start.elapsed());
+            assert_eq!(&output[output.len() - 2..], &[0.3125, 0.3125]);
+        }
+        assert_eq!(output_buffers, (m.one.as_ptr(), m.sum.as_ptr()));
+        let mut reader = input_reader(0);
+        let mut frame = [0.0; CHANNELS];
+        reader.read_from(&inputs, &mut frame);
+        assert_eq!(frame[CHANNELS - 2..], [0.125, -0.25]);
+        times.sort_unstable();
+        eprintln!("64×64 channels, 512 frames, three sources: callback p50 {:?}, p99 {:?}, max {:?}",
+            times[100], times[197], times[199]);
+    }
+
     /// Opens independent PulseAudio input/output streams. The capture failure notification is injected, but both
     /// opens and their callbacks go through the real sound server. Run with a disposable sound server and sink.
     #[cfg(all(target_os = "linux", feature = "device"))]
