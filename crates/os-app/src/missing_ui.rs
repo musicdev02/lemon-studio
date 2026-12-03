@@ -81,7 +81,7 @@ pub fn pick_folder(app: &mut App) {
     app.file_dialog(dlg);
 }
 
-/// Looks for the missing samples by name in `folder` and its subfolders, on a thread of its own (`tick` takes the
+/// Looks for the missing sample paths in `folder` and its subfolders, on a thread of its own (`tick` takes the
 /// result).
 pub fn search(app: &mut App, folder: PathBuf) {
     crate::control_ui::settle_ids(&mut app.state);
@@ -90,7 +90,7 @@ pub fn search(app: &mut App, folder: PathBuf) {
     if requested.is_empty() {
         return;
     }
-    let wanted = requested.values().map(|p| file_name(p).to_lowercase()).collect();
+    let wanted = requested.values().cloned().collect();
     let (tx, rx) = channel();
     let root = folder.clone();
     std::thread::spawn(move || {
@@ -111,16 +111,25 @@ pub fn tick(app: &mut App) {
             app.damage_rect(crate::loading_ui::panel_rect(app.state.screen).outset(4.0));
             return;
         }
-        Err(TryRecvError::Disconnected) => HashMap::new(),
+        Err(TryRecvError::Disconnected) => SearchResults::default(),
     };
     let Search { folder, requested, .. } = app.state.session.missing.search.take().unwrap();
+    if found_files.limited {
+        app.state.message = Some(format!("The search limit was reached in {}. Choose a smaller folder to verify matches.", folder.display()));
+        return app.invalidate();
+    }
     let before = missing_samples(&app.state);
+    let mut ambiguous = 0;
     let commands: Vec<_> = before.iter().filter_map(|(row, old)| {
         let channel = app.state.session.project.channels[*row].id.0;
         if requested.get(&channel) != Some(old) {
             return None;
         }
-        let path = found_files.get(&file_name(old).to_lowercase())?.to_str()?.to_owned();
+        if found_files.ambiguous.contains(old) {
+            ambiguous += 1;
+            return None;
+        }
+        let path = found_files.paths.get(old)?.to_str()?.to_owned();
         Some(crate::control::command::Command::RelinkSample { channel, path })
     }).collect();
     let found = commands.len();
@@ -132,11 +141,17 @@ pub fn tick(app: &mut App) {
         }
         app.host(crate::control::host::sample_loads);
     }
-    app.state.message = Some(match (found, left) {
+    let mut message = match (found, left) {
+        (0, _) if ambiguous > 0 => format!("No unique sample matches in {}", folder.display()),
         (0, _) => format!("No missing samples found in {}", folder.display()),
         (n, 0) => format!("Found all {n} missing samples in {}", folder.display()),
         (n, l) => format!("Found {n} missing samples in {} ({l} still missing)", folder.display()),
-    });
+    };
+    if ambiguous > 0 {
+        let name = if ambiguous == 1 { "sample" } else { "samples" };
+        message.push_str(&format!(". Choose files for {ambiguous} ambiguous {name} individually."));
+    }
+    app.state.message = Some(message);
     app.invalidate();
 }
 
@@ -183,7 +198,7 @@ pub mod tests {
         std::fs::write(root.join("d/other.wav"), b"").unwrap();
         let wanted: HashSet<String> = ["kick.wav", "snare.wav", "gone.wav"].iter().map(|s| s.to_string()).collect();
         let found = find_in(&root, wanted, Instant::now() + Duration::from_secs(10));
-        assert_eq!(found, HashMap::from([
+        assert_eq!(found.paths, HashMap::from([
             ("kick.wav".into(), root.join("a/b/c/Kick.WAV")),
             ("snare.wav".into(), root.join("d/snare.wav")),
         ]));
@@ -323,6 +338,87 @@ pub mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn find_samples_relinks_distinct_paths_and_leaves_equal_namesakes_ambiguous() {
+        let dir = std::env::temp_dir().join(format!("lemon-find-sample-context-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let project_dir = dir.join("Project");
+        let library = dir.join("Recovery");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let drums = library.join("dRuMs/HIT.WAV");
+        let bass = library.join("Collection/bAss/Hit.wav");
+        let lost_a = library.join("First/Lost.wav");
+        let lost_b = library.join("Second/lost.WAV");
+        let relative_decoy = library.join("Other/Drums/HIT.WAV");
+        let assets = [&drums, &bass, &lost_a, &lost_b, &relative_decoy];
+        for (path, frame) in assets.into_iter().zip([[0.25, 0.0], [0.0, -0.125], [0.5, 0.0], [-0.5, 0.0], [-0.25, 0.0]]) {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            os_engine::wav::write_f32_stereo(&mut std::fs::File::create(path).unwrap(), 48_000, &frame.repeat(4000)).unwrap();
+        }
+        let audio_before = assets.map(|path| std::fs::read(path).unwrap());
+        let stored = [r".\DRUMS\hit.wav", r"D:\Studio\Bass\hit.wav", r"D:\Lost studio\Lost.wav"];
+        let source = project_dir.join("Moved.flp");
+        let native = project_dir.join("Moved.lemon");
+        let mut seed = App::new(None);
+        for channel in &mut seed.state.session.project.get_mut().channels {
+            channel.sample_path = None;
+        }
+        for (track, (path, stored)) in [&drums, &bass, &lost_a].into_iter().zip(stored).enumerate() {
+            let start = if track == 2 { 192 } else { 0 };
+            let index = crate::playlist::add_audio_clip(&mut seed.state, path.to_str().unwrap(), track as u16, start).unwrap();
+            let p = seed.state.session.project.get_mut();
+            let os_model::ClipSource::Channel(channel) = p.arrangement().unwrap().clips[index].source else { panic!("audio clip") };
+            p.channels.iter_mut().find(|c| c.index == channel).unwrap().sample_path = Some(stored.into());
+        }
+        assert!(seed.save_to_result(source.clone()));
+        let source_bytes = std::fs::read(&source).unwrap();
+        drop(seed);
+
+        let wait = |app: &mut App| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while app.loading() {
+                assert!(Instant::now() < deadline, "project loading or sample search should finish");
+                app.plugin_tick();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let paths = |app: &App| app.state.session.project.channels.iter().filter_map(|ch| ch.sample_path.clone()).collect::<Vec<_>>();
+        let check_signals = |app: &App| {
+            let mut samples = os_engine::sample::SampleLibrary::default();
+            let mut engine = os_engine::Engine::new(&app.state.session.project, &mut samples, 48_000, os_engine::PlayMode::Song);
+            let pcm = engine.render_all(256);
+            let actual = (pcm[2000], pcm[2001]);
+            assert!((actual.0 - 0.25).abs() < 1e-6 && (actual.1 + 0.125).abs() < 1e-6, "Find samples made the imported clips render {actual:?}");
+            assert!(pcm[24_000..].iter().all(|sample| sample.abs() < 1e-6), "the unresolved alternate should remain silent");
+        };
+        let mut app = App::new(None);
+        app.open(source.clone());
+        wait(&mut app);
+        assert_eq!(missing_samples(&app.state).len(), 3);
+        crate::dialog::fake::answer(Some(library));
+        app.dialog_click(crate::dialog::DHit::Button(0));
+        wait(&mut app);
+        check_signals(&app);
+        let linked = [drums.to_str().unwrap(), bass.to_str().unwrap(), stored[2]];
+        assert_eq!(paths(&app), linked);
+        assert!(app.state.message.as_deref().is_some_and(|m| m.contains("1 ambiguous sample")));
+        assert_eq!(app.state.session.history.done(), 1);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Relink missing samples"));
+        assert_eq!(paths(&app), stored);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some("Relink missing samples"));
+        assert_eq!(paths(&app), linked);
+        assert!(app.save_to_result(native.clone()));
+        let mut reopened = App::new(None);
+        reopened.open(native);
+        wait(&mut reopened);
+        assert_eq!(paths(&reopened), linked);
+        check_signals(&reopened);
+        assert_eq!(std::fs::read(source).unwrap(), source_bytes);
+        assert_eq!(assets.map(|path| std::fs::read(path).unwrap()), audio_before);
+        os_engine::sample::set_thread_search_folders(Vec::new());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Opening a project from another computer whose samples lie beside it: the samples are found by name in the
     /// project's folder, nothing is changed in the project, and only what is truly missing is listed.
     #[test]
@@ -419,9 +515,9 @@ pub mod tests {
         let originally_hosted = app.state.session.plugins.sampler_path(sampler);
         let recovered = root.join("Recovered");
         let requested = [sampler, trio].map(|row| (app.state.session.project.channels[row].id.0, stored(&app, row))).into_iter().collect();
-        let wanted = HashSet::from(["sample.wav".into(), "shape.wav".into()]);
+        let wanted = HashSet::from([old_sample.clone(), old_shape.clone()]);
         let found = find_in(&recovered, wanted, Instant::now() + Duration::from_secs(2));
-        assert_eq!(found.len(), 2);
+        assert_eq!(found.paths.len(), 2);
         let held_shape = root.join("Moved during search.wav");
         std::fs::rename(&shape, &held_shape).unwrap();
         let (tx, rx) = channel();
@@ -491,7 +587,7 @@ pub fn missing_box(samples: &[String], plugins: &[String], unreadable: &[String]
         parts.push(listed(unreadable.to_vec()));
     }
     if !samples.is_empty() {
-        parts.push("\n\nFind samples... looks for the missing samples by name in a folder you choose and its subfolders.".into());
+        parts.push("\n\nFind samples... searches a folder you choose and its subfolders for matching sample paths.".into());
     }
     let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
     let text = spans(&parts);

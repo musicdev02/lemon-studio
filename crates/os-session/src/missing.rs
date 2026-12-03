@@ -38,10 +38,17 @@ pub struct Missing {
 
 /// A running search and the channel paths it was requested to find.
 pub struct Search {
-    pub rx: Receiver<HashMap<String, PathBuf>>,
+    pub rx: Receiver<SearchResults>,
     pub requested: HashMap<u32, String>,
     pub folder: PathBuf,
     pub started: Instant,
+}
+
+#[derive(Default)]
+pub struct SearchResults {
+    pub paths: HashMap<String, PathBuf>,
+    pub ambiguous: HashSet<String>,
+    pub limited: bool,
 }
 
 /// The file name of a stored sample path (either slash).
@@ -61,24 +68,25 @@ pub fn listed(mut names: Vec<String>) -> String {
     s
 }
 
-/// The first readable sample found for each wanted basename in the selected folder and its subfolders.
-pub fn find_in(root: &Path, mut wanted: HashSet<String>, deadline: Instant) -> HashMap<String, PathBuf> {
-    let mut found = HashMap::new();
-    let Ok(root) = std::path::absolute(root) else { return found };
-    if !os_engine::sample::reachable(&root) {
-        return found;
+/// Find the best readable match for each stored path in the folder the user selected.
+pub fn find_in(root: &Path, wanted: HashSet<String>, deadline: Instant) -> SearchResults {
+    let mut result = SearchResults::default();
+    let Ok(root) = std::path::absolute(root) else { return result };
+    if wanted.is_empty() || !os_engine::sample::reachable(&root) {
+        return result;
     }
-    let mut stack = vec![(root, 0)];
+    let mut candidates: HashMap<String, Vec<PathBuf>> = wanted.iter().map(|path| (file_name(path).to_lowercase(), Vec::new())).collect();
+    let mut stack = vec![(root.clone(), 0)];
     let mut listed = 0;
     while let Some((dir, depth)) = stack.pop() {
-        if wanted.is_empty() || Instant::now() >= deadline || listed >= SEARCH_FOLDERS {
-            break;
+        if Instant::now() >= deadline || listed >= SEARCH_FOLDERS {
+            return SearchResults { limited: true, ..result };
         }
         listed += 1;
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
         for e in entries.flatten() {
-            if wanted.is_empty() || Instant::now() >= deadline {
-                break;
+            if Instant::now() >= deadline {
+                return SearchResults { limited: true, ..result };
             }
             let Ok(kind) = e.file_type() else { continue };
             if kind.is_dir() {
@@ -88,17 +96,65 @@ pub fn find_in(root: &Path, mut wanted: HashSet<String>, deadline: Instant) -> H
                 continue;
             }
             let name = e.file_name().to_string_lossy().to_lowercase();
-            if !wanted.contains(&name) {
-                continue;
-            }
+            let Some(matches) = candidates.get_mut(&name) else { continue };
             let path = e.path();
             if path.to_str().is_some() && path.is_file()
                 && os_engine::sample::length(&path).is_some_and(|(frames, _)| frames > 0)
             {
-                wanted.remove(&name);
-                found.insert(name, path);
+                matches.push(path);
             }
         }
     }
-    found
+    // A single recovered file may fit several different original paths. Relink it only to the strongest
+    // unique match. Channels that reference the same original path share its result.
+    let mut chosen: HashMap<&Path, Vec<((bool, usize), String)>> = HashMap::new();
+    for stored in wanted {
+        let mut best = None;
+        let mut chosen_path = None;
+        for candidate in &candidates[&file_name(&stored).to_lowercase()] {
+            if Instant::now() >= deadline {
+                return SearchResults { limited: true, ..SearchResults::default() };
+            }
+            let relative = candidate.strip_prefix(&root).unwrap_or(candidate);
+            let rank = match_rank(&stored, relative);
+            match best {
+                Some(score) if rank < score => {}
+                Some(score) if rank == score => chosen_path = None,
+                _ => {
+                    best = Some(rank);
+                    chosen_path = Some(candidate.as_path());
+                }
+            }
+        }
+        if let Some(rank) = best {
+            if let Some(path) = chosen_path {
+                chosen.entry(path).or_default().push((rank, stored));
+            } else {
+                result.ambiguous.insert(stored);
+            }
+        }
+    }
+    for (path, mut matches) in chosen {
+        matches.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.0));
+        let (best, stored) = matches.remove(0);
+        if matches.first().is_some_and(|next| next.0 == best) {
+            result.ambiguous.insert(stored);
+        } else {
+            result.paths.insert(stored, path.to_path_buf());
+        }
+        result.ambiguous.extend(matches.into_iter().map(|(_, stored)| stored));
+    }
+    result
+}
+
+/// An explicit path relative to the selected root takes precedence, then the longest matching suffix.
+fn match_rank(stored: &str, relative: &Path) -> (bool, usize) {
+    let parts = stored.rsplit(['\\', '/']).filter(|part| !part.is_empty());
+    let matched = parts.zip(relative.iter().rev()).take_while(|(stored, actual)| {
+        actual.to_str().is_some_and(|actual| stored.eq_ignore_ascii_case(actual) || stored.to_lowercase() == actual.to_lowercase())
+    }).count();
+    let anchored = os_engine::sample::project_relative_path(stored).is_some_and(|path| {
+        path.components().count() == matched && relative.components().count() == matched
+    });
+    (anchored, matched)
 }
