@@ -2302,6 +2302,87 @@ mod slot_tests {
         assert_eq!(std::fs::read(source).unwrap(), wav);
     }
 
+    #[test]
+    fn sampler_explicit_reload_refreshes_pcm_and_embedded_loop_after_external_edit() {
+        use crate::{project_io, session::Session, settings_file::SettingsStore};
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("Externally edited.wav");
+        let make_wav = |start: u32, (left, right): (f32, f32)| {
+            let pcm: Vec<_> = (0..32).flat_map(|i| {
+                if (start..start + 4).contains(&i) { [left, right] } else { [0.0, 0.0] }
+            }).collect();
+            let mut wav = Vec::new();
+            os_engine::wav::write_f32_stereo(&mut wav, 48000, &pcm).unwrap();
+            wav.extend(b"smpl");
+            wav.extend(60u32.to_le_bytes());
+            for field in [0, 0, 0, 69, 0, 0, 0, 1, 0, 0, 0, start, start + 3, 0, 0] {
+                wav.extend(field.to_le_bytes());
+            }
+            let size = (wav.len() - 8) as u32;
+            wav[4..8].copy_from_slice(&size.to_le_bytes());
+            wav
+        };
+        let before = make_wav(8, (0.25, -0.125));
+        let after = make_wav(12, (0.5, -0.25));
+        assert_eq!(before.len(), after.len());
+        std::fs::write(&source, &before).unwrap();
+        let stamp = std::fs::metadata(&source).unwrap().modified().unwrap();
+
+        let settings = SettingsStore::memory();
+        let mut model = crate::projects::test_project();
+        let channel = &mut model.channels[0];
+        channel.sample_path = Some(source.to_string_lossy().into_owned());
+        channel.misc.root = 69;
+        channel.misc.key_range = [69, 69];
+        channel.sound.start_offset_bits = 0.5f64.to_bits();
+        channel.sound.sampler_flags = Some(os_model::ChannelSound::USE_LOOP);
+        let open = |channel: &os_model::Channel| {
+            let mut plugins = Plugins::builtins();
+            plugins.set_rate(48000);
+            let index = plugins.index_of(LEMON_SAMPLER).unwrap();
+            let state = sampler_state(&settings, channel);
+            plugins.create_with(0, index, Some(&state)).unwrap();
+            plugins
+        };
+        let render = |plugins: &Plugins| {
+            let mut player = plugins.hosted[&0].plugin.lock().unwrap();
+            let (mut left, mut right) = ([0.0; 4096], [0.0; 4096]);
+            player.scheduled_note_start(0, 69, 100.0 / 128.0, 0.0, Default::default(), 1);
+            player.process(48000, &mut left, &mut right);
+            (left[4095], right[4095])
+        };
+        let existing = open(channel);
+        let original = render(&existing);
+        let editor = lemon_sampler::Shared::default();
+        let params = lemon_sampler::params::SamplerParams::default();
+        let path = source.to_str().unwrap();
+        editor.load(path, &params).unwrap();
+        std::fs::write(&source, &after).unwrap();
+        std::fs::File::options().write(true).open(&source).unwrap().set_modified(stamp).unwrap();
+        assert_eq!(std::fs::metadata(&source).unwrap().modified().unwrap(), stamp);
+        editor.reload(path, &params).unwrap();
+        let from_editor = editor.whole().unwrap();
+        let reloaded = (from_editor.left[12], from_editor.right[12]);
+
+        let mut saved = Session::new(model, crate::transport::Transport::new(None), SettingsStore::memory());
+        let project = dir.path().join("Externally edited.lemon");
+        let snapshot = saved.project.clone();
+        project_io::write_in(&mut saved, &project, snapshot, Vec::new(), project_io::WriteKind::Project, &mut |_| {}).0.unwrap();
+        let (_, reopened, _) = project_io::read(&project).unwrap();
+        let channel = &reopened.channels[0];
+        assert_eq!((channel.misc.root, channel.misc.key_range, channel.sound.loop_points), (69, [69, 69], None));
+        assert_eq!(channel.sound.start_offset(), 0.5);
+        let reopened = open(channel);
+        let hosted = render(&reopened);
+        drop(reopened);
+        drop(existing);
+        sweep_retired();
+        eprintln!("Sampler edited in place with unchanged file stamp, original/reload/reopen: {original:?}, {reloaded:?}, {hosted:?}");
+        assert_eq!([original, reloaded, hosted], [(0.25, -0.125), (0.5, -0.25), (0.5, -0.25)]);
+        assert_eq!(std::fs::read(source).unwrap(), after);
+    }
+
     /// An instance whose holds are short is taken at once, or skipped; those with long holds wait, all of them together
     /// no longer than the budget: a project with many instances keeps its frame rate during playback.
     #[test]

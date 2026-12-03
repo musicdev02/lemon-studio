@@ -365,6 +365,12 @@ impl Shared {
         Ok(())
     }
 
+    /// Reloads the waveform after an external edit, even if the file length and modification time did not change.
+    pub fn reload(&self, path: &str, params: &SamplerParams) -> Result<(), String> {
+        os_engine::sample::forget_shared(Path::new(path));
+        self.load(path, params)
+    }
+
     /// `load`, with the played sample built on a build thread while the host opens a project (`set_deferred_builds`).
     pub fn load_for_host(self: &Arc<Self>, path: &str, params: &Arc<SamplerParams>) -> Result<(), String> {
         if !DEFER_BUILDS.with(|d| d.get()) {
