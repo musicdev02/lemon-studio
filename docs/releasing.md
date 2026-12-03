@@ -146,6 +146,10 @@ that the packaged executables start, and the macOS job verifies the bundle signa
 Review all three artifacts before publishing the GitHub prerelease named `codex-dex-beta-<short SHA>`.
 Set the tag to the verified source commit. Beta packages are installed and updated manually.
 
+If the local network blocks Actions artifact downloads, create the draft prerelease first. Dispatch Release on
+`codex-dex` again with the same **Beta candidate** and the completed run ID in **Beta artifacts run**. The transfer
+job attaches the existing packages and their checksums to the draft for review.
+
 ## Making a tagged release
 
 1. Set `version` under `[workspace.package]` in `Cargo.toml`, e.g. `0.1.0`, run `cargo check` so that `Cargo.lock`

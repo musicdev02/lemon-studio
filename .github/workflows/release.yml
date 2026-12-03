@@ -40,6 +40,10 @@ on:
         description: Full SHA of the locally verified codex-dex beta candidate
         type: string
         default: ""
+      beta_artifacts_run:
+        description: Completed beta packaging run to transfer to its draft release
+        type: string
+        default: ""
       preview_source_run:
         description: "Use the source revision from this codex-dex preview run"
         type: string
@@ -69,7 +73,7 @@ jobs:
   plan:
     name: Plan
     # The schedule stays off until nightlies are turned on (docs/releasing.md), so merging this workflow publishes nothing.
-    if: github.event_name != 'schedule' || vars.NIGHTLIES == 'on'
+    if: inputs.beta_artifacts_run == '' && (github.event_name != 'schedule' || vars.NIGHTLIES == 'on')
     runs-on: ubuntu-latest
     outputs:
       channel: ${{ steps.plan.outputs.channel }}
@@ -324,6 +328,49 @@ jobs:
           test -s "$package"
           gh release upload "codex-dex-preview-${SOURCE_SHA:0:8}" \
             "$package" --repo "$GITHUB_REPOSITORY"
+
+  stage_beta:
+    name: Transfer verified beta packages
+    if: inputs.beta_artifacts_run != ''
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE_RUN: ${{ inputs.beta_artifacts_run }}
+      CANDIDATE: ${{ inputs.beta_candidate }}
+    steps:
+      - name: Attach the existing packages to the draft release
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/codex-dex
+          [[ "$SOURCE_RUN" =~ ^[0-9]+$ && "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]]
+          source="repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN"
+          gh api "$source" | jq -e --arg sha "$CANDIDATE" '
+            .head_branch == "codex-dex" and .event == "workflow_dispatch" and
+            .path == ".github/workflows/release.yml" and .head_sha == $sha and .conclusion == "success"
+          ' >/dev/null
+          gh api "$source/jobs" | jq -e '
+            [.jobs[] | select(.conclusion == "success" and
+              any(.steps[]; .name == "Verify the packaged beta executable" and .conclusion == "success")) | .name]
+            | sort == ["Linux", "Windows", "macOS"]
+          ' >/dev/null
+          tag="codex-dex-beta-${CANDIDATE:0:8}"
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,targetCommitish |
+            jq -e --arg sha "$CANDIDATE" '.isDraft and .isPrerelease and .targetCommitish == $sha' >/dev/null
+
+          dist=$(mktemp -d)
+          for platform in linux-x86_64 windows-x86_64 macos-aarch64; do
+            gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name "$platform" --dir "$dist"
+          done
+          cd "$dist"
+          mac=(LemonStudio-*-macos-aarch64.zip)
+          test "${#mac[@]}" -eq 1
+          packages=(LemonStudio.AppImage LemonStudio.exe "${mac[0]}")
+          for package in "${packages[@]}"; do test -s "$package"; done
+          sha256sum "${packages[@]}" > SHA256SUMS
+          gh release upload "$tag" "${packages[@]}" SHA256SUMS --repo "$GITHUB_REPOSITORY"
 
   publish:
     name: Publish
