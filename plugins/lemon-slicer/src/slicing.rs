@@ -89,15 +89,15 @@ pub fn wav_info(b: &[u8]) -> WavInfo {
     info
 }
 
-/// The file's own slices: its cue points in order, named from their labels; the first starts at 0. Empty when the
-/// file has none.
+/// The file's own slices in order, named from their cue labels. If the first cue comes later, a separate unnamed
+/// slice covers the intro. Empty when the file has no usable cues.
 pub fn builtin(info: &WavInfo, frames: usize) -> Vec<Slice> {
     let mut cues: Vec<(u32, String)> = info.cues.iter().filter(|(f, _)| (*f as usize) < frames.max(1)).cloned().collect();
     cues.sort_by_key(|(f, _)| *f);
     cues.dedup_by_key(|(f, _)| *f);
     let mut out: Vec<Slice> = cues.into_iter().map(|(f, name)| Slice { name: name.into_bytes(), ..Slice::at(f) }).collect();
-    if let Some(first) = out.first_mut() {
-        first.start = 0;
+    if out.first().is_some_and(|first| first.start > 0) {
+        out.insert(0, Slice::at(0));
     }
     out
 }
@@ -237,7 +237,7 @@ pub(crate) mod tests_support {
         assert_eq!(info.cues.len(), 3);
         let s = builtin(&info, 352_800);
         let got: Vec<(u32, String)> = s.iter().map(|s| (s.start, s.name())).collect();
-        assert_eq!(got, vec![(0, "Kick".into()), (22050, "Snare".into()), (44100, "HiHat".into())]);
+        assert_eq!(got, vec![(0, "".into()), (5, "Kick".into()), (22050, "Snare".into()), (44100, "HiHat".into())]);
         assert!(builtin(&wav_info(&wav(10, &[])), 10).is_empty());
         assert_eq!(wav_info(b"not a wav"), WavInfo::default());
     }

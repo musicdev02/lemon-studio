@@ -509,6 +509,84 @@ mod tests {
         assert_eq!(std::fs::read(wave).unwrap(), wav);
     }
 
+    #[test]
+    fn reopened_slicer_keeps_the_intro_and_first_nonzero_cue() {
+        use crate::{project_io, session::Session, settings_file::SettingsStore};
+        use lemon_slicer::state::{H_DECAY, T_AUTO_FIT, T_DECLICK};
+
+        let dir = tempfile::tempdir().unwrap();
+        let wave = dir.path().join("Intro before the first cue.wav");
+        let stereo = |frame: usize| ((frame + 1) as f32 / 64.0, -((frame + 1) as f32) / 128.0);
+        let pcm: Vec<_> = (0..16).flat_map(|frame| {
+            let (left, right) = stereo(frame);
+            [left, right]
+        }).collect();
+        let mut wav = Vec::new();
+        os_engine::wav::write_f32_stereo(&mut wav, 48000, &pcm).unwrap();
+        wav.extend(b"cue ");
+        wav.extend(52u32.to_le_bytes());
+        wav.extend(2u32.to_le_bytes());
+        for (id, frame) in [(1u32, 4u32), (2, 10)] {
+            wav.extend(id.to_le_bytes());
+            wav.extend(frame.to_le_bytes());
+            wav.extend(b"data");
+            wav.extend([0; 8]);
+            wav.extend(frame.to_le_bytes());
+        }
+        let riff_size = (wav.len() - 8) as u32;
+        wav[4..8].copy_from_slice(&riff_size.to_le_bytes());
+        std::fs::write(&wave, &wav).unwrap();
+
+        let session = |project| {
+            let mut s = Session::new(project, crate::transport::Transport::new(None), SettingsStore::memory());
+            s.plugins = Plugins::builtins();
+            s.plugins.set_rate(48000);
+            s
+        };
+        let mut original = session(crate::projects::test_project());
+        let mut initial = State::default();
+        initial.set_switch(T_AUTO_FIT, false);
+        initial.set_switch(T_DECLICK, false);
+        initial.set_i32(H_DECAY, 0);
+        let row = crate::projects::add_plugin_channel_in(&mut original, FILE_NAME, "Intro and cues".into(), initial.to_bytes());
+        sync_slicer(&mut original);
+        let loaded = original.plugins.slicer_loop_state(row, wave.to_str().unwrap()).unwrap().unwrap();
+        assert!(original.plugins.set_state(row, &loaded.state));
+        let stored = original.plugins.slicer_file_state(row).unwrap();
+        let native = dir.path().join("Intro and cues.lemon");
+        let snapshot = original.project.clone();
+        project_io::write_in(&mut original, &native, snapshot, Vec::new(), project_io::WriteKind::Project, &mut |_| {}).0.unwrap();
+        let (_, model, _) = project_io::read(&native).unwrap();
+        let mut reopened = session(model);
+        sync_slicer(&mut reopened);
+        assert_eq!(reopened.plugins.slicer_file_state(row).unwrap(), stored);
+        let state = State::parse(&stored).unwrap();
+        let starts: Vec<_> = state.slices.iter().map(|s| s.start).collect();
+
+        let audio = {
+            let mut player = reopened.plugins.hosted[&row].plugin.lock().unwrap();
+            [60, 61, 62].map(|key| {
+                let (mut left, mut right) = ([0.0; 20], [0.0; 20]);
+                player.scheduled_note_start(0, key, 1.0, 0.0, Default::default(), u32::from(key));
+                player.process(48000, &mut left, &mut right);
+                left.into_iter().zip(right).take_while(|&(left, _)| left != 0.0).collect::<Vec<_>>()
+            })
+        };
+        let source = os_engine::sample::load_shared(&wave).unwrap();
+        let exported = dir.path().join("First cue range.wav");
+        lemon_slicer::dsp::write_slice_wav(&mut std::fs::File::create(&exported).unwrap(), &source, &state, 1).unwrap();
+        let exported = os_engine::sample::load_shared(&exported).unwrap();
+        let exported_audio: Vec<_> = exported.left.iter().copied().zip(exported.right.iter().copied()).collect();
+        drop(reopened);
+        drop(original);
+        crate::plugins::sweep_retired();
+        eprintln!("Reopened Slicer cue starts {starts:?}, hosted stereo {audio:?}, export {exported_audio:?}");
+        assert_eq!(starts, [0, 4, 10]);
+        assert_eq!(audio, [0..4, 4..10, 10..16].map(|frames| frames.map(stereo).collect::<Vec<_>>()));
+        assert_eq!(exported_audio, audio[1]);
+        assert_eq!(std::fs::read(wave).unwrap(), wav);
+    }
+
     /// `OS_SLICER_FLP=<a.flp>;<b.flp> cargo test -p os-session corpus_slicer -- --ignored`: every Fruity Slicer channel of
     /// the projects comes back byte for byte through Lemon Slicer, and its loop is found.
     #[test]
