@@ -16,6 +16,8 @@ mod client;
 mod media;
 mod oauth;
 
+use media::ProviderTool;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Field {
     Url,
@@ -33,6 +35,9 @@ pub enum Act {
     Tool(usize),
     ToolsPage(i8),
     Call,
+    ConfirmExport,
+    CancelExport,
+    Clip(i8),
     Audio(i8),
     Download,
     Preview,
@@ -61,6 +66,9 @@ pub(crate) struct Panel {
     challenge: Option<oauth::Challenge>,
     browser: Option<String>,
     job_id: Option<Value>,
+    pub clips: Vec<media::Clip>,
+    pub selected_clip: usize,
+    export: Option<Map<String, Value>>,
 }
 
 impl Default for Panel {
@@ -83,6 +91,9 @@ impl Default for Panel {
             challenge: None,
             browser: None,
             job_id: None,
+            clips: Vec::new(),
+            selected_clip: 0,
+            export: None,
         }
     }
 }
@@ -98,8 +109,25 @@ impl Panel {
         self.challenge.is_some()
     }
 
+    pub fn call_label(&self) -> &str {
+        match self.selected.and_then(|i| self.tools.get(i)).map(|tool| ProviderTool::of(&tool.name)) {
+            Some(ProviderTool::Create) => "Generate",
+            Some(ProviderTool::Wait) => "Check status",
+            Some(ProviderTool::Export) => "Review export",
+            _ => "Run tool",
+        }
+    }
+
+    pub fn export_id(&self) -> Option<&str> {
+        self.export.as_ref()?.get("id").and_then(media::clip_id)
+    }
+
     fn select_tool(&mut self, index: usize) {
-        let Some(tool) = self.tools.get(index) else { return };
+        if self.busy || index >= self.tools.len() {
+            return;
+        }
+        self.cancel_export();
+        let tool = &self.tools[index];
         self.selected = Some(index);
         self.page = index / TOOLS_PER_PAGE;
         let mut args = Map::new();
@@ -128,7 +156,51 @@ impl Panel {
                 }
             }
         }
+        match ProviderTool::of(&tool.name) {
+            ProviderTool::Wait if !self.clips.is_empty() && accepts(tool, "ids", "array") => {
+                args.insert("ids".into(), self.clips.iter().map(|clip| Value::from(clip.id.as_str())).collect::<Vec<_>>().into());
+            }
+            ProviderTool::Export => {
+                if accepts(tool, "id", "string") {
+                    if let Some(clip) = self.clips.get(self.selected_clip) {
+                        args.insert("id".into(), Value::from(clip.id.as_str()));
+                    }
+                }
+                if accepts(tool, "confirm", "boolean") {
+                    args.insert("confirm".into(), Value::Bool(false));
+                }
+            }
+            _ => {}
+        }
         self.arguments = Value::Object(args).to_string();
+    }
+
+    fn select_clip(&mut self, shift: i8) {
+        if self.busy || self.clips.is_empty() {
+            return;
+        }
+        let index = self.selected_clip.saturating_add_signed(isize::from(shift)).min(self.clips.len() - 1);
+        if index == self.selected_clip {
+            return;
+        }
+        self.selected_clip = index;
+        self.cancel_export();
+        let Some(tool) = self.selected.and_then(|i| self.tools.get(i)) else { return };
+        if ProviderTool::of(&tool.name) == ProviderTool::Export && accepts(tool, "id", "string") {
+            if let Ok(mut args) = serde_json::from_str::<Map<String, Value>>(&self.arguments) {
+                args.insert("id".into(), self.clips[index].id.as_str().into());
+                if accepts(tool, "confirm", "boolean") {
+                    args.insert("confirm".into(), Value::Bool(false));
+                }
+                self.arguments = Value::Object(args).to_string();
+            }
+        }
+    }
+
+    fn cancel_export(&mut self) {
+        if self.export.take().is_some() {
+            self.status = "Review the selected clip to request an export.".into();
+        }
     }
 
     pub fn prompt_field(&self) -> Option<&str> {
@@ -161,6 +233,9 @@ impl Panel {
         self.selected = None;
         self.result = None;
         self.job_id = None;
+        self.clips.clear();
+        self.selected_clip = 0;
+        self.export = None;
         self.downloaded.clear();
     }
 
@@ -194,16 +269,50 @@ impl Panel {
             return;
         }
         let Some(tool) = self.selected.and_then(|i| self.tools.get(i)) else { return };
-        match serde_json::from_str::<Map<String, Value>>(&self.arguments) {
-            Ok(arguments) => {
-                let request = Request::Call(tool.name.clone(), arguments.into());
-                self.result = None;
-                self.downloaded.clear();
-                self.selected_audio = 0;
-                self.action(request, "Waiting for the tool…");
+        let args = match serde_json::from_str::<Map<String, Value>>(&self.arguments) {
+            Ok(args) => args,
+            Err(error) => {
+                self.status = format!("Arguments must be a JSON object. {error}");
+                return;
             }
-            Err(error) => self.status = format!("Arguments must be a JSON object. {error}"),
+        };
+        if ProviderTool::of(&tool.name) == ProviderTool::Export {
+            if args.get("id").and_then(media::clip_id).is_none() {
+                self.status = "Choose a clip or enter its ID before requesting an export.".into();
+                return;
+            }
+            if !accepts(tool, "id", "string") || !accepts(tool, "confirm", "boolean") {
+                self.status = "This export tool does not accept a clip ID and confirmation.".into();
+                return;
+            }
+            self.export = Some(args);
+            self.status = "Review the clip, then confirm the provider export.".into();
+            return;
         }
+        self.run(tool.name.clone(), args, None);
+    }
+
+    fn confirm_export(&mut self) {
+        if self.busy || !self.connected {
+            return;
+        }
+        let Some(tool) = self.selected.and_then(|i| self.tools.get(i)) else { return };
+        if ProviderTool::of(&tool.name) != ProviderTool::Export {
+            return;
+        }
+        let Some(mut args) = self.export.take() else { return };
+        let title = args.get("id").and_then(media::clip_id).and_then(|id| {
+            self.clips.iter().find(|clip| clip.id == id).and_then(|clip| clip.title.clone())
+        });
+        args.insert("confirm".into(), Value::Bool(true));
+        self.run(tool.name.clone(), args, title);
+    }
+
+    fn run(&mut self, name: String, args: Map<String, Value>, title: Option<String>) {
+        self.result = None;
+        self.downloaded.clear();
+        self.selected_audio = 0;
+        self.action(Request::Call(name, args.into(), title), "Waiting for the tool…");
     }
 
     fn poll(&mut self) -> bool {
@@ -242,12 +351,26 @@ impl Panel {
                 self.status = "Finish signing in in your browser…".into();
                 self.busy = true;
             }
-            Event::Result(Ok(result)) => {
+            Event::Result(tool, Ok(result)) => {
+                if !result.error {
+                    if tool == ProviderTool::Create {
+                        self.clips.clear();
+                        self.selected_clip = 0;
+                    }
+                    for clip in &result.clips {
+                        media::merge_clip(&mut self.clips, clip.clone());
+                    }
+                }
                 if !result.error && result.job_id.is_some() {
                     self.job_id = result.job_id.clone();
                 }
                 self.status = if result.error {
                     "The server reported a tool error".into()
+                } else if !result.clips.is_empty() {
+                    match tool {
+                        ProviderTool::Create => format!("{} clips returned. Check their status.", self.clips.len()),
+                        _ => "Clip status updated.".into(),
+                    }
                 } else {
                     match result.audio.len() {
                         1 => "Tool finished with one audio result.".into(),
@@ -263,9 +386,21 @@ impl Panel {
                 }
                 self.status = "Audio ready to preview or add at the playhead".into();
             }
-            Event::Result(Err(error)) | Event::Downloaded(_, Err(error)) => self.status = error,
+            Event::Result(_, Err(error)) | Event::Downloaded(_, Err(error)) => self.status = error,
         }
         true
+    }
+}
+
+fn accepts(tool: &client::Tool, key: &str, kind: &str) -> bool {
+    if let Some(field) = tool.schema["properties"].get(key) {
+        match &field["type"] {
+            Value::String(value) => value == kind,
+            Value::Array(types) => types.iter().any(|value| value == kind),
+            _ => true,
+        }
+    } else {
+        tool.schema["additionalProperties"] != false
     }
 }
 
@@ -306,11 +441,15 @@ pub(crate) fn set_text(panel: &mut Panel, field: Field, text: String) {
             panel.challenge = None;
         }
         Field::Token => panel.token = text,
-        Field::Arguments => panel.arguments = text,
+        Field::Arguments => {
+            panel.cancel_export();
+            panel.arguments = text;
+        }
         Field::Prompt => {
             if let Some(key) = panel.prompt_field().map(str::to_owned) {
                 match serde_json::from_str::<Map<String, Value>>(&panel.arguments) {
                     Ok(mut args) => {
+                        panel.cancel_export();
                         args.insert(key, text.into());
                         panel.arguments = Value::Object(args).to_string();
                     }
@@ -327,7 +466,7 @@ struct Worker {
 }
 
 enum Request {
-    Call(String, Value),
+    Call(String, Value, Option<String>),
     Download(usize, media::Audio, PathBuf),
 }
 
@@ -335,7 +474,7 @@ enum Event {
     Connected(Result<Vec<client::Tool>, String>),
     NeedsSignIn(oauth::Challenge),
     Browser(String),
-    Result(Result<media::ResultInfo, String>),
+    Result(ProviderTool, Result<media::ResultInfo, String>),
     Downloaded(usize, Result<media::Download, String>),
 }
 
@@ -382,8 +521,11 @@ impl Worker {
                 };
                 for command in commands {
                     let event = match command {
-                        Request::Call(name, args) => {
-                            Event::Result(client.call(&name, args).map(media::ResultInfo::new))
+                        Request::Call(name, args, title) => {
+                            let tool = ProviderTool::of(&name);
+                            Event::Result(tool, client.call(&name, args).map(|value| {
+                                media::ResultInfo::for_tool(tool, value, title.as_deref())
+                            }))
                         }
                         Request::Download(index, audio, folder) => Event::Downloaded(
                             index,
@@ -440,6 +582,9 @@ impl App {
                 panel.page = panel.page.saturating_add_signed(isize::from(shift)).min(last);
             }
             Act::Call => panel.call(),
+            Act::ConfirmExport => panel.confirm_export(),
+            Act::CancelExport => panel.cancel_export(),
+            Act::Clip(shift) => panel.select_clip(shift),
             Act::Audio(shift) => {
                 if let Some(result) = &panel.result {
                     panel.selected_audio = panel

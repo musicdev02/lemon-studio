@@ -29,11 +29,45 @@ pub(crate) struct Audio {
     source: Source,
 }
 
+/// Provider-specific shapes apply only to these names. Other servers keep generic MCP result handling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ProviderTool {
+    Create,
+    Wait,
+    Export,
+    Generic,
+}
+
+impl ProviderTool {
+    pub fn of(name: &str) -> Self {
+        match name {
+            "audio-create" => Self::Create,
+            "audio-wait" => Self::Wait,
+            "audio-download" => Self::Export,
+            _ => Self::Generic,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Clip {
+    pub id: String,
+    pub title: Option<String>,
+    pub status: Option<String>,
+}
+
+pub(super) fn clip_id(value: &Value) -> Option<&str> {
+    value.as_str().filter(|id| {
+        !id.is_empty() && id.len() <= 512 && id.trim() == *id && !id.chars().any(char::is_control)
+    })
+}
+
 pub(crate) struct ResultInfo {
     pub error: bool,
     pub text: String,
     pub audio: Vec<Audio>,
     pub job_id: Option<Value>,
+    pub clips: Vec<Clip>,
 }
 
 pub(crate) struct Download {
@@ -42,8 +76,19 @@ pub(crate) struct Download {
 }
 
 impl ResultInfo {
+    #[cfg(test)]
     pub fn new(value: Value) -> Self {
-        let mut result = Self { error: value["isError"] == true, text: String::new(), audio: Vec::new(), job_id: None };
+        Self::for_tool(ProviderTool::Generic, value, None)
+    }
+
+    pub(super) fn for_tool(tool: ProviderTool, value: Value, title: Option<&str>) -> Self {
+        let mut result = Self {
+            error: value["isError"] == true, text: String::new(), audio: Vec::new(), job_id: None, clips: Vec::new(),
+        };
+        result.collect_provider(tool, &value, title);
+        if let Some(structured) = value.get("structuredContent") {
+            result.collect_provider(tool, structured, title);
+        }
         if let Some(content) = value["content"].as_array() {
             for item in content {
                 if let Some(text) = item["text"].as_str() {
@@ -54,10 +99,11 @@ impl ResultInfo {
                         result.text.extend(text.chars().take(4_096));
                     }
                     if let Ok(inner) = serde_json::from_str::<Value>(text) {
-                        result.collect(&inner, None, 0);
+                        result.collect_provider(tool, &inner, title);
+                        result.collect(&inner, title, 0);
                     } else {
                         for url in text.split_whitespace().filter_map(audio_link) {
-                            result.add(None, Source::Remote(Arc::from(url)));
+                            result.add(title, Source::Remote(Arc::from(url)));
                         }
                     }
                 }
@@ -71,13 +117,49 @@ impl ResultInfo {
                 .collect();
             result.text = ids.join("\n");
         }
-        result.collect(&value, None, 0);
+        result.collect(&value, title, 0);
         if result.text.is_empty() {
             if let Some(id) = &result.job_id {
                 result.text = format!("Task ID {id}");
             }
         }
+        if result.text.is_empty() && !result.clips.is_empty() {
+            result.text = result.clips.iter().map(|clip| {
+                format!("{}  {}  {}", clip.id, clip.title.as_deref().unwrap_or(""), clip.status.as_deref().unwrap_or(""))
+            }).collect::<Vec<_>>().join("\n");
+        }
         result
+    }
+
+    fn collect_provider(&mut self, tool: ProviderTool, value: &Value, title: Option<&str>) {
+        if self.error || tool == ProviderTool::Generic {
+            return;
+        }
+        for data in std::iter::once(value).chain(value.get("data").filter(|value| value.is_object())) {
+            match tool {
+                ProviderTool::Create => {
+                    for id in data["clip_ids"].as_array().into_iter().flatten().take(MAX_AUDIO_ITEMS).filter_map(clip_id) {
+                        merge_clip(&mut self.clips, Clip { id: id.into(), title: None, status: None });
+                    }
+                }
+                ProviderTool::Wait => {
+                    for item in data["clips"].as_array().into_iter().flatten().take(MAX_AUDIO_ITEMS) {
+                        let Some(id) = clip_id(&item["id"]) else { continue };
+                        let label = |name: &str| item[name].as_str().map(short).filter(|s| !s.trim().is_empty());
+                        merge_clip(&mut self.clips, Clip { id: id.into(), title: label("title"), status: label("status") });
+                    }
+                }
+                ProviderTool::Export => {
+                    if let Some(url) = data["url"].as_str().filter(|url| client::uri(url).is_ok()) {
+                        // An explicitly requested export may return a signed URL without a filename.
+                        // The download worker still validates the audio header and decodes the body.
+                        let title = data["title"].as_str().or(title);
+                        self.add(title, Source::Remote(Arc::from(url)));
+                    }
+                }
+                ProviderTool::Generic => {}
+            }
+        }
     }
 
     fn add(&mut self, title: Option<&str>, source: Source) {
@@ -141,6 +223,19 @@ impl ResultInfo {
             }
             _ => {}
         }
+    }
+}
+
+pub(super) fn merge_clip(clips: &mut Vec<Clip>, update: Clip) {
+    if let Some(current) = clips.iter_mut().find(|clip| clip.id == update.id) {
+        if update.title.is_some() {
+            current.title = update.title;
+        }
+        if update.status.is_some() {
+            current.status = update.status;
+        }
+    } else if clips.len() < MAX_AUDIO_ITEMS {
+        clips.push(update);
     }
 }
 

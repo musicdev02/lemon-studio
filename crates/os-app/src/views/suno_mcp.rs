@@ -9,7 +9,7 @@ use crate::suno_mcp::{Act, Field, TOOLS_PER_PAGE};
 
 pub fn rect(s: &State) -> Rect {
     let (x, y) = s.suno.pos;
-    Rect::new(x, y, s.work_rect().w.clamp(340.0, 660.0), 466.0)
+    Rect::new(x, y, s.work_rect().w.clamp(340.0, 660.0), 488.0)
 }
 
 pub fn bounds(s: &State) -> Rect {
@@ -113,17 +113,48 @@ pub fn paint(ui: &mut Ui, s: &State) {
         }
         text(ui, row.x + 6.0, row.y + 2.0, row.w - 12.0, tool.title.as_deref().unwrap_or(&tool.name), false);
     }
-    button(ui, Rect::new(left, win.y + 342.0, 93.0, 23.0), "Run tool", Act::Call, active && p.selected.is_some());
+    let call_y = win.y + 342.0;
+    let review = p.export_id();
+    let response_x = if review.is_some() {
+        button(ui, Rect::new(left, call_y, 124.0, 23.0), "Confirm export", Act::ConfirmExport, active);
+        button(ui, Rect::new(left + 131.0, call_y, 62.0, 23.0), "Cancel", Act::CancelExport, active);
+        left + 201.0
+    } else {
+        button(ui, Rect::new(left, call_y, 116.0, 23.0), p.call_label(), Act::Call, active && p.selected.is_some());
+        left + 123.0
+    };
     button(
         ui,
-        Rect::new(left + 100.0, win.y + 342.0, 102.0, 23.0),
+        Rect::new(response_x, call_y, 102.0, 23.0),
         "View response",
         Act::ShowResult,
         p.result.as_ref().is_some_and(|response| !response.text.is_empty()),
     );
+    let mut media_y = win.y + 375.0;
+    if let Some(id) = review {
+        text(ui, left, media_y, usable, &format!("Export clip {id}"), false);
+        text(ui, left, media_y + 21.0, usable, "The provider may charge a download credit.", false);
+        media_y += 48.0;
+    } else if let Some(clip) = p.clips.get(p.selected_clip) {
+        let title = clip.title.as_deref().unwrap_or(&clip.id);
+        let caption = match &clip.status {
+            Some(status) => format!("Clip {} of {}  ·  {title}  ·  {status}", p.selected_clip + 1, p.clips.len()),
+            None => format!("Clip {} of {}  ·  {title}", p.selected_clip + 1, p.clips.len()),
+        };
+        text(ui, left, media_y, usable - 54.0, &caption, false);
+        button(ui, Rect::new(right - 50.0, media_y - 2.0, 22.0, 20.0), "‹", Act::Clip(-1), active && p.selected_clip > 0);
+        button(
+            ui,
+            Rect::new(right - 23.0, media_y - 2.0, 22.0, 20.0),
+            "›",
+            Act::Clip(1),
+            active && p.selected_clip + 1 < p.clips.len(),
+        );
+        media_y += 25.0;
+    }
     if let Some(result) = &p.result {
         if let Some(audio) = result.audio.get(p.selected_audio) {
-            let y = win.y + 375.0;
+            let y = media_y;
             text(
                 ui,
                 left,

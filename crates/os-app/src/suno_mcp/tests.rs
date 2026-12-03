@@ -14,6 +14,8 @@ use super::*;
 use crate::app::Action;
 use crate::keys::{Key, NamedKey};
 
+#[path = "tests/provider.rs"]
+mod provider;
 #[path = "tests/auth.rs"]
 mod auth;
 #[path = "tests/legacy.rs"]
