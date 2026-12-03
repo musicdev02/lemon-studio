@@ -17,11 +17,11 @@ use os_ui::kit::{inst, State as Kst};
 use os_ui::{Canvas, Color, Font, Rect};
 
 use crate::params::{ATTACK_ID, DECAY_ID, DECLICK_ID, PITCH_ID, TO_END_ID, STRETCH_ID, AUTO_FIT_ID};
-use crate::state::State;
+use crate::{state::State, Source};
 
 /// Editor size in logical pixels.
 pub const W: u32 = 640;
-pub const H: u32 = 300;
+pub const H: u32 = 324;
 
 /// Every card 6 px from the editor's edges and from its neighbours.
 const GAP: f32 = 6.0;
@@ -44,19 +44,21 @@ pub const METHOD: Rect = edges(366.0, 432.0, HEAD_Y - 11.0, HEAD_Y + 11.0);
 pub const LOAD: Rect = edges(438.0, 492.0, HEAD_Y - 11.0, HEAD_Y + 11.0);
 pub const SLICE: Rect = edges(498.0, 564.0, HEAD_Y - 11.0, HEAD_Y + 11.0);
 pub const DUMP: Rect = edges(570.0, RIGHT, HEAD_Y - 11.0, HEAD_Y + 11.0);
-/// The slice well and the picture inside it.
-pub const WELL: Rect = edges(GAP, RIGHT, HEAD.1 + GAP, 186.0);
-pub const WAVE: Rect = edges(GAP + 6.0, RIGHT - 6.0, HEAD.1 + GAP + 6.0, 180.0);
+/// Source tabs and the slice well.
+pub const SOURCE_A: Rect = edges(GAP, 106.0, 42.0, 62.0);
+pub const SOURCE_B: Rect = edges(112.0, 212.0, 42.0, 62.0);
+pub const WELL: Rect = edges(GAP, RIGHT, 66.0, 210.0);
+pub const WAVE: Rect = edges(GAP + 6.0, RIGHT - 6.0, 72.0, 204.0);
 /// The cards under the well.
-const ROW: (f32, f32) = (192.0, BOTTOM);
+const ROW: (f32, f32) = (216.0, BOTTOM);
 pub const SLICE_CARD: Rect = edges(GAP, 216.0, ROW.0, ROW.1);
 pub const PLAY_CARD: Rect = edges(222.0, 432.0, ROW.0, ROW.1);
 pub const SWITCH_CARD: Rect = edges(438.0, RIGHT, ROW.0, ROW.1);
 /// A card's title band.
 const BAND: f32 = 18.0;
 /// The cards' control line and the captions' top (one line for every card).
-const CTRL_Y: f32 = 244.0;
-const CAPTION_Y: f32 = 270.0;
+const CTRL_Y: f32 = 268.0;
+const CAPTION_Y: f32 = 294.0;
 /// The slice's name field.
 pub const NAME: Rect = edges(GAP + 8.0, 216.0 - 8.0, ROW.0 + BAND + 6.0, ROW.0 + BAND + 24.0);
 pub const KEY_BOX: Rect = edges(48.0, 108.0, CTRL_Y - 10.0, CTRL_Y + 10.0);
@@ -91,6 +93,7 @@ pub enum Target {
     Knob(String),
     /// A switch parameter (click toggles; menu on right click).
     Switch(String),
+    Source(Source),
     Bpm,
     Beats,
     Load,
@@ -116,6 +119,7 @@ pub struct Hit {
 /// The pointer, the pressed control and the chosen slice.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ViewState {
+    pub source: Source,
     pub mouse: Option<(f32, f32)>,
     pub pressed: Option<Target>,
     pub chosen: usize,
@@ -130,6 +134,7 @@ pub struct Look<'a> {
     pub peaks: &'a [(f32, f32)],
     /// The dump menu is offered by Lemon Studio, including Auto dump before a loop is loaded.
     pub can_dump: bool,
+    pub has_second: bool,
 }
 
 struct Ui<'a> {
@@ -232,6 +237,7 @@ pub fn paint(c: &mut Canvas, t: &Palette, m: &dyn Model, st: &ViewState, look: &
     ui.c.begin_frame(None);
     ui.c.clear(plug::BG);
     header(&mut ui, look);
+    sources(&mut ui, look.has_second);
     well(&mut ui, look, hint);
     slice_card(&mut ui, look);
     titled(&mut ui, PLAY_CARD, "PLAY");
@@ -272,6 +278,23 @@ fn header(ui: &mut Ui, look: &Look) {
     button(ui, LOAD, Target::Load, "LOAD", false);
     button(ui, SLICE, Target::Slicing, "SLICING", !has);
     button(ui, DUMP, Target::Dump, "DUMP", !look.can_dump);
+}
+
+fn sources(ui: &mut Ui, has_second: bool) {
+    for (source, rect, label) in [(Source::A, SOURCE_A, "Source A"), (Source::B, SOURCE_B, "Source B")] {
+        let target = Target::Source(source);
+        let mut state = ui.state(rect, &target);
+        state.on = source == ui.st.source;
+        let ink = lemon::plug_button(ui.c, rect, 6.0, state);
+        ui.c.text_center(PILL, rect, ink, label);
+        ui.hit(rect, target);
+    }
+    let text = match ui.st.source {
+        Source::A if has_second => "MIDI keys 60–127",
+        Source::B => "MIDI keys 0–59",
+        Source::A => "",
+    };
+    ui.c.text_center(SMALL, edges(220.0, 383.0, 42.0, 62.0), plug::DIM, text);
 }
 
 /// A value box with its caption to its left.
@@ -427,7 +450,8 @@ mod tests {
             assert_eq!(b.x - a.right(), GAP, "{a:?} {b:?}");
         }
         assert_eq!(SLICE_CARD.y - WELL.bottom(), GAP);
-        assert_eq!(WELL.y - HEAD.1, GAP);
+        assert_eq!(SOURCE_A.y - HEAD.1, GAP);
+        assert_eq!(WELL.y - SOURCE_A.bottom(), 4.0);
         assert_eq!((key_name(60), key_name(36), key_name(61)), ("C5".into(), "C3".into(), "C#5".into()));
     }
 
@@ -445,7 +469,7 @@ mod tests {
     fn pixels(st: &State, frames: usize, peaks: &[(f32, f32)], scale: f32) -> (usize, Vec<u32>) {
         let (w, h) = ((W as f32 * scale).round() as u32, (H as f32 * scale).round() as u32);
         let mut c = Canvas::new(w, h, scale).unwrap();
-        let look = Look { state: st, frames, peaks, can_dump: false };
+        let look = Look { state: st, frames, peaks, can_dump: false, has_second: false };
         paint(&mut c, &os_plugkit::palette(), &Flat, &ViewState::default(), &look, "");
         let mut px = vec![0; (w * h) as usize];
         c.copy_to_xrgb(&mut px);

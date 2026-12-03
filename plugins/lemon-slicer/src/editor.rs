@@ -27,7 +27,7 @@ use os_ui::kit::menu::{Mark, MenuItem, MenuStyle};
 use crate::params::{self, SlicerParams, NAMES};
 use crate::state::{Slice, State, H_BEATS, H_BPM, H_METHOD, STRETCH_METHODS, T_AUTO_DUMP};
 use crate::view::{self, Target, ViewState};
-use crate::{dump, slicing, Shared};
+use crate::{dump, slicing, Deck, Shared, Source, SECOND_KEYS};
 
 pub struct SlicerEditor {
     pub params: Arc<SlicerParams>,
@@ -145,6 +145,7 @@ pub enum Cmd {
     JoinPrevious(usize),
     SaveSlice,
     SaveLoop,
+    ClearSecond,
     SendSlice,
     /// The chosen slice's root key (−1 = its own).
     Root(i32),
@@ -158,6 +159,7 @@ pub enum MenuReq {
     Dump,
     Key,
     SliceAudio(usize),
+    SecondSource,
     About,
 }
 
@@ -221,7 +223,8 @@ pub struct Logic {
     made: std::cell::Cell<u64>,
     told: u64,
     /// The key a click on the well is playing.
-    playing: Option<u8>,
+    playing: Option<(Source, u8)>,
+    chosen: [usize; 2],
     /// The waveform's columns and the kit version they were made for.
     peaks: (u64, Vec<(f32, f32)>),
 }
@@ -245,7 +248,7 @@ impl Logic {
 
     pub fn new(params: Arc<SlicerParams>, shared: Arc<Shared>, ctx: Option<Arc<dyn GuiContext>>) -> Self {
         let vals = Vals::new(&*params, params.live.clone(), ctx);
-        Logic { vals, params, shared, view: ViewState::default(), hits: Vec::new(), drag: None, hint: String::new(), copied: None, hosted: false, made: std::cell::Cell::new(0), told: 0, playing: None, peaks: (u64::MAX, Vec::new()) }
+        Logic { vals, params, shared, view: ViewState::default(), hits: Vec::new(), drag: None, hint: String::new(), copied: None, hosted: false, made: std::cell::Cell::new(0), told: 0, playing: None, chosen: [0; 2], peaks: (u64::MAX, Vec::new()) }
     }
 
     pub fn dragging(&self) -> bool {
@@ -261,11 +264,39 @@ impl Logic {
     }
 
     fn state(&self) -> State {
-        self.params.state()
+        match self.view.source {
+            Source::A => self.params.state(),
+            Source::B => self.params.second_state().unwrap_or_default(),
+        }
+    }
+
+    fn deck(&self) -> &Deck {
+        self.shared.deck(self.view.source)
+    }
+
+    fn has_second(&self) -> bool {
+        self.params.has_second()
     }
 
     fn frames(&self) -> usize {
-        self.shared.sample().map_or(0, |s| s.frames())
+        self.deck().sample().map_or(0, |s| s.frames())
+    }
+
+    fn slice_limit(&self) -> usize {
+        match self.view.source {
+            Source::A => 128 - SECOND_KEYS,
+            Source::B => SECOND_KEYS,
+        }
+    }
+
+    fn choose_source(&mut self, source: Source) {
+        if source != self.view.source && !self.dragging() {
+            self.play(None);
+            self.chosen[self.view.source.index()] = self.view.chosen;
+            self.view.source = source;
+            self.view.chosen = self.chosen[source.index()].min(self.state().slices.len().saturating_sub(1));
+            self.peaks.0 = u64::MAX;
+        }
     }
 
     fn chosen(&self, st: &State) -> usize {
@@ -274,7 +305,18 @@ impl Logic {
 
     /// The loop changed: store it and play it.
     fn commit(&mut self, st: &State) {
-        self.shared.set_state(self.raw(), st);
+        match self.view.source {
+            Source::A => self.shared.set_state(self.raw(), st),
+            Source::B => self.shared.set_second_state(self.raw(), st, true),
+        }
+    }
+
+    fn can_assign(&self, st: &State, key: i32) -> bool {
+        match self.view.source {
+            Source::A => key == -1 || (0..128).contains(&key) && (!self.has_second() || key >= SECOND_KEYS as i32),
+            Source::B => (0..SECOND_KEYS as i32).contains(&key)
+                && st.slices.iter().enumerate().all(|(index, slice)| index == self.chosen(st) || slice.root != key),
+        }
     }
 
     fn hint_for(&self, t: Option<&Target>) -> String {
@@ -282,6 +324,8 @@ impl Logic {
         match t {
             Some(Target::Knob(id)) => format!("{}: {}", Self::name(id), self.vals.text(id)),
             Some(Target::Switch(id)) => format!("{}\t{}", Self::name(id), if self.vals.norm(id) > 0.5 { "on" } else { "off" }),
+            Some(Target::Source(Source::A)) => "Edit source A".into(),
+            Some(Target::Source(Source::B)) => "Edit source B · Right-click for options".into(),
             Some(Target::Bpm) => format!("Loop tempo: {:.3} BPM", st.bpm()),
             Some(Target::Beats) => format!("Loop length: {:.2} beats", st.beats()),
             Some(Target::Load) => "Load a loop".into(),
@@ -328,12 +372,13 @@ impl Logic {
 
     fn play(&mut self, key: Option<u8>) {
         if let Ok(mut q) = self.shared.previews.lock() {
-            if let Some(k) = self.playing.take() {
-                q.push((k, 0.0, false));
+            if let Some((source, key)) = self.playing.take() {
+                q.push((source, key, 0.0, false));
             }
-            if let Some(k) = key {
-                q.push((k, PREVIEW_VELOCITY, true));
-                self.playing = Some(k);
+            if let Some(key) = key {
+                let source = self.view.source;
+                q.push((source, key, PREVIEW_VELOCITY, true));
+                self.playing = Some((source, key));
             }
         }
     }
@@ -360,6 +405,8 @@ impl Logic {
                 self.vals.edit(id, if on { 0.0 } else { 1.0 });
             }
             (Target::Knob(id) | Target::Switch(id), Btn::Right) => acts.push(Act::Menu(MenuReq::Param(id.clone()), x, y)),
+            (Target::Source(source), Btn::Left) => self.choose_source(*source),
+            (Target::Source(Source::B), Btn::Right) => acts.push(Act::Menu(MenuReq::SecondSource, x, y)),
             (Target::Bpm, Btn::Left | Btn::Right) if has => acts.push(Act::TypeIn(BPM_ID.into(), x, y)),
             (Target::Beats, Btn::Left | Btn::Right) if has => acts.push(Act::TypeIn(BEATS_ID.into(), x, y)),
             (Target::Load, Btn::Left) => acts.push(Act::OpenDialog),
@@ -375,7 +422,7 @@ impl Logic {
                         index: *index,
                         frame: f64::from(st.slices[*index].start),
                         limits,
-                        kit_version: self.shared.kit_version.load(Ordering::Acquire),
+                        kit_version: self.deck().kit_version.load(Ordering::Acquire),
                     });
                     acts.push(Act::Lock);
                 }
@@ -416,6 +463,7 @@ impl Logic {
 
     /// Mouse movement during a locked drag (logical px since the last event).
     pub fn delta(&mut self, dx: f32, dy: f32, m: Mods) -> Vec<Act> {
+        let marker_frames = matches!(self.drag, Some(Drag::Marker { .. })).then(|| self.frames());
         match self.drag.as_mut() {
             Some(Drag::Knob { id, v }) => {
                 let f = if m.ctrl { FINE } else { 1.0 };
@@ -426,7 +474,7 @@ impl Logic {
                 let scale = if m.ctrl {
                     1.0
                 } else {
-                    self.shared.sample().map_or(0, |sample| sample.frames()) as f64 / f64::from(view::WAVE.w)
+                    marker_frames.unwrap_or(0) as f64 / f64::from(view::WAVE.w)
                 };
                 *frame = (*frame + f64::from(dx) * scale).clamp(f64::from(*min), f64::from(*max));
             }
@@ -441,7 +489,7 @@ impl Logic {
         match self.drag.take() {
             Some(Drag::Knob { id, .. }) => self.vals.end(&id),
             Some(Drag::Marker { index, frame, kit_version, .. })
-                if kit_version == self.shared.kit_version.load(Ordering::Acquire) =>
+                if kit_version == self.deck().kit_version.load(Ordering::Acquire) =>
             {
                 let mut st = self.state();
                 let frame = frame.round() as u32;
@@ -501,7 +549,7 @@ impl Logic {
     /// plugins/fruity-slicer.md §1.1).
     pub fn set_tempo(&mut self, bpm: Option<f64>, beats: Option<f64>) -> Option<Act> {
         let mut st = self.state();
-        let secs = self.shared.sample().map(|s| s.frames() as f64 / f64::from(s.rate.max(1))).filter(|s| *s > 0.0);
+        let secs = self.deck().sample().map(|s| s.frames() as f64 / f64::from(s.rate.max(1))).filter(|s| *s > 0.0);
         let secs = secs?;
         let (bpm, beats) = match (bpm, beats) {
             (Some(t), _) => {
@@ -540,7 +588,7 @@ impl Logic {
                 m.add(MenuItem::item("Create automation clip").enabled(self.hosted), Cmd::Automate(id.clone()));
             }
             MenuReq::Slicing => {
-                let has_cues = self.state().path().to_lowercase().ends_with(".wav");
+                let has_cues = self.deck().loaded_path().to_lowercase().ends_with(".wav");
                 m.head("Slicing", Cmd::None);
                 m.add(MenuItem::item("Use sample built-in slicing").enabled(has_cues), Cmd::Slice(Slicing::BuiltIn));
                 m.sep(Cmd::None);
@@ -570,28 +618,33 @@ impl Logic {
                     m.add(MenuItem::item(name).enabled(ok), Cmd::Dump(mode));
                 }
                 m.sep(Cmd::None);
-                m.add(MenuItem::item("Auto dump").enabled(self.hosted).mark(Mark::Check(self.state().switch(T_AUTO_DUMP))), Cmd::AutoDump);
+                let auto = self.hosted && self.view.source == Source::A && !self.has_second();
+                m.add(MenuItem::item("Auto dump").enabled(auto).mark(Mark::Check(auto && self.state().switch(T_AUTO_DUMP))), Cmd::AutoDump);
             }
             MenuReq::Key => {
                 let st = self.state();
                 let i = self.chosen(&st);
                 let root = st.slices.get(i).map_or(-1, |s| s.root);
                 m.head("Slice key", Cmd::None);
-                m.add(MenuItem::item(&format!("Default ({})", view::key_name(60 + i as i32))).mark(Mark::Radio(root < 0)), Cmd::Root(-1));
-                m.sep(Cmd::None);
+                if self.view.source == Source::A {
+                    m.add(MenuItem::item(&format!("Default ({})", view::key_name(60 + i as i32))).mark(Mark::Radio(root < 0)), Cmd::Root(-1));
+                    m.sep(Cmd::None);
+                }
                 for oct in 0..=10 {
                     let mut sub = MenuDef::new(MenuStyle::Context);
-                    for k in oct * 12..(oct * 12 + 12).min(128) {
+                    for k in (oct * 12..(oct * 12 + 12).min(128)).filter(|&k| self.can_assign(&st, k)) {
                         sub.add(MenuItem::item(&view::key_name(k)).mark(Mark::Radio(k == root)), Cmd::Root(k));
                     }
-                    m.submenu(&format!("Octave {oct}"), sub, Cmd::None);
+                    if !sub.items.is_empty() {
+                        m.submenu(&format!("Octave {oct}"), sub, Cmd::None);
+                    }
                 }
             }
             MenuReq::SliceAudio(frame) => {
                 let st = self.state();
                 let frames = self.frames();
                 let index = slice_at(&st, *frame);
-                let split = u32::try_from(*frame).ok().filter(|&f| split_index(&st, frames, f).is_some());
+                let split = u32::try_from(*frame).ok().filter(|&f| split_index(&st, frames, f, self.slice_limit()).is_some());
                 m.add(MenuItem::item("Split slice here").enabled(split.is_some()),
                     split.map_or(Cmd::None, Cmd::SplitAt));
                 m.add(MenuItem::item("Join with previous slice").enabled(can_join(&st, frames, index)), Cmd::JoinPrevious(index));
@@ -601,6 +654,9 @@ impl Logic {
                 if self.hosted {
                     m.add(MenuItem::item("Send slice to Sampler"), Cmd::SendSlice);
                 }
+            }
+            MenuReq::SecondSource => {
+                m.add(MenuItem::item("Remove source B").enabled(self.has_second()), Cmd::ClearSecond);
             }
             MenuReq::About => {
                 m.head("Lemon Slicer", Cmd::None);
@@ -630,17 +686,20 @@ impl Logic {
                 self.commit(&st);
             }
             Cmd::Dump(original) => return self.dump(original).map(|notes| Act::Notes { notes, automatic: false }).into_iter().collect(),
-            Cmd::AutoDump => {
+            Cmd::AutoDump if self.view.source == Source::A && !self.has_second() => {
                 let mut st = self.state();
                 st.set_switch(T_AUTO_DUMP, !st.switch(T_AUTO_DUMP));
                 self.commit(&st);
             }
             Cmd::SplitAt(frame) => {
                 let mut st = self.state();
-                if let Some(index) = split_index(&st, self.frames(), frame) {
+                if let Some(index) = split_index(&st, self.frames(), frame, self.slice_limit()) {
                     let mut slice = Slice::at(frame);
                     slice.flags = u8::from(st.slices[index - 1].reversed());
                     st.slices.insert(index, slice);
+                    if self.view.source == Source::B {
+                        crate::assign_second_keys(&mut st);
+                    }
                     self.view.chosen = index;
                     self.commit(&st);
                 }
@@ -655,12 +714,17 @@ impl Logic {
             }
             Cmd::SaveSlice => return vec![Act::SaveSlice(self.chosen(&self.state()))],
             Cmd::SaveLoop => return vec![Act::SaveLoop],
+            Cmd::ClearSecond if self.has_second() => {
+                self.choose_source(Source::A);
+                self.shared.clear_second(self.raw());
+            }
+            Cmd::ClearSecond | Cmd::AutoDump => {},
             Cmd::SendSlice if self.hosted => return vec![Act::SendSlice(self.chosen(&self.state()))],
             Cmd::SendSlice => {},
             Cmd::Root(k) => {
                 let mut st = self.state();
                 let i = self.chosen(&st);
-                if let Some(s) = st.slices.get_mut(i) {
+                if self.can_assign(&st, k) && let Some(s) = st.slices.get_mut(i) {
                     s.root = k;
                     self.commit(&st);
                 }
@@ -671,12 +735,12 @@ impl Logic {
 
     /// Cuts the loop again (the slicing menu).
     pub fn slice(&mut self, how: Slicing) {
-        let Some(s) = self.shared.sample() else { return };
+        let Some(s) = self.deck().sample() else { return };
         let mut st = self.state();
         let frames = s.frames();
         st.slices = match how {
             Slicing::BuiltIn => {
-                let info = std::fs::read(crate::sample_file(&self.params)).map(|b| slicing::wav_info(&b)).unwrap_or_default();
+                let info = std::fs::read(self.deck().loaded_path()).map(|b| slicing::wav_info(&b)).unwrap_or_default();
                 let b = slicing::builtin(&info, frames);
                 if b.is_empty() {
                     return;
@@ -700,13 +764,17 @@ impl Logic {
                 sl
             }
         };
+        if self.view.source == Source::B && !crate::assign_second_keys(&mut st) {
+            self.hint = "Source B supports up to 60 slices".into();
+            return;
+        }
         self.view.chosen = self.view.chosen.min(st.slices.len().saturating_sub(1));
         self.commit(&st);
     }
 
     /// Dump the loop's slices at the project tempo, or at the loop's tempo if the host gave none.
     pub fn dump(&self, mode: dump::Mode) -> Option<Vec<NoteOut>> {
-        let s = self.shared.sample()?;
+        let s = self.deck().sample()?;
         let st = self.state();
         let tempo = self.shared.tempo().unwrap_or_else(|| if st.bpm() > 0.0 { st.bpm() } else { 120.0 });
         let seed = std::hash::RandomState::new().hash_one(());
@@ -715,7 +783,8 @@ impl Logic {
     }
 
     fn auto_dump(&self) -> Option<Act> {
-        if !self.hosted {
+        // The host's automatic dump replaces the whole channel. Dual-source patterns may contain notes for both.
+        if !self.hosted || self.view.source == Source::B || self.has_second() {
             return None;
         }
         let notes = dump::automatic(&self.state(), self.frames());
@@ -764,7 +833,10 @@ impl Logic {
                 }
                 slice.name = text.as_bytes().to_vec();
                 // Names are saved metadata. Keep the active kit and its voices playing.
-                self.raw().set_raw(st.to_bytes());
+                match self.view.source {
+                    Source::A => self.raw().set_raw(st.to_bytes()),
+                    Source::B => self.shared.set_second_state(self.raw(), &st, false),
+                }
                 return Some(Act::Repaint);
             }
             params::STRETCH_ID => {
@@ -783,11 +855,12 @@ impl Logic {
 
     /// Loads a loop (the open dialog's file).
     pub fn load(&mut self, path: &str) -> Option<Act> {
-        self.view.chosen = 0;
-        if let Err(e) = self.shared.load(path, self.raw()) {
+        if let Err(e) = self.shared.load_source(self.view.source, path, &self.params) {
             self.hint = e;
             return None;
         }
+        self.raw();
+        self.view.chosen = 0;
         self.auto_dump()
     }
 
@@ -798,7 +871,7 @@ impl Logic {
 
     fn save_loop(&mut self, path: &Path) {
         let result = save_wav(path, |file| {
-            let sample = self.shared.sample().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "The loop file is unavailable"))?;
+            let sample = self.deck().sample().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "The loop file is unavailable"))?;
             let mut writer = BufWriter::new(file);
             slicing::write_marked_loop(&mut writer, &sample, &self.state().slices)?;
             writer.flush()?;
@@ -808,7 +881,7 @@ impl Logic {
     }
 
     fn write_slice(&self, index: usize, file: &mut std::fs::File) -> io::Result<()> {
-        let source = self.shared.sample().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "The loop file is unavailable"))?;
+        let source = self.deck().sample().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "The loop file is unavailable"))?;
         let mut writer = BufWriter::new(file);
         crate::dsp::write_slice_wav(&mut writer, &source, &self.state(), index)?;
         writer.flush()?;
@@ -852,10 +925,10 @@ impl Logic {
 
     /// The waveform's columns for the well (made again when the sample changes).
     fn peaks(&mut self) -> &[(f32, f32)] {
-        let v = self.shared.kit_version.load(Ordering::Acquire);
+        let v = self.deck().kit_version.load(Ordering::Acquire);
         if self.peaks.0 != v {
             let cols = view::WAVE.w as usize;
-            self.peaks = (v, self.shared.sample().map_or_else(Vec::new, |s| peaks(&s.left, &s.right, cols)));
+            self.peaks = (v, self.deck().sample().map_or_else(Vec::new, |s| peaks(&s.left, &s.right, cols)));
         }
         &self.peaks.1
     }
@@ -864,7 +937,7 @@ impl Logic {
     pub fn paint(&mut self, c: &mut os_ui::Canvas, palette: &os_theme::Palette) {
         let mut st = self.state();
         if let Some(Drag::Marker { index, frame, kit_version, .. }) = self.drag
-            && kit_version == self.shared.kit_version.load(Ordering::Acquire)
+            && kit_version == self.deck().kit_version.load(Ordering::Acquire)
             && let Some(slice) = st.slices.get_mut(index)
         {
             slice.start = frame.round() as u32;
@@ -874,7 +947,7 @@ impl Logic {
         self.view.chosen = self.chosen(&st);
         let hint = if self.hosted { String::new() } else { self.hint.clone() };
         self.peaks();
-        let look = view::Look { state: &st, frames, peaks: &self.peaks.1, can_dump };
+        let look = view::Look { state: &st, frames, peaks: &self.peaks.1, can_dump, has_second: self.has_second() };
         self.hits = view::paint(c, palette, &self.vals, &self.view, &look, &hint);
     }
 }
@@ -903,9 +976,8 @@ pub fn slice_at(st: &State, frame: usize) -> usize {
 }
 
 /// The location of a playable new slice, strictly inside its parent range.
-fn split_index(st: &State, frames: usize, frame: u32) -> Option<usize> {
-    // Default slice keys start at MIDI 60.
-    if st.slices.len() >= 128 - 60 || frame as usize >= frames {
+fn split_index(st: &State, frames: usize, frame: u32, limit: usize) -> Option<usize> {
+    if st.slices.len() >= limit || frame as usize >= frames {
         return None;
     }
     let index = slice_at(st, frame as usize);
@@ -1593,6 +1665,76 @@ mod tests {
     }
 
     #[test]
+    fn the_source_tabs_load_and_audition_independent_named_cues() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("First.wav");
+        let second = dir.path().join("Second.wav");
+        let a = slicing::tests_support::wav(128, &slicing::tests_support::cue_chunks(&[(0, "First"), (64, "A tail")]));
+        let b = slicing::tests_support::wav(128, &slicing::tests_support::cue_chunks(&[(0, "Second"), (32, "B tail")]));
+        std::fs::write(&first, a).unwrap();
+        std::fs::write(&second, b).unwrap();
+        let mut editor = logic();
+        editor.hosted = true;
+        editor.load(first.to_str().unwrap());
+        let primary = editor.params.raw_copy();
+        assert!(editor.take_edit());
+        paint(&mut editor);
+        let (x, y) = centre(&editor, &Target::Source(Source::B));
+        editor.down(x, y, Btn::Left, Mods::default(), false);
+        assert_eq!(editor.view.source, Source::B);
+        assert_eq!(editor.frames(), 0);
+        assert!(!editor.take_edit());
+        assert_eq!(editor.load(second.to_str().unwrap()), None, "loading B does not replace A's pattern notes");
+        assert!(editor.take_edit());
+        assert_eq!(editor.params.raw_copy(), primary);
+        let state = editor.state();
+        assert_eq!((state.slices[1].name().as_str(), state.slices[1].start, state.key_of(1)), ("B tail", 32, 1));
+        let kit = editor.deck().kit.lock().unwrap().clone().unwrap();
+        assert_eq!((kit.keys[1], kit.keys[60]), (Some(1), None));
+        paint(&mut editor);
+        let x = view::WAVE.cx();
+        let y = view::WAVE.cy();
+        editor.down(x, y, Btn::Left, Mods::default(), false);
+        editor.up(Btn::Left);
+        assert_eq!(*editor.shared.previews.lock().unwrap(), [(Source::B, 1, PREVIEW_VELOCITY, true), (Source::B, 1, 0.0, false)]);
+
+        let (x, y) = centre(&editor, &Target::Source(Source::A));
+        editor.down(x, y, Btn::Left, Mods::default(), false);
+        paint(&mut editor);
+        editor.down(view::WAVE.x + 5.0, view::WAVE.cy(), Btn::Left, Mods::default(), false);
+        assert_eq!(editor.shared.previews.lock().unwrap().last(), Some(&(Source::A, 60, PREVIEW_VELOCITY, true)));
+        editor.up(Btn::Left);
+        editor.pick(&MenuReq::Key, Cmd::Root(5), x, y);
+        assert_eq!(editor.params.raw_copy(), primary, "A keeps the upper range while B is loaded");
+        assert!(!editor.take_edit());
+
+        let fields = editor.params.serialize_fields();
+        let restored = SlicerParams::default();
+        restored.deserialize_fields(&fields);
+        assert_eq!(restored.second_state().unwrap().to_bytes(), state.to_bytes());
+        assert_eq!(restored.second_path().as_deref(), second.to_str());
+        let req = MenuReq::SecondSource;
+        let command = editor.menu(&req).find("Remove source B").unwrap();
+        editor.pick(&req, command, x, y);
+        assert!(editor.take_edit() && !editor.take_edit());
+        assert!(editor.params.second_state().is_none());
+        assert_eq!(editor.params.raw_copy(), primary);
+        assert!(editor.shared.deck(Source::B).kit.lock().unwrap().is_none());
+        restored.deserialize_fields(&editor.params.serialize_fields());
+        assert!(restored.second_state().is_none());
+        assert_eq!(restored.raw_copy(), primary);
+
+        editor.pick(&MenuReq::Key, Cmd::Root(5), x, y);
+        assert!(editor.take_edit());
+        editor.choose_source(Source::B);
+        editor.load(second.to_str().unwrap());
+        assert_eq!(editor.params.state().key_of(0), 5);
+        assert!(!editor.params.has_second());
+        assert!(!editor.take_edit());
+        assert!(editor.hint.contains("keys below MIDI 60"));
+    }
+
+    #[test]
     fn every_parameter_has_a_control() {
         let l = logic();
         for (id, _) in NAMES {
@@ -1652,7 +1794,7 @@ mod tests {
         l.load(path.to_str().unwrap());
         let cmd = l.menu(&MenuReq::Slicing).find("Use sample built-in slicing").unwrap();
         l.pick(&MenuReq::Slicing, cmd, 10.0, 10.0);
-        let kit = l.shared.kit.lock().unwrap().clone().unwrap();
+        let kit = l.deck().kit.lock().unwrap().clone().unwrap();
         let render = |key| {
             let mut engine = crate::dsp::Engine::new(44100.0);
             let (mut left, mut right) = ([0.0; 16], [0.0; 16]);
@@ -1677,7 +1819,7 @@ mod tests {
         before.slices[0].name = vec![0xff, b'A'];
         editor.commit(&before);
         assert!(editor.take_edit());
-        let version = editor.shared.kit_version.load(Ordering::Acquire);
+        let version = editor.deck().kit_version.load(Ordering::Acquire);
         let (x, y) = centre(&editor, &Target::Name);
         assert!(editor.down(x, y, Btn::Left, Mods::default(), false)
             .contains(&Act::TypeIn(NAME_ID.into(), view::NAME.x, view::NAME.y)));
@@ -1690,7 +1832,7 @@ mod tests {
         before.slices[0].name = "Départ".as_bytes().to_vec();
         assert!(editor.take_edit() && !editor.take_edit());
         assert_eq!(editor.state().to_bytes(), before.to_bytes());
-        assert_eq!(editor.shared.kit_version.load(Ordering::Acquire), version);
+        assert_eq!(editor.deck().kit_version.load(Ordering::Acquire), version);
         std::fs::remove_file(source).unwrap();
     }
 
@@ -1720,7 +1862,7 @@ mod tests {
         let mut expected = original;
         expected.slices[1].start = start + 3;
         assert_eq!(editor.state().to_bytes(), expected.to_bytes());
-        let kit = editor.shared.kit.lock().unwrap().clone().unwrap();
+        let kit = editor.deck().kit.lock().unwrap().clone().unwrap();
         assert_eq!(kit.keys[75], Some(1));
         assert_eq!(kit.spans[1].start, start as usize + 3);
         assert_eq!(kit.spans[0].next, kit.spans[1].start);
@@ -1762,7 +1904,7 @@ mod tests {
         assert!(editor.take_edit());
 
         let render = |editor: &Logic, key| {
-            let kit = editor.shared.kit.lock().unwrap().clone().unwrap();
+            let kit = editor.deck().kit.lock().unwrap().clone().unwrap();
             let mut engine = crate::dsp::Engine::new(44100.0);
             let (mut left, mut right) = ([0.0; 48], [0.0; 48]);
             let settings = crate::dsp::Block { decay_ms: 0.0, declick: false, ..Default::default() };
@@ -1971,9 +2113,9 @@ mod tests {
         let x = view::WAVE.x + view::WAVE.w * 0.6;
         l.down(x, view::WAVE.cy(), Btn::Left, Mods::default(), false);
         assert_eq!(l.view.chosen, 2);
-        assert_eq!(*l.shared.previews.lock().unwrap(), vec![(62, PREVIEW_VELOCITY, true)]);
+        assert_eq!(*l.shared.previews.lock().unwrap(), vec![(Source::A, 62, PREVIEW_VELOCITY, true)]);
         l.up(Btn::Left);
-        assert_eq!(l.shared.previews.lock().unwrap().last(), Some(&(62, 0.0, false)));
+        assert_eq!(l.shared.previews.lock().unwrap().last(), Some(&(Source::A, 62, 0.0, false)));
         assert_eq!(l.hint, "Slice 3\tD5");
         // Its key and its reverse switch.
         l.pick(&MenuReq::Key, Cmd::Root(36), 0.0, 0.0);
@@ -1983,7 +2125,7 @@ mod tests {
         assert!(l.take_edit(), "the host hears of it");
         let st = l.state();
         assert_eq!((st.slices[2].root, st.slices[2].reversed()), (36, true));
-        assert_eq!(l.shared.kit.lock().unwrap().as_ref().unwrap().keys[36], Some(2));
+        assert_eq!(l.deck().kit.lock().unwrap().as_ref().unwrap().keys[36], Some(2));
         assert!(l.menu(&MenuReq::Key).find("C3").is_some());
         let _ = std::fs::remove_file(p);
     }

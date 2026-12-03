@@ -170,6 +170,15 @@ fn visit_project_media(session: &crate::session::Session, mut inspect: impl FnMu
         for path in [channel.sample_path.as_deref(), live_sample.as_deref()].into_iter().flatten() {
             inspect(row, path, false);
         }
+        #[cfg(feature = "stock-slicer")]
+        if let Some(blob) = plugins.slicer_native_state(row)
+            && (!crate::slicer::is_slicer(channel) || lemon_slicer::params::second_from_plugin_state(&blob).is_some())
+        {
+            let _ = lemon_slicer::params::map_native_media(&blob, |path| {
+                inspect(row, path, true);
+                None
+            });
+        }
         let live_state = if crate::drums::is_fpc(channel) {
             plugins.drums_file_state(row)
         } else if crate::slicer::is_slicer(channel) {
@@ -273,6 +282,13 @@ impl FolderMedia {
                 continue;
             }
             let Some(raw) = ch.plugin_state.as_deref() else { continue };
+            #[cfg(feature = "stock-slicer")]
+            if let Some(wrapped) = crate::slicer::wrapped_native(ch, raw)
+                && plugins.slicer_file_state(row).is_some()
+            {
+                plugins.set_state(row, &wrapped.state);
+                continue;
+            }
             let state = if crate::drums::is_fpc(ch) && plugins.drums_file_state(row).is_some() {
                 crate::drums::plugin_state(settings, raw)
             } else if crate::slicer::is_slicer(ch) && plugins.slicer_file_state(row).is_some() {
@@ -302,6 +318,14 @@ pub(crate) fn visit_media(ch: &mut os_model::Channel, mut map: impl FnMut(&str, 
 
 /// Inspects the stock formats shared by cleanup and portable writes, returning new state only when a path changes.
 fn map_plugin_media(ch: &os_model::Channel, raw: &[u8], mut map: impl FnMut(&str, bool) -> Option<String>) -> Result<Option<Vec<u8>>, &'static str> {
+    #[cfg(feature = "stock-slicer")]
+    if let Some(mut wrapped) = crate::slicer::wrapped_native(ch, raw) {
+        let Some(state) = lemon_slicer::params::map_native_media(&wrapped.state, |path| map(path, false))? else {
+            return Ok(None);
+        };
+        wrapped.state = state;
+        return Ok(Some(os_flp::wrapper::encode(Some(raw), &wrapped)));
+    }
     #[cfg(feature = "stock-slicer")]
     if crate::slicer::is_slicer(ch)
         && raw.starts_with(&lemon_slicer::state::VERSION.to_le_bytes())

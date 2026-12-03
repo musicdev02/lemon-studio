@@ -15,6 +15,8 @@
 use os_model::{Channel, ChannelKind, Project};
 
 use crate::plugins::{Plugins, FX_KEY};
+#[cfg(feature = "stock-slicer")]
+use os_flp::wrapper;
 
 /// The built-in plugin's name (picker, window title).
 pub const LEMON_SLICER: &str = "Lemon Slicer";
@@ -38,16 +40,19 @@ pub struct LoadedLoop {
 }
 
 impl Plugins {
+    #[cfg(feature = "stock-slicer")]
+    pub(crate) fn slicer_native_state(&self, row: usize) -> Option<Vec<u8>> {
+        let h = self.hosted.get(&row)?;
+        let p = h.lock_for_state()?;
+        (p.desc().name == LEMON_SLICER && crate::project_plugins::is_builtin(p.desc()))
+            .then(|| p.save_state()).flatten()
+    }
+
     /// The Fruity Slicer state the Lemon Slicer on rack row `row` plays, `None` when the row hosts something else.
     pub fn slicer_file_state(&self, row: usize) -> Option<Vec<u8>> {
         #[cfg(feature = "stock-slicer")]
         {
-            let h = self.hosted.get(&row)?;
-            let p = h.lock_for_state()?;
-            if p.desc().name != LEMON_SLICER || !crate::project_plugins::is_builtin(p.desc()) {
-                return None;
-            }
-            lemon_slicer::params::fl_from_plugin_state(&p.save_state()?)
+            lemon_slicer::params::fl_from_plugin_state(&self.slicer_native_state(row)?)
         }
         #[cfg(not(feature = "stock-slicer"))]
         {
@@ -62,14 +67,18 @@ impl Plugins {
     pub fn slicer_loop_state(&self, row: usize, path: &str) -> Option<Result<LoadedLoop, String>> {
         #[cfg(feature = "stock-slicer")]
         {
-            let st = lemon_slicer::state::State::parse(&self.slicer_file_state(row)?)?;
+            let previous = self.slicer_native_state(row)?;
+            let st = lemon_slicer::state::State::parse(&lemon_slicer::params::fl_from_plugin_state(&previous)?)?;
             let (st, sample) = match lemon_slicer::file_state(path, st) {
                 Ok(loop_data) => loop_data,
                 Err(e) => return Some(Err(e)),
             };
             let state = lemon_slicer::params::plugin_state_from_fl(&st.to_bytes());
             let state = crate::plugins::with_sample_path(&state, path).unwrap_or(state);
-            let notes = lemon_slicer::dump::automatic(&st, sample.frames());
+            let (state, notes) = match lemon_slicer::params::second_from_plugin_state(&previous) {
+                Some((path, raw)) => (lemon_slicer::params::with_second_source(&state, &path, &raw)?, Vec::new()),
+                None => (state, lemon_slicer::dump::automatic(&st, sample.frames())),
+            };
             Some(Ok(LoadedLoop { state, slices: st.slices.len(), notes }))
         }
         #[cfg(not(feature = "stock-slicer"))]
@@ -80,18 +89,44 @@ impl Plugins {
     }
 }
 
-/// Before a save: every hosted Lemon Slicer writes the state it plays into its channel as the file's Fruity Slicer
-/// (a channel keeps its own spelling of the id).
+/// Saves the original Fruity Slicer stream for single-source channels. A Lemon native wrapper carries the optional
+/// second source, retaining the channel's wrapper records once it uses that representation.
 pub fn store(proj: &mut Project, plugins: &Plugins) {
-    for row in plugins.hosted.range(..FX_KEY).map(|(&k, _)| k).collect::<Vec<_>>() {
-        let Some(st) = plugins.slicer_file_state(row) else { continue };
-        if let Some(ch) = proj.channels.get_mut(row).filter(|c| c.kind == ChannelKind::Plugin) {
+    #[cfg(feature = "stock-slicer")]
+    for row in plugins.hosted.range(..FX_KEY).map(|(&k, _)| k) {
+        let Some(native) = plugins.slicer_native_state(row) else { continue };
+        let Some(ch) = proj.channels.get_mut(row).filter(|c| c.kind == ChannelKind::Plugin) else { continue };
+        let base = ch.plugin_state.as_deref().filter(|raw| wrapped_native(ch, raw).is_some());
+        if base.is_some() || lemon_slicer::params::second_from_plugin_state(&native).is_some() {
+            let file = format!("{LEMON_SLICER}.clap");
+            let path = os_clap::standard_dirs().first().map_or_else(|| file.clone().into(), |dir| dir.join(&file));
+            let plugin = os_model::PluginRef {
+                format: "clap".into(),
+                id: String::new(),
+                name: LEMON_SLICER.into(),
+                vendor: "Lemon Studio".into(),
+                path: path.to_string_lossy().into_owned(),
+                state: native,
+            };
+            ch.plugin_state = Some(wrapper::encode(base, &plugin));
+            ch.plugin = Some(wrapper::WRAPPER.into());
+        } else if let Some(fl) = lemon_slicer::params::fl_from_plugin_state(&native) {
             if !ch.plugin.as_deref().is_some_and(is_file_name) {
                 ch.plugin = Some(FILE_NAME.into());
             }
-            ch.plugin_state = Some(st);
+            ch.plugin_state = Some(fl);
         }
     }
+    #[cfg(not(feature = "stock-slicer"))]
+    let _ = (proj, plugins, FX_KEY);
+}
+
+#[cfg(feature = "stock-slicer")]
+pub(crate) fn wrapped_native(ch: &Channel, raw: &[u8]) -> Option<os_model::PluginRef> {
+    if ch.kind != ChannelKind::Plugin || ch.plugin.as_deref() != Some(wrapper::WRAPPER) {
+        return None;
+    }
+    wrapper::decode(raw).filter(|desc| desc.format == "clap" && desc.name == LEMON_SLICER && desc.vendor == "Lemon Studio")
 }
 
 /// The plugin state for a channel's Fruity Slicer state: its loop's stored path resolved for the plugin to open
@@ -159,6 +194,104 @@ mod tests {
     use super::*;
     use lemon_slicer::state::{Slice, State, H_BEATS, H_BPM};
     use os_engine::SharedInstrument;
+
+    #[test]
+    fn two_sources_play_separate_keys_and_reopen_from_native_project() {
+        use crate::{project_io, session::Session, settings_file::SettingsStore, transport::Transport};
+        use lemon_slicer::{params, Shared, Source};
+
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("First.wav");
+        let second = dir.path().join("Second.wav");
+        let replacement = dir.path().join("Replacement.wav");
+        for (path, rate, left, right) in [
+            (&first, 44_100, 0.25, -0.125),
+            (&second, 32_000, -0.5, 0.375),
+            (&replacement, 44_100, 0.125, 0.25),
+        ] {
+            let interleaved: Vec<_> = [left, right].into_iter().cycle().take(8192).collect();
+            os_engine::wav::write_f32_stereo(&mut std::fs::File::create(path).unwrap(), rate, &interleaved).unwrap();
+        }
+        let initialization = params::SlicerParams::default();
+        let shared = Shared::default();
+        shared.load_source(Source::A, first.to_str().unwrap(), &initialization).unwrap();
+        shared.load_source(Source::B, second.to_str().unwrap(), &initialization).unwrap();
+        let raw = initialization.second_state().unwrap().to_bytes();
+        let initial = params::plugin_state_from_fl(&initialization.raw_copy());
+        let initial = params::with_second_source(&initial, second.to_str().unwrap(), &raw).unwrap();
+        let make_session = |project| {
+            let mut s = Session::new(project, Transport::new(None), SettingsStore::memory());
+            s.plugins = Plugins::builtins();
+            s.plugins.set_rate(44_100);
+            s
+        };
+        let mut project = crate::projects::test_project();
+        project.channels.truncate(1);
+        project.channels[0].kind = ChannelKind::Plugin;
+        project.channels[0].plugin = Some(FILE_NAME.into());
+        let mut session = make_session(project);
+        let index = session.plugins.index_of(LEMON_SLICER).unwrap();
+        session.plugins.create_with(0, index, Some(&initial)).unwrap();
+        session.hosted_rows.push(0);
+        let render = |session: &Session, keys: &[u8]| {
+            let mut p = session.plugins.hosted[&0].plugin.lock().unwrap();
+            p.reset();
+            for &key in keys {
+                p.note_on(0, key, 1.0);
+            }
+            let (mut left, mut right) = ([0.0; 512], [0.0; 512]);
+            p.process(44_100, &mut left, &mut right);
+            (left[300], right[300])
+        };
+        assert_eq!(render(&session, &[60]), (0.25, -0.125));
+        assert_eq!(render(&session, &[0]), (-0.5, 0.375));
+        assert_eq!(render(&session, &[60, 0]), (-0.25, 0.25));
+        assert_eq!(render(&session, &[1, 61]), (0.0, 0.0));
+
+        let replacement = session.plugins.slicer_loop_state(0, replacement.to_str().unwrap()).unwrap().unwrap();
+        assert!(replacement.notes.is_empty());
+        assert!(session.plugins.set_state(0, &replacement.state));
+        assert_eq!(render(&session, &[60]), (0.125, 0.25));
+        assert_eq!(render(&session, &[0]), (-0.5, 0.375));
+        let expected = render(&session, &[60, 0]);
+        let project_path = dir.path().join("Two sources.lemon");
+        let (saved, notice) = project_io::save(&mut session, &project_path);
+        assert!(saved.is_ok(), "{notice}");
+        let mut reopened = make_session(Project::default());
+        project_io::open_headless(&mut reopened, &project_path).unwrap();
+        crate::project_plugins::sync_wrapped(&mut reopened);
+        let channel = &reopened.project.channels[0];
+        let saved = wrapped_native(channel, channel.plugin_state.as_ref().unwrap()).unwrap();
+        assert_eq!(params::second_from_plugin_state(&saved.state), Some((second.to_str().unwrap().into(), raw)));
+        assert_eq!(render(&reopened, &[60, 0]), expected);
+
+        // Normal media visitors used by ZIP and Save As can save two independent portable paths.
+        let mut project = reopened.project.clone();
+        let mut pack = crate::zipped::Pack { project: "Portable.flp".into(), ..Default::default() };
+        pack.gather(&reopened.settings, &mut project).unwrap();
+        let names: Vec<_> = pack.files.iter().map(|(_, name)| name.as_str()).collect();
+        assert!(names.contains(&"Replacement.wav") && names.contains(&"Second.wav"));
+        let ch = &project.channels[0];
+        let portable = wrapped_native(ch, ch.plugin_state.as_ref().unwrap()).unwrap();
+        assert_eq!(crate::plugins::sample_path_of(&portable.state).as_deref(), Some("./Replacement.wav"));
+        assert_eq!(params::second_from_plugin_state(&portable.state).unwrap().0, "./Second.wav");
+
+        let bytes = os_flp::project::create(&project).unwrap().to_bytes().unwrap();
+        let zip = dir.path().join("Portable.zip");
+        let (done, total) = (std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0));
+        crate::zipped::write_zip(&zip, &bytes, &pack, &done, &total).unwrap();
+        std::fs::remove_file(&second).unwrap();
+        let mut incomplete = make_session(Project::default());
+        project_io::open_headless(&mut incomplete, &project_path).unwrap();
+        crate::project_plugins::sync_wrapped(&mut incomplete);
+        assert_eq!(render(&incomplete, &[60, 0]), (0.125, 0.25), "a missing B does not stop A");
+
+        let portable = crate::zipped::unzip(&zip, None, &done, &total).unwrap();
+        let mut unpacked = make_session(Project::default());
+        project_io::open_headless(&mut unpacked, &portable).unwrap();
+        crate::project_plugins::sync_wrapped(&mut unpacked);
+        assert_eq!(render(&unpacked, &[60, 0]), expected);
+    }
 
     /// A 1 s stereo 16-bit WAV at 44.1 kHz: a tone in its second half.
     fn loop_file(name: &str) -> std::path::PathBuf {

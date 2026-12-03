@@ -106,6 +106,7 @@ pub struct SlicerParams {
     pub live: Arc<LiveEdits>,
     /// The sample file to open ("" = the state's own path), persisted as `sample-path`.
     pub sample_path: RwLock<String>,
+    second: RwLock<Option<(String, Vec<u8>)>>,
 }
 
 impl Default for SlicerParams {
@@ -129,6 +130,7 @@ impl Default for SlicerParams {
             raw_version: AtomicU64::new(0),
             live: Arc::default(),
             sample_path: RwLock::default(),
+            second: RwLock::default(),
         }
     }
 }
@@ -136,6 +138,7 @@ impl Default for SlicerParams {
 /// The persisted fields.
 pub const STATE_FIELD: &str = "state";
 pub const SAMPLE_FIELD: &str = "sample-path";
+pub const SECOND_FIELD: &str = "source-b-v1";
 
 unsafe impl Params for SlicerParams {
     fn param_map(&self) -> Vec<(String, ParamPtr, String)> {
@@ -144,17 +147,26 @@ unsafe impl Params for SlicerParams {
     }
 
     fn serialize_fields(&self) -> BTreeMap<String, String> {
-        let hex = self.raw.read().map(|b| hex(&b)).unwrap_or_default();
+        let primary = self.raw.read().map(|b| hex(&b)).unwrap_or_default();
         let path = self.sample_path.read().map(|p| serde_json::to_string(&*p).unwrap_or_default()).unwrap_or_default();
-        BTreeMap::from([(STATE_FIELD.to_string(), format!("\"{hex}\"")), (SAMPLE_FIELD.to_string(), path)])
+        let mut fields = BTreeMap::from([(STATE_FIELD.to_string(), format!("\"{primary}\"")), (SAMPLE_FIELD.to_string(), path)]);
+        if let Ok(second) = self.second.read()
+            && let Some((path, raw)) = &*second
+        {
+            fields.insert(SECOND_FIELD.to_string(), serde_json::json!({"path": path, "state": hex(raw)}).to_string());
+        }
+        fields
     }
 
     fn deserialize_fields(&self, serialized: &BTreeMap<String, String>) {
         if let Some(bytes) = serialized.get(STATE_FIELD).and_then(|s| from_hex(s.trim_matches('"'))) {
             self.set_raw(bytes);
         }
-        if let (Some(p), Ok(mut sp)) = (serialized.get(SAMPLE_FIELD).and_then(|s| serde_json::from_str::<String>(s).ok()), self.sample_path.write()) {
-            *sp = p;
+        if let Ok(mut sp) = self.sample_path.write() {
+            *sp = serialized.get(SAMPLE_FIELD).and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default();
+        }
+        if let Ok(mut second) = self.second.write() {
+            *second = serialized.get(SECOND_FIELD).and_then(|field| parse_second(field));
         }
     }
 }
@@ -175,6 +187,34 @@ impl SlicerParams {
 
     pub fn raw_copy(&self) -> Vec<u8> {
         self.raw.read().map(|b| b.clone()).unwrap_or_else(|_| default_state())
+    }
+
+    pub fn second_state(&self) -> Option<State> {
+        let second = self.second.read().ok()?;
+        let (_, raw) = second.as_ref()?;
+        State::parse(raw)
+    }
+
+    pub fn has_second(&self) -> bool {
+        self.second.read().is_ok_and(|source| source.is_some())
+    }
+
+    pub fn second_path(&self) -> Option<String> {
+        self.second.read().ok()?.as_ref().map(|(path, _)| path.clone())
+    }
+
+    pub(crate) fn set_second(&self, path: String, state: &State) {
+        if let Ok(mut second) = self.second.write() {
+            *second = Some((path, state.to_bytes()));
+        }
+        self.raw_version.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn clear_second(&self) {
+        if let Ok(mut second) = self.second.write() {
+            *second = None;
+        }
+        self.raw_version.fetch_add(1, Ordering::AcqRel);
     }
 
     /// The saved state parsed (a new instance's when it cannot be read).
@@ -269,6 +309,84 @@ pub fn plugin_state_from_fl(fl: &[u8]) -> Vec<u8> {
     let mut blob = (state.len() as u64).to_le_bytes().to_vec();
     blob.extend_from_slice(state.as_bytes());
     blob
+}
+
+/// Adds source B to a native blob. Source A's native parameters and path are kept.
+pub fn with_second_source(blob: &[u8], path: &str, raw: &[u8]) -> Option<Vec<u8>> {
+    let state = State::parse(raw)?;
+    if path.is_empty() || !raw.starts_with(&crate::state::VERSION.to_le_bytes()) || !crate::valid_second(&state) {
+        return None;
+    }
+    let (prefixed, json) = os_hostlink::state::json(blob);
+    let mut value: serde_json::Value = serde_json::from_slice(json).ok()?;
+    let field = serde_json::json!({"path": path, "state": hex(raw)}).to_string();
+    value.get_mut("fields")?.as_object_mut()?.insert(SECOND_FIELD.into(), field.into());
+    encode_json(prefixed, &value)
+}
+
+fn encode_json(prefixed: bool, value: &serde_json::Value) -> Option<Vec<u8>> {
+    let json = serde_json::to_vec(value).ok()?;
+    let mut blob = if prefixed { (json.len() as u64).to_le_bytes().to_vec() } else { Vec::new() };
+    blob.extend_from_slice(&json);
+    Some(blob)
+}
+
+/// Visits the two media references in a recognized native Slicer blob. Other fields are left as saved.
+pub fn map_native_media(blob: &[u8], mut map: impl FnMut(&str) -> Option<String>) -> Result<Option<Vec<u8>>, &'static str> {
+    use serde_json::Value;
+
+    let (prefixed, json) = os_hostlink::state::json(blob);
+    let Ok(mut value) = serde_json::from_slice::<Value>(json) else { return Ok(None) };
+    let Some(fields) = value.get_mut("fields").and_then(Value::as_object_mut) else { return Ok(None) };
+    let mut changed = false;
+    if let Some(mut primary) = fields.get(STATE_FIELD).and_then(Value::as_str)
+        .and_then(|raw| from_hex(raw.trim_matches('"')))
+        .filter(|raw| raw.starts_with(&crate::state::VERSION.to_le_bytes()))
+        .and_then(|raw| State::parse(&raw))
+    {
+        let path = fields.get(SAMPLE_FIELD).and_then(Value::as_str)
+            .and_then(|path| serde_json::from_str::<String>(path).ok())
+            .filter(|path| !path.is_empty()).unwrap_or_else(|| primary.path());
+        if !path.is_empty() && let Some(replacement) = map(&path).filter(|replacement| *replacement != path) {
+            if replacement.len() > usize::from(u8::MAX) {
+                return Err("Slicer sample path must fit in 255 UTF-8 bytes");
+            }
+            primary.set_path(&replacement);
+            fields.insert(STATE_FIELD.into(), format!("\"{}\"", hex(&primary.to_bytes())).into());
+            fields.insert(SAMPLE_FIELD.into(), serde_json::to_string(&replacement).map_err(|_| "Could not store Slicer source path")?.into());
+            changed = true;
+        }
+    }
+    if let Some(field) = fields.get_mut(SECOND_FIELD)
+        && let Some(text) = field.as_str()
+        && let Some((path, raw)) = parse_second(text)
+        && let Some(replacement) = map(&path).filter(|replacement| *replacement != path)
+        && let (Ok(mut saved), Some(mut state)) = (serde_json::from_str::<Value>(text), State::parse(&raw))
+    {
+        state.set_path(if replacement.len() <= usize::from(u8::MAX) { &replacement } else { "" });
+        saved["path"] = replacement.into();
+        saved["state"] = hex(&state.to_bytes()).into();
+        *field = saved.to_string().into();
+        changed = true;
+    }
+    Ok(if changed { encode_json(prefixed, &value) } else { None })
+}
+
+fn parse_second(field: &str) -> Option<(String, Vec<u8>)> {
+    let value: serde_json::Value = serde_json::from_str(field).ok()?;
+    let path = value.get("path")?.as_str()?.to_owned();
+    let bytes = from_hex(value.get("state")?.as_str()?)?;
+    if path.is_empty() || !bytes.starts_with(&crate::state::VERSION.to_le_bytes()) {
+        return None;
+    }
+    let state = State::parse(&bytes)?;
+    crate::valid_second(&state).then_some((path, bytes))
+}
+
+pub fn second_from_plugin_state(blob: &[u8]) -> Option<(String, Vec<u8>)> {
+    let (_, json) = os_hostlink::state::json(blob);
+    let value: serde_json::Value = serde_json::from_slice(json).ok()?;
+    parse_second(value.get("fields")?.get(SECOND_FIELD)?.as_str()?)
 }
 
 /// The original's saved state for a plugin state blob (see [`plugin_state_from_fl`]); `None` when it is not one.
