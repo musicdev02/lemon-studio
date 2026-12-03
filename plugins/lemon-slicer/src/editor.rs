@@ -25,7 +25,7 @@ use os_plugkit::MenuDef;
 use os_ui::kit::menu::{Mark, MenuItem, MenuStyle};
 
 use crate::params::{self, SlicerParams, NAMES};
-use crate::state::{State, H_BEATS, H_BPM, H_METHOD, STRETCH_METHODS, T_AUTO_DUMP};
+use crate::state::{Slice, State, H_BEATS, H_BPM, H_METHOD, STRETCH_METHODS, T_AUTO_DUMP};
 use crate::view::{self, Target, ViewState};
 use crate::{dump, slicing, Shared};
 
@@ -141,6 +141,8 @@ pub enum Cmd {
     Method(i32),
     Dump(dump::Mode),
     AutoDump,
+    SplitAt(u32),
+    JoinPrevious(usize),
     SaveSlice,
     SendSlice,
     /// The chosen slice's root key (−1 = its own).
@@ -154,7 +156,7 @@ pub enum MenuReq {
     Method,
     Dump,
     Key,
-    SliceAudio,
+    SliceAudio(usize),
     About,
 }
 
@@ -353,11 +355,12 @@ impl Logic {
             (Target::Dump, Btn::Left | Btn::Right) => acts.push(Act::Menu(MenuReq::Dump, view::DUMP.x, view::DUMP.bottom())),
             (Target::Well, Btn::Left | Btn::Right) if has => {
                 let st = self.state();
-                let i = slice_at(&st, view::frame_at(x, self.frames()));
+                let frame = view::frame_at(x, self.frames());
+                let i = slice_at(&st, frame);
                 if i < st.slices.len() {
                     self.view.chosen = i;
                     if btn == Btn::Right {
-                        acts.push(Act::Menu(MenuReq::SliceAudio, x, y));
+                        acts.push(Act::Menu(MenuReq::SliceAudio(frame), x, y));
                     } else {
                         self.view.pressed = Some(Target::Well);
                         let key = u8::try_from(st.key_of(i)).ok().filter(|&k| k < 128);
@@ -533,7 +536,15 @@ impl Logic {
                     m.submenu(&format!("Octave {oct}"), sub, Cmd::None);
                 }
             }
-            MenuReq::SliceAudio => {
+            MenuReq::SliceAudio(frame) => {
+                let st = self.state();
+                let frames = self.frames();
+                let index = slice_at(&st, *frame);
+                let split = u32::try_from(*frame).ok().filter(|&f| split_index(&st, frames, f).is_some());
+                m.add(MenuItem::item("Split slice here").enabled(split.is_some()),
+                    split.map_or(Cmd::None, Cmd::SplitAt));
+                m.add(MenuItem::item("Join with previous slice").enabled(can_join(&st, frames, index)), Cmd::JoinPrevious(index));
+                m.sep(Cmd::None);
                 m.add(MenuItem::item("Save slice as WAV…"), Cmd::SaveSlice);
                 if self.hosted {
                     m.add(MenuItem::item("Send slice to Sampler"), Cmd::SendSlice);
@@ -571,6 +582,24 @@ impl Logic {
                 let mut st = self.state();
                 st.set_switch(T_AUTO_DUMP, !st.switch(T_AUTO_DUMP));
                 self.commit(&st);
+            }
+            Cmd::SplitAt(frame) => {
+                let mut st = self.state();
+                if let Some(index) = split_index(&st, self.frames(), frame) {
+                    let mut slice = Slice::at(frame);
+                    slice.flags = u8::from(st.slices[index - 1].reversed());
+                    st.slices.insert(index, slice);
+                    self.view.chosen = index;
+                    self.commit(&st);
+                }
+            }
+            Cmd::JoinPrevious(index) => {
+                let mut st = self.state();
+                if can_join(&st, self.frames(), index) {
+                    st.slices.remove(index);
+                    self.view.chosen = index - 1;
+                    self.commit(&st);
+                }
             }
             Cmd::SaveSlice => return vec![Act::SaveSlice(self.chosen(&self.state()))],
             Cmd::SendSlice if self.hosted => return vec![Act::SendSlice(self.chosen(&self.state()))],
@@ -777,6 +806,23 @@ impl Logic {
 /// The slice the frame is in (the last one starting at or before it).
 pub fn slice_at(st: &State, frame: usize) -> usize {
     st.slices.iter().rposition(|s| s.start as usize <= frame).unwrap_or(0)
+}
+
+/// The location of a playable new slice, strictly inside its parent range.
+fn split_index(st: &State, frames: usize, frame: u32) -> Option<usize> {
+    // Default slice keys start at MIDI 60.
+    if st.slices.len() >= 128 - 60 || frame as usize >= frames {
+        return None;
+    }
+    let index = slice_at(st, frame as usize);
+    let slice = st.slices.get(index)?;
+    let next = st.slices.get(index + 1);
+    (frame > slice.start && next.is_none_or(|s| frame < s.start)).then_some(index + 1)
+}
+
+fn can_join(st: &State, frames: usize, index: usize) -> bool {
+    let Some(previous) = index.checked_sub(1).and_then(|i| st.slices.get(i)) else { return false };
+    st.slices.get(index).is_some_and(|s| (s.start as usize) < frames && s.start > previous.start)
 }
 
 /// The low and high of the summed channels in `cols` columns.
@@ -1519,6 +1565,78 @@ mod tests {
     }
 
     #[test]
+    fn waveform_split_and_join_edit_the_audible_slice_ranges() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Manual markers.wav");
+        let mut wav = Vec::new();
+        os_engine::wav::write_f32_stereo_header(&mut wav, 44100, 128).unwrap();
+        for frame in 0..128 {
+            let amplitude: f32 = if frame < 32 { 0.25 } else if frame < 64 { 0.5 } else { 0.75 };
+            wav.extend_from_slice(&amplitude.to_le_bytes());
+            wav.extend_from_slice(&(-amplitude).to_le_bytes());
+        }
+        std::fs::write(&path, &wav).unwrap();
+        let mut editor = logic();
+        editor.load(path.to_str().unwrap());
+        let mut original = editor.state();
+        original.slices = vec![Slice::at(0), Slice::at(64)];
+        original.slices[1].name = b"Third sound".to_vec();
+        original.slices[1].root = 79;
+        original.slices[1].flags = 0xa0;
+        original.tail.extend_from_slice(&[0xf4, 0x50, 0xc1]);
+        editor.commit(&original);
+        assert!(editor.take_edit());
+
+        let render = |editor: &Logic, key| {
+            let kit = editor.shared.kit.lock().unwrap().clone().unwrap();
+            let mut engine = crate::dsp::Engine::new(44100.0);
+            let (mut left, mut right) = ([0.0; 48], [0.0; 48]);
+            let settings = crate::dsp::Block { decay_ms: 0.0, declick: false, ..Default::default() };
+            engine.note_on(Some(&kit), Some(0), key, 1.0, None);
+            engine.render(Some(&kit), &mut left, &mut right, &settings);
+            (left, right)
+        };
+        assert_eq!(render(&editor, 61), ([0.0; 48], [0.0; 48]));
+        assert_eq!(render(&editor, 60).0[32], 0.5);
+        let y = view::WAVE.cy();
+        let x = view::WAVE.x + view::WAVE.w * 0.25;
+        let split = MenuReq::SliceAudio(32);
+        assert!(editor.down(x, y, Btn::Right, Mods::default(), false).contains(&Act::Menu(split.clone(), x, y)));
+        let command = editor.menu(&split).find("Split slice here").unwrap();
+        editor.pick(&split, command, x, y);
+        assert!(editor.take_edit());
+        assert!(!editor.take_edit());
+
+        let state = editor.state();
+        assert_eq!(editor.view.chosen, 1);
+        assert_eq!(state.slices, [original.slices[0].clone(), Slice::at(32), original.slices[1].clone()]);
+        assert_eq!(state.header, original.header);
+        assert_eq!(state.path, original.path);
+        assert_eq!(state.tail, original.tail);
+        assert_eq!(State::parse(&state.to_bytes()).unwrap(), state);
+        let (left, right) = render(&editor, 61);
+        assert_eq!((left[0], right[0]), (0.5, -0.5));
+        assert_eq!(render(&editor, 60).0[32], 0.0);
+        assert_eq!(render(&editor, 79).0[0], 0.75);
+
+        let command = editor.menu(&split).find("Split slice here").unwrap();
+        assert_eq!(command, Cmd::None);
+        editor.pick(&split, Cmd::SplitAt(32), x, y);
+        editor.pick(&split, Cmd::SplitAt(128), x, y);
+        editor.pick(&split, Cmd::JoinPrevious(0), x, y);
+        assert!(!editor.take_edit());
+        let command = editor.menu(&split).find("Join with previous slice").unwrap();
+        editor.pick(&split, command, x, y);
+        assert!(editor.take_edit());
+        assert!(!editor.take_edit());
+        assert_eq!(editor.state().to_bytes(), original.to_bytes());
+        assert_eq!(editor.view.chosen, 0);
+        assert_eq!(render(&editor, 60).0[32], 0.5);
+        assert_eq!(render(&editor, 61), ([0.0; 48], [0.0; 48]));
+        assert_eq!(std::fs::read(path).unwrap(), wav);
+    }
+
+    #[test]
     fn the_waveform_menu_exports_only_the_selected_slice_as_a_new_file() {
         let (mut l, source) = loaded("export-slice");
         assert!(l.take_edit()); // The source load was an editor change.
@@ -1527,9 +1645,10 @@ mod tests {
         let state = l.state().to_bytes();
         let x = view::WAVE.x + view::WAVE.w * 0.3;
         let y = view::WAVE.cy();
+        let req = MenuReq::SliceAudio(view::frame_at(x, l.frames()));
         let acts = l.down(x, y, Btn::Right, Mods::default(), false);
-        assert!(acts.contains(&Act::Menu(MenuReq::SliceAudio, x, y)));
-        let acts = l.pick(&MenuReq::SliceAudio, Cmd::SaveSlice, x, y);
+        assert!(acts.contains(&Act::Menu(req.clone(), x, y)));
+        let acts = l.pick(&req, Cmd::SaveSlice, x, y);
         assert_eq!(acts, [Act::SaveSlice(1)]);
         assert_eq!(dir.path().read_dir().unwrap().count(), 0);
 
@@ -1567,19 +1686,20 @@ mod tests {
         let original = std::fs::read(&source).unwrap();
         let transfer_row = |menu: &MenuDef<Cmd>| menu.items.iter().position(|item|
             matches!(item, MenuItem::Item { label, .. } if label == "Send slice to Sampler"));
-        assert!(transfer_row(&editor.menu(&MenuReq::SliceAudio)).is_none());
+        assert!(transfer_row(&editor.menu(&MenuReq::SliceAudio(0))).is_none());
         const PARENT: u64 = 987_654;
         let peer = Peer::register(PARENT, Vec::new(), (view::W, view::H), || {});
         let _host = Link::connect(PARENT as isize).unwrap();
         editor.hosted = peer.hosted();
         let x = view::WAVE.x + view::WAVE.w * 0.3;
         let y = view::WAVE.cy();
-        assert!(editor.down(x, y, Btn::Right, Mods::default(), false).contains(&Act::Menu(MenuReq::SliceAudio, x, y)));
+        let req = MenuReq::SliceAudio(view::frame_at(x, editor.frames()));
+        assert!(editor.down(x, y, Btn::Right, Mods::default(), false).contains(&Act::Menu(req.clone(), x, y)));
         editor.pick(&MenuReq::Key, Cmd::Root(72), x, y);
         assert!(editor.take_edit());
-        let menu = editor.menu(&MenuReq::SliceAudio);
+        let menu = editor.menu(&req);
         let row = transfer_row(&menu).unwrap();
-        let acts = editor.pick(&MenuReq::SliceAudio, menu.cmds[row].clone(), x, y);
+        let acts = editor.pick(&req, menu.cmds[row].clone(), x, y);
         let [Act::SendSlice(index)] = acts.as_slice() else { panic!("{acts:?}") };
         assert_eq!(*index, 1);
         let dir = tempfile::tempdir().unwrap();
