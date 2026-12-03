@@ -25729,6 +25729,107 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "stock-filter")]
+    fn automated_filter_exports_repeat_and_keep_a_manual_edit_made_during_render() {
+        use crate::playlist as pl;
+        use os_engine::effects::filter::{Settings, HIGH};
+        use os_model::{target, AutoMode, AutoPoint, Clip, ClipSource, Id, SlotPlugin};
+        use std::sync::{Arc, Mutex};
+
+        let root = std::env::temp_dir().join(format!("lemon-beta-filter-render-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let wave = root.join("Signal.wav");
+        let tone = (0..24_000).flat_map(|frame| {
+            let signal = (std::f32::consts::TAU * 2_000.0 / 48_000.0 * frame as f32).sin();
+            [0.5 * signal, 0.25 * signal]
+        }).collect::<Vec<_>>();
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&wave).unwrap(), 48_000, &tone).unwrap();
+
+        let mut app = App::new(None);
+        let mut project = test_project();
+        project.tempo = Some(120.0);
+        let mut filter = Settings::default();
+        filter.v[HIGH] = 0;
+        project.mixer[1].slots[0] = Some(SlotPlugin { id: Id::NONE, name: "Fruity Filter".into(), state: filter.to_state() });
+        app.state.session.project = crate::locked::Locked::new(project);
+        app.state.session.plugins.effects = crate::plugins::builtin_effects();
+        app.sync_effects();
+        app.params_tick();
+        pl::add_audio_clip_in(&mut app.state, wave.to_str().unwrap(), 0, 0, Some(1)).unwrap();
+        let effect = crate::plugins::fx_key(1, 0);
+        let cutoff = app.state.session.plugins.param_infos(effect).iter().position(|param| param.name == "Cutoff frequency").unwrap();
+        let target = target::slot_param(1, 0, cutoff as u16);
+        let hold = |beat, value| AutoPoint { mode: AutoMode::Hold, flag: 0, ..AutoPoint::new(beat, value) };
+        let row = pl::automation_channel(&mut app.state, target, "Filter Sweep", vec![
+            AutoPoint::new(0.0, 0.125), hold(0.5, 0.875), hold(1.0, 0.875),
+        ]);
+        let ch = app.state.session.project.channels[row].index;
+        pl::arr_mut(&mut app.state.session).clips.push(Clip::new(0, 96, 1, ClipSource::Channel(ch)));
+        let start = |app: &mut App, name| {
+            let mut job = crate::pattern_render_ui::job(&app.state, &root, name);
+            job.options.tail = crate::export::Tail::Cut;
+            app.start_export(job, true);
+        };
+        let finish = |app: &mut App, name| {
+            let message = finish_playlist_render(app);
+            assert!(message.starts_with("Exported"), "{message}");
+            os_engine::sample::load(&root.join(format!("{name}.wav"))).unwrap()
+        };
+        let equal = |a: &os_engine::sample::Sample, b: &os_engine::sample::Sample| {
+            assert_eq!(a.left.len(), b.left.len());
+            for (frame, (a, b)) in a.left.iter().zip(&a.right).zip(b.left.iter().zip(&b.right)).enumerate() {
+                assert_eq!(a, b, "stereo filter sample at frame {frame}");
+            }
+        };
+
+        start(&mut app, "First");
+        let first = finish(&mut app, "First");
+        let rms = |start, end| {
+            let energy = first.left[start..end].iter().map(|&sample| sample * sample).sum::<f32>();
+            (energy / (end - start) as f32).sqrt()
+        };
+        let eighth = first.rate as usize / 8;
+        assert!(rms(eighth * 3, eighth * 4) > 4.0 * rms(eighth, eighth * 2));
+        start(&mut app, "Repeat");
+        equal(&first, &finish(&mut app, "Repeat"));
+
+        // The worker waits for this instrument's reset before producing audio.
+        let gate = Arc::new(Mutex::new(os_engine::chain::Chain::new(Vec::new())));
+        let lock = gate.lock().unwrap();
+        let mut instruments = app.state.session.plugins.instruments();
+        instruments.push((999, gate.clone()));
+        app.state.session.transport.set_instruments(instruments);
+        start(&mut app, "During edit");
+        assert!(crate::params_ui::set_param_value(&mut app.state, effect, cutoff, 0.375));
+        drop(lock);
+        equal(&first, &finish(&mut app, "During edit"));
+        assert_eq!(crate::params_ui::param_value(&app.state, effect, cutoff), Some(0.375));
+
+        let lock = gate.lock().unwrap();
+        start(&mut app, "Cancelled");
+        app.cancel_export();
+        drop(lock);
+        assert_eq!(finish_playlist_render(&mut app), crate::export::CANCELLED);
+        assert!(!root.join("Cancelled.wav").exists());
+        assert_eq!(crate::params_ui::param_value(&app.state, effect, cutoff), Some(0.375));
+
+        start(&mut app, "After edit");
+        let edited = finish(&mut app, "After edit");
+        assert_ne!(edited.left[12], first.left[12], "the next job starts from the changed live parameter");
+        assert!(edited.left[eighth * 3..].iter().zip(&first.left[eighth * 3..]).all(|(a, b)| (a - b).abs() < 1e-5));
+
+        // A missing factory for a loaded stock effect must report failure without publishing an unfiltered file.
+        let factories = std::mem::take(&mut app.state.session.plugins.effects);
+        start(&mut app, "Unavailable");
+        assert_eq!(finish_playlist_render(&mut app), "Export failed: Could not find the built-in Lemon Filter for rendering");
+        assert!(!root.join("Unavailable.wav").exists());
+        app.state.session.plugins.effects = factories;
+        start(&mut app, "After failure");
+        equal(&edited, &finish(&mut app, "After failure"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn playlist_renders_apply_hosted_inserts_and_leave_the_master_on_consolidated_playback() {
         use crate::playlist as pl;
         use std::sync::{Arc, Mutex};

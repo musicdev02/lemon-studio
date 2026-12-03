@@ -869,7 +869,7 @@ impl Plugins {
             .collect()
     }
 
-    /// A render can automate a shared Balance instance to a different final value. Render the addressed stock slots
+    /// Automation of Balance or Filter can leave different values or glide state after a render. Render those slots
     /// from independent copies so the next stem starts from the same live settings, even after an interrupted job.
     pub fn render_effects(&self, project: &os_model::Project, rate: u32, options: &crate::export::Options) -> Result<crate::transport::RenderEffects, String> {
         use os_model::target::{self, Target};
@@ -887,17 +887,24 @@ impl Plugins {
             if !(if track == 0 { options.master_fx } else { options.insert_fx }) {
                 continue;
             }
-            let Some(live) = self.hosted.get(&fx_key(track, slot)).filter(|host| host.name == "Lemon Balance") else { continue };
-            let mut live = live.plugin.lock().map_err(|_| "Could not read Lemon Balance for rendering")?;
+            let Some(host) = self.hosted.get(&fx_key(track, slot))
+                .filter(|host| matches!(host.name.as_str(), "Lemon Balance" | "Lemon Filter"))
+            else { continue };
+            let name = &host.name;
+            let mut live = host.plugin.lock().map_err(|_| format!("Could not read {name} for rendering"))?;
             let desc = live.desc();
-            let Some(factory) = self.effects.iter().find(|effect| effect.desc == *desc && desc.path == executable) else { continue };
-            let state = live.save_state_now().ok_or("Could not read Lemon Balance settings for rendering")?;
+            if desc.path != executable {
+                continue;
+            }
+            let factory = self.effects.iter().find(|effect| effect.desc == *desc)
+                .ok_or_else(|| format!("Could not find the built-in {name} for rendering"))?;
+            let state = live.save_state_now().ok_or_else(|| format!("Could not read {name} settings for rendering"))?;
             drop(live);
             let plugin = factory.lib.clone().create(&factory.desc.id)?;
             {
-                let mut copy = plugin.lock().map_err(|_| "Could not open Lemon Balance for rendering")?;
+                let mut copy = plugin.lock().map_err(|_| format!("Could not open {name} for rendering"))?;
                 if !copy.load_state(&state) || !copy.activate(rate) {
-                    return Err("Could not initialize Lemon Balance for rendering".into());
+                    return Err(format!("Could not initialize {name} for rendering"));
                 }
                 copy.set_offline(options.hq);
             }
