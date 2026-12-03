@@ -82,4 +82,20 @@ def OnMidiMsg(event):
             device.midiOutMsg(midi.MIDI_CONTROLCHANGE, event.midiChan, 20, event.data2)
 ```
 
+### Mixer controls
+
+Import `mixer` to read or change the visible mixer tracks. Track 0 is Master, and the hidden Current utility track is outside this snapshot.
+
+| Call | Supported behavior |
+| --- | --- |
+| `mixer.trackNumber()` | Read the selected track |
+| `mixer.setTrackNumber(index, flags=-1)` | Select one track. Flags `-1` and `1` reveal the track when the mixer is visible. Use `0` to keep the current scroll position. |
+| `mixer.trackCount()`, `mixer.getTrackCount()` | Count the visible tracks, including Master |
+| `mixer.getTrackName(index, maxLen=-1)` | Read the mixer label, limited to 256 characters in the snapshot. Pass a nonnegative length to shorten it further. |
+| `mixer.getTrackVolume(index, mode=0)`, `mixer.setTrackVolume(index, volume, pickupMode=0)` | Read or set a normalized fader from 0 to 1. Mode 0 and pickup mode 0 are supported. |
+| `mixer.getTrackPan(index)`, `mixer.setTrackPan(index, pan, pickupMode=0)` | Read or set pan from −1 to 1 with pickup mode 0 |
+| `mixer.isTrackMuted(index)`, `mixer.muteTrack(index, value=-1)` | Read mute, toggle mute with `-1`, set mute with `1`, or unmute with `0` |
+
+The script reads the mixer at the start of each callback batch and sees its own edits in subsequent reads within that batch. Lemon Studio applies valid level and mute edits through the mixer as one Undo step. A newer change to a control the script writes, or a moved or missing target, rejects the batch. Mixer selection uses the regular selection control. Saved projects retain the resulting mix, with script activation and state kept in the current session.
+
 The compatibility subset uses the same batch process as the Lemon callback. Globals reset between batches, and extra FL modules, callbacks and messages remain unsupported. [FL Studio MIDI scripting reference](https://www.image-line.com/fl-studio-learning/fl-studio-online-manual/html/midi_scripting.htm)

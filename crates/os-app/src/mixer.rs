@@ -2377,6 +2377,12 @@ impl App {
         };
         let Some(t) = track.filter(|t| s.session.project.mixer.iter().any(|m| m.index == *t)) else { return };
         select(&mut self.state, t, false);
+        self.scroll_mixer_track_into_view(t);
+        self.invalidate();
+    }
+
+    /// Reveal a selected middle strip when the mixer is visible.
+    pub(crate) fn scroll_mixer_track_into_view(&mut self, t: u16) {
         // The master and the docked strips are fixed; a middle one scrolls into the mixer's last painted view.
         let place = crate::views::mixer::docks(&self.state).place(t).filter(|&(p, _)| p == 1);
         if let (Some(bar), Some((_, left))) = (self.bar(crate::app::Scroll::MixerX), place) {
@@ -2388,7 +2394,6 @@ impl App {
                 self.scroll_set(crate::app::Scroll::MixerX, left + w - bar.view);
             }
         }
-        self.invalidate();
     }
 }
 

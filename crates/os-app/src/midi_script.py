@@ -6,6 +6,7 @@
 
 import contextlib
 import json
+import math
 import sys
 import traceback
 from types import ModuleType, SimpleNamespace
@@ -86,7 +87,67 @@ def install_public_modules(daw, input_name):
     midi.MIDI_PROGRAMCHANGE = 0xC0
     midi.MIDI_CHANAFTERTOUCH = 0xD0
     midi.MIDI_PITCHBEND = 0xE0
+    midi.PIM_None = 0
     sys.modules.update(transport=transport, device=device, midi=midi)
+
+
+def install_mixer(daw, snapshot):
+    mixer = ModuleType("mixer")
+    tracks = snapshot["tracks"]
+    selected = snapshot["selected"]
+
+    def track(index):
+        if type(index) is not int or str(index) not in tracks:
+            raise ValueError(f"Mixer track {index!r} is outside the script snapshot")
+        return tracks[str(index)]
+
+    def select(index, flags=-1):
+        nonlocal selected
+        track(index)
+        if flags not in (-1, 0, 1):
+            raise ValueError("Mixer selection supports flags -1, 0 and 1")
+        daw._add(action="mixer_select", track=index, scroll=flags != 0)
+        selected = index
+
+    def name(index, maxLen=-1):
+        if type(maxLen) is not int or maxLen < -1:
+            raise ValueError("Mixer name length must be -1 or a nonnegative integer")
+        value = track(index)["name"]
+        return value if maxLen == -1 else value[:maxLen]
+
+    def volume(index, mode=0):
+        if mode != 0:
+            raise ValueError("Mixer volume supports normalized mode 0")
+        return track(index)["volume"]
+
+    def level(index, value, key, minimum, pickup):
+        if pickup != 0:
+            raise ValueError("Mixer script controls support pickup mode 0")
+        if type(value) not in (int, float) or not minimum <= value <= 1 or not math.isfinite(value):
+            raise ValueError(f"Mixer {key} must be finite and between {minimum} and 1")
+        entry = track(index)
+        daw._add(action="mixer_set", track=index, **{key: value})
+        entry[key] = value
+
+    def mute(index, value=-1):
+        if value not in (-1, 0, 1):
+            raise ValueError("Mixer mute supports -1 (toggle), 0 and 1")
+        entry = track(index)
+        muted = not entry["muted"] if value == -1 else bool(value)
+        daw._add(action="mixer_set", track=index, muted=muted)
+        entry["muted"] = muted
+
+    mixer.trackCount = mixer.getTrackCount = lambda: len(tracks)
+    mixer.trackNumber = lambda: selected
+    mixer.setTrackNumber = select
+    mixer.getTrackName = name
+    mixer.getTrackVolume = volume
+    mixer.setTrackVolume = lambda index, volume, pickupMode=0: level(index, volume, "volume", 0, pickupMode)
+    mixer.getTrackPan = lambda index: track(index)["pan"]
+    mixer.setTrackPan = lambda index, pan, pickupMode=0: level(index, pan, "pan", -1, pickupMode)
+    mixer.isTrackMuted = lambda index: track(index)["muted"]
+    mixer.muteTrack = mute
+    sys.modules["mixer"] = mixer
 
 
 def make_event(fields):
@@ -136,6 +197,7 @@ def run(payload):
         scope = {"__name__": "__main__", "__file__": payload["filename"]}
         daw = Daw(payload["has_output"], payload["playing"], payload["state"])
         install_public_modules(daw, payload["input_name"])
+        install_mixer(daw, payload["mixer"])
         handled = []
         with contextlib.redirect_stdout(console), contextlib.redirect_stderr(console):
             exec(compile(payload["source"], payload["filename"], "exec"), scope)

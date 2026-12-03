@@ -25,6 +25,8 @@ use crate::{
     script_python,
 };
 
+mod mixer;
+
 const MAX_WAITING: usize = 64;
 const MAX_COMMANDS: usize = 128;
 const MAX_STATE_BYTES: usize = 4096;
@@ -54,6 +56,7 @@ pub(crate) struct Controller {
 struct Batch {
     result: Receiver<Result<(Report, Arc<str>), String>>,
     deferred: Vec<Option<Ev>>,
+    mixer: Arc<mixer::Snapshot>,
 }
 
 struct Callback {
@@ -109,6 +112,8 @@ enum Command {
     Play,
     Stop,
     TogglePlay,
+    MixerSelect { track: u16, scroll: bool },
+    MixerSet { track: u16, volume: Option<f64>, pan: Option<f64>, muted: Option<bool> },
     SendMessage { midi_id: u8, channel: u8, data1: u8, data2: u8 },
 }
 
@@ -117,6 +122,7 @@ enum Effect {
     Stop,
     TogglePlay,
     Send([u8; 3]),
+    Mixer(mixer::Edit),
 }
 
 impl Command {
@@ -125,6 +131,8 @@ impl Command {
             Self::Play => Effect::Play,
             Self::Stop => Effect::Stop,
             Self::TogglePlay => Effect::TogglePlay,
+            Self::MixerSelect { track, scroll } => Effect::Mixer(mixer::Edit::Select { track, scroll }),
+            Self::MixerSet { track, volume, pan, muted } => Effect::Mixer(mixer::Edit::levels(track, volume, pan, muted)?),
             Self::SendMessage { midi_id, channel, data1, data2 } => {
                 if !(1..=16).contains(&channel) || data1 > 127 || data2 > 127 {
                     return Err("MIDI feedback requires a channel from 1 to 16 and data from 0 to 127".into());
@@ -174,7 +182,7 @@ pub(crate) fn start(app: &mut App, ports: Ports, path: PathBuf) {
         pending: None, waiting: VecDeque::new(), cancelled: Arc::default(),
         consume_cc: false, state: Default::default(), port, opened: Instant::now(),
     };
-    controller.launch(Vec::new(), output_enabled(app), playing(app));
+    controller.launch(Vec::new(), output_enabled(app), playing(app), mixer::Snapshot::take(&mut app.state));
     app.state.midi.script_label = Some("Checking script…".into());
     app.midi_script = Some(controller);
     app.invalidate();
@@ -301,6 +309,15 @@ pub(crate) fn tick(app: &mut App) {
             Ok(effects) => effects,
             Err(error) => return fail(app, error, &report.output),
         };
+        let snapshot = Arc::clone(&batch.mixer);
+        let edits = effects.iter().filter_map(|effect| match effect {
+            Effect::Mixer(edit) => Some(edit),
+            _ => None,
+        });
+        if let Err(error) = snapshot.apply(app, edits) {
+            return fail(app, error, &report.output);
+        }
+        let controller = app.midi_script.as_mut().expect("mixer commands leave the script enabled");
         controller.state = state;
         let batch = controller.pending.take().expect("checked");
         if !controller.ready {
@@ -327,7 +344,7 @@ pub(crate) fn tick(app: &mut App) {
     let Some(controller) = &mut app.midi_script else { return };
     if controller.pending.is_none() && !controller.waiting.is_empty() {
         let events = controller.waiting.drain(..).collect();
-        controller.launch(events, has_output, playing);
+        controller.launch(events, has_output, playing, mixer::Snapshot::take(&mut app.state));
     }
 }
 
@@ -344,6 +361,7 @@ fn apply(app: &mut App, effects: Vec<Effect>) {
             Effect::Stop => app.act(Action::Stop),
             Effect::TogglePlay => app.act(Action::Play),
             Effect::Send(bytes) => feedback.push(bytes),
+            Effect::Mixer(_) => {},
         }
     }
     if !feedback.is_empty() && let Some(port) = output(app) {
@@ -353,7 +371,7 @@ fn apply(app: &mut App, effects: Vec<Effect>) {
 }
 
 impl Controller {
-    fn launch(&mut self, callbacks: Vec<Callback>, has_output: bool, playing: bool) {
+    fn launch(&mut self, callbacks: Vec<Callback>, has_output: bool, playing: bool, mixer: mixer::Snapshot) {
         let (tx, rx) = mpsc::channel();
         let path = self.path.clone();
         let source = self.source.clone();
@@ -363,7 +381,8 @@ impl Controller {
         let state = self.state.clone();
         let (events, deferred): (Vec<_>, Vec<_>) = callbacks.into_iter().map(|call| (call.event, call.defer)).unzip();
         let initial = self.source.is_none();
-        self.pending = Some(Batch { result: rx, deferred });
+        let mixer = Arc::new(mixer);
+        self.pending = Some(Batch { result: rx, deferred, mixer: Arc::clone(&mixer) });
         let _ = std::thread::spawn(move || {
             let reply = (|| {
                 let source = source.map_or_else(|| script_python::load(&path), Ok)?;
@@ -376,6 +395,7 @@ impl Controller {
                     "initial": initial,
                     "events": events,
                     "state": state,
+                    "mixer": &*mixer,
                 });
                 let report = script_python::run(include_str!("midi_script.py"), &input, 64 * 1024, RUN_LIMIT, &cancelled, LOG)?;
                 Ok((report, source))
@@ -733,6 +753,126 @@ def OnMidiMsg(event):
             assert_eq!(generation(&app), initial);
             assert!(app.state.script_output.page(25).any(|line| line.contains(diagnostic)));
         }
+    }
+
+    const MIXER_RIG: &str = r#"
+import mixer
+import transport
+
+def OnMidiMsg(event):
+    if event.midiId != 0xB0:
+        return
+    if event.data1 == 30:
+        assert mixer.trackNumber() == 1
+        assert mixer.trackCount() == mixer.getTrackCount() and mixer.trackCount() > 2
+        assert mixer.getTrackName(0) == "Master"
+        assert mixer.getTrackName(2, 4) == "Test"
+        assert mixer.getTrackVolume(2) == 0.8 and mixer.getTrackPan(2) == 0
+        assert not mixer.isTrackMuted(2)
+        mixer.setTrackNumber(2)
+        mixer.setTrackVolume(2, 0.4)
+        mixer.setTrackPan(2, 1.0)
+        assert (mixer.trackNumber(), mixer.getTrackVolume(2), mixer.getTrackPan(2)) == (2, 0.4, 1.0)
+    elif event.data1 == 31:
+        mixer.muteTrack(2)
+        assert mixer.isTrackMuted(2)
+    elif event.data1 == 32:
+        transport.start()
+        mixer.setTrackVolume(2, 0)
+        mixer.setTrackPan(2, 1.1)
+"#;
+
+    #[test]
+    fn controller_mixer_snapshot_edits_stereo_undo_and_native_reopen() {
+        use os_engine::{Engine, PlayMode, SampleLibrary};
+        use os_model::{ChannelKind, Envelope, Note};
+        if !have_python() { return; }
+
+        let mut app = simulated_app();
+        app.state.selected_mixer = 1;
+        crate::edit::mixer::track_mut(&mut app.state.session, 2).unwrap().name = Some("Test tone bus".into());
+        let channel = &mut app.state.session.project.get_mut().channels[0];
+        channel.kind = ChannelKind::Sampler;
+        channel.sample_path = None;
+        channel.plugin = None;
+        channel.plugin_state = None;
+        channel.mixer_track = 2;
+        channel.enabled = true;
+        channel.envelopes[Envelope::VOLUME] = Envelope {
+            enabled: true, delay: 100, attack: 100, hold: 100, decay: 100, sustain: 128, release: 100,
+            ..Envelope::default()
+        };
+        let note = Note { length: 144, key: 64, ..Note::step(channel.index, 0) };
+        let pattern = crate::edit::patterns::pat_mut(&mut app.state.session, 1);
+        pattern.notes = vec![note];
+        app.mark_saved();
+        let history = app.state.session.history.done;
+        let fixture = Fixture::new(MIXER_RIG);
+        selected_fixture(&mut app, &fixture);
+        let peaks = |app: &App| {
+            let mut library = SampleLibrary::new(None);
+            let mut engine = Engine::new(&app.state.session.project, &mut library, 24_000, PlayMode::Pattern(1));
+            let mut pcm = Vec::new();
+            engine.render_ticks(96, &mut pcm);
+            pcm.chunks_exact(2).fold([0.0f32; 2], |[l, r], frame| [l.max(frame[0].abs()), r.max(frame[1].abs())])
+        };
+        let center = peaks(&app);
+        assert!(center[0] > 0.01 && (center[0] - center[1]).abs() < 0.001, "{center:?}");
+        let idle = |app: &App| app.midi_script.as_ref().is_some_and(|c| c.pending.is_none() && c.waiting.is_empty());
+        message(&mut app, "Controls", [0xb1, 30, 127]);
+        wait(&mut app, tick, idle);
+        assert_eq!(app.state.selected_mixer, 2);
+        assert_eq!(app.state.session.history.done, history + 1, "volume and pan share one edit");
+        let right = peaks(&app);
+        assert!(right[1] > 0.001 && right[1] < center[1] && right[0] < right[1] * 0.01, "{right:?}");
+        message(&mut app, "Controls", [0xb1, 31, 127]);
+        wait(&mut app, tick, idle);
+        assert_eq!(peaks(&app), [0.0, 0.0]);
+        assert_eq!(app.state.session.history.done, history + 2);
+        app.undo_key(false);
+        assert_eq!(peaks(&app), right);
+        app.undo_key(false);
+        assert_eq!(peaks(&app), center);
+        crate::history_ui::redo(&mut app.state);
+        assert_eq!(peaks(&app), right);
+
+        let path = fixture.0.with_extension("lemon");
+        assert!(app.save_to_result(path.clone()));
+        let mut opened = App::new(None);
+        crate::project_io::open_headless(&mut opened.state.session, &path).unwrap();
+        assert!(opened.midi_script.is_none());
+        assert_eq!(crate::mixer::volume(&opened.state.session, 2), 0.4);
+        let reopened = peaks(&opened);
+        assert!((reopened[1] - right[1]).abs() < 0.001 && reopened[0] < reopened[1] * 0.01, "{reopened:?}");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn controller_mixer_batch_rejects_stale_and_invalid_edits() {
+        if !have_python() { return; }
+        let mut app = simulated_app();
+        let fixture = Fixture::new(MIXER_RIG);
+        selected_fixture(&mut app, &fixture);
+        let initial = generation(&app);
+
+        message(&mut app, "Controls", [0xb1, 31, 127]);
+        tick(&mut app);
+        assert!(app.midi_script.as_ref().unwrap().pending.is_some());
+        app.act(Action::Mix(crate::mixer::MHit::Led(2)));
+        assert!(!crate::mixer::track(&app.state.session, 2).unwrap().enabled);
+        let user_history = app.state.session.history.done;
+        wait(&mut app, tick, |app| app.midi_script.is_none());
+        assert!(!crate::mixer::track(&app.state.session, 2).unwrap().enabled);
+        assert_eq!(app.state.session.history.done, user_history);
+        assert!(app.state.script_output.page(25).any(|line| line.contains("changed while the script ran")));
+
+        selected_fixture(&mut app, &fixture);
+        message(&mut app, "Controls", [0xb1, 32, 127]);
+        wait(&mut app, tick, |app| app.midi_script.is_none());
+        assert_eq!(crate::mixer::volume(&app.state.session, 2), 0.8);
+        assert_eq!(generation(&app), initial);
+        assert_eq!(app.state.session.history.done, user_history);
+        assert!(app.state.script_output.page(25).any(|line| line.contains("finite and between -1 and 1")));
     }
 
     #[cfg(all(feature = "midi-io", unix))]
