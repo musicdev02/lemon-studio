@@ -44,8 +44,12 @@ on:
         description: Completed beta packaging run to transfer to its draft release
         type: string
         default: ""
-      beta_log_job:
-        description: Failed beta packaging job whose compiler diagnostics should be shown as an annotation
+      beta_windows_only:
+        description: Retry the Windows beta package while keeping existing Linux and macOS packages
+        type: boolean
+        default: false
+      beta_windows_artifacts_run:
+        description: Completed Windows-only beta run to combine with the original Linux and macOS packages
         type: string
         default: ""
       preview_source_run:
@@ -66,7 +70,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: ${{ inputs.beta_log_job != '' && 'codex-dex-beta-diagnostics' || inputs.beta_candidate != '' && 'codex-dex-beta' || inputs.preview_source_run != '' && format('codex-dex-preview-{0}', inputs.preview_platforms) || 'release' }}
+  group: ${{ inputs.beta_windows_only && 'codex-dex-beta-windows' || inputs.beta_candidate != '' && 'codex-dex-beta' || inputs.preview_source_run != '' && format('codex-dex-preview-{0}', inputs.preview_platforms) || 'release' }}
   cancel-in-progress: false
 
 env:
@@ -77,7 +81,7 @@ jobs:
   plan:
     name: Plan
     # The schedule stays off until nightlies are turned on (docs/releasing.md), so merging this workflow publishes nothing.
-    if: inputs.beta_artifacts_run == '' && inputs.beta_log_job == '' && (github.event_name != 'schedule' || vars.NIGHTLIES == 'on')
+    if: inputs.beta_artifacts_run == '' && (github.event_name != 'schedule' || vars.NIGHTLIES == 'on')
     runs-on: ubuntu-latest
     outputs:
       channel: ${{ steps.plan.outputs.channel }}
@@ -104,6 +108,12 @@ jobs:
         run: |
           test "$BRANCH_PREVIEW" = true
           test -z "$SOURCE_RUN"
+
+      - name: Check Windows beta retry scope
+        if: inputs.beta_windows_only
+        env:
+          CANDIDATE: ${{ inputs.beta_candidate }}
+        run: test -n "$CANDIDATE"
 
       - name: Validate preview source
         id: recovery
@@ -151,7 +161,7 @@ jobs:
     strategy:
       fail-fast: ${{ !inputs.branch_preview }}
       matrix:
-        include: ${{ fromJSON(needs.plan.outputs.channel == 'beta' && '[{"name":"Windows","os":"windows-latest","platform":"windows-x86_64"},{"name":"Linux","os":"ubuntu-22.04","platform":"linux-x86_64"},{"name":"macOS Apple silicon","os":"macos-latest","platform":"macos-aarch64"},{"name":"macOS Intel","os":"macos-15-intel","platform":"macos-x86_64"}]' || inputs.preview_source_run != '' && inputs.preview_platforms == 'macos' && '[{"name":"macOS","os":"macos-15-intel","platform":"macos-aarch64"}]' || inputs.preview_source_run != '' && '[{"name":"Windows","os":"windows-latest","platform":"windows-x86_64"},{"name":"Linux","os":"ubuntu-22.04","platform":"linux-x86_64"}]' || '[{"name":"Windows","os":"windows-latest","platform":"windows-x86_64"},{"name":"Linux","os":"ubuntu-22.04","platform":"linux-x86_64"},{"name":"macOS","os":"macos-latest","platform":"macos-aarch64"}]') }}
+        include: ${{ fromJSON(needs.plan.outputs.channel == 'beta' && inputs.beta_windows_only && '[{"name":"Windows","os":"windows-latest","platform":"windows-x86_64"}]' || needs.plan.outputs.channel == 'beta' && '[{"name":"Windows","os":"windows-latest","platform":"windows-x86_64"},{"name":"Linux","os":"ubuntu-22.04","platform":"linux-x86_64"},{"name":"macOS Apple silicon","os":"macos-latest","platform":"macos-aarch64"},{"name":"macOS Intel","os":"macos-15-intel","platform":"macos-x86_64"}]' || inputs.preview_source_run != '' && inputs.preview_platforms == 'macos' && '[{"name":"macOS","os":"macos-15-intel","platform":"macos-aarch64"}]' || inputs.preview_source_run != '' && '[{"name":"Windows","os":"windows-latest","platform":"windows-x86_64"},{"name":"Linux","os":"ubuntu-22.04","platform":"linux-x86_64"}]' || '[{"name":"Windows","os":"windows-latest","platform":"windows-x86_64"},{"name":"Linux","os":"ubuntu-22.04","platform":"linux-x86_64"},{"name":"macOS","os":"macos-latest","platform":"macos-aarch64"}]') }}
     env:
       LEMON_CHANNEL: ${{ needs.plan.outputs.channel }}
       LEMON_VERSION: ${{ needs.plan.outputs.version }}
@@ -174,7 +184,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: release
-          cache-on-failure: ${{ inputs.preview_source_run != '' && inputs.preview_platforms == 'macos' }}
+          cache-on-failure: ${{ inputs.beta_windows_only || inputs.preview_source_run != '' && inputs.preview_platforms == 'macos' }}
 
       # First, so that Lemon Studio is built carrying it (crates/os-app/build.rs reads LEMON_UPDATER).
       - name: Build the updater
@@ -230,6 +240,19 @@ jobs:
             else
               cargo run --release --locked -p bundle-app
             fi
+          elif [ "$RUNNER_OS" = Windows ] && [ "$LEMON_CHANNEL" = beta ]; then
+            log="$RUNNER_TEMP/lemon-windows-build.log"
+            if ! CARGO_TERM_COLOR=never cargo build --release --locked -p lemonstudio > "$log" 2>&1; then
+              tail -70 "$log"
+              diagnostics=$(tail -65 "$log")
+              diagnostics=${diagnostics: -10000}
+              diagnostics=${diagnostics//%/%25}
+              diagnostics=${diagnostics//$'\r'/%0D}
+              diagnostics=${diagnostics//$'\n'/%0A}
+              printf '::error title=Windows compiler diagnostics::%s\n' "$diagnostics"
+              exit 1
+            fi
+            tail -12 "$log"
           else
             cargo build --release --locked -p lemonstudio
           fi
@@ -338,49 +361,9 @@ jobs:
           gh release upload "codex-dex-preview-${SOURCE_SHA:0:8}" \
             "$package" --repo "$GITHUB_REPOSITORY"
 
-  beta_diagnostics:
-    name: Read existing beta packaging diagnostics
-    if: inputs.beta_log_job != '' && inputs.beta_artifacts_run == ''
-    runs-on: ubuntu-latest
-    permissions:
-      actions: read
-    env:
-      GH_TOKEN: ${{ github.token }}
-      SOURCE_JOB: ${{ inputs.beta_log_job }}
-      CANDIDATE: ${{ inputs.beta_candidate }}
-    steps:
-      - name: Annotate the failed job's compiler output
-        run: |
-          set -euo pipefail
-          test "$GITHUB_REF" = refs/heads/codex-dex
-          [[ "$SOURCE_JOB" =~ ^[0-9]+$ && "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]]
-          source="repos/$GITHUB_REPOSITORY/actions/jobs/$SOURCE_JOB"
-          gh api "$source" | jq -e --arg sha "$CANDIDATE" '
-            .head_sha == $sha and .conclusion == "failure" and
-            (.name | IN("Windows", "Linux", "macOS Apple silicon", "macOS Intel"))
-          ' >/dev/null
-          gh api "$source/logs" > "$RUNNER_TEMP/beta-package-failure.log"
-          python3 - "$RUNNER_TEMP/beta-package-failure.log" <<'PY'
-          import re
-          import sys
-          from pathlib import Path
-
-          text = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
-          text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
-          lines = [re.sub(r"^\S+Z ", "", line) for line in text.splitlines()]
-          context = set()
-          for index, line in enumerate(lines):
-              if re.search(r"\berror(?:\[[A-Z]\d+\])?:|fatal error|LNK\d+|could not compile", line, re.I):
-                  context.update(range(max(0, index - 1), min(len(lines), index + 13)))
-          selected = [lines[i] for i in sorted(context)] or lines[-55:]
-          summary = "\n".join(selected)[-12000:]
-          summary = summary.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-          print(f"::notice title=Packaging compiler diagnostics::{summary}")
-          PY
-
   stage_beta:
     name: Transfer verified beta packages
-    if: inputs.beta_artifacts_run != '' && inputs.beta_log_job == ''
+    if: inputs.beta_artifacts_run != ''
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -388,6 +371,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       SOURCE_RUN: ${{ inputs.beta_artifacts_run }}
+      WINDOWS_RUN: ${{ inputs.beta_windows_artifacts_run }}
       CANDIDATE: ${{ inputs.beta_candidate }}
     steps:
       - name: Attach the existing packages to the draft release
@@ -396,23 +380,43 @@ jobs:
           test "$GITHUB_REF" = refs/heads/codex-dex
           [[ "$SOURCE_RUN" =~ ^[0-9]+$ && "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]]
           source="repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN"
-          gh api "$source" | jq -e --arg sha "$CANDIDATE" '
-            .head_branch == "codex-dex" and .event == "workflow_dispatch" and
-            .path == ".github/workflows/release.yml" and .head_sha == $sha and .conclusion == "success"
-          ' >/dev/null
-          gh api "$source/jobs" | jq -e '
-            [.jobs[] | select(.conclusion == "success" and
-              any(.steps[]; .name == "Verify the packaged beta executable" and .conclusion == "success")) | .name]
-            | sort == ["Linux", "Windows", "macOS Apple silicon", "macOS Intel"]
-          ' >/dev/null
+          source_sha=$(gh api "$source" | jq -er --arg sha "$CANDIDATE" --arg windows "$WINDOWS_RUN" '
+            select(.head_branch == "codex-dex" and .event == "workflow_dispatch" and
+              .path == ".github/workflows/release.yml" and .status == "completed" and
+              (if $windows == "" then .head_sha == $sha and .conclusion == "success"
+               else .conclusion == "success" or .conclusion == "failure" end)) | .head_sha
+          ')
+          verified_jobs() {
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$1/jobs" | jq -e --argjson expected "$2" '
+              [.jobs[] | select(.conclusion == "success" and
+                any(.steps[]; .name == "Verify the packaged beta executable" and .conclusion == "success")) | .name]
+              | sort == ($expected | sort)
+            ' >/dev/null
+          }
+          if [ -n "$WINDOWS_RUN" ]; then
+            [[ "$WINDOWS_RUN" =~ ^[0-9]+$ && "$source_sha" =~ ^[0-9a-f]{40}$ ]]
+            gh api "repos/$GITHUB_REPOSITORY/compare/$source_sha...$CANDIDATE" | jq -e '
+              (.status == "ahead" or .status == "identical") and
+              all(.files[]; .filename == ".github/workflows/release.yml")
+            ' >/dev/null
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$WINDOWS_RUN" | jq -e --arg sha "$CANDIDATE" '
+              .head_branch == "codex-dex" and .event == "workflow_dispatch" and
+              .path == ".github/workflows/release.yml" and .head_sha == $sha and .conclusion == "success"
+            ' >/dev/null
+            verified_jobs "$SOURCE_RUN" '["Linux", "macOS Apple silicon", "macOS Intel"]'
+            verified_jobs "$WINDOWS_RUN" '["Windows"]'
+          else
+            verified_jobs "$SOURCE_RUN" '["Linux", "Windows", "macOS Apple silicon", "macOS Intel"]'
+          fi
           tag="codex-dex-beta-${CANDIDATE:0:8}"
           gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,targetCommitish |
             jq -e --arg sha "$CANDIDATE" '.isDraft and .isPrerelease and .targetCommitish == $sha' >/dev/null
 
           dist=$(mktemp -d)
-          for platform in linux-x86_64 windows-x86_64 macos-aarch64 macos-x86_64; do
+          for platform in linux-x86_64 macos-aarch64 macos-x86_64; do
             gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name "$platform" --dir "$dist"
           done
+          gh run download "${WINDOWS_RUN:-$SOURCE_RUN}" --repo "$GITHUB_REPOSITORY" --name windows-x86_64 --dir "$dist"
           cd "$dist"
           arm=(LemonStudio-*-macos-aarch64.zip)
           intel=(LemonStudio-*-macos-x86_64.zip)
