@@ -1,0 +1,21 @@
+OSPRESET 1
+plugin=Lemon Step Gate	id=clap:org.lemonstudio.lemon-step-gate	format=clap	body=params
+Step rate = 3
+Amount = 100
+Edge fade = 2
+Step 1 = 0
+Step 2 = 55
+Step 3 = 100
+Step 4 = 30
+Step 5 = 0
+Step 6 = 55
+Step 7 = 100
+Step 8 = 30
+Step 9 = 0
+Step 10 = 55
+Step 11 = 100
+Step 12 = 30
+Step 13 = 0
+Step 14 = 55
+Step 15 = 100
+Step 16 = 30

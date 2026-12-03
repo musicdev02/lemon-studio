@@ -774,6 +774,67 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "stock-step-gate")]
+    #[test]
+    fn step_gate_preset_plays_from_bar_position_and_reopens_with_automation() {
+        use crate::{plugins, project_io, session::Session, settings_file::SettingsStore, transport::Transport};
+        use os_engine::TransportInfo;
+
+        let mut project = crate::projects::test_project();
+        let track = project.mixer.iter_mut().find(|track| track.index == 1).unwrap();
+        track.slots[0] = Some(plugins::new_slot("Lemon Step Gate"));
+        let new_session = |project| {
+            let mut session = Session::new(project, Transport::new(None), SettingsStore::memory());
+            session.plugins.effects = plugins::builtin_effects();
+            session
+        };
+        let mut session = new_session(project);
+        let index = session.plugins.effect_index("Lemon Step Gate").unwrap();
+        session.plugins.create_effect(1, 0, index, None).unwrap();
+        crate::control::settle_in(&mut session);
+        let key = plugins::fx_key(1, 0);
+        let preset = factory(&session.settings, "Lemon Step Gate").into_iter().find(|p| p.name == "Offbeat Pulse").unwrap();
+        assert_eq!(load_with(&mut session, key, &preset.path, false).as_deref(), Some("Preset: Offbeat Pulse"));
+        let clip = TransportInfo {
+            playing: true, tempo: 120.0, frame: 0, beats: 0.0, bar_start: 0.0, bar: 0,
+            numerator: 4, denominator: 4, looping: Some((0.0, 4.0)),
+        };
+        let render = |session: &Session, count: usize| {
+            let mut plugin = session.plugins.hosted[&key].plugin.lock().unwrap();
+            let (mut left, mut right) = (vec![0.25; count], vec![-0.125; count]);
+            plugin.transport_fx(&clip);
+            plugin.process_fx(48_000, &mut left, &mut right);
+            (left, right)
+        };
+        let (left, right) = render(&session, 6400);
+        assert!(left[..6000].iter().chain(&right[..6000]).all(|&s| s == 0.0));
+        assert!((left[6399] - 0.1375).abs() < 1e-7 && (right[6399] + 0.06875).abs() < 1e-7);
+
+        {
+            let mut plugin = session.plugins.hosted[&key].plugin.lock().unwrap();
+            let find = |name| (0..plugin.param_count()).find_map(|i| plugin.param_info(i).filter(|p| p.name == name).map(|p| (i, p.id))).unwrap();
+            let (_, edge) = find("Edge fade");
+            let (step, _) = find("Step 1");
+            assert!(plugin.set_param(edge, 0.0));
+            plugin.param_fx(32, step as u32, 1.0);
+        }
+        let (left, right) = render(&session, 64);
+        assert!(left[..32].iter().chain(&right[..32]).all(|&s| s == 0.0));
+        assert!(left[32..].iter().all(|&s| s == 0.25) && right[32..].iter().all(|&s| s == -0.125));
+
+        assert_eq!(load_with(&mut session, key, &preset.path, false).as_deref(), Some("Preset: Offbeat Pulse"));
+        let expected = render(&session, 6400);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("Gate.lemon");
+        let (saved, notice) = project_io::save(&mut session, &path);
+        assert!(saved.is_ok(), "{notice}");
+        let mut reopened = new_session(os_model::Project::default());
+        project_io::open_headless(&mut reopened, &path).unwrap();
+        crate::project_plugins::sync_wrapped(&mut reopened);
+        reopened.plugins.set_offline(true);
+        assert_eq!(render(&reopened, 6400), expected);
+    }
+
     /// Every parameter a factory preset of a built-in plugin lists is one that plugin has, and it is in range.
     #[test]
     fn factory_presets_of_built_in_plugins_name_their_parameters() {

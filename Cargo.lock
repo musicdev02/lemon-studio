@@ -2203,6 +2203,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemon-step-gate"
+version = "0.0.1"
+dependencies = [
+ "lemon-small-fx",
+ "nih_plug",
+ "os-plugkit",
+]
+
+[[package]]
 name = "lemon-stereo-enhancer"
 version = "0.0.1"
 dependencies = [
@@ -3102,6 +3111,7 @@ dependencies = [
  "lemon-small-fx",
  "lemon-soft-clipper",
  "lemon-soundfont",
+ "lemon-step-gate",
  "lemon-stereo-enhancer",
  "lemon-stereo-shaper",
  "lemon-transient-processor",
@@ -3298,6 +3308,7 @@ dependencies = [
  "lemon-small-fx",
  "lemon-soft-clipper",
  "lemon-soundfont",
+ "lemon-step-gate",
  "lemon-stereo-enhancer",
  "lemon-stereo-shaper",
  "lemon-transient-processor",

@@ -13,7 +13,7 @@ path = "src/main.rs"
 default = [
     "vst3", "vst2", "export-flac", "export-mp3", "export-ogg", "midi-io", "device", "fl-native", "rpc", "plugin-windows",
     "stock-soft-clipper", "stock-fast-distortion", "stock-balance", "stock-stereo-enhancer",
-    "stock-transient-processor", "stock-chorus", "stock-stereo-shaper", "stock-filter", "stock-flanger",
+    "stock-transient-processor", "stock-chorus", "stock-step-gate", "stock-stereo-shaper", "stock-filter", "stock-flanger",
     "stock-phaser", "stock-peak-controller", "stock-formula-controller", "stock-vocoder", "stock-limiter",
     "stock-reverb", "stock-delay", "stock-pulp-filter", "stock-press", "stock-parametric-eq-2", "stock-drop",
     "stock-trio", "stock-citrus", "stock-smith", "stock-slicer", "stock-drum-sampler", "stock-soundfont",
@@ -43,6 +43,7 @@ stock-balance = ["os-app/stock-balance"]
 stock-stereo-enhancer = ["os-app/stock-stereo-enhancer"]
 stock-transient-processor = ["os-app/stock-transient-processor"]
 stock-chorus = ["os-app/stock-chorus"]
+stock-step-gate = ["os-app/stock-step-gate"]
 stock-stereo-shaper = ["os-app/stock-stereo-shaper"]
 stock-filter = ["os-app/stock-filter"]
 stock-flanger = ["os-app/stock-flanger"]

@@ -843,6 +843,7 @@ mod tests {
             cfg!(feature = "stock-formula-controller"),
             cfg!(feature = "stock-vocoder"),
             cfg!(feature = "stock-drop"),
+            cfg!(feature = "stock-step-gate"),
         ];
         let want: Vec<_> = FILE_MAPPED.into_iter().chain(LINKED_EFFECTS).zip(enabled)
             .filter_map(|(name, enabled)| enabled.then_some(name)).collect();

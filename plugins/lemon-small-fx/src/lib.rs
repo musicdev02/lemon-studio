@@ -33,6 +33,8 @@ pub mod phaser;
 pub mod soft_clipper;
 pub mod stereo_enhancer;
 pub mod stereo_shaper;
+pub mod step_gate;
+mod step_gate_dsp;
 pub mod ticks;
 pub mod transient_processor;
 pub mod view;
@@ -135,6 +137,8 @@ pub trait Sound: Send {
     fn set_sample_rate(&mut self, rate: u32);
     /// Forgets what the sound holds (a delay line), as at the start of a song.
     fn reset(&mut self);
+    /// The transport for effects that derive their phase from the project.
+    fn follow_transport(&mut self, _transport: &Transport) {}
     fn process(&mut self, left: &mut [f32], right: &mut [f32]);
     fn process_aux(&mut self, left: &mut [f32], right: &mut [f32], aux_l: &mut [f32], aux_r: &mut [f32]) {
         self.process(left, right);
@@ -217,6 +221,8 @@ pub trait Kind: 'static + Send + Sync {
     const VST3_CLASS_ID: [u8; 16];
     const VST3_SUBCATEGORIES: &'static [Vst3SubCategory];
     const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[STEREO_LAYOUT];
+    const USES_TRANSPORT: bool = false;
+    const SAMPLE_ACCURATE_AUTOMATION: bool = false;
 }
 
 /// What the audio thread and the editor share.
@@ -284,7 +290,7 @@ impl<K: Kind> Plugin for SmallFx<K> {
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
 
     const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = K::AUDIO_IO_LAYOUTS;
-    const SAMPLE_ACCURATE_AUTOMATION: bool = false;
+    const SAMPLE_ACCURATE_AUTOMATION: bool = K::SAMPLE_ACCURATE_AUTOMATION;
 
     type SysExMessage = ();
     type BackgroundTask = ();
@@ -320,10 +326,13 @@ impl<K: Kind> Plugin for SmallFx<K> {
         }
     }
 
-    fn process(&mut self, buffer: &mut Buffer, aux: &mut AuxiliaryBuffers, _ctx: &mut impl ProcessContext<Self>) -> ProcessStatus {
+    fn process(&mut self, buffer: &mut Buffer, aux: &mut AuxiliaryBuffers, ctx: &mut impl ProcessContext<Self>) -> ProcessStatus {
         let s = self.settings();
         let Some(dsp) = &mut self.dsp else { return ProcessStatus::Normal };
         dsp.set(&s[..K::SPEC.settings.len()]);
+        if K::USES_TRANSPORT {
+            dsp.follow_transport(ctx.transport());
+        }
         let out = buffer.as_slice();
         if out.len() < 2 {
             return ProcessStatus::Normal;
@@ -354,7 +363,7 @@ impl<K: Kind> Vst3Plugin for SmallFx<K> {
 mod tests {
     use super::*;
 
-    pub const SPECS: [&Spec; 13] = [
+    pub const SPECS: [&Spec; 14] = [
         soft_clipper::SPEC,
         fast_distortion::SPEC,
         balance::SPEC,
@@ -368,6 +377,7 @@ mod tests {
         peak_controller::SPEC,
         formula_controller::SPEC,
         vocoder::SPEC,
+        step_gate::SPEC,
     ];
 
     /// Every effect: ids unique, starts inside the ranges, a control per setting, the plugin ids distinct.
@@ -402,6 +412,7 @@ mod tests {
             <filter::LemonFilter as ClapPlugin>::CLAP_ID,
             <flanger::LemonFlanger as ClapPlugin>::CLAP_ID,
             <phaser::LemonPhaser as ClapPlugin>::CLAP_ID,
+            <step_gate::LemonStepGate as ClapPlugin>::CLAP_ID,
         ];
         let classes = [
             <soft_clipper::LemonSoftClipper as Vst3Plugin>::VST3_CLASS_ID,
@@ -414,6 +425,7 @@ mod tests {
             <filter::LemonFilter as Vst3Plugin>::VST3_CLASS_ID,
             <flanger::LemonFlanger as Vst3Plugin>::VST3_CLASS_ID,
             <phaser::LemonPhaser as Vst3Plugin>::VST3_CLASS_ID,
+            <step_gate::LemonStepGate as Vst3Plugin>::VST3_CLASS_ID,
         ];
         for i in 0..ids.len() {
             for j in i + 1..ids.len() {

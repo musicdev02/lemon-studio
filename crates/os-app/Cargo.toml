@@ -9,7 +9,7 @@ license.workspace = true
 default = [
     "vst3", "vst2", "export-flac", "export-mp3", "export-ogg", "midi-io", "device", "fl-native", "rpc", "plugin-windows",
     "stock-soft-clipper", "stock-fast-distortion", "stock-balance", "stock-stereo-enhancer",
-    "stock-transient-processor", "stock-chorus", "stock-stereo-shaper", "stock-filter", "stock-flanger",
+    "stock-transient-processor", "stock-chorus", "stock-step-gate", "stock-stereo-shaper", "stock-filter", "stock-flanger",
     "stock-phaser", "stock-peak-controller", "stock-formula-controller", "stock-vocoder", "stock-limiter",
     "stock-reverb", "stock-delay", "stock-pulp-filter", "stock-press", "stock-parametric-eq-2", "stock-drop",
     "stock-trio", "stock-citrus", "stock-smith", "stock-slicer", "stock-drum-sampler", "stock-soundfont",
@@ -39,6 +39,7 @@ stock-balance = ["os-session/stock-balance", "dep:lemon-balance"]
 stock-stereo-enhancer = ["os-session/stock-stereo-enhancer", "dep:lemon-stereo-enhancer"]
 stock-transient-processor = ["os-session/stock-transient-processor", "dep:lemon-transient-processor"]
 stock-chorus = ["os-session/stock-chorus", "dep:lemon-chorus"]
+stock-step-gate = ["os-session/stock-step-gate", "dep:lemon-step-gate"]
 stock-stereo-shaper = ["os-session/stock-stereo-shaper", "dep:lemon-stereo-shaper"]
 stock-filter = ["os-session/stock-filter", "dep:lemon-filter"]
 stock-flanger = ["os-session/stock-flanger", "dep:lemon-flanger"]
@@ -92,6 +93,7 @@ lemon-balance = { path = "../../plugins/lemon-balance", optional = true, feature
 lemon-stereo-enhancer = { path = "../../plugins/lemon-stereo-enhancer", optional = true, features = ["linked", "editor"] }
 lemon-transient-processor = { path = "../../plugins/lemon-transient-processor", optional = true, features = ["linked", "editor"] }
 lemon-chorus = { path = "../../plugins/lemon-chorus", optional = true, features = ["linked", "editor"] }
+lemon-step-gate = { path = "../../plugins/lemon-step-gate", optional = true, features = ["linked", "editor"] }
 lemon-small-fx = { path = "../../plugins/lemon-small-fx", features = ["editor"] }
 lemon-stereo-shaper = { path = "../../plugins/lemon-stereo-shaper", optional = true, features = ["linked", "editor"] }
 lemon-filter = { path = "../../plugins/lemon-filter", optional = true, features = ["linked", "editor"] }
