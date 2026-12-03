@@ -58,7 +58,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: ${{ inputs.preview_source_run != '' && format('codex-dex-preview-{0}', inputs.preview_platforms) || 'release' }}
+  group: ${{ inputs.beta_candidate != '' && 'codex-dex-beta' || inputs.preview_source_run != '' && format('codex-dex-preview-{0}', inputs.preview_platforms) || 'release' }}
   cancel-in-progress: false
 
 env:
