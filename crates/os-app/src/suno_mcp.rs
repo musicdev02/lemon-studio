@@ -194,11 +194,14 @@ impl Panel {
             return;
         }
         let Some(tool) = self.selected.and_then(|i| self.tools.get(i)) else { return };
-        self.result = None;
-        self.downloaded.clear();
-        self.selected_audio = 0;
         match serde_json::from_str::<Map<String, Value>>(&self.arguments) {
-            Ok(arguments) => self.action(Request::Call(tool.name.clone(), arguments.into()), "Waiting for the tool…"),
+            Ok(arguments) => {
+                let request = Request::Call(tool.name.clone(), arguments.into());
+                self.result = None;
+                self.downloaded.clear();
+                self.selected_audio = 0;
+                self.action(request, "Waiting for the tool…");
+            }
             Err(error) => self.status = format!("Arguments must be a JSON object. {error}"),
         }
     }

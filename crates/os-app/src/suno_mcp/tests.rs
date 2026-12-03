@@ -199,6 +199,10 @@ fn suno_panel_discovers_runs_downloads_and_writes_an_undoable_native_clip() {
     assert_eq!((audio.sample.left[0], audio.sample.right[0]), (0.25, -0.125));
     assert_eq!(audio.path.parent().unwrap(), directory.path().join("Generated/Suno"));
     let media_path = audio.path.clone();
+    enter(&mut app, Field::Arguments, "{invalid JSON");
+    app.act(Action::Suno(Act::Call));
+    assert!(app.state.suno.status.starts_with("Arguments must be a JSON object"));
+    assert_eq!(app.state.suno.downloaded[0].as_ref().unwrap().path, media_path);
     let old_steps = app.state.session.history.done();
     app.state.session.song_pos = 480;
     app.act(Action::Suno(Act::Insert));
