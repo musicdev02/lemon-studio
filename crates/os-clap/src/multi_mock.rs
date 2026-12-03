@@ -19,6 +19,7 @@ use clap_sys::ext::audio_ports::{clap_audio_port_info, clap_host_audio_ports, cl
     CLAP_AUDIO_PORTS_RESCAN_LIST, CLAP_EXT_AUDIO_PORTS, CLAP_PORT_MONO, CLAP_PORT_STEREO};
 use clap_sys::ext::gui::{clap_plugin_gui, clap_window, CLAP_EXT_GUI};
 use clap_sys::ext::params::{clap_host_params, clap_param_info, clap_plugin_params, CLAP_EXT_PARAMS, CLAP_PARAM_IS_AUTOMATABLE};
+use clap_sys::ext::render::{clap_plugin_render, CLAP_EXT_RENDER, CLAP_RENDER_OFFLINE, CLAP_RENDER_REALTIME};
 use clap_sys::ext::state::{clap_plugin_state, CLAP_EXT_STATE};
 use clap_sys::factory::plugin_factory::{clap_plugin_factory, CLAP_PLUGIN_FACTORY_ID};
 use clap_sys::host::clap_host;
@@ -34,6 +35,7 @@ pub const AUX_ONLY_ID: &CStr = c"org.lemonstudio.test.aux-only";
 pub const ERROR_ID: &CStr = c"org.lemonstudio.test.process-error";
 pub const LAYOUT_ID: &CStr = c"org.lemonstudio.test.dynamic-layout";
 pub const AUX_OUTPUT_ONLY_ID: &CStr = c"org.lemonstudio.test.auxiliary-outputs-only";
+pub const RENDER_ID: &CStr = c"org.lemonstudio.test.render-transition";
 pub const GAIN: u32 = 7;
 
 struct Shared<T>(T);
@@ -87,11 +89,17 @@ static AUX_OUTPUT_ONLY_DESC: Shared<clap_plugin_descriptor> = Shared(clap_plugin
     ..EFFECT_DESC.0
 });
 
+static RENDER_DESC: Shared<clap_plugin_descriptor> = Shared(clap_plugin_descriptor {
+    id: RENDER_ID.as_ptr(),
+    name: c"Render Transition Test".as_ptr(),
+    ..EFFECT_DESC.0
+});
+
 unsafe extern "C" fn port_count(p: *const clap_plugin, is_input: bool) -> u32 {
     match (is_input, unsafe { (*p).desc }) {
         (false, d) if ptr::eq(d, &LAYOUT_DESC.0) => 1 + u32::from(unsafe { gain_state(p) }.extra_output),
         (false, _) => 2,
-        (true, d) if ptr::eq(d, &LAYOUT_DESC.0) || ptr::eq(d, &AUX_OUTPUT_ONLY_DESC.0) => 1,
+        (true, d) if ptr::eq(d, &LAYOUT_DESC.0) || ptr::eq(d, &AUX_OUTPUT_ONLY_DESC.0) || ptr::eq(d, &RENDER_DESC.0) => 1,
         (true, d) if std::ptr::eq(d, &EFFECT_DESC.0) || std::ptr::eq(d, &ERROR_DESC.0) => 4,
         (true, d) if std::ptr::eq(d, &AUX_ONLY_DESC.0) => 2,
         _ => 0,
@@ -142,6 +150,7 @@ struct GainState {
     can_change_layout: bool,
     extra_output: bool,
     active: bool,
+    offline: bool,
 }
 
 unsafe fn gain_state<'a>(plugin: *const clap_plugin) -> &'a mut GainState {
@@ -246,6 +255,19 @@ unsafe extern "C" fn load(plugin: *const clap_plugin, stream: *const clap_istrea
 
 static STATE: clap_plugin_state = clap_plugin_state { save: Some(save), load: Some(load) };
 
+unsafe extern "C" fn set_render_mode(plugin: *const clap_plugin, mode: i32) -> bool {
+    if mode != CLAP_RENDER_REALTIME && mode != CLAP_RENDER_OFFLINE {
+        return false;
+    }
+    unsafe { gain_state(plugin) }.offline = mode == CLAP_RENDER_OFFLINE;
+    true
+}
+
+static RENDER: clap_plugin_render = clap_plugin_render {
+    has_hard_realtime_requirement: None,
+    set: Some(set_render_mode),
+};
+
 unsafe fn editor_edit(plugin: *const clap_plugin, value: f64) -> bool {
     let state = unsafe { gain_state(plugin) };
     state.pending_editor = Some(value);
@@ -317,9 +339,13 @@ unsafe extern "C" fn destroy(p: *const clap_plugin) {
     }
 }
 
-unsafe extern "C" fn activate(p: *const clap_plugin, _rate: f64, _min: u32, _max: u32) -> bool {
+unsafe extern "C" fn activate(p: *const clap_plugin, rate: f64, _min: u32, _max: u32) -> bool {
     if ptr::eq(unsafe { (*p).desc }, &LAYOUT_DESC.0) {
         unsafe { gain_state(p) }.active = true;
+    }
+    if ptr::eq(unsafe { (*p).desc }, &RENDER_DESC.0) {
+        let offline = unsafe { gain_state(p) }.offline;
+        return !((offline && rate == 48_000.0) || (!offline && rate == 44_100.0));
     }
     true
 }
@@ -333,7 +359,8 @@ unsafe extern "C" fn process(plugin: *const clap_plugin, p: *const clap_process)
         if !rejects {
             unsafe { param_flush(plugin, p.in_events, p.out_events) };
         }
-        *unsafe { gain(plugin) } as f32
+        let state = unsafe { gain_state(plugin) };
+        state.value as f32 * if state.offline { 0.25 } else { 1.0 }
     } else {
         2.0
     };
@@ -397,12 +424,13 @@ unsafe extern "C" fn get_extension(plugin: *const clap_plugin, id: *const c_char
         name if has_gain && name == CLAP_EXT_PARAMS => std::ptr::from_ref(&PARAMS).cast(),
         name if has_gain && name == CLAP_EXT_STATE => std::ptr::from_ref(&STATE).cast(),
         name if has_gain && name == CLAP_EXT_GUI => std::ptr::from_ref(&GUI).cast(),
+        name if name == CLAP_EXT_RENDER && ptr::eq(unsafe { (*plugin).desc }, &RENDER_DESC.0) => std::ptr::from_ref(&RENDER).cast(),
         _ => ptr::null(),
     }
 }
 
 unsafe extern "C" fn count(_: *const clap_plugin_factory) -> u32 {
-    6
+    7
 }
 
 unsafe extern "C" fn descriptor(_: *const clap_plugin_factory, i: u32) -> *const clap_plugin_descriptor {
@@ -413,6 +441,7 @@ unsafe extern "C" fn descriptor(_: *const clap_plugin_factory, i: u32) -> *const
         3 => &ERROR_DESC.0,
         4 => &LAYOUT_DESC.0,
         5 => &AUX_OUTPUT_ONLY_DESC.0,
+        6 => &RENDER_DESC.0,
         _ => ptr::null(),
     }
 }
@@ -425,14 +454,15 @@ unsafe extern "C" fn create(_: *const clap_plugin_factory, host: *const clap_hos
         id if id == ERROR_ID => &ERROR_DESC.0,
         id if id == LAYOUT_ID => &LAYOUT_DESC.0,
         id if id == AUX_OUTPUT_ONLY_ID => &AUX_OUTPUT_ONLY_DESC.0,
+        id if id == RENDER_ID => &RENDER_DESC.0,
         _ => return ptr::null(),
     };
     let dynamic_layout = ptr::eq(desc, &LAYOUT_DESC.0);
     Box::into_raw(Box::new(clap_plugin {
         desc,
-        plugin_data: if ptr::eq(desc, &ERROR_DESC.0) || dynamic_layout {
+        plugin_data: if ptr::eq(desc, &ERROR_DESC.0) || dynamic_layout || ptr::eq(desc, &RENDER_DESC.0) {
             Box::into_raw(Box::new(GainState {
-                value: 2.0, pending_editor: None, host, can_change_layout: false, extra_output: false, active: false,
+                value: 2.0, pending_editor: None, host, can_change_layout: false, extra_output: false, active: false, offline: false,
             })).cast()
         } else {
             ptr::null_mut()

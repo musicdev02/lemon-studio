@@ -1179,20 +1179,34 @@ impl Plugin {
 
     /// Switches the plugin between offline rendering (an export) and live playback through the CLAP render extension
     /// (UI thread). An active instance is reactivated around the switch, since plugins may read the mode when they
-    /// are activated. False when the plugin has no such switch or refused it.
+    /// are activated. An active instance must accept both the mode and activation for the switch to succeed.
     pub fn set_offline(&mut self, offline: bool) -> bool {
         if self.render.is_null() || self.offline == offline {
             return false;
         }
         let rate = self.rate;
+        let previous = self.offline;
         self.deactivate();
+        let switched = self.set_render_mode(offline);
+        if rate == 0 {
+            return switched;
+        }
+        if self.activate(rate) {
+            return switched && self.offline == offline;
+        }
+        // A refused switch back to realtime can still leave the original offline mode usable.
+        if self.offline != previous && self.set_render_mode(previous) {
+            self.activate_in_mode(rate);
+        }
+        false
+    }
+
+    /// Applies a render mode to an inactive instance (main thread).
+    fn set_render_mode(&mut self, offline: bool) -> bool {
         let mode = if offline { CLAP_RENDER_OFFLINE } else { CLAP_RENDER_REALTIME };
-        let ok = unsafe { (*self.render).set.is_some_and(|s| s(self.plugin, mode)) };
+        let ok = unsafe { self.render.as_ref().and_then(|render| render.set).is_some_and(|set| set(self.plugin, mode)) };
         if ok {
             self.offline = offline;
-        }
-        if rate != 0 {
-            self.activate(rate);
         }
         ok
     }
@@ -1203,6 +1217,14 @@ impl Plugin {
             return true;
         }
         self.deactivate();
+        if self.activate_in_mode(rate) {
+            return true;
+        }
+        // A plugin can accept offline mode before discovering that it cannot activate for this rate.
+        self.offline && self.set_render_mode(false) && self.activate_in_mode(rate)
+    }
+
+    fn activate_in_mode(&mut self, rate: u32) -> bool {
         self.read_ports();
         let ok = unsafe { (*self.plugin).activate.is_some_and(|a| a(self.plugin, f64::from(rate), 1, self.max_frames)) };
         if ok {
@@ -3034,6 +3056,59 @@ mod tests {
         plugin.param_out.extend([OutEv::Begin(id), OutEv::Value(id, 0.95), OutEv::End(id)]);
         assert!(plugin.load_state(&state));
         assert_eq!(plugin.take_param_events(), [ParamEvent::Begin(id), ParamEvent::End(id)]);
+    }
+
+    fn render_transition_plugin() -> Plugin {
+        let lib = match std::env::var_os("OS_CLAP_RENDER_ACTIVATION_FIXTURE") {
+            Some(path) => Library::load(Path::new(&path)),
+            None => {
+                let entry = (&multi_mock::ENTRY as *const clap_plugin_entry).cast();
+                unsafe { Library::from_entry(entry, Path::new("Render Transition Test.clap")) }
+            }
+        }.unwrap();
+        Plugin::new(&lib, multi_mock::RENDER_ID.to_str().unwrap()).unwrap()
+    }
+
+    fn render_transition_audio(plugin: &mut Plugin, rate: u32) -> (bool, f32, f32, f32, f32) {
+        use os_engine::HostedEffect as _;
+        let (mut l, mut r) = ([0.25; 64], [-0.125; 64]);
+        let mut aux = [9.0; 128];
+        let rendered = plugin.process_fx_buses(rate, &mut l, &mut r, &[], &mut aux);
+        (rendered, l[0], r[0], aux[0], aux[64])
+    }
+
+    #[test]
+    fn refused_clap_offline_activation_keeps_realtime_audio_and_automation() {
+        use os_engine::HostedEffect as _;
+        let mut plugin = render_transition_plugin();
+        assert!(plugin.activate(48_000));
+        assert_eq!(render_transition_audio(&mut plugin, 48_000), (true, 0.5, -0.25, 0.5, -0.5));
+        plugin.param_fx(0, 0, 0.75);
+        let switched = plugin.set_offline(true);
+        let fallback = render_transition_audio(&mut plugin, 48_000);
+        eprintln!("CLAP refused offline activation, switched={switched}, first fallback audio {fallback:?}");
+        assert_eq!(fallback, (true, 0.375, -0.1875, 0.5, -0.5));
+        assert!(!switched);
+
+        assert!(plugin.activate(96_000));
+        assert!(plugin.set_offline(true));
+        assert_eq!(render_transition_audio(&mut plugin, 96_000), (true, 0.09375, -0.046875, 0.5, -0.5));
+        assert!(plugin.set_offline(false));
+        assert_eq!(render_transition_audio(&mut plugin, 96_000), (true, 0.375, -0.1875, 0.5, -0.5));
+    }
+
+    #[test]
+    fn clap_render_activation_recovers_before_first_use_and_when_returning_to_realtime() {
+        let mut plugin = render_transition_plugin();
+        assert!(plugin.set_offline(true));
+        assert!(plugin.activate(48_000));
+        assert_eq!(render_transition_audio(&mut plugin, 48_000), (true, 0.5, -0.25, 0.5, -0.5));
+
+        assert!(!plugin.set_offline(true));
+        let mut offline = render_transition_plugin();
+        assert!(offline.set_offline(true) && offline.activate(44_100));
+        assert!(!offline.set_offline(false));
+        assert_eq!(render_transition_audio(&mut offline, 44_100), (true, 0.125, -0.0625, 0.5, -0.5));
     }
 
     #[test]
