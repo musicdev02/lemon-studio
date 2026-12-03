@@ -1006,6 +1006,16 @@ impl Plugin {
         }
     }
 
+    /// Completes an audio restart after a main-thread processor call. Other notifications still go through idle.
+    fn finish_requested_audio_setup(&mut self) {
+        const AUDIO_RESTART: i32 = IO_CHANGED | LATENCY_CHANGED;
+        let flags = self.shared.restart.fetch_and(!AUDIO_RESTART, Ordering::AcqRel) & AUDIO_RESTART;
+        if flags != 0 {
+            let wanted = self.wanted_rate.swap(0, Ordering::AcqRel);
+            self.refresh_audio_setup(flags, wanted);
+        }
+    }
+
     /// UI-thread housekeeping: restart requests, rate changes, the processor's parameter output, edits waiting for a
     /// stream.
     pub fn idle(&mut self) {
@@ -1083,10 +1093,14 @@ impl Plugin {
             self.auto.retain(|p| p.waits_for_audio);
         }
         // Newer values arriving during the callback still belong to the next audio block.
-        self.shared.to_processor.lock().is_ok_and(|mut queue| {
+        let removed = self.shared.to_processor.lock().is_ok_and(|mut queue| {
             queue.retain(|edit| !waiting.contains(edit));
             true
-        })
+        });
+        // The processor can report a new delay or layout while accepting the edit. Let the very next block
+        // use that setup, even when idle has already handled its initial set of restart flags.
+        self.finish_requested_audio_setup();
+        removed
     }
 
     /// Apply the prepared parameter packet without advancing the song, notes or automation.
@@ -1338,14 +1352,7 @@ impl Plugin {
         self.manual_edits.clear();
         self.from_processor.clear();
         self.pending_since = None;
-        // The next audio block can arrive before idle. Apply any bus or latency change requested during setState,
-        // keeping other notifications for their usual idle handling.
-        const PRESET_AUDIO_RESTART: i32 = IO_CHANGED | LATENCY_CHANGED;
-        let flags = self.shared.restart.fetch_and(!PRESET_AUDIO_RESTART, Ordering::AcqRel) & PRESET_AUDIO_RESTART;
-        if flags != 0 {
-            let wanted = self.wanted_rate.swap(0, Ordering::AcqRel);
-            self.refresh_audio_setup(flags, wanted);
-        }
+        self.finish_requested_audio_setup();
         self.shared.attention.raise();
         true
     }

@@ -41,6 +41,14 @@ pub const GAIN: u32 = 7;
 pub const MODE: u32 = 8;
 pub const PEAK: u32 = 9;
 pub const EXTRA: u32 = 10;
+const FLUSH_LATENCY: usize = 16;
+
+#[derive(Default)]
+struct FlushDelay {
+    active: bool,
+    position: usize,
+    samples: [[f32; FLUSH_LATENCY]; 2],
+}
 
 /// What the test plug-in saw, shared with the test.
 #[derive(Default)]
@@ -50,6 +58,7 @@ pub struct Probe {
     /// Plug-in objects alive.
     pub live: AtomicI32,
     pub latency: AtomicU32,
+    pub latency_on_flush: AtomicBool,
     /// The controller has the extra parameter.
     pub extra: AtomicBool,
     pub aux_output: AtomicBool,
@@ -243,6 +252,7 @@ pub struct Component {
     event_output_active: Cell<bool>,
     refuse_first_start: Cell<bool>,
     processing: Cell<bool>,
+    flush_delay: RefCell<FlushDelay>,
     _live: Live,
 }
 
@@ -250,7 +260,7 @@ impl Component {
     fn new(probe: &Arc<Probe>) -> Box<Component> {
         Component::allocate(
             probe.clone(), RefCell::new(None), RefCell::new(None), Cell::new(0.5), Cell::new(false),
-            Cell::new(probe.strict_start.load(Ordering::Acquire)), Cell::new(false), Live::new(probe),
+            Cell::new(probe.strict_start.load(Ordering::Acquire)), Cell::new(false), RefCell::default(), Live::new(probe),
         )
     }
 
@@ -355,7 +365,11 @@ impl IComponent for Component {
     unsafe fn set_active(&self, state: TBool) -> tresult {
         self.probe.log(format!("comp.set_active {state}"));
         if state != 0 {
-            unsafe { self.send(c"activated", i64::from(self.probe.latency.load(Ordering::Acquire))) };
+            let latency = self.probe.latency.load(Ordering::Acquire);
+            if self.probe.latency_on_flush.load(Ordering::Acquire) {
+                self.flush_delay.replace(FlushDelay { active: latency != 0, ..Default::default() });
+            }
+            unsafe { self.send(c"activated", i64::from(latency)) };
         }
         kResultOk
     }
@@ -409,6 +423,9 @@ impl IAudioProcessor for Component {
     }
 
     unsafe fn get_latency_samples(&self) -> u32 {
+        if self.probe.latency_on_flush.load(Ordering::Acquire) {
+            return if self.flush_delay.borrow().active { FLUSH_LATENCY as u32 } else { 0 };
+        }
         self.probe.latency.load(Ordering::Acquire)
     }
 
@@ -523,6 +540,21 @@ impl IAudioProcessor for Component {
                 std::slice::from_raw_parts_mut(*aux.add(1), n).fill(-0.5);
             }
         }
+        if n > 0 && d.num_outputs > 0 {
+            let mut delay = self.flush_delay.borrow_mut();
+            if delay.active {
+                let position = delay.position;
+                let main = unsafe { &*d.outputs };
+                let channels = main.buffers as *mut *mut f32;
+                for c in 0..main.num_channels.clamp(0, 2) as usize {
+                    let output = unsafe { std::slice::from_raw_parts_mut(*channels.add(c), n) };
+                    for (s, sample) in output.iter_mut().enumerate() {
+                        std::mem::swap(sample, &mut delay.samples[c][(position + s) % FLUSH_LATENCY]);
+                    }
+                }
+                delay.position = (position + n) % FLUSH_LATENCY;
+            }
+        }
         if rejected && n > 0 && d.num_outputs > 0 {
             unsafe {
                 let main = (*d.outputs).buffers as *mut *mut f32;
@@ -533,6 +565,12 @@ impl IAudioProcessor for Component {
         if !rejected {
             if let Some(&(_, v)) = points.last() {
                 g = v;
+                if n == 0 && self.probe.latency_on_flush.load(Ordering::Acquire) {
+                    let latency = if v >= 0.75 { FLUSH_LATENCY as u32 } else { 0 };
+                    if self.probe.latency.swap(latency, Ordering::AcqRel) != latency {
+                        unsafe { self.send(c"latency-changed", i64::from(latency)) };
+                    }
+                }
             }
             self.gain.set(g);
         }
@@ -868,6 +906,9 @@ impl IConnectionPoint for Controller {
                 a.get_int(c"latency".as_ptr(), &mut latency);
             }
             self.probe.log(format!("ctrl.notify {id} {latency}"));
+            if id == "latency-changed" {
+                self.restart(8); // kLatencyChanged
+            }
         }
         kResultOk
     }

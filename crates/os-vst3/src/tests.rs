@@ -918,6 +918,44 @@ mod separate {
     }
 
     #[test]
+    fn vst3_idle_edit_updates_latency_before_the_next_audio_block() {
+        let module = if let Some(path) = std::env::var_os("OS_VST3_IDLE_LATENCY_FIXTURE") {
+            Module::load(Path::new(&path)).unwrap()
+        } else {
+            let probe = Arc::new(Probe::default());
+            probe.editor_gesture.store(true, Ordering::Release);
+            probe.latency_on_flush.store(true, Ordering::Release);
+            test_module(&probe)
+        };
+        let mut plugin = Plugin::new(&module, &module.plugins()[0].id).unwrap();
+        assert!(plugin.activate(48_000));
+        let mut left = [0.25; 64];
+        let mut right = [-0.125; 64];
+        plugin.process_fx(48_000, &mut left, &mut right);
+        assert_eq!((plugin.latency(), left[0], right[0]), (0, 0.25, -0.125));
+        let parent = std::ptr::dangling_mut::<u8>().cast();
+        assert_eq!(plugin.open_editor(parent, 1.0).unwrap(), (200, 100));
+        assert_eq!(plugin.take_param_events(), [Begin(GAIN), Value(GAIN, 0.75)]);
+
+        plugin.param_fx(32, 0, 0.25);
+        plugin.pending_since = Some(Instant::now() - std::time::Duration::from_millis(60));
+        plugin.idle();
+        let latency = plugin.latency();
+        left.fill(0.25);
+        right.fill(-0.125);
+        plugin.process_fx(48_000, &mut left, &mut right);
+        eprintln!(
+            "VST3 idle edit reports {latency} samples; first block [0, 16, 47, 48] {:?}",
+            [0, 16, 47, 48].map(|frame| (left[frame], right[frame])),
+        );
+        assert_eq!(latency, 16);
+        assert_eq!(processor_input_points(&plugin), [(GAIN, 32, 0.25)]);
+        assert_eq!((&left[..16], &right[..16]), (&[0.0; 16][..], &[0.0; 16][..]));
+        assert_eq!((&left[16..48], &right[16..48]), (&[0.375; 32][..], &[-0.1875; 32][..]));
+        assert_eq!((&left[48..], &right[48..]), (&[0.125; 16][..], &[-0.0625; 16][..]));
+    }
+
+    #[test]
     fn a_refused_idle_flush_keeps_edits_for_the_next_audio_block() {
         let module = if let Some(path) = std::env::var_os("OS_VST3_PROCESS_ERROR_FIXTURE") {
             Module::load(Path::new(&path)).unwrap()
