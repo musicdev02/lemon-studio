@@ -74,17 +74,65 @@ pub fn read(s: &State, owner: u32) -> Option<Surface> {
     Surface::from_state(&s.session.project.mixer[track].slots[slot].as_ref()?.state)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuilderAction {
+    Create(u32),
+    Open(u32),
+}
+
+/// Entry from Tools on all menu bars. Existing surfaces can be opened without changing which mixer track is selected.
+pub fn builder(s: &mut State, (x, y): (f32, f32)) {
+    crate::control_ui::settle_ids(s);
+    let command = |action| Cmd::Mixer(MCmd::ControlBuilder(action));
+    let max = crate::mixer::max_insert(&s.session.project);
+    let tracks = &s.session.project.mixer;
+    let available = || tracks.iter().filter(|track| track.index <= max && track.slots.iter().any(Option::is_none));
+    let new_track = available().find(|track| track.index == s.selected_mixer).or_else(|| available().next());
+    let mut items = vec![PItem::head("Control Builder")];
+    if let Some(track) = new_track {
+        let label = crate::mixer::name(&s.session, track.index);
+        items.push(PItem::new(format!("New surface on {label}"), command(BuilderAction::Create(track.id.0))));
+    } else {
+        items.push(PItem::new("No empty mixer slots", Cmd::Nothing).off());
+    }
+    let mut surfaces = tracks.iter().filter(|track| track.index <= max).flat_map(|track| {
+        track.slots.iter().enumerate().filter_map(move |(slot, effect)| {
+            effect.as_ref().filter(|effect| effect.name == control_surface::NAME).map(|effect| (track.index, slot, effect.id.0))
+        })
+    }).peekable();
+    if surfaces.peek().is_some() {
+        items.push(PItem::sep());
+    }
+    for (track, slot, owner) in surfaces {
+        let label = crate::mixer::name(&s.session, track);
+        let name = crate::mixer::slot_name(&s.session, track, slot as u8).unwrap_or_else(|| control_surface::NAME.into());
+        items.push(PItem::new(format!("{label} · Slot {} · {name}", slot + 1), command(BuilderAction::Open(owner)))
+            .mark(Mark::Check(current(s, owner))));
+    }
+    s.playlist.popup = Some(Popup { x, y, items, sub: None, scroll: [0; 2] });
+}
+
+pub fn run_builder(s: &mut State, action: BuilderAction) -> Option<String> {
+    match action {
+        BuilderAction::Create(track) => add_on(s, track),
+        BuilderAction::Open(owner) => (!show(s, owner)).then(|| "The Control Surface is unavailable".into()),
+    }
+}
+
 /// Add a surface to the selected mixer track and open its controls.
 pub fn add(s: &mut State) -> Option<String> {
     crate::control_ui::settle_ids(s);
     let track = crate::edit::mixer::track(&s.session, s.selected_mixer)?;
-    let Some(slot) = track.slots.iter().position(Option::is_none) else {
-        return Some("Every slot of this track is in use".into());
-    };
-    let c = Command::AddEffect { track: track.id.0, slot: Some(slot as u8), plugin: control_surface::NAME.into() };
-    match crate::control_ui::command(s, "Add Control Surface", None, vec![c]) {
-        Ok(_) => {
-            open(s, slot as u8);
+    add_on(s, track.id.0)
+}
+
+fn add_on(s: &mut State, track: u32) -> Option<String> {
+    // Leaving the slot unset uses the first empty slot at the time the command runs.
+    let command = Command::AddEffect { track, slot: None, plugin: control_surface::NAME.into() };
+    match crate::control_ui::command(s, "Add Control Surface", None, vec![command]) {
+        Ok(results) => {
+            let owner = results.first().and_then(|result| result["slot"].as_u64())?;
+            show(s, owner as u32);
             None
         }
         Err(message) => Some(message),
@@ -101,10 +149,16 @@ pub fn open(s: &mut State, slot: u8) -> bool {
         return false;
     }
     crate::control_ui::settle_ids(s);
-    let owner = crate::control::command::key_owner(&s.session, crate::plugins::fx_key(track, slot)).unwrap_or(0);
+    if let Some(owner) = owner_at(s, slot) {
+        show(s, owner);
+    }
+    true
+}
+
+fn show(s: &mut State, owner: u32) -> bool {
     let Some(surface) = read(s, owner) else {
         s.message = Some("Unsupported Control Surface state".into());
-        return true;
+        return false;
     };
     if !s.control_surface.placed {
         let work = s.work_rect();
@@ -609,6 +663,102 @@ mod tests {
     use crate::keys::{Key, NamedKey};
     use crate::mixer::MHit;
     use os_model::target::TEMPO;
+
+    #[test]
+    fn tools_control_builder_creates_reopens_and_applies_linked_control_presets() {
+        use crate::dialog::fake;
+        use crate::views::menus::{self, TOOLS_MENU};
+        use os_model::{Clip, ClipSource};
+
+        let dir = std::env::temp_dir().join(format!("lemon-tools-control-builder-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let audio = dir.join("Input.wav");
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&audio).unwrap(), 48_000, &[0.15, 0.2].repeat(48_000)).unwrap();
+        let mut app = App::new(None);
+        let mut project = test_project();
+        project.channels[0].sample_path = Some(audio.to_string_lossy().into_owned());
+        let mut arrangement = os_flp::project::default_arrangement();
+        arrangement.clips.push(Clip::new(0, 96, 0, ClipSource::Pattern(1)));
+        project.arrangements = vec![arrangement];
+        app.state.session.project = crate::locked::Locked::new(project);
+        app.state.selected_mixer = 2;
+
+        let pick = |app: &mut App, label: &str| {
+            let row = app.state.playlist.popup.as_ref().unwrap().items.iter()
+                .position(|item| item.enabled && item.label.starts_with(label)).unwrap();
+            app.act(Action::PlPopup(row));
+        };
+        let tools = |app: &mut App| {
+            let bar = menus::bar_model(&app.state);
+            let row = bar[TOOLS_MENU].rows.iter().find(|row| row.label == "Control Builder").unwrap();
+            let (menu, item) = row.pick.filter(|_| row.enabled).expect("the Tools command is enabled");
+            app.act(Action::MenuItem(menu, item));
+        };
+        tools(&mut app);
+        pick(&mut app, "New surface on Bus 2");
+        assert!(app.state.shown(Win::ControlSurface));
+        let owner = owner_at(&app.state, 0).unwrap();
+        app.act(Action::ControlSurface(Act::Add(owner)));
+        let output = app.state.control_surface.focus;
+        assert_eq!(read(&app.state, owner).unwrap().controls().len(), 5);
+        let enter = |app: &mut App, label, text: &str| {
+            app.act(Action::ControlSurface(Act::Menu(owner, output)));
+            pick(app, label);
+            app.state.playlist.edit.as_mut().unwrap().text = text.into();
+            app.key(&Key::Named(NamedKey::Enter), false, false);
+        };
+        enter(&mut app, "Rename...", "Breakdown");
+        enter(&mut app, "Set value...", "0%");
+        app.note_host_tweak(&Action::Fader(0));
+        app.act(Action::ControlSurface(Act::Menu(owner, output)));
+        pick(&mut app, "Output routing");
+        let items = &app.state.playlist.popup.as_ref().unwrap().items;
+        let route = items.iter().find(|item| item.label == "Output routing").unwrap().children.iter()
+            .position(|item| item.label.starts_with("Link last tweaked")).unwrap();
+        app.act(Action::PlPopupSub(route));
+        let links = app.state.session.project.controller_links.clone();
+        assert_eq!(links.len(), 1);
+
+        let preset = dir.join("Breakdown.ospreset");
+        app.act(Action::ControlSurface(Act::Presets(owner)));
+        fake::answer(Some(preset.clone()));
+        pick(&mut app, "Save preset as...");
+        assert!(preset.is_file());
+        enter(&mut app, "Set value...", "100%");
+        let peak = |app: &App| {
+            let mut engine = os_engine::Engine::new(&app.state.session.project, &mut os_engine::SampleLibrary::default(), 48_000, os_engine::PlayMode::Song);
+            engine.note_on(0, 60, 100);
+            let mut samples = Vec::new();
+            engine.render_ticks(8, &mut samples);
+            samples.iter().fold(0.0f32, |peak, sample| peak.max(sample.abs()))
+        };
+        assert!(peak(&app) > 0.01);
+
+        app.act(Action::CloseWin(Win::ControlSurface));
+        app.state.selected_mixer = 1;
+        tools(&mut app);
+        pick(&mut app, "Bus 2 · Slot 1");
+        assert_eq!((app.state.selected_mixer, app.state.control_surface.owner), (1, owner));
+        app.act(Action::ControlSurface(Act::Presets(owner)));
+        fake::answer(Some(preset));
+        pick(&mut app, "Open preset...");
+        assert_eq!(app.state.session.project.controller_links, links);
+        assert_eq!(peak(&app), 0.0);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Apply Control Surface preset"));
+        assert!(peak(&app) > 0.01);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some("Apply Control Surface preset"));
+
+        let native = dir.join("Builder.lemon");
+        assert!(app.save_to_result(native.clone()));
+        app.open(native);
+        tools(&mut app);
+        pick(&mut app, "Bus 2 · Slot 1");
+        assert_eq!(app.state.control_surface.owner, owner);
+        assert_eq!(read(&app.state, owner).unwrap().get(output).unwrap().name, "Breakdown");
+        assert_eq!(app.state.session.project.controller_links, links);
+        assert_eq!(peak(&app), 0.0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn a_named_surface_control_routes_through_undo_and_native_project_reopen() {

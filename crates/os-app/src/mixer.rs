@@ -182,6 +182,7 @@ pub enum MCmd {
     /// `App::drop_container_on_slot`).
     AddContainer(u8),
     AddControlSurface,
+    ControlBuilder(crate::control_surface_ui::BuilderAction),
     EditSurfaceControl(u32, usize, crate::control_surface_ui::Field),
     SetSurfaceKind(u32, usize, os_engine::effects::control_surface::ControlKind),
     SurfaceParameter(u32, usize),
@@ -1964,6 +1965,7 @@ fn run_now(app: &mut App, c: MCmd) -> Option<String> {
             c.and_then(|c| apply(s, "Add effect", vec![c]))
         }
         MCmd::AddControlSurface => crate::control_surface_ui::add(s),
+        MCmd::ControlBuilder(action) => crate::control_surface_ui::run_builder(s, action),
         MCmd::SetSurfaceKind(owner, output, kind) => crate::control_surface_ui::set_kind(s, owner, output, kind),
         MCmd::SurfaceParameter(owner, output) => {
             crate::control_surface_ui::parameter_menu(s, owner, output, at);

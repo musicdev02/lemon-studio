@@ -106,6 +106,8 @@ pub enum MenuCmd {
     PrepMidiExport,
     /// TOOLS ▸ Chord progression tool...: the progression box (`crate::chord_tool`).
     Chords,
+    /// TOOLS ▸ Control Builder: create a surface or open one of the project's surfaces.
+    ControlBuilder,
     /// TOOLS ▸ Lock all tracks to their clips / Unlock all tracks from their clips (`crate::playlist::Cmd::LockClips`).
     LockClips(bool),
     RemoveTeslas,
@@ -394,7 +396,7 @@ const TOOLS_A: &[Item] = &[
     it("Browser find...", "Ctrl+F").cmd(MenuCmd::Jump(crate::browser::Jump::Find)),
     it(ONE_CLICK_LABEL, "").sub().cmd(MenuCmd::Sub(Sub::OneClick)),
     it("Chord progression tool...", "").on().cmd(MenuCmd::Chords),
-    it("Control builder", ""),
+    it("Control Builder", "").on().cmd(MenuCmd::ControlBuilder),
     head("Clipboard"),
     it(SAVE_AUDIO_CLIP_LABEL, "").on().cmd(MenuCmd::SaveAudioClip),
     it(SAVE_MIDI_CLIP_LABEL, "").on().cmd(MenuCmd::SaveMidiClip),

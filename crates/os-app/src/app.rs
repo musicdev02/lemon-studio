@@ -10702,6 +10702,7 @@ impl App {
                     self.state.message = Some(m);
                 }
             }
+            MenuCmd::ControlBuilder => crate::control_surface_ui::builder(&mut self.state, self.mouse),
             // spec: ui/piano-tools.md §4 "Lemon Studio"
             MenuCmd::Chords => {
                 let at = self.mouse;
