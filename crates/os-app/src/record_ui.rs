@@ -1269,6 +1269,92 @@ mod tests {
         assert!(!app.state.session.rec.punched_out);
     }
 
+    #[test]
+    fn midi_punch_markers_precede_input_and_limit_replacement() {
+        use crate::midi_in::Msg;
+        use os_engine::{PlayMode, scheduled_notes};
+        use os_model::{Clip, ClipSource};
+
+        let mut app = app();
+        app.state.session.settings = crate::settings_file::SettingsStore::memory();
+        for (opt, on) in [
+            (Opt::Ask, false), (Opt::Notes, true), (Opt::Loop, false), (Opt::Blend, false),
+            (Opt::QuantizeStart, false), (Opt::QuantizeEnd, true),
+        ] {
+            app.state.session.settings.set_flag(opt.check().key, on);
+        }
+        app.state.session.settings.set_choice(&crate::prefs::RELEASE_LINK, 1);
+        let channel = app.state.session.project.channels[0].index;
+        let tail = Note { key: 67, length: 24, release: 42, group: 9, ..Note::step(channel, 208) };
+        crate::piano::pattern_mut(&mut app.state.session).notes = vec![tail];
+        let arr = crate::playlist::arr_mut(&mut app.state.session);
+        arr.clips = vec![Clip::new(500, 384, 0, ClipSource::Pattern(1))];
+        arr.markers = vec![
+            TimeMarker { kind: TimeMarker::PUNCH_OUT, ..TimeMarker::new(705, "Out") },
+            TimeMarker { kind: TimeMarker::PUNCH_IN, ..TimeMarker::new(760, "In") },
+        ];
+        app.state.set_song_mode(true);
+        app.mark_saved();
+        let score = |app: &App| {
+            let mut notes = app.state.session.project.pattern(1).unwrap().notes.iter()
+                .map(|n| (*n, n.id.0)).collect::<Vec<_>>();
+            notes.sort_by_key(|(n, _)| n.position);
+            notes
+        };
+        let original = score(&app);
+        let history = app.state.session.history.done;
+        let input = |app: &mut App, tick, msg| {
+            app.state.session.transport.pretend_at(tick, true);
+            app.midi_notes(vec![msg]);
+            app.record_tick();
+        };
+        app.toggle_record();
+        app.state.session.transport.pretend_at(665.0, true);
+        app.record_tick();
+        input(&mut app, 673.0, Msg::On { ch: 5, key: 60, vel: 97 });
+        app.state.session.transport.pretend_at(701.0, true);
+        app.record_tick();
+        input(&mut app, 713.0, Msg::Off { ch: 5, key: 60, vel: 36 });
+        crate::control::settle_in(&mut app.state.session);
+        let first = score(&app);
+        assert_eq!(first.len(), 2, "the Stop recording marker must protect the next note");
+        assert_eq!(first[1], original[0]);
+        let captured = first[0].0;
+        assert_eq!((captured.position, captured.length, captured.colour(), captured.release), (173, 32, 5, 64));
+
+        input(&mut app, 740.0, Msg::On { ch: 5, key: 61, vel: 78 });
+        input(&mut app, 745.0, Msg::Off { ch: 5, key: 61, vel: 36 });
+        assert_eq!(score(&app), first);
+        input(&mut app, 788.0, Msg::On { ch: 5, key: 64, vel: 88 });
+        input(&mut app, 812.0, Msg::Off { ch: 5, key: 64, vel: 51 });
+        stop(&mut app);
+        crate::control::settle_in(&mut app.state.session);
+        let both = score(&app);
+        assert_eq!(both.len(), 3);
+        assert_eq!(both[..2], first);
+        assert_eq!((both[2].0.position, both[2].0.length, both[2].0.release), (288, 24, 51));
+        let gates = |app: &App| {
+            let mut gates = scheduled_notes(&app.state.session.project, PlayMode::Song);
+            gates.sort_unstable();
+            gates
+        };
+        let expected = vec![(673, 32, usize::from(channel), 60, 97), (708, 24, usize::from(channel), 67, 100),
+            (788, 24, usize::from(channel), 64, 88)];
+        assert_eq!(gates(&app), expected);
+        assert_eq!(app.state.session.history.done, history + 2);
+        let path = std::env::temp_dir().join(format!("lemon-midi-punch-{}.lemon", std::process::id()));
+        app.save_to(path.clone());
+        let mut reopened = App::new(None);
+        crate::project_io::open_headless(&mut reopened.state.session, &path).unwrap();
+        assert_eq!((score(&reopened), gates(&reopened)), (both, expected));
+        std::fs::remove_file(path).unwrap();
+        app.undo_key(false);
+        assert_eq!(score(&app), first);
+        app.undo_key(false);
+        assert_eq!(score(&app), original);
+        assert_eq!(app.state.session.history.done, history);
+    }
+
     /// Dump score log: notes played (playing or not) go into the pattern at their real time offsets from the first,
     /// unquantized; a full pattern asks Merge / Replace; one undo step (spec §6).
     #[test]

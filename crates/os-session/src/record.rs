@@ -264,11 +264,14 @@ pub fn down_in(s: &mut Session, src: Src, key: u16, velocity: u8, channel: u16, 
     let live = s.transport.playing() && !s.transport.paused();
     let position = s.transport.tick();
     close_wrapped_take(s, position, live);
+    let ppq = s.project.ppq;
+    let start = extra.at.map_or(position, |t| s.transport.tick_at(t, ppq));
+    if song && live {
+        advance_song_punches(s, start);
+    }
     if song && s.rec.punched_out {
         return;
     }
-    let ppq = s.project.ppq;
-    let start = extra.at.map_or(position, |t| s.transport.tick_at(t, ppq));
     open_take_in(s, song);
     let Some(at) = rec_pattern_tick_in(s, start, song) else { return };
     let r = &mut s.rec;
@@ -286,11 +289,19 @@ pub fn up_in(s: &mut Session, src: Src, release: Option<u8>, at: Option<std::tim
     let playing = s.transport.playing() && !s.transport.paused();
     let position = s.transport.tick();
     close_wrapped_take(s, position, playing);
+    let now = if playing {
+        let tick = at.map_or(position, |t| s.transport.tick_at(t, ppq));
+        if s.transport.song() {
+            advance_song_punches(s, tick);
+        }
+        Some(tick)
+    } else {
+        s.rec.last
+    };
     let r = &mut s.rec;
     let Some(i) = r.held.iter().position(|h| h.src == src) else { return };
     let mut h = r.held.remove(i);
     h.release = release;
-    let now = if playing { Some(at.map_or(position, |t| s.transport.tick_at(t, ppq))) } else { r.last };
     write_held_in(s, h, HeldEnd::Playhead(now));
 }
 
@@ -364,12 +375,14 @@ fn rec_pattern_tick_in(s: &mut Session, t: f64, song: bool) -> Option<f64> {
     crate::edit::notes::pattern_tick_in_song(s, t)
 }
 
+#[derive(Clone, Copy)]
 enum HeldEnd {
     Playhead(Option<f64>),
+    Boundary(f64),
     Wrapped,
 }
 
-/// Write a held note, keeping quantization and replacement within a selected recording loop.
+/// Write a held note, keeping quantization and replacement within loop and punch boundaries.
 fn write_held_in(s: &mut Session, h: Held, end: HeldEnd) {
     let Some(take) = s.rec.take.as_ref() else { return };
     let pattern = take.pattern;
@@ -378,14 +391,31 @@ fn write_held_in(s: &mut Session, h: Held, end: HeldEnd) {
         pattern == s.pattern() && Opt::Loop.on(&s.settings)
             && f64::from(start) <= h.start && h.start < f64::from(end)
     }).map(|(start, end)| (source_tick(f64::from(start)), source_tick(f64::from(end))));
+    let forced_end = match end {
+        HeldEnd::Boundary(tick) if tick <= h.start => return,
+        HeldEnd::Boundary(tick) => Some(source_tick(tick)),
+        _ => None,
+    };
+    // An ordinary release just before a Stop recording marker also must not snap beyond it.
+    let punch_end = if s.transport.song() {
+        crate::edit::playlist::markers(s).iter().filter(|m| m.kind == TimeMarker::PUNCH_OUT && f64::from(m.position) > h.start)
+            .map(|m| source_tick(f64::from(m.position))).min()
+    } else {
+        None
+    };
+    let mut limits = loop_span;
+    if let Some(end) = forced_end.into_iter().chain(punch_end).min() {
+        let (_, upper) = limits.get_or_insert((0, end));
+        *upper = (*upper).min(end);
+    }
     let start = h.at.max(0.0).round() as u32;
     let end = match end {
-        HeldEnd::Playhead(Some(now)) if now >= h.start => source_tick(now),
+        HeldEnd::Playhead(Some(now)) | HeldEnd::Boundary(now) if now >= h.start => source_tick(now),
         HeldEnd::Playhead(None) => start,
         _ => loop_span.map_or_else(|| s.project.pattern_length(pattern).max(start), |(_, end)| end),
     };
     let (mut a, mut b) = quantized_on(&s.settings, s.rec.unit, start, end);
-    if let Some((first, end)) = loop_span {
+    if let Some((first, end)) = limits {
         if first >= end {
             return;
         }
@@ -425,12 +455,39 @@ fn write_held_in(s: &mut Session, h: Held, end: HeldEnd) {
 
 /// The take ends: the notes still held end where playback last was.
 pub fn end_take_in(s: &mut Session) {
-    let held = std::mem::take(&mut s.rec.held);
     let last = s.rec.last;
-    for h in held {
-        write_held_in(s, h, HeldEnd::Playhead(last));
+    finish_take(s, HeldEnd::Playhead(last));
+}
+
+fn finish_take(s: &mut Session, end: HeldEnd) {
+    for held in std::mem::take(&mut s.rec.held) {
+        write_held_in(s, held, end);
     }
     s.rec.take = None;
+}
+
+/// Observe punch markers before processing a note at that playback tick, including events
+/// delivered before the next periodic recording poll.
+fn advance_song_punches(s: &mut Session, now: f64) {
+    let Some(from) = s.rec.last.filter(|&tick| tick <= now) else { return };
+    let mut passed: Vec<_> = crate::edit::playlist::markers(s).iter()
+        .filter(|m| matches!(m.kind, TimeMarker::PUNCH_IN | TimeMarker::PUNCH_OUT))
+        .filter(|m| from < f64::from(m.position) && f64::from(m.position) <= now)
+        .map(|m| (m.position, m.kind))
+        .collect();
+    if passed.is_empty() {
+        return;
+    }
+    passed.sort_unstable();
+    for (at, kind) in passed {
+        let out = kind == TimeMarker::PUNCH_OUT;
+        if out && !s.rec.punched_out && s.rec.take.is_some() {
+            finish_take(s, HeldEnd::Boundary(f64::from(at)));
+            s.touched.repaint = true;
+        }
+        s.rec.punched_out = out;
+    }
+    s.rec.last = Some(now);
 }
 
 /// Close the old pass before notes from the next one can be handled. In Song mode, the audio
@@ -443,10 +500,7 @@ fn close_wrapped_take(s: &mut Session, now: f64, live: bool) {
         return;
     }
     s.rec.punched_out = false;
-    for h in std::mem::take(&mut s.rec.held) {
-        write_held_in(s, h, HeldEnd::Wrapped);
-    }
-    s.rec.take = None;
+    finish_take(s, HeldEnd::Wrapped);
     s.rec.last = Some(now);
 }
 
@@ -478,7 +532,7 @@ pub fn tick_in(s: &mut Session, sel: Option<(u32, u32)>) -> bool {
         let end = f64::from(end);
         if s.transport.tick() >= end && s.rec.last.is_some_and(|l| l < end) {
             s.rec.last = Some(end);
-            end_take_in(s);
+            finish_take(s, HeldEnd::Boundary(end));
             return true;
         }
     }
@@ -490,28 +544,8 @@ pub fn tick_in(s: &mut Session, sel: Option<(u32, u32)>) -> bool {
         crate::perform::replenish(s, heard);
     }
     close_wrapped_take(s, now, live);
-    // SONG mode, Start / Stop recording markers (audio/transport.md): passing a Stop recording marker ends the take
-    // there (held notes end on it) and later notes are not recorded (measured in FL: notes after the marker were
-    // not); passing a Start recording marker records again (Lemon Studio's choice). Recording before any of them
-    // goes on as usual: FL recorded from the song's start with a Start recording marker later on.
     if live && s.transport.song() {
-        let from = s.rec.last.filter(|&l| l <= now);
-        let mut passed: Vec<(u32, u8)> = crate::edit::playlist::markers(s)
-            .iter()
-            .filter(|m| matches!(m.kind, TimeMarker::PUNCH_IN | TimeMarker::PUNCH_OUT))
-            .filter(|m| from.is_some_and(|l| f64::from(m.position) > l && f64::from(m.position) <= now))
-            .map(|m| (m.position, m.kind))
-            .collect();
-        passed.sort_unstable();
-        for (at, kind) in passed {
-            let out = kind == TimeMarker::PUNCH_OUT;
-            if out && !s.rec.punched_out && s.rec.take.is_some() {
-                s.rec.last = Some(f64::from(at));
-                end_take_in(s);
-                s.touched.repaint = true;
-            }
-            s.rec.punched_out = out;
-        }
+        advance_song_punches(s, now);
     }
     if !live {
         s.rec.punched_out = false;
