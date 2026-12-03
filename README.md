@@ -51,6 +51,8 @@ loads your CLAP, VST3 and VST2 plugins.
   Container. Plugin delay compensation keeps paths in time.
 - **Automation.** Automate instrument, mixer and plugin controls with clips, or record your moves into a pattern.
 - **Recording and audio editing.** Record notes and audio, and edit audio in Tesla, the built-in audio editor.
+- **Suno MCP.** Connect to a Suno MCP server, run its tools, and bring generated audio into the arranger.
+  [Suno MCP guide](docs/suno-mcp.md)
 - **Time stretching.** Fit samples and audio clips to the project's tempo.
 - **Export.** Render the song, a pattern or stems to WAV, FLAC, MP3 and OGG at once. MIDI files import and export too.
 - **MIDI controllers.** Link knobs, faders and plugin controls to your hardware with MIDI learn.
@@ -77,13 +79,13 @@ loads your CLAP, VST3 and VST2 plugins.
 
 ### Built-in plugins
 
-Lemon Studio has 31 plugins built in. Its instruments and effects also ship as free VST3 and CLAP plugins for other
-DAWs. The [catalogue](https://getlemonstudio.app/instruments-and-effects/) describes the standalone plugins.
+Lemon Studio has 33 built-in plugins. Its instruments and effects also ship as free VST3 and CLAP plugins for other
+DAWs. Use **Add > Browse instrument sounds** to browse and load factory presets. [Instrument Sounds guide](docs/plugins/instrument-sounds.md)
 
 | Kind | Plugins |
 |---|---|
 | Instruments | Lemon Sampler, Lemon Trio, Citrus, Smith, Lemon Slicer, Lemon Drum Sampler, Lemon SoundFont Player |
-| Effects | Lemon Parametric EQ, Lemon Limiter, Lemon Reverb, Lemon Delay, Lemon Chorus, Lemon Flanger, Lemon Phaser, Lemon Filter, Lemon Vocoder, Lemon Soft Clipper, Lemon Fast Distortion, Lemon Transient Processor, Lemon Balance, Lemon Stereo Enhancer, Lemon Stereo Shaper, Pulp Filter, Press, Lemon Drop |
+| Effects | Lemon Parametric EQ, Lemon Limiter, Lemon Reverb, Lemon Delay, Lemon Chorus, Lemon Flanger, Lemon Phaser, Lemon Filter, Lemon Vocoder, Lemon Soft Clipper, Lemon Fast Distortion, Lemon Transient Processor, Lemon Balance, Lemon Stereo Enhancer, Lemon Stereo Shaper, Pulp Filter, Press, Lemon Drop, Lemon Step Gate, Lemon Vocal Harmony |
 | Controllers | Lemon Peak Controller, Lemon Formula Controller, Lemon Control Surface |
 | Tools | Tesla, Lemon MIDI Out, Lemon Container |
 
@@ -108,7 +110,7 @@ unsupported FL plugins and files it cannot open. Keep the source project and its
 | Built-in plugins | ✅ | Slicer stretching, drum pad buses and envelopes, Vocoder controls, EQ audition and SoundFont sends |
 | Automation | ✅ | Editable clip targets, Control Surface, controller links, recorded gestures and an event editor |
 | Recording | ✅ | Mixer and Quick Record audio, loop takes, range comping and playlist punch markers |
-| Audio editing (Tesla) | ✅ | |
+| Audio editing (Tesla) | ✅ | Waveform editing, warp markers, monophonic note tuning and aligned source estimates |
 | Time stretching | ✅ | |
 | Audio and MIDI export | ✅ | |
 | MIDI controllers and sync | ✅ | |

@@ -255,6 +255,8 @@ limits. Disabled controls show their availability in the hint panel. [Project ro
   projects keep the controls and their connections. Removing a connection restores its previous value.
 - Imported Patcher effect slots open as Containers from serial and parallel stereo graphs, including cables to an
   effect's single sidechain input. The import hint identifies external sidechains, event links and ambiguous buses.
+  For a supported graph with one labeled external key, **Reconnect Patcher sidechain** in the mixer slot menu lets
+  you choose the source track. Undo restores the imported patch.
 - Patcher instrument channels with direct Notes connections to supported generators open as instrument Containers
   with the same note destinations and stereo cable gains.
 - Instrument containers: the channel rack menu's Wrap in container (the original's Patcherize) moves a plugin
@@ -265,9 +267,10 @@ limits. Disabled controls show their availability in the hint panel. [Project ro
   both. Members are automated, linked, typed in and undone as a slot container's are, named by the channel, listed in
   the browser's Generators after their channel, and saved in Lemon projects. Wrapping moves the instrument's clips
   and links onto its member. **Note inputs** chooses which instrument members receive new channel notes. A held note
-  can still be released after its input is disconnected in the panel. Use **Note out** on a CLAP or VST3 member
-  that produces notes to send them to other instrument members. The destination receives their channel, velocity
-  and sample timing. Disconnecting a cable releases its held notes. Both routing types are saved with the patch.
+  can still be released after its input is disconnected in the panel. Use **Event out** on a CLAP or VST3 member
+  that produces notes to send them to other instrument members. CLAP cables also carry CC, pitch bend, program
+  change and pressure with the original MIDI channel and sample offset. Disconnecting a cable releases its held
+  notes. Both routing types are saved with the patch.
 - Save a complete Container as a preset and insert it into a fresh rack channel or empty mixer slot. Its member
   settings, stereo and note routes, and macros travel with the patch.
 
@@ -457,7 +460,8 @@ own; names, places and notes kept), as one undo step that brings the channels an
 **View › Script output** shows diagnostics from Piano Roll scripts, including setup, previews, and Python errors.
 Scroll to earlier output, use **Latest** to return to the end, **Save…** to export text, or **Clear** to empty the log.
 
-**Tools › Control builder** is greyed in the menu bar.
+**Tools › Control Builder** opens an existing project surface or adds one to an empty mixer slot. Use the surface
+editor to add controls, route outputs, and save or apply layout presets.
 
 **Window positions.** Where the windows were when Lemon Studio closed comes back at the next start: the main
 window (its place and size, and whether it was maximized; brought back onto a screen if its screen is gone) and the
@@ -534,12 +538,15 @@ and Touch controller. Kept with the program's settings, not the project. Which w
 - Projects saved by FL Studio 10 to 24.1 open too: they are converted to the current layout as they open (channel
   blocks, step sequencer dots as notes, playlist clip and track records, mixer places, send levels and slot
   markers, a 105-track mixer grown to 127) and are saved in that layout, as the original does with an older file.
-  Fruity effects that an old project hosts through the plugin wrapper stay wrapped, and a 3x Osc saved before FL
-  Studio 21 opens with its envelope and filter settings at their defaults
+  Fruity effects that an old project hosts through the plugin wrapper stay wrapped. Lemon Trio reads supported
+  legacy 3x Osc envelope and filter settings, including older envelopes that omit optional tension values.
 - Native saves keep stable note and clip IDs, take lanes, track heights, pattern groups and plugin settings. FLP
   conversion preserves opaque source data and writes a separate `.lemon` project.
 - The load report lists missing media and unavailable native or wrapped plugins. Malformed project data and unsupported
   FLP containers report a load error and leave the active project open.
+- The import report identifies older layout conversions, unreadable samples, and unavailable saved VST3 classes.
+  A saved VST3 class ID takes precedence over the plugin filename. Moved Windows media and **Find samples** use
+  directory context to distinguish duplicate filenames. Tied matches in the selected search folder remain unresolved.
 - Portable ZIP projects package channel samples and Trio custom shapes. Standard builds also package loops from
   recognized Fruity Slicer states, FPC pad layers and SoundFont player fonts. Archive references point to the
   extracted copies. Same-name files stay distinct and export lists missing recognized sources. Extraction publishes
@@ -573,6 +580,10 @@ and Touch controller. Kept with the program's settings, not the project. Which w
 
 ## ✅ Built-in instruments and effects
 
+- **Add > Browse instrument sounds** groups original Citrus, Smith and Lemon Trio presets by category. Load a sound
+  into the selected compatible channel or open it on a new channel. [Instrument Sounds guide](plugins/instrument-sounds.md)
+- [Lemon Step Gate](plugins/lemon-step-gate.md) provides a tempo-synchronized 16-step stereo volume pattern.
+  [Lemon Vocal Harmony](plugins/lemon-vocal-harmony.md) provides monophonic key and scale correction plus pitched harmony.
 - Lemon Sampler, Lemon Trio (a three-oscillator synth) and Lemon Parametric EQ, also available as VST3
   and CLAP bundles for other hosts
 - Citrus, a six-operator synthesizer (a recreation of Sytrus) with its editor: it plays every Sytrus channel of a
@@ -672,6 +683,8 @@ and Touch controller. Kept with the program's settings, not the project. Which w
 
 ## ✅ Audio editing
 
+- Tesla's [editing tools](tesla-editing.md) include warp markers, note-region tuning and four aligned source estimates.
+  Preview individual estimates, export WAVs, or send them to the arranger as one Undoable edit.
 - Tesla, Lemon Studio's audio editor and recorder (its counterpart to FL's Edison), sits in a mixer slot and is also
   a VST3 and CLAP plugin for other hosts. It records what reaches its slot (now, on input, while input is present,
   or while the song plays, for a set time or size), holds one sample with markers, regions and a loop, and edits it:
@@ -811,6 +824,8 @@ and Touch controller. Kept with the program's settings, not the project. Which w
   The edit keeps the existing take outside the replacement range and where a shorter take has no audio.
 - Start and Stop Recording markers bound the audio recorded into the arranger. Punched-in sections have independent
   groups of alternate passes. Captured clips keep their measured musical spans when the tempo changes.
+- If an armed mixer recording moves to a device running at a different rate, each rate gets its own WAV and Record
+  stays armed.
 - One-click audio recording (the toolbar's microphone, TOOLS): pick an input (an ASIO driver's inputs, else the
   system's input devices), the song plays with Record armed and precount, and on stop the take becomes a 32-bit WAV
   in the data folder's `Recorded` folder plus a new audio clip channel and clip where playback started; or, picked
@@ -863,6 +878,10 @@ and Touch controller. Kept with the program's settings, not the project. Which w
 
 ## 🚧 Scripting and assistants
 
+- [Suno MCP](suno-mcp.md) discovers tools from a user-configured server. Connect with browser OAuth or a Bearer token,
+  run tools, and preview or place returned audio in the arranger.
+- [Piano Roll Python](piano-roll-scripting.md) supports edits to notes and supported markers. [MIDI controller scripts](midi-controller-scripting.md)
+  can control transport and send device feedback from an explicitly enabled port-scoped script.
 - The control plane ([control-plane.md](control-plane.md)): `--control <socket>` beside the window, `--serve` without
   one; JSON-RPC 2.0 over a Unix socket or a local port
 - Reads the project (channels, mixer, patterns, notes, playlist, plugin parameters) with stable ids, and changes it
