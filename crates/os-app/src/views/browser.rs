@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -40,10 +41,16 @@ const ROOTS: &[(&str, Icon, u8)] = &[
     (PLUGIN_PRESETS, Icon::FilePreset, 1),
     (CHANNEL_PRESETS, Icon::FilePreset, 1),
     (MY_PROJECTS, Icon::Folder, FOLDER),
+    (INSTRUMENT_SOUNDS, Icon::Plug, 1),
 ];
 pub const PLUGIN_PRESETS: &str = "Plugin presets";
 pub const CHANNEL_PRESETS: &str = "Channel presets";
 pub const MY_PROJECTS: &str = "My projects";
+pub const INSTRUMENT_SOUNDS: &str = "Instrument sounds";
+
+pub fn sound_root() -> String {
+    format!("0:{INSTRUMENT_SOUNDS}")
+}
 
 /// Tree key of the All tab's Channel presets root.
 pub fn channel_presets_key() -> String {
@@ -286,6 +293,7 @@ fn tree(s: &State) -> Vec<Row> {
                     disk_rows(s, &dir, &key, 1, &mut out);
                 }
             }
+            5 => sound_rows(s, &key, cat, &mut out),
             _ => {
                 if let Some(dir) = crate::save_form::default_root().filter(|d| d.is_dir()) {
                     disk_rows(s, &dir, &key, 1, &mut out);
@@ -528,6 +536,31 @@ fn plugin_node(s: &State, out: &mut Vec<Row>, parent: &str, label: String, icon:
     if open {
         for (index, e) in s.session.params.visible(key) {
             out.push(Row { key: format!("{k}/{index}"), depth: 3, label: e.name.clone(), icon: Icon::Slide, cat, open: None, bright: false, item: Item::Param(key, index), path: None });
+        }
+    }
+}
+
+/// The selected preset path when a row belongs to the instrument sound catalogue.
+pub fn sound_at(row: &Row) -> Option<&Path> {
+    match &row.item {
+        Item::Preset(path) if row.key.starts_with(&format!("{}/", sound_root())) => Some(Path::new(path)),
+        _ => None,
+    }
+}
+
+fn sound_rows(s: &State, root: &str, cat: u8, out: &mut Vec<Row>) {
+    for &(category, plugin, sounds) in crate::presets_ui::SOUNDS {
+        if crate::presets_ui::sound_index(s, plugin).is_none() || !section(s, root, category, Icon::Folder, cat, out) {
+            continue;
+        }
+        let folder = format!("{root}/{category}");
+        for &label in sounds {
+            let path = crate::presets_ui::sound_path(category, plugin, label);
+            let active = s.session.plugins.presets.get(&s.selected_channel) == Some(&path);
+            out.push(Row {
+                key: format!("{folder}/{label}"), depth: 2, label: label.into(), icon: Icon::FilePreset,
+                cat, open: None, bright: active, item: Item::Preset(path.to_string_lossy().into_owned()), path: None,
+            });
         }
     }
 }

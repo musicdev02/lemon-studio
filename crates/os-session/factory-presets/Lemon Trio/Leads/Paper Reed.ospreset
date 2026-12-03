@@ -1,0 +1,21 @@
+OSPRESET 1
+plugin=Lemon Trio	id=clap:org.lemonstudio.lemon-trio	format=clap	body=params
+# Original Lemon Studio patch.
+Osc 1 shape = 3
+Osc 1 coarse pitch = 24
+Osc 2 shape = 1
+Osc 2 coarse pitch = 31
+Osc 2 mix level = 38
+Osc 2 panning = 50
+Osc 3 shape = 0
+Osc 3 coarse pitch = 36
+Osc 3 mix level = 14
+Osc 3 panning = 78
+Stereo phase randomness = 0
+Volume envelope - Use envelope = 1
+Volume envelope - Predelay time = 100
+Volume envelope - Attack time = 4200
+Volume envelope - Hold time = 3800
+Volume envelope - Decay time = 15200
+Volume envelope - Sustain level = 91
+Volume envelope - Release time = 12100

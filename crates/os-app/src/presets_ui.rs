@@ -12,6 +12,62 @@ use crate::playlist::{Cmd, Mark, PItem, Popup};
 #[allow(unused_imports)]
 use crate::presets::*;
 
+/// Original presets organized by sound, using the same bundled files as each instrument's preset list.
+pub(crate) const SOUNDS: &[(&str, &str, &[&str])] = &[
+    ("Bass", "Lemon Trio", &["Copper Sub"]),
+    ("Bells", "Smith", &["Lattice Bell"]),
+    ("Keys", "Smith", &["Felt Keys"]),
+    ("Leads", "Lemon Trio", &["Paper Reed"]),
+    ("Pads", "Smith", &["Glass Choir"]),
+    ("Synths", "Lemon Trio", &["Tidal Arc"]),
+];
+
+pub(crate) fn sound_path(category: &str, plugin: &str, title: &str) -> PathBuf {
+    Path::new(FACTORY_ROOT).join(plugin).join(category).join(format!("{title}.{EXT}"))
+}
+
+pub(crate) fn sound_index(s: &crate::app::State, plugin: &str) -> Option<usize> {
+    s.session.plugins.available.iter().position(|available| {
+        available.desc.name == plugin && crate::project_plugins::is_builtin(&available.desc)
+    })
+}
+
+/// Switch a matching rack instrument, or make the sound's stock instrument without opening its editor.
+pub(crate) fn load_sound(app: &mut App, path: &Path, new_channel: bool) -> Option<String> {
+    if !is_factory(path) {
+        return None;
+    }
+    let uid = uid_of(path)?;
+    let title = shown_name(path);
+    let plugin = path.parent()?.parent()?.file_name()?.to_str()?;
+    let index = sound_index(&app.state, plugin)?;
+    let same = |other: &str| crate::plugins::same_uid(other, &uid);
+    let key = app.state.selected_channel;
+    let plugins = &mut app.state.session.plugins;
+    if !new_channel {
+        if plugins.descriptor(key).is_some_and(|desc| same(&desc.uid())) {
+            return load_into(app, key, path);
+        }
+        if let Some((_, pending, since)) = plugins.preset_waits.iter_mut().find(|(row, pending, _)| {
+            *row == key && uid_of(pending).is_some_and(|other| same(&other))
+        }) {
+            *pending = path.to_path_buf();
+            *since = std::time::Instant::now();
+            return Some(format!("Loading {title}"));
+        }
+    }
+    let channels = app.state.session.project.channels.len();
+    if let Some(message) = crate::plugin_menu::add_generator_with_editor(app, index, None, false) {
+        return Some(message);
+    }
+    if app.state.session.project.channels.len() != channels + 1 {
+        return None;
+    }
+    let row = app.state.selected_channel;
+    app.state.session.plugins.preset_waits.push((row, path.to_path_buf(), std::time::Instant::now()));
+    Some(format!("Loading {title} in a new channel"))
+}
+
 /// The preset header of the instance under `key`.
 fn header(app: &App, key: usize) -> Option<Header> {
     let d = app.state.session.plugins.descriptor(key)?;
@@ -371,6 +427,98 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[cfg(all(feature = "stock-smith", feature = "stock-trio"))]
+    #[test]
+    fn instrument_sound_catalogue_switches_audible_presets_and_reopens() {
+        use crate::keys::{Key, NamedKey};
+        use crate::views::{browser as view, menus};
+        use crate::browser::{self, BCmd, RowCmd};
+
+        let mut app = App::new(None);
+        app.state.session.plugins = crate::plugins::Plugins::builtins();
+        app.state.session.plugins.set_rate(44_100);
+        for &(category, name, sounds) in SOUNDS {
+            let index = sound_index(&app.state, name).unwrap();
+            for sound in sounds {
+                let path = sound_path(category, name, sound);
+                assert_eq!(uid_of(&path).unwrap(), app.state.session.plugins.available[index].desc.uid());
+            }
+        }
+        let menu = menus::ADD_MENU;
+        let item = (0..100).find(|&i| menus::item_at(menu, i).is_some_and(|i| i.label == "Browse instrument sounds")).unwrap();
+        app.menu_item(menu, item);
+        assert!(app.state.show_browser);
+        let start = app.state.session.project.channels.len();
+        let choose = |app: &mut App, title| {
+            let row = view::rows(&app.state).into_iter().find(|r| r.label == title && view::sound_at(r).is_some()).unwrap();
+            browser::select(&mut app.state, &row.key);
+            row
+        };
+        let row = choose(&mut app, "Lattice Bell");
+        let items = browser::row_menu(&app.state, &row);
+        let load = BCmd::Row(RowCmd::LoadSound(false));
+        assert!(items.iter().any(|item| item.cmd == Cmd::Browser(load) && item.enabled));
+        app.browser_cmd(load);
+        assert_eq!(app.state.session.project.channels.len(), start + 1);
+        let key = app.state.selected_channel;
+        let id = app.state.session.project.channels[key].id;
+        assert!(app.state.session.pending_plugin.is_none() && app.state.session.pending_open.is_none());
+        app.host_commands();
+        pending_tick(&mut app);
+        assert!(app.state.session.plugins.preset_waits.is_empty());
+
+        let render = |ses: &crate::session::Session, key| {
+            let mut plugin = ses.plugins.hosted[&key].plugin.lock().unwrap();
+            let (mut left, mut right) = (vec![0.0; 16_384], vec![0.0; 16_384]);
+            plugin.note_on(0, 60, 0.8);
+            plugin.process(ses.plugins.rate(), &mut left, &mut right);
+            assert!(left.iter().chain(&right).all(|v| v.is_finite()));
+            assert!(left.iter().any(|v| v.abs() > 0.02));
+            (left, right)
+        };
+        let bell = render(&app.state.session, key);
+        choose(&mut app, "Glass Choir");
+        app.mouse = (25.0, 160.0);
+        assert!(app.browser_key(&Key::Named(NamedKey::Enter), false, false));
+        assert_eq!(app.state.session.project.channels.len(), start + 1);
+        assert_eq!(app.state.session.project.channels[key].id, id);
+        let choir = render(&app.state.session, key);
+        let delta = choir.0.iter().zip(&bell.0).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(delta > 0.04, "maximum signal difference {delta}");
+        assert_eq!(app.state.session.plugins.preset_name(key).as_deref(), Some("Glass Choir"));
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(crate::control::command::PLUGIN_PRESET));
+        app.host_commands();
+        assert_eq!(app.state.session.plugins.preset_name(key).as_deref(), Some("Lattice Bell"));
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(crate::control::command::PLUGIN_PRESET));
+        app.host_commands();
+        assert_eq!(app.state.session.plugins.preset_name(key).as_deref(), Some("Glass Choir"));
+
+        choose(&mut app, "Copper Sub");
+        app.browser_cmd(load);
+        choose(&mut app, "Paper Reed");
+        app.browser_cmd(load);
+        assert_eq!(app.state.session.project.channels.len(), start + 2, "a pending instrument takes the latest matching sound");
+        let trio = app.state.selected_channel;
+        app.host_commands();
+        pending_tick(&mut app);
+        assert_eq!(app.state.session.plugins.preset_name(trio).as_deref(), Some("Paper Reed"));
+        let _ = render(&app.state.session, trio);
+
+        let dir = tmp("sound-catalogue");
+        let path = dir.join("Sounds.lemon");
+        let (saved, notice) = crate::project_io::save(&mut app.state.session, &path);
+        assert!(saved.is_ok(), "{notice}");
+        let mut reopened = App::new(None);
+        reopened.state.session.plugins = crate::plugins::Plugins::builtins();
+        reopened.state.session.plugins.set_rate(44_100);
+        crate::project_io::open_headless(&mut reopened.state.session, &path).unwrap();
+        crate::smith::sync_smith(&mut reopened.state.session);
+        crate::osc3::sync_osc3(&mut reopened.state.session);
+        assert_eq!(reopened.state.session.project.channels[key].id, id);
+        assert_eq!(render(&reopened.state.session, key), choir);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A hosted Lemon Sampler on rack row 0, presets in a temp folder (`OPENSTUDIO_PRESETS`, kept while the guard is).

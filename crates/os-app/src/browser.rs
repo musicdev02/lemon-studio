@@ -297,10 +297,11 @@ impl App {
             }
             // ADD ▸ Browse all installed plugins, the mixer's Plugin database entry, ADD ▸ Browse presets (§2, §5): that
             // node of its tab opened and selected.
-            Jump::Installed | Jump::DbEffects | Jump::Presets => {
+            Jump::Installed | Jump::DbEffects | Jump::Presets | Jump::Sounds => {
                 let (tab, key) = match j {
                     Jump::Installed => (view::PLUGIN_TAB, format!("{}:Plugin library/{}", view::PLUGIN_TAB, view::INSTALLED)),
                     Jump::DbEffects => (view::PLUGIN_TAB, format!("{}:Plugin library/Effects", view::PLUGIN_TAB)),
+                    Jump::Sounds => (0, view::sound_root()),
                     _ => (0, view::presets_key()),
                 };
                 if s.browser_tab != tab {
@@ -312,6 +313,11 @@ impl App {
                     s.browser_open.insert(format!("{tab}:Plugin library"));
                 }
                 s.browser_open.insert(key.clone());
+                if j == Jump::Sounds {
+                    for &(category, _, _) in crate::presets_ui::SOUNDS {
+                        s.browser_open.insert(format!("{key}/{category}"));
+                    }
+                }
                 select(s, &key);
                 reveal(s);
             }
@@ -358,6 +364,14 @@ impl App {
             && !shift
         {
             self.browser_arrow(*k);
+            return true;
+        }
+        if matches!(key, Key::Named(NamedKey::Enter)) && over && !focus && !ctrl && !alt && !shift
+            && let Some(row) = view::rows(&self.state).into_iter().find(|row| Some(&row.key) == self.state.browser_sel.as_ref())
+            && let Some(path) = view::sound_at(&row)
+        {
+            self.state.message = crate::presets_ui::load_sound(self, path, false);
+            self.invalidate();
             return true;
         }
         let cmd = match key {
@@ -842,6 +856,7 @@ impl App {
                     self.open_channel_window(i);
                 }
             }
+            RowCmd::LoadSound(new_channel) => return crate::presets_ui::load_sound(self, view::sound_at(&row)?, new_channel),
             RowCmd::Preview => self.preview_sample(&sample?),
             RowCmd::OpenExternalEditor => return Some(crate::external_editor::open(&s.session.settings, std::path::Path::new(&sample?))),
             RowCmd::Send => return send_sample(s, &sample?, &row.label),
@@ -1048,6 +1063,8 @@ pub enum Jump {
     DbEffects,
     /// ADD > Browse presets: the All tab's Plugin presets.
     Presets,
+    /// ADD > Browse instrument sounds: the All tab's curated instrument catalogue.
+    Sounds,
 }
 
 impl Jump {
@@ -1095,6 +1112,8 @@ pub enum RowCmd {
     Pattern(crate::patterns::Cmd),
     /// The channel's window (its plugin's, Lemon Sampler's, or the channel settings).
     ChannelWindow,
+    /// Load the selected sound, optionally making a new instrument even when the selected one matches.
+    LoadSound(bool),
     /// A sample played (§7), loaded into the selected channel, or into a new Lemon Sampler channel.
     Preview,
     Send,
@@ -1174,6 +1193,10 @@ pub fn row_menu(s: &crate::app::State, row: &view::Row) -> Vec<PItem> {
         // Into the selected channel's plugin (spec: plugins/presets.md "Browser").
         Item::Preset(ref p) if crate::channel_states::is_state_file(std::path::Path::new(p)) => {
             items.push(PItem::new("Add to channel rack", Cmd::ChannelState(crate::channel_states::CsCmd::Add(p.into()))));
+        }
+        Item::Preset(_) if view::sound_at(row).is_some() => {
+            items.push(r("Load sound", RowCmd::LoadSound(false)));
+            items.push(r("Add sound as new channel", RowCmd::LoadSound(true)));
         }
         Item::Preset(ref p) => {
             use os_session::container_preset::{self, Kind};

@@ -1,5 +1,6 @@
 // Copyright (C) 2026 ItsAlphaNeon
 // Copyright (C) 2026 thacer13
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -200,6 +201,10 @@ pub fn run(app: &mut App, c: PlugCmd) -> Option<String> {
 /// channel hosting it. Its plugin window opens once it is hosted. One undo step, "Add channel" (`Command::AddChannel`):
 /// undone, the channel goes and its instance is kept; redone, it comes back with it (`control::host`).
 pub fn add_generator(app: &mut App, index: usize, after: Option<usize>) -> Option<String> {
+    add_generator_with_editor(app, index, after, true)
+}
+
+pub(crate) fn add_generator_with_editor(app: &mut App, index: usize, after: Option<usize>, open_editor: bool) -> Option<String> {
     use crate::control::command::Command;
     let d = app.state.session.plugins.available.get(index)?.desc.clone();
     let s = &mut app.state;
@@ -217,7 +222,9 @@ pub fn add_generator(app: &mut App, index: usize, after: Option<usize>) -> Optio
         Err(e) => return Some(e),
     };
     let ch = s.session.project.channels.iter().position(|c| c.id.0 == id)?;
-    open_hosted(s, id, ch, sampler, index);
+    if open_editor {
+        open_hosted(s, id, ch, sampler, index);
+    }
     s.selected_channel = ch;
     s.rack.select_only(ch);
     crate::rack::autosize(s);

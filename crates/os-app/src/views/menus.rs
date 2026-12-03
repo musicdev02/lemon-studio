@@ -1,5 +1,6 @@
 // Copyright (C) 2026 ItsAlphaNeon
 // Copyright (C) 2026 thacer13
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -291,6 +292,7 @@ const ADD_OTHER: &[Item] = &[
     it("Plugin palette", "F8").on().cmd(MenuCmd::PluginPalette),
     it("Browse plugin library", "").cmd(MenuCmd::Jump(crate::browser::Jump::PluginDb)),
     it("Browse all installed plugins", "").cmd(MenuCmd::Jump(crate::browser::Jump::Installed)),
+    it("Browse instrument sounds", "").cmd(MenuCmd::Jump(crate::browser::Jump::Sounds)),
     it("Browse presets", "").cmd(MenuCmd::Jump(crate::browser::Jump::Presets)),
     SEP,
     it("Rescan plugins (fast)", "").on().cmd(MenuCmd::Rescan),
