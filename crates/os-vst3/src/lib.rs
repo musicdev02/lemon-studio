@@ -992,6 +992,20 @@ impl Plugin {
         self.processing
     }
 
+    /// Applies audio-side restart flags and any pending sample rate (main thread).
+    fn refresh_audio_setup(&mut self, flags: i32, wanted_rate: u32) {
+        let rate = if wanted_rate != 0 { wanted_rate } else { self.rate };
+        if flags & (RELOAD_COMPONENT | IO_CHANGED | LATENCY_CHANGED) != 0 {
+            self.deactivate();
+            if flags & (RELOAD_COMPONENT | IO_CHANGED) != 0 {
+                self.setup_buses();
+            }
+        }
+        if rate != 0 && rate != self.rate {
+            self.activate(rate);
+        }
+    }
+
     /// UI-thread housekeeping: restart requests, rate changes, the processor's parameter output, edits waiting for a
     /// stream.
     pub fn idle(&mut self) {
@@ -1000,18 +1014,7 @@ impl Plugin {
             eprintln!("[os-vst3] {} restart flags {flags:#x}", self.desc.name);
         }
         let wanted = self.wanted_rate.swap(0, Ordering::AcqRel);
-        if flags & (RELOAD_COMPONENT | IO_CHANGED | LATENCY_CHANGED) != 0 {
-            let r = if wanted != 0 { wanted } else { self.rate };
-            self.deactivate();
-            if flags & (RELOAD_COMPONENT | IO_CHANGED) != 0 {
-                self.setup_buses();
-            }
-            if r != 0 {
-                self.activate(r);
-            }
-        } else if wanted != 0 && wanted != self.rate {
-            self.activate(wanted);
-        }
+        self.refresh_audio_setup(flags, wanted);
         if flags & (RELOAD_COMPONENT | PARAM_TITLES_CHANGED) != 0 {
             self.refresh_param_ids();
         } else if flags & MIDI_CC_ASSIGNMENTS_CHANGED != 0 {
@@ -1335,6 +1338,14 @@ impl Plugin {
         self.manual_edits.clear();
         self.from_processor.clear();
         self.pending_since = None;
+        // The next audio block can arrive before idle. Apply any bus or latency change requested during setState,
+        // keeping other notifications for their usual idle handling.
+        const PRESET_AUDIO_RESTART: i32 = IO_CHANGED | LATENCY_CHANGED;
+        let flags = self.shared.restart.fetch_and(!PRESET_AUDIO_RESTART, Ordering::AcqRel) & PRESET_AUDIO_RESTART;
+        if flags != 0 {
+            let wanted = self.wanted_rate.swap(0, Ordering::AcqRel);
+            self.refresh_audio_setup(flags, wanted);
+        }
         self.shared.attention.raise();
         true
     }

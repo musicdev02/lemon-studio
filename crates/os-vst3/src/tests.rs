@@ -726,6 +726,59 @@ mod separate {
     }
 
     #[test]
+    fn vst3_preset_io_change_is_ready_for_the_first_audio_block() {
+        for active_before_restore in [true, false] {
+            let module = if let Some(path) = std::env::var_os("OS_VST3_PRESET_IO_FIXTURE") {
+                Module::load(Path::new(&path)).unwrap()
+            } else {
+                let probe = Arc::new(Probe::default());
+                probe.preset_changes_outputs.store(true, Ordering::Release);
+                test_module(&probe)
+            };
+            let id = module.plugins()[0].id.clone();
+            let plugin = module.create(&id).unwrap();
+            let mut plugin = plugin.lock().unwrap();
+            if active_before_restore {
+                assert!(plugin.activate(48_000));
+                plugin.process_fx(48_000, &mut [0.25; 64], &mut [-0.125; 64]);
+            }
+            assert_eq!(plugin.extra_outputs_fx(), 0);
+            let preset = |gain: f64| preset::Preset {
+                class_id: id.clone(),
+                component: gain.to_le_bytes().to_vec(),
+                controller: Vec::new(),
+            }.to_bytes();
+            plugin.param_fx(23, 0, 0.25);
+            assert!(plugin.load_state(&preset(0.75)));
+            if !active_before_restore {
+                assert!(plugin.activate(48_000));
+            }
+            // A load or restore can be followed immediately by audio before regular idle housekeeping.
+            let names = plugin.extra_output_names();
+            let (mut l, mut r) = ([0.25; 64], [-0.125; 64]);
+            let mut aux = [9.0; 128];
+            let rendered = plugin.process_fx_buses(48_000, &mut l, &mut r, &[], &mut aux);
+            eprintln!(
+                "VST3 first block after active={active_before_restore} preset: {names:?}, rendered {rendered}, main {:?}, aux {:?}",
+                [(l[0], r[0]), (l[23], r[23])], (aux[0], aux[64]),
+            );
+            assert!(rendered);
+            assert_eq!(names, ["Aux"]);
+            assert_eq!((&l[..23], &r[..23]), (&[0.375; 23][..], &[-0.1875; 23][..]));
+            assert_eq!((&l[23..], &r[23..]), (&[0.125; 41][..], &[-0.0625; 41][..]));
+            assert_eq!((&aux[..64], &aux[64..]), (&[0.5; 64][..], &[-0.5; 64][..]));
+
+            assert!(plugin.load_state(&preset(0.5)));
+            assert_eq!(plugin.extra_outputs_fx(), 0);
+            l.fill(0.25);
+            r.fill(-0.125);
+            assert!(plugin.process_fx_buses(48_000, &mut l, &mut r, &[], &mut aux));
+            assert_eq!((l[0], r[0]), (0.25, -0.125));
+            assert_eq!(aux, [0.0; 128]);
+        }
+    }
+
+    #[test]
     fn vst3_auxiliary_output_zero_does_not_replace_main_audio() {
         let probe = Arc::new(Probe::default());
         probe.aux_outputs_only.store(true, Ordering::Release);

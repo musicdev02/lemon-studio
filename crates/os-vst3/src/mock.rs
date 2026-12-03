@@ -54,6 +54,8 @@ pub struct Probe {
     pub extra: AtomicBool,
     pub aux_output: AtomicBool,
     pub aux_outputs_only: AtomicBool,
+    pub preset_changes_outputs: AtomicBool,
+    preset_layout_changed: AtomicBool,
     pub aux_inputs: AtomicBool,
     pub mono_main: AtomicBool,
     /// Exposes a note output that sends events only after the host activates it.
@@ -362,6 +364,12 @@ impl IComponent for Component {
         match unsafe { read_f64(&state) } {
             Some(g) => {
                 self.gain.set(g);
+                if self.probe.preset_changes_outputs.load(Ordering::Acquire) {
+                    let aux = g >= 0.75;
+                    if self.probe.aux_output.swap(aux, Ordering::AcqRel) != aux {
+                        self.probe.preset_layout_changed.store(true, Ordering::Release);
+                    }
+                }
                 self.probe.log(format!("comp.set_state {g}"));
                 kResultOk
             }
@@ -464,6 +472,11 @@ impl IAudioProcessor for Component {
         }
         self.probe.gain_points.lock().unwrap().extend_from_slice(&points);
         let n = d.num_samples.max(0) as usize;
+        if n > 0 && self.probe.preset_changes_outputs.load(Ordering::Acquire)
+            && d.num_outputs != unsafe { self.get_bus_count(0, 1) }
+        {
+            return kResultFalse;
+        }
         let rejected = (n == 0 || n == 17) && self.probe.reject_process.load(Ordering::Acquire);
         let mut peak = 0f32;
         let mut g = self.gain.get();
@@ -673,6 +686,9 @@ impl IEditController for Controller {
             Some(g) => {
                 self.values.borrow_mut()[0] = g;
                 self.probe.log(format!("ctrl.set_component_state {g}"));
+                if self.probe.preset_layout_changed.swap(false, Ordering::AcqRel) {
+                    self.restart(2); // kIoChanged
+                }
                 if self.probe.edit_during_restore.load(Ordering::Acquire) {
                     self.user_edit(GAIN, 0.625);
                 }
