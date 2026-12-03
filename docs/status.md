@@ -772,6 +772,8 @@ and Touch controller. Kept with the program's settings, not the project. Which w
   **Controllers** opens eight banks of nine assignable slots. Each native controller has an editable name, range,
   MIDI channel and value, and can send CC, RPN, NRPN, channel pressure or notes. The knobs support automation and
   native save/reopen. The original MIDI Out records from imported projects are retained.
+  A hosted generator's **MIDI input port** menu sets which MIDI Out port it receives. Project renders include
+  virtual-port routing and leave hardware MIDI outputs quiet.
   Capturing live MIDI output to a file remains open.
 - The piano roll's Tools menu: Import MIDI file... into its channel (replacing or blending), Export as MIDI file...
 - Not yet: FL's FLEX mapping of the mod wheel and sustain pedal

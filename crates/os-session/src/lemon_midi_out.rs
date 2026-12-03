@@ -1009,6 +1009,36 @@ mod tests {
     }
 
     #[test]
+    fn virtual_midi_controller_messages_keep_offsets_during_offline_render() {
+        use os_model::midi_out::{Controllers, Knob, Message};
+
+        let device = Arc::new(ArrayQueue::new(16));
+        let mut conf = live();
+        conf.settings.port = 42;
+        let mut inst = MidiOutInstrument::new(conf, device.clone());
+        let mut pages = Controllers::default();
+        pages.knobs.insert(0, Knob {
+            channel: Some(6), enabled: true, ..Knob::new(Message::Cc(7))
+        });
+        pages.knobs.insert(1, Knob {
+            channel: Some(9), low: 60, high: 60,
+            enabled: true, ..Knob::new(Message::Note { velocity: 91 })
+        });
+        inst.set_controller_pages(Some(&pages), false);
+        inst.capture_midi_ports(true);
+        set_offline(true);
+        inst.param(12, 1, 0.5);
+        inst.param(31, 0, 0.5);
+        inst.param(49, 1, 0.0);
+        let mut messages = Vec::new();
+        inst.drain_midi_ports(&mut messages);
+        set_offline(false);
+        assert!(device.is_empty());
+        assert_eq!(messages, [(12, [0x99, 60, 91]), (31, [0xb6, 7, 64]), (49, [0x89, 60, 64])]
+            .map(|(offset, bytes)| os_engine::MidiPortEvent { port: 42, offset, bytes }));
+    }
+
+    #[test]
     fn live_bends_follow_the_sounding_note_and_clear_on_stop() {
         use os_engine::NoteLevels;
 
