@@ -4755,8 +4755,12 @@ mod tests {
         }
         let before = t.seconds();
         assert!(before >= 0.2, "playing: {before}");
+        let opens = t.device_opens();
+        let lost = Instant::now();
         t.fail_device();
-        std::thread::sleep(Duration::from_millis(400));
+        wait_for(|| t.device_opens() > opens && t.seconds() > before + 0.2);
+        eprintln!("Reopened {:?} and advanced 0.2 seconds in {:?}", t.opened().map(|o| o.host), lost.elapsed());
+        assert_eq!(t.device_opens(), opens + 1, "the output reopened once");
         assert!(t.playing() && !t.paused(), "still playing");
         assert!(t.seconds() > before + 0.2, "goes on from {before}: {}", t.seconds());
         assert_eq!(t.take_error(), None, "the same device opened again: nothing to say");
@@ -4765,12 +4769,14 @@ mod tests {
         t.pause();
         std::thread::sleep(Duration::from_millis(150));
         let at = t.tick();
+        let opens = t.device_opens();
         t.fail_device();
-        std::thread::sleep(Duration::from_millis(300));
+        wait_for(|| t.device_opens() > opens);
+        assert_eq!(t.device_opens(), opens + 1, "the paused output reopened once");
         assert!(t.paused(), "paused stays paused");
         assert!((t.tick() - at).abs() < 1.0, "held at {at}: {}", t.tick());
         t.resume();
-        std::thread::sleep(Duration::from_millis(300));
+        wait_for(|| (t.tick() - at).abs() > 1.0);
         assert!(t.tick() > at || t.tick() < at - 1.0, "resumed from {at}: {}", t.tick());
         t.stop();
     }
@@ -4926,6 +4932,55 @@ mod tests {
         t.resume();
         std::thread::sleep(Duration::from_millis(200));
         assert!(t.tick() > held, "resumed");
+        t.stop();
+    }
+
+    /// A device-rate and buffer change in Settings reopens active playback at its current position, including Pause.
+    /// Run on a disposable PulseAudio server that supports 44.1 kHz and 48 kHz.
+    #[cfg(all(target_os = "linux", feature = "device"))]
+    #[test]
+    #[ignore]
+    fn linux_rate_and_buffer_changes_keep_playback_position() {
+        use crate::audio_cfg::{AudioCfg, Set};
+
+        assert!(std::env::var_os("PULSE_SERVER").is_some());
+        let _restore = DefaultAudio;
+        let config = AudioCfg::default().with(Set::Rate(Some(48000))).with(Set::Buffer(Some(512)));
+        config.clone().apply();
+        let mut project = crate::projects::test_project();
+        let channel = project.channels[0].index;
+        let bar = u32::from(project.ppq) * 4;
+        let notes = (0..64).map(|i| os_model::Note { length: bar / 8, key: 60, ..os_model::Note::step(channel, i * bar / 4) }).collect();
+        project.patterns = vec![os_model::Pattern { number: 1, notes, ..Default::default() }];
+        let t = Transport::new(None);
+        let start = f64::from(bar * 4);
+        t.play(&project, PlayMode::Pattern(1), start);
+        wait_for(|| t.tick() > start + 1.0);
+        assert!(t.tick() > start + 1.0);
+        assert!(t.opened().is_some_and(|o| o.host == "PulseAudio" && o.rate == 48000 && o.fixed == Some(512)));
+        let changed = config.with(Set::Rate(Some(44100))).with(Set::Buffer(Some(2048)));
+        let (before, opens) = (t.tick(), t.device_opens());
+        changed.apply();
+        t.reopen();
+        wait_for(|| t.device_opens() > opens && t.tick() > before + 5.0);
+        assert_eq!(t.device_opens(), opens + 1);
+        assert!(t.opened().is_some_and(|o| o.rate == 44100 && o.fixed == Some(2048)), "{:?}", t.opened());
+        assert_eq!(t.sample_rate(), 44100);
+        assert!(t.playing() && t.tick() > before + 5.0, "advanced from {before} to {}", t.tick());
+
+        t.pause();
+        wait_for(|| t.paused());
+        let held = t.tick();
+        let opens = t.device_opens();
+        AudioCfg::default().with(Set::Rate(Some(48000))).apply();
+        t.reopen();
+        wait_for(|| t.opened().is_some_and(|o| o.rate == 48000) && t.device_opens() > opens);
+        assert_eq!(t.sample_rate(), 48000);
+        assert!(t.paused() && (t.tick() - held).abs() < 1.0, "held at {held}: {}", t.tick());
+        t.resume();
+        wait_for(|| t.tick() > held + 5.0);
+        assert!(t.tick() > held + 5.0);
+        eprintln!("48 kHz/512 → 44.1 kHz/2048 at tick {before}; back to 48 kHz while paused at {held}");
         t.stop();
     }
 
