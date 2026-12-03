@@ -6085,6 +6085,8 @@ mod tests {
         p.mixer[17].routes.clear();
         p.mixer[1].audio_in = 2;
         p.mixer[1].audio_out = 0;
+        p.mixer[2].audio_in = 28;
+        p.mixer[2].audio_out = 9;
         p.mixer[0].audio_out = -1;
         p.mixer[3].monitor = os_model::MONITOR_ON;
         p.mixer[3].rec_source = os_model::REC_EXTERNAL;
@@ -6099,6 +6101,7 @@ mod tests {
         let mut edited = back.clone();
         edited.mixer[1].audio_in = -1;
         edited.mixer[5].audio_out = 1;
+        edited.mixer[2].audio_in = 29;
         edited.mixer[5].monitor = os_model::MONITOR_OFF;
         apply(&edited, &mut file).unwrap();
         assert_eq!(load(&file).unwrap().mixer, edited.mixer);

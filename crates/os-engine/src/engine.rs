@@ -993,15 +993,38 @@ struct DeviceIo {
     direct: Vec<f32>,
 }
 
-/// Input number `n` of a device with `channels` inputs as (left, right) channels: the stereo pairs first, then each
-/// input alone, heard on both sides (spec: audio/track-io.md §2.1).
+// Older projects on wide ASIO devices saw only the first eight inputs. Keep those numbers unchanged.
+const LEGACY_INPUTS: usize = 8;
+const EXTENDED_INPUT: usize = LEGACY_INPUTS + LEGACY_INPUTS / 2;
+
+/// The stored route for an input offered by the mixer. `first` is a physical channel index, and a stereo route
+/// starts at an even index with both channels available.
+pub fn input_route(first: u16, stereo: bool, channels: usize) -> i32 {
+    let first = usize::from(first);
+    let route = if first < LEGACY_INPUTS {
+        if stereo { first / 2 } else { channels.min(LEGACY_INPUTS) / 2 + first }
+    } else {
+        EXTENDED_INPUT + 2 * (first - LEGACY_INPUTS) + usize::from(!stereo)
+    };
+    route as i32
+}
+
+/// The physical left and right channels of a stored mixer route. A mono input is heard on both sides.
 pub fn input_channels(n: i32, channels: usize) -> Option<(usize, usize)> {
     let n = usize::try_from(n).ok()?;
-    let pairs = channels / 2;
+    if n >= EXTENDED_INPUT {
+        let first = LEGACY_INPUTS + (n - EXTENDED_INPUT) / 2;
+        if n % 2 != 0 {
+            return (first < channels).then_some((first, first));
+        }
+        return (first % 2 == 0 && first + 1 < channels).then_some((first, first + 1));
+    }
+    let legacy = channels.min(LEGACY_INPUTS);
+    let pairs = legacy / 2;
     if n < pairs {
         Some((2 * n, 2 * n + 1))
     } else {
-        (n - pairs < channels).then_some((n - pairs, n - pairs))
+        (n - pairs < legacy).then_some((n - pairs, n - pairs))
     }
 }
 
@@ -12616,11 +12639,11 @@ mod tests {
     }
 
     /// Plays `p` for a second on a device of `pairs` output pairs whose two inputs hold `inputs`; the last frame.
-    fn on_device(p: &Project, pairs: usize, inputs: [f32; 2]) -> Vec<f32> {
+    fn on_device(p: &Project, pairs: usize, inputs: impl Into<Vec<f32>>) -> Vec<f32> {
         let mut lib = SampleLibrary::new(None);
         let mut e = Engine::new(p, &mut lib, 48000, PlayMode::Pattern(1));
         e.set_looping(true);
-        e.set_device(pairs, Some(Box::new(Held(inputs.to_vec()))));
+        e.set_device(pairs, Some(Box::new(Held(inputs.into()))));
         assert_eq!(e.width(), 2 * pairs);
         let mut out = vec![0.0; 2 * pairs * 48000];
         e.process(&mut out);
@@ -12843,6 +12866,37 @@ mod tests {
     fn input_numbers_are_pairs_then_single_inputs() {
         assert_eq!((0..7).map(|n| input_channels(n, 4)).collect::<Vec<_>>(), [Some((0, 1)), Some((2, 3)), Some((0, 0)), Some((1, 1)), Some((2, 2)), Some((3, 3)), None]);
         assert_eq!([input_channels(-1, 4), input_channels(0, 0), input_channels(0, 1)], [None, None, Some((0, 0))]);
+    }
+
+    #[test]
+    fn wide_device_keeps_legacy_mono_and_routes_extended_stereo() {
+        for channels in [1, 3, 8, 9, 10, 32, 64] {
+            for first in 0..channels as u16 {
+                let left = usize::from(first);
+                assert_eq!(input_channels(input_route(first, false, channels), channels), Some((left, left)));
+                if first % 2 == 0 && left + 1 < channels {
+                    assert_eq!(input_channels(input_route(first, true, channels), channels), Some((left, left + 1)));
+                }
+            }
+        }
+        assert_eq!(input_channels(11, 32), Some((7, 7)), "the old mono route still selects input eight");
+        let route = input_route(16, true, 32);
+        assert_eq!(input_channels(route, 18), Some((16, 17)));
+        assert_eq!(input_channels(route, 17), None);
+        assert_eq!(input_channels(14, 32), None, "a pair cannot start in the middle of a physical pair");
+
+        let mut project = io_project(route, os_model::MONITOR_ON, false);
+        project.mixer[0].audio_out = -1;
+        project.mixer[1].audio_out = 9;
+        let mut input = vec![0.0; 32];
+        input[7] = 0.375;
+        input[16..18].copy_from_slice(&[0.5, -0.25]);
+        let output = on_device(&project, 10, input.clone());
+        assert!(output[..18].iter().all(|&sample| sample == 0.0));
+        assert!(output[18] > 0.1 && (output[19] / output[18] + 0.5).abs() < 1e-6);
+        project.mixer[1].audio_in = 11;
+        let legacy = on_device(&project, 10, input);
+        assert!(legacy[18] > 0.1 && (legacy[19] - legacy[18]).abs() < 1e-6);
     }
 
     /// A multi-output instrument: a constant on its main output and another on each extra one, with a delay it reports.

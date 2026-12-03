@@ -551,9 +551,10 @@ pub fn input_choices(d: Option<&crate::device::InputSource>) -> (Vec<(i32, Strin
     let Some(d) = d.filter(|d| !d.names.is_empty()) else { return (Vec::new(), Vec::new()) };
     let n = d.names.len();
     let name = |c: usize| d.names[c].clone();
-    let pairs: Vec<(i32, String)> = (0..n / 2).map(|k| (k as i32, format!("{} - {}", name(2 * k), name(2 * k + 1)))).collect();
-    let p = pairs.len() as i32;
-    (pairs, (0..n).map(|c| (p + c as i32, name(c))).collect())
+    let route = |channel: usize, stereo| os_engine::input_route(channel as u16, stereo, n);
+    let pairs = (0..n.saturating_sub(1)).step_by(2).map(|c| (route(c, true), format!("{} - {}", name(c), name(c + 1)))).collect();
+    let monos = (0..n).map(|c| (route(c, false), name(c))).collect();
+    (pairs, monos)
 }
 
 /// The device's outputs as the output menu lists them (§2.1) with their stored numbers: an ASIO driver's stereo pairs
