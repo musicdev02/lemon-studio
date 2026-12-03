@@ -3622,7 +3622,8 @@ pub fn drag_move(app: &mut App, d: PlDrag, grid: Rect) {
             app.drag = Some(Drag::Pl(PlDrag::Point { ch, clip, i, x0, y0, beat0, v0, lock }));
             let s = &mut app.state;
             let mut beat = beat0 + f64::from((x - x0) / g.ppt) / f64::from(g.ppq);
-            if !alt {
+            // Value-only edits keep the source time, including points off the current grid.
+            if !alt && x != x0 {
                 let u = f64::from(snap_unit(s, g.bar_w)) / f64::from(g.ppq);
                 let (w0, _) = window(&s.session, &c);
                 beat = w0 + ((beat - w0) / u).round() * u;
@@ -8355,6 +8356,78 @@ mod tests {
         assert_eq!((placement(&app).length, placement(&app).window), (72, None));
         let sibling = clips(&app.state.session).iter().find(|c| c.position == 160).unwrap();
         assert_eq!((sibling.length, sibling.window), (24, trim.window));
+    }
+
+    #[test]
+    fn vertical_point_drag_preserves_off_grid_stereo_pan_timing() {
+        let mut app = app();
+        let dir = std::env::temp_dir().join(format!("lemon-off-grid-pan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wave = dir.join("Stereo.wav");
+        let samples = [0.25, 0.5].repeat(48_000);
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&wave).unwrap(), 48_000, &samples).unwrap();
+        add_audio_clip(&mut app.state, wave.to_str().unwrap(), 1, 0).unwrap();
+
+        let hold = |beat, value| AutoPoint { mode: AutoMode::Hold, flag: 0, ..AutoPoint::new(beat, value) };
+        let beat = 0.375;
+        let value = 0.65;
+        let points = vec![AutoPoint::new(0.0, 0.5), hold(beat, value), hold(1.0, value)];
+        let row = automation_channel(&mut app.state, target::mixer(0, target::MIXER_PAN), "Pan at tick 36", points);
+        let ch = app.state.session.project.channels[row].index;
+        let clip = Clip::new(0, 96, 0, ClipSource::Channel(ch));
+        arr_mut(&mut app.state.session).clips.push(clip);
+        let render = |p: &os_model::Project| {
+            let mut engine = os_engine::Engine::new(p, &mut os_engine::SampleLibrary::default(), 48_000, os_engine::PlayMode::Song);
+            (0..76).map(|_| {
+                let (audio, _, start, _, length) = engine.next_tick().unwrap();
+                (start, length, audio.to_vec())
+            }).collect::<Vec<_>>()
+        };
+        let before = render(&app.state.session.project);
+        assert!(before[18].2.chunks_exact(2).any(|stereo| stereo[0] > 0.0 && stereo[1] > 0.0 && stereo[0] != stereo[1]));
+
+        app.state.z = vec![crate::app::Win::Playlist];
+        app.state.playlist.row_h = 100.0;
+        app.state.playlist_bar_w = 384.0;
+        app.state.playlist.snap = EditorSnap::Grid(Snap::Beat);
+        let mut canvas = os_ui::Canvas::new(1920, 1080, 1.0).unwrap();
+        app.paint(&mut canvas, None);
+        app.act(crate::app::Action::PlTool(PlTool::Draw));
+        let g = PGeom::new(&app.state, app.pl_grid().unwrap());
+        let body = g.body(&clip);
+        let x = point_x(&app.state.session, &g, &clip, beat);
+        let y = value_y(body, value);
+        let drag_y = y + 24.0;
+        assert!(body.contains(x, drag_y));
+
+        let mut expected_project = app.state.session.project.clone();
+        expected_project.automation_mut(ch).unwrap().points[1].value = value + f64::from((y - drag_y) / (body.h - 4.0));
+        let expected = render(&expected_project);
+        assert_eq!(before[..35], expected[..35]);
+        assert_ne!(before[46], expected[46]);
+
+        let history = app.state.session.history.at();
+        app.mouse_move(x, y);
+        app.mouse_down();
+        assert!(matches!(app.drag, Some(Drag::Pl(PlDrag::Point { i: 1, .. }))));
+        app.mouse_move(x, drag_y);
+        app.mouse_up();
+        let changed = render(&app.state.session.project);
+        for (tick, (got, want)) in changed.iter().zip(&expected).enumerate() {
+            assert!(got == want, "stereo pan differs at tick {tick} (last pair {:?} vs {:?})", got.2.chunks_exact(2).last(), want.2.chunks_exact(2).last());
+        }
+        assert_eq!(app.state.session.project.automation(ch).unwrap().points[1].beat, beat);
+        assert_eq!(app.state.session.history.at(), history + 1);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(ARRANGER_EDIT));
+        assert_eq!(render(&app.state.session.project), before);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(ARRANGER_EDIT));
+
+        let path = dir.join("Off-grid pan.lemon");
+        assert!(app.save_to_result(path.clone()));
+        app.open(path);
+        assert_eq!(app.state.session.project.automation(ch).unwrap().points[1].beat, beat);
+        assert_eq!(render(&app.state.session.project), expected);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
