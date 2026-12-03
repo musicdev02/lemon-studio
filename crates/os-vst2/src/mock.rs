@@ -63,6 +63,7 @@ struct Mock {
     audible_program: bool,
     switchable_layout: bool,
     awaiting_layout_refresh: bool,
+    active: bool,
     rect: Rect,
     chunk: Vec<u8>,
     shell_next: usize,
@@ -129,6 +130,7 @@ fn create(host: HostCallback, id: i32) -> *mut Effect {
         audible_program: false,
         switchable_layout: false,
         awaiting_layout_refresh: false,
+        active: false,
         rect: Rect { top: 0, left: 0, bottom: EDITOR.1, right: EDITOR.0 },
         chunk: Vec::new(),
         shell_next: 0,
@@ -234,6 +236,7 @@ unsafe extern "C" fn dispatch(e: *mut Effect, opcode: i32, index: i32, value: is
         op::SET_BLOCK_SIZE => log(format!("block {value}")),
         op::SUSPEND_RESUME => {
             log(format!("resume {value}"));
+            m.active = value != 0;
             if value == 0 {
                 m.awaiting_layout_refresh = false;
             }
@@ -270,6 +273,7 @@ unsafe extern "C" fn dispatch(e: *mut Effect, opcode: i32, index: i32, value: is
                 for (p, b) in m.params.iter_mut().zip(rest.chunks_exact(4)) {
                     *p = f32::from_le_bytes(b.try_into().unwrap());
                 }
+                update_layout(m, e);
             }
             // Some plugins report their restored values as edits.
             unsafe { (m.host)(e, host_op::AUTOMATE, 0, 0, std::ptr::null_mut(), m.params[0]) };
@@ -318,17 +322,21 @@ unsafe extern "C" fn set_parameter(e: *mut Effect, index: i32, value: f32) {
     if let Some(p) = m.params.get_mut(index as usize) {
         *p = value * scale;
     }
-    if m.switchable_layout && index == 1 {
-        let outputs = if value >= 0.5 { 4 } else { 2 };
-        if m.effect.num_outputs != outputs {
-            m.effect.num_outputs = outputs;
-            m.awaiting_layout_refresh = true;
-            unsafe { (m.host)(e, host_op::IO_CHANGED, 0, 0, std::ptr::null_mut(), 0.0) };
-        }
+    if index == 1 {
+        update_layout(m, e);
     }
     // Some plugins report every change, the host's own too.
     unsafe { (m.host)(e, host_op::AUTOMATE, index, 0, std::ptr::null_mut(), value) };
     log(format!("set {index} {value}"));
+}
+
+fn update_layout(m: &mut Mock, effect: *mut Effect) {
+    let outputs = if m.params[1] >= 0.5 { 4 } else { 2 };
+    if m.switchable_layout && m.effect.num_outputs != outputs {
+        m.effect.num_outputs = outputs;
+        m.awaiting_layout_refresh = m.active;
+        unsafe { (m.host)(effect, host_op::IO_CHANGED, 0, 0, std::ptr::null_mut(), 0.0) };
+    }
 }
 
 unsafe extern "C" fn get_parameter(e: *mut Effect, index: i32) -> f32 {
