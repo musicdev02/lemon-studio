@@ -300,6 +300,7 @@ pub mod tests {
         std::fs::write(&path, os_flp::project::create(&p).unwrap().to_bytes().unwrap()).unwrap();
 
         let mut app = App::new(None);
+        app.state.session.plugins = crate::plugins::Plugins::builtins();
         app.open(path);
         let deadline = Instant::now() + Duration::from_secs(5);
         while app.loading() {
