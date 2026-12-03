@@ -281,7 +281,7 @@ impl Client {
                     return Err(error);
                 }
                 if data["method"] == "tools/call" {
-                    return Err("Sign-in renewed. Select Run tool to try again.".into());
+                    return Err("Sign-in renewed. Run the tool again when ready.".into());
                 }
                 self.send_once(data)
             }
