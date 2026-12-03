@@ -52,7 +52,12 @@ pub fn yin(x: &[f32], rate: u32) -> Option<f64> {
 
 /// The MIDI note nearest `hz` (A4 at 440 Hz = 69).
 pub fn note_of(hz: f64) -> i32 {
-    (69.0 + 12.0 * (hz / 440.0).log2()).round() as i32
+    semitones(hz).round() as i32
+}
+
+/// Pitch on the fractional MIDI note scale (A4 at 440 Hz = 69).
+pub fn semitones(hz: f64) -> f64 {
+    69.0 + 12.0 * (hz / 440.0).log2()
 }
 
 /// A note's name with FL's octave numbering (note 60 = "C5").
@@ -65,30 +70,40 @@ pub fn note_name(note: i32) -> String {
 /// three frames (about 70 ms) long, as (first frame, frames, note). A run starts at its first frame's start and ends at
 /// its last frame's hop.
 pub fn regions(left: &[f32], right: &[f32], rate: u32) -> Vec<(usize, usize, i32)> {
+    measured_regions(left, right, rate).into_iter()
+        .map(|(start, length, pitch)| (start, length, pitch.round() as i32))
+        .collect()
+}
+
+/// As `regions`, keeping the median measured pitch within each run on the fractional MIDI note scale.
+pub fn measured_regions(left: &[f32], right: &[f32], rate: u32) -> Vec<(usize, usize, f64)> {
     let n = left.len().min(right.len());
     let frame = ((f64::from(rate) * FRAME_S).round() as usize).max(8);
     let hop = ((f64::from(rate) * HOP_S).round() as usize).max(1);
     let mono: Vec<f32> = (0..n).map(|i| 0.5 * (left[i] + right[i])).collect();
-    let notes: Vec<Option<i32>> = (0..)
+    let mut pitches: Vec<Option<f64>> = (0..)
         .map(|k| k * hop)
         .take_while(|&a| a + frame <= n)
-        .map(|a| yin(&mono[a..a + frame], rate).map(note_of))
+        .map(|a| yin(&mono[a..a + frame], rate).map(semitones))
         .collect();
     let mut out = Vec::new();
     let mut k = 0;
-    while k < notes.len() {
-        let Some(m) = notes[k] else {
+    while k < pitches.len() {
+        let Some(m) = pitches[k].map(f64::round) else {
             k += 1;
             continue;
         };
         let mut j = k;
-        while j < notes.len() && notes[j] == Some(m) {
+        while j < pitches.len() && pitches[j].map(f64::round) == Some(m) {
             j += 1;
         }
         if j - k >= MIN_FRAMES {
             let a = k * hop;
             let b = ((j - 1) * hop + frame).min(n);
-            out.push((a, b - a, m));
+            let run = &mut pitches[k..j];
+            let middle = run.len() / 2;
+            let (_, median, _) = run.select_nth_unstable_by(middle, |a, b| a.unwrap().total_cmp(&b.unwrap()));
+            out.push((a, b - a, median.unwrap()));
         }
         k = j;
     }

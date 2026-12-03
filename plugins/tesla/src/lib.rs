@@ -23,6 +23,7 @@ pub mod spectral;
 pub mod spectrum;
 pub mod state;
 pub mod tools;
+mod tune;
 pub mod view;
 pub mod wav;
 mod warp;

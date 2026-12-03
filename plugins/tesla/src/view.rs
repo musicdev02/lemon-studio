@@ -221,6 +221,15 @@ pub enum WarpCtl {
     Cancel,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TuneCtl {
+    Note(usize),
+    Snap,
+    Preview,
+    Apply,
+    Cancel,
+}
+
 /// What a region of the editor does when clicked or dragged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
@@ -246,6 +255,7 @@ pub enum Target {
     /// The panel behind the Amp controls (eats clicks).
     AmpPanel,
     Warp(WarpCtl),
+    Tune(TuneCtl),
 }
 
 #[derive(Clone, Debug)]
@@ -332,6 +342,7 @@ pub struct ViewState {
     pub pressed: Option<Target>,
     pub amp: Option<AmpUi>,
     pub(crate) warp: Option<crate::warp::Draft>,
+    pub(crate) tune: Option<crate::tune::Draft>,
     /// What the spectral panels draw behind their curve: heights 0 to 1 over the box's columns (Equalize: the range's
     /// spectrum; Clean up: the noise profile).
     pub backdrop: Vec<f32>,
@@ -553,6 +564,10 @@ pub fn paint(c: &mut Canvas, l: &Look, w: u32, h: u32) -> Vec<Hit> {
     if let Some(warp) = &l.st.warp {
         ui.hits.clear();
         warp_panel(&mut ui, l, &lay, warp);
+    }
+    if let Some(tune) = &l.st.tune {
+        ui.hits.clear();
+        tune_panel(&mut ui, l, &lay, tune);
     }
     ui.hits
 }
@@ -1543,6 +1558,80 @@ fn warp_panel(ui: &mut Ui, l: &Look, lay: &Layout, warp: &crate::warp::Draft) {
     }
 }
 
+pub(crate) fn tune_parts(lay: &Layout, draft: &crate::tune::Draft) -> (Rect, Rect, f32, f32) {
+    let w = (lay.w - 32.0).min(680.0);
+    let h = (lay.h - 64.0).min(360.0);
+    let p = Rect::new((lay.w - w) / 2.0, (lay.h - h) / 2.0, w, h);
+    let notes = Rect::new(p.x + 53.0, p.y + 72.0, w - 76.0, h - 135.0);
+    let (low, high) = draft.regions.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), r| {
+        (lo.min(r.measured), hi.max(r.measured))
+    });
+    let low = if low.is_finite() { (low.floor() as f32 - 12.0).max(0.0) } else { 60.0 };
+    let rows = if high.is_finite() { (high.ceil() as f32 + 12.0).min(127.0).max(low + 12.0) - low } else { 12.0 };
+    (p, notes, low, notes.h / rows)
+}
+
+fn tune_panel(ui: &mut Ui, l: &Look, lay: &Layout, draft: &crate::tune::Draft) {
+    let (p, grid, low, step) = tune_parts(lay, draft);
+    lemon::outlined(ui.c, p, 10.0, Color::rgb(0x15181c), plug::PANEL_LINE);
+    ui.c.text(TITLE, p.x + 20.0, p.y + 13.0, brand::TEXT, "Tune notes");
+    ui.c.text_clip(LABEL, p.x + 20.0, p.y + 38.0, p.w - 40.0, plug::DIM,
+        "Drag a detected note to change its pitch. Right-click to reset that note.");
+    ui.c.fill_rect(grid, Color::rgb(0x23292f));
+    let x = |frame: usize| grid.x + grid.w * (frame - draft.start) as f32 / (draft.end - draft.start) as f32;
+    let y = |note: f32| grid.bottom() - (note - low) * step;
+    for note in low as i32..=(low + grid.h / step) as i32 {
+        let y = y(note as f32);
+        let octave = note.rem_euclid(12) == 0;
+        ui.c.line(grid.x, y, grid.right(), y, 1.0, if octave { plug::DIM } else { plug::PANEL_LINE });
+        if octave || note.rem_euclid(3) == 0 && step >= 6.0 {
+            ui.c.text(SMALL, p.x + 20.0, y - 5.0, plug::DIM, &os_dsp::pitch::note_name(note));
+        }
+    }
+    ui.c.push_clip(grid);
+    for (i, note) in draft.regions.iter().enumerate() {
+        let (left, right) = (x(note.start), x(note.end));
+        let measured = y(note.measured as f32);
+        let shown = note.target.map_or(measured, |key| y(f32::from(key))).clamp(grid.y + 7.0, grid.bottom() - 7.0);
+        if note.target.is_some() {
+            ui.c.line(left, measured, right, measured, 1.0, plug::DIM);
+            ui.c.line(left, measured, left, shown, 1.0, plug::DIM);
+        }
+        let r = Rect::new(left, shown - 6.0, (right - left).max(2.0), 12.0);
+        let t = Target::Tune(TuneCtl::Note(i));
+        let color = if note.target.is_some() { FLAG } else { Color::rgb(0x8dc8ca) };
+        let hover = ui.state(r, t, false).hover;
+        ui.c.fill_rrect(r, 3.0, if hover { SEL } else { color });
+        ui.hit(r, t);
+        if r.w >= 22.0 {
+            ui.c.text_clip(SMALL, r.x + 4.0, r.y + 1.0, r.w - 8.0, Color::rgb(0x132023),
+                &os_dsp::pitch::note_name(i32::from(note.target.unwrap_or_else(|| note.nearest()))));
+        }
+    }
+    if draft.regions.is_empty() {
+        ui.c.text_center(LABEL, grid, plug::DIM, "No held notes detected in this range");
+    }
+    if draft.previewing && l.pos >= draft.start as f64 && l.pos < draft.end as f64 {
+        let x = x(l.pos as usize);
+        ui.c.line(x, grid.y, x, grid.bottom(), 1.0, brand::TEXT);
+    }
+    ui.c.pop_clip();
+
+    let snap = Rect::new(p.x + 20.0, p.bottom() - 40.0, 104.0, 27.0);
+    let col = ui.button(snap, Target::Tune(TuneCtl::Snap), false, !draft.regions.is_empty());
+    ui.c.text_center(LABEL, snap, col, "Snap all");
+    for (i, (ctl, label)) in [
+        (TuneCtl::Cancel, "Cancel"),
+        (TuneCtl::Preview, if draft.previewing { "Stop" } else { "Preview" }),
+        (TuneCtl::Apply, "Apply"),
+    ].into_iter().enumerate() {
+        let r = Rect::new(p.right() - 252.0 + 78.0 * i as f32, p.bottom() - 40.0, 72.0, 27.0);
+        let col = ui.button(r, Target::Tune(ctl), ctl == TuneCtl::Preview && draft.previewing,
+            ctl == TuneCtl::Cancel || draft.changed());
+        ui.c.text_center(LABEL, r, col, label);
+    }
+}
+
 /// Reset, Preview and Accept along a tool panel's bottom, and its close box.
 fn panel_buttons(ui: &mut Ui, a: &AmpUi, p: Rect) {
     let by = p.bottom() - 37.0;
@@ -1818,6 +1907,11 @@ pub fn hint(t: &Target, l: &HintCtx) -> String {
         Target::Warp(WarpCtl::Preview) => "Audition the warp without editing the sample".into(),
         Target::Warp(WarpCtl::Apply) => "Apply the warp as one Undo step".into(),
         Target::Warp(WarpCtl::Cancel) => "Discard the warp draft".into(),
+        Target::Tune(TuneCtl::Note(_)) => "Drag to tune this note. Right-click to reset.".into(),
+        Target::Tune(TuneCtl::Snap) => "Tune all regions to their nearest notes".into(),
+        Target::Tune(TuneCtl::Preview) => "Audition the tuned notes".into(),
+        Target::Tune(TuneCtl::Apply) => "Apply tuning as one Undo step".into(),
+        Target::Tune(TuneCtl::Cancel) => "Discard the tuning draft".into(),
         Target::Flag(_) => "Marker / region: drag to move, right-click for options".into(),
         Target::LoopFlag => "Loop: right-click for options".into(),
         Target::Scroll => "Drag to scroll \u{00b7} wheel to zoom".into(),

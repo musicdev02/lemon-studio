@@ -332,11 +332,24 @@ impl Doc {
             return false;
         }
         let Some(sample) = draft.render(&self.sample, self.view.clickfree) else { return false };
-        self.push_step("Warp markers");
-        self.version += 1;
-        self.sample = Arc::new(sample);
+        self.bake_sample("Warp markers", sample);
         self.env = draft.envelopes(&self.env);
         true
+    }
+
+    pub(crate) fn tune_notes(&mut self, draft: &crate::tune::Draft) -> bool {
+        if draft.version != self.version {
+            return false;
+        }
+        let Some(sample) = draft.render(&self.sample, self.view.clickfree) else { return false };
+        self.bake_sample("Tune notes", sample);
+        true
+    }
+
+    fn bake_sample(&mut self, name: &str, sample: Sample) {
+        self.push_step(name);
+        self.version += 1;
+        self.sample = Arc::new(sample);
     }
 
     /// Runs a tool on every region's range.
