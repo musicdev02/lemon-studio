@@ -399,6 +399,12 @@ pub fn read(path: &Path) -> Result<(os_flp::FlpFile, os_model::Project, bool), (
     }
 }
 
+/// Describes what was opened, including any layout conversion the reader performed.
+pub fn opened_message(path: &Path, converted: bool) -> String {
+    let note = if converted { " (converted the older FLP layout)" } else { "" };
+    format!("Opened {}{note}", path.display())
+}
+
 /// The plugin host's work on one tick without an interface (`--render`, `--serve`): the opened project's loading, the
 /// stock plugins kept in step with the project, the mixer's effects and containers, the commands' plugins, samples into
 /// the samplers, and the instances' housekeeping. What it would show is dropped.
@@ -466,7 +472,7 @@ pub fn mark_saved(ses: &mut Session, looks: &crate::lemon_state::Looks) {
 /// `.lemon` file keeps of the project, Patcher slots as containers, counted as saved, and loading. Returns what an
 /// interface would say, or why it could not open.
 pub fn open_headless(ses: &mut Session, path: &Path) -> Result<String, String> {
-    let (file, project, _) = read(path).map_err(|(e, _)| format!("Could not open {}: {e}", path.display()))?;
+    let (file, project, converted) = read(path).map_err(|(e, _)| format!("Could not open {}: {e}", path.display()))?;
     open_in(ses, file, project, path.to_path_buf());
     let origin = crate::project_files::physical_project_path(path);
     let parent = origin.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
@@ -481,7 +487,11 @@ pub fn open_headless(ses: &mut Session, path: &Path) -> Result<String, String> {
     let patchers = crate::container::open_patchers(ses, &effects);
     mark_saved(ses, &crate::lemon_state::Looks::none());
     start_loading(ses);
-    Ok(format!("Opened {}{}", path.display(), patchers.map_or(String::new(), |m| format!(". {m}"))))
+    let mut message = opened_message(path, converted);
+    if let Some(patchers) = patchers {
+        message.push_str(&format!(". {patchers}"));
+    }
+    Ok(message)
 }
 
 /// The plugins the program offers without an interface: the built-in ones and those the last scan found.

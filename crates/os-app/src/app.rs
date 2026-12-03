@@ -1956,7 +1956,7 @@ impl App {
         // that layout (spec: flp/layouts.md "Converting to the newer layout"). One the conversion cannot handle gets a
         // dialog that says so, not just a line in the hint bar.
         let (result, legacy) = match crate::project_io::read(path) {
-            Ok((f, p, _)) => (Ok((f, p)), None),
+            Ok(read) => (Ok(read), None),
             Err((e, legacy)) => (Err(e), legacy),
         };
         if let Some(v) = legacy {
@@ -1969,7 +1969,7 @@ impl App {
             self.tell(crate::dialog::Kind::Info, "Project not supported", crate::dialog::spans(&["Lemon Studio cannot open ", &name, &rest]));
         }
         match result {
-            Ok((file, project)) => {
+            Ok((file, project, converted)) => {
                 let remember = matches!(origin, ProjectOrigin::Open);
                 let associated = match origin {
                     ProjectOrigin::Open => Some(path.to_path_buf()),
@@ -1981,7 +1981,7 @@ impl App {
                 self.forget_project_ui();
                 let s = &mut self.state;
                 crate::project_info_ui::opened(s);
-                s.message = Some(format!("Opened {}", path.display()));
+                s.message = Some(crate::project_io::opened_message(path, converted));
                 if remember {
                     crate::templates::remember(path);
                     crate::recent::add(path);

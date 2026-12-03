@@ -280,6 +280,45 @@ mod tests {
     }
 
     #[test]
+    fn importing_an_older_layout_reports_conversion_and_native_reopen_does_not() {
+        use os_flp::{Chunk, ChunkBody, Event, FlpFile, Header, Tag, Value};
+
+        let dir = scratch("import-layout-message");
+        let source = dir.join("Older.flp");
+        let saved = dir.join("Converted.lemon");
+        let opaque = Chunk { tag: Tag(*b"Xtra"), body: ChunkBody::Raw(vec![0x5a, 0xa5]) };
+        let input = FlpFile {
+            chunks: vec![
+                Chunk { tag: Tag::HEADER, body: ChunkBody::Header(Header { raw: vec![0, 0, 1, 0, 96, 0] }) },
+                Chunk { tag: Tag::DATA, body: ChunkBody::Events(vec![
+                    Event::new(199, Value::var(b"20.8.4.2576\0")),
+                    Event::new(64, Value::U16(0)),
+                    Event::new(21, Value::U8(0)),
+                ]) },
+                opaque.clone(),
+            ],
+            trailing: Vec::new(),
+        }.to_bytes().unwrap();
+        std::fs::write(&source, &input).unwrap();
+
+        let mut app = App::new(None);
+        app.open(source.clone());
+        let message = app.state.message.as_deref().unwrap();
+        assert!(message.contains("converted the older FLP layout"), "{message}");
+        assert_eq!(app.state.session.path.as_deref(), Some(source.as_path()));
+        assert!(!app.unsaved());
+        assert!(app.save_to_result(saved.clone()));
+        let mut reopened = App::new(None);
+        reopened.open(saved.clone());
+        assert!(!reopened.state.message.as_deref().unwrap().contains("converted the older FLP layout"));
+        assert_eq!(reopened.state.session.path.as_deref(), Some(saved.as_path()));
+        assert!(reopened.state.session.file.as_ref().unwrap().chunks.contains(&opaque));
+        assert_eq!(std::fs::read(source).unwrap(), input);
+        os_engine::sample::set_thread_search_folders(Vec::new());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn save_as_cannot_retarget_a_missing_package_sample_to_another_file() {
         use crate::app::Action;
         use crate::dialog::{Body, DHit};
