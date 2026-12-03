@@ -352,7 +352,8 @@ fn same_file(a: &std::path::Path, b: &str) -> bool {
 }
 
 /// The plugin of `list` a wrapped plugin names. A stored VST3 class ID identifies the class, including when the
-/// plug-in's file or display name has changed. Other wrappers can fall back to their file and name.
+/// plug-in's file or display name has changed. A VST2 FourCC identifies same-format matches, with the existing
+/// default-state stand-ins in other formats still available. Wrappers without an ID use their file and name.
 pub fn find(list: &[Available], r: &PluginRef) -> Option<usize> {
     let format = Format::parse(&r.format);
     let same_class = |d: &Descriptor| !r.id.is_empty() && Some(d.format) == format && crate::plugins::same_uid(&d.id, &r.id);
@@ -365,16 +366,20 @@ pub fn find(list: &[Available], r: &PluginRef) -> Option<usize> {
         &|d| Some(d.format) == format && d.name == r.name,
         &|d| d.name == r.name,
     ];
-    tests.iter().find_map(|t| list.iter().position(|a| t(&a.desc)))
+    let stored_vst2_id = format == Some(Format::Vst2) && !r.id.is_empty();
+    tests.iter().find_map(|t| list.iter().position(|a| {
+        let d = &a.desc;
+        (!stored_vst2_id || d.format != Format::Vst2 || same_class(d)) && t(d)
+    }))
 }
 
 /// When `d`, found for wrapped plugin `r`, is its copy in another format: what the hint bar says about it ("Kars (VST2
 /// as CLAP)"). The saved state is the other format's, which a copy may take without reading it the same way, so the
-/// copy starts from its defaults instead. The very file the project names is that plugin, whatever format its
-/// extension suggested (spec: flp/events/plugins.md §4).
+/// copy starts from its defaults instead. An ID-less wrapper can use the format of the file it names (spec:
+/// flp/events/plugins.md §4).
 pub fn switched_format(d: &Descriptor, r: &PluginRef) -> Option<String> {
     let saved = Format::parse(&r.format)?;
-    let same = saved == d.format || (!r.path.is_empty() && same_file(&d.path, &r.path));
+    let same = saved == d.format || (r.id.is_empty() && !r.path.is_empty() && same_file(&d.path, &r.path));
     (!same).then(|| format!("{} ({} as {})", r.name, format_name(saved), format_name(d.format)))
 }
 
@@ -454,12 +459,14 @@ fn wrapped_label(r: &PluginRef) -> &str {
     r.path.rsplit(['/', '\\']).find(|n| !n.trim().is_empty()).unwrap_or(WRAPPER)
 }
 
-fn unavailable_wrapped(r: &PluginRef) -> String {
+fn unavailable_wrapped(list: &[Available], r: &PluginRef) -> String {
     let name = wrapped_label(r);
-    if Format::parse(&r.format) == Some(Format::Vst3) && !r.id.is_empty() {
-        format!("{name} (VST3 class {} unavailable)", r.id)
-    } else {
-        name.to_string()
+    match Format::parse(&r.format) {
+        Some(Format::Vst3) if !r.id.is_empty() => format!("{name} (VST3 class {} unavailable)", r.id),
+        Some(Format::Vst2) if !r.id.is_empty() && list.iter().any(|entry| entry.desc.format == Format::Vst2 && entry.desc.name == r.name) => {
+            format!("{name} (VST2 ID {} unavailable)", r.id)
+        }
+        _ => name.to_string(),
     }
 }
 
@@ -624,7 +631,7 @@ pub fn sync_wrapped(ses: &mut crate::session::Session) {
             }
             None => {
                 ses.plugins.wrap_failed.push(row);
-                missing.push(unavailable_wrapped(&r));
+                missing.push(unavailable_wrapped(&ses.plugins.available, &r));
             }
         }
     }
@@ -660,7 +667,7 @@ pub fn sync_wrapped(ses: &mut crate::session::Session) {
             }
             None => {
                 ses.plugins.wrap_failed.push(fx_key(t, k));
-                missing.push(unavailable_wrapped(&r));
+                missing.push(unavailable_wrapped(&ses.plugins.effects, &r));
             }
         }
     }
@@ -965,15 +972,59 @@ mod tests {
         assert_eq!(find(&effects, &reference), None, "the class identifies the effect");
         reference.id.clear();
         assert_eq!(find(&effects, &reference), Some(0), "an ID-less wrapper still uses the name");
+
+        let mut vst2 = plugin_ref(&list[0].desc, Vec::new());
+        vst2.format = "vst2".into();
+        vst2.id = "01234567".into();
+        let mut different_vst2 = list[0].clone();
+        different_vst2.desc.format = Format::Vst2;
+        different_vst2.desc.id = "89ABCDEF".into();
+        let copies = [different_vst2, list[0].clone()];
+        assert_eq!(find(&copies, &vst2), Some(1), "the CLAP stand-in outranks a different VST2 class");
+        assert!(switched_format(&copies[1].desc, &vst2).is_some(), "the stand-in starts at default settings even with an identical filename");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn clap_fl_wrapper_keeps_file_and_name_lookup() {
+        let Some(path) = std::env::var_os("OS_FLP_IMPORT_CLAP_FIXTURE") else { return };
+        let library = crate::plugins::load_file(std::path::Path::new(&path), Format::Clap).unwrap();
+        let desc = library.plugins().iter().find(|d| d.kind == os_host::Kind::Effect).unwrap().clone();
+        assert!(!desc.id.is_empty());
+        let source = library.clone().create(&desc.id).unwrap();
+        let original = source.lock().unwrap().save_state().unwrap();
+        let mut reference = plugin_ref(&desc, original.clone());
+        reference.id.clone_from(&desc.id);
+        reference.path = format!(r"Q:\Moved plug-ins\{}", desc.path.file_name().unwrap().to_string_lossy());
+        let file = wrapper::encode(None, &reference);
+        let reopened = wrapper::decode(&file).unwrap();
+        assert_eq!(reopened.format, "clap");
+        assert!(reopened.id.is_empty());
+        assert_eq!(reopened.state, original);
+        let available = [Available { lib: library, desc }];
+        let selected = &available[find(&available, &reopened).unwrap()];
+        let restored = selected.lib.clone().create(&selected.desc.id).unwrap();
+        assert!(restored.lock().unwrap().load_state(&reopened.state));
     }
 
     #[test]
     #[cfg(all(target_os = "linux", feature = "vst3"))]
     fn wrapped_vst3_does_not_replace_an_unavailable_class_with_a_namesake() {
+        check_wrapped_effect_identity(Format::Vst3, "OS_FLP_IMPORT_VST3_FIXTURE", "0123456789ABCDEF0123456789ABCDEF", "vst3");
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", feature = "vst2"))]
+    fn wrapped_vst2_does_not_replace_an_unavailable_id_with_a_namesake() {
+        check_wrapped_effect_identity(Format::Vst2, "OS_FLP_IMPORT_VST2_FIXTURE", "01234567", "dll");
+    }
+
+    #[cfg(all(target_os = "linux", any(feature = "vst2", feature = "vst3")))]
+    fn check_wrapped_effect_identity(format: Format, fixture: &str, unknown_id: &str, extension: &str) {
         use crate::{project_io, session::Session, settings_file::SettingsStore, transport::Transport};
 
-        let Some(fixture) = std::env::var_os("OS_FLP_IMPORT_VST3_FIXTURE") else { return };
-        let library = crate::plugins::load_file(std::path::Path::new(&fixture), Format::Vst3).unwrap();
+        let Some(fixture) = std::env::var_os(fixture) else { return };
+        let library = crate::plugins::load_file(std::path::Path::new(&fixture), format).unwrap();
         let desc = library.plugins().iter().find(|d| d.kind == os_host::Kind::Effect).unwrap().clone();
         let effect = library.clone().create(&desc.id).unwrap();
         let state = {
@@ -985,21 +1036,25 @@ mod tests {
             effect.save_state_now().unwrap()
         };
         let mut missing = plugin_ref(&desc, state.clone());
-        missing.id = "0123456789ABCDEF0123456789ABCDEF".into();
+        missing.id = unknown_id.into();
         assert!(!crate::plugins::same_uid(&desc.id, &missing.id));
         missing.path = format!(r"Q:\VST Packs\{}", desc.path.file_name().unwrap().to_string_lossy());
         let mut records = wrapper::Records::parse(&wrapper::encode(None, &missing)).unwrap();
         records.set(8192, vec![0x55, 0xcc]);
         let raw = records.to_bytes();
-        let mut matching = plugin_ref(&desc, state);
+        let mut matching = plugin_ref(&desc, state.clone());
         matching.name = "Older name for the same class".into();
-        matching.path = r"Q:\Discontinued folder\Older Effect.vst3".into();
+        matching.path = format!(r"Q:\Discontinued folder\Older Effect.{extension}");
+        let mut unnamed_id = plugin_ref(&desc, state);
+        unnamed_id.id.clear();
+        unnamed_id.path.clone_from(&missing.path);
         let mut model = crate::projects::test_project();
         if model.arrangements.is_empty() {
             model.arrangements.push(os_flp::project::default_arrangement());
         }
         model.mixer[0].slots[0] = Some(SlotPlugin { id: os_model::Id::NONE, name: WRAPPER.to_string(), state: raw.clone() });
         model.mixer[0].slots[1] = Some(SlotPlugin { id: os_model::Id::NONE, name: WRAPPER.to_string(), state: wrapper::encode(None, &matching) });
+        model.mixer[0].slots[2] = Some(SlotPlugin { id: os_model::Id::NONE, name: WRAPPER.to_string(), state: wrapper::encode(None, &unnamed_id) });
         let folder = tempfile::tempdir().unwrap();
         let old = folder.path().join("Foreign wrapper.flp");
         let native = folder.path().join("Recovered.lemon");
@@ -1025,6 +1080,7 @@ mod tests {
         let mut ses = open(&old);
         let measured = measure(&ses, 0);
         assert_eq!(measure(&ses, 1), Some(0.125), "the matching class restores gain after its name and file change");
+        assert_eq!(measure(&ses, 2), Some(0.125), "a genuinely ID-less wrapper still restores through file and name");
         let (result, message) = project_io::save(&mut ses, &native);
         assert!(result.is_ok(), "{message}");
         let (_, reopened, _) = project_io::read(&native).unwrap();
@@ -1032,12 +1088,13 @@ mod tests {
         let written = wrapper::decode(&slot.state).unwrap();
         assert_eq!(written.id, missing.id, "hosted namesake output {measured:?}; the native save changed the saved class ID");
         assert!(measured.is_none());
-        assert!(ses.plugins.not_found.contains(&unavailable_wrapped(&missing)));
+        assert!(ses.plugins.not_found.contains(&unavailable_wrapped(&ses.plugins.effects, &missing)));
         assert_eq!(slot.state, raw);
         assert_eq!(std::fs::read(&old).unwrap(), original);
         let reopened = open(&native);
         assert_eq!(measure(&reopened, 0), None);
         assert_eq!(measure(&reopened, 1), Some(0.125));
+        assert_eq!(measure(&reopened, 2), Some(0.125));
     }
 
     #[test]
