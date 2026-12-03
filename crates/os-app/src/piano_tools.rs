@@ -86,6 +86,11 @@ fn item(label: &'static str, c: NCmd) -> PItem {
     PItem::new(label, Cmd::Piano(c))
 }
 
+fn marker_menu_item(s: &State) -> PItem {
+    let marker = item("Add time marker", NCmd::AddMarker).key("Alt+T");
+    if s.song_mode() { marker.off() } else { marker }
+}
+
 /// Colour names and swatches for the sixteen stored note groups. Group zero uses the theme's default note colour.
 pub const COLOURS: [(&str, u32); 16] = [
     ("Default", 0), ("Lime", 0xaebf50), ("Gold", 0xd2ae46), ("Orange", 0xdf8b4f),
@@ -177,7 +182,7 @@ pub fn options_menu(s: &State, x: f32, y: f32) -> Popup {
             .mark(Mark::Check(s.session.settings.check(&crate::prefs::PIANO_PREVIEW_DURING_PLAYBACK))),
         item("Event panel", EventPanel).mark(Mark::Check(!s.piano.split.panel_collapsed())),
         item("Fit notes", FitNotes),
-        item("Add time marker", AddMarker).key("Alt+T"),
+        marker_menu_item(s),
         PItem::head("New notes"),
         item("Slide", NewNoteFlag(Flag::Slide)).mark(Mark::Check(on(Flag::Slide))),
         item("Portamento", NewNoteFlag(Flag::Portamento)).mark(Mark::Check(on(Flag::Portamento))),
@@ -219,7 +224,7 @@ pub fn tools_menu(s: &State, x: f32, y: f32) -> Popup {
         item("LFO...", Dialog(Tool::Lfo)).key("Alt+O"),
         PItem::head("View"),
         item("Ghost channels", Ghosts).key("Alt+V").mark(Mark::Check(s.piano.ghosts)),
-        item("Add time marker", AddMarker).key("Alt+T"),
+        marker_menu_item(s),
     ];
     Popup { x, y, items, sub: None, scroll: [0; 2] }
 }
@@ -534,8 +539,12 @@ pub fn run(app: &mut App, cmd: NCmd) -> Option<String> {
             return None;
         }
         NCmd::AddMarker => {
-            let tick = if app.state.session.transport.playing() && !app.state.session.transport.song() { app.state.session.transport.tick() as u32 } else { app.state.session.pat_pos };
-            return Some(add_marker(&mut app.state, tick));
+            if s.song_mode() {
+                return Some("Switch to Pattern mode to add a Piano Roll marker".into());
+            }
+            let transport = &s.session.transport;
+            let tick = if transport.playing() && !transport.song() { transport.tick() as u32 } else { s.session.pat_pos };
+            return Some(add_marker(app, tick));
         }
         NCmd::TimeSignature => {
             if !s.song_mode() {
@@ -782,18 +791,21 @@ fn change_group(s: &mut State, group: bool) {
     s.session.dirty = true;
 }
 
-/// Add a time marker to the current pattern at `tick` snapped down to a step (§10a). Saved with the pattern
-/// (flp/events/patterns.md, metadata block), kept sorted by position.
-pub fn add_marker(s: &mut State, tick: u32) -> String {
-    let step = u32::from(s.session.project.ppq.max(4)) / 4;
-    let tick = tick - tick % step;
-    let markers = &mut piano::pattern_mut(&mut s.session).markers;
-    let n = markers.iter().filter(|m| m.kind == 0).count() + 1;
-    let name = format!("Marker {n}");
-    let at = markers.partition_point(|m| m.position <= tick);
-    markers.insert(at, os_model::TimeMarker::new(tick, &name));
-    let bar = tick / (step * 16) + 1;
-    format!("Piano roll: added \"{name}\" at bar {bar}")
+/// Add one undoable time marker at the exact playhead tick.
+pub fn add_marker(app: &mut App, tick: u32) -> String {
+    use crate::control::command::Region;
+
+    crate::piano_dlg::cancel_tool(&mut app.state);
+    crate::control_ui::edit_app(app, "Add Piano roll time marker", Region::Project, |app| {
+        let s = &mut app.state.session;
+        let markers = &mut piano::pattern_mut(s).markers;
+        let name = (1..).map(|i| format!("Marker {i}")).find(|name| markers.iter().all(|m| m.name != *name))
+            .expect("the pattern has finitely many markers");
+        let at = markers.partition_point(|m| m.position <= tick);
+        markers.insert(at, os_model::TimeMarker::new(tick, &name));
+        s.dirty = true;
+        format!("Added {name} at tick {tick}")
+    })
 }
 
 /// Ctrl+B (§9): copy the selection (or every note of the channel) right after its end. With a time selection (§10) the

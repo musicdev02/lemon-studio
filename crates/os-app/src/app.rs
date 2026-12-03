@@ -24737,10 +24737,10 @@ mod tests {
         key(&mut app, "v", false, true, false);
         assert!(app.state.piano.ghosts);
 
-        // Alt+T adds a time marker at the play-start marker (stopped), snapped to a step.
+        // Alt+T adds a time marker at the stopped playhead's exact tick.
         app.state.session.pat_pos = 200;
         key(&mut app, "t", false, true, false);
-        assert_eq!(piano::pattern_mut(&mut app.state.session).markers, vec![os_model::TimeMarker::new(192, "Marker 1")]);
+        assert_eq!(piano::pattern_mut(&mut app.state.session).markers, vec![os_model::TimeMarker::new(200, "Marker 1")]);
         // It is saved with the pattern and comes back on open.
         let path = std::env::temp_dir().join(format!("os_piano_marker_{}.flp", std::process::id()));
         app.save_to(path.clone());
@@ -24749,7 +24749,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         app.state.z = vec![Win::PianoRoll];
         app.state.selected_channel = 0;
-        assert_eq!(piano::pattern_mut(&mut app.state.session).markers, vec![os_model::TimeMarker::new(192, "Marker 1")]);
+        assert_eq!(piano::pattern_mut(&mut app.state.session).markers, vec![os_model::TimeMarker::new(200, "Marker 1")]);
         frame(&mut app, &mut c, None);
 
         // Ctrl+K cycles to the next channel, wrapping; with the typing keyboard off G / K step too.
@@ -27755,7 +27755,7 @@ mod tests {
         app.state.selected_channel = 0;
         app.state.session.project.get_mut().patterns[0].notes = (0..16).map(|i| Note { length: 24, key: 60 + (i % 5) as u16 * 2, ..Note::step(0, i * 48) }).collect();
         app.state.session.project.get_mut().patterns[0].notes.push(Note { length: 96, key: 55, ..Note::step(1, 96) });
-        crate::piano_tools::add_marker(&mut app.state, 384);
+        crate::piano_tools::add_marker(&mut app, 384);
         frame(&mut app, &mut c, None);
         let grid = app.piano_grid.unwrap();
         piano::center_keys(&mut app.state, grid.h);
@@ -30677,6 +30677,103 @@ mod tests {
         assert_eq!(rows(&app), expected([(48, 24), (72, 0), (90, 21), (126, 18)]));
         assert_eq!(selected(&app), selection);
         assert_eq!(app.state.session.history.done, history + 1);
+    }
+
+    #[test]
+    fn piano_add_marker_keeps_the_playhead_tick_and_snaps_notes_there() {
+        use crate::keys::Key;
+        use crate::piano_tools::NCmd;
+        use crate::playlist::{Cmd, Snap};
+        use crate::snap::EditorSnap;
+        use os_engine::{PlayMode, scheduled_notes};
+        use os_model::{Clip, ClipSource, TimeMarker};
+
+        let (mut app, mut canvas) = piano_with_note(100);
+        let ch = piano::channel(&app.state).unwrap();
+        let ghost = app.state.session.project.channels[0].index;
+        let pattern = app.state.pattern();
+        app.state.set_song_mode(false);
+        app.state.piano.snap = EditorSnap::Grid(Snap::None);
+        app.state.piano.last_len = 54;
+        app.state.piano.last_controls = None;
+        let p = piano::pattern_mut(&mut app.state.session);
+        p.markers = vec![
+            TimeMarker { kind: TimeMarker::SIGNATURE, numerator: 7, denominator: 8, ..TimeMarker::new(53, "7/8") },
+            TimeMarker::new(245, "Marker 1"),
+        ];
+        p.notes = vec![
+            Note { key: 60, length: 48, release: 38, ..Note::step(ch, 48) },
+            Note { key: 64, length: 36, fine_pitch: 123, ..Note::step(ghost, 120) },
+            Note { key: 65, length: 56, velocity: 80, ..Note::step(ch, 288) },
+        ];
+        crate::edit::playlist::arr_mut(&mut app.state.session).clips = vec![Clip::new(500, 389, 0, ClipSource::Pattern(pattern))];
+        app.mark_saved();
+        let markers = |app: &App| app.state.session.project.pattern(pattern).unwrap().markers.clone();
+        let notes = |app: &App| app.state.session.project.pattern(pattern).unwrap().notes.iter()
+            .map(|n| (*n, n.id.0)).collect::<Vec<_>>();
+        let clips = |app: &App| crate::edit::playlist::clips(&app.state.session).iter()
+            .map(|c| (c.id.0, c.position, c.length, c.track, c.source, c.window, c.timeline_length, c.muted))
+            .collect::<Vec<_>>();
+        let schedule = |app: &App| scheduled_notes(&app.state.session.project, PlayMode::Song);
+        let original = (markers(&app), notes(&app), clips(&app), schedule(&app));
+        let history = app.state.session.history.done;
+        frame(&mut app, &mut canvas, None);
+        let g = app.piano_geom().unwrap();
+        let ruler = hit_rect(&app, &Action::PianoRuler);
+        app.mouse_move(g.x_of(173.0), ruler.cy());
+        app.mouse_down();
+        app.mouse_up();
+        assert_eq!(app.state.session.pat_pos, 173);
+
+        let mark = |app: &mut App| app.key(&Key::Character("t".into()), false, true);
+        mark(&mut app);
+        let with_marker = markers(&app);
+        assert_eq!(with_marker.iter().map(|m| m.position).collect::<Vec<_>>(), [53, 173, 245]);
+        assert_eq!((&with_marker[0], &with_marker[2]), (&original.0[0], &original.0[1]));
+        assert_eq!(with_marker[1].name, "Marker 2");
+        assert_eq!((notes(&app), clips(&app), schedule(&app)), (original.1.clone(), original.2.clone(), original.3.clone()));
+        assert_eq!(app.state.session.history.done, history + 1);
+        assert!(app.unsaved());
+
+        frame(&mut app, &mut canvas, None);
+        let snap = hit_rect(&app, &Action::PianoSnapMenu);
+        click(&mut app, &mut canvas, snap);
+        let popup = app.state.playlist.popup.as_ref().unwrap();
+        let index = popup.items.iter().position(|i| i.cmd == Cmd::Piano(NCmd::Snap(EditorSnap::Markers))).unwrap();
+        let item = hit_rect(&app, &Action::PlPopup(index));
+        click(&mut app, &mut canvas, item);
+        assert_eq!(app.state.piano.snap, EditorSnap::Markers);
+        app.mouse_move(g.x_of(176.0), g.y_of(67) + g.row * 0.5);
+        app.mouse_down();
+        app.mouse_up();
+        crate::control_ui::settle_ids(&mut app.state);
+        let with_note = notes(&app);
+        let added = with_note.iter().find(|(n, _)| n.key == 67).unwrap();
+        assert_eq!((added.0.position, added.0.length, added.0.channel), (173, 54, ch));
+        assert_ne!(added.1, 0);
+        assert!(original.1.iter().all(|n| with_note.contains(n)));
+        let mut wanted = original.3.clone();
+        wanted.insert(2, (673, 54, usize::from(ch), 67, 100));
+        assert_eq!(schedule(&app), wanted);
+        assert_eq!(app.state.session.history.done, history + 2);
+
+        let path = std::env::temp_dir().join(format!("lemon-piano-playhead-marker-{}.lemon", std::process::id()));
+        app.save_to(path.clone());
+        let mut reopened = App::new(None);
+        crate::project_io::open_headless(&mut reopened.state.session, &path).unwrap();
+        assert_eq!((markers(&reopened), notes(&reopened), clips(&reopened), schedule(&reopened)),
+            (with_marker.clone(), with_note, original.2.clone(), wanted));
+        std::fs::remove_file(path).unwrap();
+        app.undo_key(false);
+        assert_eq!((markers(&app), notes(&app), schedule(&app)), (with_marker, original.1.clone(), original.3.clone()));
+        app.undo_key(false);
+        assert_eq!((markers(&app), notes(&app), clips(&app), schedule(&app)), original);
+        assert_eq!(app.state.session.history.done, history);
+
+        app.state.set_song_mode(true);
+        mark(&mut app);
+        assert_eq!(markers(&app), original.0);
+        assert_eq!(app.state.session.history.done, history);
     }
 
     #[test]
