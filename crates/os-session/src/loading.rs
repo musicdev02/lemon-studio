@@ -20,6 +20,12 @@ use os_engine::Sample;
 /// Time spent starting instances per UI tick, so the window keeps painting the progress.
 pub const HOST_BUDGET: std::time::Duration = std::time::Duration::from_millis(12);
 
+enum SampleRead {
+    Ready(Arc<Sample>),
+    Missing,
+    Unreadable(String),
+}
+
 pub struct Loading {
     /// Distinct sample files of the project's sampler channels, and how many are decoded.
     pub files: usize,
@@ -35,12 +41,13 @@ pub struct Loading {
     pub builds: Option<usize>,
     /// What is happening now (file or channel name).
     pub label: String,
-    rx: Receiver<(String, Option<Arc<Sample>>)>,
+    rx: Receiver<(String, SampleRead)>,
     /// The threads decoding (`workers`).
     #[cfg_attr(not(any(test, feature = "test-util")), allow(dead_code))]
     pub workers: usize,
     /// Decodes kept alive until the instances took them (`os_engine::sample::load_shared` hands out live ones).
     held: Vec<Arc<Sample>>,
+    unreadable_samples: Vec<String>,
     queue: Arc<Mutex<Vec<PathBuf>>>,
 }
 
@@ -61,9 +68,13 @@ impl Loading {
             let (queue, tx) = (queue.clone(), tx.clone());
             std::thread::spawn(move || loop {
                 let Some(path) = queue.lock().ok().and_then(|mut q| q.pop()) else { break };
-                let s = os_engine::sample::load_shared(&path).ok();
+                let sample = match os_engine::sample::load_shared(&path) {
+                    Ok(sample) => SampleRead::Ready(sample),
+                    Err(error) if path.is_file() => SampleRead::Unreadable(error.to_string()),
+                    Err(_) => SampleRead::Missing,
+                };
                 let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-                if tx.send((name, s)).is_err() {
+                if tx.send((name, sample)).is_err() {
                     break;
                 }
                 os_clap::wake();
@@ -84,6 +95,7 @@ impl Loading {
             rx,
             workers,
             held: Vec::new(),
+            unreadable_samples: Vec::new(),
             queue,
         }
     }
@@ -100,12 +112,16 @@ impl Loading {
         self.builds.map_or(0, |_| lemon_sampler::pending_builds())
     }
 
-    /// Takes finished decodes; true when every file is decoded (or failed: the instance reports that file itself).
+    /// Takes finished decodes; true when every file has been checked.
     pub fn decode_done(&mut self) -> bool {
         while let Ok((name, s)) = self.rx.try_recv() {
             self.decoded += 1;
             self.label = name;
-            self.held.extend(s);
+            match s {
+                SampleRead::Ready(sample) => self.held.push(sample),
+                SampleRead::Unreadable(error) => self.unreadable_samples.push(error),
+                SampleRead::Missing => {}
+            }
         }
         self.decoded >= self.files
     }
@@ -171,7 +187,9 @@ pub fn tick(ses: &mut crate::session::Session, scanning: bool) -> Option<bool> {
     // Then the plugin channels and mixer effects, under the same budget, then the samplers' played samples.
     if decoded && sync_samplers(ses, Some(deadline)) && host_plugins(ses, deadline, scanning) && ses.loading.as_mut().is_some_and(|l| l.builds_done()) {
         crate::project_plugins::report_unavailable(ses, crate::native::enabled());
-        ses.loading = None;
+        if let Some(mut loading) = ses.loading.take() {
+            ses.missing.unreadable_samples = std::mem::take(&mut loading.unreadable_samples);
+        }
         ses.samples.wait = false;
         return Some(true);
     }

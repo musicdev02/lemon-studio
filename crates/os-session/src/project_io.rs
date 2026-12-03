@@ -371,6 +371,7 @@ pub fn open_in(ses: &mut Session, file: os_flp::FlpFile, mut project: os_model::
 
 /// The opened project's samples start decoding and its plugins starting (`loading::tick`).
 pub fn start_loading(ses: &mut Session) {
+    ses.missing.unreadable_samples.clear();
     ses.plugins.set_resampling(&ses.settings);
     ses.loading = Some(crate::loading::Loading::start(&ses.settings, &ses.project));
     ses.samples.wait = true;
@@ -413,8 +414,13 @@ pub fn host_tick(ses: &mut Session) {
     // the result, in the same order as the window's tick.
     let plan = crate::control::host::follow_plan(ses, true, false);
     crate::control::host::follow_apply(ses, plan);
-    if crate::loading::tick(ses, false) == Some(true) && !ses.plugins.not_found.is_empty() {
-        eprintln!("Unavailable plugins (kept in the project): {}", ses.plugins.not_found.join(", "));
+    if crate::loading::tick(ses, false) == Some(true) {
+        if !ses.plugins.not_found.is_empty() {
+            eprintln!("Unavailable plugins (kept in the project): {}", ses.plugins.not_found.join(", "));
+        }
+        for error in std::mem::take(&mut ses.missing.unreadable_samples) {
+            eprintln!("Could not read project sample {error}");
+        }
     }
     crate::lemon_midi_out::sync_midi_outs(ses);
     let _ = crate::edit::mixer::fx_requests_in(ses);

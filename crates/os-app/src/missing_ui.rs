@@ -66,10 +66,11 @@ pub fn loaded(app: &mut App) {
     }
     let samples: Vec<String> = missing_samples(&app.state).iter().map(|(_, p)| file_name(p).to_string()).collect();
     let plugins = app.state.session.plugins.not_found.clone();
-    if samples.is_empty() && plugins.is_empty() {
+    let unreadable = std::mem::take(&mut app.state.session.missing.unreadable_samples);
+    if samples.is_empty() && plugins.is_empty() && unreadable.is_empty() {
         return;
     }
-    app.show_msg(missing_box(&samples, &plugins));
+    app.show_msg(missing_box(&samples, &plugins, &unreadable));
 }
 
 /// Find samples...: a folder picker, starting in the project's folder.
@@ -194,14 +195,76 @@ pub mod tests {
     fn the_box_lists_what_is_missing() {
         let s = vec!["b.wav".to_string(), "a.wav".into(), "b.wav".into()];
         let p = vec!["Serum".to_string()];
-        let m = missing_box(&s, &p);
+        let m = missing_box(&s, &p, &[]);
         assert!(m.plain().contains("Samples (2): a.wav, b.wav"), "{}", m.plain());
         assert!(m.plain().contains("Plugins (1): Serum"));
         assert_eq!(m.label(0), "Find samples...");
-        let m = missing_box(&[], &p);
+        let m = missing_box(&[], &p, &[]);
         assert_eq!(m.buttons, vec![Answer::Ok]);
         let many: Vec<String> = (0..12).map(|i| format!("s{i:02}.wav")).collect();
-        assert!(missing_box(&many, &[]).plain().contains("s07.wav and 4 more"));
+        assert!(missing_box(&many, &[], &[]).plain().contains("s07.wav and 4 more"));
+    }
+
+    #[test]
+    fn an_existing_unreadable_clip_is_reported_and_native_reopen_plays_it_after_repair() {
+        let dir = std::env::temp_dir().join(format!("lemon-import-unreadable-media-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let good = dir.join("Working.wav");
+        let bad = dir.join("Unreadable.wav");
+        let source = dir.join("Song.flp");
+        let native = dir.join("Song.lemon");
+        let write = |path: &Path, frame: [f32; 2]| {
+            os_engine::wav::write_f32_stereo(&mut std::fs::File::create(path).unwrap(), 48_000, &frame.repeat(4000)).unwrap();
+        };
+        write(&good, [0.25, 0.0]);
+        write(&bad, [0.0, -0.125]);
+        let repaired = std::fs::read(&bad).unwrap();
+        let mut seed = App::new(None);
+        for channel in &mut seed.state.session.project.get_mut().channels {
+            channel.sample_path = None;
+        }
+        crate::playlist::add_audio_clip(&mut seed.state, good.to_str().unwrap(), 0, 0).unwrap();
+        crate::playlist::add_audio_clip(&mut seed.state, bad.to_str().unwrap(), 1, 0).unwrap();
+        assert!(seed.save_to_result(source.clone()));
+        let original = std::fs::read(&source).unwrap();
+        drop(seed);
+        std::fs::write(&bad, b"not an audio file").unwrap();
+        let check_render = |app: &App, right: f32| {
+            let mut library = os_engine::sample::SampleLibrary::default();
+            let mut engine = os_engine::Engine::new(&app.state.session.project, &mut library, 48_000, os_engine::PlayMode::Song);
+            let frames = engine.render_all(256);
+            assert!((frames[2000] - 0.25).abs() < 1e-6 && (frames[2001] - right).abs() < 1e-6);
+        };
+        let wait = |app: &mut App| {
+            let limit = Instant::now() + Duration::from_secs(5);
+            while app.loading() {
+                assert!(Instant::now() < limit, "project load should finish");
+                app.plugin_tick();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let mut app = App::new(None);
+        app.open(source.clone());
+        wait(&mut app);
+        assert!(missing_samples(&app.state).is_empty(), "both paths are present");
+        check_render(&app, 0.0);
+        let (title, message) = app.top_message().expect("the load report should identify an existing unreadable sample");
+        assert_eq!(title, "Unreadable project samples");
+        assert!(message.contains("Unreadable.wav") && !message.contains("Working.wav"), "{message}");
+        app.dialog_click(crate::dialog::DHit::Button(0));
+        assert!(app.save_to_result(native.clone()));
+        assert_eq!(std::fs::read(&bad).unwrap(), b"not an audio file");
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+
+        std::fs::write(&bad, &repaired).unwrap();
+        app.open(native);
+        wait(&mut app);
+        assert!(!app.modal_open());
+        check_render(&app, -0.125);
+        assert_eq!(std::fs::read(&bad).unwrap(), repaired);
+        os_engine::sample::set_thread_search_folders(Vec::new());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Opening a project from another computer whose samples lie beside it: the samples are found by name in the
@@ -352,9 +415,13 @@ pub mod tests {
 }
 
 /// The box: what is missing, that the project keeps it, and Find samples... when samples are missing.
-pub fn missing_box(samples: &[String], plugins: &[String]) -> Msg {
+pub fn missing_box(samples: &[String], plugins: &[String], unreadable: &[String]) -> Msg {
     let count = |v: &[String]| v.iter().collect::<HashSet<_>>().len();
-    let mut parts: Vec<String> = vec!["Some files this project uses were not found. The project keeps them: saving it does not remove them.\n".into()];
+    let mut parts: Vec<String> = vec![if unreadable.is_empty() {
+        "Some files this project uses were not found. The project keeps them: saving it does not remove them.\n".into()
+    } else {
+        "Some project files could not be loaded. Saving keeps their references.\n".into()
+    }];
     if !samples.is_empty() {
         parts.push(format!("\nSamples ({}): ", count(samples)));
         parts.push(listed(samples.to_vec()));
@@ -363,13 +430,18 @@ pub fn missing_box(samples: &[String], plugins: &[String]) -> Msg {
         parts.push(format!("\nPlugins ({}): ", count(plugins)));
         parts.push(listed(plugins.to_vec()));
     }
+    if !unreadable.is_empty() {
+        parts.push(format!("\nSamples that could not be read ({})\n", count(unreadable)));
+        parts.push(listed(unreadable.to_vec()));
+    }
     if !samples.is_empty() {
         parts.push("\n\nFind samples... looks for the missing samples by name in a folder you choose and its subfolders.".into());
     }
     let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
     let text = spans(&parts);
     if samples.is_empty() {
-        return Msg::new(Kind::Warning, "Missing project files", text, &[Answer::Ok], Then::MissingFiles);
+        let title = if plugins.is_empty() && !unreadable.is_empty() { "Unreadable project samples" } else { "Missing project files" };
+        return Msg::new(Kind::Warning, title, text, &[Answer::Ok], Then::MissingFiles);
     }
     Msg::new(Kind::Warning, "Missing project files", text, &[Answer::Yes, Answer::Ok], Then::MissingFiles).labelled(&["Find samples...", "OK"])
 }

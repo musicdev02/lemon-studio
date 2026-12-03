@@ -30,6 +30,8 @@ const SEARCH_DEPTH: usize = 16;
 pub struct Missing {
     /// The project was opened and the box has not been considered yet: it is, once the project has loaded.
     pub pending: bool,
+    /// Existing sample files the loader could not read, with their decoder errors.
+    pub unreadable_samples: Vec<String>,
     /// A Find samples... search running.
     pub search: Option<Search>,
 }
