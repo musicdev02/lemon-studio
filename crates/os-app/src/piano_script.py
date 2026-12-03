@@ -232,24 +232,6 @@ class ScriptDialog:
     setText = SetText
 
 
-class Console:
-    def __init__(self):
-        self.text = ""
-        self.truncated = False
-
-    def write(self, text):
-        available = 2048 - len(self.text)
-        self.text += text[:available]
-        self.truncated |= len(text) > available
-        return len(text)
-
-    def flush(self):
-        pass
-
-    def output(self):
-        return self.text + ("\n[Output truncated]" if self.truncated else "")
-
-
 def run(payload):
     api = types.ModuleType("flpianoroll")
     api.Note = Note

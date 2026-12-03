@@ -1491,6 +1491,7 @@ enum PianoWheelEdit {
 pub struct App {
     pub state: State,
     pub(crate) piano_script: Option<crate::piano_script::Pending>,
+    pub(crate) midi_script: Option<crate::midi_script::Controller>,
     pub theme: Theme,
     #[cfg(feature = "stock-soundfont")]
     pub(crate) instrument_capture: Option<crate::instrument_capture_ui::Pending>,
@@ -1813,6 +1814,7 @@ impl App {
                 drop_on: None,
             },
             piano_script: None,
+            midi_script: None,
             theme: load_theme(),
             hits: Vec::new(),
             keep: Keep::default(),
@@ -2665,6 +2667,11 @@ impl App {
                     self.midi_file_chosen(p, piano);
                 }
             }
+            Then::MidiScript(ports) => {
+                if let Some(path) = file {
+                    crate::midi_script::start(self, ports, path);
+                }
+            }
             Then::PianoScript(target) => {
                 if let Some(path) = file {
                     crate::piano_script::start(self, target, path);
@@ -2731,6 +2738,7 @@ impl App {
     pub(crate) fn forget_project_ui(&mut self) {
         self.remote = Default::default();
         self.piano_script = None;
+        crate::midi_script::disable(self);
         #[cfg(feature = "stock-soundfont")]
         {
             crate::instrument_capture_ui::cancel(self, false);
@@ -15735,7 +15743,7 @@ mod tests {
         let r = hit_rect(&app, &Action::Settings(SAct::Check("Soft takeover")));
         click(&mut app, &mut c, r);
         assert_eq!(app.state.message.as_deref(), Some("Soft takeover: on"));
-        assert!(app.hits.iter().any(|h| h.action == Action::Settings(SAct::Body) && h.hint == "Lemon Studio has no MIDI scripts"));
+        assert!(app.hits.iter().any(|h| h.action == Action::Settings(SAct::Midi(views::midi_page::MAct::Script))));
         assert!(app.hits.iter().any(|h| h.action == Action::Settings(SAct::Number("Performance mode MIDI channel"))));
         let r = hit_rect(&app, &Action::Settings(SAct::Tab(PROJECT)));
         click(&mut app, &mut c, r);

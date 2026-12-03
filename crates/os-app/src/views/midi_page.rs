@@ -31,6 +31,7 @@ pub enum MRow {
     Link(CurveOf),
     ExtSync,
     Status,
+    Script,
 }
 
 impl MRow {
@@ -49,6 +50,7 @@ impl MRow {
             MRow::Outputs => LIST_HEAD + ROW_H * OUT_ROWS as f32 + 10.0,
             MRow::Inputs => LIST_HEAD + ROW_H * IN_ROWS as f32 + 10.0,
             MRow::OutOptions | MRow::InOptions | MRow::Offset(_) | MRow::Link(_) | MRow::ExtSync => 27.0,
+            MRow::Script => 49.0,
             MRow::Status => 20.0,
         }
     }
@@ -57,6 +59,7 @@ impl MRow {
 /// What a click on one of the rows does (`SAct::Midi`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MAct {
+    Script,
     /// Selects list row i.
     Output(usize),
     Input(usize),
@@ -204,6 +207,22 @@ pub fn paint_row(ui: &mut Ui, s: &State, m: MRow, g: Rect, x0: f32, y: f32, h: f
             let v = cfg::ext_sync(&s.session.settings).unwrap_or_else(|| "Off".into());
             kit::combo(ui.c, t, b, &v, f, kit::State::hover(hov));
             ui.c.text(f, b.right() + 8.0, ty, if hov { t.glyph } else { t.text }, "External clock sync");
+        }
+        MRow::Script => {
+            let b = Rect::new(x0, y + 3.0, 168.0, 21.0);
+            let (name, hint) = if p.script_label.is_some() {
+                ("Disable script", "Stop the controller script and discard queued commands")
+            } else {
+                ("Load trusted script…", "Use the selected MIDI input and output for a local Python script")
+            };
+            let hov = ui.hit(b, act(MAct::Script), hint);
+            button_face(ui, b, hov);
+            ui.c.text_center(f, b, if hov { t.glyph } else { t.text }, name);
+            if let Some(label) = &p.script_label {
+                ui.c.push_clip(Rect::new(x0, b.bottom(), g.right() - x0 - 6.0, 24.0));
+                ui.c.text(f, x0, b.bottom() + 4.0, t.text_dim, label);
+                ui.c.pop_clip();
+            }
         }
         MRow::Status => {
             let text = if p.status.is_empty() { "Status: off" } else { &p.status };

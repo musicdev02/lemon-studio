@@ -324,10 +324,8 @@ fn update_lines() -> Vec<Row> {
     vec![txt(&how), Row::Buttons(vec![(CHECK_UPDATES, 130.0)])]
 }
 
-/// MIDI: lists the devices again (`App::midi_refresh`); Update MIDI scripts stays greyed with its reason.
+/// MIDI: lists the devices again (`App::midi_refresh`).
 pub const REFRESH_MIDI: &str = "Refresh device list";
-pub const UPDATE_SCRIPTS: &str = "Update MIDI scripts";
-const NO_SCRIPTS: &str = "Lemon Studio has no MIDI scripts";
 /// MIDI: Performance mode MIDI channel stays greyed with its reason.
 
 /// `LIVE`, and the checks declared in `crate::prefs`.
@@ -596,7 +594,7 @@ pub fn page(tab: usize, s: &State) -> Vec<Group> {
                     pair(Check(p::FOOT_PEDAL.label, true), Check(p::TOGGLE_ON_RELEASE.label, false)),
                 ]),
                 g("External sync", vec![pair(Midi(MRow::ExtSync), Midi(MRow::Offset(Offset::External))), Midi(MRow::Status)]),
-                g("", vec![Buttons(vec![(REFRESH_MIDI, 136.0), (UPDATE_SCRIPTS, 136.0)])]),
+                g("Controller script", vec![Midi(MRow::Script), Buttons(vec![(REFRESH_MIDI, 136.0)])]),
             ]
         }
         AUDIO => {
@@ -1640,8 +1638,6 @@ fn paint_row_at(ui: &mut Ui, s: &State, group: &'static str, row: &Row, g: Rect,
                 let hov = on && ui.hit(b, Action::Settings(SAct::Button(label)), "");
                 if waits {
                     ui.hit(b, Action::Settings(SAct::Body), PANEL_WAITS);
-                } else if label == UPDATE_SCRIPTS {
-                    ui.hit(b, Action::Settings(SAct::Body), NO_SCRIPTS);
                 } else if !on {
                     ui.off(b, label);
                 }

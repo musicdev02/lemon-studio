@@ -32,6 +32,7 @@ pub struct Page {
     pub status: String,
     /// The mapping curve window, while open.
     pub curve: Option<crate::views::midi_page::CurveEdit>,
+    pub script_label: Option<String>,
 }
 
 impl Page {
@@ -61,6 +62,7 @@ impl App {
         self.remote_tick();
         midi_notes::unbend_in(&mut self.state.session, self.state.selected_channel);
         self.midi_out_tick();
+        crate::midi_script::tick(self);
     }
 
     /// Lists the devices again (Refresh device list, the watcher, a device switched on or off); `said` names what
@@ -108,6 +110,7 @@ impl App {
         if evs.is_empty() || !Switch::Remote.on(&self.state.session.settings) {
             return;
         }
+        crate::midi_script::observe(self, &evs);
         let pedal = prefs::check(&prefs::FOOT_PEDAL);
         let notes = evs.iter().any(|e| matches!(e.msg, Msg::On { .. } | Msg::Off { .. }) || pedal && matches!(e.msg, Msg::Cc { n: 64, .. }));
         if evs.iter().any(|e| matches!(e.msg, Msg::On { .. })) {
@@ -281,6 +284,7 @@ impl App {
             sync,
             ports,
             ports_off,
+            script: crate::midi_script::output(self),
             kind: crate::midi_out::SyncKind::of(prefs::index(&prefs::SYNC_TYPE)),
             offset_ms: cfg::offset(&self.state.session.settings, Offset::MasterSync),
             ppq: self.state.session.project.ppq.max(1),
@@ -303,6 +307,7 @@ impl App {
         let out = p.selected_output().cloned();
         let inp = p.selected_input().map(|i| i.name.clone());
         match m {
+            MAct::Script => return crate::midi_script::choose_or_disable(self),
             MAct::Output(i) => self.state.midi.output = i,
             MAct::Input(i) => self.state.midi.input = i,
             MAct::Power(i) => {
@@ -454,6 +459,7 @@ impl App {
         let on = !sw.on(&self.state.session.settings);
         sw.set(&self.state.session.settings, on);
         if sw == Switch::Remote && !on {
+            crate::midi_script::disable(self);
             self.midi_release_all();
         }
         self.state.message = Some(format!("{}: {}", sw.label(), if on { "on" } else { "off" }));

@@ -5,14 +5,13 @@
 //! Run local Python scripts against a detached copy of the pattern markers and one channel's notes.
 
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(test)]
+use std::time::Instant;
 
 use os_model::{Note, TimeMarker};
 use serde::{Deserialize, Serialize};
@@ -25,7 +24,6 @@ use crate::note_batch::{self, Target};
 
 mod marker;
 
-const SCRIPT_LIMIT: u64 = 1024 * 1024;
 const RESULT_LIMIT: u64 = 16 * 1024 * 1024;
 const NOTES_LIMIT: usize = 32_768;
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -260,7 +258,7 @@ fn launch(app: &mut App, context: Arc<Context>, supplied: Option<(Arc<str>, serd
         let data = (|| {
             let (program, values) = match supplied {
                 Some((program, values)) => (program, Some(values)),
-                None => (load(&input.path)?, None),
+                None => (crate::script_python::load(&input.path)?, None),
             };
             let report = run_source(&input.path, &program, input.timebase, &input.original, values, TIMEOUT, &stop)?;
             Ok((report, program))
@@ -550,22 +548,13 @@ fn select(s: &mut State, target: Target, ids: Vec<u32>, selected: Vec<bool>) {
     s.piano.select(s.pattern(), target.channel_index, indices);
 }
 
-fn load(path: &Path) -> Result<Arc<str>, String> {
-    if !std::fs::metadata(path).map_err(|e| e.to_string())?.is_file() {
-        return Err("Choose a regular script file".into());
-    }
-    let source = read_limited(File::open(path).map_err(|e| e.to_string())?, SCRIPT_LIMIT, "Script file")?;
-    let source = String::from_utf8(source).map_err(|_| "Save the Python script as UTF-8")?;
-    Ok(Arc::from(source.trim_start_matches('\u{feff}')))
-}
-
 #[cfg(test)]
 fn run_file(path: &Path, ppq: u16, notes: Vec<WireNote>, timeout: Duration, cancelled: &AtomicBool) -> Result<Report, String> {
-    run_source(path, &load(path)?, (ppq, 4, 4), &WireScore { notes, markers: Vec::new() }, None, timeout, cancelled)
+    run_source(path, &crate::script_python::load(path)?, (ppq, 4, 4), &WireScore { notes, markers: Vec::new() }, None, timeout, cancelled)
 }
 
 fn run_source(path: &Path, source: &str, (ppq, tsnum, tsden): (u16, u16, u16), score: &WireScore, values: Option<serde_json::Value>, timeout: Duration, cancelled: &AtomicBool) -> Result<Report, String> {
-    let input = serde_json::to_vec(&serde_json::json!({
+    let input = serde_json::json!({
         "source": source,
         "filename": path.to_string_lossy(),
         "ppq": ppq,
@@ -573,71 +562,8 @@ fn run_source(path: &Path, source: &str, (ppq, tsnum, tsden): (u16, u16, u16), s
         "tsden": tsden,
         "score": score,
         "values": values,
-    })).map_err(|e| e.to_string())?;
-    let mut child = python()?;
-    let mut stdin = child.stdin.take().expect("piped");
-    let _ = std::thread::spawn(move || stdin.write_all(&input));
-    let stdout = read_pipe(child.stdout.take().expect("piped"), RESULT_LIMIT, "Script result");
-    let stderr = read_pipe(child.stderr.take().expect("piped"), 4096, "Python diagnostics");
-    let deadline = Instant::now() + timeout;
-    let expired = || "Piano Roll script timed out".to_owned();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline && !cancelled.load(Ordering::Relaxed) => std::thread::sleep(Duration::from_millis(10)),
-            result => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(result.err().map_or_else(expired, |e| e.to_string()));
-            }
-        }
-    };
-    let receive = |rx: Receiver<Result<Vec<u8>, String>>| {
-        rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).map_err(|_| expired())?
-    };
-    let stderr = receive(stderr)?;
-    let stdout = receive(stdout)?;
-    if !status.success() {
-        let diagnostic = String::from_utf8_lossy(&stderr);
-        return Err(if diagnostic.is_empty() { format!("Python stopped with {status}") } else { diagnostic.into_owned() });
-    }
-    serde_json::from_slice(&stdout).map_err(|e| format!("Invalid script result: {e}"))
-}
-
-fn read_pipe(pipe: impl Read + Send + 'static, limit: u64, what: &'static str) -> Receiver<Result<Vec<u8>, String>> {
-    let (tx, rx) = mpsc::channel();
-    let _ = std::thread::spawn(move || {
-        let _ = tx.send(read_limited(pipe, limit, what));
     });
-    rx
-}
-
-fn read_limited(reader: impl Read, limit: u64, what: &str) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    reader.take(limit + 1).read_to_end(&mut out).map_err(|e| e.to_string())?;
-    if out.len() as u64 > limit {
-        return Err(format!("{what} exceeded its size limit"));
-    }
-    Ok(out)
-}
-
-fn python() -> Result<Child, String> {
-    let name = if cfg!(windows) { "python.exe" } else { "python3" };
-    let mut cmd = Command::new(name);
-    cmd.args(["-I", "-S", "-c", include_str!("piano_script.py")])
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    cmd.spawn().map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            format!("Install Python 3 and make {name} available on PATH to run Piano Roll scripts")
-        } else {
-            format!("Could not start Python 3: {error}")
-        }
-    })
+    crate::script_python::run(include_str!("piano_script.py"), &input, RESULT_LIMIT, timeout, cancelled, "Piano Roll script")
 }
 
 #[cfg(test)]
@@ -669,7 +595,7 @@ mod tests {
     }
 
     fn have_python() -> bool {
-        let Ok(mut process) = python() else {
+        let Ok(mut process) = crate::script_python::python(include_str!("piano_script.py")) else {
             eprintln!("Python 3 is required to run the script integration assertions");
             return false;
         };

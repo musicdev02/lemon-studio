@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -8,6 +9,7 @@
 //!
 // spec: ui/midi-settings.md §2, §7; plugins/midi-out.md §6
 
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
@@ -43,6 +45,8 @@ pub struct Config {
     pub sync: Vec<(String, bool)>,
     /// Output devices with a port number (open): what Lemon MIDI Out sends to that port goes to them.
     pub ports: Vec<(String, u8)>,
+    /// The explicitly selected feedback output for a trusted controller script.
+    pub script: Option<String>,
     pub kind: SyncKind,
     /// Master sync offset, milliseconds.
     pub offset_ms: i32,
@@ -55,13 +59,14 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Config {
-        Config { sync: Vec::new(), ports: Vec::new(), kind: SyncKind::Clock, offset_ms: 0, ports_off: Vec::new(), ppq: 96, tempo: 120.0 }
+        Config { sync: Vec::new(), ports: Vec::new(), script: None, kind: SyncKind::Clock, offset_ms: 0, ports_off: Vec::new(), ppq: 96, tempo: 120.0 }
     }
 }
 
 enum Cmd {
     Config(Config),
     NotesOff,
+    ScriptFeedback(String, Vec<[u8; 3]>, Arc<AtomicBool>),
 }
 
 /// The output thread's handle.
@@ -90,6 +95,13 @@ impl MidiOut {
             if let Some(tx) = &self.tx {
                 let _ = tx.send(Cmd::Config(c));
             }
+        }
+    }
+
+    /// A validated batch of feedback for the active controller script's own output.
+    pub fn script_feedback(&self, output: String, messages: Vec<[u8; 3]>, cancelled: Arc<AtomicBool>) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(Cmd::ScriptFeedback(output, messages, cancelled));
         }
     }
 
@@ -166,8 +178,8 @@ fn run(rx: Receiver<Cmd>, watch: Watch) {
             Ok(Cmd::Config(c)) => {
                 let sync_of = |n: &str| c.sync.iter().find(|(m, _)| m == n).map(|s| s.1);
                 let port_of = |n: &str| c.ports.iter().find(|(m, _)| m == n).map(|p| p.1);
-                open.retain(|o| sync_of(&o.name).is_some() || port_of(&o.name).is_some());
-                let names: Vec<&String> = c.sync.iter().map(|s| &s.0).chain(c.ports.iter().map(|p| &p.0)).collect();
+                open.retain(|o| sync_of(&o.name).is_some() || port_of(&o.name).is_some() || c.script.as_ref() == Some(&o.name));
+                let names: Vec<&String> = c.sync.iter().map(|s| &s.0).chain(c.ports.iter().map(|p| &p.0)).chain(c.script.iter()).collect();
                 for name in names {
                     let (sync, port) = (sync_of(name), port_of(name));
                     // Send all notes off is per device: a port-only device has it from its settings too.
@@ -194,6 +206,16 @@ fn run(rx: Receiver<Cmd>, watch: Watch) {
             Ok(Cmd::NotesOff) => {
                 for o in open.iter_mut().filter(|o| o.notes_off) {
                     all_notes_off(&mut o.conn);
+                }
+                continue;
+            }
+            Ok(Cmd::ScriptFeedback(output, messages, cancelled)) => {
+                if cfg.script.as_ref() == Some(&output)
+                    && let Some(device) = open.iter_mut().find(|device| device.name == output) {
+                    for message in messages {
+                        if cancelled.load(Ordering::Relaxed) { break; }
+                        let _ = device.conn.send(&message);
+                    }
                 }
                 continue;
             }
