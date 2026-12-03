@@ -17,7 +17,7 @@
 
 <p>
   <a href="https://getlemonstudio.app/"><b>Website</b></a> ·
-  <a href="https://github.com/tomasedisonn80/LM-STUDIO/releases/tag/codex-dex-beta-8108229b"><b>Download</b></a> ·
+  <a href="https://github.com/tomasedisonn80/LM-STUDIO/releases/tag/codex-dex-beta-2397ba89"><b>Download</b></a> ·
   <a href="https://getlemonstudio.app/wiki/"><b>Wiki</b></a> ·
   <a href="https://discord.gg/yC2uCuGs3M"><b>Discord</b></a>
 </p>
@@ -51,7 +51,7 @@ loads your CLAP, VST3 and VST2 plugins.
   Container. Plugin delay compensation keeps paths in time.
 - **Automation.** Automate instrument, mixer and plugin controls with clips, or record your moves into a pattern.
 - **Recording and audio editing.** Record notes and audio, and edit audio in Tesla, the built-in audio editor.
-- **Suno MCP.** Connect to a Suno MCP server, run its tools, and bring generated audio into the arranger.
+- **Suno MCP.** Sign in through your default browser, run the server’s tools, and bring generated audio into the arranger.
   [Suno MCP guide](docs/suno-mcp.md)
 - **Time stretching.** Fit samples and audio clips to the project's tempo.
 - **Export.** Render the song, a pattern or stems to WAV, FLAC, MP3 and OGG at once. MIDI files import and export too.
@@ -133,18 +133,19 @@ The CI workflow covers Windows, Linux and macOS.
 
 ### Download
 
-Install Lemon Studio 0.0.1 beta manually from the `codex-dex` release. The Linux package passed recording,
-recovery, and export checks. Windows and Intel macOS passed native startup checks. The Apple silicon bundle passed
-architecture, signature, and version checks after a cross-build on Intel macOS.
+Install Lemon Studio 0.0.1 beta manually from the `codex-dex` release. This build fixes Suno MCP browser sign-in
+and the floating panel’s close button. The Linux package passed local sign-in and audio import checks.
+Windows passed native startup and browser handoff checks. Intel macOS passed a native startup check. The Apple silicon
+bundle passed architecture, signature, and version checks after a cross-build on Intel macOS.
 
 | Platform | Download |
 |---|---|
-| Windows x64 | [LemonStudio.exe](https://github.com/tomasedisonn80/LM-STUDIO/releases/download/codex-dex-beta-8108229b/LemonStudio.exe) |
-| macOS Apple silicon | [App ZIP](https://github.com/tomasedisonn80/LM-STUDIO/releases/download/codex-dex-beta-8108229b/LemonStudio-0.0.1-macos-aarch64.zip) |
-| macOS Intel | [App ZIP](https://github.com/tomasedisonn80/LM-STUDIO/releases/download/codex-dex-beta-8108229b/LemonStudio-0.0.1-macos-x86_64.zip) |
-| Linux x64 | [LemonStudio.AppImage](https://github.com/tomasedisonn80/LM-STUDIO/releases/download/codex-dex-beta-8108229b/LemonStudio.AppImage) |
+| Windows x64 | [LemonStudio.exe](https://github.com/tomasedisonn80/LM-STUDIO/releases/download/codex-dex-beta-2397ba89/LemonStudio.exe) |
+| macOS Apple silicon | [App ZIP](https://github.com/tomasedisonn80/LM-STUDIO/releases/download/codex-dex-beta-2397ba89/LemonStudio-0.0.1-macos-aarch64.zip) |
+| macOS Intel | [App ZIP](https://github.com/tomasedisonn80/LM-STUDIO/releases/download/codex-dex-beta-2397ba89/LemonStudio-0.0.1-macos-x86_64.zip) |
+| Linux x64 | [LemonStudio.AppImage](https://github.com/tomasedisonn80/LM-STUDIO/releases/download/codex-dex-beta-2397ba89/LemonStudio.AppImage) |
 
-[SHA-256 checksums](https://github.com/tomasedisonn80/LM-STUDIO/releases/download/codex-dex-beta-8108229b/SHA256SUMS)
+[SHA-256 checksums](https://github.com/tomasedisonn80/LM-STUDIO/releases/download/codex-dex-beta-2397ba89/SHA256SUMS)
 
 ### Build from source
 
