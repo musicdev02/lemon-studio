@@ -181,6 +181,73 @@ mod tests {
         assert_eq!(pl.ogun_file_state(99), None);
     }
 
+    #[test]
+    fn stereo_resynthesis_plays_both_spectra_after_native_reopen_without_the_source() {
+        use crate::{project_io, session::Session, settings_file::SettingsStore};
+        use smith::resynthesis::{self, CycleImport};
+        use smith::state::{DEC, M_DECAY, M_IMPULSE};
+        use std::f64::consts::TAU;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Transition.wav");
+        let rate = 48_000;
+        let pcm: Vec<_> = (0..256).flat_map(|i| {
+            let phase = TAU * f64::from(i) / 256.0;
+            [(0.25 * phase.sin()) as f32, (0.5 * (3.0 * phase + 0.4).sin()) as f32]
+        }).collect();
+        let mut wav = Vec::new();
+        os_engine::wav::write_f32_stereo(&mut wav, rate, &pcm).unwrap();
+        std::fs::write(&path, &wav).unwrap();
+        let mut state = State::default();
+        state.ints[DEC] = 10_000;
+        resynthesis::load(&mut state, &path, CycleImport::Transition).unwrap();
+        assert!(state.alt_decay && state.ints[DEC] < 10_000);
+        assert_ne!(state.finals[M_IMPULSE], state.finals[M_DECAY]);
+        let saved = state.to_bytes();
+
+        let session = |project| {
+            let mut s = Session::new(project, crate::transport::Transport::new(None), SettingsStore::memory());
+            s.plugins = Plugins::builtins();
+            s.plugins.set_rate(rate);
+            s
+        };
+        let mut original = session(crate::projects::test_project());
+        let row = crate::projects::add_plugin_channel_in(&mut original, FILE_NAME, "Spectral transition".into(), Vec::new());
+        sync_smith(&mut original);
+        assert!(original.plugins.hosted[&row].plugin.lock().unwrap().load_state(&smith::plugin_state_from_fl(&saved)));
+        let native = dir.path().join("Spectral transition.lemon");
+        let snapshot = original.project.clone();
+        project_io::write_in(&mut original, &native, snapshot, Vec::new(), project_io::WriteKind::Project, &mut |_| {}).0.unwrap();
+        drop(original);
+        std::fs::remove_file(&path).unwrap();
+
+        let (_, model, _) = project_io::read(&native).unwrap();
+        assert_eq!(model.channels[row].plugin_state.as_deref(), Some(saved.as_slice()));
+        let mut reopened = session(model);
+        sync_smith(&mut reopened);
+        let mut instrument = reopened.plugins.hosted[&row].plugin.lock().unwrap();
+        let mut left = vec![0.0f32; rate as usize * 2];
+        let mut right = vec![0.0f32; left.len()];
+        instrument.note_on(0, 60, 0.78);
+        instrument.process(rate, &mut left, &mut right);
+
+        let measure = |signal: &[f32]| [1.0, 3.0].map(|partial| {
+            let w = TAU * partial * 523.251_130_6 / f64::from(rate);
+            let (cos, sin) = signal.iter().enumerate().fold((0.0, 0.0), |(re, im), (frame, &sample)| {
+                let (s, c) = (frame as f64 * w).sin_cos();
+                (re + f64::from(sample) * c, im + f64::from(sample) * s)
+            });
+            2.0 * cos.hypot(sin) / signal.len() as f64
+        });
+        for output in [&left, &right] {
+            let start = measure(&output[512..2048]);
+            let held = measure(&output[84_000..]);
+            eprintln!("Reopened Smith partials 1 and 3, onset {start:?}, held {held:?}");
+            assert!(start[0] > 0.05 && start[0] > 4.0 * start[1], "{start:?}");
+            assert!(held[1] > 0.05 && held[1] > 20.0 * held[0], "{held:?}");
+        }
+    }
+
     /// A state Smith cannot read is played as the default patch and still saved as it came.
     #[test]
     fn unreadable_ogun_states_are_kept() {

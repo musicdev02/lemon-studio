@@ -21,6 +21,7 @@ use os_plugkit::MenuDef;
 use os_ui::kit::menu::{Mark, MenuItem, MenuStyle};
 
 use crate::ctl::{self, Field, Flag};
+use crate::resynthesis::CycleImport;
 use crate::state::*;
 use crate::synth::Patch;
 use crate::view::{self, CurveId, Target, ViewState};
@@ -143,7 +144,7 @@ pub enum Cmd {
     PastePreset,
     Random,
     RandomNumber,
-    AnalyzeCycle,
+    AnalyzeCycle(CycleImport),
     Effect(Fx),
     About,
     Curve(CurveId, CurveCmd),
@@ -200,7 +201,7 @@ pub enum Act {
     Capture,
     Menu(MenuReq, f32, f32),
     TypeIn(TypeTarget, f32, f32),
-    OpenCycle,
+    OpenCycle(CycleImport),
     /// A key of the testing keyboard, down or up.
     Note(u8, bool),
     /// The keyboard was shown or hidden: the editor changes size.
@@ -791,7 +792,8 @@ impl Logic {
         check(&mut m, Flag::NaturalWeight, "Natural EQ mapping weighting");
         check(&mut m, Flag::AutoLoudness, "Auto loudness");
         m.sep(Cmd::None);
-        m.add(MenuItem::item("Resynthesize single-cycle audio…"), Cmd::AnalyzeCycle);
+        m.add(MenuItem::item("Resynthesize single-cycle audio…"), Cmd::AnalyzeCycle(CycleImport::Impulse));
+        m.add(MenuItem::item("Resynthesize stereo cycle (left onset → right held)…"), Cmd::AnalyzeCycle(CycleImport::Transition));
         m.add(MenuItem::item("About"), Cmd::About);
         m
     }
@@ -927,7 +929,7 @@ impl Logic {
                 }
             }
             Cmd::Random => self.random_preset(self.random.wrapping_add(1)),
-            Cmd::AnalyzeCycle => return vec![Act::OpenCycle],
+            Cmd::AnalyzeCycle(mode) => return vec![Act::OpenCycle(mode)],
             Cmd::RandomNumber => return vec![Act::TypeIn(TypeTarget::Random, x, y)],
             Cmd::Effect(fx) => self.effect(fx),
             Cmd::About => self.view.info = true,
@@ -937,9 +939,9 @@ impl Logic {
         vec![Act::Repaint]
     }
 
-    fn load_cycle(&mut self, path: &std::path::Path) {
+    fn load_cycle(&mut self, path: &std::path::Path, mode: CycleImport) {
         self.poll();
-        self.hint = match crate::resynthesis::load(&mut self.st, path) {
+        self.hint = match crate::resynthesis::load(&mut self.st, path, mode) {
             Ok(name) => {
                 self.view.target = ARTS + M_IMPULSE;
                 self.commit();
@@ -1263,10 +1265,10 @@ mod win32 {
                         }
                         repaint = true;
                     }
-                    Act::OpenCycle => {
+                    Act::OpenCycle(mode) => {
                         use citrus::editor::{cycle_dialog, CycleFile};
                         if let Some(path) = cycle_dialog(self.hwnd, CycleFile::Import) {
-                            self.logic.load_cycle(&path);
+                            self.logic.load_cycle(&path, mode);
                         }
                         repaint = true;
                     }
@@ -1495,10 +1497,10 @@ mod gui {
                         }
                         self.dirty = true;
                     }
-                    Act::OpenCycle => {
+                    Act::OpenCycle(mode) => {
                         use citrus::editor::{cycle_dialog, CycleFile};
                         if let Some(path) = cycle_dialog(&self.win, CycleFile::Import) {
-                            self.logic.load_cycle(&path);
+                            self.logic.load_cycle(&path, mode);
                         }
                         self.dirty = true;
                     }
@@ -1575,7 +1577,9 @@ mod tests {
         assert!(editor.take_edit());
         let req = MenuReq::Options;
         let command = editor.menu(&req).find("Resynthesize single-cycle audio…").unwrap();
-        assert_eq!(editor.pick(&req, command, 0.0, 0.0), [Act::OpenCycle]);
+        assert_eq!(editor.pick(&req, command, 0.0, 0.0), [Act::OpenCycle(CycleImport::Impulse)]);
+        let command = editor.menu(&req).find("Resynthesize stereo cycle (left onset → right held)…").unwrap();
+        assert_eq!(editor.pick(&req, command, 0.0, 0.0), [Act::OpenCycle(CycleImport::Transition)]);
         let path = std::env::temp_dir().join(format!("Smith cycle {}.wav", std::process::id()));
         let mut wav = Vec::new();
         let rate = 44_100;
@@ -1588,7 +1592,7 @@ mod tests {
             wav.extend_from_slice(&value.to_le_bytes());
         }
         std::fs::write(&path, &wav).unwrap();
-        editor.load_cycle(&path);
+        editor.load_cycle(&path, CycleImport::Impulse);
         std::fs::remove_file(&path).unwrap();
         assert!(editor.hint.starts_with("Resynthesized"));
         assert_eq!(editor.view.target, ARTS + M_IMPULSE);
@@ -1598,7 +1602,7 @@ mod tests {
         let applied = editor.params.edit.lock().unwrap().as_ref().unwrap().1.st.clone();
         assert_eq!(applied.to_bytes(), stored.to_bytes());
         // A missing source cannot alter the resynthesized patch.
-        editor.load_cycle(&path);
+        editor.load_cycle(&path, CycleImport::Impulse);
         assert!(!editor.take_edit());
         assert_eq!(saved(&editor).to_bytes(), stored.to_bytes());
 

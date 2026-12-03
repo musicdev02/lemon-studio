@@ -425,20 +425,30 @@ pub fn convert_to_harmonics(op: &mut OpBlock, smooth: bool) {
 
 /// Analyzes one period as normalized harmonic magnitudes and phases in cycles.
 pub fn sample_harmonics(sample: &os_engine::sample::Sample, harmonics: usize) -> Option<(Vec<f32>, Vec<f32>)> {
-    let frames = sample.frames();
+    resampled_harmonics(sample.frames(), harmonics, |i| {
+        0.5 * sample.left[i] + 0.5 * sample.right.get(i).copied().unwrap_or(sample.left[i])
+    })
+}
+
+/// Analyzes one channel of a single-cycle sample, without mixing it with the other channel.
+pub fn channel_harmonics(channel: &[f32], harmonics: usize) -> Option<(Vec<f32>, Vec<f32>)> {
+    resampled_harmonics(channel.len(), harmonics, |i| channel[i])
+}
+
+fn resampled_harmonics(frames: usize, harmonics: usize, at: impl Fn(usize) -> f32) -> Option<(Vec<f32>, Vec<f32>)> {
     if frames < 3 {
         return None;
     }
     let n = frames.min(crate::wave::N);
-    let mono = |i: usize| {
-        let value = 0.5 * sample.left[i] + 0.5 * sample.right.get(i).copied().unwrap_or(sample.left[i]);
+    let sample = |i| {
+        let value = at(i);
         if value.is_finite() { value } else { 0.0 }
     };
     let cycle: Vec<_> = (0..n).map(|i| {
         let position = i as f64 * frames as f64 / n as f64;
         let lo = position as usize;
         let mix = (position - lo as f64) as f32;
-        mono(lo) * (1.0 - mix) + mono((lo + 1) % frames) * mix
+        sample(lo) * (1.0 - mix) + sample((lo + 1) % frames) * mix
     }).collect();
     Some(analyze_cycle(&cycle, harmonics))
 }
