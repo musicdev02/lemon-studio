@@ -1387,6 +1387,8 @@ pub const TURN_INTO_CLIP: &str = "Turn into automation clip";
 /// points follow the events (`clip_points`); the events leave the pattern, the clip now drives the control, and the
 /// editor closes, as in the original (§6).
 pub fn turn_into_clip(s: &mut State) -> Option<String> {
+    use os_model::target::Target;
+
     let points = points(s);
     if points.is_empty() {
         return None;
@@ -1399,23 +1401,30 @@ pub fn turn_into_clip(s: &mut State) -> Option<String> {
     let tolerance = f64::from(s.events.conversion_sensitivity) / 100.0;
     let outside = points.iter().find(|point| !(min..=max).contains(&f64::from(point.1)));
     if let Some(&(tick, value)) = outside
-        && decoded != os_model::target::Target::Tempo
+        && decoded != Target::Tempo
     {
         return Some(format!("Event at tick {tick} has value {value}. Automation clips for this control support {min}–{max}."));
     }
     let exact = tolerance == 0.0;
-    let exact_tempo = decoded == os_model::target::Target::Tempo && (exact || outside.is_some());
+    let exact_tempo = decoded == Target::Tempo && (exact || outside.is_some());
+    // These controls hold event values directly, and their clip decoders produce the same raw units.
+    let held_start = match (exact, decoded) {
+        (true, Target::MainVolume) =>
+            Some(i32::from(s.session.project.main_volume.unwrap_or(os_model::Project::MAIN_VOLUME_DEFAULT))),
+        (true, Target::ChannelPitch(channel)) =>
+            s.session.project.channel(channel).map(|channel| channel.pitch_cents),
+        _ => None,
+    };
     let (clip, tempo_range) = if exact_tempo {
         let start = (s.session.tempo() * 1000.0).round() as i32;
         match held_tempo_clip(&points, ppq, start) {
             Ok(converted) => converted,
             Err(message) => return Some(message),
         }
-    } else if exact && decoded == os_model::target::Target::MainVolume {
+    } else if let Some(start) = held_start {
         let baseline = if points[0].0 > 0 {
-            let start = i32::from(s.session.project.main_volume.unwrap_or(os_model::Project::MAIN_VOLUME_DEFAULT));
             if !(min..=max).contains(&f64::from(start)) {
-                return Some(format!("The starting Main Volume value {start} is outside the automation clip range {min}–{max}."));
+                return Some(format!("The starting value for {} ({start}) is outside the automation clip range {min}–{max}.", s.events.name));
             }
             Some((0, level(range, start)))
         } else {
@@ -2595,6 +2604,81 @@ mod tests {
         let path = dir.join("Exact Main Volume.lemon");
         assert!(app.save_to_result(path.clone()));
         app.open(path);
+        assert_eq!(render(&app.state.session.project), before);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn exact_channel_pitch_conversion_keeps_held_notes_sample_identical() {
+        use crate::playlist::{self as pl, PGeom, PlTool};
+        use os_model::target::{self, CHANNEL_PITCH};
+        use os_model::{Clip, ClipSource, Note};
+
+        let mut app = App::new(None);
+        let dir = std::env::temp_dir().join(format!("lemon-exact-channel-pitch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wave = dir.join("Tone.wav");
+        let tone: Vec<_> = (0..48_000).flat_map(|frame| {
+            let v = 0.25 * (frame as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin();
+            [v, v]
+        }).collect();
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&wave).unwrap(), 48_000, &tone).unwrap();
+        let mut project = test_project();
+        let channel = &mut project.channels[0];
+        channel.sample_path = Some(wave.to_str().unwrap().to_owned());
+        channel.pitch_cents = 17;
+        channel.misc.pitch_range = 12;
+        let word = target::channel(channel.index, CHANNEL_PITCH);
+        project.patterns[0].notes.push(Note { length: 140, ..Note::step(channel.index, 0) });
+        app.state.session.project = crate::locked::Locked::new(project);
+        pl::arr_mut(&mut app.state.session).clips.push(Clip::new(0, 144, 0, ClipSource::Pattern(1)));
+        let range = target::point_range(target::decode(word)).unwrap();
+        app.edit_events(word, "Pitch", level(range, 17), None);
+        let original = [(12, 100), (24, -235), (36, 703)];
+        for (tick, value) in original {
+            set_value(&mut app.state, tick, value);
+        }
+        let render = |p: &os_model::Project| {
+            let mut e = os_engine::Engine::new(p, &mut os_engine::SampleLibrary::default(), 48_000, os_engine::PlayMode::Song);
+            (0..84).map(|_| {
+                let (audio, _, frame, _, length) = e.next_tick().unwrap();
+                (frame, length, audio.to_vec())
+            }).collect::<Vec<_>>()
+        };
+        let before = render(&app.state.session.project);
+        assert!(before[46].2.iter().any(|&sample| sample.abs() > 0.05));
+
+        choose(&mut app, Some("Conversion sensitivity"), "Exact");
+        choose(&mut app, None, "Turn into automation clip");
+        let source = app.state.playlist.source.unwrap();
+        assert!(points_of(&app.state, word).is_empty());
+        app.state.z = vec![Win::Playlist];
+        app.state.playlist_bar_w = 384.0;
+        app.state.playlist.snap = crate::snap::EditorSnap::Grid(pl::Snap::Beat);
+        let mut canvas = Canvas::new(1920, 1080, 1.0).unwrap();
+        app.paint(&mut canvas, None);
+        app.act(Action::PlTool(PlTool::Draw));
+        let g = PGeom::new(&app.state, app.pl_grid().unwrap());
+        app.mouse_move(g.x_of(0.0) + 1.0, g.y_of(1) + 10.0);
+        app.mouse_down();
+        app.mouse_up();
+        assert!(pl::clips(&app.state.session).iter().any(|clip| clip.source == source && clip.position == 0));
+        let after = render(&app.state.session.project);
+        for (tick, (got, expected)) in after.iter().zip(&before).enumerate() {
+            assert!(got == expected, "pitch PCM differs at tick {tick} (last sample {} vs {})", got.2.last().unwrap(), expected.2.last().unwrap());
+        }
+        assert!(crate::history_ui::undo(&mut app.state).is_some()); // Placement.
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(TURN_INTO_CLIP));
+        assert_eq!(points_of(&app.state, word), original);
+        assert_eq!(render(&app.state.session.project), before);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(TURN_INTO_CLIP));
+        assert!(crate::history_ui::redo(&mut app.state).is_some());
+
+        let path = dir.join("Exact pitch.lemon");
+        assert!(app.save_to_result(path.clone()));
+        app.open(path);
+        let channel = &app.state.session.project.channels[0];
+        assert_eq!((channel.pitch_cents, channel.misc.pitch_range), (17, 12));
         assert_eq!(render(&app.state.session.project), before);
         std::fs::remove_dir_all(dir).unwrap();
     }
