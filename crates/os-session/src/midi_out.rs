@@ -214,7 +214,9 @@ fn run(rx: Receiver<Cmd>, watch: Watch) {
                     && let Some(device) = open.iter_mut().find(|device| device.name == output) {
                     for message in messages {
                         if cancelled.load(Ordering::Relaxed) { break; }
-                        let _ = device.conn.send(&message);
+                        // Program change and channel pressure have one data byte.
+                        let len = if matches!(message[0] & 0xf0, 0xc0 | 0xd0) { 2 } else { 3 };
+                        let _ = device.conn.send(&message[..len]);
                     }
                 }
                 continue;

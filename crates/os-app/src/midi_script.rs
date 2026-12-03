@@ -27,6 +27,7 @@ use crate::{
 
 const MAX_WAITING: usize = 64;
 const MAX_COMMANDS: usize = 128;
+const MAX_STATE_BYTES: usize = 4096;
 const RUN_LIMIT: Duration = Duration::from_secs(2);
 const LOG: &str = "MIDI controller script";
 
@@ -44,6 +45,7 @@ pub(crate) struct Controller {
     pending: Option<Batch>,
     waiting: VecDeque<Callback>,
     consume_cc: bool,
+    state: serde_json::Map<String, serde_json::Value>,
     port: i16,
     opened: Instant,
     cancelled: Arc<AtomicBool>,
@@ -69,21 +71,26 @@ impl Drop for Controller {
 struct Event {
     kind: &'static str,
     channel: u8,
-    number: u8,
-    value: u8,
+    midi_id: u8,
+    data1: u8,
+    data2: u8,
     port: i16,
     timestamp: u128,
 }
 
 impl Event {
     fn from_msg(msg: Msg, port: i16, timestamp: u128) -> Option<Self> {
-        let (kind, channel, number, value) = match msg {
-            Msg::On { ch, key, vel } => ("note_on", ch, key, vel),
-            Msg::Off { ch, key, vel } => ("note_off", ch, key, vel),
-            Msg::Cc { ch, n, v } => ("cc", ch, n, v),
+        let (kind, midi_id, channel, data1, data2) = match msg {
+            Msg::On { ch, key, vel } => ("note_on", 0x90, ch, key, vel),
+            Msg::Off { ch, key, vel } => ("note_off", 0x80, ch, key, vel),
+            Msg::Cc { ch, n, v } => ("cc", 0xb0, ch, n, v),
+            Msg::Bend { ch, v } => ("pitch_bend", 0xe0, ch, (v & 127) as u8, (v >> 7) as u8),
+            Msg::Program { ch, p } => ("program_change", 0xc0, ch, p, 0),
+            Msg::Pressure { ch, v } => ("channel_pressure", 0xd0, ch, v, 0),
+            Msg::Poly { ch, key, v } => ("poly_pressure", 0xa0, ch, key, v),
             _ => return None,
         };
-        Some(Self { kind, channel: channel + 1, number, value, port, timestamp })
+        Some(Self { kind, channel: channel + 1, midi_id, data1, data2, port, timestamp })
     }
 }
 
@@ -91,6 +98,7 @@ impl Event {
 struct Report {
     commands: Option<Vec<Command>>,
     handled: Option<Vec<bool>>,
+    state: Option<serde_json::Map<String, serde_json::Value>>,
     output: String,
     error: Option<String>,
 }
@@ -101,8 +109,7 @@ enum Command {
     Play,
     Stop,
     TogglePlay,
-    SendCc { channel: u8, number: u8, value: u8 },
-    SendNote { channel: u8, note: u8, velocity: u8, on: bool },
+    SendMessage { midi_id: u8, channel: u8, data1: u8, data2: u8 },
 }
 
 enum Effect {
@@ -114,18 +121,19 @@ enum Effect {
 
 impl Command {
     fn validate(self) -> Result<Effect, String> {
-        let packet = |status: u8, channel: u8, n: u8, value: u8| {
-            if !(1..=16).contains(&channel) || n > 127 || value > 127 {
-                return Err("MIDI feedback requires a channel from 1 to 16 and data from 0 to 127".into());
-            }
-            Ok(Effect::Send([status | (channel - 1), n, value]))
-        };
         Ok(match self {
             Self::Play => Effect::Play,
             Self::Stop => Effect::Stop,
             Self::TogglePlay => Effect::TogglePlay,
-            Self::SendCc { channel, number, value } => return packet(0xb0, channel, number, value),
-            Self::SendNote { channel, note, velocity, on } => return packet(if on { 0x90 } else { 0x80 }, channel, note, velocity),
+            Self::SendMessage { midi_id, channel, data1, data2 } => {
+                if !(1..=16).contains(&channel) || data1 > 127 || data2 > 127 {
+                    return Err("MIDI feedback requires a channel from 1 to 16 and data from 0 to 127".into());
+                }
+                if !matches!(midi_id, 0x80 | 0x90 | 0xa0 | 0xb0 | 0xc0 | 0xd0 | 0xe0) {
+                    return Err("MIDI feedback requires a channel voice command".into());
+                }
+                Effect::Send([midi_id | (channel - 1), data1, data2])
+            }
         })
     }
 }
@@ -164,7 +172,7 @@ pub(crate) fn start(app: &mut App, ports: Ports, path: PathBuf) {
     let mut controller = Controller {
         path, source: None, ports, ready: false,
         pending: None, waiting: VecDeque::new(), cancelled: Arc::default(),
-        consume_cc: false, port, opened: Instant::now(),
+        consume_cc: false, state: Default::default(), port, opened: Instant::now(),
     };
     controller.launch(Vec::new(), output_enabled(app), playing(app));
     app.state.midi.script_label = Some("Checking script…".into());
@@ -267,7 +275,6 @@ pub(crate) fn tick(app: &mut App) {
     }
     if app.loading() || app.modal_open() || app.drag.is_some() { return; }
     let has_output = output(app).is_some();
-    let playing = playing(app);
     let controller = app.midi_script.as_mut().expect("checked");
     if let Some(batch) = &controller.pending {
         let (report, source) = match batch.result.try_recv() {
@@ -279,6 +286,11 @@ pub(crate) fn tick(app: &mut App) {
         if let Some(error) = report.error {
             return fail(app, error, &report.output);
         }
+        let Some(state) = report.state.filter(|state| {
+            serde_json::to_vec(state).is_ok_and(|encoded| encoded.len() <= MAX_STATE_BYTES)
+        }) else {
+            return fail(app, "Controller state must be a JSON object of at most 4096 bytes".into(), &report.output);
+        };
         let Some(commands) = report.commands.filter(|commands| commands.len() <= MAX_COMMANDS) else {
             return fail(app, "Invalid MIDI controller commands".into(), &report.output);
         };
@@ -289,6 +301,7 @@ pub(crate) fn tick(app: &mut App) {
             Ok(effects) => effects,
             Err(error) => return fail(app, error, &report.output),
         };
+        controller.state = state;
         let batch = controller.pending.take().expect("checked");
         if !controller.ready {
             controller.source = Some(source);
@@ -310,6 +323,7 @@ pub(crate) fn tick(app: &mut App) {
             app.append_script_output(LOG, &report.output);
         }
     }
+    let playing = playing(app);
     let Some(controller) = &mut app.midi_script else { return };
     if controller.pending.is_none() && !controller.waiting.is_empty() {
         let events = controller.waiting.drain(..).collect();
@@ -346,6 +360,7 @@ impl Controller {
         let cancelled = Arc::clone(&self.cancelled);
         let has_output = has_output && self.ports.output.is_some();
         let name = self.ports.input.clone();
+        let state = self.state.clone();
         let (events, deferred): (Vec<_>, Vec<_>) = callbacks.into_iter().map(|call| (call.event, call.defer)).unzip();
         let initial = self.source.is_none();
         self.pending = Some(Batch { result: rx, deferred });
@@ -360,6 +375,7 @@ impl Controller {
                     "input_name": name,
                     "initial": initial,
                     "events": events,
+                    "state": state,
                 });
                 let report = script_python::run(include_str!("midi_script.py"), &input, 64 * 1024, RUN_LIMIT, &cancelled, LOG)?;
                 Ok((report, source))
@@ -426,6 +442,35 @@ def OnMidiMsg(event):
         raise RuntimeError("public controller exception")
     elif event.data1 == 64:
         event.handled = True
+"#;
+
+    const EXPRESSION_RIG: &str = r#"
+import device
+import midi
+import transport
+
+def OnInit():
+    device.state["mode"] = "off"
+
+def OnMidiMsg(event):
+    assert event.midiChan == 1
+    if event.midiId == midi.MIDI_PROGRAMCHANGE:
+        assert (event.kind, event.data1, event.data2) == ("program_change", event.progNum, 0)
+        device.state["mode"] = "transport" if event.progNum == 42 else "off"
+    elif event.midiId == midi.MIDI_PITCHBEND:
+        assert (event.kind, event.number, event.value) == ("pitch_bend", 0, 8337)
+        assert (event.status, event.data1, event.data2, event.pitchBend) == (0xE1, 17, 65, 8337)
+        if device.state["mode"] == "transport":
+            transport.start()
+    elif event.midiId == midi.MIDI_KEYAFTERTOUCH:
+        assert (event.kind, event.note, event.pressure) == ("poly_pressure", 48, 74)
+    elif event.midiId == midi.MIDI_CHANAFTERTOUCH:
+        assert (event.kind, event.data1, event.data2, event.pressure) == ("channel_pressure", 76, 0, 76)
+        if device.state["mode"] == "transport":
+            transport.stop()
+    event.handled = True
+    if device.isAssigned():
+        device.midiOutMsg(event.status | (event.data1 << 8) | (event.data2 << 16))
 "#;
 
     struct Fixture(PathBuf);
@@ -635,6 +680,61 @@ def OnMidiMsg(event):
         assert!(app.state.script_output.page(25).any(|line| line.contains("midiOutSysex")));
     }
 
+    #[test]
+    fn controller_expression_changes_mode_across_batches_and_resets_on_open() {
+        if !have_python() { return; }
+        let fixture = Fixture::new(EXPRESSION_RIG);
+        let mut app = simulated_app();
+        selected_fixture(&mut app, &fixture);
+        Fixture::press(&mut app, MAct::ConsumeScriptCc);
+        let idle = |app: &App| app.midi_script.as_ref().is_some_and(|c| c.pending.is_none() && c.waiting.is_empty());
+        let initial = generation(&app);
+
+        message(&mut app, "Controls", [0xe1, 17, 65]);
+        assert_eq!(app.state.session.midi_play.bend_row, Some(app.state.selected_channel));
+        wait(&mut app, tick, idle);
+        assert_eq!(generation(&app), initial, "bend in the default mode doesn't start playback");
+
+        message(&mut app, "Controls", [0xc1, 42, 0]);
+        wait(&mut app, tick, idle);
+        assert_eq!(app.midi_script.as_ref().unwrap().state["mode"], "transport");
+        message(&mut app, "Controls", [0xe1, 17, 65]);
+        wait(&mut app, tick, idle);
+        assert_eq!(generation(&app), initial + 1, "a later bend uses the program-selected mode");
+        message(&mut app, "Controls", [0xa1, 48, 74]);
+        wait(&mut app, tick, idle);
+        assert_eq!(generation(&app), initial + 1);
+        message(&mut app, "Controls", [0xd1, 76, 0]);
+        wait(&mut app, tick, idle);
+        assert_eq!(generation(&app), initial + 2);
+
+        let path = fixture.0.with_extension("lemon");
+        assert!(app.save_to_result(path.clone()));
+        app.open(path.clone());
+        assert!(app.midi_script.is_none());
+        wait(&mut app, |app| { app.tick(); }, |app| !app.loading());
+        let _ = std::fs::remove_file(path);
+        selected_fixture(&mut app, &fixture);
+        assert_eq!(app.midi_script.as_ref().unwrap().state["mode"], "off");
+    }
+
+    #[test]
+    fn controller_rejects_oversized_and_non_json_state_before_applying_commands() {
+        if !have_python() { return; }
+        let mut app = simulated_app();
+        let initial = generation(&app);
+        for (value, diagnostic) in [("'x' * 4096", "at most 4096 bytes"), ("object()", "JSON values")] {
+            let fixture = Fixture::new(&format!(
+                "def on_midi(event, daw):\n    daw.play()\n    daw.state['bad'] = {value}\n"
+            ));
+            selected_fixture(&mut app, &fixture);
+            message(&mut app, "Controls", [0xc1, 42, 0]);
+            wait(&mut app, tick, |app| app.midi_script.is_none());
+            assert_eq!(generation(&app), initial);
+            assert!(app.state.script_output.page(25).any(|line| line.contains(diagnostic)));
+        }
+    }
+
     #[cfg(all(feature = "midi-io", unix))]
     #[test]
     #[ignore = "needs system MIDI virtual ports (ALSA sequencer or JACK)"]
@@ -670,5 +770,26 @@ def OnMidiMsg(event):
         controls.send(&[0xb1, 21, 127]).unwrap();
         wait(&mut app, App::midi_tick, |app| generation(app) == initial + 2);
         assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), [0xbf, 24, 0]);
+
+        Fixture::press(&mut app, MAct::Script);
+        let expressive = Fixture::new(EXPRESSION_RIG);
+        expressive.choose(&mut app);
+        wait(&mut app, App::midi_tick, |app| app.midi_script.as_ref().is_some_and(|script| script.ready));
+        for (packet, want_generation) in [
+            (&[0xc1, 42][..], initial + 2),
+            (&[0xe1, 17, 65][..], initial + 3),
+            (&[0xa1, 48, 74][..], initial + 3),
+            (&[0xd1, 76][..], initial + 4),
+        ] {
+            controls.send(packet).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut feedback = None;
+            while feedback.is_none() && Instant::now() < deadline {
+                app.midi_tick();
+                feedback = rx.recv_timeout(Duration::from_millis(4)).ok();
+            }
+            assert_eq!(feedback.as_deref(), Some(packet));
+            assert_eq!(generation(&app), want_generation);
+        }
     }
 }
