@@ -1431,13 +1431,13 @@ fn load_sample_fx(block: &[Event]) -> SampleFx {
     f
 }
 
-/// The five 68-byte envelope records of a channel (spec: audio/channel-envelopes.md); missing or short
-/// records stay at the defaults.
+/// The five envelope records of a channel (spec: audio/channel-envelopes.md). A record can omit the final
+/// tension words after the 56-byte prefix ending at the LFO shape. Absent tensions default to zero.
 fn decode_envelopes(block: &[Event]) -> [Envelope; 5] {
     let mut out = [Envelope::default(); 5];
     for (slot, e) in out.iter_mut().zip(block.iter().filter(|e| e.id == id::CH_ENVELOPE)) {
-        let Some(d) = e.data().filter(|d| d.len() >= 68) else { continue };
-        let v = |i: usize| i32::from_le_bytes(d[4 * i..4 * i + 4].try_into().unwrap());
+        let Some(d) = e.data().filter(|d| matches!(d.len(), 56 | 60 | 64) || d.len() >= 68) else { continue };
+        let v = |i: usize| d.get(4 * i..4 * i + 4).map_or(0, |word| i32::from_le_bytes(word.try_into().unwrap()));
         *slot = Envelope {
             enabled: v(1) != 0,
             delay: v(2),
@@ -2542,10 +2542,10 @@ fn write_sampler(
         for (n, (e, o)) in ch.envelopes.iter().zip(&old.envelopes).enumerate() {
             let rec = encode_envelope(e);
             match recs.get(n) {
-                // A short record reads as the defaults: it is replaced whole.
+                Some(_) if e == o => {}
+                // Editing a short record writes the current representation. Untouched records stay byte-exact.
                 Some(&k) if events[k].data().is_some_and(|d| d.len() < 68) => set_data(&mut events[k], rec.to_vec()),
-                Some(&k) if e != o => patch_bytes(&mut events[k], 0, &rec),
-                Some(_) => {}
+                Some(&k) => patch_bytes(&mut events[k], 0, &rec),
                 // Records are matched by position: every missing one is added, in order.
                 None => add.push(Event::new(id::CH_ENVELOPE, Value::var(rec.to_vec()))),
             }

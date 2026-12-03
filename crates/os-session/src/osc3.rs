@@ -252,6 +252,103 @@ mod tests {
     }
 
     #[test]
+    fn legacy_short_channel_voicing_matches_the_modern_trio_and_native_reopen() {
+        use crate::{project_io, session::Session, settings_file::SettingsStore};
+        use os_flp::{Chunk, ChunkBody, Event, FlpFile, Header, Tag, Value};
+        use os_model::Envelope;
+
+        let folder = tempfile::tempdir().unwrap();
+        let old_path = folder.path().join("Legacy Trio.flp");
+        let current_path = folder.path().join("Current Trio.flp");
+        let native = folder.path().join("Converted.lemon");
+        let volume = Envelope { enabled: true, delay: 100, attack: 4000, hold: 3000, sustain: 64, amount: 128, ..Envelope::default() };
+        let pan = Envelope { attack_tension: -19, ..Envelope::default() };
+        let pitch = Envelope { decay_tension: 17, ..Envelope::default() };
+        let records = [pan, volume, Envelope::default(), Envelope::default(), pitch];
+        let prefix_words = [15, 14, 14, 14, 16];
+        let filter = [128, 32, 3];
+        let ints = |values: &[i32]| values.iter().flat_map(|n| n.to_le_bytes()).collect::<Vec<_>>();
+        let text = |s: &str| s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+        let mut oscillator = default_state();
+        set_field(&mut oscillator, op::osc(0) + op::SHAPE + 1, 3);
+        set_field(&mut oscillator, op::MIX2 + 1, 0);
+        set_field(&mut oscillator, op::MIX3 + 1, 0);
+        oscillator.truncate(92);
+        set_field(&mut oscillator, 0, 12);
+        let full = op::with_channel_voicing(&oscillator, &records.map(|record| Some(record.fields())), filter);
+        let opaque = Chunk { tag: Tag(*b"Xtra"), body: ChunkBody::Raw(vec![0xab, 0xcd]) };
+        let write = |path: &std::path::Path, older: bool| {
+            let version: &[u8] = if older { b"20.8.4.2576\0" } else { b"26.1.7.5653\0" };
+            let mut events = vec![
+                Event::new(199, Value::var(version)),
+                Event::new(64, Value::U16(0)),
+                Event::new(21, Value::U8(2)),
+                Event::new(201, Value::var(text(FILE_NAME))),
+                Event::new(213, Value::var(if older { oscillator.clone() } else { full.clone() })),
+                Event::new(219, Value::var(ints(&[6400, 10000, 0, filter[0], filter[1], filter[2]]))),
+            ];
+            if older {
+                for (record, words) in records.into_iter().zip(prefix_words) {
+                    // Event 218's first 14 words end at the LFO shape. A prefix can include additional tension words.
+                    events.push(Event::new(218, Value::var(ints(&record.fields()[..words]))));
+                }
+            } else {
+                events.push(Event::new(51, Value::U8(0)));
+            }
+            let file = FlpFile {
+                chunks: vec![
+                    Chunk { tag: Tag::HEADER, body: ChunkBody::Header(Header { raw: vec![0, 0, 1, 0, 96, 0] }) },
+                    Chunk { tag: Tag::DATA, body: ChunkBody::Events(events) },
+                    opaque.clone(),
+                ],
+                trailing: Vec::new(),
+            };
+            let bytes = file.to_bytes().unwrap();
+            std::fs::write(path, &bytes).unwrap();
+            bytes
+        };
+        let source = write(&old_path, true);
+        write(&current_path, false);
+        let open = |path: &std::path::Path| {
+            let mut s = Session::new(Project::default(), crate::transport::Transport::new(None), SettingsStore::memory());
+            s.plugins = Plugins::builtins();
+            s.plugins.set_rate(48_000);
+            project_io::open_headless(&mut s, path).unwrap();
+            sync_osc3(&mut s);
+            s
+        };
+        let render = |s: &Session| {
+            let instrument = instance(&s.plugins, 0);
+            let mut voice = instrument.lock().unwrap();
+            let (mut left, mut right) = (vec![0.0; 8192], vec![0.0; 8192]);
+            voice.scheduled_note_start(0, 60, 0.75, 0.0, Default::default(), 1);
+            voice.process(48_000, &mut left, &mut right);
+            voice.reset();
+            (left, right)
+        };
+        let current = open(&current_path);
+        let expected = render(&current);
+        assert!(expected.0.iter().any(|sample| sample.abs() > 0.01));
+        let mut old = open(&old_path);
+        let heard = render(&old);
+        let difference = heard.0.iter().zip(&expected.0).map(|(actual, target)| (actual - target).abs()).fold(0.0_f32, f32::max);
+        assert_eq!(difference, 0.0, "the abbreviated legacy envelope should play the same as modern state");
+        assert_eq!(heard, expected);
+        assert_eq!(old.project.channels[0].envelopes, records);
+        assert_eq!(old.plugins.osc3_file_state(0), Some(full.clone()));
+        let (result, message) = project_io::save(&mut old, &native);
+        assert!(result.is_ok(), "{message}");
+        let reopened = open(&native);
+        assert_eq!(reopened.plugins.osc3_file_state(0), Some(full));
+        assert_eq!(render(&reopened), expected);
+        let file = reopened.file.as_ref().unwrap();
+        assert!(file.chunks.contains(&opaque));
+        let envelope_lengths: Vec<_> = file.events().filter(|e| e.id == 218).map(|e| e.data().unwrap().len()).collect();
+        assert_eq!(envelope_lengths, prefix_words.map(|words| words * 4));
+        assert_eq!(std::fs::read(&old_path).unwrap(), source);
+    }
+
+    #[test]
     fn trio_custom_shape_recovers_its_source_on_preset_load_and_rate_change() {
         use crate::project_io;
         use crate::session::Session;
