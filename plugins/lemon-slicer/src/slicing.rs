@@ -102,6 +102,69 @@ pub fn builtin(info: &WavInfo, frames: usize) -> Vec<Slice> {
     out
 }
 
+/// Writes the decoded source audio and its slice starts as standard named RIFF cues.
+#[cfg(feature = "editor")]
+pub(crate) fn write_marked_loop(
+    out: &mut impl std::io::Write,
+    sample: &os_engine::sample::Sample,
+    slices: &[Slice],
+) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+
+    let frames = sample.frames();
+    let cues: Vec<_> = slices.iter().filter(|slice| (slice.start as usize) < frames)
+        .map(|slice| (slice.start, slice.name.as_slice())).collect();
+    if cues.is_empty() {
+        return Err(Error::new(ErrorKind::InvalidInput, "The loop has no audio markers"));
+    }
+    let chunks = cue_chunks(&cues);
+    let trailing = u32::try_from(chunks.iter().map(Vec::len).sum::<usize>())
+        .map_err(|_| Error::new(ErrorKind::InvalidInput, "Too many markers for WAV"))?;
+    os_engine::wav::write_f32_stereo_header_with_trailing_bytes(out, sample.rate, frames as u64, trailing)?;
+    for (frame, left) in sample.left.iter().enumerate() {
+        let right = sample.right.get(frame).unwrap_or(left);
+        out.write_all(&left.to_le_bytes())?;
+        out.write_all(&right.to_le_bytes())?;
+    }
+    for chunk in chunks {
+        out.write_all(&chunk)?;
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "editor", test))]
+pub(crate) fn cue_chunks(cues: &[(u32, impl AsRef<[u8]>)]) -> Vec<Vec<u8>> {
+    let mut cue = (cues.len() as u32).to_le_bytes().to_vec();
+    for (i, (f, _)) in cues.iter().enumerate() {
+        for v in [i as u32 + 1, *f] {
+            cue.extend(v.to_le_bytes());
+        }
+        cue.extend(b"data");
+        for v in [0u32, 0, *f] {
+            cue.extend(v.to_le_bytes());
+        }
+    }
+    let mut list = b"adtl".to_vec();
+    for (i, (_, name)) in cues.iter().enumerate() {
+        let mut l = (i as u32 + 1).to_le_bytes().to_vec();
+        l.extend(name.as_ref());
+        l.push(0);
+        list.extend(b"labl");
+        list.extend((l.len() as u32).to_le_bytes());
+        if l.len() % 2 == 1 {
+            l.push(0);
+        }
+        list.extend(l);
+    }
+    let head = |id: &[u8], b: &[u8]| {
+        let mut c = id.to_vec();
+        c.extend((b.len() as u32).to_le_bytes());
+        c.extend(b);
+        c
+    };
+    vec![head(b"cue ", &cue), head(b"LIST", &list)]
+}
+
 /// Even slices of the loop's beats, `per_beat` to a beat (6, 4, 3, 2 or 1): named `n` (from 1), and `n - Beat b` on
 /// the slices that start a beat.
 pub fn by_beats(frames: usize, beats: f64, per_beat: u32) -> Vec<Slice> {
@@ -183,37 +246,7 @@ pub(crate) mod tests_support {
         b
     }
 
-    pub(crate) fn cue_chunks(cues: &[(u32, &str)]) -> Vec<Vec<u8>> {
-        let mut cue = (cues.len() as u32).to_le_bytes().to_vec();
-        for (i, (f, _)) in cues.iter().enumerate() {
-            for v in [i as u32 + 1, *f] {
-                cue.extend(v.to_le_bytes());
-            }
-            cue.extend(b"data");
-            for v in [0u32, 0, *f] {
-                cue.extend(v.to_le_bytes());
-            }
-        }
-        let mut list = b"adtl".to_vec();
-        for (i, (_, name)) in cues.iter().enumerate() {
-            let mut l = (i as u32 + 1).to_le_bytes().to_vec();
-            l.extend(name.as_bytes());
-            l.push(0);
-            list.extend(b"labl");
-            list.extend((l.len() as u32).to_le_bytes());
-            if l.len() % 2 == 1 {
-                l.push(0);
-            }
-            list.extend(l);
-        }
-        let head = |id: &[u8], b: &[u8]| {
-            let mut c = id.to_vec();
-            c.extend((b.len() as u32).to_le_bytes());
-            c.extend(b);
-            c
-        };
-        vec![head(b"cue ", &cue), head(b"LIST", &list)]
-    }
+    pub(crate) use super::cue_chunks;
 
     pub(crate) fn acid(beats: u32, bpm: f32) -> Vec<u8> {
         let mut b = b"acid".to_vec();

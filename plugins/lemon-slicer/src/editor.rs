@@ -144,6 +144,7 @@ pub enum Cmd {
     SplitAt(u32),
     JoinPrevious(usize),
     SaveSlice,
+    SaveLoop,
     SendSlice,
     /// The chosen slice's root key (−1 = its own).
     Root(i32),
@@ -180,6 +181,7 @@ pub enum Act {
     Automate(usize),
     OpenDialog,
     SaveSlice(usize),
+    SaveLoop,
     SendSlice(usize),
     /// Send these notes to the host for the channel's current pattern (host link `Notes`).
     Notes { notes: Vec<NoteOut>, automatic: bool },
@@ -595,6 +597,7 @@ impl Logic {
                 m.add(MenuItem::item("Join with previous slice").enabled(can_join(&st, frames, index)), Cmd::JoinPrevious(index));
                 m.sep(Cmd::None);
                 m.add(MenuItem::item("Save slice as WAV…"), Cmd::SaveSlice);
+                m.add(MenuItem::item("Save loop with markers…"), Cmd::SaveLoop);
                 if self.hosted {
                     m.add(MenuItem::item("Send slice to Sampler"), Cmd::SendSlice);
                 }
@@ -651,6 +654,7 @@ impl Logic {
                 }
             }
             Cmd::SaveSlice => return vec![Act::SaveSlice(self.chosen(&self.state()))],
+            Cmd::SaveLoop => return vec![Act::SaveLoop],
             Cmd::SendSlice if self.hosted => return vec![Act::SendSlice(self.chosen(&self.state()))],
             Cmd::SendSlice => {},
             Cmd::Root(k) => {
@@ -788,19 +792,19 @@ impl Logic {
     }
 
     fn save_slice(&mut self, index: usize, path: &Path) {
-        let result = (|| {
-            let path = if path.extension().is_none() { path.with_extension("wav") } else { path.to_path_buf() };
-            let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-            let mut staged = tempfile::Builder::new().prefix(".lemon-slice-").tempfile_in(parent)?;
-            self.write_slice(index, staged.as_file_mut())?;
-            staged.persist_noclobber(path).map_err(|e| e.error)?;
-            Ok::<_, io::Error>(())
-        })();
-        self.hint = match result {
-            Ok(()) => format!("Saved slice {}", index + 1),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => "A file with that name already exists".into(),
-            Err(error) => format!("Could not save slice ({error})"),
-        };
+        let result = save_wav(path, |file| self.write_slice(index, file));
+        self.hint = wav_notice(result, format!("Saved slice {}", index + 1), "slice");
+    }
+
+    fn save_loop(&mut self, path: &Path) {
+        let result = save_wav(path, |file| {
+            let sample = self.shared.sample().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "The loop file is unavailable"))?;
+            let mut writer = BufWriter::new(file);
+            slicing::write_marked_loop(&mut writer, &sample, &self.state().slices)?;
+            writer.flush()?;
+            writer.get_ref().sync_all()
+        });
+        self.hint = wav_notice(result, "Saved loop with markers".into(), "loop with markers");
     }
 
     fn write_slice(&self, index: usize, file: &mut std::fs::File) -> io::Result<()> {
@@ -872,6 +876,24 @@ impl Logic {
         self.peaks();
         let look = view::Look { state: &st, frames, peaks: &self.peaks.1, can_dump };
         self.hits = view::paint(c, palette, &self.vals, &self.view, &look, &hint);
+    }
+}
+
+/// Stage the WAV in the destination directory and publish it only after a complete write.
+fn save_wav(path: &Path, write: impl FnOnce(&mut std::fs::File) -> io::Result<()>) -> io::Result<()> {
+    let path = if path.extension().is_none() { path.with_extension("wav") } else { path.to_path_buf() };
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let mut staged = tempfile::Builder::new().prefix(".lemon-slice-").tempfile_in(parent)?;
+    write(staged.as_file_mut())?;
+    staged.persist_noclobber(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+fn wav_notice(result: io::Result<()>, success: String, what: &str) -> String {
+    match result {
+        Ok(()) => success,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => "A file with that name already exists".into(),
+        Err(error) => format!("Could not save {what} ({error})"),
     }
 }
 
@@ -1212,8 +1234,14 @@ mod win32 {
                         repaint = true;
                     }
                     Act::SaveSlice(index) => {
-                        if let Some(path) = file_dialog(self.hwnd, Some(format!("Slice {}.wav", index + 1))) {
+                        if let Some(path) = file_dialog(self.hwnd, Some(("Save slice as WAV", format!("Slice {}.wav", index + 1)))) {
                             self.logic.save_slice(index, &path);
+                        }
+                        repaint = true;
+                    }
+                    Act::SaveLoop => {
+                        if let Some(path) = file_dialog(self.hwnd, Some(("Save loop with markers", "Loop with markers.wav".into()))) {
+                            self.logic.save_loop(&path);
                         }
                         repaint = true;
                     }
@@ -1272,18 +1300,18 @@ mod win32 {
     }
 
     /// The native file dialog. Returns None when cancelled.
-    fn file_dialog(owner: HWND, save_name: Option<String>) -> Option<PathBuf> {
+    fn file_dialog(owner: HWND, save_as: Option<(&'static str, String)>) -> Option<PathBuf> {
         if os_plugkit::no_modal() {
             return None;
         }
         let mut file = vec![0u16; 1024];
-        let save = save_name.is_some();
-        if let Some(name) = save_name {
+        let save = save_as.is_some();
+        let title = pw::wide(save_as.as_ref().map_or("Loop to slice", |&(title, _)| title));
+        if let Some((_, name)) = save_as {
             let name = pw::wide(&name);
             file[..name.len()].copy_from_slice(&name);
         }
         let filter: Vec<u16> = if save { "WAV files\0*.wav\0\0" } else { "Audio files\0*.wav;*.flac;*.ogg;*.wv;*.aif;*.aiff;*.mp3;*.m4a\0All files\0*.*\0\0" }.encode_utf16().collect();
-        let title = pw::wide(if save { "Save slice as WAV" } else { "Loop to slice" });
         let wav = pw::wide("wav");
         unsafe {
             let mut ofn: OPENFILENAMEW = std::mem::zeroed();
@@ -1486,8 +1514,14 @@ mod gui {
                         self.dirty = true;
                     }
                     Act::SaveSlice(index) => {
-                        if let Some(path) = file_dialog(&self.win, Some(format!("Slice {}.wav", index + 1))) {
+                        if let Some(path) = file_dialog(&self.win, Some(("Save slice as WAV", format!("Slice {}.wav", index + 1)))) {
                             self.logic.save_slice(index, &path);
+                        }
+                        self.dirty = true;
+                    }
+                    Act::SaveLoop => {
+                        if let Some(path) = file_dialog(&self.win, Some(("Save loop with markers", "Loop with markers.wav".into()))) {
+                            self.logic.save_loop(&path);
                         }
                         self.dirty = true;
                     }
@@ -1513,14 +1547,14 @@ mod gui {
     }
 
     /// The desktop's own file dialog (through its portal on Linux; on macOS AppKit's).
-    fn file_dialog(win: &Window, save_name: Option<String>) -> Option<PathBuf> {
+    fn file_dialog(win: &Window, save_as: Option<(&'static str, String)>) -> Option<PathBuf> {
         if os_plugkit::no_modal() {
             return None;
         }
         win.dialog(move || {
             let dialog = rfd::FileDialog::new();
-            if let Some(name) = save_name {
-                dialog.set_title("Save slice as WAV").set_file_name(name).add_filter("WAV files", &["wav"]).save_file()
+            if let Some((title, name)) = save_as {
+                dialog.set_title(title).set_file_name(name).add_filter("WAV files", &["wav"]).save_file()
             } else {
                 dialog.set_title("Loop to slice").add_filter("Audio files", &["wav", "flac", "ogg", "wv", "aif", "aiff", "mp3", "m4a"]).pick_file()
             }
@@ -1774,6 +1808,51 @@ mod tests {
         assert_eq!(render(&editor, 60).0[32], 0.5);
         assert_eq!(render(&editor, 61), ([0.0; 48], [0.0; 48]));
         assert_eq!(std::fs::read(path).unwrap(), wav);
+    }
+
+    #[test]
+    fn loop_export_keeps_dry_source_and_named_wav_markers() {
+        let (mut editor, source) = loaded("export-loop-cues");
+        let mut state = editor.state();
+        state.slices[1].name = "Départ".as_bytes().to_vec();
+        state.slices[1].start += 3;
+        state.slices[1].flags = 1;
+        editor.commit(&state);
+        assert!(editor.take_edit());
+
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("Marked loop");
+        let x = view::WAVE.cx();
+        let y = view::WAVE.cy();
+        let req = MenuReq::SliceAudio(view::frame_at(x, editor.frames()));
+        assert!(editor.down(x, y, Btn::Right, Mods::default(), false).contains(&Act::Menu(req.clone(), x, y)));
+        let selection = editor.menu(&req).find("Save loop with markers…").unwrap();
+        assert_eq!(editor.pick(&req, selection, x, y), [Act::SaveLoop]);
+        let src = std::fs::read(&source).unwrap();
+        editor.save_loop(&source);
+        assert_eq!(editor.hint, "A file with that name already exists");
+        assert_eq!(std::fs::read(&source).unwrap(), src);
+
+        editor.save_loop(&out);
+        assert_eq!(editor.hint, "Saved loop with markers");
+        let wav = out.with_extension("wav");
+        let before = editor.shared.sample().unwrap();
+        let mut reopened = logic();
+        reopened.load(wav.to_str().unwrap());
+        let after = reopened.shared.sample().unwrap();
+        assert_eq!(after.rate, before.rate);
+        assert_eq!(after.left, before.left);
+        assert_eq!(after.right, before.right);
+        let read = reopened.state();
+        assert_eq!(read.slices.len(), state.slices.len());
+        for (saved, reopened) in state.slices.iter().zip(&read.slices) {
+            assert_eq!((&saved.name, saved.start), (&reopened.name, reopened.start));
+            assert!(!reopened.reversed());
+        }
+        assert_eq!(editor.state().to_bytes(), state.to_bytes());
+        assert!(!editor.take_edit());
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+        std::fs::remove_file(source).unwrap();
     }
 
     #[test]
