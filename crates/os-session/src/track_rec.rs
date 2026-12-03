@@ -9,10 +9,11 @@
 //! track it was recorded on.
 //!
 //! The playback's engine pushes each armed track's audio into a ring of its own (`Takes`, the engine's `RecordTap`), and
-//! one writer thread per track (`capture::Recorder`) drains it to disk.
+//! one writer thread per track (`capture::Recorder`) drains it to disk. If the playback device changes rate,
+//! the old take closes at its original rate and recording continues in a separate WAV.
 // spec: audio/track-io.md §2.5
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -30,6 +31,10 @@ const RING: usize = 1 << 21;
 /// The rings the playback's armed tracks push into: one per track armed when the take started.
 pub struct Takes {
     on: AtomicBool,
+    /// A WAV receives PCM at the rate of the first engine attached to its tap.
+    rate: AtomicU32,
+    /// The rate of a replacement engine that could not use this take, or zero.
+    next_rate: AtomicU32,
     looping: bool,
     punches: PunchRanges,
     tracks: Vec<TrackRing>,
@@ -148,6 +153,24 @@ impl TrackRing {
     }
 }
 
+impl Takes {
+    /// Attach on the audio control thread, before any frames at this rate can reach the recorder.
+    pub(crate) fn attach_at(&self, rate: u32) -> bool {
+        match self.rate.compare_exchange(0, rate, Ordering::AcqRel, Ordering::Acquire) {
+            Err(previous) if previous != rate => {
+                self.next_rate.store(rate, Ordering::Release);
+                false
+            }
+            _ => true,
+        }
+    }
+
+    fn rate(&self) -> Option<u32> {
+        let rate = self.rate.load(Ordering::Acquire);
+        (rate != 0).then_some(rate)
+    }
+}
+
 impl os_engine::RecordTap for Takes {
     fn push(&self, track: usize, tick: u64, frames: &[f32]) {
         self.push_part(track, tick, false, frames);
@@ -180,6 +203,8 @@ pub struct TrackRec {
     /// Per ring of `takes`: the mixer track and its writer.
     recs: Vec<(u16, Option<Recorder>)>,
     rate: u32,
+    /// Input alignment measured on the old output before a replacement device changes its block/rate.
+    input_delay: u64,
     ppq: u16,
     /// PAT mode: the clips go to the song position the take started at, not to the pattern's ticks.
     song_pos: Option<u32>,
@@ -236,6 +261,16 @@ fn complete(r: &TrackRec) -> bool {
 /// Follow the transport and place completed recording sessions in order. Defer placement during another
 /// recording so the newly placed audio cannot feed into the next take.
 pub fn tick_in(s: &mut Session, pos: u32, brush: Option<Brush>) {
+    let next_rate = s.track_rec.as_ref().filter(|r| !r.ending).map_or(0, |r| r.takes.next_rate.load(Ordering::Acquire));
+    if next_rate != 0 {
+        finish_in(s);
+        s.touched.views.push(View::Message(format!("Audio rate changed to {next_rate} Hz. Finished the previous mixer take.")));
+    } else {
+        let tempo = s.project.tick_tempo(s.tempo().max(1.0));
+        if let Some(r) = s.track_rec.as_mut().filter(|r| !r.ending) {
+            refresh_input_delay(&s.transport, tempo, r);
+        }
+    }
     if enabled(s) && s.transport.playing() && !s.transport.paused() {
         if s.track_rec.as_ref().is_none_or(|r| r.ending) {
             prepare(s, pos);
@@ -265,7 +300,14 @@ fn begin(s: &mut Session, pos: u32) {
     let project = crate::backup::project_name(s.path.as_deref());
     let tracks = armed.iter().map(|&t| TrackRing::new(usize::from(t), RING)).collect();
     let punches = if s.song_mode() { PunchRanges::of(&s.project) } else { PunchRanges::default() };
-    let takes = Arc::new(Takes { on: AtomicBool::new(true), looping: Opt::Loop.on(&s.settings), punches, tracks });
+    let takes = Arc::new(Takes {
+        on: AtomicBool::new(true),
+        rate: AtomicU32::new(0),
+        next_rate: AtomicU32::new(0),
+        looping: Opt::Loop.on(&s.settings),
+        punches,
+        tracks,
+    });
     let mut names: Vec<String> = Vec::new();
     for &t in &armed {
         // Two tracks of one name get files of their own.
@@ -294,8 +336,19 @@ fn begin(s: &mut Session, pos: u32) {
     }
     let song_pos = (!s.song_mode()).then_some(pos);
     s.transport.record_tracks(Some(takes.clone()));
-    s.track_rec = Some(TrackRec { takes, recs, rate, ppq, song_pos, ending: false, place: true });
+    let mut recording = TrackRec { takes, recs, rate, input_delay: 0, ppq, song_pos, ending: false, place: true };
+    refresh_input_delay(&s.transport, s.project.tick_tempo(s.tempo().max(1.0)), &mut recording);
+    s.track_rec = Some(recording);
     s.touched.repaint = true;
+}
+
+fn refresh_input_delay(transport: &crate::transport::Transport, tempo: f64, recording: &mut TrackRec) {
+    let rate = recording.takes.rate().unwrap_or(recording.rate);
+    if transport.opened().is_some_and(|device| device.rate != rate) {
+        return;
+    }
+    let tick = os_engine::laws::tick_to_frame(1.0, recording.ppq, tempo, rate).max(1);
+    recording.input_delay = transport.input_delay(tick);
 }
 
 /// Close the mixer tap now while its writers finish their WAVs in the background. A track that records an
@@ -307,11 +360,9 @@ pub fn finish_in(s: &mut Session) {
     let p = &s.project;
     let tempo = p.tick_tempo(s.tempo().max(1.0));
     let Some(r) = s.track_rec.as_mut() else { return };
-    if let Some(device) = s.transport.opened() {
-        r.rate = device.rate;
-    }
-    let tick = os_engine::laws::tick_to_frame(1.0, r.ppq, tempo, r.rate).max(1);
-    let delay = s.transport.input_delay(tick) as i64;
+    refresh_input_delay(&s.transport, tempo, r);
+    r.rate = r.takes.rate().unwrap_or(r.rate);
+    let delay = r.input_delay as i64;
     for (t, w) in &r.recs {
         let Some(w) = w else { continue };
         w.set_rate(r.rate);
@@ -1171,7 +1222,7 @@ mod tests {
     #[test]
     fn the_tap_fills_each_tracks_ring() {
         let tr = |t| TrackRing::new(t, 8);
-        let takes = Takes { on: AtomicBool::new(true), looping: false, punches: PunchRanges::default(), tracks: vec![tr(1), tr(3)] };
+        let takes = Takes { on: AtomicBool::new(true), rate: AtomicU32::new(0), next_rate: AtomicU32::new(0), looping: false, punches: PunchRanges::default(), tracks: vec![tr(1), tr(3)] };
         takes.push(3, 40, &[0.5, 0.25]);
         takes.push(1, 41, &[0.1, 0.2, 0.3, 0.4]);
         takes.push(2, 41, &[1.0, 1.0]);
@@ -1194,7 +1245,7 @@ mod tests {
 
     #[test]
     fn a_loop_boundary_is_stamped_at_the_first_frame_of_the_next_pass() {
-        let takes = Takes { on: AtomicBool::new(true), looping: true, punches: PunchRanges::default(), tracks: vec![TrackRing::new(1, 32)] };
+        let takes = Takes { on: AtomicBool::new(true), rate: AtomicU32::new(0), next_rate: AtomicU32::new(0), looping: true, punches: PunchRanges::default(), tracks: vec![TrackRing::new(1, 32)] };
         takes.push(1, 64, &[0.1; 4]);
         takes.push(1, 65, &[0.2; 6]);
         takes.push(1, 64, &[0.3; 8]);

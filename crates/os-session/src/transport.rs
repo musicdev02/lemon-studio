@@ -191,7 +191,7 @@ pub struct Shared {
     /// counter). Spec: audio/voices.md §5.
     engine_voices: Mutex<Vec<Weak<AtomicU32>>>,
     /// Disk recording into mixer tracks: where the playback's armed tracks hand their takes (`Transport::record_tracks`).
-    record: Mutex<Option<Arc<dyn os_engine::RecordTap>>>,
+    record: Mutex<Option<Arc<crate::track_rec::Takes>>>,
     /// The positions of audio passes as they reach the output device during one-click recording.
     input_recording: Mutex<Option<InputRecordingClock>>,
     /// Tests: how many times this transport's device opened (`Transport::device_opens`).
@@ -565,6 +565,12 @@ pub(crate) struct AudibleJump {
 }
 
 impl Shared {
+    fn track_tap(&self, rate: u32) -> Option<Arc<dyn os_engine::RecordTap>> {
+        let tap = self.record.lock().ok()?.clone()?;
+        tap.attach_at(rate).then_some(tap as Arc<dyn os_engine::RecordTap>)
+    }
+
+
     fn add_loop_wraps(&self, published: u64, wraps: u32) {
         let revision = published >> 32;
         let mut current = published;
@@ -1059,7 +1065,7 @@ impl Transport {
     /// `tap` from now on (and any playback started later), or no longer (`None`).
     pub(crate) fn record_tracks(&self, tap: Option<Arc<crate::track_rec::Takes>>) {
         if let Ok(mut slot) = self.shared.record.lock() {
-            *slot = tap.map(|tap| tap as Arc<dyn os_engine::RecordTap>);
+            *slot = tap;
         }
         let _ = self.tx.send(Cmd::Record);
     }
@@ -2261,7 +2267,7 @@ impl Audio {
             e.set_run_on(run_on_flag());
             e.set_nudge(nudge_flag());
             e.set_half_speed(half_flag());
-            e.set_record_tap(self.shared.record.lock().ok().and_then(|t| t.clone()));
+            e.set_record_tap(self.shared.track_tap(rate));
             if let Some(gate) = self.shared.gate.lock().ok().and_then(|g| *g) {
                 e.set_load_gate(gate);
             }
@@ -2507,7 +2513,7 @@ impl Audio {
             }
             Cmd::Pattern(n) => self.switch_pattern(n),
             Cmd::Record => {
-                let tap = self.shared.record.lock().ok().and_then(|t| t.clone());
+                let tap = self.main.as_ref().and_then(|s| self.shared.track_tap(s.rate));
                 if let (Role::Song(_), Some(s)) = (&self.role, &self.main) {
                     s.with(|e| e.set_record_tap(tap.clone()));
                 }
@@ -5093,6 +5099,80 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         assert!(t.tick() > held, "resumed");
         t.stop();
+    }
+
+    #[test]
+    fn changing_the_negotiated_rate_splits_an_armed_mixer_recording() {
+        use crate::session::Session;
+        use os_model::{Arrangement, ChannelKind, Clip, ClipSource, DataFolder};
+
+        let _sim = Sim::new();
+        let dir = tempfile::tempdir().unwrap();
+        let audio = dir.path().join("Stereo source.wav");
+        let mut file = std::fs::File::create(&audio).unwrap();
+        os_engine::wav::write_f32_stereo(&mut file, 48_000, &[0.125, -0.25].repeat(96_000)).unwrap();
+        drop(file);
+
+        let settings = crate::settings_file::SettingsStore::memory();
+        settings.set_check(&crate::prefs::REC_AUDIO, true);
+        settings.set_check(&crate::prefs::AUTO_AUDIO_CLIPS, true);
+        let mut project = crate::projects::test_project();
+        project.tempo = Some(120.0);
+        project.data_folder = Some(DataFolder { choice: DataFolder::RELATIVE, folder: String::new() });
+        let channel = &mut project.channels[0];
+        channel.kind = ChannelKind::AudioClip;
+        channel.sample_path = Some(audio.to_string_lossy().into_owned());
+        project.arrangements = vec![Arrangement {
+            clips: vec![Clip::new(0, u32::from(project.ppq) * 4, 0, ClipSource::Channel(channel.index))],
+            ..Default::default()
+        }];
+        project.mixer[1].armed = true;
+        project.mixer[1].rec_source = 5;
+        let mut session = Session::new(project, Transport::new(None), settings);
+        session.path = Some(dir.path().join("Changing rate.lemon"));
+        session.set_song_mode(true);
+        session.rec.armed = true;
+        crate::track_rec::prepare(&mut session, 0);
+        let first = session.track_rec.as_ref().unwrap().takes.clone();
+        session.transport.play(&session.project, PlayMode::Song, 0.0);
+        wait_for(|| session.transport.tick() > 28.0);
+        let switched_at = session.transport.tick();
+        assert!(switched_at > 28.0);
+
+        // The hardware negotiates a different rate on reopening. The project and Record remain active.
+        crate::device::sim::set(Some(crate::device::sim::Config { block: 256, rate: 44_100 }));
+        session.transport.reopen();
+        wait_for(|| {
+            let at = session.transport.tick() as u32;
+            crate::track_rec::tick_in(&mut session, at, None);
+            session.transport.sample_rate() == 44_100
+                && session.track_rec.as_ref().is_some_and(|take| !Arc::ptr_eq(&take.takes, &first))
+        });
+        assert_eq!(session.transport.sample_rate(), 44_100);
+        assert!(session.rec.armed && session.transport.playing());
+        assert!(!Arc::ptr_eq(&session.track_rec.as_ref().unwrap().takes, &first));
+
+        wait_for(|| session.transport.tick() > switched_at + 28.0);
+        assert!(session.transport.tick() > switched_at + 28.0);
+        session.transport.stop();
+        crate::track_rec::finish_in(&mut session);
+        wait_for(|| {
+            crate::track_rec::tick_in(&mut session, 0, None);
+            !crate::track_rec::busy(&session)
+        });
+        let mut clips: Vec<_> = session.project.arrangement().unwrap().clips.iter().filter(|clip| clip.timeline_length.is_some()).collect();
+        clips.sort_by_key(|clip| clip.position);
+        assert_eq!(clips.len(), 2);
+        assert_eq!(clips[0].position, 0);
+        assert!(clips[1].position >= switched_at.floor() as u32);
+        for (clip, rate) in clips.into_iter().zip([48_000, 44_100]) {
+            let ClipSource::Channel(ch) = clip.source else { panic!("mixer take audio clip") };
+            let source = session.project.channel(ch).unwrap().sample_path.as_deref().unwrap();
+            let pcm = os_engine::sample::load(std::path::Path::new(source)).unwrap();
+            assert_eq!(pcm.rate, rate);
+            assert!(pcm.left.len() > 2_000 && pcm.left.last().unwrap() > &0.02);
+            assert!(pcm.right.last().unwrap() < &-0.04);
+        }
     }
 
     /// A repeatable larger song on Linux's actual audio backend. Run with a disposable PulseAudio server and sink.
