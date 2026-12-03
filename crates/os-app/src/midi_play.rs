@@ -33,6 +33,7 @@ pub struct Page {
     /// The mapping curve window, while open.
     pub curve: Option<crate::views::midi_page::CurveEdit>,
     pub script_label: Option<String>,
+    pub script_consume_cc: bool,
 }
 
 impl Page {
@@ -110,7 +111,15 @@ impl App {
         if evs.is_empty() || !Switch::Remote.on(&self.state.session.settings) {
             return;
         }
-        crate::midi_script::observe(self, &evs);
+        let ordinary = crate::midi_script::observe(self, evs);
+        self.midi_ordinary(ordinary);
+    }
+
+    /// Device messages already observed by controller scripting, including released deferred input.
+    pub(crate) fn midi_ordinary(&mut self, evs: Vec<Ev>) {
+        if evs.is_empty() || !Switch::Remote.on(&self.state.session.settings) {
+            return;
+        }
         let pedal = prefs::check(&prefs::FOOT_PEDAL);
         let notes = evs.iter().any(|e| matches!(e.msg, Msg::On { .. } | Msg::Off { .. }) || pedal && matches!(e.msg, Msg::Cc { n: 64, .. }));
         if evs.iter().any(|e| matches!(e.msg, Msg::On { .. })) {
@@ -308,6 +317,7 @@ impl App {
         let inp = p.selected_input().map(|i| i.name.clone());
         match m {
             MAct::Script => return crate::midi_script::choose_or_disable(self),
+            MAct::ConsumeScriptCc => return crate::midi_script::toggle_consume_cc(self),
             MAct::Output(i) => self.state.midi.output = i,
             MAct::Input(i) => self.state.midi.input = i,
             MAct::Power(i) => {

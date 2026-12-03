@@ -11,7 +11,7 @@ use std::{
         Arc, atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, TryRecvError},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
@@ -41,9 +41,22 @@ pub(crate) struct Controller {
     source: Option<Arc<str>>,
     ports: Ports,
     ready: bool,
-    pending: Option<Receiver<Result<(Report, Arc<str>), String>>>,
-    waiting: VecDeque<Event>,
+    pending: Option<Batch>,
+    waiting: VecDeque<Callback>,
+    consume_cc: bool,
+    port: i16,
+    opened: Instant,
     cancelled: Arc<AtomicBool>,
+}
+
+struct Batch {
+    result: Receiver<Result<(Report, Arc<str>), String>>,
+    deferred: Vec<Option<Ev>>,
+}
+
+struct Callback {
+    event: Event,
+    defer: Option<Ev>,
 }
 
 impl Drop for Controller {
@@ -58,23 +71,26 @@ struct Event {
     channel: u8,
     number: u8,
     value: u8,
+    port: i16,
+    timestamp: u128,
 }
 
 impl Event {
-    fn from_msg(msg: Msg) -> Option<Self> {
+    fn from_msg(msg: Msg, port: i16, timestamp: u128) -> Option<Self> {
         let (kind, channel, number, value) = match msg {
             Msg::On { ch, key, vel } => ("note_on", ch, key, vel),
             Msg::Off { ch, key, vel } => ("note_off", ch, key, vel),
             Msg::Cc { ch, n, v } => ("cc", ch, n, v),
             _ => return None,
         };
-        Some(Self { kind, channel: channel + 1, number, value })
+        Some(Self { kind, channel: channel + 1, number, value, port, timestamp })
     }
 }
 
 #[derive(Deserialize)]
 struct Report {
     commands: Option<Vec<Command>>,
+    handled: Option<Vec<bool>>,
     output: String,
     error: Option<String>,
 }
@@ -116,7 +132,9 @@ impl Command {
 
 pub(crate) fn choose_or_disable(app: &mut App) {
     if app.midi_script.is_some() {
+        let deferred = take_deferred(app);
         disable(app);
+        app.midi_ordinary(deferred);
         app.say("MIDI controller script disabled".into());
         return;
     }
@@ -142,11 +160,13 @@ pub(crate) fn start(app: &mut App, ports: Ports, path: PathBuf) {
         app.say("The selected MIDI devices changed".into());
         return;
     }
+    let port = crate::midi_cfg::input(&app.state.session.settings, &ports.input).port.map_or(-1, i16::from);
     let mut controller = Controller {
         path, source: None, ports, ready: false,
         pending: None, waiting: VecDeque::new(), cancelled: Arc::default(),
+        consume_cc: false, port, opened: Instant::now(),
     };
-    controller.launch(Vec::new(), output_enabled(app));
+    controller.launch(Vec::new(), output_enabled(app), playing(app));
     app.state.midi.script_label = Some("Checking script…".into());
     app.midi_script = Some(controller);
     app.invalidate();
@@ -155,11 +175,32 @@ pub(crate) fn start(app: &mut App, ports: Ports, path: PathBuf) {
 pub(crate) fn disable(app: &mut App) {
     app.midi_script = None;
     app.state.midi.script_label = None;
+    app.state.midi.script_consume_cc = false;
     app.invalidate();
 }
 
+pub(crate) fn toggle_consume_cc(app: &mut App) {
+    let Some(controller) = &mut app.midi_script else { return };
+    controller.consume_cc = !controller.consume_cc;
+    app.state.midi.script_consume_cc = controller.consume_cc;
+    if !controller.consume_cc {
+        let deferred = take_deferred(app);
+        app.midi_ordinary(deferred);
+    }
+    app.invalidate();
+}
+
+fn take_deferred(app: &mut App) -> Vec<Ev> {
+    let Some(controller) = &mut app.midi_script else { return Vec::new() };
+    controller.pending.iter_mut().flat_map(|batch| batch.deferred.iter_mut().filter_map(Option::take))
+        .chain(controller.waiting.iter_mut().filter_map(|call| call.defer.take()))
+        .collect()
+}
+
 fn fail(app: &mut App, error: String, output: &str) {
+    let deferred = take_deferred(app);
     disable(app);
+    app.midi_ordinary(deferred);
     let content = if output.trim().is_empty() { error } else { format!("{error}\n{output}") };
     app.append_script_output(LOG, &content);
     app.say("MIDI controller script disabled. See View > Script output".into());
@@ -175,25 +216,45 @@ pub(crate) fn output(app: &App) -> Option<String> {
     app.state.midi.outputs.contains(port).then(|| port.clone())
 }
 
-pub(crate) fn observe(app: &mut App, evs: &[Ev]) {
-    let Some(controller) = app.midi_script.as_mut().filter(|c| c.ready) else { return };
-    let mut added = false;
+fn playing(app: &App) -> bool {
+    app.state.session.transport.state() == crate::transport::State::Playing
+}
+
+/// An opted-in script can defer selected CCs while retaining original driver timestamps. Playback, device switching,
+/// hold pedals and channel-mode messages never wait for Python.
+pub(crate) fn observe(app: &mut App, evs: Vec<Ev>) -> Vec<Ev> {
+    let Some(controller) = app.midi_script.as_mut().filter(|c| c.ready) else { return evs };
+    let mut ordinary = Vec::with_capacity(evs.len());
     let mut overflow = false;
-    for ev in evs.iter().filter(|ev| ev.dev.as_ref() == controller.ports.input) {
-        let Some(event) = Event::from_msg(ev.msg) else { continue };
-        if controller.waiting.len() < MAX_WAITING {
-            controller.waiting.push_back(event);
-            added = true;
-        } else {
-            overflow = true;
+    let mut events = evs.into_iter();
+    while let Some(ev) = events.next() {
+        if ev.dev.as_ref() == controller.ports.input {
+            let timestamp = ev.at.saturating_duration_since(controller.opened).as_millis();
+            if let Some(event) = Event::from_msg(ev.msg, controller.port, timestamp) {
+                if controller.waiting.len() == MAX_WAITING {
+                    if controller.consume_cc {
+                        // Return all remaining input to ordinary handling in order, including the older deferred CCs.
+                        let deferred = take_deferred(app);
+                        fail(app, "MIDI controller script queue is full".into(), "");
+                        return deferred.into_iter().chain(ordinary).chain([ev]).chain(events).collect();
+                    }
+                    overflow = true;
+                } else {
+                    let defer = controller.consume_cc && matches!(ev.msg, Msg::Cc { n: 0..=63 | 65 | 67..=68 | 70..=119, .. });
+                    if defer {
+                        controller.waiting.push_back(Callback { event, defer: Some(ev) });
+                        continue;
+                    }
+                    controller.waiting.push_back(Callback { event, defer: None });
+                }
+            }
         }
+        ordinary.push(ev);
     }
     if overflow {
         app.say("MIDI controller script queue is full. Extra messages were skipped".into());
-    } else if added {
-        // Drivers wake the app on input, but the next visual update must also receive the worker's response.
-        app.invalidate();
     }
+    ordinary
 }
 
 pub(crate) fn tick(app: &mut App) {
@@ -206,9 +267,10 @@ pub(crate) fn tick(app: &mut App) {
     }
     if app.loading() || app.modal_open() || app.drag.is_some() { return; }
     let has_output = output(app).is_some();
+    let playing = playing(app);
     let controller = app.midi_script.as_mut().expect("checked");
-    if let Some(reply) = &controller.pending {
-        let (report, source) = match reply.try_recv() {
+    if let Some(batch) = &controller.pending {
+        let (report, source) = match batch.result.try_recv() {
             Ok(Ok(result)) => result,
             Ok(Err(error)) => return fail(app, error, ""),
             Err(TryRecvError::Empty) => return,
@@ -220,11 +282,14 @@ pub(crate) fn tick(app: &mut App) {
         let Some(commands) = report.commands.filter(|commands| commands.len() <= MAX_COMMANDS) else {
             return fail(app, "Invalid MIDI controller commands".into(), &report.output);
         };
+        let Some(handled) = report.handled.filter(|handled| handled.len() == batch.deferred.len()) else {
+            return fail(app, "Invalid MIDI controller event decisions".into(), &report.output);
+        };
         let effects = match commands.into_iter().map(Command::validate).collect::<Result<Vec<_>, _>>() {
             Ok(effects) => effects,
             Err(error) => return fail(app, error, &report.output),
         };
-        controller.pending = None;
+        let batch = controller.pending.take().expect("checked");
         if !controller.ready {
             controller.source = Some(source);
             controller.ready = true;
@@ -236,9 +301,11 @@ pub(crate) fn tick(app: &mut App) {
             );
             app.state.midi.script_label = Some(route);
             app.say("MIDI controller script enabled".into());
-        } else {
-            apply(app, effects);
         }
+        let ordinary = batch.deferred.into_iter().zip(handled)
+            .filter_map(|(event, handled)| if handled { None } else { event }).collect();
+        app.midi_ordinary(ordinary);
+        apply(app, effects);
         if !report.output.trim().is_empty() {
             app.append_script_output(LOG, &report.output);
         }
@@ -246,7 +313,7 @@ pub(crate) fn tick(app: &mut App) {
     let Some(controller) = &mut app.midi_script else { return };
     if controller.pending.is_none() && !controller.waiting.is_empty() {
         let events = controller.waiting.drain(..).collect();
-        controller.launch(events, has_output);
+        controller.launch(events, has_output, playing);
     }
 }
 
@@ -272,13 +339,16 @@ fn apply(app: &mut App, effects: Vec<Effect>) {
 }
 
 impl Controller {
-    fn launch(&mut self, events: Vec<Event>, has_output: bool) {
+    fn launch(&mut self, callbacks: Vec<Callback>, has_output: bool, playing: bool) {
         let (tx, rx) = mpsc::channel();
         let path = self.path.clone();
         let source = self.source.clone();
         let cancelled = Arc::clone(&self.cancelled);
         let has_output = has_output && self.ports.output.is_some();
-        self.pending = Some(rx);
+        let name = self.ports.input.clone();
+        let (events, deferred): (Vec<_>, Vec<_>) = callbacks.into_iter().map(|call| (call.event, call.defer)).unzip();
+        let initial = self.source.is_none();
+        self.pending = Some(Batch { result: rx, deferred });
         let _ = std::thread::spawn(move || {
             let reply = (|| {
                 let source = source.map_or_else(|| script_python::load(&path), Ok)?;
@@ -286,6 +356,9 @@ impl Controller {
                     "source": source.as_ref(),
                     "filename": path.to_string_lossy(),
                     "has_output": has_output,
+                    "playing": playing,
+                    "input_name": name,
+                    "initial": initial,
                     "events": events,
                 });
                 let report = script_python::run(include_str!("midi_script.py"), &input, 64 * 1024, RUN_LIMIT, &cancelled, LOG)?;
@@ -300,7 +373,6 @@ impl Controller {
 mod tests {
     use super::*;
     use crate::{dialog, midi_in::InPort, views::{midi_page::MAct, settings::{MIDI, SAct}}};
-    use std::time::Instant;
 
     const RIG: &str = r#"
 def on_midi(event, daw):
@@ -321,29 +393,68 @@ def on_midi(event, daw):
             raise ValueError("controller boom")
 "#;
 
+    const PUBLIC_RIG: &str = r#"
+import device
+import midi
+import transport
+
+def OnInit():
+    assert device.isAssigned()
+    print("Controller initialized")
+
+def OnMidiMsg(event):
+    if event.midiId != midi.MIDI_CONTROLCHANGE or event.midiChan != 1:
+        event.handled = True
+        return
+    assert event.status == 0xB1 and event.controlNum == event.data1
+    assert event.controlVal == event.data2 and event.timestamp >= 0
+    if device.getName() == "Controls":
+        assert event.port == 7
+    if event.data1 == 20:
+        event.handled = True
+        transport.start()
+        assert transport.isPlaying()
+        if device.isAssigned():
+            device.midiOutMsg(midi.MIDI_NOTEON, 3, 25, event.data2)
+    elif event.data1 == 21:
+        transport.stop()
+        assert not transport.isPlaying()
+        if device.isAssigned():
+            device.midiOutMsg(0xBF | (24 << 8))
+    elif event.data1 == 23:
+        event.handled = True
+        raise RuntimeError("public controller exception")
+    elif event.data1 == 64:
+        event.handled = True
+"#;
+
     struct Fixture(PathBuf);
 
     impl Fixture {
-        fn new() -> Self {
+        fn new(source: &str) -> Self {
             let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
             let path = std::env::temp_dir().join(format!("lemon-controller-{}-{nonce}.py", std::process::id()));
-            std::fs::write(&path, RIG).unwrap();
+            std::fs::write(&path, source).unwrap();
             Self(path)
         }
 
         fn choose(&self, app: &mut App) {
             dialog::fake::answer(Some(self.0.clone()));
+            Self::press(app, MAct::Script);
+            assert!(app.midi_script.is_some(), "{:?}", app.state.message);
+        }
+
+        fn press(app: &mut App, action: MAct) {
             app.state.settings.open = true;
             app.state.settings.tab = MIDI;
             app.state.settings.scroll = 4000.0;
             let mut canvas = os_ui::Canvas::new(1280, 880, 1.0).unwrap();
             app.paint(&mut canvas, None);
-            let action = Action::Settings(SAct::Midi(MAct::Script));
-            let hit = app.hits.iter().rev().find(|h| h.action == action).expect("MIDI settings script button").rect;
+            let action = Action::Settings(SAct::Midi(action));
+            let hit = app.hits.iter().rev().find(|h| h.action == action).expect("MIDI settings script control").rect;
             app.mouse_move(hit.cx(), hit.cy());
             app.mouse_down();
             app.mouse_up();
-            assert!(app.midi_script.is_some(), "{:?}", app.state.message);
             app.state.settings.open = false;
         }
     }
@@ -397,7 +508,7 @@ def on_midi(event, daw):
     #[test]
     fn settings_controller_routes_transport_and_rejects_invalid_batches() {
         if !have_python() { return; }
-        let fixture = Fixture::new();
+        let fixture = Fixture::new(RIG);
         let mut app = simulated_app();
         selected_fixture(&mut app, &fixture);
         let initial = generation(&app);
@@ -427,7 +538,7 @@ def on_midi(event, daw):
     #[test]
     fn disabled_controller_discards_pending_commands_and_midi_output_respects_switch() {
         if !have_python() { return; }
-        let fixture = Fixture::new();
+        let fixture = Fixture::new(RIG);
         let mut app = simulated_app();
         selected_fixture(&mut app, &fixture);
         assert_eq!(output(&app).as_deref(), Some("Lights"));
@@ -447,6 +558,81 @@ def on_midi(event, daw):
         app.forget_project_ui();
         assert!(app.midi_script.is_none());
         assert_eq!(app.state.session.transport.state(), crate::transport::State::Stopped);
+    }
+
+    #[test]
+    fn public_callback_filters_only_opted_in_ccs_and_fails_open() {
+        use crate::{knobs::KnobId, remote::Link, typein::Target};
+        if !have_python() { return; }
+        let fixture = Fixture::new(PUBLIC_RIG);
+        let mut app = simulated_app();
+        let st = &app.state.session.settings;
+        crate::midi_cfg::set_input(st, "Controls", crate::midi_cfg::InCfg { enabled: true, port: Some(7) });
+        let volume = KnobId::ChanVol(0);
+        let pan = KnobId::ChanPan(1);
+        let after_error = KnobId::ChanVol(2);
+        crate::remote::set_links(st, &[(20, volume), (21, pan), (23, after_error)].map(|(cc, knob)| {
+            Link::new(1, cc, Target::Knob(knob))
+        }));
+
+        selected_fixture(&mut app, &fixture);
+        assert!(app.state.script_output.page(10).any(|line| line.contains("Controller initialized")));
+        let idle = |app: &App| app.midi_script.as_ref().is_some_and(|c| c.pending.is_none() && c.waiting.is_empty());
+        message(&mut app, "Controls", [0xb1, 20, 0]);
+        assert_eq!(app.state.knob(volume), 0.0, "handled is opt-in");
+        let before = generation(&app);
+        wait(&mut app, tick, idle);
+        assert_eq!(generation(&app), before + 1);
+
+        Fixture::press(&mut app, MAct::ConsumeScriptCc);
+        assert!(app.state.midi.script_consume_cc);
+        message(&mut app, "Controls", [0xb1, 20, 127]);
+        wait(&mut app, tick, idle);
+        assert_eq!(app.state.knob(volume), 0.0, "handled CC from the selected input is consumed");
+        message(&mut app, "Keyboard", [0xb1, 20, 127]);
+        assert!(app.state.knob(volume) > 0.99, "another input remains live");
+        message(&mut app, "Controls", [0xb1, 21, 0]);
+        wait(&mut app, tick, idle);
+        assert_eq!(app.state.knob(pan), 0.0, "an unhandled CC reaches the existing link");
+
+        message(&mut app, "Controls", [0x91, 57, 91]);
+        assert_eq!(app.state.session.midi_play.held.len(), 1, "notes stay immediate");
+        message(&mut app, "Controls", [0x81, 57, 63]);
+        assert!(app.state.session.midi_play.held.is_empty(), "held-note release remains immediate");
+        message(&mut app, "Controls", [0xb1, 23, 0]);
+        wait(&mut app, tick, |app| app.midi_script.is_none());
+        assert_eq!(app.state.knob(after_error), 0.0, "the failed callback restores ordinary input");
+        assert!(app.state.script_output.page(25).any(|line| line.contains("public controller exception")));
+
+        selected_fixture(&mut app, &fixture);
+        assert!(!app.state.midi.script_consume_cc);
+        Fixture::press(&mut app, MAct::ConsumeScriptCc);
+        message(&mut app, "Controls", [0xb1, 20, 0]);
+        tick(&mut app);
+        Fixture::press(&mut app, MAct::Script);
+        assert_eq!(app.state.knob(volume), 0.0, "disabling releases queued input without running the script");
+        assert!(app.midi_script.is_none());
+
+        selected_fixture(&mut app, &fixture);
+        let path = fixture.0.with_extension("lemon");
+        assert!(app.save_to_result(path.clone()));
+        app.open(path.clone());
+        assert!(app.midi_script.is_none(), "opening a saved project does not reactivate a script");
+        assert!(!app.state.midi.script_consume_cc);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn public_callback_reports_unsupported_module_methods_without_partial_transport() {
+        if !have_python() { return; }
+        let fixture = Fixture::new("import transport\nimport device\ndef OnMidiMsg(event):\n    transport.start()\n    device.midiOutSysex(b'')\n");
+        let mut app = simulated_app();
+        selected_fixture(&mut app, &fixture);
+        let before = generation(&app);
+        message(&mut app, "Controls", [0xb1, 20, 127]);
+        wait(&mut app, tick, |app| app.midi_script.is_none());
+        assert_eq!(generation(&app), before);
+        assert!(app.state.script_output.page(25).any(|line| line.contains("midiOutSysex")));
     }
 
     #[cfg(all(feature = "midi-io", unix))]
@@ -472,7 +658,7 @@ def on_midi(event, daw):
         app.midi_refresh(false);
         app.state.midi.input = app.state.midi.inputs.iter().position(|p| p.name.contains("Lemon script controls")).unwrap();
         app.state.midi.output = app.state.midi.outputs.iter().position(|p| p.contains("Lemon script feedback")).unwrap();
-        let fixture = Fixture::new();
+        let fixture = Fixture::new(PUBLIC_RIG);
         fixture.choose(&mut app);
         wait(&mut app, App::midi_tick, |app| app.midi_script.as_ref().is_some_and(|script| script.ready));
 

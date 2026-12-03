@@ -60,6 +60,7 @@ impl MRow {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MAct {
     Script,
+    ConsumeScriptCc,
     /// Selects list row i.
     Output(usize),
     Input(usize),
@@ -218,6 +219,8 @@ pub fn paint_row(ui: &mut Ui, s: &State, m: MRow, g: Rect, x0: f32, y: f32, h: f
             let hov = ui.hit(b, act(MAct::Script), hint);
             button_face(ui, b, hov);
             ui.c.text_center(f, b, if hov { t.glyph } else { t.text }, name);
+            check(ui, b.right() + 12.0, cy - 11.0, p.script_consume_cc, MAct::ConsumeScriptCc,
+                "Consume handled CCs", "Suppress selected control changes when the script marks them handled", p.script_label.is_some());
             if let Some(label) = &p.script_label {
                 ui.c.push_clip(Rect::new(x0, b.bottom(), g.right() - x0 - 6.0, 24.0));
                 ui.c.text(f, x0, b.bottom() + 4.0, t.text_dim, label);
