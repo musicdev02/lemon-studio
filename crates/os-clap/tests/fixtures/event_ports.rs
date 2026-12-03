@@ -4,6 +4,8 @@
 
 //! Independent CLAP fixture for the App Container route test. Build this file as an edition 2024 cdylib with
 //! `rustc --extern clap_sys=/path/to/libclap_sys.rlib` and set `OS_CLAP_EVENT_PORT_FIXTURE` to the resulting .clap.
+//! Also build with `--cfg event_port_reordered` and `--cfg event_port_replaced` and point
+//! `OS_CLAP_EVENT_PORT_REORDERED` and `OS_CLAP_EVENT_PORT_REPLACED` at those revisions to test saved bindings.
 
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
@@ -60,11 +62,14 @@ fn name(dest: &mut [c_char], value: &CStr) {
 unsafe extern "C" fn note_count(_: *const clap_plugin, input: bool) -> u32 {
     if input { 1 } else { 2 }
 }
+const REORDERED: bool = cfg!(event_port_reordered);
+const ODD_ID: u32 = if cfg!(event_port_replaced) { 97 } else { 41 };
+
 unsafe extern "C" fn note_get(_: *const clap_plugin, index: u32, input: bool, info: *mut clap_note_port_info) -> bool {
     let (id, label) = match (input, index) {
         (true, 0) => (4, c"Input"),
-        (false, 0) => (83, c"Even channels"),
-        (false, 1) => (41, c"Odd channels"),
+        (false, 0 | 1) if (index == 0) == REORDERED => (ODD_ID, c"Odd channels"),
+        (false, 0 | 1) => (83, c"Even channels"),
         _ => return false,
     };
     unsafe {
@@ -137,7 +142,7 @@ unsafe extern "C" fn process(plugin: *const clap_plugin, process: *const clap_pr
                     CLAP_EVENT_MIDI => {
                         let mut midi = *(header as *const clap_event_header).cast::<clap_event_midi>();
                         let channel = midi.data[0] & 15;
-                        midi.port_index = u16::from(channel & 1);
+                        midi.port_index = u16::from(channel & 1) ^ u16::from(REORDERED);
                         if midi.data[0] & 0xf0 == 0xb0 && midi.data[1] == 17 {
                             let note = clap_event_note {
                                 header: clap_event_header {

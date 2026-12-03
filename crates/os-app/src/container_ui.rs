@@ -2644,25 +2644,28 @@ mod tests {
     #[ignore = "requires the compiled OS_CLAP_EVENT_PORT_FIXTURE from os-clap/tests/fixtures/event_ports.rs"]
     fn named_event_outputs_route_only_their_midi_and_held_notes_with_undo_and_reopen() {
         use crate::control::command::Command;
+        use crate::playlist::Mark;
         use os_engine::{Instrument, MidiOutput};
         use os_host::Format;
         use os_model::ChannelKind;
         use os_session::plugin_db::{Cache, FileScan, Status};
 
-        let path = std::path::PathBuf::from(std::env::var_os("OS_CLAP_EVENT_PORT_FIXTURE").unwrap());
-        let scan = os_session::plugin_scan::scan_here(&path, Format::Clap);
-        assert_eq!(scan.status, Status::Ok, "{}", scan.error);
-        let uid = format!("clap:{}", scan.plugins[0].id);
-        let cache = Cache { version: 1, files: vec![FileScan {
-            path: path.to_string_lossy().into_owned(), format: "clap".into(), size: 0, modified: 0,
-            status: scan.status, error: scan.error, plugins: scan.plugins,
-        }] };
-        let setup = |app: &mut App| {
+        let setup = |app: &mut App, path: std::ffi::OsString| {
+            let path = std::path::PathBuf::from(path);
+            let scan = os_session::plugin_scan::scan_here(&path, Format::Clap);
+            assert_eq!(scan.status, Status::Ok, "{}", scan.error);
+            let uid = format!("clap:{}", scan.plugins[0].id);
+            let cache = Cache { version: 1, files: vec![FileScan {
+                path: path.to_string_lossy().into_owned(), format: "clap".into(), size: 0, modified: 0,
+                status: scan.status, error: scan.error, plugins: scan.plugins,
+            }] };
             app.state.session.plugins.merge(&cache);
             app.state.session.plugins.set_rate(48_000);
+            uid
         };
+        let fixture = std::env::var_os("OS_CLAP_EVENT_PORT_FIXTURE").unwrap();
         let (mut app, mut project) = (App::new(None), crate::projects::test_project());
-        setup(&mut app);
+        let uid = setup(&mut app, fixture.clone());
         let members = [(1, "Router"), (2, "Speaker")].map(|(id, label)| Member {
             id, uid: uid.clone(), name: "Event Output Fixture".into(), label: Some(label.into()),
             instrument: true, wet: 1.0, dry: 0.0, ..Member::default()
@@ -2736,11 +2739,49 @@ mod tests {
         let file = std::env::temp_dir().join(format!("lemon-named-event-output-{}.lemon", std::process::id()));
         assert!(app.save_to_result(file.clone()));
         let mut reopened = App::new(None);
-        setup(&mut reopened);
+        assert_eq!(setup(&mut reopened, fixture), uid);
         reopened.open(file.clone());
         ticks(&mut reopened);
         assert_eq!(note_routes(&reopened.state.session, 0), [NoteRoute { from: 1, to: 2, source_port: Some(41) }]);
         assert_eq!(heard(&reopened, true), (expected(0., 0.5), vec![odd]));
+        if let (Some(reordered), Some(replaced)) = (std::env::var_os("OS_CLAP_EVENT_PORT_REORDERED"),
+            std::env::var_os("OS_CLAP_EVENT_PORT_REPLACED"))
+        {
+            let reopen = |plugin_path| {
+                let mut app = App::new(None);
+                assert_eq!(setup(&mut app, plugin_path), uid);
+                app.open(file.clone());
+                ticks(&mut app);
+                app
+            };
+            let mut moved = reopen(reordered);
+            assert_eq!(note_output_ports(&moved.state.session, 0, 1)[0].id, 41);
+            assert_eq!(note_routes(&moved.state.session, 0), [NoteRoute { from: 1, to: 2, source_port: Some(41) }]);
+            assert_eq!(heard(&moved, true), (expected(0., 0.5), vec![MidiOutput { port: 0, ..odd }]));
+            show(&mut moved.state, 0, CHANNEL);
+            moved.container_act(CAct::NoteRouteMenu(1));
+            let items = &moved.state.playlist.popup.as_ref().unwrap().items;
+            let choices = &items.iter().find(|item| item.label == "Speaker").unwrap().children;
+            assert_eq!(choices.iter().find(|item| item.label == "Odd channels").unwrap().mark, Mark::Check(true));
+
+            let mut missing = reopen(replaced);
+            assert_eq!(note_routes(&missing.state.session, 0), [NoteRoute { from: 1, to: 2, source_port: Some(41) }]);
+            assert_eq!(heard(&missing, true), ([0.; 32], vec![]), "a recycled port name does not rebind the stored ID");
+            show(&mut missing.state, 0, CHANNEL);
+            missing.container_act(CAct::NoteRouteMenu(1));
+            let items = &missing.state.playlist.popup.as_ref().unwrap().items;
+            let choices = &items.iter().find(|item| item.label == "Speaker").unwrap().children;
+            assert!(choices.iter().any(|item| item.label == "Saved output unavailable"));
+            assert_eq!(choices.iter().find(|item| item.label == "Odd channels").unwrap().mark, Mark::Check(false));
+
+            select(&mut missing, "Odd channels");
+            assert_eq!(note_routes(&missing.state.session, 0), [NoteRoute { from: 1, to: 2, source_port: Some(97) }]);
+            assert_eq!(heard(&missing, true), (expected(0., 0.5), vec![odd]));
+            assert_eq!(crate::history_ui::undo(&mut missing.state).as_deref(), Some("Container note routing"));
+            ticks(&mut missing);
+            assert_eq!(heard(&missing, true), ([0.; 32], vec![]));
+            assert_eq!(note_routes(&missing.state.session, 0), [NoteRoute { from: 1, to: 2, source_port: Some(41) }]);
+        }
         std::fs::remove_file(file).unwrap();
     }
 
