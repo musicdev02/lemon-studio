@@ -1582,8 +1582,8 @@ pub struct App {
     pub want_minimize: bool,
     pub want_maximize: bool,
     pub want_close: bool,
-    /// Closing waits for active recordings to be placed before asking about unsaved changes.
-    exit_after_recording: Option<(String, crate::dialog::Next)>,
+    /// Replacing or closing a project waits for recordings to be placed before asking about unsaved changes.
+    next_after_recording: Option<(String, crate::dialog::Next)>,
     /// The window may close now (unsaved changes were answered): the shell ends the program.
     pub want_exit: bool,
     /// macOS: the answer to a Quit, for AppKit (`macos::answer_quit`).
@@ -1859,7 +1859,7 @@ impl App {
             want_minimize: false,
             want_maximize: false,
             want_close: false,
-            exit_after_recording: None,
+            next_after_recording: None,
             want_exit: false,
             quit_answer: None,
             #[cfg(all(plugin_windows, target_os = "linux"))]
@@ -2297,10 +2297,11 @@ impl App {
     pub fn ask_discard(&mut self, doing: &str, next: crate::dialog::Next) {
         use crate::dialog::{spans, Answer, Kind, Msg, Next, Then};
         self.finish_surface_drag();
-        if matches!(next, Next::Close | Next::Quit) && self.recording_unfinished() {
-            // An AppKit Quit needs an answer even if a window close already waited for the same recordings.
-            if self.exit_after_recording.is_none() || next == Next::Quit {
-                self.exit_after_recording = Some((doing.to_owned(), next));
+        if next != Next::CleanUp && self.recording_unfinished() {
+            // A window close takes precedence over project replacement. AppKit Quit always needs an answer.
+            let pending = self.next_after_recording.as_ref().map(|(_, action)| action);
+            if pending.is_none() || next == Next::Quit || next == Next::Close && pending != Some(&Next::Quit) {
+                self.next_after_recording = Some((doing.to_owned(), next));
             }
             self.act(Action::Stop);
             self.state.message = Some("Finishing recording…".into());
@@ -4605,8 +4606,8 @@ impl App {
             self.invalidate();
         }
         self.record_tick();
-        if self.exit_after_recording.is_some() && !self.modal_open() && !self.recording_unfinished()
-            && let Some((doing, next)) = self.exit_after_recording.take()
+        if self.next_after_recording.is_some() && !self.modal_open() && !self.recording_unfinished()
+            && let Some((doing, next)) = self.next_after_recording.take()
         {
             self.ask_discard(&doing, next);
         }
@@ -15836,6 +15837,115 @@ mod tests {
             crate::dialog::Body::Markers(_) => panic!("Marker settings is on top"),
             crate::dialog::Body::Project(_) => panic!("a project form is on top"),
         }
+    }
+
+    #[test]
+    fn opening_another_project_waits_for_stopped_mixer_takes_before_saving() {
+        use crate::dialog::{Body, DHit, fake};
+        use crate::views::menus::FILE_OPEN;
+        use os_engine::{Engine, PlayMode, RecordTap};
+
+        let dir = std::env::temp_dir().join(format!("lemon-open-after-mixer-takes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let backups = dir.join("Backup history");
+        crate::backup::TEST_DIR.with(|value| *value.borrow_mut() = Some(backups.clone()));
+        let original = dir.join("Recording.lemon");
+        let target = dir.join("Next.lemon");
+        let mut other = App::new(None);
+        other.state.set_tempo(156.0);
+        assert!(other.save_to_result(target.clone()));
+        let other_bytes = std::fs::read(&target).unwrap();
+        drop(other);
+
+        let mut app = App::new(None);
+        app.state.set_song_mode(true);
+        app.state.set_tempo(120.0);
+        let session = &mut app.state.session;
+        session.settings.set_check(&crate::prefs::AUTO_AUDIO_CLIPS, true);
+        session.settings.set_check(&crate::prefs::REC_AUDIO, true);
+        session.settings.set_choice(&crate::prefs::BACKUP_LOCATION, 0);
+        let project = session.project.get_mut();
+        project.ppq = 96;
+        project.data_folder = Some(os_model::DataFolder { choice: os_model::DataFolder::RELATIVE, folder: String::new() });
+        project.mixer[1].armed = true;
+        project.mixer[2].armed = true;
+        assert!(app.save_to_result(original.clone()));
+        let original_bytes = std::fs::read(&original).unwrap();
+        let undo_steps = app.state.session.history.done();
+        assert!(!app.unsaved());
+
+        let session = &mut app.state.session;
+        session.rec.armed = true;
+        crate::track_rec::prepare(session, 96);
+        let tap = session.track_rec.as_ref().unwrap().takes.clone();
+        let left: Vec<_> = [0.25, 0.0].repeat(250);
+        let right: Vec<_> = [0.0, -0.125].repeat(250);
+        for tick in 96..112 {
+            tap.push(1, tick, &left);
+            tap.push(2, tick, &right);
+        }
+        app.act(Action::Stop);
+        assert!(crate::track_rec::busy(&app.state.session));
+        assert!(!app.unsaved(), "the writers have not placed their takes yet");
+
+        fake::live(true);
+        app.act(Action::MenuItem(0, FILE_OPEN));
+        let choose_other = |app: &mut App| {
+            let Body::File(picker) = &mut app.state.dialogs.last_mut().unwrap().body else { panic!("open picker") };
+            picker.name.set(target.to_str().unwrap());
+            app.dialog_click(DHit::Accept);
+        };
+        if matches!(app.state.dialogs.last().map(|dialog| &dialog.body), Some(Body::File(_))) {
+            choose_other(&mut app);
+            assert_eq!(app.state.session.path.as_deref(), Some(target.as_path()));
+            let (_, previous, _) = crate::project_io::read(&original).unwrap();
+            panic!("File Open replaced the source session while its recordings were unfinished; {} clips persisted", previous.arrangement().unwrap().clips.len());
+        }
+        assert!(!app.modal_open(), "File Open should wait for the two takes before deciding whether to offer Save");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !app.modal_open() {
+            assert!(std::time::Instant::now() < deadline, "the two WAVs should finish and File Open should offer Save");
+            app.tick();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(app.top_message().unwrap().0, "Confirm");
+        assert!(app.unsaved());
+        assert_eq!(app.state.session.history.done(), undo_steps + 1);
+        assert!(std::fs::read(&original).unwrap() == original_bytes);
+        app.dialog_click(DHit::Button(0));
+        choose_other(&mut app);
+        assert_eq!(app.state.session.path.as_deref(), Some(target.as_path()));
+        assert_eq!(app.state.tempo(), 156.0);
+        assert!(std::fs::read(&target).unwrap() == other_bytes);
+        assert_ne!(std::fs::read(&original).unwrap(), original_bytes);
+
+        let history = crate::backup::project_folder(&backups, &original);
+        let previous = crate::project_files::newest_backup(&[history], "Recording").unwrap();
+        assert!(std::fs::read(previous).unwrap() == original_bytes);
+        let reopened = App::new(Some(original));
+        let project = &reopened.state.session.project;
+        let clips = &project.arrangement().unwrap().clips;
+        assert_eq!(clips.len(), 2);
+        assert!(clips.iter().all(|clip| clip.position == 96 && clip.timeline_length == Some(16)));
+        for clip in clips {
+            let os_model::ClipSource::Channel(index) = clip.source else { panic!("recorded clip") };
+            let channel = project.channel(index).unwrap();
+            let sample = channel.sample_path.as_deref().unwrap();
+            let path = crate::plugins::resolve_sample(&reopened.state.session.settings, sample);
+            let wave = os_engine::sample::load(std::path::Path::new(&path)).unwrap();
+            assert_eq!(wave.frames(), 16 * 250);
+            assert_eq!((wave.left[100], wave.right[100]), if channel.mixer_track == 1 { (0.25, 0.0) } else { (0.0, -0.125) });
+        }
+        let mut library = os_engine::sample::SampleLibrary::default();
+        let mut engine = Engine::new(project, &mut library, 48_000, PlayMode::Song);
+        let rendered = engine.render_all(256);
+        let frame = 100 * 250 * 2;
+        assert!(rendered[frame] > 0.05 && rendered[frame + 1] < -0.025, "the reopened song should play both tracks");
+        fake::live(false);
+        crate::backup::TEST_DIR.with(|value| *value.borrow_mut() = None);
+        os_engine::sample::set_thread_search_folders(Vec::new());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Unsaved changes are asked about in a message box drawn in the window (spec: ui/dialogs.md §1f, §3): Cancel
