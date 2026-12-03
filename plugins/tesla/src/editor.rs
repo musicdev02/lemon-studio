@@ -31,7 +31,7 @@ use crate::sample::{Format, Sample};
 use crate::state;
 use crate::spectral::{self, Blur, Clean, Curve, Equalize, Profile};
 use crate::tools::{self, Amp, DrumStretch, Law, Reverb, Stretch};
-use crate::view::{self, AmpCtl, AmpUi, Bt, Hit, Layout, MenuId, Part, Shown, Target, Tr, TuneCtl, ViewState, WarpCtl};
+use crate::view::{self, AmpCtl, AmpUi, Bt, Hit, Layout, MenuId, Part, Shown, StemCtl, Target, Tr, TuneCtl, ViewState, WarpCtl};
 use crate::wav::{self, Depth};
 use crate::{Cmd as Play, Shared, TeslaParams};
 
@@ -147,6 +147,7 @@ pub enum ToolCmd {
     DrumStretch,
     Warp,
     Tune,
+    Separate,
     Reverb,
     /// The spectral panels, and Acquire noise profile (Clean up's).
     Equalize,
@@ -305,6 +306,8 @@ pub enum Act {
     Open,
     /// The save dialog, then `Logic::save`.
     Save(Depth),
+    /// A destination name and directory for the complete, aligned stem set.
+    ExportStems,
     /// Put WAV bytes on the system clipboard.
     Clipboard(Vec<u8>),
     /// Paste the system clipboard's audio (`Logic::paste`).
@@ -433,6 +436,21 @@ struct EditMark {
     loaded: u64,
 }
 
+struct Separation {
+    version: u64,
+    from: usize,
+    to: usize,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    worker: std::sync::mpsc::Receiver<std::io::Result<crate::separation::Prepared>>,
+    prepared: Option<crate::separation::Prepared>,
+}
+
+impl Drop for Separation {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
 pub struct Logic {
     pub shared: Arc<Shared>,
     pub view: ViewState,
@@ -441,6 +459,7 @@ pub struct Logic {
     /// The host draws the hint (host link).
     pub hosted: bool,
     drag: Option<Drag>,
+    separation: Option<Separation>,
     /// The editor's own clipboard (the system's is used where there is one).
     clip: Option<Sample>,
     /// Clean up's noise profile (Acquire noise profile), kept until another is acquired.
@@ -461,6 +480,7 @@ impl Drop for Logic {
         if self.view.amp.is_some_and(|ui| ui.spectral_undo.is_some() && ui.previewing)
             || self.view.warp.as_ref().is_some_and(|warp| warp.previewing)
             || self.view.tune.as_ref().is_some_and(|tune| tune.previewing)
+            || self.view.separation.as_ref().is_some_and(|stem| stem.previewing)
         {
             self.shared.send(Play::Pause);
             self.shared.set_audition(None);
@@ -479,6 +499,7 @@ impl Logic {
             hint: String::new(),
             hosted: false,
             drag: None,
+            separation: None,
             clip: None,
             noise: None,
             peaks: Peaks::default(),
@@ -685,6 +706,9 @@ impl Logic {
         if self.view.tune.is_some() {
             return self.tune_down(t, y, btn);
         }
+        if self.view.separation.is_some() {
+            return self.separation_down(t, btn);
+        }
         if self.view.amp.is_some() && !matches!(t, Target::Amp(_) | Target::AmpPanel) {
             // The Amp panel is modal over the editor.
             return vec![Act::Repaint];
@@ -771,7 +795,7 @@ impl Logic {
                 self.drag = Some(Drag::Resize { x, y, w, h });
             }
             Target::Amp(c) => acts.extend(self.amp_down(c, y, dbl)),
-            Target::AmpPanel | Target::Warp(_) | Target::Tune(_) => {}
+            Target::AmpPanel | Target::Warp(_) | Target::Tune(_) | Target::Stems(_) => {}
         }
         acts
     }
@@ -929,6 +953,156 @@ impl Logic {
                 } else {
                     "The sample changed. Open Tune notes again.".into()
                 };
+            }
+        }
+    }
+
+    fn start_separation(&mut self) {
+        let Some((sample, version, from, to)) = self.doc(|d| {
+            let (a, b) = d.range()?;
+            Some((d.sample.clone(), d.version, a, b + 1))
+        }) else { return };
+        self.shared.send(Play::Pause);
+        self.drag = None;
+        self.view.separation = Some(view::SeparationUi::default());
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = cancel.clone();
+        let (send, worker) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new().name("tesla-separate".into()).spawn(move || {
+            let result = crate::separation::Prepared::analyze(&sample, from, to, &flag);
+            let _ = send.send(result);
+        });
+        if let Err(e) = spawned {
+            self.separation_failed(e.to_string());
+        } else {
+            self.separation = Some(Separation { version, from, to, cancel, worker, prepared: None });
+        }
+    }
+
+    fn separation_failed(&mut self, message: String) {
+        self.stop_separation_preview();
+        if let Some(view) = &mut self.view.separation {
+            view.error = Some(message);
+            view.ready = false;
+        }
+        self.separation = None;
+    }
+
+    fn separation_tick(&mut self, loaded: u64) {
+        let Some(job) = self.separation.as_mut() else { return };
+        let version = job.version;
+        if loaded != self.loaded || self.shared.with_doc(|d| d.version != version) {
+            self.close_separation();
+            return;
+        }
+        if job.prepared.is_some() {
+            return;
+        }
+        match job.worker.try_recv() {
+            Ok(Ok(prepared)) => {
+                job.prepared = Some(prepared);
+                if let Some(view) = &mut self.view.separation {
+                    view.ready = true;
+                }
+            }
+            Ok(Err(e)) => self.separation_failed(e.to_string()),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.separation_failed("Source analysis stopped".into()),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
+    fn separation_down(&mut self, t: Target, btn: Btn) -> Vec<Act> {
+        let (Target::Stems(ctl), Btn::Left) = (t, btn) else { return vec![Act::Repaint] };
+        let ready = self.view.separation.as_ref().is_some_and(|window| window.ready);
+        if ctl == StemCtl::Cancel {
+            self.close_separation();
+        } else if ready {
+            match ctl {
+                StemCtl::Select(stem) => {
+                    self.stop_separation_preview();
+                    if let Some(view) = &mut self.view.separation {
+                        view.stem = stem;
+                    }
+                }
+                StemCtl::Preview => self.preview_separation(),
+                StemCtl::Apply => self.apply_separation(),
+                StemCtl::Export => return vec![Act::ExportStems],
+                StemCtl::Cancel => {}
+            }
+        }
+        vec![Act::Repaint]
+    }
+
+    fn chosen_stem(&self) -> std::io::Result<Sample> {
+        let stem = self.view.separation.as_ref().map(|view| view.stem).unwrap_or_default();
+        self.separation.as_ref().and_then(|job| job.prepared.as_ref())
+            .ok_or_else(|| std::io::Error::other("The stems are not ready"))?.sample(stem)
+    }
+
+    fn preview_separation(&mut self) {
+        if self.view.separation.as_ref().is_some_and(|view| view.previewing) {
+            self.stop_separation_preview();
+            return;
+        }
+        if !self.view.separation.as_ref().is_some_and(|view| view.ready) {
+            return;
+        }
+        match self.chosen_stem() {
+            Ok(stem) => {
+                let end = stem.frames();
+                self.shared.audition_with_envelopes(stem, &env::Envs::default());
+                self.shared.send(Play::Play { from: 0, to: end - 1, at: 0.0 });
+                if let Some(view) = &mut self.view.separation {
+                    view.previewing = true;
+                }
+            }
+            Err(e) => self.separation_failed(e.to_string()),
+        }
+    }
+
+    fn stop_separation_preview(&mut self) {
+        if let Some(view) = &mut self.view.separation {
+            if view.previewing {
+                self.shared.send(Play::Pause);
+                self.shared.set_audition(None);
+                view.previewing = false;
+            }
+        }
+    }
+
+    fn close_separation(&mut self) {
+        self.stop_separation_preview();
+        self.view.separation = None;
+        self.separation = None;
+    }
+
+    fn apply_separation(&mut self) {
+        let Some(job) = &self.separation else { return };
+        let (version, from, to) = (job.version, job.from, job.to);
+        let stem = match self.chosen_stem() {
+            Ok(stem) => stem,
+            Err(e) => return self.separation_failed(e.to_string()),
+        };
+        self.close_separation();
+        if self.doc(|d| d.version == version && d.range() == Some((from, to - 1))
+            && d.replace_range("Separate sources", |_, _, _| stem.ch))
+        {
+            self.hint = "Applied the selected stem".into();
+        } else {
+            self.hint = "The sample changed. Open Separate sources again.".into();
+        }
+    }
+
+    pub fn export_stems(&mut self, path: &str) -> Option<PathBuf> {
+        let prepared = self.separation.as_ref()?.prepared.as_ref()?;
+        match prepared.export(Path::new(path)) {
+            Ok(folder) => {
+                self.hint = format!("Exported four WAV stems to {}", folder.display());
+                Some(folder)
+            }
+            Err(e) => {
+                self.hint = format!("Could not export stems: {e}");
+                None
             }
         }
     }
@@ -1422,10 +1596,14 @@ impl Logic {
             }
             return vec![Act::Repaint];
         }
+        if t == ToolCmd::Separate {
+            self.start_separation();
+            return vec![Act::Repaint];
+        }
         let thr = self.view.gate.unwrap_or(tools::GATE_DEFAULT);
         let ok = self.doc(|d| match t {
             ToolCmd::Amp | ToolCmd::Stretch | ToolCmd::DrumStretch | ToolCmd::Reverb | ToolCmd::Equalize | ToolCmd::Blur | ToolCmd::CleanUp | ToolCmd::AcquireNoise => false,
-            ToolCmd::VocalIsolate | ToolCmd::Deverb | ToolCmd::Warp | ToolCmd::Tune => false,
+            ToolCmd::VocalIsolate | ToolCmd::Deverb | ToolCmd::Warp | ToolCmd::Tune | ToolCmd::Separate => false,
             ToolCmd::AcquireThreshold | ToolCmd::TrimAllNoise | ToolCmd::EnvDialog(_) | ToolCmd::Score => false,
             ToolCmd::SmoothPoints => d.env_tool("Turn all points smooth", |e, k, n| e.smooth_all(k, n)),
             ToolCmd::Scratch => d.scratch(),
@@ -2274,6 +2452,14 @@ impl Logic {
             }
             return vec![Act::Repaint];
         }
+        if self.view.separation.is_some() {
+            match k {
+                Key::Escape => self.close_separation(),
+                Key::Space => self.preview_separation(),
+                _ => {}
+            }
+            return vec![Act::Repaint];
+        }
         if self.view.amp.is_some() {
             return match k {
                 Key::Escape => {
@@ -2559,6 +2745,7 @@ impl Logic {
                 t(&mut m, "Acquire noise profile", "Alt+U", ToolCmd::AcquireNoise, has);
                 t(&mut m, "Clean up (denoise)...", "Ctrl+U", ToolCmd::CleanUp, has);
                 t(&mut m, "Vocal denoise / isolator...", "", ToolCmd::VocalIsolate, has);
+                t(&mut m, "Separate sources…", "", ToolCmd::Separate, has);
                 t(&mut m, "Deverb...", "", ToolCmd::Deverb, has);
                 m.head("Regions", Cmd::None);
                 t(&mut m, "Normalize all regions", "", ToolCmd::NormalizeRegions, regions);
@@ -2975,6 +3162,7 @@ impl Logic {
     /// A timer tick: follows playback, picks up a loaded state. True when something to paint changed.
     pub fn poll(&mut self) -> bool {
         let loaded = self.shared.loaded.load(Ordering::Acquire);
+        self.separation_tick(loaded);
         if let Some((_, version)) = self.view.amp.filter(|ui| ui.previewing).and_then(|ui| ui.spectral_undo) {
             if loaded != self.loaded || self.doc(|d| d.version != version) {
                 self.stop_spectral_audition();
@@ -3412,6 +3600,13 @@ mod win32 {
                         }
                         repaint = true;
                     }
+                    Act::ExportStems => {
+                        let name = self.logic.save_name();
+                        if let Some(path) = file_dialog(self.hwnd, Some(&name)) {
+                            self.logic.export_stems(&path);
+                        }
+                        repaint = true;
+                    }
                     Act::Clipboard(bytes) => set_clipboard_wave(self.hwnd, &bytes),
                     Act::Paste(mode) => {
                         let bytes = clipboard_wave(self.hwnd);
@@ -3809,6 +4004,13 @@ mod gui {
                         let name = self.logic.save_name();
                         if let Some(path) = file_dialog(&self.win, Some(name)) {
                             self.logic.save(&path, depth);
+                        }
+                        self.dirty = true;
+                    }
+                    Act::ExportStems => {
+                        let name = self.logic.save_name();
+                        if let Some(path) = file_dialog(&self.win, Some(name)) {
+                            self.logic.export_stems(&path);
                         }
                         self.dirty = true;
                     }
@@ -4815,6 +5017,106 @@ mod tests {
         assert!(!l.doc(|d| d.can_undo_mix(1)));
         l.pick(&MenuReq::Main(MenuId::Edit), Cmd::UndoMix(1), 0.0, 0.0);
         assert!(l.hint.ends_with("has another length; use Undo history"), "{}", l.hint);
+    }
+
+    #[test]
+    fn separate_sources_previews_exports_and_applies_aligned_stems() {
+        use crate::separation::Stem;
+
+        const RATE: u32 = 16_000;
+        const START: usize = 499;
+        const END: usize = 31_737;
+        let sin = |i: usize, hz: f64| (std::f64::consts::TAU * hz * i as f64 / f64::from(RATE)).sin() as f32;
+        let mut noise = 0x1234_5678u32;
+        let mut drums = vec![0.0; 32_000];
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+        for (i, hit) in drums.iter_mut().enumerate() {
+            let phase = i % 5300;
+            if phase < 220 {
+                noise = noise.wrapping_mul(1664525).wrapping_add(1013904223);
+                *hit = ((noise as f64 / f64::from(u32::MAX)) * 2.0 - 1.0) as f32 * 0.25;
+            }
+            let mid = 0.22 * sin(i, 330.0) + 0.10 * sin(i, 660.0) + 0.18 * sin(i, 82.0) + *hit;
+            let side = 0.16 * sin(i, 920.0);
+            left.push(mid + side);
+            right.push(mid - side);
+        }
+        let sample = Sample::from_channels(RATE, vec![left, right], Format::Float32);
+        let mut editor = logic();
+        load(&mut editor, sample.clone());
+        editor.doc(|d| d.select(START, END - 1));
+        let initial = editor.doc(|d| d.history());
+        let menu = MenuReq::Main(MenuId::Tools);
+        let cmd = editor.menu(&menu).find("Separate sources…").unwrap();
+        editor.pick(&menu, cmd, 0.0, 0.0);
+        let wait = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while editor.view.separation.as_ref().is_some_and(|state| !state.ready && state.error.is_none()) {
+            assert!(std::time::Instant::now() < wait, "separation stalled");
+            editor.poll();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(editor.view.separation.as_ref().unwrap().ready, "{:?}", editor.view.separation);
+        let click = |editor: &mut Logic, action| {
+            paint(editor);
+            let (x, y) = centre(editor, Target::Stems(action));
+            let acts = editor.down(x, y, Btn::Left, Mods::default(), false);
+            editor.up(Btn::Left);
+            acts
+        };
+        assert_eq!(click(&mut editor, StemCtl::Export), [Act::ExportStems]);
+        let dir = std::env::temp_dir().join(format!("tesla-stem-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("Remix.wav");
+        let first = editor.export_stems(target.to_str().unwrap()).unwrap();
+        let second = editor.export_stems(target.to_str().unwrap()).unwrap();
+        assert_ne!(first, second);
+        let stems = Stem::ALL.map(|stem| {
+            let file = first.join(format!("{}.wav", stem.name()));
+            wav::read(&std::fs::read(file).unwrap()).unwrap()
+        });
+        let [voice, bass, percussion, other] = &stems;
+        let n = END - START;
+        assert!(stems.iter().all(|stem| stem.frames() == n && stem.channels() == 2 && stem.rate == RATE));
+        let mut residual = 0.0f32;
+        for c in 0..2 {
+            for i in 0..n {
+                let sum = stems.iter().map(|stem| stem.ch[c][i]).sum::<f32>();
+                residual = residual.max((sum - sample.ch[c][START + i]).abs());
+            }
+        }
+        assert!(residual < 2e-7, "stems reconstruct the input to floating-point precision ({residual})");
+        let level = |stem: &Sample, hz| {
+            stem.ch[0].iter().enumerate().map(|(i, &v)| v * sin(i + START, hz)).sum::<f32>() * 2.0 / n as f32
+        };
+        assert!(level(voice, 330.0) > 0.13 && level(bass, 82.0) > 0.15 && level(other, 920.0) > 0.12,
+            "voice={}, bass={}, other={}", level(voice, 330.0), level(bass, 82.0), level(other, 920.0));
+        assert!(level(voice, 920.0).abs() < 0.03 && level(bass, 330.0).abs() < 0.03 && level(percussion, 330.0).abs() < 0.04);
+        let drum_match: f32 = percussion.ch[0].iter().zip(&drums[START..END]).map(|(wet, dry)| wet * dry).sum();
+        let drum_energy: f32 = drums[START..END].iter().map(|x| x * x).sum();
+        assert!(drum_match / drum_energy > 0.55, "percussion retains the transients: {}", drum_match / drum_energy);
+
+        click(&mut editor, StemCtl::Select(Stem::Bass));
+        click(&mut editor, StemCtl::Preview);
+        assert_eq!(editor.shared.audition.lock().unwrap().as_ref().unwrap().sample, *bass);
+        assert_eq!(editor.shared.saved().sample, sample);
+        assert_eq!(editor.doc(|d| d.history()), initial);
+        click(&mut editor, StemCtl::Apply);
+        let saved = editor.shared.saved();
+        for (c, channel) in saved.sample.ch.iter().enumerate() {
+            assert_eq!(&channel[..START], &sample.ch[c][..START]);
+            assert_eq!(&channel[START..END], &bass.ch[c]);
+            assert_eq!(&channel[END..], &sample.ch[c][END..]);
+        }
+        editor.key(Key::Char('Z'), Mods { ctrl: true, ..Mods::default() });
+        assert_eq!(editor.shared.saved().sample, sample);
+        editor.key(Key::Char('Y'), Mods { ctrl: true, ..Mods::default() });
+        assert_eq!(editor.shared.saved(), saved);
+        let mut reopened = logic();
+        reopened.shared.restore(state::from_plugin_state(&state::plugin_state(&saved)).unwrap());
+        reopened.poll();
+        assert_eq!(reopened.shared.saved(), saved);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

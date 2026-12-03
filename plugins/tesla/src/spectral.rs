@@ -40,6 +40,7 @@ pub fn frame_size(rate: u32) -> usize {
 }
 
 /// A signal's short-time spectra: `frames` frames of `n / 2 + 1` bins each, real and imaginary parts.
+#[derive(Clone)]
 pub struct Stft {
     pub n: usize,
     pub frames: usize,

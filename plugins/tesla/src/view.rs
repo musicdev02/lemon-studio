@@ -230,6 +230,23 @@ pub enum TuneCtl {
     Cancel,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StemCtl {
+    Select(crate::separation::Stem),
+    Preview,
+    Apply,
+    Export,
+    Cancel,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct SeparationUi {
+    pub stem: crate::separation::Stem,
+    pub ready: bool,
+    pub previewing: bool,
+    pub error: Option<String>,
+}
+
 /// What a region of the editor does when clicked or dragged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
@@ -256,6 +273,7 @@ pub enum Target {
     AmpPanel,
     Warp(WarpCtl),
     Tune(TuneCtl),
+    Stems(StemCtl),
 }
 
 #[derive(Clone, Debug)]
@@ -343,6 +361,7 @@ pub struct ViewState {
     pub amp: Option<AmpUi>,
     pub(crate) warp: Option<crate::warp::Draft>,
     pub(crate) tune: Option<crate::tune::Draft>,
+    pub(crate) separation: Option<SeparationUi>,
     /// What the spectral panels draw behind their curve: heights 0 to 1 over the box's columns (Equalize: the range's
     /// spectrum; Clean up: the noise profile).
     pub backdrop: Vec<f32>,
@@ -568,6 +587,10 @@ pub fn paint(c: &mut Canvas, l: &Look, w: u32, h: u32) -> Vec<Hit> {
     if let Some(tune) = &l.st.tune {
         ui.hits.clear();
         tune_panel(&mut ui, l, &lay, tune);
+    }
+    if let Some(separation) = &l.st.separation {
+        ui.hits.clear();
+        separation_panel(&mut ui, &lay, separation);
     }
     ui.hits
 }
@@ -1632,6 +1655,40 @@ fn tune_panel(ui: &mut Ui, l: &Look, lay: &Layout, draft: &crate::tune::Draft) {
     }
 }
 
+fn separation_panel(ui: &mut Ui, lay: &Layout, state: &SeparationUi) {
+    use crate::separation::Stem;
+    let (w, h) = ((lay.w - 32.0).min(492.0), 248.0);
+    let p = Rect::new((lay.w - w) / 2.0, (lay.h - h) / 2.0, w, h);
+    lemon::outlined(ui.c, p, 10.0, Color::rgb(0x15181c), plug::PANEL_LINE);
+    ui.c.text(TITLE, p.x + 20.0, p.y + 13.0, brand::TEXT, "Separate sources");
+    let state_text = state.error.as_deref().unwrap_or(if state.ready {
+        "Audition and keep one layer, or export all four aligned WAVs."
+    } else {
+        "Analyzing the selected audio…"
+    });
+    ui.c.text_clip(LABEL, p.x + 20.0, p.y + 39.0, p.w - 40.0, plug::DIM, state_text);
+    let width = (p.w - 48.0) / 2.0;
+    for (i, stem) in Stem::ALL.into_iter().enumerate() {
+        let r = Rect::new(p.x + 20.0 + (width + 8.0) * (i % 2) as f32,
+            p.y + 74.0 + 39.0 * (i / 2) as f32, width, 31.0);
+        let col = ui.button(r, Target::Stems(StemCtl::Select(stem)), stem == state.stem, state.ready);
+        ui.c.text_center(LABEL, r, col, stem.name());
+    }
+    ui.c.text_clip(LABEL, p.x + 20.0, p.y + 163.0, p.w - 40.0, plug::DIM,
+        "The voice estimate favors the centered, pitched lead.");
+    for (i, (ctl, label, width)) in [
+        (StemCtl::Cancel, "Close", 64.0),
+        (StemCtl::Preview, if state.previewing { "Stop" } else { "Preview" }, 72.0),
+        (StemCtl::Apply, "Use selected", 100.0),
+        (StemCtl::Export, "Export all", 89.0),
+    ].into_iter().enumerate() {
+        let x = [20.0, 92.0, 172.0, 280.0][i];
+        let r = Rect::new(p.x + x, p.bottom() - 43.0, width, 28.0);
+        let col = ui.button(r, Target::Stems(ctl), ctl == StemCtl::Preview && state.previewing, state.ready || ctl == StemCtl::Cancel);
+        ui.c.text_center(LABEL, r, col, label);
+    }
+}
+
 /// Reset, Preview and Accept along a tool panel's bottom, and its close box.
 fn panel_buttons(ui: &mut Ui, a: &AmpUi, p: Rect) {
     let by = p.bottom() - 37.0;
@@ -1912,6 +1969,11 @@ pub fn hint(t: &Target, l: &HintCtx) -> String {
         Target::Tune(TuneCtl::Preview) => "Audition the tuned notes".into(),
         Target::Tune(TuneCtl::Apply) => "Apply tuning as one Undo step".into(),
         Target::Tune(TuneCtl::Cancel) => "Discard the tuning draft".into(),
+        Target::Stems(StemCtl::Select(stem)) => stem.name().into(),
+        Target::Stems(StemCtl::Preview) => "Preview only the selected stem".into(),
+        Target::Stems(StemCtl::Apply) => "Replace the selection with this stem as one Undo step".into(),
+        Target::Stems(StemCtl::Export) => "Save all four stems as aligned floating-point WAV files".into(),
+        Target::Stems(StemCtl::Cancel) => "Close without editing the sample".into(),
         Target::Flag(_) => "Marker / region: drag to move, right-click for options".into(),
         Target::LoopFlag => "Loop: right-click for options".into(),
         Target::Scroll => "Drag to scroll \u{00b7} wheel to zoom".into(),

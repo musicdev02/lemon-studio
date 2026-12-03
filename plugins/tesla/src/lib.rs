@@ -19,6 +19,7 @@ pub mod peaks;
 pub mod rec;
 pub mod restore;
 pub mod sample;
+mod separation;
 pub mod spectral;
 pub mod spectrum;
 pub mod state;
