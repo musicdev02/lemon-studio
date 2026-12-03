@@ -44,6 +44,10 @@ on:
         description: Completed beta packaging run to transfer to its draft release
         type: string
         default: ""
+      beta_log_job:
+        description: Failed beta packaging job whose compiler diagnostics should be shown as an annotation
+        type: string
+        default: ""
       preview_source_run:
         description: "Use the source revision from this codex-dex preview run"
         type: string
@@ -62,7 +66,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: ${{ inputs.beta_candidate != '' && 'codex-dex-beta' || inputs.preview_source_run != '' && format('codex-dex-preview-{0}', inputs.preview_platforms) || 'release' }}
+  group: ${{ inputs.beta_log_job != '' && 'codex-dex-beta-diagnostics' || inputs.beta_candidate != '' && 'codex-dex-beta' || inputs.preview_source_run != '' && format('codex-dex-preview-{0}', inputs.preview_platforms) || 'release' }}
   cancel-in-progress: false
 
 env:
@@ -73,7 +77,7 @@ jobs:
   plan:
     name: Plan
     # The schedule stays off until nightlies are turned on (docs/releasing.md), so merging this workflow publishes nothing.
-    if: inputs.beta_artifacts_run == '' && (github.event_name != 'schedule' || vars.NIGHTLIES == 'on')
+    if: inputs.beta_artifacts_run == '' && inputs.beta_log_job == '' && (github.event_name != 'schedule' || vars.NIGHTLIES == 'on')
     runs-on: ubuntu-latest
     outputs:
       channel: ${{ steps.plan.outputs.channel }}
@@ -334,9 +338,49 @@ jobs:
           gh release upload "codex-dex-preview-${SOURCE_SHA:0:8}" \
             "$package" --repo "$GITHUB_REPOSITORY"
 
+  beta_diagnostics:
+    name: Read existing beta packaging diagnostics
+    if: inputs.beta_log_job != '' && inputs.beta_artifacts_run == ''
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE_JOB: ${{ inputs.beta_log_job }}
+      CANDIDATE: ${{ inputs.beta_candidate }}
+    steps:
+      - name: Annotate the failed job's compiler output
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/codex-dex
+          [[ "$SOURCE_JOB" =~ ^[0-9]+$ && "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]]
+          source="repos/$GITHUB_REPOSITORY/actions/jobs/$SOURCE_JOB"
+          gh api "$source" | jq -e --arg sha "$CANDIDATE" '
+            .head_sha == $sha and .conclusion == "failure" and
+            (.name | IN("Windows", "Linux", "macOS Apple silicon", "macOS Intel"))
+          ' >/dev/null
+          gh api "$source/logs" > "$RUNNER_TEMP/beta-package-failure.log"
+          python3 - "$RUNNER_TEMP/beta-package-failure.log" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          text = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+          text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
+          lines = [re.sub(r"^\S+Z ", "", line) for line in text.splitlines()]
+          context = set()
+          for index, line in enumerate(lines):
+              if re.search(r"\berror(?:\[[A-Z]\d+\])?:|fatal error|LNK\d+|could not compile", line, re.I):
+                  context.update(range(max(0, index - 1), min(len(lines), index + 13)))
+          selected = [lines[i] for i in sorted(context)] or lines[-55:]
+          summary = "\n".join(selected)[-12000:]
+          summary = summary.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+          print(f"::notice title=Packaging compiler diagnostics::{summary}")
+          PY
+
   stage_beta:
     name: Transfer verified beta packages
-    if: inputs.beta_artifacts_run != ''
+    if: inputs.beta_artifacts_run != '' && inputs.beta_log_job == ''
     runs-on: ubuntu-latest
     permissions:
       actions: read
