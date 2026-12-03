@@ -30,7 +30,7 @@ pub(crate) use events::ROUTED_NOTE_ID;
 use os_model::target::{member_of, MEMBER_DRY, MEMBER_WET};
 
 use crate::engine::auto_bypass::{self, Quiet};
-use crate::instrument::{ChannelLevels, ChannelVoicing, EffectInput, HostedEffect, Instrument, NoteLevels, NoteOutput, SharedEffect, SharedInstrument, TransportInfo};
+use crate::instrument::{ChannelLevels, ChannelVoicing, EffectInput, HostedEffect, Instrument, NoteLevels, SharedEffect, SharedInstrument, TransportInfo};
 
 /// What a member plays: an effect on the chain's signal, or an instrument whose sound takes the signal's place.
 #[derive(Clone)]
@@ -95,7 +95,7 @@ impl Member {
     fn run(
         &mut self, rate: u32, left: &mut [f32], right: &mut [f32],
         inputs: &[Option<EffectInput<'_>>], auxiliary: &mut [f32], scratch: &mut [Vec<f32>; 2], auto: bool,
-        generated: Option<&mut Vec<NoteOutput>>,
+        generated: Option<&mut events::Output>,
     ) -> Option<bool> {
         let n = left.len().min(right.len());
         // Auto-bypass when silent: an effect member that has heard and put out silence for the hold passes its
@@ -147,7 +147,8 @@ impl Member {
                         i.process(rate, &mut left[..n], &mut right[..n]);
                     }
                     if let Some(events) = generated {
-                        supplied_notes = Some(i.drain_note_output(events));
+                        i.drain_midi_output(&mut events.midi);
+                        supplied_notes = Some(i.drain_note_output(&mut events.notes));
                     }
                     i.reported_delay()
                 }
@@ -713,8 +714,11 @@ impl Instrument for Chain {
     }
 
     fn midi(&mut self, offset: u32, bytes: [u8; 3]) {
-        let note_on = (bytes[0] & 0xF0) == 0x90 && bytes[2] != 0;
-        let selection = if note_on { self.note_inputs.as_deref() } else { None };
+        let status = bytes[0] & 0xf0;
+        let release = status == 0x80 || (status == 0x90 && bytes[2] == 0);
+        // A member fed only by a cable must not also receive the direct controller message.
+        // Note releases still reach members that may have held notes before the input selection changed.
+        let selection = if release { None } else { self.note_inputs.as_deref() };
         self.instruments(selection, |i| i.midi(offset, bytes));
     }
 
@@ -1154,6 +1158,7 @@ mod tests {
     #[test]
     fn generated_notes_follow_the_graph_in_the_same_block_and_own_their_releases() {
         use std::collections::BTreeMap;
+        use crate::NoteOutput;
 
         #[derive(Default)]
         struct Transpose {

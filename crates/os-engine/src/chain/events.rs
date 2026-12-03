@@ -6,7 +6,7 @@
 //! can release those voices while other inputs on the same instrument keep playing.
 
 use super::{Member, Node};
-use crate::{NoteLevels, NoteOutput};
+use crate::{MidiOutput, NoteLevels, NoteOutput};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NoteRoute {
@@ -27,10 +27,23 @@ struct Voice {
 }
 
 #[derive(Default)]
+pub(super) struct Output {
+    pub notes: Vec<NoteOutput>,
+    pub midi: Vec<MidiOutput>,
+}
+
+impl Output {
+    fn clear(&mut self) {
+        self.notes.clear();
+        self.midi.clear();
+    }
+}
+
+#[derive(Default)]
 pub(super) struct Events {
     routes: Vec<NoteRoute>,
     sources: Vec<u32>,
-    output: Vec<NoteOutput>,
+    output: Output,
     held: Vec<Voice>,
     next_id: u32,
 }
@@ -51,7 +64,8 @@ impl Events {
         if self.routes == routes {
             return;
         }
-        self.output.reserve(MAX_OUTPUT_EVENTS);
+        self.output.notes.reserve(MAX_OUTPUT_EVENTS);
+        self.output.midi.reserve(MAX_OUTPUT_EVENTS);
         if self.held.capacity() < MAX_HELD {
             self.held.reserve(MAX_HELD - self.held.len());
         }
@@ -79,19 +93,24 @@ impl Events {
         self.flush_releases(members);
     }
 
-    pub(super) fn output_for(&mut self, id: u32) -> Option<&mut Vec<NoteOutput>> {
+    pub(super) fn output_for(&mut self, id: u32) -> Option<&mut Output> {
         self.output.clear();
         self.sources.contains(&id).then_some(&mut self.output)
     }
 
     pub(super) fn dispatch(&mut self, from: u32, frames: usize, members: &[Member]) {
-        if frames == 0 || self.output.is_empty() {
+        if frames == 0 || (self.output.notes.is_empty() && self.output.midi.is_empty()) {
             return;
         }
         for &route in self.routes.iter().filter(|r| r.from == from) {
             let Some(receiver) = Self::instrument(members, route.to) else { continue };
             let mut receiver = receiver.try_lock().ok();
-            for e in &self.output {
+            if let Some(receiver) = &mut receiver {
+                for event in self.output.midi.iter().filter(|event| (event.offset as usize) < frames) {
+                    receiver.midi(event.offset, event.bytes);
+                }
+            }
+            for e in &self.output.notes {
                 if e.offset as usize >= frames || e.key > 127 || e.channel > 15 || !e.velocity.is_finite() {
                     continue;
                 }

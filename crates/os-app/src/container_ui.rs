@@ -736,7 +736,7 @@ impl App {
         let Some(list) = members(ses, row, slot) else { return };
         let routes = note_routes(ses, row);
         let available = sends_notes(ses, row, from);
-        let mut items = vec![PItem::head("Send notes to")];
+        let mut items = vec![PItem::head("Send events to")];
         for member in list.iter().filter(|m| m.instrument && m.id != from) {
             let connected = routes.contains(&NoteRoute { from, to: member.id });
             let item = PItem::new(member.shown().to_owned(),
@@ -744,7 +744,7 @@ impl App {
             items.push(if available || connected { item } else { item.off() });
         }
         if items.len() == 1 {
-            items.push(PItem::head("Add an instrument to receive the notes"));
+            items.push(PItem::head("Add an instrument to receive events"));
         }
         let (x, y) = self.mouse;
         self.state.playlist.popup = Some(Popup { x, y, items, sub: None, scroll: [0; 2] });
@@ -2496,6 +2496,91 @@ mod tests {
         a.state.session.plugins.containers[&fx_key(2, 0)].fx.lock().unwrap().process_fx(48_000, &mut left, &mut right);
         assert_eq!(left, [0.3125, -0.625]);
         assert_eq!(right, [0.15625, 0.0]);
+    }
+
+    #[test]
+    #[ignore = "requires OS_MIDI_INVERTER_FIXTURES with the installed CLAP MIDI Inverter"]
+    fn an_event_cable_routes_clap_channel_messages_at_their_sample_offsets_after_reopen() {
+        use os_engine::{Instrument, MidiOutput};
+        use os_host::Format;
+        use os_model::ChannelKind;
+        use os_session::plugin_db::{Cache, FileScan, Status};
+
+        let fixtures = std::env::var_os("OS_MIDI_INVERTER_FIXTURES").expect("set OS_MIDI_INVERTER_FIXTURES");
+        let file = std::path::PathBuf::from(fixtures).join("MIDI Inverter.clap");
+        let scan = os_session::plugin_scan::scan_here(&file, Format::Clap);
+        assert_eq!(scan.status, Status::Ok, "{}", scan.error);
+        let uid = format!("clap:{}", scan.plugins[0].id);
+        let cache = Cache { version: 1, files: vec![FileScan {
+            path: file.to_string_lossy().into_owned(), format: "clap".into(), size: 0, modified: 0,
+            status: scan.status, error: scan.error, plugins: scan.plugins,
+        }] };
+        let setup = |app: &mut App| {
+            app.state.session.plugins.merge(&cache);
+            app.state.session.plugins.set_rate(48_000);
+        };
+        let mut app = App::new(None);
+        setup(&mut app);
+        let mut project = crate::projects::test_project();
+        let members = [(1, "Source"), (2, "Receiver")].map(|(id, label)| Member {
+            id, uid: uid.clone(), name: "MIDI Inverter".into(), label: Some(label.into()),
+            instrument: true, wet: 1.0, dry: 0.0, ..Member::default()
+        });
+        project.channels[0].kind = ChannelKind::Plugin;
+        project.channels[0].plugin = Some(CONTAINER.into());
+        project.channels[0].plugin_state = Some(encode(&members));
+        app.state.session.project = crate::locked::Locked::new(project);
+        ticks(&mut app);
+        assert!(sends_notes(&app.state.session, 0, 1));
+        show(&mut app.state, 0, CHANNEL);
+        app.container_act(CAct::ToggleNoteInput(2));
+        ticks(&mut app);
+        assert_eq!(note_inputs(&app.state.session, 0), Some(vec![1]));
+
+        let expected = [
+            MidiOutput { offset: 3, bytes: [0xb3, 17, 0] },
+            MidiOutput { offset: 3, bytes: [0xb7, 64, 127] },
+            MidiOutput { offset: 31, bytes: [0xe4, 0, 0] },
+        ];
+        let hear = |app: &App| {
+            let plugins = &app.state.session.plugins;
+            let container = &plugins.containers[&0];
+            let receiver = &plugins.hosted[&container.keys[1].unwrap()].plugin;
+            let mut graph = container.fx.lock().unwrap();
+            graph.reset();
+            assert!(receiver.lock().unwrap().capture_note_output(true));
+            // Only the source is connected to the channel input.
+            for event in expected {
+                graph.midi(event.offset, event.bytes);
+            }
+            let (mut left, mut right) = ([0.0; 64], [0.0; 64]);
+            graph.process(48_000, &mut left, &mut right);
+            let mut observed = Vec::new();
+            receiver.lock().unwrap().drain_midi_output(&mut observed);
+            observed
+        };
+        assert!(hear(&app).is_empty());
+        show(&mut app.state, 0, CHANNEL);
+        app.container_act(CAct::NoteRouteMenu(1));
+        let item = app.state.playlist.popup.as_ref().unwrap().items.iter().position(|item| item.label == "Receiver").unwrap();
+        app.act(crate::app::Action::PlPopup(item));
+        ticks(&mut app);
+        assert_eq!(note_routes(&app.state.session, 0), [NoteRoute { from: 1, to: 2 }]);
+        assert_eq!(hear(&app), expected, "two hosted processors invert the original channel/value twice");
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Container note routing"));
+        ticks(&mut app);
+        assert!(hear(&app).is_empty());
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some("Container note routing"));
+
+        let path = std::env::temp_dir().join(format!("lemon-clap-event-cable-{}.lemon", std::process::id()));
+        assert!(app.save_to_result(path.clone()));
+        let mut reopened = App::new(None);
+        setup(&mut reopened);
+        reopened.open(path.clone());
+        ticks(&mut reopened);
+        assert_eq!(note_routes(&reopened.state.session, 0), [NoteRoute { from: 1, to: 2 }]);
+        assert_eq!(hear(&reopened), expected);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[cfg(feature = "stock-balance")]

@@ -38,6 +38,13 @@ impl NoteOutput {
     }
 }
 
+/// A plugin's non-note MIDI message at its sample offset within the current block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MidiOutput {
+    pub offset: u32,
+    pub bytes: [u8; 3],
+}
+
 /// A short message on a virtual MIDI port, timed within the generator block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MidiPortEvent {
@@ -254,7 +261,7 @@ pub trait Instrument: Send {
     fn transport(&mut self, info: &TransportInfo) {
         let _ = info;
     }
-    /// A short MIDI message other than a note, as a controller sent it (status, data 1, data 2; MIDI channel 1):
+    /// A short MIDI message other than a note (status including channel, data 1, data 2):
     /// controller (0xB0), pitch bend (0xE0), channel and key pressure (0xD0, 0xA0), program change (0xC0), `offset`
     /// frames into the next `process` call (spec: ui/midi-settings.md §4). Default: ignored.
     fn midi(&mut self, offset: u32, bytes: [u8; 3]) {
@@ -281,6 +288,8 @@ pub trait Instrument: Send {
     fn drain_note_output(&mut self, _events: &mut Vec<NoteOutput>) -> bool {
         false
     }
+    /// Append the channel messages generated for an internal event cable. Uses the same capture lifetime as notes.
+    fn drain_midi_output(&mut self, _events: &mut Vec<MidiOutput>) {}
     /// The delay the instrument puts its output out late by, in samples, as it reports it (a hosted plugin's latency).
     /// The engine reads it right after `process` and delays the channel's other paths to match (spec:
     /// audio/delay-compensation.md). Default: none.

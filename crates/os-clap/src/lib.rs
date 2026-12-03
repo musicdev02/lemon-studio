@@ -837,6 +837,9 @@ pub struct Plugin {
     /// The notes it put out, kept while capturing (`os_host::Plugin::capture_notes`).
     capture: bool,
     notes_out: Vec<os_host::NoteOut>,
+    /// Audio-block MIDI collected for Container cables. The standalone note-capture API does not consume it.
+    capture_routed_midi: bool,
+    midi_out: Vec<os_engine::MidiOutput>,
     /// It declares a note output port (`os_host::Plugin::puts_out_notes`).
     note_outputs: bool,
     _lib: Arc<Library>,
@@ -849,9 +852,8 @@ enum OutEv {
     Value(u32, f64),
     End(u32),
     NoteEnd(i16, i32),
-    /// A controller output as MIDI (channel = output): a pitch bend's 14 bits, or the 7 bits below them as CC 63.
-    Bend(u8, u16),
-    Fine(u8, u8),
+    /// MIDI channel messages other than notes.
+    Midi(os_engine::MidiOutput),
     /// A note the plugin put out in the CLAP or MIDI dialect.
     Note(os_host::NoteOut),
 }
@@ -920,8 +922,7 @@ unsafe extern "C" fn push_out(l: *const clap_output_events, e: *const clap_event
             let d = midi.data;
             if v.len() < MAX_OUT + MAX_ENDS {
                 match d[0] & 0xF0 {
-                    0xE0 => v.push(OutEv::Bend(d[0] & 0x0F, u16::from(d[1] & 0x7F) | u16::from(d[2] & 0x7F) << 7)),
-                    0xB0 if d[1] == CONTROL_FINE_CC => v.push(OutEv::Fine(d[0] & 0x0F, d[2] & 0x7F)),
+                    0xA0..=0xE0 => v.push(OutEv::Midi(os_engine::MidiOutput { offset: (*e).time, bytes: d })),
                     s @ (0x80 | 0x90) => {
                         let on = s == 0x90 && d[2] & 0x7F > 0;
                         v.push(OutEv::Note(os_host::NoteOut {
@@ -1163,6 +1164,8 @@ impl Plugin {
                 controls: [None; 16],
                 capture: false,
                 notes_out: Vec::new(),
+                capture_routed_midi: false,
+                midi_out: Vec::new(),
                 note_outputs,
                 _lib: lib.clone(),
             })
@@ -1356,13 +1359,13 @@ impl Plugin {
                 }
             }
         }
-        self.take_note_ends(before, 0);
+        self.take_note_ends(before, None);
         self.order.clear();
     }
 
     /// Moves the voice ends the plugin reported since `param_out` held `from` events into the voice list, keeping the
     /// parameter events for the app (spec: audio/voices.md §2.4).
-    fn take_note_ends(&mut self, from: usize, block_offset: u32) {
+    fn take_note_ends(&mut self, from: usize, block_offset: Option<u32>) {
         let mut w = from;
         for r in from..self.param_out.len() {
             match self.param_out[r] {
@@ -1373,19 +1376,28 @@ impl Plugin {
                         self.named.retain(|v| v.1 != id);
                     }
                 }
-                OutEv::Bend(ch, bits) => {
-                    if let Some(c) = self.controls.get_mut(usize::from(ch)) {
-                        *c = Some((bits, None));
+                OutEv::Midi(mut event) => {
+                    let [status, a, b] = event.bytes;
+                    let control = &mut self.controls[usize::from(status & 15)];
+                    match status & 0xf0 {
+                        0xe0 => *control = Some((u16::from(a & 127) | u16::from(b & 127) << 7, None)),
+                        0xb0 if a == CONTROL_FINE_CC => {
+                            if let Some((_, low)) = control {
+                                *low = Some(b & 127);
+                            }
+                        }
+                        _ => {}
                     }
-                }
-                OutEv::Fine(ch, bits) => {
-                    if let Some(Some(c)) = self.controls.get_mut(usize::from(ch)) {
-                        c.1 = Some(bits);
+                    if self.capture_routed_midi && self.midi_out.len() < MAX_OUT
+                        && let Some(offset) = block_offset
+                    {
+                        event.offset = event.offset.saturating_add(offset);
+                        self.midi_out.push(event);
                     }
                 }
                 OutEv::Note(mut note) => {
                     if self.capture && self.notes_out.len() < MAX_OUT {
-                        note.offset = note.offset.saturating_add(block_offset);
+                        note.offset = note.offset.saturating_add(block_offset.unwrap_or(0));
                         self.notes_out.push(note);
                     }
                 }
@@ -2158,7 +2170,7 @@ impl Plugin {
             let loud = extra || (self.outs != 0 && left.iter().chain(right.iter()).any(|v| v.abs() > QUIET));
             self.sounding = status == CLAP_PROCESS_CONTINUE || status == CLAP_PROCESS_TAIL
                 || (status == CLAP_PROCESS_CONTINUE_IF_NOT_QUIET && loud);
-            self.take_note_ends(before, u32::try_from(at).unwrap_or(u32::MAX));
+            self.take_note_ends(before, Some(u32::try_from(at).unwrap_or(u32::MAX)));
         } else {
             // A failed process call has no usable output. Leave the events from earlier, successful chunks alone.
             self.param_out.truncate(before);
@@ -2376,7 +2388,7 @@ impl os_host::Plugin for Plugin {
                 OutEv::Begin(id) => os_host::ParamEvent::Begin(id),
                 OutEv::Value(id, v) => os_host::ParamEvent::Value(id, self.normalize(id, v)),
                 OutEv::End(id) => os_host::ParamEvent::End(id),
-                OutEv::NoteEnd(..) | OutEv::Bend(..) | OutEv::Fine(..) | OutEv::Note(..) => continue,
+                OutEv::NoteEnd(..) | OutEv::Midi(..) | OutEv::Note(..) => continue,
             };
             out.push(ev);
         }
@@ -2410,6 +2422,7 @@ impl os_engine::Instrument for Plugin {
     fn reset(&mut self) {
         self.queue.clear();
         self.midi_queue.clear();
+        self.midi_out.clear();
         self.sounding = false;
         self.ledger.clear();
         if let Some(m) = self.bend.as_mut().and_then(|b| b.reset()) {
@@ -2471,16 +2484,24 @@ impl os_engine::Instrument for Plugin {
     }
 
     fn capture_note_output(&mut self, enabled: bool) -> bool {
-        if self.note_outputs && enabled {
+        let capture = enabled && self.note_outputs;
+        if capture {
             self.notes_out.reserve(MAX_OUT);
+            self.midi_out.reserve(MAX_OUT);
         }
-        os_host::Plugin::capture_notes(self, enabled && self.note_outputs);
+        self.capture_routed_midi = capture;
+        self.midi_out.clear();
+        os_host::Plugin::capture_notes(self, capture);
         self.note_outputs
     }
 
     fn drain_note_output(&mut self, events: &mut Vec<os_host::NoteOut>) -> bool {
         events.append(&mut self.notes_out);
         self.capture
+    }
+
+    fn drain_midi_output(&mut self, events: &mut Vec<os_engine::MidiOutput>) {
+        events.append(&mut self.midi_out);
     }
 
     fn note_on_from(&mut self, offset: u32, key: u8, velocity: f32, start: f32) {
@@ -3698,7 +3719,7 @@ mod tests {
         assert_eq!((p.mods[0].note_id, p.mods[0].header.time, p.mods[0].amount), (id, 0, 0.0));
         // The voice ends: nothing more to resend.
         p.param_out.push(OutEv::NoteEnd(61, id));
-        p.take_note_ends(0, 0);
+        p.take_note_ends(0, Some(0));
         p.channel_levels(os_engine::ChannelLevels { mod_x: 0.5, ..Default::default() });
         assert!(p.mod_resend.is_empty());
     }
@@ -3747,17 +3768,16 @@ mod tests {
         let mut p = Plugin::new(&lib, &lib.plugins[0].id).unwrap();
         assert_eq!(p.control_fx(1), None);
         p.param_out.push(OutEv::Value(3, 0.5));
-        p.param_out.push(OutEv::Bend(1, 8192));
-        p.param_out.push(OutEv::Bend(2, 16383));
-        p.param_out.push(OutEv::Fine(2, 127));
-        p.take_note_ends(0, 0);
+        let midi = |bytes| OutEv::Midi(os_engine::MidiOutput { offset: 0, bytes });
+        p.param_out.extend([midi([0xe1, 0, 64]), midi([0xe2, 127, 127]), midi([0xb2, CONTROL_FINE_CC, 127])]);
+        p.take_note_ends(0, Some(0));
         assert_eq!(p.control_fx(1), Some((8192.0 / 16383.0) as f32));
         assert_eq!(p.control_fx(2), Some(1.0));
         assert_eq!(p.control_fx(0), None);
         assert_eq!(p.param_out.len(), 1, "only the parameter event is kept");
         // A new bend drops the old fine bits.
-        p.param_out.push(OutEv::Bend(2, 0));
-        p.take_note_ends(0, 0);
+        p.param_out.push(midi([0xe2, 0, 0]));
+        p.take_note_ends(0, Some(0));
         assert_eq!(p.control_fx(2), Some(0.0));
         assert_eq!(control_value(4096, Some(64)), ((4096.0 * 128.0 + 64.0) / 2097151.0) as f32);
     }
@@ -3811,7 +3831,7 @@ mod tests {
             for h in [&on.header, &mon.header, &moff.header, &off.header] {
                 assert!(unsafe { push_out(&outs, h) });
             }
-            p.take_note_ends(0, 16);
+            p.take_note_ends(0, Some(16));
         };
         push(&mut p);
         assert!(p.take_notes_out().is_empty() && p.param_out.is_empty(), "not capturing");
@@ -3823,6 +3843,67 @@ mod tests {
         p.capture_notes(false);
         push(&mut p);
         assert!(p.take_notes_out().is_empty());
+    }
+
+    #[test]
+    fn internal_event_capture_keeps_only_processed_channel_messages_and_rebases_chunks() {
+        use clap_sys::events::{clap_event_header, clap_event_midi};
+        use os_engine::{Instrument as _, MidiOutput};
+        use os_host::Plugin as _;
+
+        let entry = &lemon_parametric_eq_2::LINKED_CLAP_ENTRY as *const _ as *const std::ffi::c_void;
+        let lib = unsafe { Library::from_entry(entry, Path::new("Lemon Parametric EQ.clap")) }.unwrap();
+        let mut plugin = Plugin::new(&lib, &lib.plugins[0].id).unwrap();
+        // This packet-level fixture stands in for a plugin that advertises MIDI output.
+        plugin.note_outputs = true;
+        let messages = [[0xa3, 70, 22], [0xb6, 63, 32], [0xc9, 51, 0], [0xda, 97, 0], [0xe5, 4, 127]];
+        let push = |plugin: &mut Plugin, offset: Option<u32>| {
+            let outputs = clap_output_events { ctx: (&mut plugin.param_out as *mut Vec<OutEv>).cast(), try_push: Some(push_out) };
+            for (index, bytes) in messages.into_iter().chain([[0x90, 62, 90], [0xf8, 0, 0]]).enumerate() {
+                let packet = clap_event_midi {
+                    header: clap_event_header {
+                        size: std::mem::size_of::<clap_event_midi>() as u32,
+                        time: 10 + index as u32,
+                        space_id: CLAP_CORE_EVENT_SPACE_ID,
+                        type_: CLAP_EVENT_MIDI,
+                        flags: 0,
+                    },
+                    port_index: 1,
+                    data: bytes,
+                };
+                assert!(unsafe { push_out(&outputs, &packet.header) });
+            }
+            plugin.take_note_ends(0, offset);
+        };
+
+        plugin.capture_notes(true);
+        push(&mut plugin, Some(128));
+        let mut events = Vec::new();
+        plugin.drain_midi_output(&mut events);
+        assert!(events.is_empty(), "standalone note capture does not collect cable MIDI");
+        assert_eq!(plugin.take_notes_out().len(), 1);
+
+        assert!(plugin.capture_note_output(true));
+        push(&mut plugin, None);
+        plugin.drain_midi_output(&mut events);
+        assert!(events.is_empty(), "parameter flush is not a timed audio block");
+        push(&mut plugin, Some(128));
+        plugin.drain_midi_output(&mut events);
+        let expected = messages.into_iter().enumerate().map(|(index, bytes)| MidiOutput {
+            offset: 138 + index as u32, bytes,
+        }).collect::<Vec<_>>();
+        assert_eq!(events, expected);
+        assert!(plugin.take_param_events().is_empty());
+
+        push(&mut plugin, Some(256));
+        plugin.reset();
+        events.clear();
+        plugin.drain_midi_output(&mut events);
+        assert!(events.is_empty());
+        assert!(plugin.capture_note_output(false));
+        push(&mut plugin, Some(512));
+        plugin.drain_midi_output(&mut events);
+        assert!(events.is_empty());
     }
 
     /// Lemon Peak Controller hosted as the engine hosts a mixer slot (a call per tick, the song's transport): after each

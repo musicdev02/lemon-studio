@@ -219,6 +219,9 @@ impl<P: Plugin> Instrument for Guarded<P> {
     fn drain_note_output(&mut self, events: &mut Vec<NoteOut>) -> bool {
         self.run(false, |p| p.drain_note_output(events))
     }
+    fn drain_midi_output(&mut self, events: &mut Vec<os_engine::MidiOutput>) {
+        self.run((), |p| p.drain_midi_output(events))
+    }
     fn channel_levels(&mut self, levels: ChannelLevels) -> bool {
         self.run(false, |p| p.channel_levels(levels))
     }
