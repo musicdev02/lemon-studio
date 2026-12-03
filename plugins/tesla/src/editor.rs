@@ -307,7 +307,7 @@ pub enum Act {
     /// The save dialog, then `Logic::save`.
     Save(Depth),
     /// A destination name and directory for the complete, aligned stem set.
-    ExportStems,
+    ExportStems { insert: bool },
     /// Put WAV bytes on the system clipboard.
     Clipboard(Vec<u8>),
     /// Paste the system clipboard's audio (`Logic::paste`).
@@ -1026,7 +1026,9 @@ impl Logic {
                 }
                 StemCtl::Preview => self.preview_separation(),
                 StemCtl::Apply => self.apply_separation(),
-                StemCtl::Export => return vec![Act::ExportStems],
+                StemCtl::Export => return vec![Act::ExportStems { insert: false }],
+                StemCtl::Insert if self.hosted => return vec![Act::ExportStems { insert: true }],
+                StemCtl::Insert => {},
                 StemCtl::Cancel => {}
             }
         }
@@ -1104,6 +1106,17 @@ impl Logic {
                 self.hint = format!("Could not export stems: {e}");
                 None
             }
+        }
+    }
+
+    fn send_stems(&mut self, folder: &Path, notify: impl FnOnce() -> bool) {
+        let paths = crate::separation::Stem::ALL.map(|stem| folder.join(format!("{}.wav", stem.name())).to_string_lossy().into_owned());
+        let Some(token) = os_hostlink::post_stems(paths) else { return };
+        if notify() {
+            self.hint = "Sent the four stems to the Playlist".into();
+        } else {
+            os_hostlink::cancel_stems(token);
+            self.hint = "WAVs saved. The host did not accept the Playlist transfer.".into();
         }
     }
 
@@ -3600,10 +3613,12 @@ mod win32 {
                         }
                         repaint = true;
                     }
-                    Act::ExportStems => {
+                    Act::ExportStems { insert } => {
                         let name = self.logic.save_name();
                         if let Some(path) = file_dialog(self.hwnd, Some(&name)) {
-                            self.logic.export_stems(&path);
+                            if let Some(folder) = self.logic.export_stems(&path).filter(|_| insert) {
+                                self.logic.send_stems(&folder, || os_hostlink::to_host(self.hwnd as isize, Cmd::Audio, 0) == 1);
+                            }
                         }
                         repaint = true;
                     }
@@ -4007,10 +4022,12 @@ mod gui {
                         }
                         self.dirty = true;
                     }
-                    Act::ExportStems => {
+                    Act::ExportStems { insert } => {
                         let name = self.logic.save_name();
                         if let Some(path) = file_dialog(&self.win, Some(name)) {
-                            self.logic.export_stems(&path);
+                            if let Some(folder) = self.logic.export_stems(&path).filter(|_| insert) {
+                                self.logic.send_stems(&folder, || self.link.hosted() && self.link.to_host(Cmd::Audio, 0) == 1);
+                            }
                         }
                         self.dirty = true;
                     }
@@ -5064,13 +5081,21 @@ mod tests {
             editor.up(Btn::Left);
             acts
         };
-        assert_eq!(click(&mut editor, StemCtl::Export), [Act::ExportStems]);
+        assert_eq!(click(&mut editor, StemCtl::Export), [Act::ExportStems { insert: false }]);
         let dir = std::env::temp_dir().join(format!("tesla-stem-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let target = dir.join("Remix.wav");
         let first = editor.export_stems(target.to_str().unwrap()).unwrap();
         let second = editor.export_stems(target.to_str().unwrap()).unwrap();
         assert_ne!(first, second);
+        editor.hosted = true;
+        assert_eq!(click(&mut editor, StemCtl::Insert), [Act::ExportStems { insert: true }]);
+        editor.send_stems(&first, || false);
+        assert!(os_hostlink::take_stems().is_empty());
+        editor.send_stems(&first, || true);
+        let batch = os_hostlink::take_stems();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0], Stem::ALL.map(|stem| first.join(format!("{}.wav", stem.name())).to_string_lossy().into_owned()));
         let stems = Stem::ALL.map(|stem| {
             let file = first.join(format!("{}.wav", stem.name()));
             wav::read(&std::fs::read(file).unwrap()).unwrap()

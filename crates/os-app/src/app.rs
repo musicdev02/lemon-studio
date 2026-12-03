@@ -3171,6 +3171,14 @@ impl App {
                         self.sample_from_plugin(path, to);
                         continue;
                     }
+                    Request::AudioStems(paths) => {
+                        self.state.message = Some(match self.stems_from_plugin(paths) {
+                            Ok(()) => "Added four aligned stems to the Playlist".into(),
+                            Err(error) => error,
+                        });
+                        self.invalidate();
+                        continue;
+                    }
                     Request::Notes(row, batch) => {
                         self.notes_from_plugin_batch(row, batch);
                         continue;
@@ -5342,6 +5350,46 @@ impl App {
         });
         s.session.dirty = true;
         self.invalidate();
+    }
+
+    /// Places Tesla's exported WAVs at one song position on four playable rows, as one project edit.
+    fn stems_from_plugin(&mut self, paths: [String; 4]) -> Result<(), String> {
+        use crate::control::command::Command;
+        use crate::edit::playlist::{self, TRACKS};
+
+        let s = &mut self.state;
+        let mut timing = None;
+        for path in &paths {
+            let wave = s.session.samples.wave(&s.session.settings, path)
+                .filter(|wave| wave.frames > 0)
+                .ok_or_else(|| format!("Could not read the stem {}", Path::new(path).display()))?;
+            let stamp = (wave.frames, wave.rate);
+            if timing.is_some_and(|other| other != stamp) {
+                return Err("The stems need the same sample rate and length".into());
+            }
+            timing = Some(stamp);
+        }
+        let start = s.session.song_pos;
+        let (frames, rate) = timing.expect("four stem files");
+        let secs = frames as f64 / f64::from(rate.max(1));
+        let p = &s.session.project;
+        let ticks = (secs * p.tick_tempo(s.tempo().max(1.0)) / 60.0 * f64::from(p.ppq.max(1))).ceil() as u32;
+        let end = start.saturating_add(ticks.max(1));
+        let rows: Vec<_> = (0..TRACKS).filter(|&row| {
+            let ses = &s.session;
+            let playable = playlist::track_info(ses, row).is_none_or(|track| track.enabled && track.clip_lock.is_none());
+            let shown = playlist::group_track(ses, row).and_then(|g| playlist::track_info(ses, g)).is_none_or(|g| !g.collapsed);
+            let clear = !playlist::clips(ses).iter().any(|c| c.track == row && c.position < end && c.end() > start);
+            playable && shown && clear && crate::track_links::link(ses, row).is_none()
+        }).take(paths.len()).collect();
+        if rows.len() != paths.len() {
+            return Err("The Playlist needs four free tracks at this position".into());
+        }
+        let commands = paths.into_iter().zip(rows).map(|(path, row)| {
+            Command::AddAudioClip { path, track: row + 1, position: start, mixer: None }
+        }).collect();
+        crate::control_ui::command(s, "Add separated stems", None, commands)?;
+        Ok(())
     }
 
     /// The mouse pointer's screen position (physical px).
@@ -11646,6 +11694,98 @@ mod tests {
         let slot = saved.mixer[1].slots[0].clone().unwrap();
         assert_eq!((slot.name.as_str(), &slot.state), ("Fruity Formula Controller", &fl));
         assert_eq!(saved.controller_links, vec![link]);
+    }
+
+    #[test]
+    fn aligned_stems_share_one_playlist_undo_and_reopen_with_their_audio() {
+        use os_engine::{Engine, PlayMode, SampleLibrary};
+        use os_model::ClipSource;
+
+        const RATE: u32 = 48_000;
+        const START: u32 = 192;
+        let dir = std::env::temp_dir().join(format!("lemon-aligned-stems-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tone: Vec<f32> = (0..12_000).map(|i| {
+            if i >= 6000 {
+                return 0.0;
+            }
+            let sine = |hz: f64| (std::f64::consts::TAU * hz * i as f64 / f64::from(RATE)).sin() as f32;
+            0.10 * sine(82.0) + 0.13 * sine(330.0) + if i % 803 == 0 { 0.03 } else { 0.0 }
+        }).collect();
+        let right: Vec<_> = tone.iter().map(|v| v * 0.5).collect();
+        let params = std::sync::Arc::new(tesla::TeslaParams::default());
+        params.shared.with_doc(|doc| doc.load(tesla::sample::Sample::from_channels(RATE,
+            vec![tone.clone(), right.clone()], tesla::sample::Format::Float32), "Remix.wav"));
+        let mut editor = tesla::editor::Logic::new(params);
+        let menu = tesla::editor::MenuReq::Main(tesla::view::MenuId::Tools);
+        let separate = editor.menu(&menu).find("Separate sources…").unwrap();
+        editor.pick(&menu, separate, 0.0, 0.0);
+        let target = dir.join("Source.wav");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let folder = loop {
+            editor.poll();
+            if let Some(folder) = editor.export_stems(target.to_str().unwrap()) {
+                break folder;
+            }
+            assert!(std::time::Instant::now() < deadline, "Tesla did not export its stems");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
+        let paths = ["Voice estimate", "Bass", "Percussion", "Other"]
+            .map(|name| folder.join(format!("{name}.wav")).to_string_lossy().into_owned());
+        let mut app = App::new(None);
+        app.state.session.project = crate::locked::Locked::new(test_project());
+        app.state.set_tempo(120.0);
+        app.state.session.project.get_mut().ppq = 96;
+        app.state.session.song_pos = START;
+        let ses = &mut app.state.session;
+        let arrangement = crate::edit::playlist::arr_mut(ses);
+        arrangement.tracks[0].enabled = false;
+        let previous = crate::edit::playlist::clips(ses).to_vec();
+        let steps = ses.history.done();
+        let mut missing = paths.clone();
+        missing[3] = dir.join("Missing.wav").to_string_lossy().into_owned();
+        assert!(app.stems_from_plugin(missing).is_err());
+        assert_eq!(app.state.session.history.done(), steps);
+        assert_eq!(crate::edit::playlist::clips(&app.state.session), previous);
+
+        app.stems_from_plugin(paths.clone()).unwrap();
+        let added: Vec<_> = crate::edit::playlist::clips(&app.state.session).iter().skip(previous.len())
+            .map(|clip| (clip.id, clip.track, clip.position, clip.length, clip.source)).collect();
+        assert_eq!(added.len(), 4);
+        assert!(added.iter().zip(1..5).all(|(entry, row)| (entry.1, entry.2, entry.3) == (row, START, 48)));
+        for ((_, _, _, _, source), expected) in added.iter().zip(&paths) {
+            let ClipSource::Channel(index) = source else { panic!("audio clip") };
+            assert_eq!(app.state.session.project.channel(*index).unwrap().sample_path.as_ref(), Some(expected));
+        }
+        let render = |app: &App| {
+            let mut engine = Engine::new(&crate::rack::play_project(&app.state), &mut SampleLibrary::default(), RATE, PlayMode::Song);
+            engine.set_span(START as u64, u64::from(START + 48));
+            engine.render_all(512)
+        };
+        let audio = render(&app);
+        assert!(audio.len() >= tone.len() * 2);
+        let difference = audio.chunks_exact(2).zip(tone.iter().zip(&right))
+            .map(|(frame, (left, right))| (frame[0] - left).abs().max((frame[1] - right).abs()))
+            .fold(0.0f32, f32::max);
+        assert!(difference < 2e-7, "aligned stem reconstruction in the Playlist: {difference}");
+        assert_eq!(app.state.session.history.done(), steps + 1);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Add separated stems"));
+        assert_eq!(crate::edit::playlist::clips(&app.state.session), previous);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some("Add separated stems"));
+        assert_eq!(render(&app), audio);
+
+        let project = dir.join("Remix.lemon");
+        crate::project_io::save(&mut app.state.session, &project).0.unwrap();
+        let mut reopened = App::new(None);
+        crate::project_io::open_headless(&mut reopened.state.session, &project).unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while reopened.state.session.loading.is_some() && std::time::Instant::now() < until {
+            crate::project_io::host_tick(&mut reopened.state.session);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(reopened.state.session.loading.is_none());
+        assert_eq!(render(&reopened), audio);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The toolbar's audio editor button puts Tesla on the master track and shows it; another click shows the same

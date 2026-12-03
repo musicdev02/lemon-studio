@@ -236,6 +236,7 @@ pub enum StemCtl {
     Preview,
     Apply,
     Export,
+    Insert,
     Cancel,
 }
 
@@ -590,7 +591,7 @@ pub fn paint(c: &mut Canvas, l: &Look, w: u32, h: u32) -> Vec<Hit> {
     }
     if let Some(separation) = &l.st.separation {
         ui.hits.clear();
-        separation_panel(&mut ui, &lay, separation);
+        separation_panel(&mut ui, &lay, separation, l.hosted);
     }
     ui.hits
 }
@@ -1655,7 +1656,7 @@ fn tune_panel(ui: &mut Ui, l: &Look, lay: &Layout, draft: &crate::tune::Draft) {
     }
 }
 
-fn separation_panel(ui: &mut Ui, lay: &Layout, state: &SeparationUi) {
+fn separation_panel(ui: &mut Ui, lay: &Layout, state: &SeparationUi, hosted: bool) {
     use crate::separation::Stem;
     let (w, h) = ((lay.w - 32.0).min(492.0), 248.0);
     let p = Rect::new((lay.w - w) / 2.0, (lay.h - h) / 2.0, w, h);
@@ -1680,9 +1681,13 @@ fn separation_panel(ui: &mut Ui, lay: &Layout, state: &SeparationUi) {
         (StemCtl::Cancel, "Close", 64.0),
         (StemCtl::Preview, if state.previewing { "Stop" } else { "Preview" }, 72.0),
         (StemCtl::Apply, "Use selected", 100.0),
-        (StemCtl::Export, "Export all", 89.0),
+        (StemCtl::Export, "Export all", 72.0),
+        (StemCtl::Insert, "To Playlist", 88.0),
     ].into_iter().enumerate() {
-        let x = [20.0, 92.0, 172.0, 280.0][i];
+        if ctl == StemCtl::Insert && !hosted {
+            continue;
+        }
+        let x = [20.0, 92.0, 172.0, 280.0, 360.0][i];
         let r = Rect::new(p.x + x, p.bottom() - 43.0, width, 28.0);
         let col = ui.button(r, Target::Stems(ctl), ctl == StemCtl::Preview && state.previewing, state.ready || ctl == StemCtl::Cancel);
         ui.c.text_center(LABEL, r, col, label);
@@ -1973,6 +1978,7 @@ pub fn hint(t: &Target, l: &HintCtx) -> String {
         Target::Stems(StemCtl::Preview) => "Preview only the selected stem".into(),
         Target::Stems(StemCtl::Apply) => "Replace the selection with this stem as one Undo step".into(),
         Target::Stems(StemCtl::Export) => "Save all four stems as aligned floating-point WAV files".into(),
+        Target::Stems(StemCtl::Insert) => "Save all four WAVs and place them together in the Playlist".into(),
         Target::Stems(StemCtl::Cancel) => "Close without editing the sample".into(),
         Target::Flag(_) => "Marker / region: drag to move, right-click for options".into(),
         Target::LoopFlag => "Loop: right-click for options".into(),

@@ -153,6 +153,29 @@ pub fn take_audio() -> Vec<(String, AudioTo)> {
     OUTBOX.lock().map(|mut o| std::mem::take(&mut *o)).unwrap_or_default()
 }
 
+static STEMS: std::sync::Mutex<(u64, Vec<(u64, [String; 4])>)> = std::sync::Mutex::new((0, Vec::new()));
+
+/// Queues four already exported WAV files as one aligned audio transfer. Wake the host with `Cmd::Audio` just as
+/// for a single audio file. The returned token lets the editor withdraw its batch if the host declines it.
+pub fn post_stems(paths: [String; 4]) -> Option<u64> {
+    let mut outbox = STEMS.lock().ok()?;
+    outbox.0 = outbox.0.wrapping_add(1);
+    let token = outbox.0;
+    outbox.1.push((token, paths));
+    Some(token)
+}
+
+pub fn cancel_stems(token: u64) {
+    if let Ok(mut outbox) = STEMS.lock() {
+        outbox.1.retain(|(id, _)| *id != token);
+    }
+}
+
+/// Takes complete batches in send order. A batch never shares its placement or Undo step with another editor event.
+pub fn take_stems() -> Vec<[String; 4]> {
+    STEMS.lock().map(|mut outbox| std::mem::take(&mut outbox.1).into_iter().map(|(_, paths)| paths).collect()).unwrap_or_default()
+}
+
 /// A note for [`Cmd::Notes`]: start and end in beats from the pattern's start, key (60 = C5), velocity (0..=127).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct NoteOut {
