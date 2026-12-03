@@ -44,12 +44,13 @@ on:
         description: Completed beta packaging run to transfer to its draft release
         type: string
         default: ""
-      beta_windows_only:
-        description: Retry the Windows beta package while keeping existing Linux and macOS packages
-        type: boolean
-        default: false
-      beta_windows_artifacts_run:
-        description: Completed Windows-only beta run to combine with the original Linux and macOS packages
+      beta_rebuild_platform:
+        description: Platform to rebuild while retaining the other beta packages
+        type: choice
+        options: [all, windows, macos-arm64-cross]
+        default: all
+      beta_platform_runs:
+        description: JSON object mapping rebuilt platform job names to completed beta packaging run IDs
         type: string
         default: ""
       preview_source_run:
@@ -70,7 +71,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: ${{ inputs.beta_windows_only && 'codex-dex-beta-windows' || inputs.beta_candidate != '' && 'codex-dex-beta' || inputs.preview_source_run != '' && format('codex-dex-preview-{0}', inputs.preview_platforms) || 'release' }}
+  group: ${{ inputs.beta_rebuild_platform != '' && inputs.beta_rebuild_platform != 'all' && format('codex-dex-beta-{0}', inputs.beta_rebuild_platform) || inputs.beta_candidate != '' && 'codex-dex-beta' || inputs.preview_source_run != '' && format('codex-dex-preview-{0}', inputs.preview_platforms) || 'release' }}
   cancel-in-progress: false
 
 env:
@@ -109,8 +110,8 @@ jobs:
           test "$BRANCH_PREVIEW" = true
           test -z "$SOURCE_RUN"
 
-      - name: Check Windows beta retry scope
-        if: inputs.beta_windows_only
+      - name: Check beta platform rebuild scope
+        if: inputs.beta_rebuild_platform != '' && inputs.beta_rebuild_platform != 'all'
         env:
           CANDIDATE: ${{ inputs.beta_candidate }}
         run: test -n "$CANDIDATE"
@@ -161,12 +162,13 @@ jobs:
     strategy:
       fail-fast: ${{ !inputs.branch_preview }}
       matrix:
-        include: ${{ fromJSON(needs.plan.outputs.channel == 'beta' && inputs.beta_windows_only && '[{"name":"Windows","os":"windows-latest","platform":"windows-x86_64"}]' || needs.plan.outputs.channel == 'beta' && '[{"name":"Windows","os":"windows-latest","platform":"windows-x86_64"},{"name":"Linux","os":"ubuntu-22.04","platform":"linux-x86_64"},{"name":"macOS Apple silicon","os":"macos-latest","platform":"macos-aarch64"},{"name":"macOS Intel","os":"macos-15-intel","platform":"macos-x86_64"}]' || inputs.preview_source_run != '' && inputs.preview_platforms == 'macos' && '[{"name":"macOS","os":"macos-15-intel","platform":"macos-aarch64"}]' || inputs.preview_source_run != '' && '[{"name":"Windows","os":"windows-latest","platform":"windows-x86_64"},{"name":"Linux","os":"ubuntu-22.04","platform":"linux-x86_64"}]' || '[{"name":"Windows","os":"windows-latest","platform":"windows-x86_64"},{"name":"Linux","os":"ubuntu-22.04","platform":"linux-x86_64"},{"name":"macOS","os":"macos-latest","platform":"macos-aarch64"}]') }}
+        include: ${{ fromJSON(needs.plan.outputs.channel == 'beta' && inputs.beta_rebuild_platform == 'windows' && '[{"name":"Windows","os":"windows-latest","platform":"windows-x86_64"}]' || needs.plan.outputs.channel == 'beta' && inputs.beta_rebuild_platform == 'macos-arm64-cross' && '[{"name":"macOS Apple silicon","os":"macos-15-intel","platform":"macos-aarch64"}]' || needs.plan.outputs.channel == 'beta' && '[{"name":"Windows","os":"windows-latest","platform":"windows-x86_64"},{"name":"Linux","os":"ubuntu-22.04","platform":"linux-x86_64"},{"name":"macOS Apple silicon","os":"macos-latest","platform":"macos-aarch64"},{"name":"macOS Intel","os":"macos-15-intel","platform":"macos-x86_64"}]' || inputs.preview_source_run != '' && inputs.preview_platforms == 'macos' && '[{"name":"macOS","os":"macos-15-intel","platform":"macos-aarch64"}]' || inputs.preview_source_run != '' && '[{"name":"Windows","os":"windows-latest","platform":"windows-x86_64"},{"name":"Linux","os":"ubuntu-22.04","platform":"linux-x86_64"}]' || '[{"name":"Windows","os":"windows-latest","platform":"windows-x86_64"},{"name":"Linux","os":"ubuntu-22.04","platform":"linux-x86_64"},{"name":"macOS","os":"macos-latest","platform":"macos-aarch64"}]') }}
     env:
       LEMON_CHANNEL: ${{ needs.plan.outputs.channel }}
       LEMON_VERSION: ${{ needs.plan.outputs.version }}
       LEMON_UPDATE_KEY: ${{ vars.MINISIGN_PUBLIC_KEY }}
       PLATFORM: ${{ matrix.platform }}
+      BETA_REBUILD_PLATFORM: ${{ inputs.beta_rebuild_platform }}
     defaults:
       run:
         shell: bash
@@ -184,7 +186,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: release
-          cache-on-failure: ${{ inputs.beta_windows_only || inputs.preview_source_run != '' && inputs.preview_platforms == 'macos' }}
+          cache-on-failure: ${{ inputs.beta_rebuild_platform != '' && inputs.beta_rebuild_platform != 'all' || inputs.preview_source_run != '' && inputs.preview_platforms == 'macos' }}
 
       # First, so that Lemon Studio is built carrying it (crates/os-app/build.rs reads LEMON_UPDATER).
       - name: Build the updater
@@ -215,7 +217,7 @@ jobs:
             export LEMON_BRIDGE32="$GITHUB_WORKSPACE/target/i686-pc-windows-msvc/release/lemonstudio-bridge32.exe"
           fi
           if [ "$RUNNER_OS" = macOS ]; then
-            if [ "$RUNNER_ARCH" = X64 ] && [ -n "${{ needs.plan.outputs.source_sha }}" ]; then
+            if [ "$RUNNER_ARCH" = X64 ] && { [ -n "${{ needs.plan.outputs.source_sha }}" ] || [ "$BETA_REBUILD_PLATFORM" = macos-arm64-cross ]; }; then
               # Apple silicon preview from the separate Intel runner pool.
               log="$RUNNER_TEMP/macos-preview-build.log"
               build_macos_preview() {
@@ -330,7 +332,12 @@ jobs:
                 *) exit 1 ;;
               esac
               test "$(lipo -archs "$executable")" = "$arch"
-              test "$("$executable" --version)" = "$expected"
+              if [ "$BETA_REBUILD_PLATFORM" = macos-arm64-cross ]; then
+                test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$app/Contents/Info.plist")" = "$LEMON_VERSION"
+                echo 'Checked the cross-built Apple silicon bundle architecture, signature and version.'
+              else
+                test "$("$executable" --version)" = "$expected"
+              fi
               ;;
           esac
 
@@ -371,7 +378,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       SOURCE_RUN: ${{ inputs.beta_artifacts_run }}
-      WINDOWS_RUN: ${{ inputs.beta_windows_artifacts_run }}
+      PLATFORM_RUNS: ${{ inputs.beta_platform_runs }}
       CANDIDATE: ${{ inputs.beta_candidate }}
     steps:
       - name: Attach the existing packages to the draft release
@@ -379,11 +386,16 @@ jobs:
           set -euo pipefail
           test "$GITHUB_REF" = refs/heads/codex-dex
           [[ "$SOURCE_RUN" =~ ^[0-9]+$ && "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]]
+          overrides='{}'
+          if [ -n "$PLATFORM_RUNS" ]; then
+            overrides=$(jq -ce 'select(type == "object" and all(to_entries[];
+              (.key | IN("Windows", "macOS Apple silicon")) and (.value | tostring | test("^[0-9]+$"))))' <<< "$PLATFORM_RUNS")
+          fi
           source="repos/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN"
-          source_sha=$(gh api "$source" | jq -er --arg sha "$CANDIDATE" --arg windows "$WINDOWS_RUN" '
+          source_sha=$(gh api "$source" | jq -er --arg sha "$CANDIDATE" --argjson overrides "$overrides" '
             select(.head_branch == "codex-dex" and .event == "workflow_dispatch" and
               .path == ".github/workflows/release.yml" and .status == "completed" and
-              (if $windows == "" then .head_sha == $sha and .conclusion == "success"
+              (if $overrides == {} then .head_sha == $sha and .conclusion == "success"
                else .conclusion == "success" or .conclusion == "failure" end)) | .head_sha
           ')
           verified_jobs() {
@@ -393,30 +405,39 @@ jobs:
               | sort == ($expected | sort)
             ' >/dev/null
           }
-          if [ -n "$WINDOWS_RUN" ]; then
-            [[ "$WINDOWS_RUN" =~ ^[0-9]+$ && "$source_sha" =~ ^[0-9a-f]{40}$ ]]
-            gh api "repos/$GITHUB_REPOSITORY/compare/$source_sha...$CANDIDATE" | jq -e '
+          same_app_source() {
+            [[ "$1" =~ ^[0-9a-f]{40}$ ]]
+            gh api "repos/$GITHUB_REPOSITORY/compare/$1...$CANDIDATE" | jq -e '
               (.status == "ahead" or .status == "identical") and
               all(.files[]; .filename == ".github/workflows/release.yml")
             ' >/dev/null
-            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$WINDOWS_RUN" | jq -e --arg sha "$CANDIDATE" '
-              .head_branch == "codex-dex" and .event == "workflow_dispatch" and
-              .path == ".github/workflows/release.yml" and .head_sha == $sha and .conclusion == "success"
-            ' >/dev/null
-            verified_jobs "$SOURCE_RUN" '["Linux", "macOS Apple silicon", "macOS Intel"]'
-            verified_jobs "$WINDOWS_RUN" '["Windows"]'
-          else
-            verified_jobs "$SOURCE_RUN" '["Linux", "Windows", "macOS Apple silicon", "macOS Intel"]'
+          }
+          if [ "$overrides" != '{}' ]; then
+            same_app_source "$source_sha"
           fi
+          expected=$(jq -cn --argjson overrides "$overrides" \
+            '["Linux", "Windows", "macOS Apple silicon", "macOS Intel"] - ($overrides | keys)')
+          verified_jobs "$SOURCE_RUN" "$expected"
+          while IFS=$'\t' read -r platform run; do
+            replacement_sha=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" | jq -er '
+              select(.head_branch == "codex-dex" and .event == "workflow_dispatch" and
+                .path == ".github/workflows/release.yml" and .conclusion == "success") | .head_sha
+            ')
+            same_app_source "$replacement_sha"
+            verified_jobs "$run" "$(jq -cn --arg platform "$platform" '[$platform]')"
+          done < <(jq -r 'to_entries[] | [.key,.value] | @tsv' <<< "$overrides")
           tag="codex-dex-beta-${CANDIDATE:0:8}"
           gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,targetCommitish |
             jq -e --arg sha "$CANDIDATE" '.isDraft and .isPrerelease and .targetCommitish == $sha' >/dev/null
 
           dist=$(mktemp -d)
-          for platform in linux-x86_64 macos-aarch64 macos-x86_64; do
+          for platform in linux-x86_64 macos-x86_64; do
             gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name "$platform" --dir "$dist"
           done
-          gh run download "${WINDOWS_RUN:-$SOURCE_RUN}" --repo "$GITHUB_REPOSITORY" --name windows-x86_64 --dir "$dist"
+          windows_run=$(jq -r --arg source "$SOURCE_RUN" '.Windows // $source' <<< "$overrides")
+          arm_run=$(jq -r --arg source "$SOURCE_RUN" '."macOS Apple silicon" // $source' <<< "$overrides")
+          gh run download "$windows_run" --repo "$GITHUB_REPOSITORY" --name windows-x86_64 --dir "$dist"
+          gh run download "$arm_run" --repo "$GITHUB_REPOSITORY" --name macos-aarch64 --dir "$dist"
           cd "$dist"
           arm=(LemonStudio-*-macos-aarch64.zip)
           intel=(LemonStudio-*-macos-x86_64.zip)
