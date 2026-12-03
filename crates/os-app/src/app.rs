@@ -1476,6 +1476,11 @@ enum PianoControlPaint {
     Reset,
 }
 
+enum PianoWheelEdit {
+    Time,
+    Property { fine: bool },
+}
+
 pub struct App {
     pub state: State,
     pub(crate) piano_script: Option<crate::piano_script::Pending>,
@@ -8216,8 +8221,8 @@ impl App {
         }
     }
 
-    /// Adjust the visible note property without scrolling or zooming the score.
-    fn wheel_piano_note(&mut self, delta: f32, fine: bool) {
+    /// Nudge notes or adjust their visible property without scrolling or zooming the score.
+    fn wheel_piano_note(&mut self, delta: f32, edit: PianoWheelEdit) {
         if !delta.is_finite() || delta == 0.0 || self.drag.is_some() {
             return;
         }
@@ -8226,17 +8231,31 @@ impl App {
         let (x, y) = self.mouse;
         let Some(hovered) = piano::note_at(&self.state, &g, x, y) else { return };
         let s = &mut self.state;
+        let ch = piano::channel(s);
+        let mut selected = s.piano.selection(s.pattern(), ch);
+        if !selected.contains(&hovered) {
+            selected = vec![hovered];
+        }
+        let notches = delta.abs().round().max(1.0);
+        let fine = match edit {
+            PianoWheelEdit::Time => {
+                if crate::enable_groups::on() && let Some(ch) = ch {
+                    piano::expand_groups(piano::notes(&s.session), ch, &mut selected);
+                }
+                let ticks = (f64::from(notches) / f64::from(g.ppt)).round().clamp(1.0, f64::from(u32::MAX)) as i64;
+                let dt = if delta > 0.0 { ticks } else { -ticks };
+                piano::shift(s, &selected, dt, 0);
+                return;
+            }
+            PianoWheelEdit::Property { fine } => fine,
+        };
         let lane = s.piano.lane;
         let step = match (lane, fine) {
             (_, true) | (piano::Lane::Repeat, false) => 1.0,
             (piano::Lane::FinePitch, false) => 10.0,
             _ => 4.0,
         };
-        let change = delta.signum() * delta.abs().round().max(1.0) * step;
-        let mut selected = s.piano.selection(s.pattern(), piano::channel(s));
-        if !selected.contains(&hovered) {
-            selected = vec![hovered];
-        }
+        let change = delta.signum() * notches * step;
 
         let notes = piano::notes(&s.session);
         let changes: Vec<_> = selected.into_iter().filter_map(|i| {
@@ -8525,9 +8544,15 @@ impl App {
             piano::zoom_time(&mut self.state, &g, x, from, dy + dx);
             return Some(Win::PianoRoll);
         }
-        if matches!(area, Some(Action::PianoNote(_))) && self.alt && !shift && !self.state.piano.lane.is_channel() {
-            self.wheel_piano_note(dy + dx, ctrl);
-            return None;
+        if matches!(area, Some(Action::PianoNote(_))) && self.alt {
+            if shift && !ctrl {
+                self.wheel_piano_note(dy + dx, PianoWheelEdit::Time);
+                return None;
+            }
+            if !shift && !self.state.piano.lane.is_channel() {
+                self.wheel_piano_note(dy + dx, PianoWheelEdit::Property { fine: ctrl });
+                return None;
+            }
         }
         if matches!(area, Some(Action::PianoGrid | Action::PianoNote(_) | Action::PianoKeys | Action::PianoVelocity)) {
             let Some(g) = self.piano_geom() else { return None };
@@ -20231,6 +20256,131 @@ mod tests {
         app.undo_key(false);
         assert_eq!((score(&app), scheduled(&app)), (original, velocity));
         assert_eq!(sound(&app), audio);
+        assert_eq!(app.state.session.history.done, history);
+        std::fs::remove_file(wav).unwrap();
+    }
+
+    #[test]
+    fn piano_shift_alt_wheel_nudges_the_hovered_selection_and_groups() {
+        use os_engine::{Engine, PlayMode, SampleLibrary, scheduled_notes};
+        use os_model::{Clip, ClipSource};
+
+        struct RestoreGroups(bool);
+        impl Drop for RestoreGroups {
+            fn drop(&mut self) {
+                if crate::enable_groups::on() != self.0 {
+                    crate::enable_groups::toggle();
+                }
+            }
+        }
+        let _restore = RestoreGroups(crate::enable_groups::on());
+        let (mut app, mut canvas) = piano_with_note(100);
+        if !crate::enable_groups::on() {
+            app.act(Action::EnableGroups);
+        }
+        let row = app.state.selected_channel;
+        let channel = piano::channel(&app.state).unwrap();
+        let ghost = app.state.session.project.channels[0].index;
+        let pattern = app.state.pattern();
+        let note = |channel, position, key, group| Note {
+            key, length: 36, velocity: 79, release: 39, fine_pitch: 122, pan: 71, unk14: group, ..Note::step(channel, position)
+        };
+        piano::pattern_mut(&mut app.state.session).notes = vec![
+            note(channel, 96, 60, 7), note(channel, 97, 62, 0), note(ghost, 120, 64, 7),
+            note(channel, 168, 60, 0), note(channel, 240, 67, 7), note(channel, 276, 70, 0),
+        ];
+        crate::edit::playlist::arr_mut(&mut app.state.session).clips = vec![Clip::new(500, 384, 0, ClipSource::Pattern(pattern))];
+        let wav = std::env::temp_dir().join(format!("lemon-piano-wheel-nudge-{}.wav", std::process::id()));
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&wav).unwrap(), 48_000, &[0.25; 4_096]).unwrap();
+        app.state.session.project.get_mut().channels[row].sample_path = Some(wav.to_string_lossy().into_owned());
+        app.state.piano.px_per_beat = f32::from(app.state.session.project.ppq) / 2.0;
+        app.state.piano.snap = crate::snap::EditorSnap::Grid(crate::playlist::Snap::Beat);
+        app.mark_saved();
+        let score = |app: &App| app.state.session.project.pattern(pattern).unwrap().notes.iter()
+            .map(|n| (*n, n.id.0)).collect::<Vec<_>>();
+        let schedule = |app: &App| scheduled_notes(&app.state.session.project, PlayMode::Song);
+        let render = |app: &App| {
+            let project = crate::rack::play_project(&app.state);
+            Engine::new(&project, &mut SampleLibrary::default(), 48_000, PlayMode::Song).render_all(512)
+        };
+        let original = score(&app);
+        let gates = schedule(&app);
+        let audio = render(&app);
+        assert!(audio.iter().any(|sample| sample.abs() > 0.01));
+        let edited = |changes: &[usize], dt: i32| {
+            let mut expected = original.clone();
+            for &i in changes {
+                expected[i].0.position = expected[i].0.position.checked_add_signed(dt).unwrap();
+            }
+            expected.sort_by_key(|(n, _)| (n.position, n.channel));
+            expected
+        };
+
+        frame(&mut app, &mut canvas, None);
+        let g = app.piano_geom().unwrap();
+        assert_eq!(g.ppt, 0.5);
+        let y = |key| g.y_of(key) + g.row * 0.5;
+        app.ctrl = true;
+        app.mouse_move(g.x_of(72.0), y(61));
+        app.mouse_down();
+        app.mouse_move(g.x_of(196.0), y(59));
+        app.mouse_up();
+        app.ctrl = false;
+        let selected = |app: &App| app.state.piano.selection(pattern, Some(channel)).into_iter()
+            .map(|i| piano::notes(&app.state.session)[i].id.0).collect::<Vec<_>>();
+        let selected_ids = vec![original[0].1, original[3].1];
+        assert_eq!(selected(&app), selected_ids);
+        let history = app.state.session.history.done;
+        frame(&mut app, &mut canvas, None);
+        let nudge = |app: &mut App, tick, key, delta| {
+            app.mouse_move(g.x_of(tick), y(key));
+            app.alt = true;
+            app.wheel(0.0, delta, true, false);
+            app.alt = false;
+        };
+        let scroll = app.state.piano.scroll_x;
+        nudge(&mut app, 110.0, 60, 1.0);
+        let moved = edited(&[0, 3, 4], 2);
+        assert_eq!(score(&app), moved, "the wheel must move the hovered selection and same-channel group by one pixel");
+        assert_eq!(app.state.piano.scroll_x, scroll);
+        assert_eq!(selected(&app), selected_ids);
+        assert_eq!(app.state.session.history.done, history + 1);
+        let mut moved_gates = gates.clone();
+        for n in &mut moved_gates {
+            if n.2 == row && [60, 67].contains(&n.3) {
+                n.0 += 2;
+            }
+        }
+        moved_gates.sort_by_key(|n| n.0);
+        assert_eq!(schedule(&app), moved_gates);
+        let rendered = render(&app);
+        assert!(rendered.iter().zip(&audio).any(|(after, before)| (after - before).abs() > 0.01),
+            "the registered gates change the rendered song");
+
+        let path = std::env::temp_dir().join(format!("lemon-piano-wheel-nudge-{}.lemon", std::process::id()));
+        app.save_to(path.clone());
+        let mut reopened = App::new(None);
+        crate::project_io::open_headless(&mut reopened.state.session, &path).unwrap();
+        assert_eq!((score(&reopened), schedule(&reopened)), (moved, moved_gates));
+        assert_eq!(render(&reopened), rendered);
+        std::fs::remove_file(path).unwrap();
+        app.undo_key(false);
+        assert_eq!((score(&app), schedule(&app)), (original.clone(), gates));
+        assert_eq!(render(&app), audio);
+        assert_eq!(app.state.session.history.done, history);
+
+        app.state.piano.select(pattern, channel, vec![0, 3]);
+        frame(&mut app, &mut canvas, None);
+        nudge(&mut app, 250.0, 67, -1.0);
+        assert_eq!(score(&app), edited(&[0, 4], -2), "hovering an unselected note moves just its group");
+        assert_eq!(selected(&app), selected_ids);
+        assert_eq!(app.state.session.history.done, history + 1);
+        app.undo_key(false);
+        frame(&mut app, &mut canvas, None);
+        app.mouse_move(g.x_of(110.0), y(60));
+        app.wheel(0.0, -1.0, true, false);
+        assert!(app.state.piano.scroll_x > scroll || app.smooth.running(), "ordinary Shift-wheel still scrolls");
+        assert_eq!(score(&app), original);
         assert_eq!(app.state.session.history.done, history);
         std::fs::remove_file(wav).unwrap();
     }

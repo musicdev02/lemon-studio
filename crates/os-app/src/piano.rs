@@ -1026,10 +1026,12 @@ pub fn targets(s: &State) -> Vec<usize> {
     notes(&s.session).iter().enumerate().filter(|(_, n)| Some(n.channel) == ch).map(|(i, _)| i).collect()
 }
 
-/// Move notes by `dt` ticks and `dk` keys; refused (false) when any would leave tick 0 / the key range.
+/// Move notes by `dt` ticks and `dk` keys if their time spans and keys stay in range.
 pub fn shift(s: &mut State, idx: &[usize], dt: i64, dk: i32) -> bool {
     let ok = idx.iter().filter_map(|&i| notes(&s.session).get(i)).all(|n| {
-        i64::from(n.position) + dt >= 0 && (0..=TOP_KEY).contains(&(i32::from(n.key) + dk))
+        let last = i64::from(u32::MAX - shown_len(&s.session, n));
+        (0..=last).contains(&i64::from(n.position).saturating_add(dt))
+            && (0..=TOP_KEY).contains(&i32::from(n.key).saturating_add(dk))
     });
     if !ok || idx.is_empty() {
         return false;
