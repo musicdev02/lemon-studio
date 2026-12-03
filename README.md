@@ -11,13 +11,13 @@
 <p>
   <a href="https://github.com/ItsAlphaNeon/Lemon-Studio/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/ItsAlphaNeon/Lemon-Studio/ci.yml?branch=main&style=flat-square&label=CI"></a>
   <a href="LICENSE"><img alt="License: GPL-3.0-or-later" src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue?style=flat-square"></a>
-  <img alt="Status: pre-alpha" src="https://img.shields.io/badge/status-pre--alpha-ffe066?style=flat-square">
+  <img alt="Status: beta" src="https://img.shields.io/badge/status-beta-80c8ff?style=flat-square">
   <a href="https://discord.gg/yC2uCuGs3M"><img alt="Discord" src="https://img.shields.io/badge/discord-join_the_server-5865f2?style=flat-square&logo=discord&logoColor=white"></a>
 </p>
 
 <p>
   <a href="https://getlemonstudio.app/"><b>Website</b></a> ·
-  <a href="https://github.com/tomasedisonn80/LM-STUDIO/releases/tag/codex-dex-preview-c6deb089"><b>Download</b></a> ·
+  <a href="https://github.com/tomasedisonn80/LM-STUDIO/releases/tag/codex-dex-beta-1835fc5a"><b>Download</b></a> ·
   <a href="https://getlemonstudio.app/wiki/"><b>Wiki</b></a> ·
   <a href="https://discord.gg/yC2uCuGs3M"><b>Discord</b></a>
 </p>
@@ -36,9 +36,9 @@ Lemon Studio is a pattern-based music production program. You build patterns in 
 them out as a song in the arranger, and mix them in the mixer. It comes with its own instruments and effects, and it
 loads your CLAP, VST3 and VST2 plugins.
 
-> [!WARNING]
-> **Lemon Studio is pre-alpha.** Expect missing features and breaking changes. Greyed-out controls aren't implemented
-> yet. Keep backups of anything you care about.
+> [!NOTE]
+> **The `codex-dex` branch is in beta.** It is ready for testing everyday production workflows. Greyed-out controls
+> indicate features still in development. Keep backups of projects you use with the beta.
 
 ## Features
 
@@ -130,13 +130,16 @@ The CI workflow covers Windows, Linux and macOS.
 
 ### Download
 
-These `codex-dex` preview builds are available for manual installation. Automatic updates are disabled.
+Install Lemon Studio 0.0.1 beta manually from the `codex-dex` release. The Linux build passed recording,
+recovery, and export checks. The Windows and Apple silicon macOS packages passed platform startup checks.
 
 | Platform | Download |
 |---|---|
-| Windows x64 | [LemonStudio.exe](https://github.com/tomasedisonn80/LM-STUDIO/releases/download/codex-dex-preview-c6deb089/LemonStudio.exe) |
-| macOS Apple silicon | [App ZIP](https://github.com/tomasedisonn80/LM-STUDIO/releases/download/codex-dex-preview-c6deb089/LemonStudio-2026.12.2.1-macos-aarch64.zip) |
-| Linux x64 | [LemonStudio.AppImage](https://github.com/tomasedisonn80/LM-STUDIO/releases/download/codex-dex-preview-c6deb089/LemonStudio.AppImage) |
+| Windows x64 | [LemonStudio.exe](https://github.com/tomasedisonn80/LM-STUDIO/releases/download/codex-dex-beta-1835fc5a/LemonStudio.exe) |
+| macOS Apple silicon | [App ZIP](https://github.com/tomasedisonn80/LM-STUDIO/releases/download/codex-dex-beta-1835fc5a/LemonStudio-0.0.1-macos-aarch64.zip) |
+| Linux x64 | [LemonStudio.AppImage](https://github.com/tomasedisonn80/LM-STUDIO/releases/download/codex-dex-beta-1835fc5a/LemonStudio.AppImage) |
+
+[SHA-256 checksums](https://github.com/tomasedisonn80/LM-STUDIO/releases/download/codex-dex-beta-1835fc5a/SHA256SUMS)
 
 ### Build from source
 
@@ -163,7 +166,7 @@ Start with the [getting started guide](https://getlemonstudio.app/wiki/getting-s
 
 ## Plans
 
-### The first alpha
+### The first upstream alpha
 
 ✅ done · 🚧 in progress · ⏳ not started
 
@@ -177,7 +180,7 @@ Start with the [getting started guide](https://getlemonstudio.app/wiki/getting-s
 | Tag `v0.1.0`, the first alpha | ⏳ |
 
 Nightly builds come first. Tagged releases follow once the [alpha checklist](docs/alpha-checklist.md) is done. Every
-`0.x` release is an alpha, and `v1.0.0` will be the first stable release.
+upstream `0.x` release is an alpha, and `v1.0.0` will be the first stable release.
 
 ### After the alpha
 
