@@ -192,6 +192,75 @@ mod tests {
     }
 
     #[test]
+    fn closing_waits_for_both_canceled_mixer_recording_wavs() {
+        use std::time::{Duration, Instant};
+
+        for reopen in [false, true] {
+            let dir = std::env::temp_dir().join(format!("lemon-cancel-mixer-{}-{reopen}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("Before recording.lemon");
+            let mut app = App::new(None);
+            let mut project = crate::projects::test_project();
+            project.ppq = 96;
+            project.tempo = Some(120.0);
+            project.data_folder = Some(os_model::DataFolder { choice: os_model::DataFolder::RELATIVE, folder: String::new() });
+            project.mixer[1].name = Some("Lead".into());
+            project.mixer[2].name = Some("Room".into());
+            app.state.session.project = crate::locked::Locked::new(project);
+            app.state.set_song_mode(true);
+            app.arm_tracks(&[1, 2], true);
+            crate::project_io::save(&mut app.state.session, &path).0.unwrap();
+            let channels = app.state.session.project.channels.len();
+            let history = app.state.session.history.done();
+            app.state.session.transport.pretend_at(0.0, true);
+            app.state.session.rec.armed = true;
+            app.track_rec_tick();
+            let tap = app.state.session.track_rec.as_ref().unwrap().takes.clone();
+            let lead = [0.2, -0.4].repeat(250);
+            let room = [0.3, 0.1].repeat(250);
+            for tick in 0..16 {
+                tap.push(1, tick, &lead);
+                tap.push(2, tick, &room);
+            }
+            assert!(app.cancel_recording().contains("Captured audio is kept"));
+            // A logical take canceled while two writers were active cannot appear in a reopened project.
+            if reopen {
+                crate::project_io::open_headless(&mut app.state.session, &path).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while app.state.session.loading.is_some() && Instant::now() < deadline {
+                    crate::project_io::host_tick(&mut app.state.session);
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                assert!(app.state.session.loading.is_none());
+            }
+            app.ask_discard("closing", crate::dialog::Next::Close);
+            assert!(!app.want_exit, "closing must wait for every canceled mixer writer");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !app.want_exit && Instant::now() < deadline {
+                app.tick();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(app.want_exit);
+
+            let session = &app.state.session;
+            assert!(!crate::track_rec::busy(session));
+            assert_eq!(session.project.channels.len(), channels);
+            assert!(crate::playlist::clips(session).is_empty());
+            assert_eq!(session.history.done(), history);
+            let files: Vec<_> = std::fs::read_dir(dir.join("Recorded")).unwrap().map(|entry| entry.unwrap().path()).collect();
+            assert_eq!(files.len(), 2, "both tracks finished and no part files remain");
+            for (leaf, left, right) in [("_Lead.wav", 0.2, -0.4), ("_Room.wav", 0.3, 0.1)] {
+                let source = files.iter().find(|path| path.file_name().unwrap().to_str().unwrap().ends_with(leaf)).unwrap();
+                let pcm = os_engine::sample::load(source).unwrap();
+                assert_eq!(pcm.frames(), 4000);
+                assert!(pcm.left.iter().all(|&v| v == left));
+                assert!(pcm.right.iter().all(|&v| v == right));
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
     fn a_new_mixer_take_starts_before_the_previous_files_are_ready() {
         let mut app = App::new(None);
         app.state.set_song_mode(true);
