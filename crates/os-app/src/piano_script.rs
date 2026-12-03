@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
-//! Run local Python scripts against an isolated copy of one channel's Piano Roll notes.
+//! Run local Python scripts against a detached copy of the pattern markers and one channel's notes.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -14,14 +14,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
-use os_model::Note;
+use os_model::{Note, TimeMarker};
 use serde::{Deserialize, Serialize};
 
 use crate::app::{App, State, Win};
-use crate::control::command::NoteIn;
+use crate::control::command::{Command as ScoreCommand, NoteIn, Region};
 use crate::dialog::{self, Kind, Then};
 use crate::filedlg::{FileDlg, Mode};
 use crate::note_batch::{self, Target};
+
+mod marker;
 
 const SCRIPT_LIMIT: u64 = 1024 * 1024;
 const RESULT_LIMIT: u64 = 16 * 1024 * 1024;
@@ -33,8 +35,9 @@ enum Operation { Inspect, Preview, Apply }
 
 struct Context {
     target: Target,
-    original: Vec<WireNote>,
-    ppq: u16,
+    original: WireScore,
+    markers: Vec<TimeMarker>,
+    timebase: (u16, u16, u16),
     path: PathBuf,
 }
 
@@ -53,7 +56,7 @@ impl Drop for Pending {
 
 #[derive(Debug, Deserialize)]
 struct Report {
-    notes: Option<Vec<WireNote>>,
+    score: Option<WireScore>,
     dialog: Option<Parameters>,
     output: String,
     error: Option<String>,
@@ -106,7 +109,13 @@ pub struct Form {
     pub status: String,
     context: Arc<Context>,
     program: Arc<str>,
-    draft: Option<(Vec<WireNote>, String)>,
+    draft: Option<(WireScore, String)>,
+}
+
+#[derive(Debug, Deserialize, Serialize, PartialEq)]
+struct WireScore {
+    notes: Vec<WireNote>,
+    markers: Vec<marker::Marker>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
@@ -209,6 +218,15 @@ fn snapshot(s: &State, target: Target) -> Vec<WireNote> {
         .map(|(i, note)| WireNote::from_note(note, picked.contains(&i))).collect()
 }
 
+fn markers(s: &State) -> &[TimeMarker] {
+    s.session.project.pattern(s.pattern()).map_or(&[], |p| &p.markers)
+}
+
+fn timebase(s: &State) -> (u16, u16, u16) {
+    let (tsnum, tsden) = s.session.project.signature().unwrap_or((4, 4));
+    (s.session.project.ppq, tsnum, tsden)
+}
+
 pub fn start(app: &mut App, target: Target, path: PathBuf) {
     if app.piano_script.is_some() {
         app.say("A Piano Roll script is still running".into());
@@ -218,12 +236,18 @@ pub fn start(app: &mut App, target: Target, path: PathBuf) {
         app.say("The piano roll's pattern or channel changed".into());
         return;
     }
-    let original = snapshot(&app.state, target);
-    if original.len() > NOTES_LIMIT {
+    let notes = snapshot(&app.state, target);
+    if notes.len() > NOTES_LIMIT {
         app.say(format!("Piano Roll scripts support at most {NOTES_LIMIT} notes in one channel"));
         return;
     }
-    let context = Arc::new(Context { target, original, ppq: app.state.session.project.ppq, path });
+    let markers = markers(&app.state).to_vec();
+    if markers.len() > marker::LIMIT {
+        app.say(format!("Piano Roll scripts support at most {} markers in a pattern", marker::LIMIT));
+        return;
+    }
+    let original = WireScore { notes, markers: marker::Marker::snapshot(&markers) };
+    let context = Arc::new(Context { target, original, markers, timebase: timebase(&app.state), path });
     launch(app, context, None, Operation::Inspect);
 }
 
@@ -238,7 +262,7 @@ fn launch(app: &mut App, context: Arc<Context>, supplied: Option<(Arc<str>, serd
                 Some((program, values)) => (program, Some(values)),
                 None => (load(&input.path)?, None),
             };
-            let report = run_source(&input.path, &program, input.ppq, &input.original, values, TIMEOUT, &stop)?;
+            let report = run_source(&input.path, &program, input.timebase, &input.original, values, TIMEOUT, &stop)?;
             Ok((report, program))
         })();
         let _ = tx.send(data);
@@ -271,8 +295,8 @@ pub(crate) fn request(app: &mut App, apply: bool) {
         return;
     }
     if apply {
-        if let Some((notes, output)) = ready {
-            let result = commit(&mut app.state, &context, notes);
+        if let Some((score, output)) = ready {
+            let result = commit(&mut app.state, &context, score);
             finish_form(app, result, &output);
             return;
         }
@@ -364,19 +388,23 @@ pub fn tick(app: &mut App) {
         app.invalidate();
         return;
     }
-    let Some(notes) = report.notes else { return report_failure(app, "Python returned no notes".into(), &report.output) };
+    let Some(score) = report.score else { return report_failure(app, "Python returned no score".into(), &report.output) };
     if pending.operation == Operation::Preview {
-        let result = preview(&mut app.state, context, &notes);
+        let marker_changes = score.markers != context.original.markers;
+        let result = preview(&mut app.state, context, &score);
         if let Err(error) = result { return report_failure(app, error, &report.output); }
         if !report.output.trim().is_empty() {
             app.append_script_output("Piano Roll script preview", &report.output);
         }
         let form = app.state.piano_dlg.script.as_mut().expect("checked");
         form.status = if report.output.trim().is_empty() { "Preview ready".into() } else { report.output.trim().into() };
-        form.draft = Some((notes, report.output));
+        if marker_changes {
+            form.status.push_str("\nMarker changes will appear on Apply");
+        }
+        form.draft = Some((score, report.output));
         app.invalidate();
     } else {
-        let result = commit(&mut app.state, context, notes);
+        let result = commit(&mut app.state, context, score);
         finish_form(app, result, &report.output);
     }
 }
@@ -433,8 +461,8 @@ fn message_excerpt(content: &str) -> String {
 }
 
 fn unchanged(s: &mut State, context: &Context) -> bool {
-    Target::current(s) == Some(context.target) && s.session.project.ppq == context.ppq
-        && snapshot(s, context.target) == context.original
+    Target::current(s) == Some(context.target) && timebase(s) == context.timebase
+        && snapshot(s, context.target) == context.original.notes && markers(s) == context.markers
 }
 
 fn command(s: &State, target: Target, notes: Vec<WireNote>) -> Result<(Vec<NoteIn>, Vec<bool>), String> {
@@ -454,20 +482,60 @@ fn command(s: &State, target: Target, notes: Vec<WireNote>) -> Result<(Vec<NoteI
     Ok((command, selected))
 }
 
-fn commit(s: &mut State, context: &Context, notes: Vec<WireNote>) -> Result<(), String> {
-    if notes == context.original { return Ok(()); }
-    let (notes, selected) = command(s, context.target, notes)?;
-    let ids = note_batch::replace(s, context.target, notes, "Run piano roll script")?;
-    select(s, context.target, ids, selected);
-    Ok(())
+fn commit(s: &mut State, context: &Context, score: WireScore) -> Result<(), String> {
+    if score == context.original { return Ok(()); }
+    let marks = marker::Marker::validate(score.markers, &context.markers)?;
+    let notes_changed = score.notes != context.original.notes;
+    let target = context.target;
+    if marks == context.markers {
+        if notes_changed {
+            let (notes, selected) = command(s, target, score.notes)?;
+            let ids = note_batch::replace(s, target, notes, "Run piano roll script")?;
+            select(s, target, ids, selected);
+        }
+        return Ok(());
+    }
+
+    let notes = notes_changed.then(|| command(s, target, score.notes)).transpose()?;
+    crate::control_ui::edit(s, "Run piano roll script", Region::Project, |s| {
+        let number = s.pattern();
+        let old_len = s.session.project.pattern_length(number);
+        let (pattern, creation_undo) = if let Some(id) = target.pattern_id() {
+            (id, Vec::new())
+        } else {
+            let add = ScoreCommand::AddPattern { name: None, color: None, number: Some(number) };
+            let (results, undo) = crate::control_ui::run(s, vec![add])?;
+            (results[0]["pattern"].as_u64().expect("AddPattern returns its ID") as u32, undo)
+        };
+        if let Some((notes, selected)) = notes {
+            let set = ScoreCommand::SetNotes { pattern, channel: Some(target.channel), notes };
+            match crate::control_ui::run(s, vec![set]) {
+                Ok((results, _)) => {
+                    let ids = serde_json::from_value(results[0]["notes"].clone()).expect("SetNotes returns note IDs");
+                    select(s, target, ids, selected);
+                }
+                Err(error) => {
+                    if !creation_undo.is_empty() {
+                        crate::control_ui::run(s, creation_undo)?;
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        crate::piano::pattern_mut(&mut s.session).markers = marks;
+        crate::edit::playlist::refit_pattern_clips(&mut s.session, number, old_len);
+        Ok(())
+    })
 }
 
-fn preview(s: &mut State, context: &Context, notes: &[WireNote]) -> Result<(), String> {
+fn preview(s: &mut State, context: &Context, score: &WireScore) -> Result<(), String> {
+    marker::Marker::validate(score.markers.clone(), &context.markers)?;
+    if score.notes == context.original.notes { return Ok(()); }
     let target = context.target;
     let Some(pattern) = target.pattern_id() else { return Err("Apply to create this pattern before previewing it".into()) };
-    let (notes, selected) = command(s, target, notes.to_vec())?;
+    let (notes, selected) = command(s, target, score.notes.clone())?;
     crate::piano_dlg::script_preview(s, |s| {
-        let command = crate::control::command::Command::SetNotes { pattern, channel: Some(target.channel), notes };
+        let command = ScoreCommand::SetNotes { pattern, channel: Some(target.channel), notes };
         let (results, _) = crate::control_ui::run(s, vec![command])?;
         let ids = serde_json::from_value(results[0]["notes"].clone()).expect("SetNotes returns note IDs");
         select(s, target, ids, selected);
@@ -493,15 +561,17 @@ fn load(path: &Path) -> Result<Arc<str>, String> {
 
 #[cfg(test)]
 fn run_file(path: &Path, ppq: u16, notes: Vec<WireNote>, timeout: Duration, cancelled: &AtomicBool) -> Result<Report, String> {
-    run_source(path, &load(path)?, ppq, &notes, None, timeout, cancelled)
+    run_source(path, &load(path)?, (ppq, 4, 4), &WireScore { notes, markers: Vec::new() }, None, timeout, cancelled)
 }
 
-fn run_source(path: &Path, source: &str, ppq: u16, notes: &[WireNote], values: Option<serde_json::Value>, timeout: Duration, cancelled: &AtomicBool) -> Result<Report, String> {
+fn run_source(path: &Path, source: &str, (ppq, tsnum, tsden): (u16, u16, u16), score: &WireScore, values: Option<serde_json::Value>, timeout: Duration, cancelled: &AtomicBool) -> Result<Report, String> {
     let input = serde_json::to_vec(&serde_json::json!({
         "source": source,
         "filename": path.to_string_lossy(),
         "ppq": ppq,
-        "notes": notes,
+        "tsnum": tsnum,
+        "tsden": tsden,
+        "score": score,
         "values": values,
     })).map_err(|e| e.to_string())?;
     let mut child = python()?;
@@ -781,6 +851,113 @@ def apply(form):
     }
 
     #[test]
+    fn script_markers_commit_atomically_with_notes_and_refit_native_clips() {
+        use os_model::{Clip, ClipSource};
+        if !have_python() { return; }
+        let mut app = App::new(None);
+        let ch = crate::piano::channel(&app.state).unwrap();
+        let number = app.state.pattern();
+        let guide = TimeMarker::key(48, 3, 1);
+        let initial = vec![TimeMarker::new(24, "Intro"), guide.clone()];
+        let pattern = crate::piano::pattern_mut(&mut app.state.session);
+        pattern.notes = vec![Note { length: 48, ..Note::step(ch, 216) }];
+        pattern.markers = initial.clone();
+        let natural = Clip::new(500, 384, 0, ClipSource::Pattern(number));
+        let trimmed = Clip { window: Some((24.0, 120.0)), ..Clip::new(1000, 96, 0, natural.source) };
+        crate::edit::playlist::arr_mut(&mut app.state.session).clips = vec![natural, trimmed];
+        crate::control_ui::settle_ids(&mut app.state);
+        app.mark_saved();
+        let history = app.state.session.history.done;
+        let before = rows(&app);
+        let script = Script::new(r#"
+from flpianoroll import Marker, score
+
+def apply(form):
+    assert (score.PPQ, score.tsnum, score.tsden) == (96, 4, 4)
+    assert score.markerCount == 2 and score.getMarker(1).mode == 12
+    assert score.getMarker(1).scale_root == 3
+    score.getMarker(0).selected = True
+    score.clearMarkers()
+    assert score.markerCount == 1
+    part = Marker()
+    part.name = "Seven"
+    part.time = 96
+    part.mode = 8
+    part.tsnum = 7
+    part.tsden = 8
+    score.addMarker(part)
+    score.getNote(0).time = 288
+"#);
+        script.choose(&mut app);
+        finish(&mut app);
+        assert!(app.top_message().is_none(), "{:?}", app.top_message());
+        let committed = markers(&app.state).to_vec();
+        assert_eq!(committed[0], guide);
+        assert_eq!((committed[1].position, committed[1].name.as_str(), committed[1].kind, committed[1].numerator, committed[1].denominator),
+            (96, "Seven", TimeMarker::SIGNATURE, 7, 8));
+        assert_eq!((rows(&app)[0].0.position, rows(&app)[0].1), (288, before[0].1));
+        let check_clips = |app: &App, first| {
+            let clips = &app.state.session.project.arrangements[0].clips;
+            assert_eq!(clips[0].length, first);
+            assert_eq!((clips[1].length, clips[1].window), (trimmed.length, trimmed.window));
+        };
+        check_clips(&app, 432);
+        assert_eq!(app.state.session.history.done, history + 1);
+        let path = script.0.with_extension("lemon");
+        assert!(app.save_to_result(path.clone()));
+        let mut opened = App::new(None);
+        crate::project_io::open_headless(&mut opened.state.session, &path).unwrap();
+        let _ = std::fs::remove_file(path);
+        assert_eq!(markers(&opened.state), committed);
+        assert_eq!(rows(&opened)[0].0.position, 288);
+        check_clips(&opened, 432);
+        app.undo_key(false);
+        assert_eq!(markers(&app.state), initial);
+        assert_eq!(rows(&app), before);
+        check_clips(&app, 384);
+    }
+
+    #[test]
+    fn invalid_or_stale_marker_changes_leave_the_score_and_undo_intact() {
+        if !have_python() { return; }
+        let mut app = App::new(None);
+        let ch = crate::piano::channel(&app.state).unwrap();
+        let initial = vec![TimeMarker::new(24, "Start")];
+        let pattern = crate::piano::pattern_mut(&mut app.state.session);
+        pattern.notes = vec![Note::step(ch, 10)];
+        pattern.markers = initial.clone();
+        crate::control_ui::settle_ids(&mut app.state);
+        app.mark_saved();
+        let history = app.state.session.history.done;
+        let before = rows(&app);
+        for (lines, expected) in [
+            ("m.mode = 8\nm.tsden = 3", "unsupported time signature"),
+            ("score.addMarker(m)\nscore.getMarker(1)._slot = m._slot", "unknown or repeated marker slot"),
+            ("m.time = 80\nscore.getNote(0).number = 240", "key 240 is past the last"),
+        ] {
+            let script = Script::new(&format!("from flpianoroll import score\nm = score.getMarker(0)\nscore.getNote(0).time = 90\n{lines}"));
+            script.choose(&mut app);
+            finish(&mut app);
+            let (title, message) = app.top_message().unwrap();
+            assert_eq!(title, "Piano Roll script failed");
+            assert!(message.contains(expected), "{message}");
+            assert_eq!(markers(&app.state), initial);
+            assert_eq!(rows(&app), before);
+            assert_eq!(app.state.session.history.done, history);
+            assert!(!app.unsaved());
+            app.state.dialogs.clear();
+        }
+        let script = Script::new("from flpianoroll import score\nscore.getMarker(0).time = 100");
+        script.choose(&mut app);
+        crate::piano::pattern_mut(&mut app.state.session).markers[0].position = 48;
+        finish(&mut app);
+        assert!(app.top_message().unwrap().1.contains("changed while the script was running"));
+        assert_eq!(markers(&app.state)[0].position, 48);
+        assert_eq!(rows(&app), before);
+        assert_eq!(app.state.session.history.done, history);
+    }
+
+    #[test]
     fn piano_script_parameters_preview_cancel_and_apply() {
         use crate::app::Action;
         use crate::keys::{Key, NamedKey};
@@ -796,7 +973,7 @@ def apply(form):
         let base = rows(&app);
         let history = app.state.session.history.done;
         let script = Script::new(r#"
-from flpianoroll import score, ScriptDialog
+from flpianoroll import Marker, score, ScriptDialog
 
 def createDialog():
     form = ScriptDialog("Move and accent", "Set timing and note details")
@@ -816,6 +993,10 @@ def apply(form):
     note.velocity = form.GetInputValue("Level")
     note.release = 0.75 if form.GetInputValue("Accent") else 0.5
     note.color = 6 if form.getInputValue("Color") == 1 else 0
+    marker = Marker()
+    marker.time = 96
+    marker.name = "Applied marker"
+    score.addMarker(marker)
     print("Moved the note")
 "#);
         let click = |app: &mut App, canvas: &mut Canvas, action: Action| {
@@ -850,6 +1031,14 @@ def apply(form):
         assert_eq!((preview[0].0.position, preview[0].0.velocity, preview[0].0.release, preview[0].0.colour()), (36, 96, 96, 6));
         assert_eq!(app.state.session.history.done, history);
         assert!(!app.unsaved(), "preview saves only committed notes");
+        assert!(markers(&app.state).is_empty(), "marker changes wait for Apply");
+        let save = script.0.with_extension("lemon");
+        assert!(app.save_to_result(save.clone()));
+        let mut saved = App::new(None);
+        crate::project_io::open_headless(&mut saved.state.session, &save).unwrap();
+        let _ = std::fs::remove_file(save);
+        assert_eq!(rows(&saved)[0].0.position, 12);
+        assert!(markers(&saved.state).is_empty());
         value(&mut app, &mut canvas, 0, "48");
         assert_eq!(rows(&app), base, "changing a parameter drops the old preview");
         click(&mut app, &mut canvas, Action::PianoDlg(Act::ScriptPreview));
@@ -866,6 +1055,7 @@ def apply(form):
         assert_eq!(rows(&app), preview);
         click(&mut app, &mut canvas, Action::CloseWin(Win::PianoDlg));
         assert_eq!(rows(&app), base, "Cancel restores the audition");
+        assert!(markers(&app.state).is_empty());
         assert_eq!(app.state.session.history.done, history);
 
         configure(&mut app, &mut canvas);
@@ -881,11 +1071,13 @@ def apply(form):
         finish(&mut app);
         click(&mut app, &mut canvas, Action::PianoDlg(Act::Accept));
         assert!(app.piano_script.is_none(), "Apply uses the validated preview");
+        assert_eq!(markers(&app.state), [TimeMarker::new(96, "Applied marker")]);
         assert_eq!(rows(&app), preview);
         assert_eq!(app.state.session.history.done, history + 1);
         app.state.dialogs.clear();
         app.undo_key(false);
         assert_eq!(rows(&app), base);
+        assert!(markers(&app.state).is_empty());
     }
 
     #[test]
@@ -897,7 +1089,7 @@ def apply(form):
         assert_eq!(error, "Piano Roll script timed out");
         let noisy = Script::new("print('x' * 100000)");
         let report = run_file(&noisy.0, 96, Vec::new(), TIMEOUT, &cancel).unwrap();
-        assert!(report.notes.unwrap().is_empty());
+        assert!(report.score.unwrap().notes.is_empty());
         assert!(report.output.ends_with("[Output truncated]"));
         assert!(report.output.len() < 2200);
         assert_eq!(message_excerpt(&report.output).lines().next().unwrap().len(), 112);

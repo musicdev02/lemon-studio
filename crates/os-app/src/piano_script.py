@@ -54,14 +54,55 @@ class Note:
         return note
 
 
+class Marker:
+    __slots__ = ("_slot", "time", "name", "mode", "tsnum", "tsden", "scale_root", "scale_helper", "selected")
+
+    def __init__(self):
+        self._slot = None
+        self.time = 0
+        self.name = ""
+        self.mode = 0
+        self.tsnum = 4
+        self.tsden = 4
+        self.scale_root = 0
+        self.scale_helper = ""
+        self.selected = False
+
+    @classmethod
+    def _from_wire(cls, fields):
+        marker = cls()
+        for key in cls.__slots__:
+            setattr(marker, key, fields[key])
+        return marker
+
+    def _to_wire(self):
+        return {key: getattr(self, key) for key in Marker.__slots__}
+
+    def clone(self):
+        marker = Marker._from_wire(self._to_wire())
+        marker._slot = None
+        return marker
+
+
 class Score:
-    def __init__(self, ppq, notes):
+    def __init__(self, ppq, tsnum, tsden, score):
         self._ppq = ppq
-        self._notes = [Note._from_wire(note) for note in notes]
+        self._tsnum = tsnum
+        self._tsden = tsden
+        self._notes = [Note._from_wire(note) for note in score["notes"]]
+        self._markers = [Marker._from_wire(marker) for marker in score["markers"]]
 
     @property
     def PPQ(self):
         return self._ppq
+
+    @property
+    def tsnum(self):
+        return self._tsnum
+
+    @property
+    def tsden(self):
+        return self._tsden
 
     @property
     def noteCount(self):
@@ -82,6 +123,30 @@ class Score:
 
     def clearNotes(self, all=False):
         self._notes = [] if all else [note for note in self._notes if not note.selected]
+
+    @property
+    def markerCount(self):
+        return len(self._markers)
+
+    def getMarker(self, index):
+        return self._markers[index]
+
+    def addMarker(self, marker):
+        if not isinstance(marker, Marker):
+            raise TypeError("score.addMarker expects a Marker")
+        if len(self._markers) >= 4096:
+            raise ValueError("A script may return at most 4096 markers")
+        self._markers.append(marker.clone())
+
+    def deleteMarker(self, index):
+        del self._markers[index]
+
+    def clearMarkers(self, all=False):
+        self._markers = [] if all else [marker for marker in self._markers if not marker.selected]
+
+    def clear(self, all=False):
+        self.clearNotes(all)
+        self.clearMarkers(all)
 
 
 class ScriptDialog:
@@ -188,8 +253,9 @@ class Console:
 def run(payload):
     api = types.ModuleType("flpianoroll")
     api.Note = Note
+    api.Marker = Marker
     api.ScriptDialog = ScriptDialog
-    api.score = Score(payload["ppq"], payload["notes"])
+    api.score = Score(payload["ppq"], payload["tsnum"], payload["tsden"], payload["score"])
     sys.modules[api.__name__] = api
     console = Console()
     try:
@@ -209,7 +275,8 @@ def run(payload):
             if "apply" in scope:
                 scope["apply"](form)
         notes = [note._to_wire() for note in api.score._notes]
-        return json.dumps({"notes": notes, "output": console.output()}, allow_nan=False)
+        markers = [marker._to_wire() for marker in api.score._markers]
+        return json.dumps({"score": {"notes": notes, "markers": markers}, "output": console.output()}, allow_nan=False)
     except BaseException:
         return json.dumps({"error": traceback.format_exc(limit=3)[-2048:], "output": console.output()})
 
