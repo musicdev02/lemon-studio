@@ -1037,6 +1037,17 @@ fn patch_routes(graph: &os_flp::patcher::StereoGraph) -> Vec<AudioRoute> {
     graph.routes.iter().map(|e| AudioRoute { from: port(e.from), to: port(e.to), gain: e.level }).collect()
 }
 
+/// Keep disconnected effects with recognized main audio ports. Routing remains explicit so they stay silent
+/// until the user connects them. A controller surface has no equivalent member state here.
+fn patch_effect_nodes(patch: &os_flp::patcher::Patch) -> impl Iterator<Item = usize> + '_ {
+    use os_flp::patcher::{AUDIO_IN, AUDIO_OUT, EFFECT_NODE};
+
+    patch.nodes.iter().enumerate().filter_map(|(index, node)| {
+        let has = |kind| node.ports.iter().any(|&(_, port_kind)| port_kind == kind);
+        (node.kind == EFFECT_NODE && node.plugin != "Control Surface" && has(AUDIO_IN) && has(AUDIO_OUT)).then_some(index)
+    })
+}
+
 /// Open Patcher slots and channels whose links can be represented as Containers. Import diagnostics
 /// identify unsupported patches, and slot controls remain attached to the converted effect Container.
 // spec: plugins/patcher/state.md §1 to §7; plugins/patcher/README.md §3.1, §4 slice 5
@@ -1057,18 +1068,22 @@ pub fn open_patchers(s: &mut crate::session::Session, effects: &[crate::plugins:
             left.push(format!("{place} (a state Lemon Studio does not read)"));
             continue;
         };
-        let (order, routes) = match patch.serial_chain() {
-            Ok(order) => (order, None),
-            Err(_) => match patch.stereo_graph() {
-                Ok(graph) => {
-                    let routes = patch_routes(&graph);
-                    (graph.members, Some(routes))
-                }
+        let serial = patch.serial_chain().ok().filter(|order| patch_effect_nodes(&patch).all(|index| order.contains(&index)));
+        let (order, routes) = if let Some(order) = serial {
+            (order, None)
+        } else {
+            let mut graph = match patch.stereo_graph() {
+                Ok(graph) => graph,
                 Err(why) => {
                     left.push(format!("{place} ({})", why.text()));
                     continue;
                 }
-            },
+            };
+            graph.members.extend(patch_effect_nodes(&patch));
+            graph.members.sort_unstable();
+            graph.members.dedup();
+            let routes = patch_routes(&graph);
+            (graph.members, Some(routes))
         };
         if order.len() > MAX_MEMBERS {
             left.push(format!("{place} (more than {MAX_MEMBERS} effects)"));

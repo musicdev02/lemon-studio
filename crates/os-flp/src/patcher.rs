@@ -35,7 +35,8 @@ pub const AUDIO_IN: u32 = 3;
 pub const AUDIO_OUT: u32 = 2;
 pub const SIDECHAIN_IN: u32 = 7;
 
-/// A node header's kind for an instrument (spec: plugins/patcher/state.md §3); effects and controllers are 2.
+/// Node header kinds for effects/controllers and instruments (spec: plugins/patcher/state.md §3).
+pub const EFFECT_NODE: u32 = 2;
 pub const INSTRUMENT_NODE: u32 = 3;
 
 /// The original's own ports, by name (spec: plugins/patcher/state.md §4).

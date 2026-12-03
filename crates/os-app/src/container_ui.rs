@@ -2498,6 +2498,77 @@ mod tests {
         assert_eq!(right, [0.15625, 0.0]);
     }
 
+    #[cfg(feature = "stock-balance")]
+    #[test]
+    fn imported_patcher_keeps_unwired_effects_and_the_existing_dry_path() {
+        use AudioEndpoint::{Input, Member as Port, Output};
+        use os_engine::{HostedEffect, effects::balance};
+
+        let dir = std::env::temp_dir().join(format!("lemon-patcher-unwired-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let flp = dir.join("Disconnected effects.flp");
+        let state = balance::Settings { v: [0, 0] }.to_state();
+        let opaque = [0xf1, 0x25, 0x81, 0xff];
+        let raw = patcher_state(&[
+            ("Fruity Balance", "Spare mute", &state),
+            ("Future Audio Effect", "Unopened insert", &opaque),
+        ], &[(1001, 1000, 1.0)]);
+        let mut seed = App::new(None);
+        seed.state.session.project = crate::locked::Locked::new(crate::projects::test_project());
+        seed.state.session.project.get_mut().mixer[2].slots[0] = Some(SlotPlugin {
+            id: Id::NONE, name: os_flp::patcher::PATCHER.into(), state: raw,
+        });
+        assert!(seed.save_to_result(flp.clone()));
+
+        let open = |path| {
+            let mut app = App::new(None);
+            app.state.session.plugins.effects = crate::plugins::builtin_effects();
+            app.state.session.plugins.set_rate(48_000);
+            app.open(path);
+            tick(&mut app);
+            app
+        };
+        let mut app = open(flp);
+        let dry = AudioRoute { from: Input, to: Output, gain: 1.0 };
+        let routes = |app: &App| audio_routes(&app.state.session, 2, 0).unwrap_or_default();
+        let list = members(&app.state.session, 2, 0).unwrap();
+        assert_eq!(list.iter().map(Member::shown).collect::<Vec<_>>(), ["Spare mute", "Unopened insert"]);
+        assert_eq!(list[0].state, crate::plugins::recreation_state_from_fl("Lemon Balance", &state).unwrap());
+        assert_eq!(list[1].state, opaque);
+        assert_eq!(routes(&app), [dry]);
+
+        let render = |app: &App| {
+            let mut effect = app.state.session.plugins.containers[&fx_key(2, 0)].fx.lock().unwrap();
+            effect.reset_fx();
+            let mut block = ([0.5; 512], [0.25; 512]);
+            effect.process_fx(48_000, &mut block.0, &mut block.1);
+            block
+        };
+        assert_eq!(render(&app), ([0.5; 512], [0.25; 512]), "the detached nodes do not alter playback");
+
+        let owner = container_id(&mut app.state, 2, 0).unwrap();
+        let spare = Port(list[0].id);
+        assert!(edit_audio_route(&mut app.state, owner, Input, spare, Some(100)).is_none());
+        assert!(edit_audio_route(&mut app.state, owner, spare, Output, Some(100)).is_none());
+        assert!(edit_audio_route(&mut app.state, owner, Input, Output, None).is_none());
+        tick(&mut app);
+        assert_eq!(render(&app), ([0.0; 512], [0.0; 512]), "connecting the retained mute makes it audible as silence");
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Container audio routing"));
+        tick(&mut app);
+        assert_eq!(render(&app), ([0.5; 512], [0.25; 512]));
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some("Container audio routing"));
+        tick(&mut app);
+
+        let native = dir.join("Rewired.lemon");
+        assert!(app.save_to_result(native.clone()));
+        let reopened = open(native);
+        assert_eq!(routes(&reopened), routes(&app));
+        let saved = members(&reopened.state.session, 2, 0).unwrap();
+        assert_eq!((saved[0].id, saved[1].id, saved[1].state.as_slice()), (list[0].id, list[1].id, &opaque[..]));
+        assert_eq!(render(&reopened), ([0.0; 512], [0.0; 512]));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[cfg(feature = "stock-limiter")]
     #[test]
     fn imported_patcher_sidechain_ducks_and_survives_project_reopen() {
