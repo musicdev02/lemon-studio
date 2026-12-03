@@ -286,7 +286,9 @@ pub(crate) fn release_missing_press(s: &State) -> bool {
     !valid && press.release()
 }
 
-fn menu(s: &mut State, owner: u32, output: usize, (x, y): (f32, f32)) {
+fn menu(app: &mut App, owner: u32, output: usize, (x, y): (f32, f32)) {
+    let last = app.state.tweaks.first().and_then(|tweak| app.tweak_automation(tweak));
+    let s = &mut app.state;
     let Some(surface) = read(s, owner).filter(|_| current(s, owner)) else { return };
     let Some(row) = surface.row(output) else { return };
     s.control_surface.focus = output;
@@ -316,11 +318,17 @@ fn menu(s: &mut State, owner: u32, output: usize, (x, y): (f32, f32)) {
         items.push(PItem::sub("Control type", types));
     }
     let parameter = |label, output| PItem::new(label, Cmd::Mixer(MCmd::SurfaceParameter(owner, usize::from(output))));
+    let routes = |label, output| PItem::sub(label, crate::automation_ui::surface_output_items(s, owner, output, last.as_ref()));
     if let Some(y) = control.y {
         items.push(parameter("X axis automation and MIDI...", output));
         items.push(parameter("Y axis automation and MIDI...", y.id));
-    } else if control.kind != ControlKind::Momentary {
-        items.push(parameter("Automation and MIDI...", output));
+        items.push(routes("X output routing", output));
+        items.push(routes("Y output routing", y.id));
+    } else {
+        if control.kind != ControlKind::Momentary {
+            items.push(parameter("Automation and MIDI...", output));
+        }
+        items.push(routes("Output routing", output));
     }
     items.extend([PItem::sep(), up, down, PItem::new(remove, layout(SurfaceLayout::Remove { output }))]);
     s.playlist.popup = Some(Popup { x, y, items, sub: None, scroll: [0; 2] });
@@ -337,9 +345,9 @@ pub fn parameter_menu(s: &mut State, owner: u32, output: usize, (x, y): (f32, f3
     s.playlist.popup = Some(Popup { x, y, items, sub: None, scroll: [0; 2] });
 }
 
-pub fn context(s: &mut State, act: Act, at: (f32, f32)) {
+pub fn context(app: &mut App, act: Act, at: (f32, f32)) {
     if let Act::Level(owner, output) | Act::Menu(owner, output) = act {
-        menu(s, owner, output, at);
+        menu(app, owner, output, at);
     }
 }
 
@@ -382,7 +390,7 @@ fn insert(s: &mut State, owner: u32, xy: bool) {
 impl App {
     pub fn surface_act(&mut self, act: Act) {
         match act {
-            Act::Menu(owner, output) => menu(&mut self.state, owner, output, self.mouse),
+            Act::Menu(owner, output) => menu(self, owner, output, self.mouse),
             Act::Add(owner) => insert(&mut self.state, owner, false),
             Act::AddXy(owner) => insert(&mut self.state, owner, true),
             Act::Presets(owner) => preset_menu(&mut self.state, owner, self.mouse),
@@ -1280,6 +1288,82 @@ mod tests {
         assert_eq!(read(&reopened.state, owner), read(&app.state, owner));
         assert_eq!(reopened.state.session.project.controller_links, links);
         assert_eq!(position(&reopened), [3325, 6650]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn surface_output_menus_route_each_axis_through_mixer_moves_undo_and_reopen() {
+        use crate::edit::automation::ControllerSource;
+        use os_model::target::{self, MIXER_VOLUME};
+        use os_model::{Clip, ClipSource};
+
+        let dir = std::env::temp_dir().join(format!("lemon-surface-output-routing-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let audio = dir.join("Input.wav");
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&audio).unwrap(), 48_000, &[0.15, 0.2].repeat(48_000)).unwrap();
+        let mut app = App::new(None);
+        let mut project = test_project();
+        project.channels[0].sample_path = Some(audio.to_string_lossy().into_owned());
+        let mut arrangement = os_flp::project::default_arrangement();
+        arrangement.clips.push(Clip::new(0, 96, 0, ClipSource::Pattern(1)));
+        project.arrangements = vec![arrangement];
+        app.state.session.project = crate::locked::Locked::new(project);
+        app.state.selected_mixer = 2;
+        assert_eq!(add(&mut app.state), None);
+        let owner = app.state.control_surface.owner;
+        app.act(Action::ControlSurface(Act::AddXy(owner)));
+        let output = app.state.control_surface.focus;
+        let y_id = read(&app.state, owner).unwrap().get(output).unwrap().y.unwrap().id;
+        accept(&mut app.state, owner, output, Field::Name, "Motion").unwrap();
+        accept(&mut app.state, owner, output, Field::Level, "0%, 25%").unwrap();
+
+        let route = |app: &mut App, axis, prefix: &str| {
+            app.act(Action::ControlSurface(Act::Menu(owner, output)));
+            let menu = app.state.playlist.popup.as_ref().unwrap();
+            let header = menu.items.iter().position(|item| item.label == axis).unwrap();
+            let link = menu.items[header].children.iter()
+                .position(|item| item.enabled && item.label.starts_with(prefix)).unwrap();
+            app.act(Action::PlPopup(header));
+            app.act(Action::PlPopupSub(link));
+        };
+        let render = |app: &App| {
+            let mut engine = os_engine::Engine::new(&app.state.session.project, &mut os_engine::SampleLibrary::default(), 48_000, os_engine::PlayMode::Song);
+            engine.note_on(0, 60, 100);
+            let mut samples = Vec::new();
+            engine.render_ticks(8, &mut samples);
+            let peak = samples.iter().fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+            (engine.tempo(), peak)
+        };
+        let original = render(&app);
+        assert!(original.1 > 0.01);
+        app.note_host_tweak(&Action::Fader(0));
+        route(&mut app, "X output routing", "Link last tweaked");
+        app.note_host_tweak(&Action::Tempo);
+        route(&mut app, "Y output routing", "Link last tweaked");
+        assert_eq!(render(&app), (138.0, 0.0));
+
+        let track = app.state.session.project.mixer[2].id.0;
+        let move_slot = Command::MoveEffect { track, slot: 0, to: 1 };
+        crate::control_ui::command(&mut app.state, move_slot.name(), None, vec![move_slot]).unwrap();
+        let links = |app: &App| app.state.session.project.controller_links.iter().map(|link| {
+            (link.target(), ControllerSource::of(link).unwrap())
+        }).collect::<Vec<_>>();
+        let expected = [(target::mixer(0, MIXER_VOLUME), ControllerSource { track: 2, slot: 1, output: output as u16 }),
+            (TEMPO, ControllerSource { track: 2, slot: 1, output: y_id })];
+        assert_eq!(links(&app), expected);
+
+        route(&mut app, "X output routing", "Disconnect");
+        assert_eq!(links(&app), expected[1..]);
+        assert!(render(&app).1 > 0.01);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Internal controller link"));
+        assert_eq!(links(&app), expected);
+        assert_eq!(render(&app), (138.0, 0.0));
+
+        let native = dir.join("Routed.lemon");
+        assert!(app.save_to_result(native.clone()));
+        app.open(native);
+        assert_eq!(links(&app), expected);
+        assert_eq!(render(&app), (138.0, 0.0));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

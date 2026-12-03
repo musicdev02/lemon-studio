@@ -4,7 +4,7 @@
 
 use crate::app::{App, State};
 use crate::control::command::Command;
-use crate::edit::automation::{slot_outputs, has_target, same_target, ControllerSource};
+use crate::edit::automation::{slot_outputs, has_target, same_target, surface_slot, ControllerSource};
 use crate::playlist::{Cmd, EditTarget, Mark, PItem, Popup};
 use os_model::ClipSource;
 
@@ -21,6 +21,7 @@ pub enum ClipLink {
 pub enum CmdLink {
     Clip { clip: u16, target: u32, edit: ClipLink },
     Controller { target: u32, source: Option<ControllerSource> },
+    SurfaceOutput { owner: u32, output: u16, target: u32, connect: bool },
     EditMapping(u32),
     EditTempoRange(u32),
     CopyState(u32),
@@ -116,6 +117,47 @@ pub fn controller_items(s: &State, target: u32) -> Vec<PItem> {
         items.push(PItem::new("Remove internal controller link", Cmd::Automation(CmdLink::Controller { target, source: None })));
     }
     vec![PItem::sub("Link internal controller", items)]
+}
+
+fn surface_source(s: &State, owner: u32, output: u16) -> Option<ControllerSource> {
+    let (track, slot) = surface_slot(&s.session.project, owner)?;
+    Some(ControllerSource { track: s.session.project.mixer[track].index, slot: slot as u8, output })
+}
+
+/// Route from an authored output while retaining the destination's existing formula and smoothing on reassignment.
+pub(crate) fn surface_output_items(s: &State, owner: u32, output: u16, last: Option<&(u32, String, f64)>) -> Vec<PItem> {
+    let Some(source) = surface_source(s, owner, output) else { return Vec::new() };
+    let command = |target, connect| Cmd::Automation(CmdLink::SurfaceOutput { owner, output, target, connect });
+    let selected = |target| current_link(s, target).and_then(ControllerSource::of);
+    let mut items = Vec::new();
+    if let Some((target, name, _)) = last {
+        let own_input = os_model::target::slot_param(source.track, source.slot, source.output);
+        if !same_target(*target, own_input) && has_target(&s.session.project, *target) && selected(*target) != Some(source) {
+            let verb = if current_link(s, *target).is_some() { "Reassign" } else { "Link" };
+            items.push(PItem::new(format!("{verb} last tweaked · {name}"), command(*target, true)));
+        }
+    }
+    for link in &s.session.project.controller_links {
+        let target = link.target();
+        if ControllerSource::of(link) == Some(source) && current_link(s, target).is_some_and(|current| std::ptr::eq(link, current)) {
+            let name = crate::init_ui::name(s, target);
+            items.push(PItem::new(format!("Disconnect {name}"), command(target, false)));
+        }
+    }
+    if items.is_empty() {
+        items.push(PItem::head("Tweak a control to make it available here"));
+    }
+    items
+}
+
+fn set_controller_link(s: &mut State, target: u32, source: Option<ControllerSource>) -> Option<String> {
+    let name = crate::init_ui::name(s, target);
+    let message = match source {
+        Some(_) => format!("Linked internal controller to {name}"),
+        None => format!("Removed internal controller link from {name}"),
+    };
+    let command = Command::SetControllerLink { target, source };
+    Some(crate::control_ui::command(s, command.name(), None, vec![command]).map_or_else(|error| error, |_| message))
 }
 
 /// The clip-side list offers one removal per destination, including imported targets.
@@ -312,14 +354,13 @@ pub fn run(s: &mut State, cmd: CmdLink, at: (f32, f32)) -> Option<String> {
         }
         CmdLink::Smoothing(target, enabled) => set_mapping(s, target, None, Some(enabled)),
         CmdLink::ResetMapping(target) => set_mapping(s, target, Some(String::new()), Some(false)),
-        CmdLink::Controller { target, source } => {
-            let name = crate::init_ui::name(s, target);
-            let message = match source {
-                Some(_) => format!("Linked internal controller to {name}"),
-                None => format!("Removed internal controller link from {name}"),
-            };
-            let command = Command::SetControllerLink { target, source };
-            Some(crate::control_ui::command(s, command.name(), None, vec![command]).map_or_else(|error| error, |_| message))
+        CmdLink::Controller { target, source } => set_controller_link(s, target, source),
+        CmdLink::SurfaceOutput { owner, output, target, connect } => {
+            let source = surface_source(s, owner, output)?;
+            if !connect && current_link(s, target).and_then(ControllerSource::of) != Some(source) {
+                return None;
+            }
+            set_controller_link(s, target, connect.then_some(source))
         }
     }
 }

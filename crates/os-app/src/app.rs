@@ -7445,7 +7445,7 @@ impl App {
             }
             Some(Action::SongPos) => return self.song_pos_jump(),
             Some(Action::ControlSurface(act)) => {
-                crate::control_surface_ui::context(&mut self.state, *act, (x, y));
+                crate::control_surface_ui::context(self, *act, (x, y));
                 return self.invalidate();
             }
             Some(Action::Clock) => {
