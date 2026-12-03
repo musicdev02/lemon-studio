@@ -637,11 +637,14 @@ def apply(form):
         app.state.dialogs.clear();
         let mut canvas = os_ui::Canvas::new(1280, 720, 1.0).unwrap();
         let open_output = |app: &mut App, canvas: &mut os_ui::Canvas| {
+            let item = menus::bar_model(&app.state)[menus::VIEW].rows.iter()
+                .find(|row| row.label == "Script output").unwrap().pick.unwrap();
             app.act(Action::Menu(menus::VIEW));
             app.paint(canvas, None);
-            let hit = app.hits.iter().rev().find(|h| h.action == Action::ToggleWin(Win::ScriptOutput)).unwrap().rect;
+            let hit = app.hits.iter().rev().find(|h| h.action == menus::pick(item.0, item.1)).unwrap().rect;
             app.mouse_move(hit.cx(), hit.cy());
             app.mouse_down();
+            app.paint(canvas, None);
             app.mouse_up();
         };
         open_output(&mut app, &mut canvas);
