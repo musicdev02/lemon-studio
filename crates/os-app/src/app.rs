@@ -29010,11 +29010,20 @@ mod tests {
         struct GainProbe {
             frame: u64,
             gain: f32,
+            tick_only: bool,
             pending: Vec<(usize, f32)>,
             events: Vec<(u64, f64)>,
         }
 
         impl os_engine::HostedEffect for GainProbe {
+            fn param_range_fx(&self, index: usize) -> Option<(f64, f64)> {
+                (index == 7).then_some((0.0, 1.0))
+            }
+
+            fn tick_params_fx(&self) -> bool {
+                self.tick_only
+            }
+
             fn param_fx(&mut self, offset: u32, index: u32, value: f64) {
                 if index == 7 {
                     self.events.push((self.frame + u64::from(offset), value));
@@ -29051,10 +29060,12 @@ mod tests {
             id: Id::NONE, name: crate::plugins::PULP_FILTER.into(), state: Vec::new(),
         });
         let placed = Clip::new(0, 192, 0, ClipSource::Channel(ch));
-        pl::arr_mut(&mut app.state.session).clips.push(placed);
+        pl::arr_mut(&mut app.state.session).clips.extend([
+            placed, Clip::new(0, 192, 2, ClipSource::Pattern(1)),
+        ]);
 
-        let run = |p: &os_model::Project, from| {
-            let probe = Arc::new(Mutex::new(GainProbe::default()));
+        let run_kind = |p: &os_model::Project, from, tick_only| {
+            let probe = Arc::new(Mutex::new(GainProbe { tick_only, ..GainProbe::default() }));
             let mut engine = os_engine::Engine::new(p, &mut os_engine::SampleLibrary::default(), 48_000, os_engine::PlayMode::Song);
             engine.set_effect(1, 3, probe.clone());
             if from != 0 {
@@ -29068,6 +29079,7 @@ mod tests {
             let events = std::mem::take(&mut probe.lock().unwrap().events);
             (events, audible)
         };
+        let run = |p: &os_model::Project, from| run_kind(p, from, false);
         let original = run(&app.state.session.project, 0);
         assert!(original.0.last().unwrap().1 > 0.5);
 
@@ -29114,9 +29126,45 @@ mod tests {
 
         let path = dir.join("Trimmed.lemon");
         assert!(app.save_to_result(path.clone()));
-        app.open(path);
+        app.open(path.clone());
         assert_eq!(length(&app), 96);
         assert_eq!(verify(&app.state.session.project), trimmed);
+
+        // Draw a pattern point under the clip: it reaches the host, then the clip wins that same tick.
+        let target = target::slot_param(1, 3, 7);
+        app.edit_events(target, "Probe gain", 0.5, Some((0.0, 65_536.0)));
+        let draw_point = |app: &mut App, canvas: &mut Canvas, tick: u32, level: f32| {
+            frame(app, canvas, None);
+            let graph = crate::views::events::graph(&app.state);
+            let x = crate::views::events::x_of(&app.state, f64::from(tick) + 0.25);
+            app.alt = true;
+            app.mouse_move(x, graph.bottom() - level * graph.h);
+            app.mouse_down();
+            app.mouse_up();
+            app.alt = false;
+        };
+        draw_point(&mut app, &mut canvas, 75, 0.75);
+        assert_eq!(crate::events::points_of(&app.state, target), [(75, 49_152)]);
+        let mixed = |project: &os_model::Project, afterward| {
+            for tick_only in [false, true] {
+                let (events, heard) = run_kind(project, 0, tick_only);
+                assert!(events.contains(&(18_750, 0.75)));
+                let (restored, seek) = run_kind(project, 96, tick_only);
+                let expected = if afterward { vec![(0, 0.5), (750, 0.875)] } else { vec![(0, 0.5)] };
+                assert_eq!(restored, expected, "after seeking, tick-only host = {tick_only}");
+                assert_eq!(seek[3], heard[99]);
+            }
+        };
+        mixed(&app.state.session.project, false);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(crate::events::EDIT));
+        assert_eq!(run(&app.state.session.project, 0), trimmed);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(crate::events::EDIT));
+        draw_point(&mut app, &mut canvas, 99, 0.875);
+        assert_eq!(crate::events::points_of(&app.state, target), [(75, 49_152), (99, 57_344)]);
+        mixed(&app.state.session.project, true);
+        assert!(app.save_to_result(path.clone()));
+        app.open(path);
+        mixed(&app.state.session.project, true);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

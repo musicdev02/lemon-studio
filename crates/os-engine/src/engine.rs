@@ -2997,6 +2997,9 @@ impl Engine {
             match target {
                 Target::MainVolume | Target::MixerVolume(_) | Target::MixerPan(_) | Target::MixerSeparation(_) => clip.end,
                 _ if self.is_surface_target(target) => clip.end,
+                // Hosted automation supersedes pattern events through the visible end
+                // when the route has no delayed audio (test the latency in samples).
+                _ if param_auto::is_param(target) && self.pdc.wait(target, 1) == 0 => clip.end,
                 _ => clip.start, // Keep the overlap behavior of other targets.
             }
         };
