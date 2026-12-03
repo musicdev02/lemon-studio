@@ -732,6 +732,48 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "stock-smith")]
+    #[test]
+    fn smith_factory_preset_selection_loads_audible_distinct_instruments() {
+        use crate::{session::Session, settings_file::SettingsStore, transport::Transport};
+
+        let mut project = crate::projects::test_project();
+        project.channels[0].kind = os_model::ChannelKind::Plugin;
+        project.channels[0].plugin = Some(crate::smith::FILE_NAME.into());
+        let mut session = Session::new(project, Transport::new(None), SettingsStore::memory());
+        session.plugins.available = crate::plugins::builtin();
+        let stock = session.plugins.index_of(crate::smith::SMITH).unwrap();
+        let factory = factory(&session.settings, crate::smith::SMITH);
+        let mut sounds: Vec<Vec<f32>> = Vec::new();
+        for (name, title) in [("Bells/Lattice Bell", "Lattice Bell"), ("Keys/Felt Keys", "Felt Keys"), ("Pads/Glass Choir", "Glass Choir")] {
+            let preset = factory.iter().find(|p| p.name == name && is_factory(&p.path)).unwrap();
+            assert_eq!(uid_of(&preset.path).as_deref(), Some("clap:org.lemonstudio.smith"));
+            session.plugins.create(0, stock).unwrap();
+            crate::control::settle_in(&mut session);
+            // The same deferred preset load used when the browser adds a new generator.
+            session.plugins.preset_waits.push((0, preset.path.clone(), std::time::Instant::now()));
+            pending_in(&mut session);
+            assert!(session.plugins.preset_waits.is_empty());
+            assert_eq!(session.plugins.preset_name(0).as_deref(), Some(title));
+
+            let mut plugin = session.plugins.hosted[&0].plugin.lock().unwrap();
+            let state = smith::fl_from_plugin_state(&plugin.save_state().unwrap()).unwrap();
+            assert_eq!(smith::state::State::from_bytes(&state).unwrap().comment_lines()[0], title);
+            let rate = session.plugins.rate();
+            let (mut left, mut right) = (vec![0.0; 16_384], vec![0.0; 16_384]);
+            plugin.note_on(0, 60, 0.8);
+            plugin.process(rate, &mut left, &mut right);
+            assert!(left.iter().chain(&right).all(|v| v.is_finite()), "{title}");
+            let energy = |samples: &[f32]| samples.iter().map(|v| v * v).sum::<f32>();
+            assert!(energy(&left) > 1e-4 && energy(&right) > 1e-4, "{title}");
+            for previous in &sounds {
+                let difference = previous.iter().zip(&left).map(|(a, b)| (a - b).powi(2)).sum::<f32>();
+                assert!(difference > 1e-4, "{title} reused another preset's sound");
+            }
+            sounds.push(left);
+        }
+    }
+
     /// Every parameter a factory preset of a built-in plugin lists is one that plugin has, and it is in range.
     #[test]
     fn factory_presets_of_built_in_plugins_name_their_parameters() {
