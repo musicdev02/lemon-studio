@@ -547,6 +547,8 @@ and Touch controller. Kept with the program's settings, not the project. Which w
 - The import report identifies older layout conversions, unreadable samples, and unavailable saved VST3 classes.
   A saved VST3 class ID takes precedence over the plugin filename. Moved Windows media and **Find samples** use
   directory context to distinguish duplicate filenames. Tied matches in the selected search folder remain unresolved.
+- Imported sampler channels with **Use loop points** enabled respect forward sustain markers in AIFF audio.
+  This works when the sample loads into memory or plays from disk.
 - Portable ZIP projects package channel samples and Trio custom shapes. Standard builds also package loops from
   recognized Fruity Slicer states, FPC pad layers and SoundFont player fonts. Archive references point to the
   extracted copies. Same-name files stay distinct and export lists missing recognized sources. Extraction publishes
@@ -593,11 +595,17 @@ and Touch controller. Kept with the program's settings, not the project. Which w
   analyze a single-cycle audio file and export the operator waveform as WAV.
 - Smith, an additive synthesizer (a recreation of Ogun) with a Pith editor: it plays every Ogun channel of a project
   and Ogun patches, keeping their state byte for byte; also a VST3 and CLAP plugin. Its timbre seeds make their own
-  random patterns rather than Ogun's, so a patch built on a few surviving harmonics can sound different
+  random patterns, so a patch built on a few surviving harmonics can sound different. A single cycle can supply the
+  starting harmonic magnitudes. A stereo cycle can supply separate left-channel onset and right-channel held
+  magnitudes. Smith uses its own synthesis phase and saves both editable spectra in the patch.
 - Lemon Slicer (Fruity Slicer) as a VST3 and CLAP plugin with a Pith editor: it loads a loop and slices it by the
   file's markers, by beats or by transients, plays slice n on C5 + n (pitch, attack, decay, declick, reverse, play to
   end), and dumps the slices to the piano roll as notes. A project's Fruity Slicer channels play and open in it and
-  are saved back byte for byte; a loop newly loaded and sliced in it opens in the original too. The editor supports loop stretch, alternate dump sequences and Auto dump on sample load or timing edits. [Two source decks](plugins/lemon-slicer-sources.md) provide independent audio and slice markers with separate note ranges. Imported Slicex channels preserve their original data for recovery.
+  are saved back byte for byte; a loop newly loaded and sliced in it opens in the original too. The editor supports
+  loop stretch, alternate dump sequences and Auto dump on timing edits. [Two source decks](plugins/lemon-slicer-sources.md)
+  provide independent audio and slice markers with separate note ranges. For a missing Slicex channel, **Recover Slicex…**
+  copies playable notes and mixer routing into Lemon Slicer from a WAV with matching cue markers. The original Slicex
+  state stays in its own muted channel. One Undo reverses the recovery.
 - Lemon Limiter (Fruity Limiter: limiter, compressor and noise gate), Lemon Reverb (Fruity Reeverb 2) and Lemon
   Delay (Fruity Delay 3), also VST3 and CLAP plugins. A project's Fruity Reeverb 2, Fruity Delay 3 and Fruity Limiter
   slots play through the same sound (the Limiter's compressor, gate, look-ahead and sidechain included)
@@ -883,7 +891,7 @@ and Touch controller. Kept with the program's settings, not the project. Which w
 - [Suno MCP](suno-mcp.md) discovers tools from a user-configured server. Connect with browser OAuth or a Bearer token,
   run tools, and preview or place returned audio in the arranger.
 - [Piano Roll Python](piano-roll-scripting.md) supports edits to notes and supported markers. [MIDI controller scripts](midi-controller-scripting.md)
-  can control transport and send device feedback from an explicitly enabled port-scoped script.
+  can navigate playback, drive the mixer and send device feedback from an explicitly enabled port-scoped script.
 - The control plane ([control-plane.md](control-plane.md)): `--control <socket>` beside the window, `--serve` without
   one; JSON-RPC 2.0 over a Unix socket or a local port
 - Reads the project (channels, mixer, patterns, notes, playlist, plugin parameters) with stable ids, and changes it
@@ -904,7 +912,8 @@ and Touch controller. Kept with the program's settings, not the project. Which w
 - On Linux: the sound server (PulseAudio, or PipeWire through pipewire-pulse), ALSA directly, or JACK (Settings > Audio
   ▸ Mode ▸ JACK: a JACK client at the server's rate and buffer length, its ports connected to the system's; with no
   JACK server running it plays as in shared mode with one stereo pair). Mixer and Quick Record audio were verified
-  against a local JACK server with its dummy backend.
+  against a local JACK server with its dummy backend. PulseAudio can replace a stopped playback or capture stream
+  while keeping song position and reopening capture independently of playback.
 - Core Audio on macOS
 - Output device, sample rate and buffer length in Settings > Audio
 - Auto close (Settings > Audio): the output closes while another program is in front, and a playing song pauses
