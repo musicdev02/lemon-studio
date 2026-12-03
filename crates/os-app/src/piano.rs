@@ -764,6 +764,14 @@ pub fn copy_controls(from: &Note, to: &mut Note) {
     to.flags = (to.flags & !Note::SLIDE) | (from.flags & Note::SLIDE);
 }
 
+/// Erase notes and the rest of each enabled group in the active Piano Roll channel.
+pub(crate) fn erase_notes(s: &mut State, mut indices: Vec<usize>) {
+    if crate::enable_groups::on() && let Some(channel) = channel(s) {
+        expand_groups(notes(&s.session), channel, &mut indices);
+    }
+    delete(s, indices);
+}
+
 /// Delete notes by index.
 pub fn delete(s: &mut State, mut idx: Vec<usize>) {
     idx.sort_unstable();

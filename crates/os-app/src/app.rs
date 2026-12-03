@@ -7937,21 +7937,14 @@ impl App {
         self.damage_rect(Rect::new(x0 - 6.0, panel.y, x1 - x0 + 12.0, panel.h).intersect(&panel.outset(1.0)));
     }
 
-    /// Delete this channel's note under (x, y), if any.
+    /// Erase the note under (x, y) and any companions in its enabled group.
     fn erase_at(&mut self, x: f32, y: f32) {
         let Some(g) = self.piano_geom() else { return };
         if !g.grid.contains(x, y) {
             return;
         }
-        let ch = piano::channel(&self.state);
-        let hit = piano::notes(&self.state.session)
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, n)| Some(n.channel) == ch && g.note_rect(n).is_some_and(|r| r.contains(x, y)))
-            .map(|(i, _)| i);
-        if let Some(i) = hit {
-            piano::delete(&mut self.state, vec![i]);
+        if let Some(i) = piano::note_at(&self.state, &g, x, y) {
+            piano::erase_notes(&mut self.state, vec![i]);
             self.state.session.dirty = true;
             self.damage_piano();
         }
@@ -9023,7 +9016,7 @@ impl App {
                 let idx = piano::targets(s);
                 if !idx.is_empty() {
                     piano::snapshot_as(&mut s.session, "Piano roll delete note");
-                    piano::delete(s, idx);
+                    piano::erase_notes(s, idx);
                 }
             }
             // FILE shortcuts (views/menus.rs). Shift picks another command: Shift+Ctrl+S = Save as; the other Shift
@@ -22377,6 +22370,106 @@ mod tests {
         app.mouse_up();
         let v = piano::controls(&app.state.session).iter().find(|p| p.param() == os_model::ControlPoint::PITCH).map(|p| p.value);
         assert!(v.is_some_and(|v| (v - 1365).abs() <= 2), "{v:?}");
+    }
+
+    #[test]
+    fn piano_erase_removes_only_the_hit_notes_own_enabled_group() {
+        use crate::keys::{Key, NamedKey};
+        use os_engine::{Engine, PlayMode, SampleLibrary, scheduled_notes};
+        use os_model::{Clip, ClipSource};
+
+        struct RestoreGroups(bool);
+        impl Drop for RestoreGroups {
+            fn drop(&mut self) {
+                if crate::enable_groups::on() != self.0 {
+                    crate::enable_groups::toggle();
+                }
+            }
+        }
+        let _restore = RestoreGroups(crate::enable_groups::on());
+        let (mut app, mut canvas) = piano_with_note(100);
+        if !crate::enable_groups::on() {
+            app.act(Action::EnableGroups);
+        }
+        let row = app.state.selected_channel;
+        let ch = piano::channel(&app.state).unwrap();
+        let ghost = app.state.session.project.channels[0].index;
+        let pattern = app.state.pattern();
+        let n = |channel, position, key, length, group| Note {
+            key, length, velocity: 83, pan: 68, release: 40, fine_pitch: 119, unk14: group, ..Note::step(channel, position)
+        };
+        piano::pattern_mut(&mut app.state.session).notes = vec![
+            n(ch, 96, 60, 48, 7), n(ch, 96, 64, 36, 7), n(ch, 108, 69, 36, 0),
+            n(ghost, 120, 64, 24, 7), n(ch, 240, 67, 48, 7),
+        ];
+        crate::edit::playlist::arr_mut(&mut app.state.session).clips = vec![Clip::new(500, 384, 0, ClipSource::Pattern(pattern))];
+        let wav = std::env::temp_dir().join(format!("lemon-piano-group-erase-{}.wav", std::process::id()));
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&wav).unwrap(), 48_000, &[0.25; 24_000]).unwrap();
+        app.state.session.project.get_mut().channels[row].sample_path = Some(wav.to_string_lossy().into_owned());
+        app.mark_saved();
+        let score = |app: &App| app.state.session.project.pattern(pattern).unwrap().notes.iter()
+            .map(|n| (*n, n.id.0)).collect::<Vec<_>>();
+        let schedule = |app: &App| scheduled_notes(&app.state.session.project, PlayMode::Song);
+        let render = |app: &App| {
+            let project = crate::rack::play_project(&app.state);
+            Engine::new(&project, &mut SampleLibrary::default(), 48_000, PlayMode::Song).render_all(512)
+        };
+        let original = score(&app);
+        let before_gates = schedule(&app);
+        let before_audio = render(&app);
+        let history = app.state.session.history.done;
+        let hover_anchor = |app: &mut App, canvas: &mut Canvas| {
+            frame(app, canvas, None);
+            let area = hit_rect(app, &Action::PianoNote(0));
+            app.mouse_move(area.cx(), area.cy());
+        };
+        hover_anchor(&mut app, &mut canvas);
+        app.mouse_down_right();
+        app.mouse_up();
+        let erased = vec![original[2], original[3]];
+        assert_eq!(score(&app), erased, "right-click erases the whole group in the active channel");
+        let erased_gates: Vec<_> = before_gates.iter().copied().filter(|e| e.2 != row || e.3 == 69).collect();
+        assert_eq!(schedule(&app), erased_gates);
+        assert_eq!(app.state.session.history.done, history + 1);
+        let audio = render(&app);
+        assert!(audio.iter().zip(&before_audio).any(|(after, before)| (after - before).abs() > 0.01));
+
+        let path = std::env::temp_dir().join(format!("lemon-piano-group-erase-{}.lemon", std::process::id()));
+        app.save_to(path.clone());
+        let mut reopened = App::new(None);
+        crate::project_io::open_headless(&mut reopened.state.session, &path).unwrap();
+        assert_eq!((score(&reopened), schedule(&reopened)), (erased.clone(), erased_gates));
+        assert_eq!(render(&reopened), audio);
+        std::fs::remove_file(path).unwrap();
+        app.undo_key(false);
+        assert_eq!((score(&app), schedule(&app)), (original.clone(), before_gates));
+        assert_eq!(render(&app), before_audio);
+        assert_eq!(app.state.session.history.done, history);
+
+        app.state.raise(Win::PianoRoll);
+        hover_anchor(&mut app, &mut canvas);
+        app.ctrl = true;
+        app.mouse_down();
+        app.mouse_up();
+        app.ctrl = false;
+        app.key(&Key::Named(NamedKey::Delete), false, false);
+        assert_eq!(score(&app), erased, "Delete includes the selected note's grouped companions");
+        assert_eq!(app.state.session.history.done, history + 1);
+        app.undo_key(false);
+        assert_eq!(score(&app), original);
+
+        app.act(Action::EnableGroups);
+        frame(&mut app, &mut canvas, None);
+        let tool = hit_rect(&app, &Action::PianoTool(Tool::Delete));
+        click(&mut app, &mut canvas, tool);
+        hover_anchor(&mut app, &mut canvas);
+        app.mouse_down();
+        app.mouse_up();
+        assert_eq!(score(&app), original[1..], "with groups disabled the Delete tool erases only the hit note");
+        assert_eq!(app.state.session.history.done, history + 1);
+        app.undo_key(false);
+        assert_eq!(score(&app), original);
+        std::fs::remove_file(wav).unwrap();
     }
 
     #[test]
