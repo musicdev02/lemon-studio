@@ -436,6 +436,79 @@ mod tests {
         assert_eq!(nonzero, notes[2]);
     }
 
+    #[test]
+    fn slicer_auto_fit_uses_a_tempo_only_wave_tag_after_reopen() {
+        use crate::{project_io, session::Session, settings_file::SettingsStore};
+        use lemon_slicer::state::{H_DECAY, T_AUTO_FIT, T_DECLICK};
+
+        let dir = tempfile::tempdir().unwrap();
+        let wave = dir.path().join("Tempo only.wav");
+        let stereo = (0.25, -0.125);
+        let pcm = [stereo.0, stereo.1].repeat(48_000);
+        let mut wav = Vec::new();
+        os_engine::wav::write_f32_stereo(&mut wav, 48000, &pcm).unwrap();
+        wav.extend(b"acid");
+        wav.extend(24u32.to_le_bytes());
+        wav.extend([0; 20]); // Loop flag clear, beat count unspecified.
+        wav.extend(90.0f32.to_le_bytes());
+        let riff_size = (wav.len() - 8) as u32;
+        wav[4..8].copy_from_slice(&riff_size.to_le_bytes());
+        std::fs::write(&wave, &wav).unwrap();
+
+        let session = |project| {
+            let mut s = Session::new(project, crate::transport::Transport::new(None), SettingsStore::memory());
+            s.plugins = Plugins::builtins();
+            s.plugins.set_rate(48000);
+            s
+        };
+        let mut measured = Vec::new();
+        for fit in [false, true] {
+            let mut project = crate::projects::test_project();
+            project.tempo = Some(180.0);
+            let mut initial = State::default();
+            initial.set_switch(T_AUTO_FIT, fit);
+            initial.set_switch(T_DECLICK, false);
+            initial.set_i32(H_DECAY, 0);
+            let mut original = session(project);
+            let row = crate::projects::add_plugin_channel_in(&mut original, FILE_NAME, "Tempo only".into(), initial.to_bytes());
+            sync_slicer(&mut original);
+            let loaded = original.plugins.slicer_loop_state(row, wave.to_str().unwrap()).unwrap().unwrap();
+            assert_eq!(loaded.slices, 1);
+            assert!(original.plugins.set_state(row, &loaded.state));
+            let stored = original.plugins.slicer_file_state(row).unwrap();
+
+            let native = dir.path().join(format!("Auto-fit {fit}.lemon"));
+            let snapshot = original.project.clone();
+            project_io::write_in(&mut original, &native, snapshot, Vec::new(), project_io::WriteKind::Project, &mut |_| {}).0.unwrap();
+            let (_, model, _) = project_io::read(&native).unwrap();
+            let tempo = model.tempo.unwrap();
+            let mut reopened = session(model);
+            sync_slicer(&mut reopened);
+            assert_eq!(reopened.plugins.slicer_file_state(row).unwrap(), stored);
+            let state = State::parse(&stored).unwrap();
+            assert_eq!(state.switch(T_AUTO_FIT), fit);
+
+            let frames = {
+                let mut player = reopened.plugins.hosted[&row].plugin.lock().unwrap();
+                let (mut left, mut right) = (vec![0.0; 50_000], vec![0.0; 50_000]);
+                player.transport(&os_engine::TransportInfo {
+                    playing: true, tempo, frame: 0, beats: 0.0, bar_start: 0.0, bar: 0, numerator: 4, denominator: 4, looping: None,
+                });
+                player.scheduled_note_start(0, 60, 1.0, 0.0, Default::default(), 1);
+                player.process(48000, &mut left, &mut right);
+                assert!((left[1024] - stereo.0).abs() < 1e-6 && (right[1024] - stereo.1).abs() < 1e-6);
+                left.into_iter().zip(right).rposition(|(left, right)| left.abs() > 0.01 && right.abs() > 0.01).unwrap() + 1
+            };
+            measured.push((state.beats(), state.bpm(), frames));
+            drop(reopened);
+            drop(original);
+            crate::plugins::sweep_retired();
+        }
+        eprintln!("Reopened Slicer BPM-only tag, Auto-fit off/on (beats, BPM, stereo frames): {measured:?}");
+        assert_eq!(measured, [(1.5, 90.0, 48_000), (1.5, 90.0, 24_000)]);
+        assert_eq!(std::fs::read(wave).unwrap(), wav);
+    }
+
     /// `OS_SLICER_FLP=<a.flp>;<b.flp> cargo test -p os-session corpus_slicer -- --ignored`: every Fruity Slicer channel of
     /// the projects comes back byte for byte through Lemon Slicer, and its loop is found.
     #[test]

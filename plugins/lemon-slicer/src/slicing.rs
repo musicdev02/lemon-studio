@@ -14,7 +14,7 @@ use os_dsp::transients;
 /// What a WAV file says about itself beyond its sound.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WavInfo {
-    /// `acid`: beats and tempo.
+    /// `acid`: loop beats and tempo, when specified.
     pub beats: Option<f32>,
     pub bpm: Option<f32>,
     /// `cue ` points (frame, name), in file order.
@@ -41,10 +41,10 @@ pub fn wav_info(b: &[u8]) -> WavInfo {
         let body = &b[at + 8..(at + 8 + size).min(b.len())];
         match id {
             // Flags (bit 0: one-shot), root key, two fields, beats, meter, tempo.
-            b"acid" if body.len() >= 24 => {
+            b"acid" if body.len() >= 24 && body[0] & 1 == 0 => {
                 let beats = u32_at(body, 12).unwrap_or(0);
                 let bpm = f32::from_le_bytes(body[20..24].try_into().unwrap());
-                if beats > 0 && body[0] & 1 == 0 {
+                if beats > 0 {
                     info.beats = Some(beats as f32);
                 }
                 if bpm.is_finite() && bpm > 0.0 {
