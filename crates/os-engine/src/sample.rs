@@ -618,6 +618,37 @@ fn by_name(path: &Path) -> Option<PathBuf> {
     in_search_folders(&search_folders(), Path::new(name))
 }
 
+/// Look for a Windows path moved with some of its parent folders still intact, most specific suffix first.
+fn moved_windows_sample(stored: &str) -> Option<PathBuf> {
+    if stored.ends_with(['\\', '/']) {
+        return None;
+    }
+    let mut parts = stored.split(['\\', '/']).filter(|part| !part.is_empty());
+    let normal = |part: &str| !matches!(part, "." | "..") && !part.contains(':');
+    if stored.as_bytes().get(..3).is_some_and(|prefix| {
+        prefix[0].is_ascii_alphabetic() && prefix[1] == b':' && matches!(prefix[2], b'\\' | b'/')
+    }) {
+        parts.next();
+    } else if stored.starts_with(r"\\") || stored.starts_with("//") {
+        let server = parts.next()?;
+        let share = parts.next()?;
+        if !normal(server) || !normal(share) {
+            return None;
+        }
+    } else {
+        return None;
+    }
+    let parts: Vec<_> = parts.collect();
+    if !parts.iter().copied().all(normal) {
+        return None;
+    }
+    let folders = search_folders();
+    (0..parts.len().saturating_sub(1)).find_map(|start| {
+        let suffix = parts[start..].iter().copied().collect::<PathBuf>();
+        in_search_folders(&folders, &suffix)
+    })
+}
+
 /// Find the full relative path under one of the supplied folders, with case correction.
 pub fn in_search_folders(folders: &[PathBuf], path: &Path) -> Option<PathBuf> {
     folders.iter().filter(|d| reachable(d)).find_map(|d| {
@@ -811,13 +842,14 @@ impl SampleLibrary {
         } else {
             Self::local_path(&expand_env(project_path))
         };
+        let fallback = || moved_windows_sample(project_path).or_else(|| by_name(&path));
         if !reachable(&path) {
-            return Some(by_name(&path).unwrap_or(path));
+            return Some(fallback().unwrap_or(path));
         }
         if path.exists() {
             return Some(path);
         }
-        Some(match_case(&path).or_else(|| by_name(&path)).unwrap_or(path))
+        Some(match_case(&path).or_else(fallback).unwrap_or(path))
     }
 
     /// Whether a project's sample path starts with one of the install folder's placeholders (in any case).

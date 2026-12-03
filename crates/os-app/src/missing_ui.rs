@@ -267,6 +267,62 @@ pub mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn moved_windows_paths_keep_distinct_clips_when_their_basenames_match() {
+        let dir = std::env::temp_dir().join(format!("lemon-import-windows-paths-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let drums = dir.join("dRuMs/KICK.WAV");
+        let bass = dir.join("MiX/Bass/kick.wav");
+        let shorter = dir.join("Bass/kick.wav");
+        let decoy = dir.join("Kick.wav");
+        for (path, frame) in [(&drums, [0.25, 0.0]), (&bass, [0.0, -0.125]), (&shorter, [0.75, 0.75]), (&decoy, [-0.5, -0.5])] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            os_engine::wav::write_f32_stereo(&mut std::fs::File::create(path).unwrap(), 48_000, &frame.repeat(4000)).unwrap();
+        }
+        let audio_before = [&drums, &bass, &shorter, &decoy].map(|path| std::fs::read(path).unwrap());
+        let stored = [r"Q:\Original Studio/Mix/DRUMS\kick.wav", r"\\otherserver\share\Original Studio\Mix\bass\KICK.WAV"];
+        let source = dir.join("Moved.flp");
+        let native = dir.join("Moved.lemon");
+        let mut seed = App::new(None);
+        for channel in &mut seed.state.session.project.get_mut().channels {
+            channel.sample_path = None;
+        }
+        for (track, (path, stored)) in [&drums, &bass].into_iter().zip(stored).enumerate() {
+            let placement = crate::playlist::add_audio_clip(&mut seed.state, path.to_str().unwrap(), track as u16, 0).unwrap();
+            let project = seed.state.session.project.get_mut();
+            let os_model::ClipSource::Channel(channel) = project.arrangement().unwrap().clips[placement].source else { panic!("audio clip") };
+            project.channels.iter_mut().find(|c| c.index == channel).unwrap().sample_path = Some(stored.into());
+        }
+        assert!(seed.save_to_result(source.clone()));
+        let original = std::fs::read(&source).unwrap();
+        drop(seed);
+
+        let check = |app: &App| {
+            let project = &app.state.session.project;
+            let paths = project.channels.iter().filter_map(|channel| channel.sample_path.as_deref()).collect::<Vec<_>>();
+            assert_eq!(paths, stored);
+            let mut library = os_engine::sample::SampleLibrary::default();
+            let mut engine = os_engine::Engine::new(project, &mut library, 48_000, os_engine::PlayMode::Song);
+            let frames = engine.render_all(256);
+            let actual = (frames[2000], frames[2001]);
+            assert!((actual.0 - 0.25).abs() < 1e-6 && (actual.1 + 0.125).abs() < 1e-6, "moved clips rendered {actual:?}");
+            let resolved = paths.iter().map(|path| crate::plugins::resolve_sample(&app.state.session.settings, path)).collect::<Vec<_>>();
+            assert_eq!(resolved, [&drums, &bass].map(|path| path.to_str().unwrap()));
+            assert!(missing_samples(&app.state).is_empty());
+        };
+        let mut app = App::new(None);
+        app.open(source.clone());
+        check(&app);
+        assert!(app.save_to_result(native.clone()));
+        let mut reopened = App::new(None);
+        reopened.open(native);
+        check(&reopened);
+        assert_eq!(std::fs::read(source).unwrap(), original);
+        assert_eq!([&drums, &bass, &shorter, &decoy].map(|path| std::fs::read(path).unwrap()), audio_before);
+        os_engine::sample::set_thread_search_folders(Vec::new());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Opening a project from another computer whose samples lie beside it: the samples are found by name in the
     /// project's folder, nothing is changed in the project, and only what is truly missing is listed.
     #[test]
