@@ -17523,7 +17523,7 @@ mod tests {
     /// Browser (spec: ui/browser.md): tabs, opening nodes, dragging a pattern and a generator onto the playlist.
     #[test]
     fn browser_tree_and_drag() {
-        use crate::views::browser::{rows, Item};
+        use crate::views::browser::{INSTRUMENT_SOUNDS, Item, rows};
         let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
         let mut app = App::new(None);
         app.state.session.project = crate::locked::Locked::new(test_project());
@@ -17533,10 +17533,9 @@ mod tests {
         app.state.session.song_pos = 0;
         app.state.z = vec![Win::Playlist];
         frame(&mut app, &mut c, None);
-        // The all tab lists the roots with content, the preset store, the channel states and the user's projects, all
-        // closed.
+        // The all tab lists the closed roots, including the instrument sound catalogue.
         let labels: Vec<String> = rows(&app.state).into_iter().map(|r| r.label).collect();
-        assert_eq!(labels, ["Current project", "Plugin library", "Plugin presets", "Channel presets", "My projects"]);
+        assert_eq!(labels, ["Current project", "Plugin library", "Plugin presets", "Channel presets", "My projects", INSTRUMENT_SOUNDS]);
         // Project tab: Current project opened with its patterns (default like the screenshot), History above them.
         let r0 = hit_rect(&app, &Action::BrowserTab(1));
         click(&mut app, &mut c, r0);
@@ -21901,6 +21900,7 @@ mod tests {
         app.state.session.project.get_mut().patterns.push(os_model::Pattern { number: 2, name: Some("Kick + Clap".into()), ..Default::default() });
         app.state.z = vec![Win::Playlist];
         frame(&mut app, &mut c, None);
+        let roots = rows(&app.state).into_iter().map(|row| row.item).collect::<Vec<_>>();
         // The ▸ opens the menu; its items follow the screenshot.
         let r0 = hit_rect(&app, &Action::BrowserMenu);
         click(&mut app, &mut c, r0);
@@ -21945,7 +21945,7 @@ mod tests {
         // Esc clears the search and leaves the box.
         app.key(&Key::Named(NamedKey::Escape), false, false);
         assert!(app.state.browser_search.is_empty() && !app.state.browser_search_focus);
-        assert_eq!(rows(&app.state).len(), 5);
+        assert_eq!(rows(&app.state).into_iter().map(|row| row.item).collect::<Vec<_>>(), roots);
         // Search box on top moves the list down.
         app.browser_cmd(crate::browser::BCmd::Toggle("top"));
         frame(&mut app, &mut c, None);

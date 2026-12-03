@@ -31,8 +31,8 @@
 //! line and adds a line saying that those parts keep their authors' copyright and licence, which the file names below
 //! the header.
 //!
-//! Third-party sources kept unchanged, in a folder of their own (listed in `VENDORED`, and in
-//! THIRD-PARTY-NOTICES.txt), keep their authors' headers instead.
+//! Third-party sources in their own folder (listed in `VENDORED` and in THIRD-PARTY-NOTICES.txt) keep their
+//! authors' headers and licences.
 
 #[cfg(test)]
 mod tests {
@@ -49,10 +49,12 @@ mod tests {
     /// The line a file that holds others' work adds after the header's lines.
     const SHARED_NOTE: &str = "It also holds others' work, which keeps its authors' copyright and licence, named below.";
 
-    /// The folders of third-party sources kept unchanged (paths from the repository root), which keep their own headers.
-    const VENDORED: [&str; 1] = [
+    /// Folders of vendored third-party sources (paths from the repository root), which keep their own headers.
+    const VENDORED: &[&str] = &[
         // The ASIO SDK's host files (GPL-3.0 option), built by asio-sys.
         "crates/os-app/asiosdk/",
+        // The MIT-licensed PulseAudio client patched for stream teardown.
+        "vendor/pulseaudio/",
     ];
 
     /// The files that hold others' work (paths from the repository root) and their licence expression.
@@ -194,7 +196,7 @@ mod tests {
         for (path, _) in SHARED {
             assert!(files.iter().any(|(p, _)| rel(p) == path), "{path}, listed as holding others' work, is not a source file");
         }
-        for dir in VENDORED {
+        for &dir in VENDORED {
             assert!(files.iter().any(|(p, _)| rel(p).starts_with(dir)), "{dir}, listed as third-party sources, holds none");
         }
         files.retain(|(p, _)| !VENDORED.iter().any(|dir| rel(p).starts_with(dir)));
