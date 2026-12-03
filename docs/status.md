@@ -878,7 +878,7 @@ and Touch controller. Kept with the program's settings, not the project. Which w
   exclusive mode (Settings > Audio ▸ Mode: Lemon Studio alone on the device, at its own rate and down to its smallest
   period); a device that refuses exclusive mode plays in shared mode, and the page says why
 - ASIO® on Windows: the installed drivers are in Settings > Audio's Output device list; every track has an output menu
-  with the pairs of the driver's first 16 outputs, the master plays on the pair chosen for it, and Show ASIO panel opens
+  with the driver's available stereo pairs, the master plays on the pair chosen for it, and Show ASIO panel opens
   the driver's own settings
 - On Linux: the sound server (PulseAudio, or PipeWire through pipewire-pulse), ALSA directly, or JACK (Settings > Audio
   ▸ Mode ▸ JACK: a JACK client at the server's rate and buffer length, its ports connected to the system's; with no
@@ -890,7 +890,8 @@ and Touch controller. Kept with the program's settings, not the project. Which w
   until Lemon Studio is back in front
 - A device that fails (unplugged, or a driver asking to be reset) is opened again; an ASIO driver that does not
   open gives way to the default device
-- An ASIO driver's first 8 inputs open with its outputs (full duplex) for audio recording
+- ASIO opens up to 256 contiguous PCM inputs and 256 PCM outputs per driver. It tries narrower layouts if the
+  wider buffers are unavailable. Existing input routes retain their channel assignment on wider devices.
 
 <img alt="ASIO Compatible logo" src="../crates/os-app/asiosdk/logo/ASIO-compatible-logo-Steinberg-TM-BW.png" width="96">
 

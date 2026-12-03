@@ -194,8 +194,8 @@ Greyed-out controls and partial features. These can land alongside the blockers.
   folder come later
 - [x] **JACK on Linux.** Settings > Audio ▸ Mode ▸ JACK plays as a client of the JACK server (cpal's JACK host, libjack
   loaded at run time). A local JACK dummy server exercised mixer and stereo external-input take recording
-- [x] **ASIO output pairs.** Every track has an output menu with the pairs of the driver's first 16 outputs, and the
-  master plays on the pair chosen for it (#182)
+- [x] **ASIO output pairs.** Every track can send directly to an output pair, and the master plays on the pair chosen for it. ASIO opens
+  up to 256 PCM inputs and 256 PCM outputs per driver, with narrower layouts retried when needed
 
 ## Found by the parity audit
 

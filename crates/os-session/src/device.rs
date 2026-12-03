@@ -261,7 +261,7 @@ struct Mix {
     /// One source's block, and the sum of all of them (interleaved, `width` channels).
     one: Vec<f32>,
     sum: Vec<f32>,
-    /// Channels in a frame: 2 × the output pairs (2 unless an ASIO driver opened more; `set_width`).
+    /// Channels in a frame: 2 × the output pairs (2 unless an ASIO driver opened more; `set_width_for_device`).
     width: usize,
     /// Live speaker safety guard (NaN/Inf scrubber + runaway-level trip-switch).
     guard: ListeningGuard,
@@ -282,11 +282,11 @@ impl Mix {
     }
 
     /// Plays `pairs` output pairs (before the device starts: the room is made now, not in the callback).
-    #[cfg_attr(not(windows), allow(dead_code))]
-    fn set_width(&mut self, pairs: usize) {
+    #[cfg(any(windows, test))]
+    fn set_width_for_device(&mut self, pairs: usize, frames: usize) {
         self.width = 2 * pairs.max(1);
-        self.one.reserve(self.width * MAX_FRAMES);
-        self.sum.reserve(self.width * MAX_FRAMES);
+        self.one.reserve(self.width * frames.max(MAX_FRAMES));
+        self.sum.reserve(self.width * frames.max(MAX_FRAMES));
     }
 
     /// The next `frames` frames of every source, summed (interleaved, `width` channels, not clipped).

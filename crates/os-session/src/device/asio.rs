@@ -1,10 +1,11 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
-//! ASIO output (Windows): the chosen driver plays the mix on its first outputs, in pairs (the master on the pair it is
+//! ASIO output (Windows): the chosen driver plays the mix on its outputs, in pairs (the master on the pair it is
 //! set to, a mixer track on its own: spec audio/track-io.md §2.1), at the buffer length chosen on the Audio page when it
-//! takes it, else the one set in its own panel (`control_panel`). Its first inputs open with the outputs (full duplex):
+//! takes it, else the one set in its own panel (`control_panel`). Its inputs open with the outputs (full duplex):
 //! the same callback hands them to the mixer tracks that hear them (`super::input_ring`) and to the capture while One-click
 //! audio recording records (`crate::capture`; spec: ui/one-click-recording.md §2).
 //!
@@ -72,10 +73,17 @@ pub struct Opened {
     pub input_latency: Option<u32>,
 }
 
-/// The inputs opened at most: the ones the menus list.
-const MAX_INPUTS: i32 = 8;
-/// The outputs opened at most, in pairs (spec: audio/track-io.md §2.1).
-const MAX_OUTPUTS: i32 = 16;
+/// Bound memory and real-time work for a driver reporting an unreasonable channel count.
+const MAX_CHANNELS: i32 = 256;
+const LEGACY_INPUTS: usize = 8;
+const LEGACY_OUTPUTS: usize = 16;
+
+/// Try the full layout first, preserving input and output routes when an older driver rejects the wider duplex layout.
+fn layouts(inputs: usize, outputs: usize) -> [(usize, usize); 6] {
+    let old_inputs = inputs.min(LEGACY_INPUTS);
+    let old_outputs = outputs.min(LEGACY_OUTPUTS);
+    [(inputs, outputs), (old_inputs, outputs), (inputs, old_outputs), (old_inputs, old_outputs), (0, outputs), (0, old_outputs)]
+}
 
 /// Loads driver `name` and plays `mix` on it: at `rate` when the driver takes it (else its own), at `buffer` frames
 /// when it takes that (else its own, the length set in its panel). Overloads and requests to be reset (a buffer length
@@ -106,60 +114,64 @@ pub fn open(name: &str, rate: Option<u32>, buffer: Option<u32>, mut mix: Mix, er
         return Err("the driver has no sample rate".into());
     }
     let counts = driver.channels().map_err(|e| e.to_string())?;
-    let outs = counts.outs;
-    if outs < 1 {
-        return Err("the driver has no outputs".into());
-    }
-    // Its outputs in pairs (one alone when it has one: both sides summed there).
-    let channels = if outs == 1 { 1 } else { (outs.min(MAX_OUTPUTS) / 2 * 2) as usize };
-    mix.set_width((channels / 2).max(1));
-    let ty = driver.output_data_type().map_err(|e| e.to_string())?;
-    let (format, big) = Format::of(&ty).ok_or_else(|| format!("the driver's sample format ({ty:?}) is not one Lemon Studio writes"))?;
+    let output_channels = channels(counts.outs, false);
+    let input_channels = channels(counts.ins, true);
+    let outputs = match output_channels.len() {
+        0 => return Err("the driver has no supported PCM outputs".into()),
+        1 => 1,
+        n => n / 2 * 2,
+    };
     let range = driver.buffersize_range().map_err(|e| e.to_string())?;
     let sizes = sizes(&range);
     // A length it refuses after all: its own.
     let ask = buffer.filter(|b| sizes.contains(b)).map(|b| b as i32);
-    // Its inputs with its outputs, else its outputs alone (a driver that refuses its inputs, or has none, plays on).
-    let ins = counts.ins.clamp(0, MAX_INPUTS) as usize;
-    let in_format = driver.input_data_type().ok().and_then(|t| Format::of(&t));
-    let prepare = |ins: usize, ask: Option<i32>| {
-        if ins == 0 {
-            return driver.prepare_output_stream(None, channels, ask);
+    let prepare = |ins: usize, outs: usize, ask: Option<i32>| {
+        let input = if ins == 0 { None } else { driver.prepare_input_stream(None, ins, ask)?.input };
+        let streams = driver.prepare_output_stream(input, outs, ask)?;
+        let output = streams.output.as_ref();
+        let input = streams.input.as_ref();
+        let aligned = input.zip(output).is_none_or(|(i, o)| i.buffer_size == o.buffer_size);
+        if !usable(output, outs) || !usable(input, ins) || !aligned {
+            return Err(sys::AsioError::HardwareMalfunction);
         }
-        let s = driver.prepare_input_stream(None, ins, ask)?;
-        driver.prepare_output_stream(s.input, channels, ask)
+        Ok(streams)
     };
-    let tries = [(ins, ask), (ins, None), (0, ask), (0, None)];
+    let choices = layouts(input_channels.len(), outputs);
     let mut streams = Err(sys::AsioError::NoDrivers);
-    for (i, a) in tries.into_iter().filter(|&(i, _)| i == 0 || in_format.is_some()) {
-        streams = prepare(i, a);
-        if streams.is_ok() {
-            break;
+    'layout: for (i, &(ins, outs)) in choices.iter().enumerate() {
+        if choices[..i].contains(&(ins, outs)) {
+            continue;
+        }
+        for length in ask.into_iter().map(Some).chain([None]) {
+            streams = prepare(ins, outs, length);
+            if streams.is_ok() {
+                break 'layout;
+            }
         }
     }
     let streams = streams.map_err(|e| e.to_string())?;
-    let input = streams.input.filter(|i| !i.buffer_infos.is_empty());
     let stream = streams.output.ok_or("the driver made no output buffers")?;
-    let in_halves = Halves(input.as_ref().map_or(Vec::new(), |i| i.buffer_infos.iter().map(|b| b.buffers.map(|p| p as usize)).collect()));
-    let inputs = in_halves.0.len() as u16;
-    let (in_format, in_big) = in_format.unwrap_or((Format::F32, false));
     let frames = stream.buffer_size.max(1) as usize;
-    // Each channel's two halves (the driver plays one while the callback fills the other).
-    let halves = Halves(stream.buffer_infos.iter().map(|b| b.buffers.map(|p| p as usize)).collect());
-    let width = 2 * (channels / 2).max(1);
-    let input = input_ring().open(in_halves.0.len(), frames);
+    let out_halves = halves(&stream.buffer_infos, &output_channels);
+    let in_halves = streams.input.map_or_else(Vec::new, |input| halves(&input.buffer_infos, &input_channels));
+    let outputs = out_halves.len();
+    let inputs = in_halves.len();
+    let out_names = output_channels.into_iter().take(outputs).map(|c| c.name).collect();
+    let in_names = input_channels.into_iter().take(inputs).map(|c| c.name).collect();
+    let width = 2 * (outputs / 2).max(1);
+    mix.set_width_for_device((outputs / 2).max(1), frames);
+    let input = input_ring().open(inputs, frames);
     let callback = driver.add_callback(move |info| {
         let half = (info.buffer_index & 1) as usize;
-        // The block's inputs first, so the streams rendering the next one hear them; the capture's too, while One-click
-        // audio recording records.
+        // Feed mixer monitoring and the independent One-click recording path.
         if let Some(input) = &input {
-            let last = in_halves.0.len() - 1;
-            let n = in_format.bytes();
             let at = |ch: usize, f: usize| {
-                let p = in_halves.0[ch.min(last)][half] as *const u8;
-                // Safety: the driver's input buffer holds `frames` samples of `in_format` while this callback runs.
-                let b = unsafe { std::slice::from_raw_parts(p.add(f * n), n) };
-                decode(b, in_format, in_big)
+                let Some(b) = in_halves.get(ch) else { return 0.0 };
+                let bytes = b.format.bytes();
+                let p = b.addresses[half] as *const u8;
+                // Safety: the driver holds `frames` samples in this channel's reported format.
+                let raw = unsafe { std::slice::from_raw_parts(p.add(f * bytes), bytes) };
+                decode(raw, b.format, b.big_endian)
             };
             input.push(frames, at);
             let cap = crate::capture::capture();
@@ -168,13 +180,11 @@ pub fn open(name: &str, rate: Option<u32>, buffer: Option<u32>, mut mix: Mix, er
             }
         }
         let sum = mix.block(frames);
-        // One output: both sides (`Side::Both`).
-        let mono = halves.0.len() == 1;
-        for (ch, b) in halves.0.iter().enumerate() {
+        let mono = out_halves.len() == 1;
+        for (ch, b) in out_halves.iter().enumerate() {
             let side = if mono { Side::Both } else { Side::One(ch) };
-            // Safety: the driver's buffer holds `frames` samples of `format` until the buffers are disposed of, which
-            // only happens after this callback is removed (`AsioOut::drop`).
-            unsafe { write(b[half] as *mut u8, sum, width, side, frames, format, big) };
+            // Safety: the driver holds `frames` samples of this channel's reported format until AsioOut drops.
+            unsafe { write(b.addresses[half] as *mut u8, sum, width, side, frames, b.format, b.big_endian) };
         }
     });
     // Drivers may ask to be reset while they start; that is not a reason to open them anew.
@@ -214,9 +224,21 @@ pub fn open(name: &str, rate: Option<u32>, buffer: Option<u32>, mut mix: Mix, er
     let lat = out.driver.latencies().ok();
     let latency = lat.as_ref().map(|l| l.output).filter(|&l| l > 0).map(|l| l as u32);
     let input_latency = lat.map(|l| l.input).filter(|&l| l > 0 && inputs > 0).map(|l| l as u32);
-    let out_names = (0..channels).map(|c| channel_name(c as i32, false).unwrap_or_else(|| format!("Out {}", c + 1))).collect();
-    let in_names = (0..usize::from(inputs)).map(|c| channel_name(c as i32, true).unwrap_or_else(|| format!("In {}", c + 1))).collect();
-    Ok(Opened { out, rate: now.round() as u32, frames: frames as u32, buffers, channels: channels as u16, inputs, out_names, in_names, rates, sizes, latency, input_latency })
+    Ok(Opened { out, rate: now.round() as u32, frames: frames as u32, buffers, channels: outputs as u16, inputs: inputs as u16, out_names, in_names, rates, sizes, latency, input_latency })
+}
+
+/// A driver may refuse a width or return unusable native pointers. Reject it before the callback can access it.
+fn usable(stream: Option<&sys::AsioStream>, count: usize) -> bool {
+    match stream {
+        None => count == 0,
+        Some(s) => {
+            s.buffer_size > 0 && s.buffer_infos.len() == count
+                && s.buffer_infos.iter().all(|info| {
+                    let addresses = info.buffers;
+                    addresses.into_iter().all(|p| !p.is_null())
+                })
+        }
+    }
 }
 
 /// The lengths of `audio_cfg::BUFFERS` a driver takes: within its range, and a power of two or a whole number of steps
@@ -255,35 +277,62 @@ pub fn control_panel() -> Result<(), String> {
     }
 }
 
-/// The loaded driver's name for its output (or input) `channel` (`ASIOGetChannelInfo`); `None` when it gives none.
-fn channel_name(channel: i32, input: bool) -> Option<String> {
+struct Channel {
+    name: String,
+    format: Format,
+    big_endian: bool,
+}
+
+/// Describe the contiguous PCM channels ASIOCreateBuffers can open by index. A channel of unknown format cannot
+/// safely be accessed using its neighbor's sample stride.
+fn channels(count: i32, input: bool) -> Vec<Channel> {
+    (0..count.clamp(0, MAX_CHANNELS)).map_while(|index| channel(index, input)).collect()
+}
+
+fn channel(index: i32, input: bool) -> Option<Channel> {
     #[repr(C)]
     struct ChannelInfo {
-        channel: std::ffi::c_long,
-        is_input: std::ffi::c_long,
-        is_active: std::ffi::c_long,
-        channel_group: std::ffi::c_long,
-        sample_type: std::ffi::c_long,
+        channel: i32,
+        is_input: i32,
+        is_active: i32,
+        channel_group: i32,
+        sample_type: i32,
         name: [std::ffi::c_char; 32],
     }
+    const _: () = assert!(std::mem::size_of::<ChannelInfo>() == 52);
     unsafe extern "C" {
         // `ASIOError ASIOGetChannelInfo(ASIOChannelInfo *info)` in the SDK's common/asio.cpp, as `control_panel`'s.
         #[link_name = "\u{1}?ASIOGetChannelInfo@@YAJPEAUASIOChannelInfo@@@Z"]
-        fn asio_get_channel_info(info: *mut ChannelInfo) -> std::ffi::c_long;
+        fn asio_get_channel_info(info: *mut ChannelInfo) -> i32;
     }
-    asio().loaded_driver()?;
-    let mut info = ChannelInfo { channel, is_input: input.into(), is_active: 0, channel_group: 0, sample_type: 0, name: [0; 32] };
-    // Safety: a driver is loaded (on this thread), and `info` is laid out as the SDK's struct.
+    let mut info = ChannelInfo { channel: index, is_input: input.into(), is_active: 0, channel_group: 0, sample_type: 0, name: [0; 32] };
+    // Safety: the caller holds the driver on this thread, and `info` matches the SDK's layout.
     if unsafe { asio_get_channel_info(&mut info) } != 0 {
         return None;
     }
+    let (format, big_endian) = Format::of(info.sample_type)?;
     let bytes: Vec<u8> = info.name.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
-    let name = String::from_utf8_lossy(&bytes).trim().to_string();
-    (!name.is_empty()).then_some(name)
+    let mut name = String::from_utf8_lossy(&bytes).trim().to_string();
+    if name.is_empty() {
+        name = format!("{} {}", if input { "In" } else { "Out" }, index + 1);
+    }
+    Some(Channel { name, format, big_endian })
 }
 
-/// The driver's buffer halves per channel, as addresses: only the callback writes to them.
-struct Halves(Vec<[usize; 2]>);
+/// The two device buffer halves for a channel. Each channel can have its own PCM representation.
+struct Halves {
+    addresses: [usize; 2],
+    format: Format,
+    big_endian: bool,
+}
+
+fn halves(infos: &[sys::AsioBufferInfo], channels: &[Channel]) -> Vec<Halves> {
+    infos.iter().zip(channels).map(|(b, c)| Halves {
+        addresses: b.buffers.map(|p| p as usize),
+        format: c.format,
+        big_endian: c.big_endian,
+    }).collect()
+}
 
 /// How a driver takes its samples (`ASIOSampleType`): an integer of `bits` in a word of `bytes`, or a float; each
 /// either way round (`big`: most significant byte first).
@@ -295,28 +344,28 @@ enum Format {
 }
 
 impl Format {
-    fn of(t: &sys::AsioSampleType) -> Option<(Format, bool)> {
+    fn of(raw: i32) -> Option<(Format, bool)> {
         use sys::AsioSampleType::*;
         let int = |bytes, bits| Format::Int { bytes, bits };
-        Some(match t {
-            ASIOSTInt16LSB => (int(2, 16), false),
-            ASIOSTInt24LSB => (int(3, 24), false),
-            ASIOSTInt32LSB => (int(4, 32), false),
-            ASIOSTInt32LSB16 => (int(4, 16), false),
-            ASIOSTInt32LSB18 => (int(4, 18), false),
-            ASIOSTInt32LSB20 => (int(4, 20), false),
-            ASIOSTInt32LSB24 => (int(4, 24), false),
-            ASIOSTFloat32LSB => (Format::F32, false),
-            ASIOSTFloat64LSB => (Format::F64, false),
-            ASIOSTInt16MSB => (int(2, 16), true),
-            ASIOSTInt24MSB => (int(3, 24), true),
-            ASIOSTInt32MSB => (int(4, 32), true),
-            ASIOSTInt32MSB16 => (int(4, 16), true),
-            ASIOSTInt32MSB18 => (int(4, 18), true),
-            ASIOSTInt32MSB20 => (int(4, 20), true),
-            ASIOSTInt32MSB24 => (int(4, 24), true),
-            ASIOSTFloat32MSB => (Format::F32, true),
-            ASIOSTFloat64MSB => (Format::F64, true),
+        Some(match raw {
+            value if value == ASIOSTInt16LSB as i32 => (int(2, 16), false),
+            value if value == ASIOSTInt24LSB as i32 => (int(3, 24), false),
+            value if value == ASIOSTInt32LSB as i32 => (int(4, 32), false),
+            value if value == ASIOSTInt32LSB16 as i32 => (int(4, 16), false),
+            value if value == ASIOSTInt32LSB18 as i32 => (int(4, 18), false),
+            value if value == ASIOSTInt32LSB20 as i32 => (int(4, 20), false),
+            value if value == ASIOSTInt32LSB24 as i32 => (int(4, 24), false),
+            value if value == ASIOSTFloat32LSB as i32 => (Format::F32, false),
+            value if value == ASIOSTFloat64LSB as i32 => (Format::F64, false),
+            value if value == ASIOSTInt16MSB as i32 => (int(2, 16), true),
+            value if value == ASIOSTInt24MSB as i32 => (int(3, 24), true),
+            value if value == ASIOSTInt32MSB as i32 => (int(4, 32), true),
+            value if value == ASIOSTInt32MSB16 as i32 => (int(4, 16), true),
+            value if value == ASIOSTInt32MSB18 as i32 => (int(4, 18), true),
+            value if value == ASIOSTInt32MSB20 as i32 => (int(4, 20), true),
+            value if value == ASIOSTInt32MSB24 as i32 => (int(4, 24), true),
+            value if value == ASIOSTFloat32MSB as i32 => (Format::F32, true),
+            value if value == ASIOSTFloat64MSB as i32 => (Format::F64, true),
             _ => return None,
         })
     }
@@ -398,7 +447,7 @@ mod tests {
     use super::*;
 
     fn bytes(x: f32, t: sys::AsioSampleType) -> Vec<u8> {
-        let (f, big) = Format::of(&t).expect("a format we write");
+        let (f, big) = Format::of(t as i32).expect("a format we write");
         let mut out = vec![0; f.bytes()];
         encode(x, f, big, &mut out);
         out
@@ -421,7 +470,7 @@ mod tests {
         assert_eq!(bytes(0.25, ASIOSTFloat32LSB), 0.25f32.to_le_bytes());
         assert_eq!(bytes(0.25, ASIOSTFloat32MSB), 0.25f32.to_be_bytes());
         assert_eq!(bytes(-0.5, ASIOSTFloat64LSB), (-0.5f64).to_le_bytes());
-        assert_eq!(Format::of(&ASIOSTDSDInt8LSB1), None, "DSD is not written");
+        assert_eq!(Format::of(ASIOSTDSDInt8LSB1 as i32), None, "DSD is not written");
     }
 
     /// Input samples read back as written, every format either way round.
@@ -429,7 +478,8 @@ mod tests {
     fn samples_are_read_as_the_driver_gives_them() {
         use sys::AsioSampleType::*;
         for t in [ASIOSTInt16LSB, ASIOSTInt24MSB, ASIOSTInt32LSB, ASIOSTInt32LSB24, ASIOSTInt32MSB16, ASIOSTFloat32MSB, ASIOSTFloat64LSB] {
-            let (f, big) = Format::of(&t).expect("a format");
+            let t = t as i32;
+            let (f, big) = Format::of(t).expect("a format");
             for x in [0.5f32, -0.25, -1.0, 0.0] {
                 let mut b = vec![0; f.bytes()];
                 encode(x, f, big, &mut b);
@@ -454,6 +504,30 @@ mod tests {
         unsafe { write(buf.as_mut_ptr(), &wide, 4, Side::One(2), 2, Format::F32, false) };
         assert_eq!(buf[..4], 0.3f32.to_le_bytes());
         assert_eq!(buf[4..], 0.7f32.to_le_bytes());
+    }
+
+    #[test]
+    fn wide_layout_keeps_narrow_duplex_ahead_of_output_only() {
+        assert_eq!(layouts(32, 24), [(32, 24), (8, 24), (32, 16), (8, 16), (0, 24), (0, 16)]);
+    }
+
+    #[test]
+    fn higher_output_buffers_use_their_own_pcm_formats() {
+        let width = 24;
+        let mut mix = [0.0; 48];
+        mix[20] = 0.25;
+        mix[width + 20] = -0.125;
+        mix[21] = 0.5;
+        mix[width + 21] = -0.5;
+        let mut float = [0u8; 8];
+        let mut integer = [0u8; 4];
+        unsafe {
+            write(float.as_mut_ptr(), &mix, width, Side::One(20), 2, Format::F32, false);
+            write(integer.as_mut_ptr(), &mix, width, Side::One(21), 2, Format::Int { bytes: 2, bits: 16 }, true);
+        }
+        assert_eq!(&float[..4], &0.25f32.to_le_bytes());
+        assert_eq!(&float[4..], &(-0.125f32).to_le_bytes());
+        assert_eq!(integer, [0x40, 0, 0xc0, 0]);
     }
 
     /// The buffer lengths offered for a driver: those of the usual list it takes.
