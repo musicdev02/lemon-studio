@@ -280,7 +280,8 @@ jobs:
           case "$RUNNER_OS" in
             Windows)
               test -s dist/LemonStudio.exe
-              ./dist/LemonStudio.exe --version
+              version=$(./dist/LemonStudio.exe --version)
+              test "${version%$'\r'}" = "$expected"
               ;;
             Linux)
               version=$(APPIMAGE_EXTRACT_AND_RUN=1 ./dist/LemonStudio.AppImage --version)
