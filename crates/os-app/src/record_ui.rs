@@ -1439,6 +1439,102 @@ mod tests {
         assert_eq!(notes(&app), [(48, 48, 0), (l - 24, 24, 0)]);
     }
 
+    fn record_midi_across_selected_loop(song: bool) {
+        use crate::midi_in::Msg;
+        use os_engine::{PlayMode, scheduled_notes};
+        use os_model::{Clip, ClipSource};
+
+        let mut app = app();
+        app.state.session.settings = crate::settings_file::SettingsStore::memory();
+        for (opt, on) in [
+            (Opt::Ask, false), (Opt::Notes, true), (Opt::Loop, true), (Opt::Blend, false),
+            (Opt::QuantizeStart, false), (Opt::QuantizeEnd, true),
+        ] {
+            app.state.session.settings.set_flag(opt.check().key, on);
+        }
+        app.state.session.settings.set_choice(&crate::prefs::RELEASE_LINK, 1);
+        assert!(crate::rack::through(&app.state, 0));
+        let channel = app.state.session.project.channels[0].index;
+        let after = Note { key: 67, length: 24, release: 42, group: 9, ..Note::step(channel, 208) };
+        let later = Note { key: 72, length: 36, velocity: 81, ..Note::step(channel, 312) };
+        crate::piano::pattern_mut(&mut app.state.session).notes = vec![after, later];
+        let offset = if song { 500 } else { 0 };
+        if song {
+            crate::playlist::arr_mut(&mut app.state.session).clips = vec![Clip::new(offset, 384, 0, ClipSource::Pattern(1))];
+            app.state.playlist.range = Some((offset + 96, offset + 205));
+        } else {
+            app.state.raise(crate::app::Win::PianoRoll);
+            app.state.piano.range = Some((96, 205));
+        }
+        app.state.set_song_mode(song);
+        app.mark_saved();
+        let score = |app: &App| {
+            let mut notes = app.state.session.project.pattern(1).unwrap().notes.iter()
+                .map(|n| (*n, n.id.0)).collect::<Vec<_>>();
+            notes.sort_by_key(|(n, id)| (n.position, *id));
+            notes
+        };
+        let mode = if song { PlayMode::Song } else { PlayMode::Pattern(1) };
+        let gates = |app: &App| {
+            let mut notes = scheduled_notes(&app.state.session.project, mode);
+            notes.sort_unstable();
+            notes
+        };
+        let original = score(&app);
+        let original_gates = gates(&app);
+        let history = app.state.session.history.done;
+        let play_at = |app: &mut App, tick| {
+            app.state.session.transport.pretend_at(f64::from(offset + tick), song);
+            app.record_tick();
+        };
+        app.toggle_record();
+        play_at(&mut app, 173);
+        app.midi_notes(vec![Msg::On { ch: 5, key: 60, vel: 97 }]);
+        assert!(app.state.session.rec.holding());
+        play_at(&mut app, 201);
+        if song {
+            // The UI misses the beginning of the new pass. The audio traversal still reports its wrap.
+            app.state.session.transport.pretend_loop_wraps(1);
+        }
+        let landing = if song { 203 } else { 98 };
+        app.state.session.transport.pretend_at(f64::from(offset + landing), song);
+        // The MIDI poll can deliver an event before the regular recording tick observes the wrap.
+        app.midi_notes(vec![Msg::Off { ch: 5, key: 60, vel: 36 }]);
+        app.record_tick();
+        stop(&mut app);
+        crate::control::settle_in(&mut app.state.session);
+        let recorded = score(&app);
+        assert_eq!(recorded.len(), 3, "notes after the loop must survive the replacement take");
+        assert!(original.iter().all(|n| recorded.contains(n)));
+        let n = recorded.iter().find(|(n, _)| n.key == 60).unwrap().0;
+        assert_eq!((n.position, n.length, n.colour(), n.velocity, n.release), (173, 32, 5, 97, 64));
+        let mut expected_gates = original_gates.clone();
+        expected_gates.insert(0, (u64::from(offset + 173), 32, usize::from(channel), 60, 97));
+        assert_eq!(gates(&app), expected_gates);
+        assert_eq!(app.state.session.history.done, history + 1);
+
+        let name = if song { "song" } else { "pattern" };
+        let path = std::env::temp_dir().join(format!("lemon-midi-loop-{name}-{}.lemon", std::process::id()));
+        app.save_to(path.clone());
+        let mut reopened = App::new(None);
+        crate::project_io::open_headless(&mut reopened.state.session, &path).unwrap();
+        assert_eq!((score(&reopened), gates(&reopened)), (recorded, expected_gates));
+        std::fs::remove_file(path).unwrap();
+        app.undo_key(false);
+        assert_eq!((score(&app), gates(&app)), (original, original_gates));
+        assert_eq!(app.state.session.history.done, history);
+    }
+
+    #[test]
+    fn looping_midi_pattern_preserves_notes_outside_the_selection() {
+        record_midi_across_selected_loop(false);
+    }
+
+    #[test]
+    fn looping_midi_song_ends_held_notes_even_if_the_ui_misses_the_rewind() {
+        record_midi_across_selected_loop(true);
+    }
+
     /// TOOLS ▸ Cancel recording: the takes of the playback that is recording are undone and playback stops; a take
     /// of an earlier playback stays; not recording, nothing happens.
     #[test]
