@@ -115,6 +115,7 @@ pub use os_session::midi_in;
 pub use os_session::midi_out;
 pub use os_session::lemon_midi_out;
 pub mod lemon_midi_out_ui;
+mod midi_controller_ui;
 pub use os_session::track_links;
 pub mod track_links_ui;
 pub mod midi_play;

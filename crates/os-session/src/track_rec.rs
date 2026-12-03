@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use os_model::{Clip, ClipSource, Id};
 
 use crate::capture::{CaptureGap, CaptureLoss, PunchRanges, RecordedTake, Recorder, Ring, TakeStart, TakeTick, TakeTiming, TICK_RING};
@@ -155,6 +155,8 @@ pub struct TrackRec {
     /// PAT mode: the clips go to the song position the take started at, not to the pattern's ticks.
     song_pos: Option<u32>,
     ending: bool,
+    /// Canceled takes finish their WAVs without adding any clips.
+    place: bool,
 }
 
 /// The take's file for a track: "<project>_<YYYY-MM-DD HH-MM-SS>_<track name>.wav" (spec: audio/track-io.md §1.5), the
@@ -263,7 +265,7 @@ fn begin(s: &mut Session, pos: u32) {
     }
     let song_pos = (!s.song_mode()).then_some(pos);
     s.transport.record_tracks(Some(takes.clone()));
-    s.track_rec = Some(TrackRec { takes, recs, rate, ppq, song_pos, ending: false });
+    s.track_rec = Some(TrackRec { takes, recs, rate, ppq, song_pos, ending: false, place: true });
     s.touched.repaint = true;
 }
 
@@ -297,13 +299,18 @@ pub fn finish_in(s: &mut Session) {
 /// Finish the current recording to disk without placing it.
 pub fn cancel_in(s: &mut Session) {
     finish_in(s);
-    s.track_rec = None;
+    if let Some(mut take) = s.track_rec.take() {
+        take.place = false;
+        s.track_rec_finishing.push_back(take);
+    }
 }
 
-/// Finish in-progress recordings to disk before replacing the project.
+/// Keep unfinished WAVs on disk when the project is replaced.
 pub fn finish_without_placing(s: &mut Session) {
     cancel_in(s);
-    s.track_rec_finishing.clear();
+    for take in &mut s.track_rec_finishing {
+        take.place = false;
+    }
 }
 
 /// The take's files as audio clips where it started, each on the first playlist track free there, its channel on
@@ -318,6 +325,7 @@ fn place(s: &mut Session, r: TrackRec, brush: Option<Brush>) {
         let ring = &r.takes.tracks[i];
         lost += ring.loss.count();
         match w.join_takes() {
+            Ok(_) if !r.place => {}
             Ok(takes) => {
                 for take in takes {
                     // Under a millisecond is nothing.
@@ -331,6 +339,9 @@ fn place(s: &mut Session, r: TrackRec, brush: Option<Brush>) {
             }
             Err(e) => errors.push(e),
         }
+    }
+    if !r.place && errors.is_empty() {
+        return;
     }
     let files = made.values().map(Vec::len).sum::<usize>();
     let mut msg = match (files, auto) {
@@ -455,7 +466,7 @@ pub(crate) fn place_recording<'a>(
 }
 
 /// Activate a take lane and silence all alternate passes in its recording.
-pub fn activate_take(s: &mut Session, take: os_model::RecordingTake) -> bool {
+pub fn activate_take(s: &mut Session, take: os_model::RecordingTake) -> Result<bool, &'static str> {
     let in_group = |c: &os_model::Clip| c.recording.is_some_and(|t| t.group == take.group);
     let muted = |c: &os_model::Clip| c.recording != Some(take);
     let clips = playlist::clips(s);
@@ -463,7 +474,15 @@ pub fn activate_take(s: &mut Session, take: os_model::RecordingTake) -> bool {
         || clips.iter().any(|c| c.recording == Some(take) && !playlist::track_on(s, c.track))
         || !clips.iter().any(|c| in_group(c) && c.muted != muted(c))
     {
-        return false;
+        return Ok(false);
+    }
+    let available = |clip: &Clip| {
+        let ClipSource::Channel(channel) = clip.source else { return false };
+        s.project.channel(channel).and_then(|ch| ch.sample_path.as_deref())
+            .is_some_and(|path| Path::new(&crate::plugins::resolve_sample(&s.settings, path)).is_file())
+    };
+    if clips.iter().any(|clip| clip.recording == Some(take) && !available(clip)) {
+        return Err("The recording sample is unavailable. Relink it to choose this take.");
     }
     playlist::snapshot_as(s, "Choose recording take");
     for clip in playlist::arr_mut(s).clips.iter_mut().filter(|c| in_group(c)) {
@@ -472,7 +491,7 @@ pub fn activate_take(s: &mut Session, take: os_model::RecordingTake) -> bool {
     s.touched.clips = true;
     s.touched.repaint = true;
     s.dirty = true;
-    true
+    Ok(true)
 }
 
 /// The part of the time selection that this pass can replace. A short pass leaves earlier audio beyond its end.
@@ -569,11 +588,10 @@ fn take_reversed(s: &Session, source: ClipSource) -> bool {
     }
 }
 
-pub(crate) fn slip_take_window(s: &Session, clip: &Clip, shift: f64) -> Option<(f64, f64)> {
+pub(crate) fn slip_take_window(s: &Session, clip: &Clip, window: (f64, f64), shift: f64) -> Option<(f64, f64)> {
     let ClipSource::Channel(ch) = clip.source else { return None };
     let timing = take_timing(s, ch)?;
-    let (start, _) = playlist::window(s, clip);
-    timing.slipped_window(start, shift, clip.length, s.project.ppq, take_reversed(s, clip.source))
+    timing.slipped_window(window, shift, s.project.ppq, take_reversed(s, clip.source))
 }
 
 pub(crate) fn extend_take_window(s: &Session, clip: &Clip, delta: i64) -> Option<(i64, (f64, f64))> {
@@ -689,7 +707,7 @@ mod tests {
         let clean = render(&s);
         assert!((clean[250 * 2] - 0.2).abs() < 1e-5, "the default plays the clean middle tick, heard {}", clean[250 * 2]);
         assert_eq!((clips[0].muted, clips[1].muted), (false, true));
-        assert!(activate_take(&mut s, lanes[1]));
+        assert!(activate_take(&mut s, lanes[1]).unwrap());
         let selected = render(&s);
         assert!((selected[0] - 0.6).abs() < 1e-5);
         assert_eq!(selected[250 * 2], 0.0);
@@ -709,7 +727,7 @@ mod tests {
         }
         assert!(reopened.loading.is_none());
         assert_eq!(render(&reopened), clean);
-        assert!(activate_take(&mut reopened, lanes[1]));
+        assert!(activate_take(&mut reopened, lanes[1]).unwrap());
         assert_eq!(render(&reopened), selected);
         std::fs::remove_dir_all(dir).unwrap();
     }

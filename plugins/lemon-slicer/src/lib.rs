@@ -117,11 +117,16 @@ pub fn file_state(path: &str, mut st: State) -> Result<(State, Arc<Sample>), Str
     let s = os_engine::sample::load_shared(Path::new(path)).map_err(|e| e.to_string())?;
     let info = std::fs::read(path).map(|b| slicing::wav_info(&b)).unwrap_or_default();
     st.set_path(path);
-    let (gb, gt) = slicing::guess_tempo(s.frames(), s.rate);
+    let seconds = s.frames() as f64 / f64::from(s.rate.max(1));
+    let guess = || slicing::guess_tempo(s.frames(), s.rate);
     let (beats, bpm) = match (info.beats, info.bpm) {
         (Some(b), Some(t)) => (b, t),
-        (Some(b), None) => (b, (f64::from(b) * 60.0 / (s.frames() as f64 / f64::from(s.rate.max(1)))) as f32),
-        _ => (gb, gt),
+        (Some(b), None) if seconds > 0.0 => (b, (f64::from(b) * 60.0 / seconds) as f32),
+        (None, Some(t)) => {
+            let beats = (f64::from(t) * seconds / 60.0) as f32;
+            if beats.is_finite() && beats > 0.0 { (beats, t) } else { guess() }
+        }
+        _ => guess(),
     };
     st.set_f32(H_BEATS, beats);
     st.set_f32(H_BPM, bpm);
@@ -453,5 +458,15 @@ pub(crate) mod tests {
         assert!(sh2.open("Z:\\nowhere.wav", &q).is_err());
         assert!(sh2.kit.lock().unwrap().is_none());
         let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn one_shot_tags_do_not_supply_loop_tempo() {
+        let mut acid = slicing::tests_support::acid(3, 90.0);
+        acid[8] = 1; // ACID one-shot, even though both timing fields are populated.
+        let p = loop_file("one-shot-tag", &[acid]);
+        let (state, _) = file_state(p.to_str().unwrap(), State::default()).unwrap();
+        assert_eq!((state.beats(), state.bpm()), (4.0, 120.0));
+        std::fs::remove_file(p).unwrap();
     }
 }

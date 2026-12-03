@@ -238,6 +238,9 @@ pub enum Command {
         /// The pitch knob's range in semitones, 1..=48; a narrower one takes the knob with it.
         #[serde(default)]
         pitch_range: Option<u8>,
+        /// Virtual MIDI input, 0 through 255 or -1 to disconnect.
+        #[serde(default)]
+        midi_input: Option<i16>,
         /// The channel's sample file, the path alone (`""`: none): a file that moved or was found again, nothing
         /// loaded or read (`load_sample` loads one).
         #[serde(default)]
@@ -699,6 +702,8 @@ pub enum Command {
         #[serde(default)]
         reset_unticked: Option<u32>,
     },
+    /// Edits the native controller page or one assigned slot of a MIDI Out channel.
+    EditMidiOutController { channel: u32, edit: crate::lemon_midi_out::ControllerEdit },
     /// The wet and dry levels 0..=1 of member `member` of the container held by `container` (the id of a mixer slot,
     /// or of a channel whose instrument is a container).
     SetMember {
@@ -1712,6 +1717,7 @@ impl Command {
             Command::SwapPlaylistTracks { .. } | Command::InsertPlaylistTrack { .. } | Command::DeletePlaylistTrack { .. } | Command::ResetPlaylistTrack { .. } => crate::edit::playlist::ARRANGER_EDIT,
             Command::SetClipLfo { .. } => "Automation clip LFO",
             Command::SetMidiOut { .. } => "MIDI Out setting",
+            Command::EditMidiOutController { .. } => "Edit MIDI Out controller",
             Command::SetMember { .. } => crate::container::LEVEL,
             Command::MoveMember { .. } => crate::container::MOVE,
             Command::RemoveMember { .. } => crate::container::REMOVE,
@@ -1797,6 +1803,7 @@ impl Command {
             auto_bypass: None,
             threaded: None,
             pitch_range: None,
+            midi_input: None,
             sample_path: None,
             outputs: None,
         }
@@ -1905,7 +1912,9 @@ impl Command {
             Command::WrapEffects { .. } | Command::WrapInstrument { .. } => Taken::Project(Box::new(Side::of(s))),
             Command::EditContainerMacros { edit: crate::container::MacroEdit::Delete { .. }, .. } => Taken::Project(Box::new(Side::of(s))),
             Command::SetClipLfo { channel, .. } => Taken::Lfo(*channel, Box::new(clip_lfo(p, *channel)?.clone())),
-            Command::SetMidiOut { channel, .. } => Taken::Channel(Box::new(p.channels[channel_row(p, *channel)?].clone())),
+            Command::SetMidiOut { channel, .. } | Command::EditMidiOutController { channel, .. } => {
+                Taken::Channel(Box::new(p.channels[channel_row(p, *channel)?].clone()))
+            }
             Command::SetMember { container, .. }
             | Command::MoveMember { container, .. }
             | Command::RemoveMember { container, .. }
@@ -2288,6 +2297,7 @@ impl Command {
                     misc: Default::default(),
                     sound: if kind == ChannelKind::AudioClip && sample.as_deref().is_some_and(|p| !p.is_empty()) { os_model::ChannelSound { sampler_flags: Some(os_model::ChannelSound::AUDIO_CLIP_FLAGS), ..Default::default() } } else { Default::default() },
                     lemon_icon: None,
+                    midi_out_controllers: None,
                 };
                 s.project.get_mut().channels.push(ch);
                 if let Some(a) = auto {
@@ -2433,7 +2443,7 @@ impl Command {
                 crate::edit::rack::remap_in(s, &map);
                 none
             }
-            Command::SetChannel { channel, name, color, volume, pan, pitch, enabled, track, declick, swing, truncate_swing, cut, cut_by, locked, stretch, zipped, auto_bypass, threaded, pitch_range, sample_path, outputs } => {
+            Command::SetChannel { channel, name, color, volume, pan, pitch, enabled, track, declick, swing, truncate_swing, cut, cut_by, locked, stretch, zipped, auto_bypass, threaded, pitch_range, midi_input, sample_path, outputs } => {
                 let track = track.map(|t| track_number(&s.project, t)).transpose()?;
                 if pitch_range.is_some_and(|r| !(1..=48).contains(&r)) {
                     return Err("pitch_range is 1..=48".into());
@@ -2446,6 +2456,14 @@ impl Command {
                 let volume = volume.map(|v| unit("volume", v, 0.0, 1.0)).transpose()?;
                 let pan = pan.map(|v| unit("pan", v, -1.0, 1.0)).transpose()?;
                 let row = channel_row(&s.project, channel)?;
+                if let Some(port) = midi_input {
+                    if !(-1..=255).contains(&port) {
+                        return Err("MIDI input must be -1 or a port between 0 and 255".into());
+                    }
+                    if !crate::project_plugins::set_channel_midi_input(s.project.get_mut(), &s.plugins, row, u8::try_from(port).ok()) {
+                        return Err("This plugin's MIDI input could not be set".into());
+                    }
+                }
                 let ch = &mut s.project.get_mut().channels[row];
                 if let Some(n) = name {
                     ch.name = text(&n);
@@ -3733,6 +3751,20 @@ impl Command {
                 st.map_color = map_color.unwrap_or(st.map_color);
                 st.unticked = reset_unticked.unwrap_or(st.unticked);
                 crate::lemon_midi_out::set_row_settings(s.project.get_mut(), row, &st);
+                none
+            }
+            Command::EditMidiOutController { channel, edit } => {
+                let row = channel_row(&s.project, channel)?;
+                let c = &s.project.channels[row];
+                if !crate::lemon_midi_out::is_midi_out(c) {
+                    return Err(format!("channel {channel} is not a MIDI Out"));
+                }
+                let existing = c.midi_out_controllers.as_deref();
+                let mut pages = existing.cloned().unwrap_or_default();
+                edit.apply(&mut pages)?;
+                if existing.map_or_else(|| pages != os_model::midi_out::Controllers::default(), |old| *old != pages) {
+                    s.project.get_mut().channels[row].midi_out_controllers = Some(Box::new(pages));
+                }
                 none
             }
             Command::SetMember { container, member, wet, dry, name, color, icon, auto_bypass, threaded } => {

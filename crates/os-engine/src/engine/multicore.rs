@@ -193,6 +193,8 @@ pub(super) struct Multicore {
     /// voice's buffer and whether it plays on, their graph and its edges (channels sharing an instance).
     inst_out: Vec<InstOut>,
     gen_jobs: Vec<usize>,
+    midi_senders: Vec<usize>,
+    midi_events: Vec<crate::MidiPortEvent>,
     voice_buf: Vec<Vec<f32>>,
     keep: Vec<bool>,
     gen_graph: Graph,
@@ -287,6 +289,8 @@ impl Multicore {
             ran: 0,
             inst_out: Vec::new(),
             gen_jobs: Vec::new(),
+            midi_senders: Vec::new(),
+            midi_events: Vec::new(),
             voice_buf: Vec::new(),
             keep: Vec::new(),
             gen_graph: Graph::default(),
@@ -351,7 +355,7 @@ impl Multicore {
 
     /// The channels whose instrument ran this tick (`generators`) and what each put out, in channel order.
     pub fn instruments(&self) -> impl Iterator<Item = (usize, &InstOut)> + '_ {
-        self.gen_jobs.iter().map(|&c| (c, &self.inst_out[c]))
+        self.inst_out.iter().enumerate().filter(|(_, out)| out.scheduled)
     }
 
     /// Whether channel `c`'s instrument ran this tick (it was not busy elsewhere).
@@ -361,17 +365,27 @@ impl Multicore {
 
     /// The generators of a tick: every channel's instrument (`instrument_job`) and, with `parts.voices`, the sampler
     /// voices, into their tracks' inputs. On the pool when the generator switch is on and there is more than one job.
-    pub fn generators(&mut self, cx: &InstCx, p: GenParts) {
+    pub fn generators(&mut self, cx: &InstCx, mut p: GenParts) {
         let nc = cx.channels.len();
         if self.inst_out.len() < nc {
             self.inst_out.resize_with(nc, InstOut::default);
         }
-        for o in &mut self.inst_out {
-            o.ran = false;
-        }
-        // A poisoned instance (it panicked while held) stays silent.
         self.gen_jobs.clear();
-        self.gen_jobs.extend((0..nc).filter(|&c| cx.channels[c].instrument.0.as_ref().is_some_and(|i| !i.is_poisoned())));
+        self.midi_senders.clear();
+        let route_midi = cx.channels.iter().any(|ch| ch.misc.midi_input.is_some() && ch.instrument.0.is_some());
+        for (c, out) in self.inst_out.iter_mut().enumerate() {
+            out.ran = false;
+            // A poisoned instance (it panicked while held) stays silent.
+            out.scheduled = cx.channels.get(c).and_then(|ch| ch.instrument.0.as_ref()).is_some_and(|i| !i.is_poisoned());
+            if out.scheduled {
+                if route_midi && cx.channels[c].port_sender == Some(true) {
+                    self.midi_senders.push(c);
+                } else {
+                    self.gen_jobs.push(c);
+                }
+            }
+        }
+        self.route_generator_midi(cx, &mut p);
         let voices = p.voices.as_ref().map_or(0, |v| v.0.len());
         let pool = self.generator_pool().filter(|_| self.gen_jobs.len() + voices.min(2) > 1);
         if let Some(pool) = pool {
@@ -409,6 +423,61 @@ impl Multicore {
         self.generators_serial(cx, p)
     }
 
+    // MIDI Out runs before the receiving generators, regardless of rack order or worker scheduling. The remaining
+    // generators can run in parallel as usual. A receiver that is busy keeps its messages for its next block.
+    fn route_generator_midi(&mut self, cx: &InstCx, p: &mut GenParts) {
+        let scratch = &mut self.lanes[0];
+        self.midi_events.clear();
+        for &c in &self.midi_senders {
+            let lane = InstLane {
+                c, fines: &mut p.tuning[c], owed: &mut p.owed[c], pad: p.pads.get_mut(c),
+                until: &mut *p.until, out: &mut self.inst_out[c],
+            };
+            instrument_job(cx, lane, scratch, Some(&mut self.midi_events));
+        }
+        self.midi_events.sort_by_key(|event| event.offset);
+        for &c in &self.gen_jobs {
+            let out = &mut self.inst_out[c];
+            if let Some(input) = &mut out.port_input {
+                input.retime();
+            }
+            if let Some(port) = cx.channels[c].misc.midi_input {
+                for &event in self.midi_events.iter().filter(|event| event.port == port) {
+                    out.port_input.get_or_insert_with(Box::default).messages.push((event.offset, event.bytes));
+                }
+            }
+        }
+    }
+
+    pub fn release_midi_ports(&mut self, channels: &[super::ChannelState]) {
+        for (out, channel) in self.inst_out.iter_mut().zip(channels) {
+            if let Some(input) = out.port_input.as_mut() {
+                input.release_to(channel.instrument.0.as_ref());
+            }
+        }
+    }
+
+    pub fn replace_midi_port(&mut self, row: usize, old: Option<&crate::SharedInstrument>) {
+        if let Some(mut input) = self.inst_out.get_mut(row).and_then(|out| out.port_input.take()) {
+            input.release_to(old);
+        }
+    }
+
+    pub fn keep_midi_ports(
+        &mut self, old: &mut Multicore, channels: &[super::ChannelState], previous: &[super::ChannelState],
+    ) {
+        self.inst_out.resize_with(self.inst_out.len().max(channels.len()), InstOut::default);
+        for (c, ((out, channel), before)) in self.inst_out.iter_mut().zip(channels).zip(previous).enumerate() {
+            let same = channel.instrument.0.as_ref().zip(before.instrument.0.as_ref()).is_some_and(|(a, b)| Arc::ptr_eq(a, b));
+            if same && let Some(old_out) = old.inst_out.get_mut(c) {
+                out.port_input = old_out.port_input.take();
+                if channel.misc.midi_input != before.misc.midi_input && let Some(input) = &mut out.port_input {
+                    input.release();
+                }
+            }
+        }
+    }
+
     fn generators_serial(&mut self, cx: &InstCx, p: GenParts) {
         let GenParts { tuning, owed, pads, until, voices, bus } = p;
         if let Some((voices, w)) = voices {
@@ -418,7 +487,7 @@ impl Multicore {
         let scratch = &mut self.lanes[0];
         for &c in &self.gen_jobs {
             let lane = InstLane { c, fines: &mut tuning[c], owed: &mut owed[c], pad: pads.get_mut(c), until: &mut *until, out: &mut self.inst_out[c] };
-            instrument_job(cx, lane, scratch);
+            instrument_job(cx, lane, scratch, None);
         }
     }
 
@@ -642,6 +711,8 @@ impl Multicore {
 /// What a channel's instrument put out in a tick (`instrument_job`).
 #[derive(Default)]
 pub(super) struct InstOut {
+    scheduled: bool,
+    pub port_input: Option<Box<MidiPortInput>>,
     /// What the channel adds to its insert, interleaved.
     pub buf: Vec<f32>,
     /// The instrument ran (else it was busy elsewhere and missed the tick).
@@ -658,6 +729,68 @@ pub(super) struct InstOut {
     /// instrument's own layout (`Instrument::process_extra`), kept for its capacity.
     pub extra: Vec<Vec<f32>>,
     pub planar: Vec<f32>,
+}
+
+/// The input of a generator listening on a virtual MIDI port. Keys are tracked per MIDI channel so a disconnected
+/// route can release only the notes it supplied.
+#[derive(Default)]
+pub(super) struct MidiPortInput {
+    messages: Vec<(u32, [u8; 3])>,
+    held: [u128; 16],
+    pedals: [[bool; 2]; 16],
+}
+
+impl MidiPortInput {
+    pub fn pending(&self) -> bool {
+        !self.messages.is_empty()
+    }
+
+    fn retime(&mut self) {
+        for (offset, _) in &mut self.messages {
+            *offset = 0;
+        }
+    }
+
+    pub fn send(&mut self, inst: &mut dyn crate::Instrument) {
+        for (offset, bytes) in self.messages.drain(..) {
+            inst.port_midi(offset, bytes);
+            let channel = usize::from(bytes[0] & 15);
+            let held = &mut self.held[channel];
+            let key = 1 << (bytes[1] & 127);
+            match (bytes[0] & 0xf0, bytes[1], bytes[2]) {
+                (0x90, _, velocity) if velocity != 0 => *held |= key,
+                (0x80 | 0x90, _, _) => *held &= !key,
+                (0xb0, cc @ (64 | 66), value) => self.pedals[channel][usize::from(cc == 66)] = value >= 64,
+                (0xb0, 121, _) => self.pedals[channel] = [false; 2],
+                (0xb0, 120 | 123, _) => *held = 0,
+                _ => {}
+            }
+        }
+    }
+
+    fn release(&mut self) {
+        self.messages.clear();
+        for (channel, &held) in self.held.iter().enumerate() {
+            let mut keys = held;
+            while keys != 0 {
+                let key = keys.trailing_zeros() as u8;
+                self.messages.push((0, [0x80 | channel as u8, key, 64]));
+                keys &= keys - 1;
+            }
+            for (down, cc) in self.pedals[channel].into_iter().zip([64, 66]) {
+                if down {
+                    self.messages.push((0, [0xb0 | channel as u8, cc, 0]));
+                }
+            }
+        }
+    }
+
+    fn release_to(&mut self, target: Option<&crate::SharedInstrument>) {
+        self.release();
+        if self.pending() && let Some(Ok(mut inst)) = target.map(|i| i.lock()) {
+            self.send(&mut *inst);
+        }
+    }
 }
 
 impl Multicore {
@@ -742,7 +875,7 @@ impl GenJobs<'_> {
                     until: &mut until,
                     out: &mut *self.out.add(c),
                 };
-                return instrument_job(cx, l, &mut *self.lanes.add(lane));
+                return instrument_job(cx, l, &mut *self.lanes.add(lane), None);
             }
             let from = (j - self.channels.len()) * self.chunk;
             for i in from..(from + self.chunk).min(self.voices.1) {
@@ -854,6 +987,7 @@ pub(super) mod tests {
             misc: Default::default(),
             sound: Default::default(),
             lemon_icon: None,
+            midi_out_controllers: None,
         }
     }
 

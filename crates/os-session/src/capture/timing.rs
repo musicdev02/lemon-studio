@@ -136,16 +136,26 @@ impl TakeTiming {
     }
 
     /// Move a window by the requested captured ticks, keeping the whole selection inside the recorded file.
-    pub fn slipped_window(&self, start_ms: f64, shift: f64, length: u32, project_ppq: u16, reversed: bool) -> Option<(f64, f64)> {
-        let last = (self.frames.len() - 1) as f64;
-        let stride = f64::from(self.ppq) / f64::from(project_ppq.max(1));
-        let span = f64::from(length) * stride;
-        if span > last || !start_ms.is_finite() {
+    pub fn slipped_window(&self, window: (f64, f64), shift: f64, project_ppq: u16, reversed: bool) -> Option<(f64, f64)> {
+        let last_frame = f64::from(*self.frames.last()?);
+        let in_file = |edge: f64| (0.0..=last_frame).contains(&(edge * f64::from(self.rate) / 1000.0).round());
+        if !in_file(window.0) || !in_file(window.1) {
             return None;
         }
+        let last = (self.frames.len() - 1) as f64;
         let duration = self.ms_at_tick(last);
-        let original = if reversed { last - self.tick_at_ms(duration - start_ms) } else { self.tick_at_ms(start_ms) };
+        let source_tick = |ms| if reversed { last - self.tick_at_ms(duration - ms) } else { self.tick_at_ms(ms) };
+        let original = source_tick(window.0);
+        // Timebase changes round the Playlist span, while the source still covers its original captured ticks.
+        let span = source_tick(window.1) - original;
+        if span <= 0.0 {
+            return None;
+        }
+        let stride = f64::from(self.ppq) / f64::from(project_ppq.max(1));
         let start = (original + shift * stride).clamp(0.0, last - span);
+        if start == original {
+            return Some(window);
+        }
         let at = |tick| if reversed { duration - self.ms_at_tick(last - tick) } else { self.ms_at_tick(tick) };
         Some((at(start), at(start + span)))
     }
@@ -162,8 +172,9 @@ impl TakeTiming {
         let tick = if reversed { last - self.tick_at_ms(duration - edge_ms) } else { self.tick_at_ms(edge_ms) };
         let stride = f64::from(self.ppq) / f64::from(project_ppq.max(1));
         let remaining = if delta < 0 { tick } else { last - tick };
-        // A mathematically exact boundary can land just below an integer after converting timebases.
-        let available = (remaining / stride + 1e-8).floor() as u64;
+        // A retimed clip can have a partial project tick of audio left. Allow that last tick,
+        // with the source still clamped at the file edge by ms_at_tick.
+        let available = (remaining / stride - 1e-8).ceil() as u64;
         let applied = delta.unsigned_abs().min(available) as i64 * delta.signum();
         if applied == 0 {
             return Some((0, edge_ms));

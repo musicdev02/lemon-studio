@@ -121,9 +121,8 @@ struct Trigger {
     from: f64,
     /// The same as a fraction of the sample (instrument channels: the sampler plugin starts there).
     start: f32,
-    /// An audio clip's trimmed end as a fraction of the sample (0 = none; instrument channels: the sampler plugin
-    /// ends the voice there).
-    stop: f32,
+    /// An audio clip's trimmed end as a fraction of the sample (0 = none).
+    stop: f64,
     /// Which buffer of the channel it plays: 0 = the channel's sample, `k` = `keyed[k - 1]` (realtime stretch).
     buf: u16,
     /// An audio clip's fades, gain and late-start declick (`None` = plays as it is).
@@ -173,6 +172,11 @@ impl InstrumentEnd {
 }
 
 impl Trigger {
+    // The sampler's START OFFSET shifts both ends of the clip's window.
+    fn source_end(&self, frames: usize, start_offset: f64) -> Option<usize> {
+        (self.stop > 0.0).then(|| (self.stop * frames as f64 + start_offset).round_ties_even().min(frames as f64) as usize)
+    }
+
     fn origin(&self) -> Origin {
         (self.via.map_or(self.channel, |w| w.layer), self.key, self.swing.map_or(self.at, |s| s.base))
     }
@@ -409,6 +413,7 @@ struct ChannelState {
     /// never moved, `InstTuning::moves`).
     own_tuning: bool,
     instrument: Slot,
+    port_sender: Option<bool>,
     /// Where each extra instrument bus goes, as a relative port or an absolute mixer destination.
     outputs: Vec<Option<OutputRoute>>,
     /// Polyphony, mono, portamento and cut group rules for the instrument's notes (spec: audio/channel-voices.md).
@@ -784,6 +789,8 @@ impl ChannelState {
 struct Voice {
     channel: usize,
     pos: f64,
+    /// Explicit audio clip source end, in buffer frames, exclusive.
+    source_end: Option<usize>,
     /// Key rate; times the channel's base rate (so pitch edits reach ringing voices).
     step: f64,
     /// Tick at which the voice is cut (the end of an audio clip), if any.
@@ -1659,6 +1666,7 @@ impl Engine {
                     smart: ch.misc.cpu.smart_disable,
                     own_tuning: ch.kind.is_sampler(),
                     instrument: Slot::default(),
+                    port_sender: None,
                     outputs: Vec::new(),
                     rules: notes::Rules::new(&ch.misc, ppq),
                     misc: ch.misc,
@@ -1781,7 +1789,7 @@ impl Engine {
                         let at = |s: f64| s * f64::from(r) * state.from_scale;
                         let played = frames as f64 * if state.realtime.is_some() { state.from_scale } else { 1.0 };
                         let from = at(n.from_s);
-                        (from, (from / played) as f32, n.to_s.map_or(0.0, |s| (at(s) / played).max(1e-9) as f32))
+                        (from, (from / played) as f32, n.to_s.map_or(0.0, |s| (at(s) / played).max(1e-9)))
                     }
                     _ => (0.0, 0.0, 0.0),
                 };
@@ -2113,6 +2121,7 @@ impl Engine {
             ch.rules.addressed_tuning = ch.own_tuning.then_some(false);
             {
                 let host = inst.try_lock().ok();
+                ch.port_sender = host.as_ref().map(|h| h.sends_midi_ports());
                 if let Some(h) = &host {
                     ch.rules.addressed_tuning = Some(!ch.own_tuning && h.tunes_scheduled());
                 }
@@ -2120,10 +2129,13 @@ impl Engine {
                 // A held new instance must never inherit the old parent's decoded levels.
                 param_points(&mut self.controls, mine, |k| host.as_ref()?.param_range(k));
             }
-            ch.instrument = Slot(Some(inst));
-            if replaced && let Some(tuning) = self.inst_tuning.get_mut(channel) {
-                *tuning = InstTuning::default();
+            if replaced {
+                self.multicore.replace_midi_port(channel, ch.instrument.0.as_ref());
+                if let Some(tuning) = self.inst_tuning.get_mut(channel) {
+                    *tuning = InstTuning::default();
+                }
             }
+            ch.instrument = Slot(Some(inst));
             // Its delay is read after it processes; the pads are worked out again then.
             self.pdc.due = true;
             // A new instance owes nothing its predecessor missed.
@@ -2486,6 +2498,7 @@ impl Engine {
         // A note an instrument missed while busy would start after its note off: it never starts.
         self.inst_missed.retain(|m| !matches!(m.1, notes::Note::On { .. }));
         self.send_held_offs();
+        self.multicore.release_midi_ports(&self.channels);
         self.relaunch_clips |= self.inst_offs.iter().any(|o| o.voice.is_some());
         self.inst_offs.clear();
         self.inst_later.clear();
@@ -2552,7 +2565,7 @@ impl Engine {
         }
         if ch.instrument.0.is_some() {
             let id = self.next_voice;
-            self.next_voice = id.wrapping_add(1) & !crate::chain::ROUTED_NOTE_ID;
+            self.next_voice = id.wrapping_add(1) & !(crate::chain::ROUTED_NOTE_ID | crate::instrument::MIDI_PORT_NOTE_ID);
             self.inst_keys.insert((channel, key, input_channel), id);
             let mut event = notes::Event::on(channel, 0, key.min(127) as u8, f32::from(velocity) / 128.0);
             event.scheduled = Some(id);
@@ -2592,6 +2605,7 @@ impl Engine {
         self.voices.push(Voice {
             channel,
             pos: 0.0,
+            source_end: None,
             step,
             cut: None,
             release_at: None,
@@ -2825,15 +2839,16 @@ impl Engine {
             .filter(|t| t.cut.is_some_and(|c| c > tick))
             .filter_map(|t| {
                 let ch = self.channels.get(t.channel)?;
-                let frames = ch.frames(t.buf)? as f64;
+                let frames = ch.frames(t.buf)?;
                 let since = at - frame(t.tick);
                 let from = t.from + since as f64 * t.rate * ch.base_rate;
                 let total = t.cut.map_or(u64::MAX, |c| frame(c) - frame(t.tick));
                 let plain = ClipShape { since: 0, total, fade_in: 0, fade_out: 0, tension_in: 0.0, tension_out: 0.0, gain: 1.0, declick: 0 };
                 let declick = (LATE_START_SECONDS * f64::from(self.rate)).round() as u64;
                 let shape = Some(ClipShape { since, declick, ..t.shape.unwrap_or(plain) });
-                let offset = if ch.plugin { 0.0 } else { (f64::from(ch.sample_start_offset) * frames).floor() };
-                (from + offset < frames).then(|| Trigger { tick, from, start: (from / frames) as f32, shape, ..*t })
+                let offset = if ch.plugin { 0.0 } else { (f64::from(ch.sample_start_offset) * frames as f64).floor() };
+                let end = if ch.plugin { frames } else { t.source_end(frames, offset).unwrap_or(frames) };
+                (from + offset < end as f64).then(|| Trigger { tick, from, start: (from / frames as f64) as f32, shape, ..*t })
             })
             .collect()
     }
@@ -2997,6 +3012,9 @@ impl Engine {
             match target {
                 Target::MainVolume | Target::MixerVolume(_) | Target::MixerPan(_) | Target::MixerSeparation(_) => clip.end,
                 _ if self.is_surface_target(target) => clip.end,
+                // Hosted automation supersedes pattern events through the visible end
+                // when the route has no delayed audio (test the latency in samples).
+                _ if param_auto::is_param(target) && self.pdc.wait(target, 1) == 0 => clip.end,
                 _ => clip.start, // Keep the overlap behavior of other targets.
             }
         };
@@ -3155,6 +3173,7 @@ impl Engine {
         self.rack_live_children = std::mem::take(&mut old.rack_live_children);
         self.rack_live_children.retain(|&(layer, _, _, _), _| layer < self.channels.len());
         self.inst_midi = std::mem::take(&mut old.inst_midi);
+        self.multicore.keep_midi_ports(&mut old.multicore, &self.channels, &old.channels);
         // A controller's pitch bend stays on its channel.
         for (new, o) in self.channels.iter_mut().zip(&old.channels) {
             if o.bend != 0.0 {
@@ -3867,7 +3886,7 @@ impl Engine {
             let source = live_note_key(channel, &note);
             let mut event = if playing {
                 let id = self.next_voice;
-                self.next_voice = id.wrapping_add(1) & !crate::chain::ROUTED_NOTE_ID;
+                self.next_voice = id.wrapping_add(1) & !(crate::chain::ROUTED_NOTE_ID | crate::instrument::MIDI_PORT_NOTE_ID);
                 self.rack_live_hosted.entry(source).or_default().push_back(id);
                 notes::Event { scheduled: Some(id), ..notes::Event::on(channel, 0, key, f32::from(note.velocity) / 128.0) }
             } else {
@@ -4354,7 +4373,7 @@ impl Engine {
                 // An audio clip's voice gets a name: its gains and its end reach it alone, while another clip of the
                 // channel plays on the same key (spec: audio/audio-clips.md "Automatic crossfades").
                 let id = self.next_voice;
-                self.next_voice = id.wrapping_add(1) & !crate::chain::ROUTED_NOTE_ID;
+                self.next_voice = id.wrapping_add(1) & !(crate::chain::ROUTED_NOTE_ID | crate::instrument::MIDI_PORT_NOTE_ID);
                 let voice = (t.cut.is_some() || t.shape.is_some()).then_some(id);
                 let scheduled = voice.is_none().then_some(id);
                 self.inst_events.push(notes::Event {
@@ -4365,7 +4384,7 @@ impl Engine {
                     release_velocity: (t.end.is_none() && t.cut.is_none()).then_some(t.release_velocity),
                     scheduled,
                     start: t.start,
-                    end: t.stop,
+                    end: t.stop as f32,
                     fine: t.fine,
                     long: t.end.is_some(),
                     glide: 0,
@@ -4412,15 +4431,16 @@ impl Engine {
         let gain = self.channels[t.channel].start_gain_via(t.vel, t.pan, layer);
         let serial = self.channels[t.channel].serial;
         let channel = &self.channels[t.channel];
+        let frames = channel.frames(t.buf).unwrap_or(0);
         let start_offset = if t.cut.is_some() {
-            let frames = channel.frames(t.buf).unwrap_or(0) as f64;
-            (frames * f64::from(channel.sample_start_offset)).floor()
+            (frames as f64 * f64::from(channel.sample_start_offset)).floor()
         } else {
             0.0
         };
         self.voices.push(Voice {
             channel: t.channel,
             pos: t.from + start_offset,
+            source_end: t.source_end(frames, start_offset),
             step: t.rate,
             cut: t.cut,
             release_at: t.end,
@@ -4538,11 +4558,12 @@ impl Engine {
         self.inst_events.sort_by_key(|e| e.off);
         self.note_rules.clear();
         for channel in &mut self.channels {
-            if channel.rules.addressed_tuning.is_none()
+            if (channel.rules.addressed_tuning.is_none() || channel.port_sender.is_none())
                 && let Some(inst) = &channel.instrument.0
                 && let Ok(inst) = inst.try_lock()
             {
-                channel.rules.addressed_tuning = Some(inst.tunes_scheduled());
+                channel.rules.addressed_tuning = Some(!channel.own_tuning && inst.tunes_scheduled());
+                channel.port_sender = Some(inst.sends_midi_ports());
             }
         }
         self.note_rules.extend(self.channels.iter().map(|c| c.rules));
@@ -4913,6 +4934,7 @@ impl Engine {
 impl Drop for Engine {
     fn drop(&mut self) {
         self.send_held_offs();
+        self.multicore.release_midi_ports(&self.channels);
     }
 }
 
@@ -4994,7 +5016,7 @@ fn render_voice(v: &mut Voice, channels: &[ChannelState], bus: &mut [Vec<f32>], 
 fn render_voice_into(v: &mut Voice, channels: &[ChannelState], out: &mut [f32], span: usize, offset: usize, end: usize, w: f64) -> bool {
     let ch = &channels[v.channel];
     let Some(s) = ch.buffer(v.buf) else { return false };
-    let n = s.frames();
+    let n = v.source_end.unwrap_or_else(|| s.frames()).min(s.frames());
     let glide = ch.ramp.filter(|r| v.serial < r.id);
     // A layer's note: the layer's volume and crossfade gain multiply, its pan and pitch add (spec: audio/note-rules.md
     // "Layer channels").
@@ -5350,7 +5372,12 @@ struct InstLane<'a> {
 /// A generator channel's turn in a tick: its instrument gets the tick's notes and renders; what the channel adds to its
 /// insert (its volume and pan, its pad) goes to `out` (`Engine::instruments_out` adds it in). An instrument busy
 /// elsewhere after the tick's wait misses the tick (`out.ran` stays false) and owes its frames.
-fn instrument_job(cx: &InstCx, lane: InstLane, sc: &mut multicore::MixScratch) {
+fn instrument_job(
+    cx: &InstCx,
+    lane: InstLane,
+    sc: &mut multicore::MixScratch,
+    mut midi_out: Option<&mut Vec<crate::MidiPortEvent>>,
+) {
     let InstLane { c, fines, owed, pad, until, out } = lane;
     let n = cx.n;
     let ch = &cx.channels[c];
@@ -5366,6 +5393,9 @@ fn instrument_job(cx: &InstCx, lane: InstLane, sc: &mut multicore::MixScratch) {
         return;
     };
     out.ran = true;
+    if ch.port_sender == Some(true) {
+        inst.capture_midi_ports(midi_out.is_some());
+    }
     if sc.l.len() < n {
         sc.l.resize(n, 0.0);
         sc.r.resize(n, 0.0);
@@ -5376,6 +5406,8 @@ fn instrument_job(cx: &InstCx, lane: InstLane, sc: &mut multicore::MixScratch) {
     // parameter value, an audio clip or a pitch change reaches it, or it says it still sounds. It adds nothing to its
     // insert meanwhile.
     let quiet_in = ch.smart
+        && midi_out.is_none()
+        && !out.port_input.as_ref().is_some_and(|p| p.pending())
         && cx.auto_bypass
         && *owed == 0
         && !cx.held.get(c).copied().unwrap_or(false)
@@ -5429,6 +5461,13 @@ fn instrument_job(cx: &InstCx, lane: InstLane, sc: &mut multicore::MixScratch) {
             inst.process(cx.rate, &mut sc.l[..k], &mut sc.r[..k]);
             left -= k;
         }
+        if let Some(events) = midi_out.as_deref_mut() {
+            let before = events.len();
+            inst.drain_midi_ports(events);
+            for event in &mut events[before..] {
+                event.offset = 0;
+            }
+        }
     }
     inst.transport(cx.song);
     let (volume, pan) = ch.level_targets();
@@ -5436,6 +5475,9 @@ fn instrument_job(cx: &InstCx, lane: InstLane, sc: &mut multicore::MixScratch) {
     // Controller messages before this tick's notes.
     for &(_, bytes) in cx.midi.iter().filter(|m| m.0 == c) {
         inst.midi(0, bytes);
+    }
+    if let Some(input) = &mut out.port_input {
+        input.send(&mut *inst);
     }
     // The layer whose notes it plays adds its levels to the channel's.
     let layer = ch.via.and_then(|w| cx.channels.get(w.layer).map(|l| (l.layer_adds(), w.gain)));
@@ -5500,6 +5542,9 @@ fn instrument_job(cx: &InstCx, lane: InstLane, sc: &mut multicore::MixScratch) {
         inst.process_extra(cx.rate, l, r, &mut out.planar[..2 * extras * n]);
     } else {
         inst.process(cx.rate, l, r);
+    }
+    if let Some(events) = midi_out {
+        inst.drain_midi_ports(events);
     }
     out.delay = inst.reported_delay();
     // An instrument without voice gains: the clips' shapes on its whole output. A clip that has ended keeps the channel
@@ -6650,6 +6695,7 @@ mod tests {
             layer_children: vec![],
             envelopes: Default::default(), rack: Default::default(), misc: Default::default(), sound: Default::default(),
             lemon_icon: None,
+            midi_out_controllers: None,
         }
     }
 
@@ -6685,6 +6731,78 @@ mod tests {
             r.fill(v);
             self.at += l.len() as u64;
         }
+    }
+
+    #[test]
+    fn virtual_midi_precedes_parallel_receivers_and_releases_a_disconnected_input() {
+        const NOTE: [u8; 3] = [0x96, 61, 100];
+        const PEDAL: [u8; 3] = [0xb6, 64, 127];
+        const RELEASE: [(u32, [u8; 3]); 2] = [(0, [0x86, 61, 64]), (0, [0xb6, 64, 0])];
+
+        #[derive(Default)]
+        struct PortProbe(Vec<(u32, [u8; 3])>);
+        impl crate::Instrument for PortProbe {
+            fn note_on(&mut self, _: u32, _: u8, _: f32) {}
+            fn note_off(&mut self, _: u32, _: u8) {}
+            fn port_midi(&mut self, offset: u32, bytes: [u8; 3]) {
+                self.0.push((offset, bytes));
+            }
+            fn process(&mut self, _: u32, left: &mut [f32], right: &mut [f32]) {
+                left.fill(0.0);
+                right.fill(0.0);
+            }
+        }
+
+        struct PortSource(bool);
+        impl crate::Instrument for PortSource {
+            fn note_on(&mut self, _: u32, _: u8, _: f32) {}
+            fn note_off(&mut self, _: u32, _: u8) {}
+            fn sends_midi_ports(&self) -> bool {
+                true
+            }
+            fn drain_midi_ports(&mut self, out: &mut Vec<crate::MidiPortEvent>) {
+                if !std::mem::replace(&mut self.0, true) {
+                    out.extend([(103, PEDAL), (37, NOTE)].map(|(offset, bytes)| crate::MidiPortEvent { port: 255, offset, bytes }));
+                }
+            }
+            fn process(&mut self, _: u32, left: &mut [f32], right: &mut [f32]) {
+                left.fill(0.0);
+                right.fill(0.0);
+            }
+        }
+
+        let mut score = project(vec![], vec![]);
+        score.tempo = Some(120.0);
+        score.channels = (0..4).map(|index| Channel { index, kind: ChannelKind::Plugin, ..channel() }).collect();
+        for (channel, port) in score.channels.iter_mut().zip([Some(255), Some(255), Some(0), None]) {
+            channel.misc.midi_input = port;
+        }
+        let (first, busy, other) = (Arc::new(Mutex::new(PortProbe::default())), Arc::new(Mutex::new(PortProbe::default())), Arc::new(Mutex::new(PortProbe::default())));
+        let source = Arc::new(Mutex::new(PortSource(false)));
+        let instruments: Vec<(usize, SharedInstrument)> = vec![(0, first.clone()), (1, busy.clone()), (2, other.clone()), (3, source)];
+        let mut library = SampleLibrary::new(None);
+        let mut playing = Engine::with_instruments(&score, &mut library, 48_000, PlayMode::Pattern(1), &instruments);
+        let pool = crate::parallel::Pool::new(2, None);
+        playing.set_threads(Some(pool));
+        let blocked = busy.lock().unwrap();
+        playing.process(&mut [0.0; 500]);
+        assert_eq!(first.lock().unwrap().0, [(37, NOTE), (103, PEDAL)]);
+        assert!(blocked.0.is_empty());
+        drop(blocked);
+        playing.process(&mut [0.0; 500]);
+        assert_eq!(busy.lock().unwrap().0, [(0, NOTE), (0, PEDAL)]);
+        assert!(other.lock().unwrap().0.is_empty());
+
+        score.channels[0].misc.midi_input = None;
+        let mut changed = Engine::with_instruments(&score, &mut library, 48_000, PlayMode::Pattern(1), &instruments);
+        changed.continue_from(&mut playing);
+        drop(playing);
+        changed.process(&mut [0.0; 500]);
+        assert_eq!(&first.lock().unwrap().0[2..], &RELEASE);
+        assert_eq!(busy.lock().unwrap().0.len(), 2, "an unchanged receiver still holds its note");
+        drop(changed);
+        assert_eq!(&busy.lock().unwrap().0[2..], &RELEASE);
+        assert!(other.lock().unwrap().0.is_empty());
     }
 
     /// Records the transport it is given before each block (instrument and effect).

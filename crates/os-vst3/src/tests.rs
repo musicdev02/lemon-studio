@@ -370,6 +370,7 @@ fn engine_plays_a_pattern() {
         enabled: true, volume: 0.78125, pan: 0.0, pitch_cents: 0, mixer_track: 0, sample_path: None,
         layer_children: vec![], envelopes: Default::default(), rack: Default::default(), misc: Default::default(), sound: Default::default(),
         lemon_icon: None,
+        midi_out_controllers: None,
     };
     let note = os_model::Note { length: 24, ..os_model::Note::step(0, 0) };
     let project = os_model::Project {
@@ -406,6 +407,7 @@ fn mono_portamento_glides_through_the_tuning_expression() {
         enabled: true, volume: 0.78125, pan: 0.0, pitch_cents: 0, mixer_track: 0, sample_path: None,
         layer_children: vec![], envelopes: Default::default(), rack: Default::default(), misc, sound: Default::default(),
         lemon_icon: None,
+        midi_out_controllers: None,
     };
     let project = os_model::Project { ppq: 96, tempo: Some(130.0), channels: vec![ch], ..Default::default() };
     let mut lib = os_engine::SampleLibrary::default();
@@ -726,6 +728,101 @@ mod separate {
     }
 
     #[test]
+    fn vst3_preset_io_change_is_ready_for_the_first_audio_block() {
+        for active_before_restore in [true, false] {
+            let module = if let Some(path) = std::env::var_os("OS_VST3_PRESET_IO_FIXTURE") {
+                Module::load(Path::new(&path)).unwrap()
+            } else {
+                let probe = Arc::new(Probe::default());
+                probe.preset_changes_outputs.store(true, Ordering::Release);
+                test_module(&probe)
+            };
+            let id = module.plugins()[0].id.clone();
+            let plugin = module.create(&id).unwrap();
+            let mut plugin = plugin.lock().unwrap();
+            if active_before_restore {
+                assert!(plugin.activate(48_000));
+                plugin.process_fx(48_000, &mut [0.25; 64], &mut [-0.125; 64]);
+            }
+            assert_eq!(plugin.extra_outputs_fx(), 0);
+            let preset = |gain: f64| preset::Preset {
+                class_id: id.clone(),
+                component: gain.to_le_bytes().to_vec(),
+                controller: Vec::new(),
+            }.to_bytes();
+            plugin.param_fx(23, 0, 0.25);
+            assert!(plugin.load_state(&preset(0.75)));
+            if !active_before_restore {
+                assert!(plugin.activate(48_000));
+            }
+            // A load or restore can be followed immediately by audio before regular idle housekeeping.
+            let names = plugin.extra_output_names();
+            let (mut l, mut r) = ([0.25; 64], [-0.125; 64]);
+            let mut aux = [9.0; 128];
+            let rendered = plugin.process_fx_buses(48_000, &mut l, &mut r, &[], &mut aux);
+            eprintln!(
+                "VST3 first block after active={active_before_restore} preset: {names:?}, rendered {rendered}, main {:?}, aux {:?}",
+                [(l[0], r[0]), (l[23], r[23])], (aux[0], aux[64]),
+            );
+            assert!(rendered);
+            assert_eq!(names, ["Aux"]);
+            assert_eq!((&l[..23], &r[..23]), (&[0.375; 23][..], &[-0.1875; 23][..]));
+            assert_eq!((&l[23..], &r[23..]), (&[0.125; 41][..], &[-0.0625; 41][..]));
+            assert_eq!((&aux[..64], &aux[64..]), (&[0.5; 64][..], &[-0.5; 64][..]));
+
+            assert!(plugin.load_state(&preset(0.5)));
+            assert_eq!(plugin.extra_outputs_fx(), 0);
+            l.fill(0.25);
+            r.fill(-0.125);
+            assert!(plugin.process_fx_buses(48_000, &mut l, &mut r, &[], &mut aux));
+            assert_eq!((l[0], r[0]), (0.25, -0.125));
+            assert_eq!(aux, [0.0; 128]);
+        }
+    }
+
+    #[test]
+    fn vst3_auxiliary_output_zero_does_not_replace_main_audio() {
+        let probe = Arc::new(Probe::default());
+        probe.aux_outputs_only.store(true, Ordering::Release);
+        let native = std::env::var_os("OS_VST3_AUX_OUTPUT_ONLY_FIXTURE");
+        let module = if let Some(path) = &native {
+            Module::load(Path::new(path)).unwrap()
+        } else {
+            test_module(&probe)
+        };
+        let plugin = module.clone().create(&module.plugins()[0].id).unwrap();
+        let mut plugin = plugin.lock().unwrap();
+        assert!(plugin.activate(48_000));
+        let names = plugin.extra_output_names();
+        let split = MAX_FRAMES as usize;
+        let n = split + 8;
+        let (mut left, mut right) = (vec![0.25; n], vec![-0.125; n]);
+        left[split..].fill(-0.25);
+        right[split..].fill(0.125);
+        let (dry_l, dry_r) = (left.clone(), right.clone());
+        let mut extra = vec![9.0; 4 * n];
+        plugin.param_fx(0, 0, 1.0);
+        assert!(plugin.process_fx_buses(48_000, &mut left, &mut right, &[], &mut extra));
+        eprintln!(
+            "VST3 auxiliary-only names {names:?}, main {:?}, aux {:?}",
+            (left[0], right[0]),
+            (extra[0], extra[n], extra[2 * n], extra[3 * n]),
+        );
+        assert!(left == dry_l && right == dry_r, "the plugin's auxiliary audio changed the dry stream");
+        assert_eq!(names, ["Send", "Cue"]);
+        for side in [&extra[..n], &extra[n..2 * n]] {
+            assert!(side.iter().zip(&dry_l).all(|(&out, &input)| out == 2.0 * input));
+        }
+        assert!(extra[2 * n..3 * n].iter().all(|&out| out == 0.5));
+        assert!(extra[3 * n..].iter().all(|&out| out == -0.5));
+        plugin.process_fx(48_000, &mut left, &mut right);
+        assert_eq!((left[0], right[0]), (0.25, -0.125));
+        if native.is_none() {
+            assert!(probe.log.lock().unwrap().iter().any(|call| call == "comp.set_bus_arrangements true"));
+        }
+    }
+
+    #[test]
     fn a_vst3_mono_effect_hears_both_sides_of_stereo_input() {
         let module = if let Some(path) = std::env::var_os("OS_VST3_MONO_INPUT_FIXTURE") {
             Module::load(Path::new(&path)).unwrap()
@@ -820,6 +917,44 @@ mod separate {
         (left, right) = ones(64);
         plugin.process_fx(48_000, &mut left, &mut right);
         assert_eq!((left[0], right[63]), (0.5, 0.5));
+    }
+
+    #[test]
+    fn vst3_idle_edit_updates_latency_before_the_next_audio_block() {
+        let module = if let Some(path) = std::env::var_os("OS_VST3_IDLE_LATENCY_FIXTURE") {
+            Module::load(Path::new(&path)).unwrap()
+        } else {
+            let probe = Arc::new(Probe::default());
+            probe.editor_gesture.store(true, Ordering::Release);
+            probe.latency_on_flush.store(true, Ordering::Release);
+            test_module(&probe)
+        };
+        let mut plugin = Plugin::new(&module, &module.plugins()[0].id).unwrap();
+        assert!(plugin.activate(48_000));
+        let mut left = [0.25; 64];
+        let mut right = [-0.125; 64];
+        plugin.process_fx(48_000, &mut left, &mut right);
+        assert_eq!((plugin.latency(), left[0], right[0]), (0, 0.25, -0.125));
+        let parent = std::ptr::dangling_mut::<u8>().cast();
+        assert_eq!(plugin.open_editor(parent, 1.0).unwrap(), (200, 100));
+        assert_eq!(plugin.take_param_events(), [Begin(GAIN), Value(GAIN, 0.75)]);
+
+        plugin.param_fx(32, 0, 0.25);
+        plugin.pending_since = Some(Instant::now() - std::time::Duration::from_millis(60));
+        plugin.idle();
+        let latency = plugin.latency();
+        left.fill(0.25);
+        right.fill(-0.125);
+        plugin.process_fx(48_000, &mut left, &mut right);
+        eprintln!(
+            "VST3 idle edit reports {latency} samples; first block [0, 16, 47, 48] {:?}",
+            [0, 16, 47, 48].map(|frame| (left[frame], right[frame])),
+        );
+        assert_eq!(latency, 16);
+        assert_eq!(processor_input_points(&plugin), [(GAIN, 32, 0.25)]);
+        assert_eq!((&left[..16], &right[..16]), (&[0.0; 16][..], &[0.0; 16][..]));
+        assert_eq!((&left[16..48], &right[16..48]), (&[0.375; 32][..], &[-0.1875; 32][..]));
+        assert_eq!((&left[48..], &right[48..]), (&[0.125; 16][..], &[-0.0625; 16][..]));
     }
 
     #[test]
@@ -1319,6 +1454,7 @@ mod separate {
             sample_path: Some(wave.to_string_lossy().into_owned()), layer_children: Vec::new(),
             envelopes: Default::default(), rack: Default::default(), misc: Default::default(),
             sound: Default::default(), lemon_icon: None,
+            midi_out_controllers: None,
         };
         let pattern = Pattern {
             number: 1, notes: vec![Note { length: 384, ..Note::step(0, 0) }],
@@ -1340,6 +1476,58 @@ mod separate {
         std::fs::remove_file(wave).unwrap();
         eprintln!("beat gate peaks before beat 1, at beat 1, and after the tempo change: {first} / {beat_one} / {after_tempo_change}");
         assert!(first < 1e-6 && beat_one > 0.05 && after_tempo_change > 0.05);
+    }
+
+    #[test]
+    fn vst3_stop_clears_playing_context_before_a_stopped_edit_is_saved() {
+        let module = if let Some(path) = std::env::var_os("OS_VST3_STOP_CONTEXT_FIXTURE") {
+            Module::load(Path::new(&path)).unwrap()
+        } else {
+            let probe = Arc::new(Probe::default());
+            probe.editor_gesture.store(true, Ordering::Release);
+            probe.defer_playing_flush.store(true, Ordering::Release);
+            test_module(&probe)
+        };
+        let id = &module.plugins()[0].id;
+        let mut plugin = Plugin::new(&module, id).unwrap();
+        assert!(plugin.activate(48_000));
+        let song = os_engine::TransportInfo {
+            playing: true, tempo: 120.0, frame: 24_000, beats: 1.0, bar_start: 0.0, bar: 0,
+            numerator: 4, denominator: 4, looping: Some((0.0, 4.0)),
+        };
+        plugin.transport_fx(&song);
+        let (mut l, mut r) = ([0.25; 64], [-0.125; 64]);
+        plugin.process_fx(48_000, &mut l, &mut r);
+        assert_eq!((l[0], r[0]), (0.25, -0.125));
+        assert_eq!(plugin.context.state & (PLAYING | CYCLE_ACTIVE), PLAYING | CYCLE_ACTIVE);
+
+        // Stop before another block can deliver the clock update queued from playback.
+        plugin.transport_fx(&os_engine::TransportInfo { frame: 48_000, beats: 2.0, ..song });
+        plugin.param_fx(32, 0, 0.25);
+        plugin.reset_fx();
+        let parent = std::ptr::dangling_mut::<u8>().cast();
+        assert_eq!(plugin.open_editor(parent, 1.0).unwrap(), (200, 100));
+        assert_eq!(plugin.take_param_events(), [Begin(GAIN), Value(GAIN, 0.75)]);
+        let state = plugin.save_state_now().unwrap();
+        let flags = plugin.context.state & (PLAYING | CYCLE_ACTIVE);
+
+        l.fill(0.25);
+        r.fill(-0.125);
+        plugin.process_fx(48_000, &mut l, &mut r);
+        let (first, point) = ((l[0], r[0]), (l[32], r[32]));
+        eprintln!("VST3 stopped editor flush flags {flags:#x}, first audio {first:?}, automation {point:?}");
+        assert_eq!(first, (0.375, -0.1875));
+        assert_eq!(point, (0.125, -0.0625));
+        assert_eq!(flags, 0);
+        assert_eq!(plugin.context.project_time_music, 1.0);
+        assert_eq!(processor_input_points(&plugin), [(GAIN, 32, 0.25)]);
+
+        let mut reopened = Plugin::new(&module, id).unwrap();
+        assert!(reopened.load_state(&state) && reopened.activate(48_000));
+        l.fill(0.25);
+        r.fill(-0.125);
+        reopened.process_fx(48_000, &mut l, &mut r);
+        assert_eq!((l, r), ([0.375; 64], [-0.1875; 64]));
     }
 
     #[test]

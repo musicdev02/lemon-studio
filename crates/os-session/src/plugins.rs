@@ -2004,6 +2004,10 @@ mod slot_tests {
         channel.sound.loop_points = Some([96, 127]);
         channel.sound.start_offset_bits = 0.25f64.to_bits();
         channel.sound.sampler_flags = Some(os_model::ChannelSound::USE_LOOP);
+        let settings = crate::settings_file::SettingsStore::memory();
+        let state = sampler_state(&settings, channel);
+        let edit = with_params(&state, &[("add_key", serde_json::json!({ "bool": true }))]).unwrap();
+        store_sampler(&settings, channel, &edit);
         let mut saved = Session::new(model, crate::transport::Transport::new(None), crate::settings_file::SettingsStore::memory());
         let project = dir.path().join("Loop and zones.lemon");
         let snapshot = saved.project.clone();
@@ -2011,6 +2015,7 @@ mod slot_tests {
         let (_, reopened, _) = project_io::read(&project).unwrap();
         let channel = &reopened.channels[0];
         assert_eq!((channel.misc.root, channel.misc.key_range, channel.sound.loop_points), (69, [69, 69], Some([96, 127])));
+        assert!(channel.misc.add_key);
         assert_eq!(channel.sound.start_offset(), 0.25);
 
         let mut plugins = Plugins::builtins();
@@ -2025,8 +2030,11 @@ mod slot_tests {
                 player.process(48000, &mut left, &mut right);
                 (left[4095], right[4095])
             };
-            player.scheduled_note_start(0, 68, 100.0 / 128.0, 0.0, Default::default(), 10);
+            // The Add to Key flag is kept in a Sampler channel but does not transpose its playable range.
+            player.scheduled_note_start(0, 78, 100.0 / 128.0, 0.0, Default::default(), 10);
             let outside = render(&mut *player);
+            player.scheduled_note_off(0, 78, Some(64), 10);
+            render(&mut *player);
             for id in [21, 22] {
                 player.scheduled_note_start(0, 69, 100.0 / 128.0, 0.0, Default::default(), id);
             }
@@ -2229,7 +2237,7 @@ mod slot_tests {
     }
 
     #[test]
-    fn sampler_volume_sustain_automation_reaches_an_already_held_note() {
+    fn sampler_volume_envelope_automation_reaches_an_already_held_note() {
         use crate::{project_io, session::Session, settings_file::SettingsStore};
 
         let dir = tempfile::tempdir().unwrap();
@@ -2260,7 +2268,10 @@ mod slot_tests {
         let index = plugins.index_of(LEMON_SAMPLER).unwrap();
         let state = sampler_state(&saved.settings, channel);
         plugins.create_with(0, index, Some(&state)).unwrap();
-        let sustain = plugins.param_infos(0).iter().position(|info| info.name == "Volume sustain").unwrap() as u32;
+        let params = plugins.param_infos(0);
+        let find_param = |name: &str| params.iter().position(|info| info.name == name).unwrap() as u32;
+        let sustain = find_param("Volume sustain");
+        let envelope = find_param("Volume envelope");
         let levels = {
             let mut player = plugins.hosted[&0].plugin.lock().unwrap();
             let render = |player: &mut dyn os_engine::Instrument| {
@@ -2274,20 +2285,110 @@ mod slot_tests {
                 player.param(0, sustain, value);
                 render(&mut *player)
             });
+            let bypass = [0.0, 1.0].map(|value| {
+                player.param(0, envelope, value);
+                render(&mut *player)
+            });
             player.scheduled_note_off(0, channel.misc.root, Some(64), 1);
             let after_release = render(&mut *player);
-            [initial, automated[0], automated[1], automated[2], after_release]
+            player.param(0, sustain, 0.0);
+            player.scheduled_note_start(0, channel.misc.root, 100.0 / 128.0, 0.0, Default::default(), 2);
+            let zero_at_decay = render(&mut *player);
+            player.param(0, sustain, 0.5);
+            let no_restart = render(&mut *player);
+            [initial, automated[0], automated[1], automated[2], bypass[0], bypass[1], after_release, zero_at_decay, no_restart]
         };
         drop(plugins);
         sweep_retired();
-        eprintln!("Reopened Sampler Volume sustain, initial/up/zero/recovered/released: {levels:?}");
-        assert_eq!((levels[2], levels[4]), ((0.0, 0.0), (0.0, 0.0)));
-        for ((left, right), (want_left, want_right)) in [levels[0], levels[1], levels[3]].into_iter()
-            .zip([(0.125, -0.0625), (0.1875, -0.09375), (0.0625, -0.03125)])
+        eprintln!("Reopened Sampler Volume envelope, initial/up/zero/recovered/off/on/released/zero at decay/no restart: {levels:?}");
+        assert_eq!([levels[2], levels[6], levels[7], levels[8]], [(0.0, 0.0); 4]);
+        for ((left, right), (want_left, want_right)) in [levels[0], levels[1], levels[3], levels[4], levels[5]].into_iter()
+            .zip([(0.125, -0.0625), (0.1875, -0.09375), (0.0625, -0.03125), (0.25, -0.125), (0.0625, -0.03125)])
         {
             assert!((left - want_left).abs() < 1e-7 && (right - want_right).abs() < 1e-7, "{levels:?}");
         }
         assert_eq!(std::fs::read(source).unwrap(), wav);
+    }
+
+    #[test]
+    fn sampler_explicit_reload_refreshes_pcm_and_embedded_loop_after_external_edit() {
+        use crate::{project_io, session::Session, settings_file::SettingsStore};
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("Externally edited.wav");
+        let make_wav = |start: u32, (left, right): (f32, f32)| {
+            let pcm: Vec<_> = (0..32).flat_map(|i| {
+                if (start..start + 4).contains(&i) { [left, right] } else { [0.0, 0.0] }
+            }).collect();
+            let mut wav = Vec::new();
+            os_engine::wav::write_f32_stereo(&mut wav, 48000, &pcm).unwrap();
+            wav.extend(b"smpl");
+            wav.extend(60u32.to_le_bytes());
+            for field in [0, 0, 0, 69, 0, 0, 0, 1, 0, 0, 0, start, start + 3, 0, 0] {
+                wav.extend(field.to_le_bytes());
+            }
+            let size = (wav.len() - 8) as u32;
+            wav[4..8].copy_from_slice(&size.to_le_bytes());
+            wav
+        };
+        let before = make_wav(8, (0.25, -0.125));
+        let after = make_wav(12, (0.5, -0.25));
+        assert_eq!(before.len(), after.len());
+        std::fs::write(&source, &before).unwrap();
+        let stamp = std::fs::metadata(&source).unwrap().modified().unwrap();
+
+        let settings = SettingsStore::memory();
+        let mut model = crate::projects::test_project();
+        let channel = &mut model.channels[0];
+        channel.sample_path = Some(source.to_string_lossy().into_owned());
+        channel.misc.root = 69;
+        channel.misc.key_range = [69, 69];
+        channel.sound.start_offset_bits = 0.5f64.to_bits();
+        channel.sound.sampler_flags = Some(os_model::ChannelSound::USE_LOOP);
+        let open = |channel: &os_model::Channel| {
+            let mut plugins = Plugins::builtins();
+            plugins.set_rate(48000);
+            let index = plugins.index_of(LEMON_SAMPLER).unwrap();
+            let state = sampler_state(&settings, channel);
+            plugins.create_with(0, index, Some(&state)).unwrap();
+            plugins
+        };
+        let render = |plugins: &Plugins| {
+            let mut player = plugins.hosted[&0].plugin.lock().unwrap();
+            let (mut left, mut right) = ([0.0; 4096], [0.0; 4096]);
+            player.scheduled_note_start(0, 69, 100.0 / 128.0, 0.0, Default::default(), 1);
+            player.process(48000, &mut left, &mut right);
+            (left[4095], right[4095])
+        };
+        let existing = open(channel);
+        let original = render(&existing);
+        let editor = lemon_sampler::Shared::default();
+        let params = lemon_sampler::params::SamplerParams::default();
+        let path = source.to_str().unwrap();
+        editor.load(path, &params).unwrap();
+        std::fs::write(&source, &after).unwrap();
+        std::fs::File::options().write(true).open(&source).unwrap().set_modified(stamp).unwrap();
+        assert_eq!(std::fs::metadata(&source).unwrap().modified().unwrap(), stamp);
+        editor.reload(path, &params).unwrap();
+        let from_editor = editor.whole().unwrap();
+        let reloaded = (from_editor.left[12], from_editor.right[12]);
+
+        let mut saved = Session::new(model, crate::transport::Transport::new(None), SettingsStore::memory());
+        let project = dir.path().join("Externally edited.lemon");
+        let snapshot = saved.project.clone();
+        project_io::write_in(&mut saved, &project, snapshot, Vec::new(), project_io::WriteKind::Project, &mut |_| {}).0.unwrap();
+        let (_, reopened, _) = project_io::read(&project).unwrap();
+        let channel = &reopened.channels[0];
+        assert_eq!((channel.misc.root, channel.misc.key_range, channel.sound.loop_points), (69, [69, 69], None));
+        assert_eq!(channel.sound.start_offset(), 0.5);
+        let reopened = open(channel);
+        let hosted = render(&reopened);
+        drop(reopened);
+        drop(existing);
+        sweep_retired();
+        eprintln!("Sampler edited in place with unchanged file stamp, original/reload/reopen: {original:?}, {reloaded:?}, {hosted:?}");
+        assert_eq!([original, reloaded, hosted], [(0.25, -0.125), (0.5, -0.25), (0.5, -0.25)]);
+        assert_eq!(std::fs::read(source).unwrap(), after);
     }
 
     /// An instance whose holds are short is taken at once, or skipped; those with long holds wait, all of them together

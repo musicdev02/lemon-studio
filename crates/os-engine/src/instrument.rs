@@ -38,6 +38,21 @@ impl NoteOutput {
     }
 }
 
+/// A short message on a virtual MIDI port, timed within the generator block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MidiPortEvent {
+    pub port: u8,
+    pub offset: u32,
+    pub bytes: [u8; 3],
+}
+
+/// Voice IDs reserved for a MIDI channel and key on an instrument's virtual input.
+pub(crate) const MIDI_PORT_NOTE_ID: u32 = 1 << 30;
+
+pub fn midi_port_note_id(channel: u8, key: u8) -> u32 {
+    MIDI_PORT_NOTE_ID | (u32::from(channel & 15) << 7) | u32::from(key & 127)
+}
+
 /// A note-driven stereo generator.
 pub trait Instrument: Send {
     /// Starts a note `offset` frames into the next `process` call. Velocity 0..=1 (FL velocity / 128).
@@ -245,6 +260,18 @@ pub trait Instrument: Send {
     fn midi(&mut self, offset: u32, bytes: [u8; 3]) {
         let _ = (offset, bytes);
     }
+    /// Receives a message from a project's virtual MIDI port, including note messages.
+    fn port_midi(&mut self, offset: u32, bytes: [u8; 3]) {
+        self.midi(offset, bytes);
+    }
+    /// True for a generator that supplies the project's virtual MIDI ports.
+    fn sends_midi_ports(&self) -> bool {
+        false
+    }
+    /// Capture virtual output while at least one instrument listens. Turning this off discards undelivered messages.
+    fn capture_midi_ports(&mut self, _enabled: bool) {}
+    /// Append captured messages and keep the source's storage for subsequent blocks.
+    fn drain_midi_ports(&mut self, _events: &mut Vec<MidiPortEvent>) {}
     /// Prepare the output collector on the control thread. Returns whether this instrument has note outputs.
     fn capture_note_output(&mut self, _enabled: bool) -> bool {
         false

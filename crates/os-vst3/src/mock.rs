@@ -41,6 +41,14 @@ pub const GAIN: u32 = 7;
 pub const MODE: u32 = 8;
 pub const PEAK: u32 = 9;
 pub const EXTRA: u32 = 10;
+const FLUSH_LATENCY: usize = 16;
+
+#[derive(Default)]
+struct FlushDelay {
+    active: bool,
+    position: usize,
+    samples: [[f32; FLUSH_LATENCY]; 2],
+}
 
 /// What the test plug-in saw, shared with the test.
 #[derive(Default)]
@@ -50,14 +58,19 @@ pub struct Probe {
     /// Plug-in objects alive.
     pub live: AtomicI32,
     pub latency: AtomicU32,
+    pub latency_on_flush: AtomicBool,
     /// The controller has the extra parameter.
     pub extra: AtomicBool,
     pub aux_output: AtomicBool,
+    pub aux_outputs_only: AtomicBool,
+    pub preset_changes_outputs: AtomicBool,
+    preset_layout_changed: AtomicBool,
     pub aux_inputs: AtomicBool,
     pub mono_main: AtomicBool,
     /// Exposes a note output that sends events only after the host activates it.
     pub event_output: AtomicBool,
     pub transport_gate: AtomicBool,
+    pub defer_playing_flush: AtomicBool,
     pub reject_process: AtomicBool,
     /// Require a successful start and decline the first one for each component.
     pub strict_start: AtomicBool,
@@ -237,17 +250,19 @@ pub struct Component {
     peer: RefCell<Option<VstPtr<dyn IConnectionPoint>>>,
     /// Normalized gain: 0.5 = 0 dB, output = input * 2 * gain.
     gain: Cell<f64>,
+    deferred_gain: Cell<Option<f64>>,
     event_output_active: Cell<bool>,
     refuse_first_start: Cell<bool>,
     processing: Cell<bool>,
+    flush_delay: RefCell<FlushDelay>,
     _live: Live,
 }
 
 impl Component {
     fn new(probe: &Arc<Probe>) -> Box<Component> {
         Component::allocate(
-            probe.clone(), RefCell::new(None), RefCell::new(None), Cell::new(0.5), Cell::new(false),
-            Cell::new(probe.strict_start.load(Ordering::Acquire)), Cell::new(false), Live::new(probe),
+            probe.clone(), RefCell::new(None), RefCell::new(None), Cell::new(0.5), Cell::new(None), Cell::new(false),
+            Cell::new(probe.strict_start.load(Ordering::Acquire)), Cell::new(false), RefCell::default(), Live::new(probe),
         )
     }
 
@@ -297,7 +312,7 @@ impl IComponent for Component {
     unsafe fn get_bus_count(&self, type_: MediaType, dir: BusDirection) -> i32 {
         match (type_, dir) {
             (0, 0) if self.probe.aux_inputs.load(Ordering::Acquire) => 4,
-            (0, 1) => 1 + i32::from(self.probe.aux_output.load(Ordering::Acquire)),
+            (0, 1) => 1 + i32::from(self.probe.aux_output.load(Ordering::Acquire) || self.probe.aux_outputs_only.load(Ordering::Acquire)),
             (0, _) => 1,
             (1, 0 | 1) => i32::from(self.probe.event_output.load(Ordering::Acquire)),
             _ => 0,
@@ -318,18 +333,21 @@ impl IComponent for Component {
             info.flags = 0;
             return kResultOk;
         }
-        let mono = (index == 0 && self.probe.mono_main.load(Ordering::Acquire)) || (dir == 0 && index == 3);
+        let aux_outputs_only = dir == 1 && self.probe.aux_outputs_only.load(Ordering::Acquire);
+        let mono = (index == 0 && (self.probe.mono_main.load(Ordering::Acquire) || aux_outputs_only)) || (dir == 0 && index == 3);
         info.channel_count = if mono { 1 } else { 2 };
         let name = match (dir, index) {
             (0, 0) => "In",
             (0, 1) => "Key",
             (0, 2) => "Disabled",
             (0, _) => "Room",
+            (1, 0) if aux_outputs_only => "Send",
+            (1, 1) if aux_outputs_only => "Cue",
             (_, 0) => "Out",
             _ => "Aux",
         };
         copy_w(&mut info.name, name);
-        info.bus_type = index;
+        info.bus_type = i32::from(index != 0 || aux_outputs_only);
         info.flags = 1;
         kResultOk
     }
@@ -349,7 +367,11 @@ impl IComponent for Component {
     unsafe fn set_active(&self, state: TBool) -> tresult {
         self.probe.log(format!("comp.set_active {state}"));
         if state != 0 {
-            unsafe { self.send(c"activated", i64::from(self.probe.latency.load(Ordering::Acquire))) };
+            let latency = self.probe.latency.load(Ordering::Acquire);
+            if self.probe.latency_on_flush.load(Ordering::Acquire) {
+                self.flush_delay.replace(FlushDelay { active: latency != 0, ..Default::default() });
+            }
+            unsafe { self.send(c"activated", i64::from(latency)) };
         }
         kResultOk
     }
@@ -358,6 +380,12 @@ impl IComponent for Component {
         match unsafe { read_f64(&state) } {
             Some(g) => {
                 self.gain.set(g);
+                if self.probe.preset_changes_outputs.load(Ordering::Acquire) {
+                    let aux = g >= 0.75;
+                    if self.probe.aux_output.swap(aux, Ordering::AcqRel) != aux {
+                        self.probe.preset_layout_changed.store(true, Ordering::Release);
+                    }
+                }
                 self.probe.log(format!("comp.set_state {g}"));
                 kResultOk
             }
@@ -373,7 +401,11 @@ impl IComponent for Component {
 impl IAudioProcessor for Component {
     unsafe fn set_bus_arrangements(&self, inputs: *mut SpeakerArrangement, num_ins: i32, outputs: *mut SpeakerArrangement, num_outs: i32) -> tresult {
         let main = if self.probe.mono_main.load(Ordering::Acquire) { 1 << 19 } else { 3 };
-        let ok = num_ins == 1 && num_outs == 1 && unsafe { *inputs == main && *outputs == main };
+        let ok = if self.probe.aux_outputs_only.load(Ordering::Acquire) {
+            num_ins == 1 && num_outs == 2 && unsafe { *inputs == 3 && *outputs == 1 << 19 && *outputs.add(1) == 3 }
+        } else {
+            num_ins == 1 && num_outs == 1 && unsafe { *inputs == main && *outputs == main }
+        };
         self.probe.log(format!("comp.set_bus_arrangements {ok}"));
         if ok { kResultOk } else { kResultFalse }
     }
@@ -382,7 +414,8 @@ impl IAudioProcessor for Component {
         if index < 0 || index >= unsafe { self.get_bus_count(0, dir) } {
             return kInvalidArgument;
         }
-        let mono = (index == 0 && self.probe.mono_main.load(Ordering::Acquire)) || (dir == 0 && index == 3);
+        let mono = (index == 0 && (self.probe.mono_main.load(Ordering::Acquire)
+            || (dir == 1 && self.probe.aux_outputs_only.load(Ordering::Acquire)))) || (dir == 0 && index == 3);
         unsafe { *arr = if mono { 1 << 19 } else { 3 } };
         kResultOk
     }
@@ -392,6 +425,9 @@ impl IAudioProcessor for Component {
     }
 
     unsafe fn get_latency_samples(&self) -> u32 {
+        if self.probe.latency_on_flush.load(Ordering::Acquire) {
+            return if self.flush_delay.borrow().active { FLUSH_LATENCY as u32 } else { 0 };
+        }
         self.probe.latency.load(Ordering::Acquire)
     }
 
@@ -455,6 +491,27 @@ impl IAudioProcessor for Component {
         }
         self.probe.gain_points.lock().unwrap().extend_from_slice(&points);
         let n = d.num_samples.max(0) as usize;
+        if self.probe.defer_playing_flush.load(Ordering::Acquire) {
+            // Queue a parameter-only edit to the next bar while playing. When stopped, apply it immediately.
+            const PLAYING: u32 = 1 << 1;
+            let active_bar = unsafe { d.context.as_ref() }.is_some_and(|c| c.state & PLAYING != 0 && c.project_time_music < 4.0);
+            if n == 0 && active_bar {
+                if let Some(&(_, gain)) = points.last() {
+                    self.deferred_gain.set(Some(gain));
+                }
+                return kResultOk;
+            }
+            if !active_bar {
+                if let Some(gain) = self.deferred_gain.take() {
+                    self.gain.set(gain);
+                }
+            }
+        }
+        if n > 0 && self.probe.preset_changes_outputs.load(Ordering::Acquire)
+            && d.num_outputs != unsafe { self.get_bus_count(0, 1) }
+        {
+            return kResultFalse;
+        }
         let rejected = (n == 0 || n == 17) && self.probe.reject_process.load(Ordering::Acquire);
         let mut peak = 0f32;
         let mut g = self.gain.get();
@@ -464,11 +521,12 @@ impl IAudioProcessor for Component {
             let transport_gain = if before_beat && self.probe.transport_gate.load(Ordering::Acquire) { 0.0 } else { 1.0 };
             unsafe {
                 let (ib, ob) = (&*d.inputs, &*d.outputs);
-                let channels = if self.probe.mono_main.load(Ordering::Acquire) { 1 } else { 2 };
-                if ib.num_channels != channels || ob.num_channels != channels {
+                let input_channels = if self.probe.mono_main.load(Ordering::Acquire) { 1 } else { 2 };
+                let output_channels = if self.probe.aux_outputs_only.load(Ordering::Acquire) { 1 } else { input_channels };
+                if ib.num_channels != input_channels || ob.num_channels != output_channels {
                     return kResultFalse;
                 }
-                for c in 0..channels as usize {
+                for c in 0..output_channels as usize {
                     let i = std::slice::from_raw_parts(*(ib.buffers as *mut *mut f32).add(c), n);
                     let o = std::slice::from_raw_parts_mut(*(ob.buffers as *mut *mut f32).add(c), n);
                     let (mut gc, mut p) = (self.gain.get(), 0);
@@ -500,6 +558,21 @@ impl IAudioProcessor for Component {
                 std::slice::from_raw_parts_mut(*aux.add(1), n).fill(-0.5);
             }
         }
+        if n > 0 && d.num_outputs > 0 {
+            let mut delay = self.flush_delay.borrow_mut();
+            if delay.active {
+                let position = delay.position;
+                let main = unsafe { &*d.outputs };
+                let channels = main.buffers as *mut *mut f32;
+                for c in 0..main.num_channels.clamp(0, 2) as usize {
+                    let output = unsafe { std::slice::from_raw_parts_mut(*channels.add(c), n) };
+                    for (s, sample) in output.iter_mut().enumerate() {
+                        std::mem::swap(sample, &mut delay.samples[c][(position + s) % FLUSH_LATENCY]);
+                    }
+                }
+                delay.position = (position + n) % FLUSH_LATENCY;
+            }
+        }
         if rejected && n > 0 && d.num_outputs > 0 {
             unsafe {
                 let main = (*d.outputs).buffers as *mut *mut f32;
@@ -510,6 +583,12 @@ impl IAudioProcessor for Component {
         if !rejected {
             if let Some(&(_, v)) = points.last() {
                 g = v;
+                if n == 0 && self.probe.latency_on_flush.load(Ordering::Acquire) {
+                    let latency = if v >= 0.75 { FLUSH_LATENCY as u32 } else { 0 };
+                    if self.probe.latency.swap(latency, Ordering::AcqRel) != latency {
+                        unsafe { self.send(c"latency-changed", i64::from(latency)) };
+                    }
+                }
             }
             self.gain.set(g);
         }
@@ -663,6 +742,9 @@ impl IEditController for Controller {
             Some(g) => {
                 self.values.borrow_mut()[0] = g;
                 self.probe.log(format!("ctrl.set_component_state {g}"));
+                if self.probe.preset_layout_changed.swap(false, Ordering::AcqRel) {
+                    self.restart(2); // kIoChanged
+                }
                 if self.probe.edit_during_restore.load(Ordering::Acquire) {
                     self.user_edit(GAIN, 0.625);
                 }
@@ -842,6 +924,9 @@ impl IConnectionPoint for Controller {
                 a.get_int(c"latency".as_ptr(), &mut latency);
             }
             self.probe.log(format!("ctrl.notify {id} {latency}"));
+            if id == "latency-changed" {
+                self.restart(8); // kLatencyChanged
+            }
         }
         kResultOk
     }

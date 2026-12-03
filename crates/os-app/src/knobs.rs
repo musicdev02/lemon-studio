@@ -46,6 +46,7 @@ impl KnobUi for KnobId {
             KnobId::Arp(k) => k.notch(),
             KnobId::PianoDlg(k) => k.notch(),
             KnobId::MidiOut(_, k) => k.notch(),
+            KnobId::MidiController(..) => 1.0 / 127.0,
             _ => PER_NOTCH,
         }
     }
@@ -76,7 +77,7 @@ impl KnobUi for KnobId {
             KnobId::MasterVol | KnobId::Send(..) => 0.8,
             KnobId::ChanVol(_) => 0.78125,
             KnobId::SlotMix(..) => 1.0,
-            KnobId::Swing | KnobId::Macro(..) => 0.0,
+            KnobId::Swing | KnobId::Macro(..) | KnobId::MidiController(..) => 0.0,
             // A member's levels as Add effect starts them: wet only.
             KnobId::Member(.., wet) => f32::from(u8::from(wet)),
             KnobId::Arp(k) => crate::arpeggiate::Settings::default().get(k),
@@ -269,6 +270,12 @@ impl State {
                 let name = crate::container::macros(&self.session, t, k).into_iter()
                     .find(|m| m.id == id).map_or_else(|| "Macro".to_owned(), |m| m.name);
                 format!("{name}: {:.0}%", n * 100.0)
+            }
+            KnobId::MidiController(row, slot) => {
+                let knob = crate::lemon_midi_out::row_controller_pages(&self.session.project, row)?.knobs.get(&slot)?;
+                let position = (n * f32::from(os_model::midi_out::MAX_POSITION)).round() as u16;
+                let name = if knob.name.is_empty() { &knob.label } else { &knob.name };
+                format!("{name} · {}", knob.value_at(position))
             }
             // "EQ band 1 (low shelf) level: 0.0dB", "... freq: 90Hz", "... width: 0.27" (spec: ui/mixer.md §8).
             KnobId::Eq(_, b, f) => {

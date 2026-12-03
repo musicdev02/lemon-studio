@@ -380,6 +380,56 @@ fn native_vst2_automation_sees_the_transport_of_its_own_piece() {
 }
 
 #[test]
+fn vst2_live_cycle_edits_notify_the_processor_from_the_first_sample() {
+    use abi::time::*;
+    let module = if let Some(path) = std::env::var_os("OS_VST2_LOOP_NOTIFY_FIXTURE") {
+        Module::load(Path::new(&path)).unwrap()
+    } else {
+        module(mock::cycle_sync_gain_main, "Cycle Sync Fixture.dll")
+    };
+    let mut plugin = Plugin::new(&module, &id_text(GAIN_ID)).unwrap();
+    assert!(plugin.activate(48_000));
+    let mut song = os_engine::TransportInfo {
+        playing: true, tempo: 120.0, frame: 0, beats: 0.0, bar_start: 0.0, bar: 0,
+        numerator: 4, denominator: 4, looping: None,
+    };
+    let render = |plugin: &mut Plugin, song: &os_engine::TransportInfo| {
+        plugin.transport_fx(song);
+        let (mut l, mut r) = ([0.25; 64], [-0.125; 64]);
+        plugin.process_fx(48_000, &mut l, &mut r);
+        (l, r, plugin.inst.shared.time().flags)
+    };
+    let (l, r, initial) = render(&mut plugin, &song);
+    assert_eq!((l[0], r[0]), (0.25, -0.125));
+    assert_eq!(initial & (PLAYING | TRANSPORT_CHANGED), PLAYING | TRANSPORT_CHANGED);
+    song = song.advanced(64, 48_000);
+    song.looping = Some((0.0, 4.0));
+    plugin.param_fx(32, 0, 0.75);
+    let (l, r, second_piece) = render(&mut plugin, &song);
+    eprintln!("VST2 first live loop block at samples 0 and 32 {:?}", [(l[0], r[0]), (l[32], r[32])]);
+    assert_eq!((&l[..32], &r[..32]), (&[0.125; 32][..], &[-0.0625; 32][..]));
+    assert_eq!((&l[32..], &r[32..]), (&[0.1875; 32][..], &[-0.09375; 32][..]));
+    assert_eq!(second_piece & (PLAYING | TRANSPORT_CHANGED | CYCLE_ACTIVE), PLAYING | CYCLE_ACTIVE);
+
+    song = song.advanced(64, 48_000);
+    let (l, r, unchanged) = render(&mut plugin, &song);
+    assert_eq!((l[0], r[0]), (0.1875, -0.09375));
+    assert_eq!(unchanged & TRANSPORT_CHANGED, 0);
+
+    song = song.advanced(64, 48_000);
+    song.looping = Some((0.0, 2.0));
+    let (l, r, resized) = render(&mut plugin, &song);
+    assert_eq!((l[0], r[0]), (0.09375, -0.046875));
+    assert_eq!(resized & (PLAYING | TRANSPORT_CHANGED | CYCLE_ACTIVE), PLAYING | TRANSPORT_CHANGED | CYCLE_ACTIVE);
+
+    song = song.advanced(64, 48_000);
+    song.looping = None;
+    let (l, r, disabled) = render(&mut plugin, &song);
+    assert_eq!((l[0], r[0]), (0.375, -0.1875));
+    assert_eq!(disabled & (PLAYING | TRANSPORT_CHANGED | CYCLE_ACTIVE), PLAYING | TRANSPORT_CHANGED);
+}
+
+#[test]
 fn the_transport_reaches_the_plugin() {
     use abi::time::*;
     let (_m, mut p) = synth();
@@ -543,16 +593,7 @@ fn a_native_vst2_program_preset_restores_its_audible_state() {
     };
     let original = render(&mut plugin);
     assert_eq!(original, (0.25, -0.125));
-    let mut preset = b"CcnK\0\0\0\0FPCh".to_vec();
-    for field in [1, GAIN_ID, 1, 1] {
-        preset.extend(field.to_be_bytes());
-    }
-    preset.extend([0; 28]);
-    preset.extend(8u32.to_be_bytes());
-    preset.extend(b"PRGM");
-    preset.extend(0.75f32.to_le_bytes());
-    let size = (preset.len() - 8) as u32;
-    preset[4..8].copy_from_slice(&size.to_be_bytes());
+    let mut preset = gain_program_preset(&[0.75]);
     let import = fxp::parse(&preset).unwrap().programs.remove(0).1.to_bytes();
     assert!(plugin.load_state(&import));
     let imported = render(&mut plugin);
@@ -569,6 +610,20 @@ fn a_native_vst2_program_preset_restores_its_audible_state() {
     preset[16..20].copy_from_slice(&SYNTH_ID.to_be_bytes());
     assert!(!reopened.load_state(&preset));
     assert_eq!(render(&mut reopened), imported);
+}
+
+fn gain_program_preset(params: &[f32]) -> Vec<u8> {
+    let mut preset = b"CcnK\0\0\0\0FPCh".to_vec();
+    for field in [1, GAIN_ID, 1, params.len() as i32] {
+        preset.extend(field.to_be_bytes());
+    }
+    preset.extend([0; 28]);
+    preset.extend(((params.len() as u32 + 1) * 4).to_be_bytes());
+    preset.extend(b"PRGM");
+    preset.extend(params.iter().flat_map(|value| value.to_le_bytes()));
+    let size = (preset.len() - 8) as u32;
+    preset[4..8].copy_from_slice(&size.to_be_bytes());
+    preset
 }
 
 #[test]
@@ -696,6 +751,49 @@ fn a_native_vst2_effect_hears_stereo_and_mono_key_inputs() {
     right.fill(-0.25);
     effect.process_fx(48_000, &mut left, &mut right);
     assert!(left.iter().all(|&s| s == 0.0625) && right.iter().all(|&s| s == -0.125));
+}
+
+#[test]
+fn vst2_preset_io_change_is_ready_before_the_first_block() {
+    let layouts = Saved::Params { program: None, values: vec![0.75, 1.0] }.to_bytes();
+    let program = gain_program_preset(&[0.75, 1.0]);
+    let original = Saved::Params { program: None, values: vec![0.5, 0.0] }.to_bytes();
+    for (active, preset) in [(true, &program), (true, &layouts), (false, &program)] {
+        let module = if let Some(path) = std::env::var_os("OS_VST2_PRESET_IO_FIXTURE") {
+            Module::load(Path::new(&path)).unwrap()
+        } else {
+            module(mock::layout_gain_main, "Mock Preset I-O.dll")
+        };
+        let mut effect = Plugin::new(&module, &id_text(GAIN_ID)).unwrap();
+        if active {
+            assert!(effect.activate(48_000));
+            effect.process_fx(48_000, &mut [0.25; 64], &mut [-0.125; 64]);
+        }
+        assert_eq!(effect.extra_outputs_fx(), 0);
+        effect.param_fx(32, 0, 0.25);
+        assert!(effect.load_state(preset));
+        let outputs = effect.extra_outputs_fx();
+        assert!(active || effect.activate(48_000));
+        let (mut left, mut right) = ([0.25; 64], [-0.125; 64]);
+        let mut extra = [9.0; 128];
+        let rendered = effect.process_fx_buses(48_000, &mut left, &mut right, &[], &mut extra);
+        eprintln!(
+            "VST2 first block after active={active} preset: {outputs} aux, rendered={rendered}, main {:?}, aux {:?}",
+            [(left[0], right[0]), (left[32], right[32])], [(extra[0], extra[64]), (extra[32], extra[96])],
+        );
+        assert!(rendered && outputs == 1);
+        assert_eq!((&left[..32], &right[..32]), (&[0.375; 32][..], &[-0.1875; 32][..]));
+        assert_eq!((&left[32..], &right[32..]), (&[0.125; 32][..], &[-0.0625; 32][..]));
+        assert_eq!((&extra[..32], &extra[64..96]), (&[-0.1875; 32][..], &[0.09375; 32][..]));
+        assert_eq!((&extra[32..64], &extra[96..]), (&[-0.0625; 32][..], &[0.03125; 32][..]));
+
+        assert!(effect.load_state(&original));
+        assert_eq!(effect.extra_outputs_fx(), 0);
+        left.fill(0.25);
+        right.fill(-0.125);
+        assert!(effect.process_fx_buses(48_000, &mut left, &mut right, &[], &mut extra));
+        assert_eq!((left, right, extra), ([0.25; 64], [-0.125; 64], [0.0; 128]));
+    }
 }
 
 #[test]

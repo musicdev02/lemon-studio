@@ -124,6 +124,7 @@ fn knob_name(id: KnobId) -> &'static str {
         KnobId::PianoDlg(_) => "Piano roll tool",
         KnobId::AutoLfo(..) => "Automation clip LFO",
         KnobId::MidiOut(..) => "MIDI Out setting",
+        KnobId::MidiController(..) => "MIDI Out controller",
         KnobId::Member(..) => crate::container::LEVEL,
         KnobId::Macro(..) => "Turn container macro",
     }

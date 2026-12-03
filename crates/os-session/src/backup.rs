@@ -13,6 +13,8 @@
 //! reminder and the backups "before risky operations".
 // spec: ui/settings-choices.md "Backup files", ui/data-folder.md §3
 
+use std::fs::File;
+use std::io::{self, Seek};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -71,6 +73,8 @@ pub fn folder() -> Option<PathBuf> {
 #[cfg(any(test, feature = "test-util"))]
 thread_local! {
     pub static TEST_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    /// The time used to name overwrite backups on this test thread.
+    pub static TEST_OVERWRITE_TIME: std::cell::Cell<Option<NaiveDateTime>> = const { std::cell::Cell::new(None) };
 }
 
 /// FL's time stamp in backup names: `M-D-YYYY at HhMM`, 24-hour clock, no leading zeros but the minutes'.
@@ -81,7 +85,32 @@ pub fn stamp(t: NaiveDateTime) -> String {
 /// A backup's file name: `<name> (<what> on <stamp>).lemon`; `what` is "autosaved" or "overwritten" (FL's names,
 /// Lemon Studio's file: spec flp/lemon-format.md "Backups").
 pub fn file_name(name: &str, what: &str, t: NaiveDateTime) -> String {
-    format!("{name} ({what} on {}).{}", stamp(t), crate::project_files::EXT)
+    BackupNames::new(name, what, t).name(0)
+}
+
+struct BackupNames {
+    prefix: String,
+    end: String,
+}
+
+impl BackupNames {
+    fn new(title: &str, kind: &str, time: NaiveDateTime) -> Self {
+        Self { prefix: format!("{title} ({kind} on {}", stamp(time)), end: format!(").{}", crate::project_files::EXT) }
+    }
+
+    fn name(&self, number: u32) -> String {
+        let suffix = if number == 0 { String::new() } else { format!("+{number}") };
+        format!("{}{suffix}{}", self.prefix, self.end)
+    }
+
+    /// Retention can remove the unnumbered copy while leaving newer numbers for the same minute.
+    fn latest(&self, dir: &Path) -> io::Result<Option<u32>> {
+        Ok(std::fs::read_dir(dir)?.flatten().filter_map(|entry| {
+            let name = entry.file_name();
+            let number = name.to_str()?.strip_prefix(&self.prefix)?.strip_suffix(&self.end)?;
+            if number.is_empty() { Some(0) } else { number.strip_prefix('+')?.parse::<u32>().ok() }
+        }).max())
+    }
 }
 
 /// The name backups give the project: its file's, or `untitled` for a project never saved.
@@ -124,7 +153,7 @@ pub(crate) fn saved_order(file: &str, name: &str, what: &str) -> Option<(BackupM
     let rest = rest.strip_suffix(").lemon").or_else(|| rest.strip_suffix(").flp"))?;
     let (date, time) = rest.split_once(" at ")?;
     let (time, sequence) = match time.split_once('+') {
-        Some((time, sequence)) if what == "autosaved" && file.ends_with(".lemon")
+        Some((time, sequence)) if matches!(what, "autosaved" | "overwritten") && file.ends_with(".lemon")
             && sequence.bytes().all(|byte| byte.is_ascii_digit()) => (time, sequence.parse().ok()?),
         Some(_) => return None,
         None => (time, 0),
@@ -154,17 +183,36 @@ pub fn prune(dir: &Path, name: &str, max: usize) {
     }
 }
 
-/// Before the project is saved over `target`: an existing file there is copied to the backup folder `dir` as
-/// `<name> (overwritten on ...).lemon` (a copy of that name made earlier in the same minute is kept).
-pub fn keep_overwritten(target: &Path, dir: Option<PathBuf>) -> std::io::Result<()> {
+/// Copy the file about to be replaced into its backup folder, numbering distinct versions within the same minute.
+pub fn keep_overwritten(target: &Path, dir: Option<PathBuf>) -> io::Result<()> {
     let Some(dir) = dir.filter(|_| target.is_file()) else { return Ok(()) };
     let dir = project_folder(&dir, target);
-    let to = dir.join(file_name(&project_name(Some(target)), "overwritten", chrono::Local::now().naive_local()));
-    if to.is_file() {
-        return Ok(());
-    }
+    let time = chrono::Local::now().naive_local();
+    #[cfg(any(test, feature = "test-util"))]
+    let time = TEST_OVERWRITE_TIME.get().unwrap_or(time);
     std::fs::create_dir_all(&dir)?;
-    crate::replace_file::copy(target, &to)
+    let names = BackupNames::new(&project_name(Some(target)), "overwritten", time);
+    let latest = names.latest(&dir)?;
+    let mut source = File::open(target)?;
+    if let Some(number) = latest {
+        let last = dir.join(names.name(number));
+        if last.symlink_metadata().is_ok_and(|meta| meta.is_file()) && let Ok(snapshot) = File::open(last) {
+            if crate::data_folder::same_contents(&mut source, snapshot).unwrap_or(false) {
+                return Ok(());
+            }
+            source.rewind()?;
+        }
+    }
+    let free = || io::Error::other("no free overwrite backup name");
+    let first = latest.map_or(Some(0), |number| number.checked_add(1)).ok_or_else(free)?;
+    for number in first..=u32::MAX {
+        let to = dir.join(names.name(number));
+        match crate::replace_file::copy_new(&mut source, &to) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => source.rewind()?,
+            result => return result,
+        }
+    }
+    Err(free())
 }
 
 /// Whether the Autosave timer ran out (it follows the interval set: Never stops it).
@@ -214,25 +262,16 @@ pub struct BackupTarget {
 impl BackupTarget {
     /// Publishes a new copy using an exclusive writer. A concurrent claim advances to the next number.
     pub fn publish(self, mut write: impl FnMut(PathBuf) -> Option<Result<(), String>>) -> Option<Result<PathBuf, String>> {
-        let stamp = stamp(self.time);
-        let prefix = format!("{} (autosaved on {stamp}", self.title);
-        let end = format!(").{}", crate::project_files::EXT);
-        let entries = match std::fs::read_dir(&self.dir) {
-            Ok(entries) => entries,
+        let names = BackupNames::new(&self.title, "autosaved", self.time);
+        let previous = match names.latest(&self.dir) {
+            Ok(previous) => previous,
             Err(error) => return Some(Err(format!("{}: {error}", self.dir.display()))),
         };
-        // Retention may have removed the unnumbered copy while leaving a newer copy for this minute.
-        let previous = entries.flatten().filter_map(|entry| {
-            let name = entry.file_name();
-            let number = name.to_str()?.strip_prefix(&prefix)?.strip_suffix(&end)?;
-            if number.is_empty() { Some(0) } else { number.strip_prefix('+')?.parse::<u32>().ok() }
-        }).max();
         let Some(first) = previous.map_or(Some(0), |number| number.checked_add(1)) else {
             return Some(Err("no free autosave name".into()));
         };
         for number in first..=u32::MAX {
-            let suffix = if number == 0 { String::new() } else { format!("+{number}") };
-            let target = self.dir.join(format!("{prefix}{suffix}{end}"));
+            let target = self.dir.join(names.name(number));
             if target.symlink_metadata().is_ok() {
                 continue;
             }

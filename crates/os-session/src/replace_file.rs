@@ -17,7 +17,13 @@ static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
 /// Puts `bytes` in place of the file at `path` (or creates it). A symlink stays a link: the file it points to is
 /// replaced. The old file's permissions carry over.
 pub fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    replace_checked(path, bytes, |_| Ok(()))
+}
+
+/// Validate the exact file a replacement will write, after following any symbolic link.
+pub(crate) fn replace_checked(path: &Path, bytes: &[u8], check: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
     let target = if path.is_symlink() { std::fs::canonicalize(path)? } else { path.to_path_buf() };
+    check(&target)?;
     let permissions = std::fs::metadata(&target).ok().map(|m| m.permissions());
     staged_write(&target, permissions, |f| f.write_all(bytes))
 }
@@ -27,11 +33,9 @@ pub fn create_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_new(path, |file| file.write_all(bytes))
 }
 
-/// Copies a file through the same durable staging used by a native save, without holding its bytes in memory.
-pub(crate) fn copy(source: &Path, target: &Path) -> io::Result<()> {
-    let mut source = File::open(source)?;
-    let permissions = source.metadata()?.permissions();
-    staged_write(target, Some(permissions), |out| io::copy(&mut source, out).map(|_| ()))
+/// Copies a stream to a new pathname without loading it into memory or replacing an existing entry.
+pub(crate) fn copy_new(mut source: impl io::Read, target: &Path) -> io::Result<()> {
+    write_new(target, |out| io::copy(&mut source, out).map(|_| ()))
 }
 
 pub(crate) fn staged_write(target: &Path, permissions: Option<Permissions>, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
@@ -155,7 +159,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
         let original = d.join("current.lemon");
         std::fs::write(&original, b"previous project bytes").unwrap();
-        copy(&original, &backup).unwrap();
+        copy_new(File::open(&original).unwrap(), &backup).unwrap();
         assert_eq!(std::fs::read(&backup).unwrap(), b"previous project bytes");
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2);
         std::fs::remove_dir_all(d).unwrap();

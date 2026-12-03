@@ -1948,12 +1948,12 @@ mod win32 {
                     }
                     Act::OpenDialog => {
                         if let Some(path) = file_dialog(self.hwnd, false) {
-                            self.load(&path);
+                            self.load(&path, false);
                         }
                         repaint = true;
                     }
                     Act::Load(p) => {
-                        self.load(&p);
+                        self.load(&p, false);
                         repaint = true;
                     }
                     Act::Clear => {
@@ -1963,7 +1963,7 @@ mod win32 {
                     Act::Reload => {
                         let p = self.params.sample_path.read().map(|p| p.clone()).unwrap_or_default();
                         if !p.is_empty() {
-                            self.load(&p);
+                            self.load(&p, true);
                         }
                         repaint = true;
                     }
@@ -1997,7 +1997,7 @@ mod win32 {
                     Act::PasteAudio => {
                         if let (Some(bytes), Some(path)) = (clipboard_wave(self.hwnd), super::paste_path()) {
                             if std::fs::write(&path, bytes).is_ok() {
-                                self.load(&path.to_string_lossy());
+                                self.load(&path.to_string_lossy(), false);
                             }
                         }
                         repaint = true;
@@ -2009,8 +2009,10 @@ mod win32 {
             }
         }
 
-        fn load(&mut self, path: &str) {
-            match self.shared.load(path, self.logic.raw()) {
+        fn load(&mut self, path: &str, reload: bool) {
+            let params = self.logic.raw();
+            let result = if reload { self.shared.reload(path, params) } else { self.shared.load(path, params) };
+            match result {
                 Ok(()) => {
                     super::remember(path);
                     self.logic.view.wave_start = 0.0;
@@ -2780,12 +2782,12 @@ mod gui {
                     }
                     Act::OpenDialog => {
                         if let Some(path) = file_dialog(&self.win, false) {
-                            self.load(&path);
+                            self.load(&path, false);
                         }
                         self.dirty = true;
                     }
                     Act::Load(p) => {
-                        self.load(&p);
+                        self.load(&p, false);
                         self.dirty = true;
                     }
                     Act::Clear => {
@@ -2795,7 +2797,7 @@ mod gui {
                     Act::Reload => {
                         let p = self.params.sample_path.read().map(|p| p.clone()).unwrap_or_default();
                         if !p.is_empty() {
-                            self.load(&p);
+                            self.load(&p, true);
                         }
                         self.dirty = true;
                     }
@@ -2833,7 +2835,7 @@ mod gui {
                     Act::PasteAudio => {
                         if let (Some(bytes), Some(path)) = (self.win.paste_audio(), super::paste_path()) {
                             if std::fs::write(&path, bytes).is_ok() {
-                                self.load(&path.to_string_lossy());
+                                self.load(&path.to_string_lossy(), false);
                             }
                         }
                         self.dirty = true;
@@ -2847,8 +2849,10 @@ mod gui {
             }
         }
 
-        fn load(&mut self, path: &str) {
-            match self.shared.load(path, self.logic.raw()) {
+        fn load(&mut self, path: &str, reload: bool) {
+            let params = self.logic.raw();
+            let result = if reload { self.shared.reload(path, params) } else { self.shared.load(path, params) };
+            match result {
                 Ok(()) => {
                     super::remember(path);
                     self.logic.view.wave_start = 0.0;

@@ -29,7 +29,7 @@ use vst3_sys::base::{kNotImplemented, kResultOk, kResultTrue, IPluginBase, IPlug
 use vst3_sys::gui::{IPlugView, IPlugViewContentScaleSupport, ViewRect};
 use vst3_sys::utils::SharedVstPtr;
 use vst3_sys::vst::{
-    AudioBusBuffers, BusInfo, Event, EventData, IAudioProcessor, IComponent, IConnectionPoint, IEditController, IMidiMapping, INoteExpressionController,
+    AudioBusBuffers, BusInfo, BusTypes, Event, EventData, IAudioProcessor, IComponent, IConnectionPoint, IEditController, IMidiMapping, INoteExpressionController,
     IUnitInfo, NoteExpressionTypeInfo, NoteExpressionValueEvent, NoteOffEvent, NoteOnEvent, ParameterInfo, ProcessContext, ProcessData, ProcessModes, ProcessSetup, UnitInfo,
 };
 use vst3_sys::{c_void, ComInterface, VstPtr, IID};
@@ -532,7 +532,8 @@ pub struct Plugin {
     ins: Vec<usize>,
     aux_in_names: Vec<Option<String>>,
     outs: Vec<usize>,
-    /// The names of the output buses after the main one (`extra_output_names`).
+    has_main_output: bool,
+    /// The names of the separately routable output buses (`extra_output_names`).
     out_names: Vec<String>,
     takes_notes: bool,
     /// Zeroed channels for inputs the host has no audio for, and output channels it does not use.
@@ -663,6 +664,7 @@ impl Plugin {
                 ins: Vec::new(),
                 aux_in_names: Vec::new(),
                 outs: Vec::new(),
+                has_main_output: false,
                 out_names: Vec::new(),
                 takes_notes: false,
                 scratch: Vec::new(),
@@ -736,10 +738,16 @@ impl Plugin {
             let c = &self.component;
             let n_in = c.get_bus_count(AUDIO, INPUT).clamp(0, 64) as usize;
             let n_out = c.get_bus_count(AUDIO, OUTPUT).clamp(0, 64) as usize;
+            // VST3 lists main buses first. When bus info is unavailable, keep the first-output fallback.
+            self.has_main_output = n_out != 0 && {
+                let mut info: BusInfo = std::mem::zeroed();
+                c.get_bus_info(AUDIO, OUTPUT, 0, &mut info) != kResultOk || info.bus_type != BusTypes::kAux as i32
+            };
+            let first_extra = usize::from(self.has_main_output);
             let mut arr_in = vec![STEREO; n_in.max(1)];
             let mut arr_out = vec![STEREO; n_out.max(1)];
-            for (dir, arr, n) in [(INPUT, &mut arr_in, n_in), (OUTPUT, &mut arr_out, n_out)] {
-                for (b, a) in arr.iter_mut().enumerate().take(n).skip(1) {
+            for (dir, arr, n, first_extra) in [(INPUT, &mut arr_in, n_in, 1), (OUTPUT, &mut arr_out, n_out, first_extra)] {
+                for (b, a) in arr.iter_mut().enumerate().take(n).skip(first_extra) {
                     let mut cur = STEREO;
                     if self.processor.get_bus_arrangement(dir, b as i32, &mut cur) == kResultOk {
                         *a = cur;
@@ -751,7 +759,7 @@ impl Plugin {
                 eprintln!("[os-vst3] {} keeps its own bus arrangement", self.desc.name);
             }
             let active_in: Vec<_> = (0..n_in).map(|b| c.activate_bus(AUDIO, INPUT, b as i32, 1) == kResultOk).collect();
-            // Every output bus: the ones after the main bus are the extra outputs (spec: audio/multi-output.md).
+            // Every output bus can carry audio, including auxiliary buses without a main bus.
             for b in 0..n_out {
                 c.activate_bus(AUDIO, OUTPUT, b as i32, 1);
             }
@@ -781,7 +789,7 @@ impl Plugin {
                 let name = from_utf16(&info.name);
                 Some(if name.trim().is_empty() { format!("Input {}", b + 1) } else { name.trim().to_string() })
             }).collect();
-            self.out_names = (1..n_out)
+            self.out_names = (first_extra..n_out)
                 .map(|b| {
                     let mut info: BusInfo = std::mem::zeroed();
                     let name = if c.get_bus_info(AUDIO, OUTPUT, b as i32, &mut info) == kResultOk { from_utf16(&info.name) } else { String::new() };
@@ -984,6 +992,30 @@ impl Plugin {
         self.processing
     }
 
+    /// Applies audio-side restart flags and any pending sample rate (main thread).
+    fn refresh_audio_setup(&mut self, flags: i32, wanted_rate: u32) {
+        let rate = if wanted_rate != 0 { wanted_rate } else { self.rate };
+        if flags & (RELOAD_COMPONENT | IO_CHANGED | LATENCY_CHANGED) != 0 {
+            self.deactivate();
+            if flags & (RELOAD_COMPONENT | IO_CHANGED) != 0 {
+                self.setup_buses();
+            }
+        }
+        if rate != 0 && rate != self.rate {
+            self.activate(rate);
+        }
+    }
+
+    /// Completes an audio restart after a main-thread processor call. Other notifications still go through idle.
+    fn finish_requested_audio_setup(&mut self) {
+        const AUDIO_RESTART: i32 = IO_CHANGED | LATENCY_CHANGED;
+        let flags = self.shared.restart.fetch_and(!AUDIO_RESTART, Ordering::AcqRel) & AUDIO_RESTART;
+        if flags != 0 {
+            let wanted = self.wanted_rate.swap(0, Ordering::AcqRel);
+            self.refresh_audio_setup(flags, wanted);
+        }
+    }
+
     /// UI-thread housekeeping: restart requests, rate changes, the processor's parameter output, edits waiting for a
     /// stream.
     pub fn idle(&mut self) {
@@ -992,18 +1024,7 @@ impl Plugin {
             eprintln!("[os-vst3] {} restart flags {flags:#x}", self.desc.name);
         }
         let wanted = self.wanted_rate.swap(0, Ordering::AcqRel);
-        if flags & (RELOAD_COMPONENT | IO_CHANGED | LATENCY_CHANGED) != 0 {
-            let r = if wanted != 0 { wanted } else { self.rate };
-            self.deactivate();
-            if flags & (RELOAD_COMPONENT | IO_CHANGED) != 0 {
-                self.setup_buses();
-            }
-            if r != 0 {
-                self.activate(r);
-            }
-        } else if wanted != 0 && wanted != self.rate {
-            self.activate(wanted);
-        }
+        self.refresh_audio_setup(flags, wanted);
         if flags & (RELOAD_COMPONENT | PARAM_TITLES_CHANGED) != 0 {
             self.refresh_param_ids();
         } else if flags & MIDI_CC_ASSIGNMENTS_CHANGED != 0 {
@@ -1072,10 +1093,14 @@ impl Plugin {
             self.auto.retain(|p| p.waits_for_audio);
         }
         // Newer values arriving during the callback still belong to the next audio block.
-        self.shared.to_processor.lock().is_ok_and(|mut queue| {
+        let removed = self.shared.to_processor.lock().is_ok_and(|mut queue| {
             queue.retain(|edit| !waiting.contains(edit));
             true
-        })
+        });
+        // The processor can report a new delay or layout while accepting the edit. Let the very next block
+        // use that setup, even when idle has already handled its initial set of restart flags.
+        self.finish_requested_audio_setup();
+        removed
     }
 
     /// Apply the prepared parameter packet without advancing the song, notes or automation.
@@ -1327,6 +1352,7 @@ impl Plugin {
         self.manual_edits.clear();
         self.from_processor.clear();
         self.pending_since = None;
+        self.finish_requested_audio_setup();
         self.shared.attention.raise();
         true
     }
@@ -1456,7 +1482,7 @@ impl Plugin {
         for (b, &ch) in self.outs.iter().enumerate() {
             let start = self.ptrs.len();
             for c in 0..ch {
-                let host = if b == 0 { [ol, or].get(c).copied() } else { None };
+                let host = if self.has_main_output && b == 0 { [ol, or].get(c).copied() } else { None };
                 // Zeroed: a plug-in that leaves a silent bus unwritten (an extra output nothing plays on) is heard as
                 // silence there.
                 let p = host.unwrap_or_else(|| unsafe {
@@ -1502,16 +1528,17 @@ impl Plugin {
                 let block_offset = u32::try_from(at).unwrap_or(u32::MAX);
                 self.events_out.get().drain(|events| notes.extend(notes_of(events, block_offset).take(room)));
             }
-            if self.outs.first() == Some(&1) {
+            let (main, extra) = self.outs.split_at(usize::from(self.has_main_output));
+            if main == [1] {
                 right.copy_from_slice(left);
             }
-            self.take_outputs();
             // Sound on an extra output bus counts too (a drum's own output).
-            let first_extra = self.ins.iter().sum::<usize>() + self.outs.first().copied().unwrap_or(0);
-            let extra_channels = self.outs.iter().skip(1).sum::<usize>();
+            let first_extra = self.ins.iter().sum::<usize>() + main.first().copied().unwrap_or(0);
+            let extra_channels = extra.iter().sum::<usize>();
             let extra = (first_extra..first_extra + extra_channels)
                 .any(|c| self.scratch[c * max..c * max + n].iter().any(|v| v.abs() > 1e-5));
-            let loud = extra || left.iter().chain(right.iter()).any(|v| v.abs() > 1e-5);
+            let loud = extra || (main.first().is_some_and(|&ch| ch != 0) && left.iter().chain(right.iter()).any(|v| v.abs() > 1e-5));
+            self.take_outputs();
             self.sounding = self.tail == INFINITE_TAIL || loud;
         } else {
             self.events_out.get().clear();
@@ -1863,6 +1890,9 @@ impl os_engine::Instrument for Plugin {
     /// (spec: audio/voices.md §3). Note offs still waiting for that block stay queued: Stop resets, and Play resets
     /// again before any block has run.
     fn reset(&mut self) {
+        // A stopped edit can reach the processor before another audio block supplies transport.
+        self.song = None;
+        self.set_context(None);
         self.queue.retain(|n| matches!(n.kind, NoteKind::Off));
         self.sounding = false;
         let mut sent = [false; 128];
@@ -1930,6 +1960,22 @@ impl os_engine::Instrument for Plugin {
         self.mapped_midi(offset, bytes, ParamSource::Midi);
     }
 
+    fn port_midi(&mut self, offset: u32, bytes: [u8; 3]) {
+        let status = bytes[0] & 0xf0;
+        let (channel, key, value) = (bytes[0] & 15, bytes[1] & 127, bytes[2] & 127);
+        let id = os_engine::instrument::midi_port_note_id(channel, key);
+        let velocity = f32::from(value) / 127.0;
+        match status {
+            0x90 if value != 0 => self.queue.push(Note {
+                time: offset, kind: NoteKind::On, key, velocity, ch: channel, scheduled: Some(id),
+            }),
+            0x80 | 0x90 => self.queue.push(Note {
+                time: offset, kind: NoteKind::Off, key, velocity, ch: channel, scheduled: Some(id),
+            }),
+            _ => self.mapped_midi(offset, bytes, ParamSource::Midi),
+        }
+    }
+
     fn capture_note_output(&mut self, enabled: bool) -> bool {
         os_host::Plugin::capture_notes(self, enabled && self.note_outputs);
         self.note_outputs
@@ -1989,7 +2035,7 @@ impl os_engine::Instrument for Plugin {
     }
 
     fn extra_outputs(&self) -> usize {
-        self.outs.len().saturating_sub(1)
+        self.out_names.len()
     }
 
     fn process_extra(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], extra: &mut [f32]) {
@@ -1998,7 +2044,7 @@ impl os_engine::Instrument for Plugin {
 }
 
 impl Plugin {
-    /// An instrument's block (`Instrument::process_extra`): `extra` receives the output buses after the main one.
+    /// An instrument's block (`Instrument::process_extra`): `extra` receives separately routable output buses.
     fn render(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], extra: &mut [f32]) {
         left.fill(0.0);
         right.fill(0.0);
@@ -2033,7 +2079,7 @@ impl Plugin {
         self.debug_level(rate, left, right);
     }
 
-    /// Copies the output buses after the main one, as the chunk of `n` frames just processed left them in scratch, to
+    /// Copies the separately routable output buses, as the chunk of `n` frames just processed left them in scratch, to
     /// frame `at` of `extra` (`Instrument::process_extra`'s layout, `frames` the whole block): a mono bus on both
     /// sides, a bus of more than two channels by its first two (spec: audio/multi-output.md).
     fn take_extra(&self, extra: &mut [f32], frames: usize, at: usize, n: usize) {
@@ -2042,8 +2088,9 @@ impl Plugin {
         }
         let max = self.max_frames as usize;
         // Scratch holds every input channel, then every output channel, the main bus's included.
-        let mut ch = self.ins.iter().sum::<usize>() + self.outs.first().copied().unwrap_or(0);
-        for (k, &channels) in self.outs.iter().skip(1).enumerate() {
+        let (main, extra_buses) = self.outs.split_at(usize::from(self.has_main_output));
+        let mut ch = self.ins.iter().sum::<usize>() + main.first().copied().unwrap_or(0);
+        for (k, &channels) in extra_buses.iter().enumerate() {
             let Some(pair) = extra.get_mut(2 * k * frames..2 * (k + 1) * frames) else { break };
             let (l, r) = pair.split_at_mut(frames);
             let side = |c: usize| &self.scratch[(ch + c) * max..(ch + c) * max + n];
@@ -2073,7 +2120,7 @@ impl os_engine::HostedEffect for Plugin {
     }
 
     fn extra_outputs_fx(&self) -> usize {
-        self.outs.len().saturating_sub(1)
+        self.out_names.len()
     }
 
     fn process_fx_extra(&mut self, rate: u32, left: &mut [f32], right: &mut [f32], key: Option<(&[f32], &[f32])>, extra: &mut [f32]) -> bool {

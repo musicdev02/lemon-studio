@@ -142,6 +142,7 @@ pub enum Cmd {
     Dump(dump::Mode),
     AutoDump,
     SaveSlice,
+    SendSlice,
     /// The chosen slice's root key (−1 = its own).
     Root(i32),
 }
@@ -176,6 +177,7 @@ pub enum Act {
     Automate(usize),
     OpenDialog,
     SaveSlice(usize),
+    SendSlice(usize),
     /// Send these notes to the host for the channel's current pattern (host link `Notes`).
     Notes { notes: Vec<NoteOut>, automatic: bool },
 }
@@ -533,6 +535,9 @@ impl Logic {
             }
             MenuReq::SliceAudio => {
                 m.add(MenuItem::item("Save slice as WAV…"), Cmd::SaveSlice);
+                if self.hosted {
+                    m.add(MenuItem::item("Send slice to Sampler"), Cmd::SendSlice);
+                }
             }
             MenuReq::About => {
                 m.head("Lemon Slicer", Cmd::None);
@@ -568,6 +573,8 @@ impl Logic {
                 self.commit(&st);
             }
             Cmd::SaveSlice => return vec![Act::SaveSlice(self.chosen(&self.state()))],
+            Cmd::SendSlice if self.hosted => return vec![Act::SendSlice(self.chosen(&self.state()))],
+            Cmd::SendSlice => {},
             Cmd::Root(k) => {
                 let mut st = self.state();
                 let i = self.chosen(&st);
@@ -687,16 +694,10 @@ impl Logic {
 
     fn save_slice(&mut self, index: usize, path: &Path) {
         let result = (|| {
-            let source = self.shared.sample().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "The loop file is unavailable"))?;
             let path = if path.extension().is_none() { path.with_extension("wav") } else { path.to_path_buf() };
             let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
             let mut staged = tempfile::Builder::new().prefix(".lemon-slice-").tempfile_in(parent)?;
-            {
-                let mut writer = BufWriter::new(staged.as_file_mut());
-                crate::dsp::write_slice_wav(&mut writer, &source, &self.state(), index)?;
-                writer.flush()?;
-            }
-            staged.as_file().sync_all()?;
+            self.write_slice(index, staged.as_file_mut())?;
             staged.persist_noclobber(path).map_err(|e| e.error)?;
             Ok::<_, io::Error>(())
         })();
@@ -705,6 +706,49 @@ impl Logic {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => "A file with that name already exists".into(),
             Err(error) => format!("Could not save slice ({error})"),
         };
+    }
+
+    fn write_slice(&self, index: usize, file: &mut std::fs::File) -> io::Result<()> {
+        let source = self.shared.sample().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "The loop file is unavailable"))?;
+        let mut writer = BufWriter::new(file);
+        crate::dsp::write_slice_wav(&mut writer, &source, &self.state(), index)?;
+        writer.flush()?;
+        writer.get_ref().sync_all()
+    }
+
+    /// A published slice lives in the user folder so a saved project can reopen it after the editor closes.
+    fn send_slice(&mut self, index: usize, directory: Option<&Path>, send: impl FnOnce(os_hostlink::Cmd, isize) -> isize) {
+        if !self.hosted {
+            self.hint = "Sending a slice requires Lemon Studio".into();
+            return;
+        }
+        let publish = || {
+            let directory = directory.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Lemon Studio's user folder is unavailable"))?;
+            std::fs::create_dir_all(directory)?;
+            let prefix = format!("Slice {}-", index + 1);
+            let mut staged = tempfile::Builder::new().prefix(&prefix).suffix(".wav").tempfile_in(directory)?;
+            self.write_slice(index, staged.as_file_mut())?;
+            let path = staged.path().to_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "The slice path is not UTF-8"))?.to_owned();
+            staged.keep().map_err(|e| e.error)?;
+            Ok::<_, io::Error>(path)
+        };
+        let path = match publish() {
+            Ok(path) => path,
+            Err(error) => {
+                self.hint = format!("Could not send slice ({error})");
+                return;
+            }
+        };
+        let destination = os_hostlink::AudioTo::Channel;
+        os_hostlink::post_audio(&path, destination);
+        if send(os_hostlink::Cmd::Audio, destination as isize) == 1 {
+            self.hint = format!("Sent slice {} to Sampler", index + 1);
+        } else {
+            if os_hostlink::cancel_audio(&path) {
+                let _ = std::fs::remove_file(&path);
+            }
+            self.hint = "Lemon Studio did not take the slice".into();
+        }
     }
 
     /// The waveform's columns for the well (made again when the sample changes).
@@ -1055,6 +1099,12 @@ mod win32 {
                         }
                         repaint = true;
                     }
+                    Act::SendSlice(index) => {
+                        let directory = os_paths::user_file("Slicer slices");
+                        let hwnd = self.hwnd as isize;
+                        self.logic.send_slice(index, directory.as_deref(), |cmd, arg| os_hostlink::to_host(hwnd, cmd, arg));
+                        repaint = true;
+                    }
                     Act::Notes { notes, automatic } => {
                         let hwnd = self.hwnd as isize;
                         self.logic.send_notes(notes, automatic, |cmd, arg| os_hostlink::to_host(hwnd, cmd, arg));
@@ -1323,6 +1373,11 @@ mod gui {
                         }
                         self.dirty = true;
                     }
+                    Act::SendSlice(index) => {
+                        let directory = os_paths::user_file("Slicer slices");
+                        self.logic.send_slice(index, directory.as_deref(), |cmd, arg| self.link.to_host(cmd, arg));
+                        self.dirty = true;
+                    }
                     Act::Notes { notes, automatic } => {
                         self.logic.send_notes(notes, automatic, |cmd, arg| self.link.to_host(cmd, arg));
                     }
@@ -1489,6 +1544,7 @@ mod tests {
         assert_eq!(exported.rate, 44100);
         assert_eq!(exported.left, sample.left[22050..44100]);
         assert_eq!(exported.right, sample.right[22050..44100]);
+        assert_eq!(os_engine::sample::wav_tags(&path).unity_note, Some(61));
 
         let complete = std::fs::read(&path).unwrap();
         l.save_slice(0, &path);
@@ -1499,6 +1555,64 @@ mod tests {
         assert_eq!(dir.path().read_dir().unwrap().count(), 1);
         assert_eq!(l.state().to_bytes(), state);
         assert!(!l.take_edit());
+        std::fs::remove_file(source).unwrap();
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_hosted_waveform_menu_can_send_the_selected_slice_to_sampler() {
+        use os_hostlink::{AudioTo, Cmd as LinkCmd, Link, Peer};
+
+        let (mut editor, source) = loaded("send-slice");
+        let original = std::fs::read(&source).unwrap();
+        let transfer_row = |menu: &MenuDef<Cmd>| menu.items.iter().position(|item|
+            matches!(item, MenuItem::Item { label, .. } if label == "Send slice to Sampler"));
+        assert!(transfer_row(&editor.menu(&MenuReq::SliceAudio)).is_none());
+        const PARENT: u64 = 987_654;
+        let peer = Peer::register(PARENT, Vec::new(), (view::W, view::H), || {});
+        let _host = Link::connect(PARENT as isize).unwrap();
+        editor.hosted = peer.hosted();
+        let x = view::WAVE.x + view::WAVE.w * 0.3;
+        let y = view::WAVE.cy();
+        assert!(editor.down(x, y, Btn::Right, Mods::default(), false).contains(&Act::Menu(MenuReq::SliceAudio, x, y)));
+        editor.pick(&MenuReq::Key, Cmd::Root(72), x, y);
+        assert!(editor.take_edit());
+        let menu = editor.menu(&MenuReq::SliceAudio);
+        let row = transfer_row(&menu).unwrap();
+        let acts = editor.pick(&MenuReq::SliceAudio, menu.cmds[row].clone(), x, y);
+        let [Act::SendSlice(index)] = acts.as_slice() else { panic!("{acts:?}") };
+        assert_eq!(*index, 1);
+        let dir = tempfile::tempdir().unwrap();
+        let target = Some(dir.path());
+        os_hostlink::post_audio("Another transfer.wav", AudioTo::Playlist);
+        editor.send_slice(*index, target, |_, _| 0);
+        assert_eq!(editor.hint, "Lemon Studio did not take the slice");
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+        assert_eq!(os_hostlink::take_audio(), [("Another transfer.wav".to_owned(), AudioTo::Playlist)]);
+
+        let state = editor.state().to_bytes();
+        for _ in 0..2 {
+            editor.send_slice(*index, target, |cmd, arg| peer.to_host(cmd, arg));
+        }
+        assert_eq!(os_hostlink::take_host_messages(), [(PARENT, LinkCmd::Audio, AudioTo::Channel as isize); 2]);
+        let transferred = os_hostlink::take_audio();
+        assert_eq!(transferred.len(), 2);
+        assert_ne!(transferred[0].0, transferred[1].0);
+        assert!(!editor.take_edit());
+        assert_eq!(editor.state().to_bytes(), state);
+        let sample = editor.shared.sample().unwrap();
+        drop(editor);
+        for (path, destination) in transferred {
+            assert_eq!(destination, AudioTo::Channel);
+            let path = Path::new(&path);
+            assert_eq!(path.parent(), target);
+            let exported = os_engine::sample::load_shared(path).unwrap();
+            assert_eq!(os_engine::sample::wav_tags(path).unity_note, Some(72));
+            assert_eq!(exported.left, sample.left[22050..44100]);
+            assert_eq!(exported.right, sample.right[22050..44100]);
+        }
+        peer.unregister();
+        assert_eq!(std::fs::read(&source).unwrap(), original);
         std::fs::remove_file(source).unwrap();
     }
 

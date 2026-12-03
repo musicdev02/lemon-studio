@@ -3734,7 +3734,7 @@ mod tests {
         assert!(reopened.loading.is_none());
         assert_eq!(playlist::clips(&reopened).iter().map(|c| c.id).collect::<Vec<_>>(), clip_ids);
         assert_eq!(render(&reopened), original);
-        assert!(crate::track_rec::activate_take(&mut reopened, second_lane));
+        assert!(crate::track_rec::activate_take(&mut reopened, second_lane).unwrap());
         let alternate = render(&reopened);
         assert!((alternate[0] - 0.6).abs() < 1e-5);
         assert_eq!(crate::history::undo_in(&mut reopened).as_deref(), Some("Choose recording take"));

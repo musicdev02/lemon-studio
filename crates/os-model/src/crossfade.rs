@@ -275,6 +275,7 @@ mod tests {
             misc: Default::default(),
             sound: Default::default(),
             lemon_icon: None,
+            midi_out_controllers: None,
         }
     }
 

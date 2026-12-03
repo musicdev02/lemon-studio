@@ -41,6 +41,8 @@ pub enum KnobId {
     /// A setting of the Lemon MIDI Out on channel row `.0` (its plugin state; spec: plugins/midi-out.md §6). The checks
     /// are two-position controls that a click flips.
     MidiOut(usize, crate::lemon_midi_out::MoKnob),
+    /// A controller slot on the MIDI Out on rack row `.0`.
+    MidiController(usize, u8),
     /// The wet (`.3`) or dry level of member `.2` of the container in slot `.1` of track `.0`, 0..1 (the container's
     /// window, `crate::container`; Lemon Studio's design: spec plugins/patcher/README.md §4.3). It shows the level the
     /// chain plays, an automated one included.
@@ -315,6 +317,14 @@ impl KnobId {
                     reset_unticked: None,
                 })
             }
+            KnobId::MidiController(row, slot) => {
+                crate::lemon_midi_out::row_controller_pages(p, row)?.knobs.get(&slot)?;
+                let position = (v * f32::from(os_model::midi_out::MAX_POSITION)).round() as u16;
+                Some(Command::EditMidiOutController {
+                    channel: channel(row)?,
+                    edit: crate::lemon_midi_out::ControllerEdit::Position { slot, position },
+                })
+            }
             KnobId::Member(t, k, member, wet) => {
                 let container = crate::edit::container::place_id(s, t, k)?.0;
                 let level = Some(f64::from(v));
@@ -360,6 +370,10 @@ impl crate::session::Session {
             KnobId::Strum(_) | KnobId::Arp(_) | KnobId::PianoDlg(_) => return None,
             KnobId::AutoLfo(row, k) => k.pos(self.clip_lfo(row).unwrap_or(&os_model::clip_lfo::ClipLfo::default())),
             KnobId::MidiOut(row, k) => k.pos(&crate::lemon_midi_out::row_settings(&self.project, row).unwrap_or_default()),
+            KnobId::MidiController(row, slot) => {
+                let knob = crate::lemon_midi_out::row_controller_pages(&self.project, row)?.knobs.get(&slot)?;
+                f32::from(knob.position) / f32::from(os_model::midi_out::MAX_POSITION)
+            }
             KnobId::Member(t, k, id, wet) => crate::edit::container::level(self, t, k, id, wet).unwrap_or(0.0),
             KnobId::Macro(t, k, id) => crate::container::macros(self, t, k).into_iter().find(|m| m.id == id)?.value,
         })

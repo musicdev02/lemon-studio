@@ -130,14 +130,15 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut
     let previous_plugin_states = crate::project_plugins::store_hosted_for_save(&mut proj, &ses.plugins, &mut programs);
     let relocated = match kind {
         WriteKind::Archive => Ok(Vec::new()),
-        WriteKind::FolderRename(media) => media.apply(&mut proj),
+        WriteKind::FolderRename(media) => media.apply(&mut proj).map_err(str::to_owned),
         WriteKind::Project | WriteKind::NewProject | WriteKind::Copy | WriteKind::Backup => rebase_package_media(
             &mut proj, &ses.settings, ses.path.as_deref().or(ses.template_source.as_deref()), target,
+            !matches!(kind, WriteKind::Backup) || ses.path.is_none(),
         ),
     };
     let relocated = match relocated {
         Ok(relocated) => relocated,
-        Err(e) => return (Err(e.into()), format!("Save failed: {e}")),
+        Err(e) => return (Err(e.clone()), format!("Save failed: {e}")),
     };
     edit(&mut proj);
     programs.retain_for(&proj);
@@ -163,6 +164,11 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut
     if crate::project_files::is_flp(target) && proj.channels.iter().any(|c| c.misc.pitch_range != 2) {
         lost.push("channel pitch ranges");
     }
+    if crate::project_files::is_flp(target) && proj.channels.iter().any(|c| {
+        os_model::midi_out::is_midi_out(c) && c.midi_out_controllers.is_some()
+    }) {
+        lost.push("MIDI Out controller pages");
+    }
     if crate::project_files::is_flp(target) && crate::lemon_state::uses_automation_lfo_continuation(&proj) {
         lost.push("automation LFO continuation");
     }
@@ -184,6 +190,7 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut
                 extra.push(os_flp::lemon::automation_tempo_ranges_event(&proj));
                 extra.extend(programs.event());
                 extra.push(os_flp::lemon::channel_pitch_ranges_event(&proj));
+                extra.push(os_flp::lemon::midi_out_controllers_event(&proj));
                 extra.push(crate::lemon_state::automation_lfo_continuation(&proj));
             }
             crate::project_io::lemon_or_flp(&mut file, target, extra)
@@ -194,12 +201,18 @@ pub fn write_in(ses: &mut Session, target: &Path, before: os_model::Project, mut
                 return crate::replace_file::create_new(target, &b)
                     .map(|()| b.len() as u64).map_err(|e| format!("{}: {e}", target.display()));
             }
-            if !matches!(kind, WriteKind::Archive) {
-                backup_error = crate::backup::keep_overwritten(
-                    target, crate::data_folder::backup_folder_for(&ses.settings, &proj, Some(target)),
-                ).err();
-            }
-            crate::replace_file::replace(target, &b).map(|()| b.len() as u64).map_err(|e| e.to_string())
+            crate::replace_file::replace_checked(target, &b, |destination| {
+                if !crate::project_files::is_flp(target) && crate::project_files::is_flp(destination) {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
+                        format!("{} is an FLP. Choose a new Lemon Studio project file.", destination.display())));
+                }
+                if !matches!(kind, WriteKind::Archive) {
+                    backup_error = crate::backup::keep_overwritten(
+                        target, crate::data_folder::backup_folder_for(&ses.settings, &proj, Some(target)),
+                    ).err();
+                }
+                Ok(())
+            }).map(|()| b.len() as u64).map_err(|e| e.to_string())
         });
     let mut message = match &result {
         Ok(_) if lost.is_empty() => format!("Saved {}", target.display()),
@@ -237,23 +250,39 @@ fn rebase_package_media(
     settings: &crate::settings_file::SettingsStore,
     old_project: Option<&Path>,
     target: &Path,
-) -> Result<Vec<(usize, String)>, &'static str> {
+    check_destination: bool,
+) -> Result<Vec<(usize, String)>, String> {
     let Some(old_project) = old_project else { return Ok(Vec::new()) };
-    let dir = |path: &Path| std::path::absolute(crate::project_files::physical_project_path(path))
-        .ok().and_then(|p| p.parent().map(Path::to_path_buf));
-    let Some(source) = dir(old_project).filter(|s| Some(s) != dir(target).as_ref()) else { return Ok(Vec::new()) };
+    let absolute = |path: &Path| std::path::absolute(crate::project_files::physical_project_path(path)).ok();
+    let Some(source) = absolute(old_project).and_then(|p| p.parent().map(Path::to_path_buf)) else { return Ok(Vec::new()) };
+    let Some(target) = absolute(target) else { return Ok(Vec::new()) };
+    let Some(destination) = target.parent().filter(|dir| *dir != source.as_path()) else { return Ok(Vec::new()) };
+    // The recovery UI opens a named project's backup in the original project's media folders.
+    let destination_folders = if check_destination {
+        let data = crate::data_folder::resolve(project, Some(&target));
+        let samples = data.as_ref().map(|dir| dir.join(crate::data_folder::SAMPLES_DIR));
+        std::iter::once(destination.to_path_buf()).chain(data).chain(samples).collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     let mut relocated = Vec::new();
     for (row, channel) in project.channels.iter_mut().enumerate() {
         let previous = channel.sample_path.clone();
         let mut non_unicode = false;
+        let mut conflict = None;
         crate::project_files::visit_media(channel, |stored, _| {
             let relative = os_engine::sample::project_relative_path(stored)?;
-            let sibling = source.join(relative);
+            let sibling = source.join(&relative);
             let actual = if sibling.is_file() {
                 sibling
             } else {
                 let resolved = std::path::absolute(crate::plugins::resolve_sample(settings, stored)).ok()?;
                 if !resolved.is_file() {
+                    if let Some(found) = os_engine::sample::in_search_folders(&destination_folders, &relative) {
+                        conflict.get_or_insert_with(|| format!(
+                            "Saving here would use {} for the missing sample {stored}. Relink it or pick another folder.", found.display()
+                        ));
+                    }
                     return None;
                 }
                 resolved
@@ -262,8 +291,11 @@ fn rebase_package_media(
             non_unicode |= path.is_err();
             path.ok()
         })?;
+        if let Some(error) = conflict {
+            return Err(error);
+        }
         if non_unicode {
-            return Err("A package media path cannot be stored as Unicode");
+            return Err("A package media path cannot be stored as Unicode".into());
         }
         if let Some(path) = &channel.sample_path && previous.as_ref() != Some(path) {
             relocated.push((row, path.clone()));
@@ -738,6 +770,14 @@ mod tests {
         assert_eq!(Path::new(&resolved), original);
         assert!(os_engine::sample::load_shared(Path::new(&resolved)).is_err());
 
+        let safe_folder = root.join("unoccupied");
+        std::fs::create_dir_all(&safe_folder).unwrap();
+        let safe = safe_folder.join("Copy.lemon");
+        assert!(save(&mut ses, &safe).0.is_ok());
+        open_headless(&mut ses, &safe).unwrap();
+        assert_eq!(ses.project.channels[0].sample_path.as_deref(), Some(reference));
+        assert!(os_engine::sample::load_shared(&safe_folder.join("Audio/Take.wav")).is_err());
+
         os_engine::sample::set_thread_search_folders(Vec::new());
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -765,7 +805,7 @@ mod tests {
 
         let old = source.join("Song.lemon");
         let moved = root.join("Song.lemon");
-        assert!(rebase_package_media(&mut project, &st, Some(&old), &moved).unwrap().is_empty());
+        assert!(rebase_package_media(&mut project, &st, Some(&old), &moved, true).unwrap().is_empty());
         font.set_path(path.to_str().unwrap());
         let mut expected = font.to_bytes();
         expected.extend(opaque);

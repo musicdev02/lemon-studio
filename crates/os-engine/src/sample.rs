@@ -83,6 +83,14 @@ pub fn held(path: &Path) -> bool {
     live().lock().is_ok_and(|map| map.get(path).is_some_and(|(w, _)| w.strong_count() > 0))
 }
 
+/// Drops the cached decode for an explicit reload, including when an external edit preserved the file's stamp.
+/// Instances that already hold the decode keep their own copy.
+pub fn forget_shared(path: &Path) {
+    if let Ok(mut map) = live().lock() {
+        map.remove(path);
+    }
+}
+
 /// `load`, shared: while any holder keeps a decoded file alive, loading the same unchanged file again returns that
 /// copy instead of decoding it again. Project loading decodes samples on worker threads this way so that the plugin
 /// instances made afterwards on the UI thread find them ready (spec: ui/project-loading.md).
@@ -610,7 +618,8 @@ fn by_name(path: &Path) -> Option<PathBuf> {
     in_search_folders(&search_folders(), Path::new(name))
 }
 
-fn in_search_folders(folders: &[PathBuf], path: &Path) -> Option<PathBuf> {
+/// Find the full relative path under one of the supplied folders, with case correction.
+pub fn in_search_folders(folders: &[PathBuf], path: &Path) -> Option<PathBuf> {
     folders.iter().filter(|d| reachable(d)).find_map(|d| {
         let p = d.join(path);
         if p.is_file() {

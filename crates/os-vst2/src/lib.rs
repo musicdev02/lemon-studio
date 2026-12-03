@@ -641,6 +641,14 @@ impl Plugin {
 
     /// UI-thread housekeeping: a new rate, a change of channels or latency, and the editor's idle call.
     pub fn idle(&mut self) {
+        self.refresh_audio_setup();
+        if self.editor {
+            self.inst.dispatch(op::EDITOR_IDLE, 0, 0, std::ptr::null_mut(), 0.0);
+        }
+    }
+
+    /// Refreshes the audio buffers and activation on the main thread.
+    fn refresh_audio_setup(&mut self) {
         let wanted = self.wanted_rate.swap(0, Ordering::AcqRel);
         if self.inst.shared.io_changed.swap(false, Ordering::AcqRel) {
             let r = if wanted != 0 { wanted } else { self.rate };
@@ -657,9 +665,6 @@ impl Plugin {
             }
         } else if wanted != 0 && wanted != self.rate {
             self.activate(wanted);
-        }
-        if self.editor {
-            self.inst.dispatch(op::EDITOR_IDLE, 0, 0, std::ptr::null_mut(), 0.0);
         }
     }
 
@@ -757,11 +762,13 @@ impl Plugin {
     }
 
     /// The transport the plugin reads during the piece starting at frame `at`: the engine's (`song`) while playing,
-    /// else stopped where it was. A change of playing, or the first piece after a stop, is flagged as a transport change.
+    /// else stopped where it was. Playback and cycle mode changes, including edits to an active cycle's range,
+    /// are flagged on the first piece that sees them.
     fn set_time(&mut self, song: Option<os_engine::TransportInfo>, at: u32, rate: u32) {
         use abi::time::*;
         let mut t = self.inst.shared.time();
-        let was_playing = t.flags & PLAYING != 0;
+        let previous_flags = t.flags;
+        let previous_cycle = (t.cycle_start_pos, t.cycle_end_pos);
         t.sample_rate = f64::from(rate);
         t.flags &= !(PLAYING | CYCLE_ACTIVE | TRANSPORT_CHANGED);
         match song.map(|s| s.advanced(u64::from(at), rate)) {
@@ -789,7 +796,9 @@ impl Plugin {
             None => {}
         }
         let restarted = std::mem::take(&mut self.restarted);
-        if (t.flags & PLAYING != 0) != was_playing || restarted {
+        let mode_changed = (t.flags ^ previous_flags) & (PLAYING | CYCLE_ACTIVE) != 0;
+        let cycle_moved = t.flags & CYCLE_ACTIVE != 0 && previous_cycle != (t.cycle_start_pos, t.cycle_end_pos);
+        if mode_changed || cycle_moved || restarted {
             t.flags |= TRANSPORT_CHANGED;
         }
         self.inst.shared.set_time(t);
@@ -1044,14 +1053,14 @@ impl Plugin {
 
     /// Restores an imported FPCh program or a saved project state ([`state`]).
     pub fn load_state(&mut self, data: &[u8]) -> bool {
-        let (index, mut chunk) = match Saved::parse(data, self.inst.flags() & flags::CHUNKS != 0) {
-            Some(Saved::Chunk(bank)) => (0, bank),
+        match Saved::parse(data, self.inst.flags() & flags::CHUNKS != 0) {
+            Some(Saved::Chunk(bank)) => self.restore_chunk(0, bank),
             Some(Saved::ProgramChunk(preset)) => {
                 let Some((id, payload)) = fxp::program_chunk(&preset) else { return false };
                 if id != self.inst.unique_id() {
                     return false;
                 }
-                (1, payload.to_vec())
+                self.restore_chunk(1, payload.to_vec());
             }
             Some(Saved::Params { program, values }) => {
                 if let Some(program) = program.filter(|p| (0..self.inst.num_programs()).contains(p)) {
@@ -1060,13 +1069,19 @@ impl Plugin {
                 for (i, v) in (0..self.inst.num_params()).zip(values) {
                     self.inst.set(i, v);
                 }
-                return true;
             }
             None => return false,
-        };
+        }
+        // A preset can change pins or latency while it is being restored. Audio may resume before editor idle.
+        if self.inst.shared.io_changed.load(Ordering::Acquire) {
+            self.refresh_audio_setup();
+        }
+        true
+    }
+
+    fn restore_chunk(&self, index: i32, mut chunk: Vec<u8>) {
         // Some processors return zero even after restoring the chunk.
         host::host_edit(|| self.inst.dispatch(op::SET_CHUNK, index, chunk.len() as isize, chunk.as_mut_ptr().cast(), 0.0));
-        true
     }
 
     fn debug_level(&mut self, rate: u32, left: &[f32], right: &[f32]) {

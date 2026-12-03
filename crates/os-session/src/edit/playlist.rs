@@ -710,16 +710,19 @@ pub fn slice(s: &mut crate::session::Session, tick: u32, t0: u16, t1: u16) -> us
 
 /// Move the content of a clip by `dt` ticks inside it (Slip tool).
 pub fn slip(s: &mut crate::session::Session, i: usize, orig: &Clip, dt: i64) {
+    let (w0, w1) = window(s, orig);
     if dt != 0 && orig.timeline_length == Some(orig.length)
-        && let Some(window) = crate::track_rec::slip_take_window(s, orig, -(dt as f64))
+        && let Some(source) = crate::track_rec::slip_take_window(s, orig, (w0, w1), -(dt as f64))
         && let Some(clip) = arr_mut(s).clips.get_mut(i)
     {
-        clip.window = Some(window);
-        clip.timeline_length = orig.timeline_length;
-        s.dirty = true;
+        let window = if source == (w0, w1) { orig.window } else { Some(source) };
+        if clip.window != window || clip.timeline_length != orig.timeline_length {
+            clip.window = window;
+            clip.timeline_length = orig.timeline_length;
+            s.dirty = true;
+        }
         return;
     }
-    let (w0, w1) = window(s, orig);
     let d = clip_to_src(s, orig, -dt as f64);
     let (mut a, mut b) = (w0 + d, w1 + d);
     if a < 0.0 {
@@ -1321,6 +1324,7 @@ pub fn audio_clip_channel() -> Channel {
         misc: Default::default(),
         sound: os_model::ChannelSound { sampler_flags: Some(os_model::ChannelSound::AUDIO_CLIP_FLAGS), ..Default::default() },
         lemon_icon: None,
+        midi_out_controllers: None,
     }
 }
 

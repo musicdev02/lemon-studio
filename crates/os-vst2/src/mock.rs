@@ -59,10 +59,12 @@ struct Mock {
     id: i32,
     params: [f32; 2],
     sync_param_time: bool,
+    cycle_gain: Option<f32>,
     program: isize,
     audible_program: bool,
     switchable_layout: bool,
     awaiting_layout_refresh: bool,
+    active: bool,
     rect: Rect,
     chunk: Vec<u8>,
     shell_next: usize,
@@ -125,10 +127,12 @@ fn create(host: HostCallback, id: i32) -> *mut Effect {
         id,
         params: [0.5, 0.0],
         sync_param_time: false,
+        cycle_gain: None,
         program: 0,
         audible_program: false,
         switchable_layout: false,
         awaiting_layout_refresh: false,
+        active: false,
         rect: Rect { top: 0, left: 0, bottom: EDITOR.1, right: EDITOR.0 },
         chunk: Vec::new(),
         shell_next: 0,
@@ -156,6 +160,12 @@ pub unsafe extern "C" fn gain_main(host: HostCallback) -> *mut Effect {
 pub unsafe extern "C" fn layout_gain_main(host: HostCallback) -> *mut Effect {
     let effect = create(host, GAIN_ID);
     unsafe { mock(effect) }.switchable_layout = true;
+    effect
+}
+
+pub unsafe extern "C" fn cycle_sync_gain_main(host: HostCallback) -> *mut Effect {
+    let effect = create(host, GAIN_ID);
+    unsafe { mock(effect) }.cycle_gain = Some(1.0);
     effect
 }
 
@@ -234,6 +244,7 @@ unsafe extern "C" fn dispatch(e: *mut Effect, opcode: i32, index: i32, value: is
         op::SET_BLOCK_SIZE => log(format!("block {value}")),
         op::SUSPEND_RESUME => {
             log(format!("resume {value}"));
+            m.active = value != 0;
             if value == 0 {
                 m.awaiting_layout_refresh = false;
             }
@@ -270,6 +281,7 @@ unsafe extern "C" fn dispatch(e: *mut Effect, opcode: i32, index: i32, value: is
                 for (p, b) in m.params.iter_mut().zip(rest.chunks_exact(4)) {
                     *p = f32::from_le_bytes(b.try_into().unwrap());
                 }
+                update_layout(m, e);
             }
             // Some plugins report their restored values as edits.
             unsafe { (m.host)(e, host_op::AUTOMATE, 0, 0, std::ptr::null_mut(), m.params[0]) };
@@ -318,17 +330,21 @@ unsafe extern "C" fn set_parameter(e: *mut Effect, index: i32, value: f32) {
     if let Some(p) = m.params.get_mut(index as usize) {
         *p = value * scale;
     }
-    if m.switchable_layout && index == 1 {
-        let outputs = if value >= 0.5 { 4 } else { 2 };
-        if m.effect.num_outputs != outputs {
-            m.effect.num_outputs = outputs;
-            m.awaiting_layout_refresh = true;
-            unsafe { (m.host)(e, host_op::IO_CHANGED, 0, 0, std::ptr::null_mut(), 0.0) };
-        }
+    if index == 1 {
+        update_layout(m, e);
     }
     // Some plugins report every change, the host's own too.
     unsafe { (m.host)(e, host_op::AUTOMATE, index, 0, std::ptr::null_mut(), value) };
     log(format!("set {index} {value}"));
+}
+
+fn update_layout(m: &mut Mock, effect: *mut Effect) {
+    let outputs = if m.params[1] >= 0.5 { 4 } else { 2 };
+    if m.switchable_layout && m.effect.num_outputs != outputs {
+        m.effect.num_outputs = outputs;
+        m.awaiting_layout_refresh = m.active;
+        unsafe { (m.host)(effect, host_op::IO_CHANGED, 0, 0, std::ptr::null_mut(), 0.0) };
+    }
 }
 
 unsafe extern "C" fn get_parameter(e: *mut Effect, index: i32) -> f32 {
@@ -346,6 +362,14 @@ unsafe extern "C" fn process(e: *mut Effect, inputs: *const *const f32, outputs:
         return;
     }
     let t = unsafe { (m.host)(e, host_op::GET_TIME, 0, 0, std::ptr::null_mut(), 0.0) } as *const TimeInfo;
+    if let (Some(gain), Some(t)) = (&mut m.cycle_gain, unsafe { t.as_ref() }) {
+        if t.flags & time::TRANSPORT_CHANGED != 0 {
+            // The processor latches its cycle-dependent response on the transport notification.
+            *gain = if t.flags & time::CYCLE_ACTIVE == 0 { 1.0 }
+                else if t.cycle_end_pos - t.cycle_start_pos >= 4.0 { 0.5 }
+                else { 0.25 };
+        }
+    }
     let time = unsafe { t.as_ref() }.map(|t| (t.flags, t.tempo, t.ppq_pos, t.sample_pos)).unwrap_or_default();
     probe(|p| {
         p.blocks.push(frames);
@@ -355,7 +379,7 @@ unsafe extern "C" fn process(e: *mut Effect, inputs: *const *const f32, outputs:
     let out: Vec<&mut [f32]> = (0..outs).map(|c| unsafe { std::slice::from_raw_parts_mut(*outputs.add(c), n) }).collect();
     if m.id == GAIN_ID {
         for (c, o) in out.into_iter().enumerate() {
-            let gain = m.params[0] * if c < 2 { 2.0 } else { -1.0 };
+            let gain = m.params[0] * m.cycle_gain.unwrap_or(1.0) * if c < 2 { 2.0 } else { -1.0 };
             let channel = (c % 2).min(m.effect.num_inputs as usize - 1);
             let input = unsafe { std::slice::from_raw_parts(*inputs.add(channel), n) };
             o.iter_mut().zip(input).for_each(|(o, i)| *o = i * gain);

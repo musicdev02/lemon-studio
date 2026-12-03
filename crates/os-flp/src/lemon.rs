@@ -149,8 +149,114 @@ pub const AUTOMATION_TEMPO_RANGES: u8 = 216;
 pub const VST2_PROGRAMS: u8 = 217;
 /// Native pitch ranges for the channel pitch control, in semitones.
 pub const CHANNEL_PITCH_RANGES: u8 = 218;
+/// Configured MIDI Out controller pages and knob values, keyed by channel index.
+pub const MIDI_OUT_CONTROLLERS: u8 = 219;
 /// Native automation LFO continuation in project ticks, keyed by stable Playlist clip ID.
 pub const AUTOMATION_LFO_CONTINUATION: u8 = 220;
+
+
+pub fn midi_out_controllers_event(project: &os_model::Project) -> Event {
+    use os_model::midi_out::{self, Message};
+
+    let mut payload = vec![1];
+    for channel in project.channels.iter().filter(|channel| midi_out::is_midi_out(channel)) {
+        let Some(pages) = channel.midi_out_controllers.as_deref().filter(|pages| pages.valid()) else { continue };
+        let mut record = Vec::new();
+        let name = |out: &mut Vec<u8>, text: &str| {
+            out.push(text.len() as u8);
+            out.extend_from_slice(text.as_bytes());
+        };
+        for page in &pages.page_names {
+            name(&mut record, page);
+        }
+        record.push(pages.knobs.len() as u8);
+        for (&slot, knob) in &pages.knobs {
+            let (kind, number) = match knob.message {
+                Message::Cc(number) => (0, u16::from(number)),
+                Message::Rpn(number) => (1, number),
+                Message::Nrpn(number) => (2, number),
+                Message::ChannelPressure => (3, 0),
+                Message::Note { velocity } => (4, u16::from(velocity)),
+            };
+            record.extend_from_slice(&[slot, kind, knob.channel.unwrap_or(0xff), u8::from(knob.enabled)]);
+            for field in [number, knob.low, knob.high, knob.position] {
+                record.extend_from_slice(&field.to_le_bytes());
+            }
+            name(&mut record, &knob.label);
+            name(&mut record, &knob.name);
+        }
+        payload.extend_from_slice(&channel.index.to_le_bytes());
+        payload.extend_from_slice(&(record.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&record);
+    }
+    Event::new(MIDI_OUT_CONTROLLERS, Value::var(payload))
+}
+
+fn midi_out_controller_pages(mut bytes: &[u8]) -> Option<os_model::midi_out::Controllers> {
+    use os_model::midi_out::{Controllers, Knob, Message};
+
+    fn name(bytes: &mut &[u8]) -> Option<String> {
+        let (&len, tail) = bytes.split_first()?;
+        let (text, rest) = tail.split_at_checked(usize::from(len))?;
+        *bytes = rest;
+        Some(std::str::from_utf8(text).ok()?.to_owned())
+    }
+
+    let mut page_names = std::array::from_fn(|_| String::new());
+    for page in &mut page_names {
+        *page = name(&mut bytes)?;
+    }
+    let (&count, mut bytes) = bytes.split_first()?;
+    if usize::from(count) > os_model::midi_out::KNOB_COUNT {
+        return None;
+    }
+    let mut knobs = std::collections::BTreeMap::new();
+    for _ in 0..count {
+        let (head, rest) = bytes.split_at_checked(12)?;
+        bytes = rest;
+        let field = |offset| u16::from_le_bytes([head[offset], head[offset + 1]]);
+        let number = field(4);
+        let message = match head[1] {
+            0 => Message::Cc(u8::try_from(number).ok()?),
+            1 => Message::Rpn(number),
+            2 => Message::Nrpn(number),
+            3 if number == 0 => Message::ChannelPressure,
+            4 => Message::Note { velocity: u8::try_from(number).ok()? },
+            _ => return None,
+        };
+        if head[3] > 1 {
+            return None;
+        }
+        let knob = Knob {
+            message, channel: (head[2] != 0xff).then_some(head[2]), enabled: head[3] != 0,
+            low: field(6), high: field(8), position: field(10),
+            label: name(&mut bytes)?, name: name(&mut bytes)?,
+        };
+        if knobs.insert(head[0], knob).is_some() {
+            return None;
+        }
+    }
+    let pages = Controllers { page_names, knobs };
+    (bytes.is_empty() && pages.valid()).then_some(pages)
+}
+
+pub(crate) fn load_midi_out_controllers(file: &FlpFile, channels: &mut [os_model::Channel]) {
+    if !is_lemon(file) {
+        return;
+    }
+    let Some(bytes) = data(file, MIDI_OUT_CONTROLLERS) else { return };
+    let Some((&1, mut rows)) = bytes.split_first() else { return };
+    while let Some((head, data)) = rows.split_at_checked(6) {
+        let index = u16::from_le_bytes([head[0], head[1]]);
+        let size = u32::from_le_bytes([head[2], head[3], head[4], head[5]]) as usize;
+        let Some((record, next)) = data.split_at_checked(size) else { break };
+        rows = next;
+        let Some(channel) = channels.iter_mut().find(|ch| ch.index == index && os_model::midi_out::is_midi_out(ch)) else { continue };
+        if let Some(pages) = midi_out_controller_pages(record) {
+            channel.midi_out_controllers = Some(Box::new(pages));
+        }
+    }
+}
 
 /// Version 1 followed by pairs of channel index (u16) and pitch range (u8).
 pub fn channel_pitch_ranges_event(project: &os_model::Project) -> Event {

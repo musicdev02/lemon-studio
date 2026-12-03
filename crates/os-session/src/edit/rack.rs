@@ -378,6 +378,7 @@ pub fn moved_link(l: crate::typein::Target, m: &dyn Fn(usize) -> Option<usize>) 
         T::Knob(KnobId::ChanPan(r)) => T::Knob(KnobId::ChanPan(m(r)?)),
         T::Knob(KnobId::AutoLfo(r, k)) => T::Knob(KnobId::AutoLfo(m(r)?, k)),
         T::Knob(KnobId::MidiOut(r, k)) => T::Knob(KnobId::MidiOut(m(r)?, k)),
+        T::Knob(KnobId::MidiController(r, k)) => T::Knob(KnobId::MidiController(m(r)?, k)),
         T::RackTrack(r) => T::RackTrack(m(r)?),
         T::RackLed(r) => T::RackLed(m(r)?),
         // A channel's plugin is hosted by its row.

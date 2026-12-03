@@ -31,6 +31,7 @@ pub fn sampler_channel(i: u16, name: &str, mixer_track: u16) -> Channel {
         rack: Default::default(),
         misc: Default::default(), sound: Default::default(),
         lemon_icon: None,
+        midi_out_controllers: None,
     }
 }
 

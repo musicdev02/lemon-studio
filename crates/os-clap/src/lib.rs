@@ -1179,20 +1179,34 @@ impl Plugin {
 
     /// Switches the plugin between offline rendering (an export) and live playback through the CLAP render extension
     /// (UI thread). An active instance is reactivated around the switch, since plugins may read the mode when they
-    /// are activated. False when the plugin has no such switch or refused it.
+    /// are activated. An active instance must accept both the mode and activation for the switch to succeed.
     pub fn set_offline(&mut self, offline: bool) -> bool {
         if self.render.is_null() || self.offline == offline {
             return false;
         }
         let rate = self.rate;
+        let previous = self.offline;
         self.deactivate();
+        let switched = self.set_render_mode(offline);
+        if rate == 0 {
+            return switched;
+        }
+        if self.activate(rate) {
+            return switched && self.offline == offline;
+        }
+        // A refused switch back to realtime can still leave the original offline mode usable.
+        if self.offline != previous && self.set_render_mode(previous) {
+            self.activate_in_mode(rate);
+        }
+        false
+    }
+
+    /// Applies a render mode to an inactive instance (main thread).
+    fn set_render_mode(&mut self, offline: bool) -> bool {
         let mode = if offline { CLAP_RENDER_OFFLINE } else { CLAP_RENDER_REALTIME };
-        let ok = unsafe { (*self.render).set.is_some_and(|s| s(self.plugin, mode)) };
+        let ok = unsafe { self.render.as_ref().and_then(|render| render.set).is_some_and(|set| set(self.plugin, mode)) };
         if ok {
             self.offline = offline;
-        }
-        if rate != 0 {
-            self.activate(rate);
         }
         ok
     }
@@ -1203,6 +1217,14 @@ impl Plugin {
             return true;
         }
         self.deactivate();
+        if self.activate_in_mode(rate) {
+            return true;
+        }
+        // A plugin can accept offline mode before discovering that it cannot activate for this rate.
+        self.offline && self.set_render_mode(false) && self.activate_in_mode(rate)
+    }
+
+    fn activate_in_mode(&mut self, rate: u32) -> bool {
         self.read_ports();
         let ok = unsafe { (*self.plugin).activate.is_some_and(|a| a(self.plugin, f64::from(rate), 1, self.max_frames)) };
         if ok {
@@ -1557,6 +1579,11 @@ impl Plugin {
         if self.host_data.latency.swap(false, Ordering::AcqRel) && self.rate != 0 {
             self.read_latency();
         }
+        self.refresh_audio_setup();
+    }
+
+    /// Services requested activation and port changes on the main thread.
+    fn refresh_audio_setup(&mut self) {
         let wanted = self.wanted_rate.swap(0, Ordering::AcqRel);
         let restart = self.host_data.restart.swap(false, Ordering::AcqRel);
         if wanted != 0 && wanted != self.rate {
@@ -1715,6 +1742,13 @@ impl Plugin {
             // so the UI can close an open edit, and leave scheduled timeline automation in its own queue.
             self.param_queue.clear();
             self.param_out.retain(|event| !matches!(event, OutEv::Value(..)));
+            // A preset can request reactivation, or announce a new layout while inactive. Complete that setup
+            // before the caller can render or inspect the new output ports.
+            if self.host_data.restart.load(Ordering::Acquire)
+                || (self.rate == 0 && self.host_data.audio_ports_changed.load(Ordering::Acquire))
+            {
+                self.refresh_audio_setup();
+            }
             self.host_data.attention.raise();
         }
         restored
@@ -2423,6 +2457,19 @@ impl os_engine::Instrument for Plugin {
         self.midi_queue.push((offset, bytes));
     }
 
+    fn port_midi(&mut self, offset: u32, bytes: [u8; 3]) {
+        let status = bytes[0] & 0xf0;
+        if self.bend.is_some() || !matches!(status, 0x80 | 0x90) {
+            self.midi(offset, bytes);
+            return;
+        }
+        let (channel, key, velocity) = (bytes[0] & 15, bytes[1] & 127, bytes[2] & 127);
+        let kind = if status == 0x90 && velocity != 0 { Kind::On } else { Kind::Off };
+        let voice = Some(os_engine::instrument::midi_port_note_id(channel, key));
+        let levels = os_engine::NoteLevels { channel, ..Default::default() };
+        self.queue.push(Ev { voice, levels, ..Ev::new(offset, kind, key, f32::from(velocity) / 127.0) });
+    }
+
     fn capture_note_output(&mut self, enabled: bool) -> bool {
         if self.note_outputs && enabled {
             self.notes_out.reserve(MAX_OUT);
@@ -3036,6 +3083,59 @@ mod tests {
         assert_eq!(plugin.take_param_events(), [ParamEvent::Begin(id), ParamEvent::End(id)]);
     }
 
+    fn render_transition_plugin() -> Plugin {
+        let lib = match std::env::var_os("OS_CLAP_RENDER_ACTIVATION_FIXTURE") {
+            Some(path) => Library::load(Path::new(&path)),
+            None => {
+                let entry = (&multi_mock::ENTRY as *const clap_plugin_entry).cast();
+                unsafe { Library::from_entry(entry, Path::new("Render Transition Test.clap")) }
+            }
+        }.unwrap();
+        Plugin::new(&lib, multi_mock::RENDER_ID.to_str().unwrap()).unwrap()
+    }
+
+    fn render_transition_audio(plugin: &mut Plugin, rate: u32) -> (bool, f32, f32, f32, f32) {
+        use os_engine::HostedEffect as _;
+        let (mut l, mut r) = ([0.25; 64], [-0.125; 64]);
+        let mut aux = [9.0; 128];
+        let rendered = plugin.process_fx_buses(rate, &mut l, &mut r, &[], &mut aux);
+        (rendered, l[0], r[0], aux[0], aux[64])
+    }
+
+    #[test]
+    fn refused_clap_offline_activation_keeps_realtime_audio_and_automation() {
+        use os_engine::HostedEffect as _;
+        let mut plugin = render_transition_plugin();
+        assert!(plugin.activate(48_000));
+        assert_eq!(render_transition_audio(&mut plugin, 48_000), (true, 0.5, -0.25, 0.5, -0.5));
+        plugin.param_fx(0, 0, 0.75);
+        let switched = plugin.set_offline(true);
+        let fallback = render_transition_audio(&mut plugin, 48_000);
+        eprintln!("CLAP refused offline activation, switched={switched}, first fallback audio {fallback:?}");
+        assert_eq!(fallback, (true, 0.375, -0.1875, 0.5, -0.5));
+        assert!(!switched);
+
+        assert!(plugin.activate(96_000));
+        assert!(plugin.set_offline(true));
+        assert_eq!(render_transition_audio(&mut plugin, 96_000), (true, 0.09375, -0.046875, 0.5, -0.5));
+        assert!(plugin.set_offline(false));
+        assert_eq!(render_transition_audio(&mut plugin, 96_000), (true, 0.375, -0.1875, 0.5, -0.5));
+    }
+
+    #[test]
+    fn clap_render_activation_recovers_before_first_use_and_when_returning_to_realtime() {
+        let mut plugin = render_transition_plugin();
+        assert!(plugin.set_offline(true));
+        assert!(plugin.activate(48_000));
+        assert_eq!(render_transition_audio(&mut plugin, 48_000), (true, 0.5, -0.25, 0.5, -0.5));
+
+        assert!(!plugin.set_offline(true));
+        let mut offline = render_transition_plugin();
+        assert!(offline.set_offline(true) && offline.activate(44_100));
+        assert!(!offline.set_offline(false));
+        assert_eq!(render_transition_audio(&mut offline, 44_100), (true, 0.125, -0.0625, 0.5, -0.5));
+    }
+
     #[test]
     fn a_failed_process_chunk_never_publishes_audio_or_controller_output() {
         use os_host::Library as _;
@@ -3252,6 +3352,54 @@ mod tests {
             }
         }.unwrap();
         lib.create(multi_mock::LAYOUT_ID.to_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn clap_preset_audio_restart_is_ready_before_the_first_block() {
+        use os_engine::HostedEffect as _;
+        use os_host::Plugin as _;
+        let lib = match std::env::var_os("OS_CLAP_PRESET_IO_FIXTURE") {
+            Some(path) => Library::load(Path::new(&path)),
+            None => {
+                let entry = (&multi_mock::ENTRY as *const clap_plugin_entry).cast();
+                unsafe { Library::from_entry(entry, Path::new("Preset I-O Test.clap")) }
+            }
+        }.unwrap();
+        let state = |gain: &[u8]| [&(gain.len() as u64).to_le_bytes()[..], gain].concat();
+        for active in [true, false] {
+            let mut effect = Plugin::new(&lib, multi_mock::LAYOUT_ID.to_str().unwrap()).unwrap();
+            if active {
+                assert!(effect.activate(48_000));
+                effect.process_fx(48_000, &mut [0.25; 64], &mut [-0.125; 64]);
+            }
+            assert_eq!(effect.extra_outputs_fx(), 0);
+            effect.param_fx(97, 0, 0.125);
+            assert!(effect.load_state(&state(b"0.5")));
+            let names = effect.extra_output_names();
+            assert!(active || effect.activate(48_000));
+
+            let (mut l, mut r) = ([0.25; 64], [-0.125; 64]);
+            let mut aux = [9.0; 128];
+            assert!(effect.process_fx_buses(48_000, &mut l, &mut r, &[], &mut aux));
+            eprintln!("CLAP first block after active={active} preset: {names:?}, main {:?}, aux {:?}", (l[0], r[0]), (aux[0], aux[64]));
+            assert_eq!(names, ["Snare"]);
+            assert_eq!((l, r), ([0.125; 64], [-0.0625; 64]));
+            assert_eq!((&aux[..64], &aux[64..]), (&[0.5; 64][..], &[-0.5; 64][..]));
+
+            l.fill(0.25);
+            r.fill(-0.125);
+            assert!(effect.process_fx_buses(48_000, &mut l, &mut r, &[], &mut aux));
+            let points: Vec<_> = effect.pvals.iter().map(|p| (p.header.time, p.param_id, p.value)).collect();
+            assert_eq!(points, [(33, multi_mock::GAIN, 0.25)]);
+            assert_eq!((l[63], r[63]), (0.0625, -0.03125));
+
+            assert!(effect.load_state(&state(b"2")));
+            assert_eq!(effect.extra_outputs_fx(), 0);
+            l.fill(0.25);
+            r.fill(-0.125);
+            assert!(effect.process_fx_buses(48_000, &mut l, &mut r, &[], &mut aux));
+            assert_eq!((l, r, aux), ([0.5; 64], [-0.25; 64], [0.0; 128]));
+        }
     }
 
     #[test]
@@ -3882,6 +4030,7 @@ mod tests {
             pan: -1.0, pitch_cents: 0, mixer_track: 0, sample_path: None, layer_children: vec![], envelopes: Default::default(),
             rack: Default::default(), plugin_state: None, misc: Default::default(), sound: Default::default(),
             lemon_icon: None,
+            midi_out_controllers: None,
         };
         // Main level from 0 (-18 dB) to 1 (+18 dB) over 4 beats (120 BPM: 2 s).
         let auto = Automation {
@@ -4008,6 +4157,7 @@ mod tests {
             enabled: true, volume: 0.78125, pan: 0.0, pitch_cents: 0, mixer_track: 0, sample_path: None,
             layer_children: vec![], envelopes: Default::default(), rack: Default::default(), misc: Default::default(), sound: Default::default(),
             lemon_icon: None,
+            midi_out_controllers: None,
         };
         let note = os_model::Note { length: 24, ..os_model::Note::step(0, 0) };
         let project = os_model::Project {
@@ -4043,6 +4193,7 @@ mod tests {
             enabled: true, volume: 0.78125, pan: 0.0, pitch_cents: 0, mixer_track: 0, sample_path: None,
             layer_children: vec![], envelopes: Default::default(), rack: Default::default(), misc: Default::default(), sound: Default::default(),
             lemon_icon: None,
+            midi_out_controllers: None,
         };
         let note = os_model::Note { length: 24, ..os_model::Note::step(0, 0) };
         let project = os_model::Project {
@@ -4091,6 +4242,7 @@ mod tests {
             enabled: true, volume: 0.78125, pan: 0.0, pitch_cents: 0, mixer_track: 0, sample_path: None,
             layer_children: vec![], envelopes: Default::default(), rack: Default::default(), misc: Default::default(), sound: Default::default(),
             lemon_icon: None,
+            midi_out_controllers: None,
         };
         let project = os_model::Project { ppq: 96, tempo: Some(130.0), channels: vec![ch], ..Default::default() };
         let mut lib = os_engine::SampleLibrary::default();
@@ -4145,6 +4297,7 @@ mod tests {
             enabled: true, volume: 0.78125, pan: 0.0, pitch_cents: 0, mixer_track: 0, sample_path: None,
             layer_children: vec![], envelopes: Default::default(), rack: Default::default(), misc: Default::default(), sound: Default::default(),
             lemon_icon: None,
+            midi_out_controllers: None,
         };
         let project = os_model::Project { ppq: 96, tempo: Some(130.0), channels: vec![ch], ..Default::default() };
         let mut lib = os_engine::SampleLibrary::default();
@@ -4289,6 +4442,7 @@ mod tests {
             enabled: true, volume: 0.78125, pan: 0.0, pitch_cents: 0, mixer_track: 0, sample_path: None,
             layer_children: vec![], envelopes: Default::default(), rack: Default::default(), misc, sound: Default::default(),
             lemon_icon: None,
+            midi_out_controllers: None,
         };
         let project = os_model::Project { ppq: 96, tempo: Some(130.0), channels: vec![ch], ..Default::default() };
         let mut slib = os_engine::SampleLibrary::default();
@@ -4461,6 +4615,7 @@ mod tests {
             plugin_state: None, color: None, enabled: true, volume: 0.78125, pan: 0.0, pitch_cents: 0, mixer_track: 0,
             sample_path: None, layer_children: vec![], envelopes: Default::default(), rack: Default::default(),
             misc: Default::default(), sound: Default::default(), lemon_icon: None,
+            midi_out_controllers: None,
         };
         for arp in [false, true] {
             if arp {
@@ -4624,6 +4779,7 @@ mod tests {
                 enabled: true, volume: 0.78125, pan: 0.0, pitch_cents: 0, mixer_track: 0, sample_path: Some(wav.to_string_lossy().into_owned()),
                 layer_children: vec![], envelopes: Default::default(), rack: Default::default(), misc: Default::default(), sound: Default::default(),
                 lemon_icon: None,
+                midi_out_controllers: None,
             };
             let arrangement = os_model::Arrangement { clips, tracks: (1..=4).map(os_model::PlaylistTrack::new).collect(), ..Default::default() };
             let project = os_model::Project { ppq: 96, tempo: Some(130.0), channels: vec![ch], arrangements: vec![arrangement], auto_crossfades: Some(true), ..Default::default() };

@@ -322,6 +322,30 @@ pub fn set_channel_outputs(proj: &mut Project, plugins: &Plugins, row: usize, po
     true
 }
 
+/// A hosted generator can listen on a project's virtual MIDI port.
+pub fn channel_accepts_midi_port(proj: &Project, plugins: &Plugins, row: usize) -> bool {
+    proj.channels.get(row).is_some_and(|ch| ch.kind == ChannelKind::Plugin
+        && (ch.plugin.as_deref() == Some(WRAPPER) || plugins.descriptor(row).is_some_and(|d| is_wrapped(&d))))
+}
+
+pub fn set_channel_midi_input(proj: &mut Project, plugins: &Plugins, row: usize, port: Option<u8>) -> bool {
+    if !channel_accepts_midi_port(proj, plugins, row) {
+        return false;
+    }
+    let ch = &mut proj.channels[row];
+    if ch.misc.midi_input == port {
+        return true;
+    }
+    let base = if ch.plugin.as_deref() == Some(WRAPPER) {
+        ch.plugin_state.clone()
+    } else {
+        plugins.descriptor(row).map(|d| wrapper::encode(None, &plugin_ref(&d, plugins.state(row).unwrap_or_default())))
+    };
+    let Some(bytes) = base.as_deref().and_then(|raw| wrapper::set_midi_input(raw, port)) else { return false };
+    (ch.plugin, ch.plugin_state, ch.misc.midi_input) = (Some(WRAPPER.into()), Some(bytes), port);
+    true
+}
+
 fn same_file(a: &std::path::Path, b: &str) -> bool {
     let b = b.rsplit(['\\', '/']).next().unwrap_or(b);
     a.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(b))
@@ -839,6 +863,100 @@ mod tests {
         assert_eq!(find(&list, &r), Some(0), "same name, moved file");
         r.name = "Something else".into();
         assert_eq!(find(&list, &r), None);
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", feature = "vst2"))]
+    fn native_virtual_midi_port_plays_a_vst2_from_a_saved_midi_out_track() {
+        use crate::control::{Command, run_in, settle_in};
+        use crate::lemon_midi_out::{self as midi, Live, MidiOutInstrument};
+        use crate::{plugins::Available, project_io, session::Session, settings_file::SettingsStore, transport::Transport};
+        use os_engine::{Engine, PlayMode, SampleLibrary, SharedInstrument};
+        use os_model::{ControlPoint, Note, Project};
+        use std::sync::{Arc, Mutex};
+
+        let Some(path) = std::env::var_os("OS_VST2_MIDI_CC_FIXTURE") else { return };
+        let lib = crate::plugins::load_file(std::path::Path::new(&path), os_host::Format::Vst2).unwrap();
+        let desc = lib.plugins().iter().find(|d| d.is_instrument()).unwrap().clone();
+        let session = |project| {
+            let mut ses = Session::new(project, Transport::new(None), SettingsStore::memory());
+            ses.plugins.available = vec![Available { lib: lib.clone(), desc: desc.clone() }];
+            ses.plugins.set_rate(48_000);
+            ses
+        };
+        let mut project = crate::projects::test_project();
+        project.channels.truncate(2);
+        project.tempo = Some(120.0);
+        let target = &mut project.channels[0];
+        target.kind = ChannelKind::Plugin;
+        target.plugin = Some(WRAPPER.into());
+        target.plugin_state = Some(wrapper::encode(None, &plugin_ref(&desc, vec![])));
+        let source = &mut project.channels[1];
+        midi::make_midi_out(source, &midi::Settings { port: 37, channel: 6, ..Default::default() });
+        source.volume = 0.5;
+        project.patterns[0].notes = vec![Note { length: 6, velocity: 128, ..Note::step(1, 1) }];
+        project.patterns[0].controls = vec![ControlPoint::new(3, 1, ControlPoint::VOLUME, 3200)];
+        let mut ses = session(project);
+        settle_in(&mut ses);
+        sync_wrapped(&mut ses);
+        let receiver = ses.project.channels[0].id.0;
+        let change = |port| {
+            let mut cmd = Command::set_channel(receiver);
+            if let Command::SetChannel { midi_input, .. } = &mut cmd {
+                *midi_input = Some(port);
+            }
+            cmd
+        };
+        run_in(&mut ses, vec![change(37)]).unwrap();
+        let dir = std::env::temp_dir().join(format!("lemon-virtual-midi-port-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Internal MIDI.lemon");
+        let (saved, message) = project_io::save(&mut ses, &file);
+        assert!(saved.is_ok(), "{message}");
+        let mut opened = session(Project::default());
+        project_io::open_headless(&mut opened, &file).unwrap();
+        sync_wrapped(&mut opened);
+        assert_eq!(opened.project.channels[0].misc.midi_input, Some(37));
+
+        let render = |s: &Session, offline| {
+            let physical = Arc::new(crossbeam_queue::ArrayQueue::new(64));
+            let source = MidiOutInstrument::new(Live::of(&s.project.channels[1]), physical.clone());
+            let mut instruments = s.plugins.instruments();
+            instruments.retain(|(row, _)| *row != 1);
+            assert_eq!(instruments.len(), 1);
+            instruments.push((1, Arc::new(Mutex::new(source)) as SharedInstrument));
+            let mut engine = Engine::with_instruments(&s.project, &mut SampleLibrary::new(None), 48_000, PlayMode::Pattern(1), &instruments);
+            let mut pcm = vec![0.0; 2 * 250 * 8];
+            if offline {
+                midi::set_offline(true);
+                pcm.clear();
+                engine.render_ticks(8, &mut pcm);
+                drop(engine);
+                midi::set_offline(false);
+            } else {
+                engine.process(&mut pcm);
+            }
+            let packets = std::iter::from_fn(|| physical.pop()).collect::<Vec<_>>();
+            (pcm, packets)
+        };
+        let (live, packets) = render(&opened, false);
+        assert_eq!(packets.iter().filter(|out| out.bytes[0] == 0x96).count(), 1);
+        assert!(packets.iter().any(|out| out.bytes == [0xb6, 7, 32]));
+        assert!(live[..2 * 250].iter().all(|&sample| sample == 0.0));
+        let two = live[2 * 250];
+        let one = live[2 * 750];
+        assert!(two > 0.05 && two == 2.0 * one, "CC7 at its tick, got {two} and {one}");
+        assert!(live[2 * 250..2 * 750].iter().all(|&sample| sample == two));
+        assert!(live[2 * 750..2 * 1750].iter().all(|&sample| sample == one));
+        assert!(live[2 * 1750..].iter().all(|&sample| sample == 0.0));
+        let (offline, packets) = render(&opened, true);
+        assert_eq!(offline, live, "native render keeps virtual MIDI timings and sound");
+        assert!(packets.is_empty(), "render does not reach hardware");
+        run_in(&mut opened, vec![change(38)]).unwrap();
+        let (unmatched, physical) = render(&opened, false);
+        assert!(unmatched.iter().all(|&sample| sample == 0.0));
+        assert!(physical.iter().any(|out| out.port == 37 && out.bytes[0] == 0x96));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

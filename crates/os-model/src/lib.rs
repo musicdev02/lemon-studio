@@ -16,6 +16,7 @@ pub mod chords;
 pub mod clip_lfo;
 pub mod crossfade;
 pub mod curve;
+pub mod midi_out;
 pub mod pattern_loops;
 
 /// A stable identity for a channel, pattern, mixer track, arrangement, playlist clip or mixer slot's plugin: it stays
@@ -748,6 +749,8 @@ pub struct Channel {
     pub sound: ChannelSound,
     /// Lemon Studio's icon for the channel (by name), kept in `.lemon`; FL's own is [`ChannelRack::icon`].
     pub lemon_icon: Option<String>,
+    /// Configured native MIDI Out controller pages.
+    pub midi_out_controllers: Option<Box<midi_out::Controllers>>,
 }
 
 impl Channel {
@@ -1074,6 +1077,8 @@ pub struct ChannelMisc {
     /// The pitch knob's range, semitones either way (1..=48; the plugin window's RANGE box).
     /// Saved in native projects. FLP files retain their original wrapper settings.
     pub pitch_range: u8,
+    /// Virtual MIDI input selected in a hosted generator's wrapper.
+    pub midi_input: Option<u8>,
     /// The channel plugin's CPU switches (its window menu's CPU entries).
     pub cpu: PluginCpu,
 }
@@ -1138,6 +1143,7 @@ impl Default for ChannelMisc {
             key_range: [0, 256],
             layer: LayerSettings::default(),
             pitch_range: 2,
+            midi_input: None,
             cpu: PluginCpu::default(),
         }
     }

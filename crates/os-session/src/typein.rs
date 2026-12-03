@@ -27,6 +27,8 @@ pub enum Target {
     RackTrack(usize),
     /// The mute LED of the channel on rack row `.0`: "On" (playing) or "Off" (muted) (Lemon Studio's design, as above).
     RackLed(usize),
+    /// A generator's virtual MIDI input, an integer from 0 to 255 or Off.
+    MidiInput(usize),
     /// The wet (`true`) or dry level of member `.2` (its id) of the container in slot `.1` of mixer track `.0`, as a
     /// percent (Lemon Studio's design: `crate::container`).
     Member(u16, u8, u32, bool),
@@ -86,6 +88,8 @@ pub enum Unit {
     Track,
     /// A rack row's mute LED: "On" / "Off" (no value mode).
     Switch,
+    /// Virtual MIDI port number, or Off.
+    MidiPort,
     /// The tempo in BPM (no value mode).
     Bpm,
 }
@@ -108,10 +112,11 @@ pub fn unit(t: Target) -> Unit {
         Target::Knob(KnobId::Swing | KnobId::SlotMix(..) | KnobId::Member(..) | KnobId::Macro(..)) | Target::Member(..) => Unit::Percent,
         Target::Knob(KnobId::MasterPitch) => Unit::Hz,
         // The equaliser's settings take the plain 0..1 position for now.
-        Target::Param(..) | Target::MemberParam(..) | Target::Knob(KnobId::Eq(..) | KnobId::Strum(_) | KnobId::Arp(_) | KnobId::PianoDlg(_) | KnobId::AutoLfo(..) | KnobId::MidiOut(..)) => Unit::Plain,
+        Target::Param(..) | Target::MemberParam(..) | Target::Knob(KnobId::Eq(..) | KnobId::Strum(_) | KnobId::Arp(_) | KnobId::PianoDlg(_) | KnobId::AutoLfo(..) | KnobId::MidiOut(..) | KnobId::MidiController(..)) => Unit::Plain,
         Target::Latency(..) => Unit::Latency,
         Target::RackTrack(_) => Unit::Track,
         Target::RackLed(_) => Unit::Switch,
+        Target::MidiInput(_) => Unit::MidiPort,
         Target::Tempo => Unit::Bpm,
     }
 }
@@ -123,7 +128,7 @@ pub fn mode_button(t: Target) -> Option<(&'static str, &'static str)> {
         Unit::Pan | Unit::Sep => Some(("C", "Centered")),
         Unit::Db(_) => Some(("dB", "dB")),
         Unit::Percent => Some(("%", "%")),
-        Unit::Hz | Unit::Plain | Unit::Latency | Unit::Track | Unit::Switch | Unit::Bpm => None,
+        Unit::Hz | Unit::Plain | Unit::Latency | Unit::Track | Unit::Switch | Unit::MidiPort | Unit::Bpm => None,
     }
 }
 
@@ -134,7 +139,7 @@ pub fn width(t: Target) -> f32 {
 /// The mode a box opens in: the remembered one, or the only one it has.
 pub fn opening_norm(t: Target, remembered: bool) -> bool {
     match unit(t) {
-        Unit::Hz | Unit::Latency | Unit::Track | Unit::Switch | Unit::Bpm => false,
+        Unit::Hz | Unit::Latency | Unit::Track | Unit::Switch | Unit::MidiPort | Unit::Bpm => false,
         Unit::Plain => true,
         _ => remembered,
     }

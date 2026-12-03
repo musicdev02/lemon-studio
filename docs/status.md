@@ -305,6 +305,7 @@ limits. Disabled controls show their availability in the hint panel. [Project ro
   meets in time
 - An export starts late by the whole delay, so the file shows none and keeps its length; live playback skips the
   same amount, and the playhead follows what is heard
+- Mixer disk recording after effects can retain the insert's plugin latency while playback is compensated
 - The mixer tracks' input and output latency settings are read from projects, count as FL Studio counts them, and
   are saved back
 - Automation of a mixer track or slot behind late audio waits for it, as in FL Studio
@@ -769,8 +770,12 @@ and Touch controller. Kept with the program's settings, not the project. Which w
   an independent bend, and stopping playback centers used bends when the pitch reset is enabled.
   **On reset** edits the six reset options. **Send current values** applies the enabled choices immediately.
   Pattern volume and pan changes send CC7 and CC10 on the configured MIDI channel.
-  The project keeps its MIDI Out state, including imported controller pages. Editing those pages and capturing
-  live MIDI output to files remain open.
+  **Controllers** opens eight banks of nine assignable slots. Each native controller has an editable name, range,
+  MIDI channel and value, and can send CC, RPN, NRPN, channel pressure or notes. The knobs support automation and
+  native save/reopen. The original MIDI Out records from imported projects are retained.
+  A hosted generator's **MIDI input port** menu sets which MIDI Out port it receives. Project renders include
+  virtual-port routing and leave hardware MIDI outputs quiet.
+  Capturing live MIDI output to a file remains open.
 - The piano roll's Tools menu: Import MIDI file... into its channel (replacing or blending), Export as MIDI file...
 - Not yet: FL's FLEX mapping of the mod wheel and sustain pedal
 

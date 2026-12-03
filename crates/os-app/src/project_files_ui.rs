@@ -51,7 +51,14 @@ impl App {
         let Some(path) = self.state.session.path.clone() else { return };
         let name = crate::backup::project_name(Some(&path));
         let mut dirs: Vec<PathBuf> = crate::data_folder::backup_folder(&self.state.session, Some(&path)).into_iter().collect();
-        dirs.extend(crate::backup::folder().filter(|d| !dirs.contains(d)));
+        // The Location setting controls new writes. Older backups may be in either folder.
+        let data_backup = crate::data_folder::resolve(&self.state.session.project, Some(&path))
+            .map(|folder| folder.join(crate::data_folder::BACKUP_DIR));
+        for folder in crate::backup::folder().into_iter().chain(data_backup) {
+            if !dirs.contains(&folder) {
+                dirs.push(folder);
+            }
+        }
         let scoped: Vec<_> = dirs.iter().map(|dir| crate::backup::project_folder(dir, &path)).collect();
         let candidates = backup_candidates(&scoped, &name).into_iter().map(|p| (p, false))
             .chain(backup_candidates(&dirs, &name).into_iter().map(|p| (p, true)));
@@ -272,6 +279,97 @@ mod tests {
         dir
     }
 
+    #[test]
+    fn save_as_cannot_retarget_a_missing_package_sample_to_another_file() {
+        use crate::app::Action;
+        use crate::dialog::{Body, DHit};
+        use crate::views::menus::{FILE_OPEN, FILE_SAVE_AS};
+
+        let dir = scratch("missing-copy-media");
+        let source_dir = dir.join("Original");
+        let output = dir.join("New location");
+        let library = dir.join("Recovered library");
+        for folder in [&source_dir, &output, &library] { std::fs::create_dir(folder).unwrap(); }
+        let source = source_dir.join("Song.lemon");
+        let copy = output.join("Copy.lemon");
+        let decoy = output.join("Take.wav");
+        let correct = library.join("Take.wav");
+        for (path, level) in [(&decoy, -0.25), (&correct, 0.25)] {
+            os_engine::wav::write_f32_stereo(&mut std::fs::File::create(path).unwrap(), 44_100, &[level; 512]).unwrap();
+        }
+        let decoy_bytes = std::fs::read(&decoy).unwrap();
+        let correct_bytes = std::fs::read(&correct).unwrap();
+        let mut seed = App::new(None);
+        crate::rack::set_step(&mut seed.state, 0, 0, true);
+        seed.state.session.project.get_mut().channels[0].sample_path = Some("./Take.wav".into());
+        assert!(seed.save_to_result(source.clone()));
+        let source_bytes = std::fs::read(&source).unwrap();
+
+        let choose = |app: &mut App, path: &Path| {
+            let Body::File(file) = &mut app.state.dialogs.last_mut().unwrap().body else { panic!("file picker") };
+            file.name.set(path.to_str().unwrap());
+            app.dialog_click(DHit::Accept);
+        };
+        let resolved = |app: &App| {
+            let stored = app.state.session.project.channels[0].sample_path.as_deref().unwrap();
+            PathBuf::from(crate::plugins::resolve_sample(&app.state.session.settings, stored))
+        };
+        crate::dialog::fake::live(true);
+        let mut app = App::new(None);
+        app.act(Action::MenuItem(0, FILE_OPEN));
+        choose(&mut app, &source);
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.loading() {
+            assert!(std::time::Instant::now() < limit, "the original should finish opening");
+            app.tick();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(crate::missing_ui::missing_samples(&app.state).len(), 1);
+        app.dialog_click(DHit::Button(1));
+        assert!(!app.modal_open());
+        app.state.set_tempo(151.0);
+        let model = app.state.session.project.clone();
+        let history = app.state.session.history.changes();
+        app.act(Action::MenuItem(0, FILE_SAVE_AS));
+        choose(&mut app, &copy);
+        if copy.is_file() {
+            let reopened = App::new(Some(copy.clone()));
+            let wave = os_engine::sample::load_shared(&resolved(&reopened)).unwrap();
+            panic!("Save As published a project that substituted PCM {} for its missing sample", wave.left[0]);
+        }
+        assert!(app.state.message.as_deref().is_some_and(|m| m.contains("Take.wav") && m.starts_with("Save failed")));
+        assert_eq!(app.state.session.path.as_deref(), Some(source.as_path()));
+        assert_eq!(app.state.session.project, model);
+        assert_eq!(app.state.session.history.changes(), history);
+        assert!(app.unsaved());
+        assert!(std::fs::read(&source).unwrap() == source_bytes);
+        assert_eq!(std::fs::read(&decoy).unwrap(), decoy_bytes);
+
+        crate::rack::run(&mut app, crate::rack::RCmd::LoadSample(0));
+        choose(&mut app, &correct);
+        assert_eq!(app.state.session.history.changes(), history + 1);
+        app.act(Action::MenuItem(0, FILE_SAVE_AS));
+        choose(&mut app, &copy);
+        assert_eq!(app.state.session.path.as_deref(), Some(copy.as_path()));
+        assert!(!app.unsaved());
+        let reopened = App::new(Some(copy));
+        assert_eq!(reopened.state.tempo(), 151.0);
+        assert_eq!(resolved(&reopened), correct);
+        assert_eq!(os_engine::sample::load_shared(&resolved(&reopened)).unwrap().left[0], 0.25);
+        let project = &reopened.state.session.project;
+        let mut library = os_engine::sample::SampleLibrary::default();
+        let mut engine = os_engine::Engine::new(project, &mut library, 44_100, os_engine::PlayMode::Pattern(project.patterns[0].number));
+        let audio = engine.render_all(256);
+        let peak = audio.iter().copied().fold(0.0_f32, f32::max);
+        assert!(peak > 0.01, "the reopened pattern should play the relinked positive PCM, got peak {peak}");
+        assert!(std::fs::read(source).unwrap() == source_bytes);
+        assert_eq!(std::fs::read(decoy).unwrap(), decoy_bytes);
+        assert_eq!(std::fs::read(correct).unwrap(), correct_bytes);
+        crate::dialog::fake::live(false);
+        os_engine::sample::set_thread_search_folders(Vec::new());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_project_file_link_uses_the_targets_media_on_open_and_save_as() {
@@ -337,6 +435,79 @@ mod tests {
         assert!(std::fs::read(&original).unwrap() == bytes);
         assert_eq!(std::fs::read(&wave).unwrap(), wave_bytes);
         assert_eq!(std::fs::read(&decoy).unwrap(), decoy_bytes);
+        crate::dialog::fake::live(false);
+        os_engine::sample::set_thread_search_folders(Vec::new());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_an_flp_opened_through_a_native_named_link_keeps_its_source() {
+        use crate::app::Action;
+        use crate::dialog::{Body, DHit};
+        use crate::views::menus::{FILE_OPEN, FILE_SAVE};
+
+        let dir = scratch("linked-flp-save");
+        let package = dir.join("Original");
+        let chooser = dir.join("Shortcuts");
+        std::fs::create_dir(&package).unwrap();
+        std::fs::create_dir(&chooser).unwrap();
+        let source = package.join("Song.flp");
+        let wave = package.join("Take.wav");
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&wave).unwrap(), 44_100, &[0.25; 512]).unwrap();
+        let wave_bytes = std::fs::read(&wave).unwrap();
+        let alias = chooser.join("Linked.lemon");
+        let other_alias = chooser.join("Original.lemon");
+        let mut seed = App::new(None);
+        seed.state.session.project.get_mut().channels[0].sample_path = Some("./Take.wav".into());
+        assert!(seed.save_to_result(source.clone()));
+        let bytes = std::fs::read(&source).unwrap();
+        assert!(!os_flp::lemon::is_lemon(&crate::project_io::read(&source).unwrap().0));
+        std::os::unix::fs::symlink(&source, &alias).unwrap();
+        std::os::unix::fs::symlink(&source, &other_alias).unwrap();
+
+        let choose = |app: &mut App, path: &Path| {
+            let Body::File(file) = &mut app.state.dialogs.last_mut().unwrap().body else { panic!("file picker") };
+            file.name.set(path.to_str().unwrap());
+            app.dialog_click(DHit::Accept);
+        };
+        crate::dialog::fake::live(true);
+        let mut app = App::new(None);
+        app.act(Action::MenuItem(0, FILE_OPEN));
+        choose(&mut app, &alias);
+        assert_eq!(app.state.session.path.as_deref(), Some(alias.as_path()));
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.loading() {
+            assert!(std::time::Instant::now() < limit, "the linked FLP should finish opening");
+            app.tick();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        app.state.set_tempo(155.0);
+        app.act(Action::MenuItem(0, FILE_SAVE));
+        assert!(std::fs::read(&source).unwrap() == bytes, "Save rewrote the original FLP through its link");
+        assert!(app.modal_open() && app.unsaved());
+        choose(&mut app, &other_alias);
+        app.dialog_click(DHit::Button(0));
+        assert!(app.state.message.as_deref().is_some_and(|m| m.starts_with("Save failed")));
+        assert_eq!(app.state.session.path.as_deref(), Some(alias.as_path()));
+        assert!(app.unsaved() && app.state.tempo() == 155.0);
+        assert!(std::fs::read(&source).unwrap() == bytes);
+
+        app.act(Action::MenuItem(0, FILE_SAVE));
+        app.dialog_click(DHit::Accept);
+        let native = chooser.join("Linked (converted).lemon");
+        assert_eq!(app.state.session.path.as_deref(), Some(native.as_path()));
+        let reopened = App::new(Some(native));
+        assert_eq!(reopened.state.tempo(), 155.0);
+        assert!(os_flp::lemon::is_lemon(reopened.state.session.file.as_ref().unwrap()));
+        let stored = reopened.state.session.project.channels[0].sample_path.as_deref().unwrap();
+        let resolved = crate::plugins::resolve_sample(&reopened.state.session.settings, stored);
+        assert_eq!(Path::new(&resolved), wave);
+        assert_eq!(os_engine::sample::load_shared(Path::new(&resolved)).unwrap().left[0], 0.25);
+        assert!(std::fs::read(&source).unwrap() == bytes);
+        assert_eq!(std::fs::read(&wave).unwrap(), wave_bytes);
+        assert_eq!(std::fs::read_link(&alias).unwrap(), source);
+        assert_eq!(std::fs::read_link(&other_alias).unwrap(), source);
         crate::dialog::fake::live(false);
         os_engine::sample::set_thread_search_folders(Vec::new());
         std::fs::remove_dir_all(dir).unwrap();
@@ -415,6 +586,112 @@ mod tests {
         assert_eq!(std::fs::read(&newest).unwrap(), b"truncated backup");
         os_engine::sample::set_thread_search_folders(Vec::new());
         crate::backup::TEST_DIR.with(|d| *d.borrow_mut() = None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn restore_uses_the_latest_version_overwritten_in_the_same_minute() {
+        let dir = scratch("revert-save-sequence");
+        let backups = dir.join("backups");
+        crate::backup::TEST_DIR.with(|value| *value.borrow_mut() = Some(backups.clone()));
+        crate::backup::TEST_OVERWRITE_TIME.set(Some(at(12, 3, 10, 55)));
+        let source = dir.join("Song.lemon");
+        let mut app = App::new(None);
+        crate::rack::set_step(&mut app.state, 0, 0, true);
+        let mut versions = Vec::new();
+        for (name, level, tempo) in [("First", -0.25, 120.0), ("Second", 0.25, 130.0), ("Third", -0.5, 140.0)] {
+            let path = dir.join(format!("{name}.wav"));
+            os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&path).unwrap(), 44_100, &[level; 512]).unwrap();
+            crate::data_folder_ui::put_sample_path(&mut app.state, 0, &format!("./{name}.wav"));
+            app.state.set_tempo(tempo);
+            if versions.is_empty() {
+                assert!(app.save_to_result(source.clone()));
+            } else {
+                app.act(crate::app::Action::MenuItem(0, crate::views::menus::FILE_SAVE));
+                assert!(!app.unsaved());
+            }
+            versions.push(std::fs::read(&source).unwrap());
+        }
+        app.revert_to_backup();
+        let project = &app.state.session.project;
+        let mut library = os_engine::sample::SampleLibrary::default();
+        let mut engine = os_engine::Engine::new(project, &mut library, 44_100, os_engine::PlayMode::Pattern(project.patterns[0].number));
+        let audio = engine.render_all(256);
+        let peak = audio.iter().copied().fold(0.0_f32, f32::max);
+        assert!(peak > 0.01, "Restore should play the immediately previous +0.25 PCM at 130 BPM, got peak {peak} at {} BPM", app.state.tempo());
+        assert_eq!(app.state.tempo(), 130.0);
+        assert_eq!(app.state.session.path.as_deref(), Some(source.as_path()));
+        assert!(app.unsaved());
+        assert!(std::fs::read(&source).unwrap() == versions[2]);
+        let paths = backup_candidates(&[crate::backup::project_folder(&backups, &source)], "Song");
+        assert_eq!(paths.len(), 2);
+        assert!(std::fs::read(&paths[0]).unwrap() == versions[1]);
+        assert!(std::fs::read(&paths[1]).unwrap() == versions[0]);
+        crate::backup::TEST_OVERWRITE_TIME.set(None);
+        crate::backup::TEST_DIR.with(|value| *value.borrow_mut() = None);
+        os_engine::sample::set_thread_search_folders(Vec::new());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn restore_finds_project_data_backups_after_switching_to_the_global_folder() {
+        use crate::app::Action;
+        use crate::data_folder_ui;
+        use crate::prefs::{self, BACKUP_LOCATION};
+        use crate::views::settings::{self, SAct};
+
+        let dir = scratch("revert-backup-location");
+        let global = dir.join("Global backups");
+        let data = dir.join("Data");
+        std::fs::create_dir(&data).unwrap();
+        crate::backup::TEST_DIR.with(|value| *value.borrow_mut() = Some(global.clone()));
+        prefs::set_choice(&BACKUP_LOCATION, 1);
+        let source = dir.join("Song.lemon");
+        let mut app = App::new(None);
+        crate::rack::set_step(&mut app.state, 0, 0, true);
+        for (name, level) in [("Saved.wav", -0.25), ("Autosave.wav", 0.25)] {
+            os_engine::wav::write_f32_stereo(&mut std::fs::File::create(dir.join(name)).unwrap(), 44_100, &[level; 512]).unwrap();
+        }
+        data_folder_ui::put(&mut app.state, Some(DataFolder::SPECIFIED), Some(data.to_str().unwrap().to_owned()));
+        data_folder_ui::put_sample_path(&mut app.state, 0, "./Saved.wav");
+        app.state.set_tempo(120.0);
+        assert!(app.save_to_result(source.clone()));
+        let saved_bytes = std::fs::read(&source).unwrap();
+        data_folder_ui::put_sample_path(&mut app.state, 0, "./Autosave.wav");
+        app.state.set_tempo(130.0);
+        let backup = app.write_backup(at(12, 3, 11, 0)).unwrap().unwrap();
+        assert!(backup.starts_with(data.join(crate::data_folder::BACKUP_DIR)));
+        let backup_bytes = std::fs::read(&backup).unwrap();
+
+        app.open_settings(settings::FILE);
+        app.act(Action::Settings(SAct::Combo(BACKUP_LOCATION.label, 100.0, 100.0)));
+        let choices = &app.state.playlist.popup.as_ref().unwrap().items;
+        let global_choice = choices.iter().position(|row| row.label == BACKUP_LOCATION.choices[0]).unwrap();
+        app.act(Action::PlPopup(global_choice));
+        drop(app);
+
+        let mut reopened = App::new(Some(source.clone()));
+        assert_eq!(reopened.state.session.settings.index(&BACKUP_LOCATION), 0);
+        reopened.revert_to_backup();
+        assert_eq!(reopened.state.tempo(), 130.0, "Restore should find the original data-folder backup after changing where new backups go");
+        let project = &reopened.state.session.project;
+        let mut library = os_engine::sample::SampleLibrary::default();
+        let mut engine = os_engine::Engine::new(project, &mut library, 44_100, os_engine::PlayMode::Pattern(project.patterns[0].number));
+        let audio = engine.render_all(256);
+        let peak = audio.iter().copied().fold(0.0_f32, f32::max);
+        assert!(peak > 0.01, "the restored pattern should play the autosaved positive sample");
+        assert!(std::fs::read(&source).unwrap() == saved_bytes);
+        assert!(std::fs::read(&backup).unwrap() == backup_bytes);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while reopened.loading() {
+            assert!(std::time::Instant::now() < deadline, "the restored project should finish opening");
+            reopened.tick();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(reopened.write_backup(at(12, 3, 11, 1)).unwrap().unwrap().starts_with(&global));
+        prefs::set_choice(&BACKUP_LOCATION, BACKUP_LOCATION.default);
+        crate::backup::TEST_DIR.with(|value| *value.borrow_mut() = None);
+        os_engine::sample::set_thread_search_folders(Vec::new());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
