@@ -4943,10 +4943,11 @@ pub fn run(app: &mut App, cmd: Cmd) -> Option<String> {
             });
             None
         }
-        Cmd::ClipRecordingTake(take) => {
-            crate::follow::around(s, |s| crate::track_rec::activate_take(&mut s.session, take))
-                .then(|| format!("Active recording take {}", take.lane))
-        }
+        Cmd::ClipRecordingTake(take) => match crate::follow::around(s, |s| crate::track_rec::activate_take(&mut s.session, take)) {
+            Ok(true) => Some(format!("Active recording take {}", take.lane)),
+            Ok(false) => None,
+            Err(message) => Some(message.into()),
+        },
         Cmd::ClipCompTake(i) => {
             let Some(range) = s.playlist.range else { return Some("Select a time range on the Playlist ruler first".into()) };
             comp_recording_take(s, i, range)
@@ -6609,6 +6610,79 @@ mod tests {
         }
         assert!(reopened.state.session.loading.is_none());
         assert_eq!(play(&reopened), alternate);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn choosing_a_missing_recording_take_keeps_playback_until_it_is_relinked() {
+        const RATE: u32 = 48_000;
+        let dir = std::env::temp_dir().join(format!("lemon-take-relink-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Takes.lemon");
+        let source = dir.join("Alternate recording.wav");
+        let recovered = dir.join("Recovered audio.wav");
+        let mut app = app();
+        app.state.set_tempo(120.0);
+        app.state.session.project.get_mut().ppq = 96;
+        let take = os_model::RecordingTake { group: 1, lane: 2 };
+        for (row, file, pcm) in [(0, dir.join("Active recording.wav"), 0.2), (1, source.clone(), 0.6)] {
+            os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&file).unwrap(), RATE, &vec![pcm; RATE as usize]).unwrap();
+            let i = add_audio_clip(&mut app.state, file.to_str().unwrap(), row, 0).unwrap();
+            let clip = &mut arr_mut(&mut app.state.session).clips[i];
+            clip.recording = Some(os_model::RecordingTake { group: 1, lane: u32::from(row) + 1 });
+            clip.muted = row != 0;
+        }
+        crate::project_io::save(&mut app.state.session, &path).0.unwrap();
+        std::fs::rename(&source, &recovered).unwrap();
+        let reopen = || {
+            let mut app = self::app();
+            crate::project_io::open_headless(&mut app.state.session, &path).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while app.state.session.loading.is_some() && std::time::Instant::now() < deadline {
+                crate::project_io::host_tick(&mut app.state.session);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert!(app.state.session.loading.is_none());
+            app
+        };
+        let mut app = reopen();
+        let play = |app: &App| {
+            let mut engine = os_engine::Engine::new(&crate::rack::play_project(&app.state),
+                &mut os_engine::SampleLibrary::default(), RATE, os_engine::PlayMode::Song);
+            engine.set_span(0, 96);
+            engine.render_all(512)
+        };
+        let choice = |app: &App| {
+            clip_menu(&app.state, 0, 0.0, 0.0).items.into_iter()
+                .find(|item| item.label == "Recording takes").unwrap().children.into_iter()
+                .find(|item| item.cmd == Cmd::ClipRecordingTake(take)).unwrap().cmd
+        };
+        let before = play(&app);
+        assert!((before[24_000] - 0.2).abs() < 1e-5);
+        let history = app.state.session.history.done();
+        let pick = choice(&app);
+        let message = run(&mut app, pick);
+        let after = play(&app);
+        assert!((after[24_000] - 0.2).abs() < 1e-5, "the missing lane changed the active audio to {}", after[24_000]);
+        assert_eq!(after, before);
+        assert!(message.is_some_and(|message| message.contains("recording sample is unavailable")));
+        assert_eq!(app.state.session.history.done(), history);
+
+        let missing = crate::missing_ui::missing_samples(&app.state);
+        assert_eq!(missing.len(), 1);
+        let channel = app.state.session.project.channels[missing[0].0].id.0;
+        crate::control_ui::command(&mut app.state, "Relink missing samples", None,
+            vec![Command::RelinkSample { channel, path: recovered.to_str().unwrap().to_string() }]).unwrap();
+        app.host(crate::control::host::sample_loads);
+        let pick = choice(&app);
+        assert_eq!(run(&mut app, pick).as_deref(), Some("Active recording take 2"));
+        let recovered_audio = play(&app);
+        assert!((recovered_audio[24_000] - 0.6).abs() < 1e-5);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Choose recording take"));
+        assert_eq!(play(&app), before);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some("Choose recording take"));
+        crate::project_io::save(&mut app.state.session, &path).0.unwrap();
+        assert_eq!(play(&reopen()), recovered_audio);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

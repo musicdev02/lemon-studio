@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use os_model::{Clip, ClipSource, Id};
 
 use crate::capture::{CaptureGap, CaptureLoss, PunchRanges, RecordedTake, Recorder, Ring, TakeStart, TakeTick, TakeTiming, TICK_RING};
@@ -466,7 +466,7 @@ pub(crate) fn place_recording<'a>(
 }
 
 /// Activate a take lane and silence all alternate passes in its recording.
-pub fn activate_take(s: &mut Session, take: os_model::RecordingTake) -> bool {
+pub fn activate_take(s: &mut Session, take: os_model::RecordingTake) -> Result<bool, &'static str> {
     let in_group = |c: &os_model::Clip| c.recording.is_some_and(|t| t.group == take.group);
     let muted = |c: &os_model::Clip| c.recording != Some(take);
     let clips = playlist::clips(s);
@@ -474,7 +474,15 @@ pub fn activate_take(s: &mut Session, take: os_model::RecordingTake) -> bool {
         || clips.iter().any(|c| c.recording == Some(take) && !playlist::track_on(s, c.track))
         || !clips.iter().any(|c| in_group(c) && c.muted != muted(c))
     {
-        return false;
+        return Ok(false);
+    }
+    let available = |clip: &Clip| {
+        let ClipSource::Channel(channel) = clip.source else { return false };
+        s.project.channel(channel).and_then(|ch| ch.sample_path.as_deref())
+            .is_some_and(|path| Path::new(&crate::plugins::resolve_sample(&s.settings, path)).is_file())
+    };
+    if clips.iter().any(|clip| clip.recording == Some(take) && !available(clip)) {
+        return Err("The recording sample is unavailable. Relink it to choose this take.");
     }
     playlist::snapshot_as(s, "Choose recording take");
     for clip in playlist::arr_mut(s).clips.iter_mut().filter(|c| in_group(c)) {
@@ -483,7 +491,7 @@ pub fn activate_take(s: &mut Session, take: os_model::RecordingTake) -> bool {
     s.touched.clips = true;
     s.touched.repaint = true;
     s.dirty = true;
-    true
+    Ok(true)
 }
 
 /// The part of the time selection that this pass can replace. A short pass leaves earlier audio beyond its end.
@@ -700,7 +708,7 @@ mod tests {
         let clean = render(&s);
         assert!((clean[250 * 2] - 0.2).abs() < 1e-5, "the default plays the clean middle tick, heard {}", clean[250 * 2]);
         assert_eq!((clips[0].muted, clips[1].muted), (false, true));
-        assert!(activate_take(&mut s, lanes[1]));
+        assert!(activate_take(&mut s, lanes[1]).unwrap());
         let selected = render(&s);
         assert!((selected[0] - 0.6).abs() < 1e-5);
         assert_eq!(selected[250 * 2], 0.0);
@@ -720,7 +728,7 @@ mod tests {
         }
         assert!(reopened.loading.is_none());
         assert_eq!(render(&reopened), clean);
-        assert!(activate_take(&mut reopened, lanes[1]));
+        assert!(activate_take(&mut reopened, lanes[1]).unwrap());
         assert_eq!(render(&reopened), selected);
         std::fs::remove_dir_all(dir).unwrap();
     }
