@@ -26,6 +26,7 @@ pub fn caption(s: &State, t: Target) -> String {
     match t {
         Target::Knob(KnobId::MasterPitch) => "Master pitch (Hz)".into(),
         Target::Tempo => "Tempo (BPM)".into(),
+        Target::MidiInput(_) => "MIDI input (0–255 or Off)".into(),
         _ => format!("Value for {}", target_name(s, t)),
     }
 }
@@ -44,6 +45,7 @@ pub fn target_name(s: &State, t: Target) -> String {
         Target::Latency(m, input, u) => format!("{} - {} latency ({})", crate::mixer::name(&s.session, m), if input { "Input" } else { "Track" }, u.name()),
         Target::RackTrack(_) => "Target mixer track".into(),
         Target::RackLed(_) => "Channel on / off".into(),
+        Target::MidiInput(_) => "MIDI input port".into(),
         Target::Tempo => "Tempo".into(),
         Target::Member(m, k, id, wet) => crate::container::level_name(&s.session, m, k, id, wet),
         Target::MemberParam(.., i) => match resolved(s, t) {
@@ -67,6 +69,7 @@ pub fn get(s: &State, t: Target) -> Option<f64> {
         Target::Latency(m, input, _) => crate::mixer::track(&s.session, m).map(|t| f64::from(if input { t.latency_in } else { t.latency_out })),
         Target::RackTrack(r) => s.session.project.channels.get(r).map(|c| f64::from(c.mixer_track)),
         Target::RackLed(r) => s.session.project.channels.get(r).map(|c| if c.enabled { 1.0 } else { 0.0 }),
+        Target::MidiInput(r) => s.session.project.channels.get(r).map(|c| c.misc.midi_input.map_or(-1.0, f64::from)),
         Target::Tempo => Some(s.tempo()),
         Target::Member(m, k, id, wet) => crate::container::level(&s.session, m, k, id, wet).map(f64::from),
         Target::MemberParam(..) => match resolved(s, t)? {
@@ -115,6 +118,18 @@ fn set(s: &mut State, t: Target, v: f64) {
         Target::RackLed(r) => {
             if s.session.project.channels.get(r).is_some_and(|c| c.enabled != (v >= 0.5)) {
                 crate::rack::toggle_mute(s, r);
+            }
+        }
+        Target::MidiInput(row) => {
+            crate::mixer::track_ids(s);
+            if let Some(channel) = s.session.project.channels.get(row).filter(|c| c.misc.midi_input.map_or(-1.0, f64::from) != v) {
+                let mut cmd = crate::control::command::Command::set_channel(channel.id.0);
+                if let crate::control::command::Command::SetChannel { midi_input, .. } = &mut cmd {
+                    *midi_input = Some(v as i16);
+                }
+                if let Err(reason) = crate::control_ui::command(s, "MIDI input port", None, vec![cmd]) {
+                    s.message = Some(reason);
+                }
             }
         }
         Target::Member(m, k, id, wet) => crate::container_ui::set_level(s, m, k, id, wet, v.clamp(0.0, 1.0) as f32),
@@ -213,6 +228,7 @@ pub fn text(s: &State, t: Target, norm: bool) -> String {
         Unit::Hz => short(440.0 * 2f64.powf(bipolar), 11),
         Unit::Track => crate::views::rack::insert_name(n as u16),
         Unit::Switch => if n >= 0.5 { "On" } else { "Off" }.into(),
+        Unit::MidiPort => if n < 0.0 { "Off".into() } else { short(n, 0) },
         Unit::Bpm => short(n, 3),
         Unit::Plain | Unit::Latency => short(n, 4),
     }
@@ -285,6 +301,13 @@ fn parse_as(t: Target, u: Unit, norm: bool, text: &str) -> Option<f64> {
                 "on" | "unmute" | "unmuted" => Some(1.0),
                 "off" | "mute" | "muted" => Some(0.0),
                 _ => number(&w).map(|(v, pct)| if (if pct { v / 100.0 } else { v }) >= 0.5 { 1.0 } else { 0.0 }),
+            }
+        }
+        Unit::MidiPort => {
+            if text.eq_ignore_ascii_case("off") {
+                Some(-1.0)
+            } else {
+                text.parse::<i16>().ok().filter(|port| (-1..=255).contains(port)).map(f64::from)
             }
         }
         // A number of BPM, with or without "BPM" after it; out of the range: its nearest end.

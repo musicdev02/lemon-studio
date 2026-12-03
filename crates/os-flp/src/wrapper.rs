@@ -139,6 +139,38 @@ pub fn bend_range(data: &[u8]) -> Option<u32> {
     Some(u32::from_le_bytes(r.get(rec::MIDI)?.get(8..12)?.try_into().ok()?))
 }
 
+/// The wrapper MIDI record uses signed port numbers. A valid port is 0–255 and -1 means unassigned.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MidiPorts {
+    pub input: Option<u8>,
+    pub output: Option<u8>,
+}
+
+pub fn midi_ports(data: &[u8]) -> Option<MidiPorts> {
+    let r = Records::parse(data)?;
+    let Some(body) = r.get(rec::MIDI) else { return Some(MidiPorts::default()) };
+    let [a, b, c, d, e, f, g, h, ..] = body else { return None };
+    Some(MidiPorts {
+        input: u8::try_from(i32::from_le_bytes([*a, *b, *c, *d])).ok(),
+        output: u8::try_from(i32::from_le_bytes([*e, *f, *g, *h])).ok(),
+    })
+}
+
+/// Set the virtual MIDI input while retaining the wrapper's output port, pitch range and all remaining bytes.
+pub fn set_midi_input(data: &[u8], port: Option<u8>) -> Option<Vec<u8>> {
+    let mut r = Records::parse(data)?;
+    let input = port.map_or(-1, i32::from).to_le_bytes();
+    let mut body = match r.get(rec::MIDI) {
+        Some(bytes) if bytes.len() >= 12 => bytes.to_vec(),
+        Some(_) => return None,
+        None if port.is_none() => return Some(data.to_vec()),
+        None => [(-1i32).to_le_bytes(), (-1i32).to_le_bytes(), 2u32.to_le_bytes(), [0; 4], [0; 4]].concat(),
+    };
+    body[..4].copy_from_slice(&input);
+    r.set(rec::MIDI, body);
+    Some(r.to_bytes())
+}
+
 /// The plugin a wrapper state names. `None` when `data` is not a wrapper state.
 pub fn decode(data: &[u8]) -> Option<PluginRef> {
     let r = Records::parse(data)?;
@@ -320,6 +352,32 @@ mod tests {
         assert_eq!(bend_range(&r.to_bytes()), Some(12));
         assert_eq!(bend_range(&encode(None, &clap())), None, "no MIDI record");
         assert_eq!(bend_range(&[1, 2]), None);
+    }
+
+    #[test]
+    fn midi_input_keeps_the_other_wrapper_fields_and_accepts_port_zero() {
+        let mut r = Records::parse(&encode(None, &clap())).unwrap();
+        let body = [0i32.to_le_bytes(), 251i32.to_le_bytes(), 12u32.to_le_bytes(), [187, 4, 0, 1]].concat();
+        r.set(rec::MIDI, body.clone());
+        r.set(73, vec![14, 29]);
+        let data = r.to_bytes();
+        assert_eq!(midi_ports(&data), Some(MidiPorts { input: Some(0), output: Some(251) }));
+        let changed = set_midi_input(&data, Some(255)).unwrap();
+        assert_eq!(midi_ports(&changed), Some(MidiPorts { input: Some(255), output: Some(251) }));
+        assert_eq!(bend_range(&changed), Some(12));
+        let updated = Records::parse(&changed).unwrap();
+        assert_eq!(&updated.get(rec::MIDI).unwrap()[4..], &body[4..]);
+        assert_eq!(updated.get(73), Some(&[14, 29][..]));
+        assert_eq!(midi_ports(&set_midi_input(&changed, None).unwrap()).unwrap().input, None);
+
+        let clean = encode(None, &clap());
+        assert_eq!(set_midi_input(&clean, None).as_deref(), Some(clean.as_slice()));
+        let added = set_midi_input(&clean, Some(18)).unwrap();
+        assert_eq!(midi_ports(&added), Some(MidiPorts { input: Some(18), output: None }));
+        assert_eq!(bend_range(&added), Some(2));
+        r.set(rec::MIDI, vec![1, 2, 3]);
+        let malformed = r.to_bytes();
+        assert!(midi_ports(&malformed).is_none() && set_midi_input(&malformed, Some(1)).is_none());
     }
 
     #[test]

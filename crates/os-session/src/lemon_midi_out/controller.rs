@@ -3,11 +3,10 @@
 
 //! Sends configured MIDI Out controller values without allocating on the rendering thread.
 
-use crossbeam_queue::ArrayQueue;
 use os_model::midi_out::{self, Controllers, KNOB_COUNT, Knob, Message};
 use serde::{Deserialize, Serialize};
 
-use super::{Out, Settings, offline};
+use super::{Out, Output, Settings};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -126,14 +125,12 @@ struct Assignment {
 }
 
 impl Assignment {
-    fn send(self, queue: &ArrayQueue<Out>, status: u8, a: u8, b: u8, len: u8) {
-        if !offline() {
-            let _ = queue.push(Out { port: self.port, bytes: [status | self.channel, a, b], len });
-        }
+    fn send(self, output: &mut Output, offset: u32, status: u8, a: u8, b: u8, len: u8) {
+        output.send(offset, Out { port: self.port, bytes: [status | self.channel, a, b], len });
     }
 
-    fn cc(self, queue: &ArrayQueue<Out>, number: u8, value: u8) {
-        self.send(queue, 0xb0, number, value, 3);
+    fn cc(self, output: &mut Output, offset: u32, number: u8, value: u8) {
+        self.send(output, offset, 0xb0, number, value, 3);
     }
 }
 
@@ -151,14 +148,14 @@ impl Slot {
         Self { assignment, stored: position, position, last: None, note: None }
     }
 
-    fn release(&mut self, queue: &ArrayQueue<Out>) {
+    fn release(&mut self, output: &mut Output, offset: u32) {
         if let Some(key) = self.note.take() {
-            self.assignment.send(queue, 0x80, key, 64, 3);
+            self.assignment.send(output, offset, 0x80, key, 64, 3);
         }
     }
 
-    fn set(&mut self, queue: &ArrayQueue<Out>, position: u16, resend: bool) {
-        if offline() {
+    fn set(&mut self, output: &mut Output, offset: u32, position: u16, resend: bool) {
+        if !output.sending() {
             return;
         }
         let a = self.assignment;
@@ -167,9 +164,9 @@ impl Slot {
         if let Message::Note { velocity } = a.message {
             let next = (position != 0).then_some(value as u8);
             if self.note != next {
-                self.release(queue);
+                self.release(output, offset);
                 if let Some(key) = next {
-                    a.send(queue, 0x90, key, velocity, 3);
+                    a.send(output, offset, 0x90, key, velocity, 3);
                     self.note = next;
                 }
             }
@@ -180,8 +177,8 @@ impl Slot {
         }
         self.last = Some(value);
         match a.message {
-            Message::Cc(number) => a.cc(queue, number, value as u8),
-            Message::ChannelPressure => a.send(queue, 0xd0, value as u8, 0, 2),
+            Message::Cc(number) => a.cc(output, offset, number, value as u8),
+            Message::ChannelPressure => a.send(output, offset, 0xd0, value as u8, 0, 2),
             Message::Rpn(number) | Message::Nrpn(number) => {
                 let (msb, lsb) = if matches!(a.message, Message::Rpn(_)) { (101, 100) } else { (99, 98) };
                 for (cc, data) in [
@@ -189,7 +186,7 @@ impl Slot {
                     (6, (value >> 7) as u8), (38, (value & 127) as u8),
                     (msb, 127), (lsb, 127),
                 ] {
-                    a.cc(queue, cc, data);
+                    a.cc(output, offset, cc, data);
                 }
             }
             Message::Note { .. } => unreachable!(),
@@ -208,7 +205,7 @@ impl Default for Bank {
 }
 
 impl Bank {
-    pub(super) fn sync(&mut self, queue: &ArrayQueue<Out>, settings: Settings, pages: &Controllers, send_changes: bool) {
+    pub(super) fn sync(&mut self, output: &mut Output, settings: Settings, pages: &Controllers, send_changes: bool) {
         for (index, slot) in self.slots.iter_mut().enumerate() {
             let next = pages.knobs.get(&(index as u8)).filter(|knob| knob.enabled && knob.valid())
                 .map(|knob| Slot::new(
@@ -221,36 +218,36 @@ impl Bank {
                 if old.stored != target.stored {
                     old.stored = target.stored;
                     if send_changes {
-                        old.set(queue, target.stored, false);
+                        old.set(output, 0, target.stored, false);
                     }
                 }
                 continue;
             }
             if let Some(old) = slot {
-                old.release(queue);
+                old.release(output, 0);
             }
             *slot = next;
             if send_changes && let Some(slot) = slot {
-                slot.set(queue, slot.stored, true);
+                slot.set(output, 0, slot.stored, true);
             }
         }
     }
 
-    pub(super) fn automate(&mut self, queue: &ArrayQueue<Out>, index: u32, position: u16) {
+    pub(super) fn automate(&mut self, output: &mut Output, offset: u32, index: u32, position: u16) {
         if let Some(Some(slot)) = self.slots.get_mut(index as usize) {
-            slot.set(queue, position, false);
+            slot.set(output, offset, position, false);
         }
     }
 
-    pub(super) fn cut(&mut self, queue: &ArrayQueue<Out>) {
+    pub(super) fn cut(&mut self, output: &mut Output) {
         for slot in self.slots.iter_mut().flatten() {
-            slot.release(queue);
+            slot.release(output, 0);
         }
     }
 
-    pub(super) fn resend(&mut self, queue: &ArrayQueue<Out>) {
+    pub(super) fn resend(&mut self, output: &mut Output) {
         for slot in self.slots.iter_mut().flatten() {
-            slot.set(queue, slot.position, true);
+            slot.set(output, 0, slot.position, true);
         }
     }
 }

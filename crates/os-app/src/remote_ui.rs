@@ -329,7 +329,7 @@ impl App {
                 self.record_control(&crate::app::Action::Tempo);
             }
             // Never linked (no remote control).
-            Target::Latency(..) => {}
+            Target::Latency(..) | Target::MidiInput(_) => {}
         }
         self.invalidate();
     }

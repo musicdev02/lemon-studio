@@ -246,7 +246,7 @@ pub fn queue() -> &'static Arc<ArrayQueue<Out>> {
     Q.get_or_init(|| Arc::new(ArrayQueue::new(8192)))
 }
 
-/// A render or export is running: the instruments send nothing (`Plugins::set_offline`).
+/// A render or export is running: no messages go to physical devices (`Plugins::set_offline`).
 #[cfg(not(any(test, feature = "test-util")))]
 static OFFLINE: AtomicBool = AtomicBool::new(false);
 
@@ -331,10 +331,32 @@ fn control_values(volume: f64, pan: f64) -> [u8; 2] {
     ]
 }
 
+/// A channel's hardware output and timed messages for instruments in the project.
+struct Output {
+    sink: Arc<ArrayQueue<Out>>,
+    capture_ports: bool,
+    messages: Vec<os_engine::MidiPortEvent>,
+}
+
+impl Output {
+    fn sending(&self) -> bool {
+        self.capture_ports || !offline()
+    }
+
+    fn send(&mut self, offset: u32, message: Out) {
+        if self.capture_ports {
+            self.messages.push(os_engine::MidiPortEvent { port: message.port, offset, bytes: message.bytes });
+        }
+        if !offline() {
+            let _ = self.sink.push(message);
+        }
+    }
+}
+
 /// The instrument of one MIDI Out channel.
 pub struct MidiOutInstrument {
     pub live: Live,
-    sink: Arc<ArrayQueue<Out>>,
+    output: Output,
     /// The keys sounding (note on sent, no note off yet), with the channel and port they went to.
     held: Vec<HeldNote>,
     pending: Option<NoteAttack>,
@@ -347,6 +369,7 @@ pub struct MidiOutInstrument {
     told: bool,
 }
 
+#[derive(Clone, Copy)]
 struct HeldNote {
     channel: u8,
     key: u8,
@@ -375,8 +398,8 @@ const BEND_CENTER: u16 = 8192;
 impl MidiOutInstrument {
     pub fn new(live: Live, sink: Arc<ArrayQueue<Out>>) -> MidiOutInstrument {
         MidiOutInstrument {
-            live, sink, held: Vec::with_capacity(16), pending: None, routes: Vec::with_capacity(16),
-            controllers: None,
+            live, output: Output { sink, capture_ports: false, messages: Vec::with_capacity(512) },
+            held: Vec::with_capacity(16), pending: None, routes: Vec::with_capacity(16), controllers: None,
             playing: false, last_frame: 0, told: false,
         }
     }
@@ -384,15 +407,15 @@ impl MidiOutInstrument {
     fn set_controller_pages(&mut self, pages: Option<&Controllers>, send_changes: bool) {
         if let Some(pages) = pages {
             let bank = self.controllers.get_or_insert_with(Box::default);
-            bank.sync(&self.sink, self.live.settings, pages, send_changes);
+            bank.sync(&mut self.output, self.live.settings, pages, send_changes);
         } else if let Some(mut bank) = self.controllers.take() {
-            bank.cut(&self.sink);
+            bank.cut(&mut self.output);
         }
     }
 
     /// Apply the current transport reset choices to the MIDI device without starting playback.
     pub fn send_current_settings(&mut self) {
-        if offline() {
+        if !self.output.sending() {
             return;
         }
         if self.live.settings.unticked & RESET_CUT == 0 {
@@ -403,25 +426,23 @@ impl MidiOutInstrument {
         self.center_bends();
     }
 
-    fn send(&self, bytes: [u8; 3], len: u8) {
-        self.push(self.live.settings.port, bytes, len);
+    fn send(&mut self, bytes: [u8; 3], len: u8) {
+        self.push(0, self.live.settings.port, bytes, len);
     }
 
-    fn push(&self, port: u8, bytes: [u8; 3], len: u8) {
-        if !offline() {
-            let _ = self.sink.push(Out { port, bytes, len });
-        }
+    fn push(&mut self, offset: u32, port: u8, bytes: [u8; 3], len: u8) {
+        self.output.send(offset, Out { port, bytes, len });
     }
 
     fn send_reset(&mut self) {
-        if offline() {
+        if !self.output.sending() {
             return;
         }
         for (b, n) in reset_messages(&self.live) {
             self.send(b, n);
         }
         if let Some(bank) = &mut self.controllers {
-            bank.resend(&self.sink);
+            bank.resend(&mut self.output);
         }
         let s = self.live.settings;
         let range = self.live.bend_range.clamp(1, 127);
@@ -443,19 +464,20 @@ impl MidiOutInstrument {
 
     /// Note off for every key still sounding.
     fn cut(&mut self) {
-        for note in &self.held {
-            self.push(note.port, [0x80 | note.channel, note.key, 64], 3);
+        for i in 0..self.held.len() {
+            let note = self.held[i];
+            self.push(0, note.port, [0x80 | note.channel, note.key, 64], 3);
         }
         self.held.clear();
         if let Some(bank) = &mut self.controllers {
-            bank.cut(&self.sink);
+            bank.cut(&mut self.output);
         }
     }
 
     /// The engine supplies initial tuning just after the attack callback. Keep that attack pending until all its
     /// input is known so an external device receives pitch bend before Note On.
     fn queue_note(&mut self, offset: u32, key: u8, velocity: f32, color: Option<u8>, id: Option<u32>) {
-        if offline() {
+        if !self.output.sending() {
             return;
         }
         self.flush_note();
@@ -468,16 +490,16 @@ impl MidiOutInstrument {
 
     fn flush_note(&mut self) {
         let Some(attack) = self.pending.take() else { return };
-        if offline() {
+        if !self.output.sending() {
             return;
         }
         let HeldNote { port, channel, key, .. } = attack.note;
         // MIDI 1.0 shares one key on a port and channel. Retrigger that key without cutting it on other channels.
         if let Some(i) = self.held.iter().position(|note| (note.port, note.channel, note.key) == (port, channel, key)) {
-            self.end_note(i, 64);
+            self.end_note(attack.offset, i, 64);
         }
-        self.apply_bend(port, channel, attack.tuning);
-        self.push(port, [0x90 | channel, key, attack.velocity], 3);
+        self.apply_bend(attack.offset, port, channel, attack.tuning);
+        self.push(attack.offset, port, [0x90 | channel, key, attack.velocity], 3);
         self.held.push(attack.note);
     }
 
@@ -490,8 +512,8 @@ impl MidiOutInstrument {
         &mut self.routes[index]
     }
 
-    fn apply_bend(&mut self, port: u8, channel: u8, semitones: f32) {
-        if !self.live.settings.send_levels || offline() {
+    fn apply_bend(&mut self, offset: u32, port: u8, channel: u8, semitones: f32) {
+        if !self.live.settings.send_levels || !self.output.sending() {
             return;
         }
         let range = self.live.bend_range.clamp(1, 127);
@@ -506,11 +528,11 @@ impl MidiOutInstrument {
         let changed = std::mem::replace(&mut state.value, value) != value;
         if set_range {
             for (cc, data) in [(101, 0), (100, 0), (6, range)] {
-                self.push(port, [0xb0 | channel, cc, data], 3);
+                self.push(offset, port, [0xb0 | channel, cc, data], 3);
             }
         }
         if changed {
-            self.push(port, [0xe0 | channel, (value & 127) as u8, (value >> 7) as u8], 3);
+            self.push(offset, port, [0xe0 | channel, (value & 127) as u8, (value >> 7) as u8], 3);
         }
     }
 
@@ -522,7 +544,7 @@ impl MidiOutInstrument {
         }
         self.flush_note();
         if let Some(held) = self.held.iter().find(|note| (note.key, note.id) == (key, id)) {
-            self.apply_bend(held.port, held.channel, semitones);
+            self.apply_bend(offset, held.port, held.channel, semitones);
         }
     }
 
@@ -533,15 +555,15 @@ impl MidiOutInstrument {
         for i in 0..self.routes.len() {
             let bend = self.routes[i];
             if bend.value != BEND_CENTER {
-                self.push(bend.port, [0xe0 | bend.channel, 0, 64], 3);
+                self.push(0, bend.port, [0xe0 | bend.channel, 0, 64], 3);
                 self.routes[i].value = BEND_CENTER;
             }
         }
     }
 
-    fn end_note(&mut self, index: usize, velocity: u8) {
+    fn end_note(&mut self, offset: u32, index: usize, velocity: u8) {
         let note = self.held.remove(index);
-        self.push(note.port, [0x80 | note.channel, note.key, velocity.min(127)], 3);
+        self.push(offset, note.port, [0x80 | note.channel, note.key, velocity.min(127)], 3);
     }
 }
 
@@ -553,14 +575,29 @@ impl Drop for MidiOutInstrument {
 }
 
 impl Instrument for MidiOutInstrument {
+    fn sends_midi_ports(&self) -> bool {
+        true
+    }
+
+    fn capture_midi_ports(&mut self, enabled: bool) {
+        self.output.capture_ports = enabled;
+        if !enabled {
+            self.output.messages.clear();
+        }
+    }
+
+    fn drain_midi_ports(&mut self, events: &mut Vec<os_engine::MidiPortEvent>) {
+        events.append(&mut self.output.messages);
+    }
+
     fn active(&self) -> bool {
         !self.held.is_empty()
     }
 
-    fn param(&mut self, _offset: u32, index: u32, value: f64) {
+    fn param(&mut self, offset: u32, index: u32, value: f64) {
         if let Some(bank) = &mut self.controllers {
             let position = (value.clamp(0.0, 1.0) * f64::from(MAX_POSITION)).round() as u16;
-            bank.automate(&self.sink, index, position);
+            bank.automate(&mut self.output, offset, index, position);
         }
     }
 
@@ -574,7 +611,7 @@ impl Instrument for MidiOutInstrument {
 
     fn midi_control_levels(&mut self, volume: f64, pan: f64) {
         let settings = self.live.settings;
-        if !settings.send_levels || offline() {
+        if !settings.send_levels || !self.output.sending() {
             return;
         }
         let channel = settings.note_channel(None);
@@ -583,7 +620,7 @@ impl Instrument for MidiOutInstrument {
         let previous = std::mem::replace(&mut state.controls, current);
         for (i, controller) in [7, 10].into_iter().enumerate() {
             if previous[i] != current[i] {
-                self.push(settings.port, [0xb0 | channel, controller, current[i]], 3);
+                self.push(0, settings.port, [0xb0 | channel, controller, current[i]], 3);
             }
         }
     }
@@ -617,20 +654,20 @@ impl Instrument for MidiOutInstrument {
         self.note_release(offset, key, 64);
     }
 
-    fn note_release(&mut self, _offset: u32, key: u8, velocity: u8) {
+    fn note_release(&mut self, offset: u32, key: u8, velocity: u8) {
         self.flush_note();
         let key = key & 0x7f;
         let at = self.held.iter().position(|note| note.key == key && note.id.is_none());
         if let Some(i) = at.or_else(|| self.held.iter().position(|note| note.key == key)) {
-            self.end_note(i, velocity);
+            self.end_note(offset, i, velocity);
         }
     }
 
-    fn scheduled_note_off(&mut self, _: u32, key: u8, velocity: Option<u8>, id: u32) {
+    fn scheduled_note_off(&mut self, offset: u32, key: u8, velocity: Option<u8>, id: u32) {
         self.flush_note();
         let key = key & 0x7f;
         if let Some(i) = self.held.iter().position(|note| note.key == key && note.id == Some(id)) {
-            self.end_note(i, velocity.unwrap_or(64));
+            self.end_note(offset, i, velocity.unwrap_or(64));
         }
     }
 

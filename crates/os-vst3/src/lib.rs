@@ -1960,6 +1960,22 @@ impl os_engine::Instrument for Plugin {
         self.mapped_midi(offset, bytes, ParamSource::Midi);
     }
 
+    fn port_midi(&mut self, offset: u32, bytes: [u8; 3]) {
+        let status = bytes[0] & 0xf0;
+        let (channel, key, value) = (bytes[0] & 15, bytes[1] & 127, bytes[2] & 127);
+        let id = os_engine::instrument::midi_port_note_id(channel, key);
+        let velocity = f32::from(value) / 127.0;
+        match status {
+            0x90 if value != 0 => self.queue.push(Note {
+                time: offset, kind: NoteKind::On, key, velocity, ch: channel, scheduled: Some(id),
+            }),
+            0x80 | 0x90 => self.queue.push(Note {
+                time: offset, kind: NoteKind::Off, key, velocity, ch: channel, scheduled: Some(id),
+            }),
+            _ => self.mapped_midi(offset, bytes, ParamSource::Midi),
+        }
+    }
+
     fn capture_note_output(&mut self, enabled: bool) -> bool {
         os_host::Plugin::capture_notes(self, enabled && self.note_outputs);
         self.note_outputs

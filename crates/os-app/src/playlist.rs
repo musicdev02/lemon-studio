@@ -6146,6 +6146,11 @@ pub fn fill_plugin_window_menu(s: &State, key: usize, menu: &mut Popup) {
         }
     }
     fill_cpu(&s.session, key, menu);
+    let session = &s.session;
+    if os_session::project_plugins::channel_accepts_midi_port(&session.project, &session.plugins, key) {
+        let port = session.project.channels[key].misc.midi_input.map_or_else(|| "Off".to_owned(), |p| p.to_string());
+        menu.items.push(PItem::new(format!("MIDI input port ({port})..."), Cmd::TypeIn(crate::typein::Target::MidiInput(key))));
+    }
 }
 
 /// Change icon... ▸: None, then [`ICONS`], the current one ticked; each sets the icon of `key` (a rack row, a mixer

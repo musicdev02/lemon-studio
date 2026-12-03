@@ -238,6 +238,9 @@ pub enum Command {
         /// The pitch knob's range in semitones, 1..=48; a narrower one takes the knob with it.
         #[serde(default)]
         pitch_range: Option<u8>,
+        /// Virtual MIDI input, 0 through 255 or -1 to disconnect.
+        #[serde(default)]
+        midi_input: Option<i16>,
         /// The channel's sample file, the path alone (`""`: none): a file that moved or was found again, nothing
         /// loaded or read (`load_sample` loads one).
         #[serde(default)]
@@ -1800,6 +1803,7 @@ impl Command {
             auto_bypass: None,
             threaded: None,
             pitch_range: None,
+            midi_input: None,
             sample_path: None,
             outputs: None,
         }
@@ -2439,7 +2443,7 @@ impl Command {
                 crate::edit::rack::remap_in(s, &map);
                 none
             }
-            Command::SetChannel { channel, name, color, volume, pan, pitch, enabled, track, declick, swing, truncate_swing, cut, cut_by, locked, stretch, zipped, auto_bypass, threaded, pitch_range, sample_path, outputs } => {
+            Command::SetChannel { channel, name, color, volume, pan, pitch, enabled, track, declick, swing, truncate_swing, cut, cut_by, locked, stretch, zipped, auto_bypass, threaded, pitch_range, midi_input, sample_path, outputs } => {
                 let track = track.map(|t| track_number(&s.project, t)).transpose()?;
                 if pitch_range.is_some_and(|r| !(1..=48).contains(&r)) {
                     return Err("pitch_range is 1..=48".into());
@@ -2452,6 +2456,14 @@ impl Command {
                 let volume = volume.map(|v| unit("volume", v, 0.0, 1.0)).transpose()?;
                 let pan = pan.map(|v| unit("pan", v, -1.0, 1.0)).transpose()?;
                 let row = channel_row(&s.project, channel)?;
+                if let Some(port) = midi_input {
+                    if !(-1..=255).contains(&port) {
+                        return Err("MIDI input must be -1 or a port between 0 and 255".into());
+                    }
+                    if !crate::project_plugins::set_channel_midi_input(s.project.get_mut(), &s.plugins, row, u8::try_from(port).ok()) {
+                        return Err("This plugin's MIDI input could not be set".into());
+                    }
+                }
                 let ch = &mut s.project.get_mut().channels[row];
                 if let Some(n) = name {
                     ch.name = text(&n);

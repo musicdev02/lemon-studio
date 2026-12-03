@@ -955,16 +955,19 @@ fn load_channel(events: &[Event], loc: &ChannelLoc, enc: TextEnc) -> Channel {
     let levels = loc.levels.and_then(|i| events[i].data()).unwrap_or(&[]);
     let i32_at = |o: usize| levels.get(o..o + 4).map(|b| i32::from_le_bytes(b.try_into().unwrap()));
     let custom = loc.color_flag.is_some_and(|i| int(&events[i]) != 0);
+    let plugin = find(id::PLUGIN_NAME).and_then(Event::data).map(|d| decode_text(d, enc)).filter(|s| !s.is_empty());
+    let plugin_state = loc.state.and_then(|i| events[i].data());
+    let mut misc = load_misc(block);
+    if plugin.as_deref() == Some(crate::wrapper::WRAPPER) {
+        misc.midi_input = plugin_state.and_then(crate::wrapper::midi_ports).and_then(|ports| ports.input);
+    }
     Channel {
         id: os_model::Id::NONE,
         index: int(&block[0]) as u16,
         kind,
         name: loc.name.and_then(|i| events[i].data()).map(|d| decode_text(d, enc)),
-        plugin: find(id::PLUGIN_NAME)
-            .and_then(Event::data)
-            .map(|d| decode_text(d, enc))
-            .filter(|s| !s.is_empty()),
-        plugin_state: loc.state.and_then(|i| events[i].data()).map(<[u8]>::to_vec),
+        plugin,
+        plugin_state: plugin_state.map(<[u8]>::to_vec),
         color: loc.color.filter(|_| custom).map(|i| rgb_from_bgr(int(&events[i]))),
         enabled: loc.enabled.is_none_or(|i| int(&events[i]) != 0),
         pan: i32_at(0).map_or(0.0, |v| f64::from(v) / 6400.0 - 1.0),
@@ -986,7 +989,7 @@ fn load_channel(events: &[Event], loc: &ChannelLoc, enc: TextEnc) -> Channel {
             stored_color: loc.color.map(|i| rgb_from_bgr(int(&events[i]))),
             icon: find(id::PLUGIN_ICON).map_or(0, int),
         },
-        misc: load_misc(block),
+        misc,
         sound: load_sound(block, &i32_at),
         lemon_icon: None,
         midi_out_controllers: None,

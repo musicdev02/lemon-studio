@@ -259,7 +259,7 @@ fn target_text(t: Target) -> String {
         Target::RackLed(r) => format!("rackled:{r}"),
         Target::Member(m, k, id, wet) => format!("{}:{m}:{k}:{id}", if wet { "memberwet" } else { "memberdry" }),
         Target::MemberParam(m, k, id, i) => format!("memberparam:{m}:{k}:{id}:{i}"),
-        Target::Latency(..) => "none".into(),
+        Target::Latency(..) | Target::MidiInput(_) => "none".into(),
         Target::Tempo => "tempo".into(),
     }
 }

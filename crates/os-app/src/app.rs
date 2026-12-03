@@ -23526,6 +23526,59 @@ mod tests {
     /// "Enter value..." from the toolbar's and the mixer's short menus (spec: ui/type-in-value.md §6, §8): master
     /// pitch's Hz box, a mixer fader in dB, the mixer pan's menu keeps its automation part.
     #[test]
+    fn wrapper_midi_input_menu_commits_a_port_and_reopens_it() {
+        use crate::keys::{Key, NamedKey};
+        use crate::playlist::EditTarget;
+        use crate::typein::Target;
+        use os_flp::wrapper;
+
+        let mut app = App::new(None);
+        app.state.session.project = crate::locked::Locked::new(test_project());
+        let channel = &mut app.state.session.project.get_mut().channels[0];
+        channel.kind = os_model::ChannelKind::Plugin;
+        channel.plugin = Some(wrapper::WRAPPER.into());
+        channel.plugin_state = Some(vec![10, 0, 0, 0]);
+        app.state.session.control.settle(app.state.session.project.get_mut());
+
+        let menu = |a: &mut App, label: &str| {
+            let mut popup = crate::playlist::plugin_window_menu(0, false, 160.0, 100.0);
+            crate::playlist::fill_plugin_window_menu(&a.state, 0, &mut popup);
+            let i = popup.items.iter().position(|item| item.label == label).unwrap();
+            a.state.playlist.popup = Some(popup);
+            a.act(Action::PlPopup(i));
+        };
+        let type_and_enter = |a: &mut App, text: &str| {
+            for ch in text.chars() {
+                a.key(&Key::Character(ch.to_string()), false, false);
+            }
+            a.key(&Key::Named(NamedKey::Enter), false, false);
+        };
+        let port = |a: &App| a.state.session.project.channels[0].misc.midi_input;
+        menu(&mut app, "MIDI input port (Off)...");
+        let box_state = app.state.playlist.edit.as_ref().unwrap();
+        assert_eq!((box_state.target, box_state.text.as_str()), (EditTarget::TypeIn(Target::MidiInput(0), false), "Off"));
+        type_and_enter(&mut app, "256");
+        assert_eq!(port(&app), None);
+        menu(&mut app, "MIDI input port (Off)...");
+        type_and_enter(&mut app, "255");
+        assert_eq!(port(&app), Some(255));
+
+        let dir = std::env::temp_dir().join(format!("lemon-wrapper-midi-menu-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Port.lemon");
+        app.save_to(path.clone());
+        let mut reopened = App::new(None);
+        reopened.open(path);
+        assert_eq!(port(&reopened), Some(255));
+        menu(&mut reopened, "MIDI input port (255)...");
+        type_and_enter(&mut reopened, "Off");
+        assert_eq!(port(&reopened), None);
+        assert!(crate::playlist::run(&mut reopened, crate::playlist::Cmd::Undo).is_some());
+        assert_eq!(port(&reopened), Some(255));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn type_in_value_toolbar_and_mixer() {
         use crate::knobs::KnobId;
         use crate::playlist::EditTarget;

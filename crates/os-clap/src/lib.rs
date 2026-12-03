@@ -2457,6 +2457,19 @@ impl os_engine::Instrument for Plugin {
         self.midi_queue.push((offset, bytes));
     }
 
+    fn port_midi(&mut self, offset: u32, bytes: [u8; 3]) {
+        let status = bytes[0] & 0xf0;
+        if self.bend.is_some() || !matches!(status, 0x80 | 0x90) {
+            self.midi(offset, bytes);
+            return;
+        }
+        let (channel, key, velocity) = (bytes[0] & 15, bytes[1] & 127, bytes[2] & 127);
+        let kind = if status == 0x90 && velocity != 0 { Kind::On } else { Kind::Off };
+        let voice = Some(os_engine::instrument::midi_port_note_id(channel, key));
+        let levels = os_engine::NoteLevels { channel, ..Default::default() };
+        self.queue.push(Ev { voice, levels, ..Ev::new(offset, kind, key, f32::from(velocity) / 127.0) });
+    }
+
     fn capture_note_output(&mut self, enabled: bool) -> bool {
         if self.note_outputs && enabled {
             self.notes_out.reserve(MAX_OUT);

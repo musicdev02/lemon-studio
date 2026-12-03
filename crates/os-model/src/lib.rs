@@ -1077,6 +1077,8 @@ pub struct ChannelMisc {
     /// The pitch knob's range, semitones either way (1..=48; the plugin window's RANGE box).
     /// Saved in native projects. FLP files retain their original wrapper settings.
     pub pitch_range: u8,
+    /// Virtual MIDI input selected in a hosted generator's wrapper.
+    pub midi_input: Option<u8>,
     /// The channel plugin's CPU switches (its window menu's CPU entries).
     pub cpu: PluginCpu,
 }
@@ -1141,6 +1143,7 @@ impl Default for ChannelMisc {
             key_range: [0, 256],
             layer: LayerSettings::default(),
             pitch_range: 2,
+            midi_input: None,
             cpu: PluginCpu::default(),
         }
     }

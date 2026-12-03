@@ -98,7 +98,7 @@ impl Events {
                 if e.on && e.velocity > 0.0 {
                     let Some(receiver) = receiver.as_mut().filter(|_| self.held.len() < MAX_HELD) else { continue };
                     let id = self.next_id | ROUTED_NOTE_ID;
-                    self.next_id = self.next_id.wrapping_add(1) & !ROUTED_NOTE_ID;
+                    self.next_id = self.next_id.wrapping_add(1) & !(ROUTED_NOTE_ID | crate::instrument::MIDI_PORT_NOTE_ID);
                     let levels = NoteLevels { channel: e.channel, ..NoteLevels::default() };
                     receiver.scheduled_note_start(e.offset, e.key, e.velocity.clamp(0.0, 1.0), 0.0, levels, id);
                     self.held.push(Voice { route, id, note: *e, pending_release: None });
