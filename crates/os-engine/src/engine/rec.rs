@@ -91,7 +91,7 @@ impl Arm {
 }
 
 /// One internal tap. Delay its earlier signal to the same frame clock as the master so both can use the same
-/// output window. The raw mixer tick is copied only while recording.
+/// output window. An armed track keeps the pad primed while playback runs; only a recording keeps its output.
 #[derive(Default)]
 pub(super) struct Track {
     pub padding: Option<usize>,
@@ -100,11 +100,14 @@ pub(super) struct Track {
 }
 
 impl Track {
-    pub fn render(&mut self, audio: &[f32]) {
-        self.audio.clear();
-        self.audio.extend_from_slice(audio);
+    pub fn render(&mut self, audio: &[f32], recording: bool) {
         self.pad.set_len(self.padding.unwrap_or(0));
-        self.pad.run(&mut self.audio);
+        if recording {
+            self.audio.extend_from_slice(audio);
+            self.pad.run(&mut self.audio);
+        } else {
+            self.pad.feed(audio);
+        }
     }
 }
 

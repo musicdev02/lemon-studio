@@ -2353,7 +2353,6 @@ impl Engine {
             self.record_output.spans.clear();
             for track in &mut self.tracks {
                 track.record_audio.audio.clear();
-                track.record_audio.pad.clear();
             }
         }
         self.record = tap;
@@ -5211,22 +5210,23 @@ fn mix_track(lane: Lane, cx: &multicore::MixCx, s: &mut multicore::MixScratch) {
         }
     }
     // Disk recording, while the song plays (spec: audio/track-io.md §2.5).
-    let tap = cx.record.zip(track.rec);
+    let arm = track.rec;
     let at = cx.tick.0;
-    let aligned = track.record_audio.padding.is_some();
+    let aligned = track.record_audio.padding.is_some() && !cx.export;
+    let playing_tap = cx.record.filter(|_| cx.song.playing);
     track.record_audio.audio.clear();
-    if let Some((r, arm)) = tap.filter(|(_, a)| matches!(a.point, RecordPoint::External | RecordPoint::WithMixer)) {
+    if let Some(arm) = arm.filter(|a| matches!(a.point, RecordPoint::External | RecordPoint::WithMixer)) {
         if aligned {
-            track.record_audio.render(buf);
-        } else if cx.song.playing {
+            track.record_audio.render(buf, cx.record.is_some());
+        } else if let Some(r) = playing_tap {
             rec_input(r, t, at, arm, track.input, cx.io, buf, &mut s.rec);
         }
     }
     let record_at = |audio: &mut rec::Track, point, buf: &[f32]| {
-        if let Some((r, _)) = tap.filter(|(_, arm)| arm.point == point) {
+        if arm.is_some_and(|arm| arm.point == point) {
             if aligned {
-                audio.render(buf);
-            } else if cx.song.playing {
+                audio.render(buf, cx.record.is_some());
+            } else if let Some(r) = playing_tap {
                 r.push(t, at, buf);
             }
         }
@@ -12659,6 +12659,51 @@ mod tests {
         }
         let last = got.iter().rev().find(|(t, _)| *t == 1).map(|(_, f)| [f[f.len() - 2], f[f.len() - 1]]);
         (frames, last)
+    }
+
+    #[test]
+    fn armed_mixer_taps_are_aligned_when_recording_starts_during_playback() {
+        const RATE: u32 = 48_000;
+        const DELAY: usize = 613;
+        struct Delay(std::collections::VecDeque<[f32; 2]>);
+        impl crate::HostedEffect for Delay {
+            fn process_fx(&mut self, _: u32, left: &mut [f32], right: &mut [f32]) {
+                for (l, r) in left.iter_mut().zip(right) {
+                    self.0.push_back([*l, *r]);
+                    [*l, *r] = self.0.pop_front().unwrap();
+                }
+            }
+            fn reported_delay_fx(&self) -> u32 { DELAY as u32 }
+        }
+
+        let wav = Sines::new("mixer-tap-late-start", &[(441.0, 2.0)]);
+        let clip = os_model::Clip::new(0, 384, 0, os_model::ClipSource::Channel(0));
+        let mut project = song(Vec::new(), vec![clip]);
+        project.tempo = Some(120.0);
+        project.channels[0].kind = ChannelKind::AudioClip;
+        project.channels[0].sample_path = wav.path();
+        project.mixer = vec![os_model::MixerTrack::new(0)];
+        project.mixer[0].armed = true;
+        project.mixer[0].rec_source = 1;
+        let mut e = Engine::new(&project, &mut SampleLibrary::default(), RATE, PlayMode::Song);
+        e.set_effect(0, 0, Arc::new(std::sync::Mutex::new(Delay(vec![[0.0; 2]; DELAY].into()))));
+
+        // Start and stop the tape while the same mixer clock keeps running.
+        for action in [false, true, false, true] {
+            let takes = Arc::new(Takes::default());
+            e.set_record_tap(action.then(|| takes.clone() as Arc<dyn RecordTap>));
+            let mut heard = Vec::new();
+            for _ in 0..8 {
+                heard.extend_from_slice(e.next_tick().unwrap().0);
+            }
+            let samples: Vec<_> = takes.0.lock().unwrap().iter().flat_map(|(_, block)| block.iter().copied()).collect();
+            if action {
+                let first = samples.iter().zip(&heard).position(|(got, played)| got.to_bits() != played.to_bits());
+                assert_eq!((samples.len(), first), (heard.len(), None));
+            } else {
+                assert!(samples.is_empty());
+            }
+        }
     }
 
     // spec: audio/track-io.md §2.5: only armed tracks record, each where its record source says.

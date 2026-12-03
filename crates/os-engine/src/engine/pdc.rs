@@ -40,6 +40,24 @@ impl Pad {
         self.at = 0;
     }
 
+    /// Advances the delay with interleaved stereo without returning its output. A full buffer of new frames
+    /// replaces any audio the pad held.
+    pub fn feed(&mut self, buf: &[f32]) {
+        let n = self.line.len();
+        if n == 0 {
+            return;
+        }
+        let skip = (buf.len() / 2).saturating_sub(n);
+        self.at = (self.at + skip) % n;
+        for f in buf[2 * skip..].chunks_exact(2) {
+            self.line[self.at] = [f[0], f[1]];
+            self.at += 1;
+            if self.at == n {
+                self.at = 0;
+            }
+        }
+    }
+
     /// Delays interleaved stereo `buf` in place by the pad's length.
     pub fn run(&mut self, buf: &mut [f32]) {
         let n = self.line.len();
