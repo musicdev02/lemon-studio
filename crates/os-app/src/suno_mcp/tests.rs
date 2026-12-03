@@ -225,6 +225,12 @@ fn suno_panel_discovers_runs_downloads_and_writes_an_undoable_native_clip() {
     let document = std::fs::read(project_path).unwrap();
     assert!(!document.windows(b"test-token".len()).any(|window| window == b"test-token"));
     server.join().unwrap();
+
+    app.act(Action::Suno(Act::Disconnect));
+    assert!(app.state.suno.has_token());
+    enter(&mut app, Field::Url, "http://127.0.0.1:1/alternate/mcp");
+    assert!(!app.state.suno.has_token());
+    assert!(!app.state.suno.connected);
 }
 
 #[test]

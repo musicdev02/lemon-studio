@@ -297,6 +297,11 @@ pub(crate) fn set_text(panel: &mut Panel, field: Field, text: String) {
     }
     match field {
         Field::Url => {
+            if !panel.url.trim().is_empty() && panel.url.trim() != text.trim() {
+                panel.disconnect();
+                panel.token.clear();
+                panel.status = "Enter the access token for this server if required, then connect.".into();
+            }
             panel.url = text;
             panel.challenge = None;
         }

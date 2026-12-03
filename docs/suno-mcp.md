@@ -1,6 +1,6 @@
 # Suno MCP
 
-Open **View > Suno MCP** to use a remote Suno MCP server inside Lemon Studio. Enter the server's full HTTP or HTTPS MCP endpoint and select **Connect**. For a server that uses browser sign-in, choose **Sign in** when prompted and return to Lemon Studio after granting access. You can also enter a provider-issued Bearer token in **Access token**. The URL and credentials are kept in the running session. Project files contain the imported audio path and clip settings.
+Open **View > Suno MCP** to use a remote Suno MCP server inside Lemon Studio. Enter the server's full HTTP or HTTPS MCP endpoint and select **Connect**. For a server that uses browser sign-in, choose **Sign in** when prompted and return to Lemon Studio after granting access. You can also enter a provider-issued Bearer token in **Access token**. The URL and credentials are kept in the running session. Changing the server URL clears its access token. Project files contain the imported audio path and clip settings.
 
 Suno's hosted endpoint is `https://api.suno.com/mcp`. Access to that service follows Suno's account requirements. The panel also supports compatible third-party servers. Each server decides which tools it offers and what account permissions or credits they use.
 
