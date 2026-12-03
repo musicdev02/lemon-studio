@@ -1579,7 +1579,7 @@ fn hint_text(id: &str) -> Option<&'static str> {
         "lfo_global" => "Global / retriggered LFO phase",
         "f_type" => "Filter type",
         "main_pitch" => "Affected by the main pitch?",
-        "add_key" => "Add root note to triggered note (instead of pitch)",
+        "add_key" => "Root-key transposition for multi-sample instruments",
         _ => return None,
     })
 }

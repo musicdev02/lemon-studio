@@ -2004,6 +2004,10 @@ mod slot_tests {
         channel.sound.loop_points = Some([96, 127]);
         channel.sound.start_offset_bits = 0.25f64.to_bits();
         channel.sound.sampler_flags = Some(os_model::ChannelSound::USE_LOOP);
+        let settings = crate::settings_file::SettingsStore::memory();
+        let state = sampler_state(&settings, channel);
+        let edit = with_params(&state, &[("add_key", serde_json::json!({ "bool": true }))]).unwrap();
+        store_sampler(&settings, channel, &edit);
         let mut saved = Session::new(model, crate::transport::Transport::new(None), crate::settings_file::SettingsStore::memory());
         let project = dir.path().join("Loop and zones.lemon");
         let snapshot = saved.project.clone();
@@ -2011,6 +2015,7 @@ mod slot_tests {
         let (_, reopened, _) = project_io::read(&project).unwrap();
         let channel = &reopened.channels[0];
         assert_eq!((channel.misc.root, channel.misc.key_range, channel.sound.loop_points), (69, [69, 69], Some([96, 127])));
+        assert!(channel.misc.add_key);
         assert_eq!(channel.sound.start_offset(), 0.25);
 
         let mut plugins = Plugins::builtins();
@@ -2025,8 +2030,11 @@ mod slot_tests {
                 player.process(48000, &mut left, &mut right);
                 (left[4095], right[4095])
             };
-            player.scheduled_note_start(0, 68, 100.0 / 128.0, 0.0, Default::default(), 10);
+            // The Add to Key flag is kept in a Sampler channel but does not transpose its playable range.
+            player.scheduled_note_start(0, 78, 100.0 / 128.0, 0.0, Default::default(), 10);
             let outside = render(&mut *player);
+            player.scheduled_note_off(0, 78, Some(64), 10);
+            render(&mut *player);
             for id in [21, 22] {
                 player.scheduled_note_start(0, 69, 100.0 / 128.0, 0.0, Default::default(), id);
             }

@@ -67,7 +67,6 @@ pub struct Block {
     pub loop_on: bool,
     pub declick: i32,
     pub zone: (i32, i32),
-    pub add_key: bool,
 }
 
 impl Default for Block {
@@ -87,7 +86,6 @@ impl Default for Block {
             loop_on: false,
             declick: 0,
             zone: (0, crate::params::KEY_MAX),
-            add_key: false,
         }
     }
 }
@@ -848,9 +846,10 @@ impl Engine {
     }
 
     fn start(&mut self, key: u8, velocity: f32, id: Option<i32>, host: bool, b: &Block) {
-        let zkey = if b.add_key { i32::from(key) - (b.root - 60) } else { i32::from(key) };
+        // The single sample's pitch is relative to the root, and the keyboard zone uses the incoming key.
+        let in_zone = (b.zone.0..=b.zone.1).contains(&i32::from(key));
         let (frames, rate) = match self.shape() {
-            Some((n, rate)) if zkey >= b.zone.0 && zkey <= b.zone.1 && n > 0 => (n, rate),
+            Some((n, rate)) if in_zone && n > 0 => (n, rate),
             _ => {
                 if host {
                     self.ended.push((key, id));

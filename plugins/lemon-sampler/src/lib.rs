@@ -732,7 +732,6 @@ pub fn block(p: &SamplerParams, tempo: f64, bend: f64) -> dsp::Block {
         loop_on: p.loop_use.live(),
         declick: p.declick.live(),
         zone: (p.zone_lo.live(), p.zone_hi.live()),
-        add_key: p.add_key.live(),
     }
 }
 

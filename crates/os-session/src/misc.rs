@@ -43,7 +43,7 @@ pub fn vals(misc: &ChannelMisc) -> MiscVals {
     v
 }
 
-/// The page values of channel `ch`: "Add to key" plays only on sampler channels (`set`).
+/// The page values of channel `ch`, including its saved sampler options.
 pub fn vals_of(ch: &Channel) -> MiscVals {
     MiscVals { sampler: ch.kind.is_sampler(), ..vals(&ch.misc) }
 }
@@ -357,7 +357,7 @@ impl M {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MiscVals {
     pub v: [f32; M::COUNT],
-    /// A sampler channel: "Add to key" reaches the sound (Lemon Sampler plays it; the engine has no such setting).
+    /// A sampler channel with its saved "Add to key" option.
     pub sampler: bool,
 }
 
