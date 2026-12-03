@@ -147,12 +147,12 @@ pub fn open(name: &str, rate: Option<u32>, buffer: Option<u32>, mut mix: Mix, er
     // Each channel's two halves (the driver plays one while the callback fills the other).
     let halves = Halves(stream.buffer_infos.iter().map(|b| b.buffers.map(|p| p as usize)).collect());
     let width = 2 * (channels / 2).max(1);
-    input_ring().open(in_halves.0.len(), frames);
+    let input = input_ring().open(in_halves.0.len(), frames);
     let callback = driver.add_callback(move |info| {
         let half = (info.buffer_index & 1) as usize;
         // The block's inputs first, so the streams rendering the next one hear them; the capture's too, while One-click
         // audio recording records.
-        if !in_halves.0.is_empty() {
+        if let Some(input) = &input {
             let last = in_halves.0.len() - 1;
             let n = in_format.bytes();
             let at = |ch: usize, f: usize| {
@@ -161,7 +161,7 @@ pub fn open(name: &str, rate: Option<u32>, buffer: Option<u32>, mut mix: Mix, er
                 let b = unsafe { std::slice::from_raw_parts(p.add(f * n), n) };
                 decode(b, in_format, in_big)
             };
-            input_ring().push(frames, at);
+            input.push(frames, at);
             let cap = crate::capture::capture();
             if cap.on() {
                 cap.push(frames, at);

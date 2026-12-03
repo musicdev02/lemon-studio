@@ -331,60 +331,57 @@ impl Mix {
     }
 }
 
-/// The device's inputs as they come in (an ASIO driver's, else the system's input device: spec audio/track-io.md
-/// §2.2), for every stream whose mixer tracks hear them: the input's callback writes, and each stream reads at its own
-/// place (`input_reader`). Neither locks; a reader that falls behind skips ahead.
+/// Publishes the current input buffer to the feeders. The device callback already holds its own reference.
+#[derive(Default)]
 struct Inputs {
-    samples: Box<[AtomicU32]>,
-    /// Inputs in a frame of the stream open (0: none), its longest block, and frames written since the start.
+    current: Mutex<Option<Arc<InputBuffer>>>,
     channels: AtomicUsize,
+    opened: AtomicU64,
+}
+
+/// The capture buffer allocated for one input stream, published only when that stream opens. The callback writes
+/// frames and the feeders read them at their own positions without taking the publication lock in steady state.
+struct InputBuffer {
+    samples: Box<[AtomicU32]>,
+    channels: usize,
     block: AtomicUsize,
     written: AtomicU64,
-    /// First frame belonging to the current stream. The ring may still contain frames from its predecessor.
-    first: AtomicU64,
-    /// Counts the streams opened: a reader of an earlier one is placed again.
-    opened: AtomicU64,
 }
 
 /// Frames the input ring holds: over a second at 48 kHz.
 const INPUT_FRAMES: usize = 1 << 16;
-/// Inputs heard at most (`asio::MAX_INPUTS`).
-pub const INPUT_CHANNELS: usize = 8;
 
 fn input_ring() -> &'static Inputs {
     static I: OnceLock<Inputs> = OnceLock::new();
-    I.get_or_init(Inputs::new)
+    I.get_or_init(Inputs::default)
 }
 
 impl Inputs {
-    fn new() -> Self {
-        Self {
-            samples: (0..INPUT_FRAMES * INPUT_CHANNELS).map(|_| AtomicU32::new(0)).collect(),
-            channels: AtomicUsize::new(0),
-            block: AtomicUsize::new(0),
+    /// Each stream gets its own capacity and sample stride. A closed stream publishes no buffer.
+    fn open(&self, channels: usize, block: usize) -> Option<Arc<InputBuffer>> {
+        let input = (channels > 0).then(|| Arc::new(InputBuffer {
+            samples: (0..INPUT_FRAMES * channels).map(|_| AtomicU32::new(0)).collect(),
+            channels,
+            block: AtomicUsize::new(block),
             written: AtomicU64::new(0),
-            first: AtomicU64::new(0),
-            opened: AtomicU64::new(0),
-        }
+        }));
+        let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        *current = input.clone();
+        self.channels.store(channels, Ordering::Release);
+        self.opened.fetch_add(1, Ordering::Release);
+        input
     }
+}
 
-    /// A stream with `channels` inputs and blocks of `block` frames opened (0: closed); readers start again.
-    fn open(&self, channels: usize, block: usize) {
-        self.first.store(self.written.load(Ordering::Acquire), Ordering::Release);
-        self.block.store(block, Ordering::Relaxed);
-        self.opened.fetch_add(1, Ordering::AcqRel);
-        self.channels.store(channels.min(INPUT_CHANNELS), Ordering::Release);
-    }
-
+impl InputBuffer {
     /// The input's callback: a block of `frames` frames, `at(channel, frame)` an input's sample.
     #[cfg_attr(not(feature = "device"), allow(dead_code))]
     fn push(&self, frames: usize, at: impl Fn(usize, usize) -> f32) {
         self.block.fetch_max(frames, Ordering::Relaxed);
-        let ch = self.channels.load(Ordering::Relaxed);
         let w = self.written.load(Ordering::Relaxed);
         for f in 0..frames {
-            let base = ((w as usize + f) % INPUT_FRAMES) * INPUT_CHANNELS;
-            for c in 0..ch {
+            let base = ((w as usize + f) % INPUT_FRAMES) * self.channels;
+            for c in 0..self.channels {
                 self.samples[base + c].store(at(c, f).to_bits(), Ordering::Relaxed);
             }
         }
@@ -394,9 +391,12 @@ impl Inputs {
 
 /// One stream's place in the device's inputs (`os_engine::DeviceInput`).
 pub struct InputReader {
+    input: Option<Arc<InputBuffer>>,
     /// The next frame to read (`None`: not placed yet), in the input stream opened `opened`.
     at: Option<u64>,
     opened: u64,
+    /// Channel count requested by the engine for its buffer before the next read.
+    expected: std::cell::Cell<Option<usize>>,
     /// The most its stream keeps queued beyond a device block, frames (the render-ahead margin at its longest).
     margin: u64,
 }
@@ -405,12 +405,14 @@ pub struct InputReader {
 /// block. It has the inputs of whatever input stream is open (none while none is: a system input opens after the
 /// output, once a track hears it).
 pub fn input_reader(margin: u64) -> InputReader {
-    InputReader { at: None, opened: 0, margin }
+    InputReader { input: None, at: None, opened: 0, expected: std::cell::Cell::new(None), margin }
 }
 
 impl os_engine::DeviceInput for InputReader {
     fn channels(&self) -> usize {
-        input_ring().channels.load(Ordering::Acquire)
+        let channels = input_ring().channels.load(Ordering::Acquire);
+        self.expected.set(Some(channels));
+        channels
     }
 
     /// The next frames as they came in. A stream renders ahead of the device, a tick at a time, from one tick to a
@@ -425,36 +427,49 @@ impl os_engine::DeviceInput for InputReader {
 }
 
 impl InputReader {
-    fn read_from(&mut self, i: &Inputs, out: &mut [f32]) {
-        let opened = i.opened.load(Ordering::Acquire);
-        let ch = i.channels.load(Ordering::Acquire);
-        if ch == 0 || opened != self.opened {
-            (self.at, self.opened) = (None, opened);
+    fn read_from(&mut self, source: &Inputs, out: &mut [f32]) {
+        let expected = self.expected.take();
+        let opened = source.opened.load(Ordering::Acquire);
+        if opened != self.opened {
+            // The input is switching. A feeder does not wait for the new buffer if it is still being published.
+            let Ok(current) = source.current.try_lock() else {
+                out.fill(0.0);
+                return;
+            };
+            (self.input, self.at, self.opened) = (current.clone(), None, source.opened.load(Ordering::Acquire));
         }
-        if ch == 0 || out.len() % ch != 0 {
+        let Some(i) = &self.input else {
+            out.fill(0.0);
+            return;
+        };
+        let ch = i.channels;
+        if expected.is_some_and(|expected| expected != ch) || out.len() % ch != 0 {
             out.fill(0.0);
             return;
         }
         let frames = (out.len() / ch) as u64;
         let written = i.written.load(Ordering::Acquire);
-        let first = i.first.load(Ordering::Acquire);
         let behind = 2 * i.block.load(Ordering::Relaxed).max(64) as u64 + self.margin + frames;
         let far = (2 * behind).min(INPUT_FRAMES as u64 / 2);
         let at = match self.at {
-            Some(at) if at >= first && at + frames <= written && written - at <= far => Some(at),
-            _ => written.checked_sub(behind).filter(|&at| at >= first),
+            Some(at) if at + frames <= written && written - at <= far => Some(at),
+            _ => written.checked_sub(behind),
         };
         let Some(at) = at else {
             out.fill(0.0);
             return;
         };
-        for (f, o) in out.chunks_exact_mut(ch.max(1)).enumerate() {
-            let base = ((at as usize + f) % INPUT_FRAMES) * INPUT_CHANNELS;
+        for (f, o) in out.chunks_exact_mut(ch).enumerate() {
+            let base = ((at as usize + f) % INPUT_FRAMES) * ch;
             for (c, s) in o.iter_mut().enumerate() {
                 *s = f32::from_bits(i.samples[base + c].load(Ordering::Relaxed));
             }
         }
-        self.at = Some(at + frames);
+        if source.opened.load(Ordering::Acquire) == self.opened {
+            self.at = Some(at + frames);
+        } else {
+            out.fill(0.0);
+        }
     }
 }
 
@@ -1176,10 +1191,9 @@ mod tests {
     /// to the newest input and then heard silence, a click, each time it rendered further ahead).
     #[test]
     fn a_stream_hears_the_inputs_without_gaps() {
-        use os_engine::DeviceInput;
         let (block, margin, tick) = (512u64, 264u64, 197usize);
-        let ring = input_ring();
-        ring.open(1, block as usize);
+        let inputs = Inputs::default();
+        let ring = inputs.open(1, block as usize).unwrap();
         let mut reader = input_reader(margin);
         let (mut played, mut rendered, mut heard) = (0u64, 0u64, Vec::new());
         let mut buf = vec![0.0; tick];
@@ -1192,7 +1206,7 @@ mod tests {
             }
             // The feeder: whole ticks until a block and the margin are queued.
             while rendered < played + block + margin {
-                reader.read(&mut buf);
+                reader.read_from(&inputs, &mut buf);
                 heard.extend_from_slice(&buf);
                 rendered += tick as u64;
             }
@@ -1205,25 +1219,52 @@ mod tests {
 
     #[test]
     fn a_reopened_input_never_plays_frames_from_the_previous_stream() {
-        let ring = Inputs::new();
-        ring.open(2, 64);
+        let inputs = Inputs::default();
+        let ring = inputs.open(2, 64).unwrap();
         for _ in 0..4 {
             ring.push(64, |channel, _| [0.25, -0.5][channel]);
         }
         let mut reader = input_reader(0);
         let mut frames = [0.0; 16];
-        reader.read_from(&ring, &mut frames);
+        reader.read_from(&inputs, &mut frames);
         assert_eq!(&frames[..2], &[0.25, -0.5]);
-        ring.open(0, 0);
-        ring.open(2, 64);
+        inputs.open(0, 0);
+        let ring = inputs.open(2, 64).unwrap();
         ring.push(64, |channel, _| [0.5, -0.25][channel]);
-        reader.read_from(&ring, &mut frames);
+        reader.read_from(&inputs, &mut frames);
         assert_eq!(frames, [0.0; 16]);
         for _ in 0..2 {
             ring.push(64, |channel, _| [0.5, -0.25][channel]);
         }
-        reader.read_from(&ring, &mut frames);
+        reader.read_from(&inputs, &mut frames);
         assert_eq!(frames.as_slice(), [0.5, -0.25].repeat(8));
+    }
+
+    #[test]
+    fn input_reopen_changes_width_without_reinterpreting_an_existing_buffer() {
+        let inputs = Inputs::default();
+        let stereo = inputs.open(2, 64).unwrap();
+        let mut reader = input_reader(0);
+        let mut frames = [0.0; 32];
+        for _ in 0..4 {
+            stereo.push(64, |channel, _| [0.25, -0.5][channel]);
+        }
+        reader.read_from(&inputs, &mut frames);
+        assert_eq!(&frames[..2], &[0.25, -0.5]);
+
+        // The next tick already sized its buffer for the old stream when the driver reopened.
+        reader.expected.set(Some(2));
+        let wide = inputs.open(32, 64).unwrap();
+        for _ in 0..4 {
+            wide.push(64, |channel, _| channel as f32 / 64.0);
+        }
+        stereo.push(64, |_, _| -0.75);
+        reader.read_from(&inputs, &mut frames);
+        assert_eq!(frames, [0.0; 32]);
+        reader.expected.set(Some(32));
+        reader.read_from(&inputs, &mut frames);
+        assert_eq!(frames[16..18], [0.25, 0.265625]);
+        assert_eq!(frames[31], 0.484375);
     }
 
     /// Opens independent PulseAudio input/output streams. The capture failure notification is injected, but both
@@ -1244,17 +1285,18 @@ mod tests {
         let opens = opens();
         want_inputs(true);
         assert!(device.sync_inputs().is_none());
-        let wait_for_capture = |before| {
+        let wait_for_capture = || {
+            let input = input_ring().current.lock().unwrap().clone().expect("an open input");
+            let before = input.written.load(Ordering::Acquire);
             let start = std::time::Instant::now();
-            while input_ring().written.load(Ordering::Acquire) <= before && start.elapsed() < std::time::Duration::from_secs(3) {
+            while input.written.load(Ordering::Acquire) <= before && start.elapsed() < std::time::Duration::from_secs(3) {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            assert!(input_ring().written.load(Ordering::Acquire) > before, "the input callback delivered frames");
+            assert!(input.written.load(Ordering::Acquire) > before, "the input callback delivered frames");
         };
-        wait_for_capture(input_ring().written.load(Ordering::Acquire));
+        wait_for_capture();
         device.open.as_ref().unwrap().input.as_ref().unwrap().fail_for_test();
         assert_eq!(device.sync_inputs().as_deref(), Some("The audio input stopped"));
-        let stalled_at = input_ring().written.load(Ordering::Acquire);
         assert!(device.open.as_ref().unwrap().input.is_none());
         assert!(device.sync_inputs().is_none(), "no repeated message before retry");
         let start = std::time::Instant::now();
@@ -1262,7 +1304,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
             device.sync_inputs();
         }
-        wait_for_capture(stalled_at);
+        wait_for_capture();
         assert_eq!(device.open.as_ref().unwrap().info, output);
         assert_eq!(super::opens(), opens);
         eprintln!("Capture resumed at {} Hz on the same {} output", output.rate, output.host);

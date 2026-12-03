@@ -101,11 +101,12 @@ const RING_QUIET_LEVEL: f32 = 1.584_893_1e-5;
 /// tick it is what a live edit or note waits for.
 const MARGIN_MIN: f64 = 0.003;
 const MARGIN_MAX: f64 = 0.006;
-/// A stream's queue: samples (interleaved stereo) and ticks it can hold, and the room the feeder leaves for one more
-/// tick (a tick at 10 BPM and 24 PPQ at 192 kHz is 96 000 samples).
+/// Minimum capacity of a stream's sample queue and the number of tick positions it can hold.
 const QUEUE_SAMPLES: usize = 1 << 19;
 const QUEUE_TICKS: usize = 1 << 12;
-const TICK_ROOM: usize = 1 << 17;
+/// Reserve room for a whole tick in frames, independent of how many output channels it contains. At 10 BPM,
+/// 24 PPQ, and 192 kHz, one tick takes 48,000 frames.
+const TICK_FRAMES: usize = 1 << 16;
 
 /// State the UI reads every frame.
 #[derive(Default)]
@@ -1545,10 +1546,11 @@ struct Queue {
 impl Queue {
     fn new(w: usize) -> Queue {
         static STREAM_ID: AtomicU64 = AtomicU64::new(1);
+        let capacity = QUEUE_SAMPLES.max((2 * TICK_FRAMES * w).next_power_of_two());
         Queue {
             id: STREAM_ID.fetch_add(1, Ordering::Relaxed),
             w,
-            samples: (0..QUEUE_SAMPLES).map(|_| AtomicU32::new(0)).collect(),
+            samples: (0..capacity).map(|_| AtomicU32::new(0)).collect(),
             written: AtomicU64::new(0),
             read: AtomicU64::new(0),
             ticks: (0..QUEUE_TICKS).map(|_| Default::default()).collect(),
@@ -1586,7 +1588,7 @@ impl Queue {
 
     /// Room for one more tick.
     fn has_room(&self) -> bool {
-        self.queued() as usize + TICK_ROOM <= QUEUE_SAMPLES
+        self.queued() as usize + TICK_FRAMES * self.w <= self.samples.len()
             && self.ticks_written.load(Ordering::Relaxed) - self.ticks_read.load(Ordering::Acquire) < QUEUE_TICKS as u64 - 1
     }
 
@@ -1601,8 +1603,9 @@ impl Queue {
         if !jumps.is_empty() {
             self.jumps.push_with(jumps.len(), |i| QueuedJump { sample: w + jumps[i].offset * self.w as u64, jump: jumps[i].jump });
         }
+        let mask = self.samples.len() - 1;
         for (i, &v) in s.iter().enumerate() {
-            self.samples[(w as usize + i) % QUEUE_SAMPLES].store(v.to_bits(), Ordering::Relaxed);
+            self.samples[(w as usize + i) & mask].store(v.to_bits(), Ordering::Relaxed);
         }
         let tw = self.ticks_written.load(Ordering::Relaxed);
         let rec = &self.ticks[tw as usize % QUEUE_TICKS];
@@ -1622,7 +1625,7 @@ impl Queue {
         let w = self.written.load(Ordering::Acquire).min(until.unwrap_or(u64::MAX));
         let n = (w.saturating_sub(r) as usize).min(out.len());
         for (i, o) in out[..n].iter_mut().enumerate() {
-            *o = f32::from_bits(self.samples[(r as usize + i) % QUEUE_SAMPLES].load(Ordering::Relaxed));
+            *o = f32::from_bits(self.samples[(r as usize + i) & (self.samples.len() - 1)].load(Ordering::Relaxed));
         }
         self.read.store(r + n as u64, Ordering::Release);
         n
@@ -4226,6 +4229,28 @@ mod tests {
         // The queue keeps the largest block, the margin and less than a tick, not more.
         let queued = r.queue.queued() / 2;
         assert!(queued < 2048 + margin(2048, 48000) + 300, "{queued} frames queued");
+    }
+
+    #[test]
+    fn wide_output_queue_keeps_slow_tempo_ticks_whole() {
+        let width = 24;
+        let q = Queue::new(width);
+        let tick_frames = 48_000;
+        let mut tick = vec![0.0; width * tick_frames];
+        for frame in tick.chunks_exact_mut(width) {
+            frame[20..22].copy_from_slice(&[0.375, -0.125]);
+        }
+        let mut played = vec![0.0; tick.len()];
+        // A tick exceeds the old stereo-sized ring. Cross the new ring boundary as normal Play advances.
+        assert!(tick.len() > QUEUE_SAMPLES);
+        for step in 0..6u32 {
+            assert!(q.has_room());
+            q.push(&tick, f64::from(step), u64::from(step) * tick_frames as u64, false, tick_frames as u64);
+            let samples = q.pop(&mut played, None);
+            assert_eq!(samples, tick.len());
+            assert_eq!(played, tick);
+            assert_eq!(q.heard(), Some((u64::from(step + 1) * tick_frames as u64, f64::from(step + 1))));
+        }
     }
 
     /// One more block, but 3 to 6 ms (spec: audio/devices.md "Render-ahead").

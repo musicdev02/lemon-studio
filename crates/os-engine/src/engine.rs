@@ -4785,11 +4785,13 @@ impl Engine {
         let limit = os_dsp::glide::engine_limit(self.rate);
         // The device's inputs over this tick, read whether a track hears them or not (a track that starts to monitor
         // hears what arrives from then on), and the pairs the tracks' direct outputs are added into.
+        let mut input_width = 0;
         if let Some(io) = self.io.as_mut() {
             io.direct.clear();
             io.direct.resize(frames * 2 * io.pairs, 0.0);
             if let Some(i) = io.input.as_mut() {
-                io.inputs.resize(frames * i.channels(), 0.0);
+                input_width = i.channels();
+                io.inputs.resize(frames * input_width, 0.0);
                 i.read(&mut io.inputs);
             }
         }
@@ -4817,7 +4819,7 @@ impl Engine {
             })
         });
         let (io, direct) = match self.io.as_mut() {
-            Some(DeviceIo { input, pairs, inputs, direct }) => (Some((&inputs[..], input.as_ref().map_or(0, |i| i.channels()), *pairs)), Some(direct)),
+            Some(DeviceIo { pairs, inputs, direct, .. }) => (Some((&inputs[..], input_width, *pairs)), Some(direct)),
             None => (None, None),
         };
         let cx = multicore::MixCx {

@@ -23,7 +23,11 @@ use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{BufferSize, FromSample, SampleFormat, SizedSample, StreamConfig, SupportedBufferSize};
 
 #[cfg_attr(not(feature = "device"), allow(unused_imports))]
-use super::{input_ring, INPUT_CHANNELS};
+use super::{input_ring, InputBuffer};
+
+/// System input monitoring retains its existing range. ASIO allocates its own stream width.
+#[cfg(feature = "device")]
+const INPUT_CHANNELS: usize = 8;
 #[cfg_attr(not(feature = "device"), allow(unused_imports))]
 use crate::audio_cfg::{self, AudioCfg};
 
@@ -183,14 +187,14 @@ pub fn open(cfg: &AudioCfg, rate: u32, block: Option<u32>) -> Result<SystemInput
         config.buffer_size = BufferSize::Fixed(b);
     }
     let channels = usize::from(config.channels).clamp(1, INPUT_CHANNELS);
-    input_ring().open(channels, b as usize);
+    let input = input_ring().open(channels, b as usize).expect("nonzero input width");
     let failed = Arc::new(AtomicBool::new(false));
-    let mut stream = build_any(&device, format, &config, rate, failed.clone());
+    let mut stream = build_any(&device, format, &config, rate, failed.clone(), input.clone());
     if stream.is_err() && config.buffer_size != BufferSize::Default {
         config.buffer_size = BufferSize::Default;
-        stream = build_any(&device, format, &config, rate, failed.clone());
+        stream = build_any(&device, format, &config, rate, failed.clone(), input.clone());
     }
-    let stream = stream.inspect_err(|_| input_ring().open(0, 0))?;
+    let stream = stream.inspect_err(|_| { input_ring().open(0, 0); })?;
     stream.play().map_err(|e| {
         input_ring().open(0, 0);
         e.to_string()
@@ -199,26 +203,26 @@ pub fn open(cfg: &AudioCfg, rate: u32, block: Option<u32>) -> Result<SystemInput
 }
 
 #[cfg(feature = "device")]
-fn build_any(device: &cpal::Device, format: SampleFormat, config: &StreamConfig, rate: u32, failed: Arc<AtomicBool>) -> Result<cpal::Stream, String> {
+fn build_any(device: &cpal::Device, format: SampleFormat, config: &StreamConfig, rate: u32, failed: Arc<AtomicBool>, input: Arc<InputBuffer>) -> Result<cpal::Stream, String> {
     match format {
-        SampleFormat::F32 => build::<f32>(device, config, rate, failed),
-        SampleFormat::F64 => build::<f64>(device, config, rate, failed),
-        SampleFormat::I16 => build::<i16>(device, config, rate, failed),
-        SampleFormat::I24 => build::<cpal::I24>(device, config, rate, failed),
-        SampleFormat::I32 => build::<i32>(device, config, rate, failed),
-        SampleFormat::U16 => build::<u16>(device, config, rate, failed),
+        SampleFormat::F32 => build::<f32>(device, config, rate, failed, input),
+        SampleFormat::F64 => build::<f64>(device, config, rate, failed, input),
+        SampleFormat::I16 => build::<i16>(device, config, rate, failed, input),
+        SampleFormat::I24 => build::<cpal::I24>(device, config, rate, failed, input),
+        SampleFormat::I32 => build::<i32>(device, config, rate, failed, input),
+        SampleFormat::U16 => build::<u16>(device, config, rate, failed, input),
         other => Err(format!("unsupported input sample format {other:?}")),
     }
 }
 
 #[cfg(feature = "device")]
-fn build<T>(device: &cpal::Device, config: &StreamConfig, rate: u32, failed: Arc<AtomicBool>) -> Result<cpal::Stream, String>
+fn build<T>(device: &cpal::Device, config: &StreamConfig, rate: u32, failed: Arc<AtomicBool>, input: Arc<InputBuffer>) -> Result<cpal::Stream, String>
 where
     T: SizedSample,
     f32: FromSample<T>,
 {
     let device_ch = usize::from(config.channels).max(1);
-    let ch = device_ch.min(INPUT_CHANNELS);
+    let ch = input.channels;
     let mut resample = Resampler::new(config.sample_rate, rate, ch);
     device
         .build_input_stream::<T, _, _>(
@@ -227,10 +231,10 @@ where
                 let frames = data.len() / device_ch;
                 let at = |c: usize, f: usize| data[f * device_ch + c].to_sample::<f32>();
                 match resample.as_mut() {
-                    None => input_ring().push(frames, at),
+                    None => input.push(frames, at),
                     Some(r) => {
                         let out = r.run(frames, at);
-                        input_ring().push(out.len() / ch, |c, f| out[f * ch + c]);
+                        input.push(out.len() / ch, |c, f| out[f * ch + c]);
                     }
                 }
             },
