@@ -146,7 +146,8 @@ fn suno_panel_signs_in_by_url_with_oauth_pkce_and_bound_callback() {
         app.state.suno.poll();
         thread::sleep(Duration::from_millis(5));
     }
-    let url = Url::parse(&app.state.suno.browser.take().expect(&app.state.suno.status)).unwrap();
+    let url = Url::parse(app.state.suno.browser.as_deref().expect(&app.state.suno.status)).unwrap();
+    assert!(app.state.suno.busy && !app.state.suno.connected);
     assert_eq!(url.path(), "/authorize");
     let parameters: BTreeMap<_, _> = url.query_pairs().into_owned().collect();
     assert_eq!(parameters["response_type"], "code");
@@ -164,11 +165,37 @@ fn suno_panel_signs_in_by_url_with_oauth_pkce_and_bound_callback() {
             .starts_with("HTTP/1.1 200")
     );
     wait_for(&mut app, |panel| panel.connected && panel.tools.len() == 1);
-    assert!(!app.state.suno.has_token());
+    assert_eq!(app.state.suno.status, "Signed in. One tool available.");
+    assert!(!app.state.suno.can_copy_sign_in_link());
     app.act(Action::Suno(Act::Call));
     wait_for(&mut app, |panel| !panel.busy && panel.status.starts_with("Sign-in renewed"));
     assert!(app.state.suno.result.is_none());
     app.act(Action::Suno(Act::Call));
     wait_for(&mut app, |panel| panel.result.as_ref().is_some_and(|r| r.text == "Renewed generation"));
     server.join().unwrap();
+}
+
+#[test]
+fn suno_keeps_the_sign_in_link_on_browser_failure_and_can_retry_oauth() {
+    let (send, _commands) = mpsc::channel();
+    let (events, recv) = mpsc::channel();
+    let mut panel = Panel {
+        worker: Some(Worker { send, recv }),
+        challenge: Some(oauth::Challenge::default()),
+        ..Panel::default()
+    };
+    events.send(Event::Browser("https://example.invalid/authorize".into())).unwrap();
+    assert!(panel.poll());
+    events.send(Event::BrowserFailed("Browser could not open.".into())).unwrap();
+    assert!(panel.poll());
+    assert_eq!(panel.status, "Browser could not open.");
+    assert!(panel.can_copy_sign_in_link() && panel.busy && !panel.connected);
+
+    events.send(Event::VerifyingSignIn).unwrap();
+    assert!(panel.poll());
+    assert!(!panel.can_copy_sign_in_link() && panel.busy && !panel.connected);
+    events.send(Event::Connected(Err("MCP denied this account.".into()))).unwrap();
+    assert!(panel.poll());
+    assert_eq!(panel.status, "MCP denied this account.");
+    assert!(panel.needs_sign_in() && !panel.busy && !panel.connected);
 }

@@ -35,6 +35,11 @@ struct Renewal {
 }
 
 impl Credentials {
+    pub fn anonymous() -> Self {
+        Self { access: String::new(), renewal: None }
+    }
+
+    #[cfg(test)]
     pub fn manual(token: &str) -> Result<Self, String> {
         let access = token.trim();
         if access.len() > 16_384 || access.bytes().any(|byte| !byte.is_ascii_graphic()) {
@@ -91,7 +96,7 @@ fn refresh_at(response: &Value) -> Option<Instant> {
     Instant::now().checked_add(Duration::from_secs(seconds - early))
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Challenge {
     metadata: Option<String>,
     scope: Option<String>,
@@ -284,9 +289,7 @@ pub(super) fn sign_in(
     let register = oauth["registration_endpoint"].as_str().map(|url| auth_url(url, local)).transpose()?;
     let metadata_client = oauth["client_id_metadata_document_supported"] == true;
     if register.is_none() && !metadata_client {
-        return Err(
-            "This provider requires a pre-registered OAuth client. An access token can connect directly.".into()
-        );
+        return Err("This provider does not support browser sign-in for Lemon Studio.".into());
     }
     let port = if metadata_client { CALLBACK_PORT } else { 0 };
     let listener =
@@ -448,7 +451,7 @@ fn callback_request(stream: &mut TcpStream, port: u16) -> Option<String> {
 
 fn callback_response(stream: &mut TcpStream, ok: bool) {
     let (code, body) = if ok {
-        ("200 OK", "Sign-in received. You can return to Lemon Studio.")
+        ("200 OK", "Authorization received. Return to Lemon Studio to verify the connection.")
     } else {
         ("400 Bad Request", "Sign-in did not complete. Check Lemon Studio for details.")
     };

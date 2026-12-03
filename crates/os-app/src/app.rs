@@ -1446,6 +1446,11 @@ impl State {
         if w == Win::ControlSurface {
             self.session.transport.surface_press().release();
         }
+        if w == Win::Suno
+            && self.playlist.edit.as_ref().is_some_and(|edit| matches!(edit.target, crate::playlist::EditTarget::Suno(_)))
+        {
+            self.playlist.edit = None;
+        }
         self.z.retain(|&o| o != w);
     }
 
@@ -15821,6 +15826,28 @@ mod tests {
         app.mouse_down();
         app.mouse_up();
         frame(app, c, None);
+    }
+
+    #[test]
+    fn suno_mcp_shows_a_close_glyph_and_closes_on_narrow_windows() {
+        let mut app = App::new(None);
+        let mut canvas = Canvas::new(800, 540, 1.0).unwrap();
+        app.act(Action::ToggleWin(Win::Suno));
+        // The last placement may come from a larger window or a different display scale.
+        app.state.suno.pos = (1200.0, 780.0);
+        frame(&mut app, &mut canvas, None);
+
+        let close = hit_rect(&app, &Action::CloseWin(Win::Suno));
+        let work = app.state.work_rect();
+        assert!(close.x >= work.x && close.y >= work.y && close.right() <= work.right());
+        let y = close.cy() as u32;
+        let glyph = canvas.pixmap.pixel(close.cx() as u32, y).unwrap();
+        let background = canvas.pixmap.pixel(close.x as u32 + 3, y).unwrap();
+        assert!(glyph.red() > background.red() + 20, "the button must visibly show a cross");
+        app.act(Action::Suno(crate::suno_mcp::Act::Edit(crate::suno_mcp::Field::Url)));
+        click(&mut app, &mut canvas, close);
+        assert!(!app.state.shown(Win::Suno));
+        assert!(app.state.playlist.edit.is_none());
     }
 
     /// Settings window (spec: ui/settings.md): OPTIONS entries open their tab, tabs switch, checks and

@@ -1680,13 +1680,7 @@ pub fn paint_overlays(ui: &mut Ui, s: &State) {
         ui.hit(r, Action::Swallow, hint);
         ui.c.fill_rect(r, ui.t.s(0x0e1214));
         ui.c.stroke_rrect(r, 0.0, 1.0, t.glyph);
-        let secret;
-        let text = if matches!(e.target, pl::EditTarget::Suno(crate::suno_mcp::Field::Token)) {
-            secret = "•".repeat(e.text.chars().take(72).count());
-            &secret
-        } else {
-            &e.text
-        };
+        let text = &e.text;
         ui.c.text_clip(Font::new(14), r.x + 4.0, r.y + 2.0, r.w - 8.0, t.text, text);
         let cw = ui.c.text_width(Font::new(14), text).min(r.w - 10.0);
         ui.c.fill_rect(Rect::new(r.x + 5.0 + cw, r.y + 3.0, 1.0, 14.0), t.text);

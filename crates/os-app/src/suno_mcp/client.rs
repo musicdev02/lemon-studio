@@ -37,7 +37,7 @@ impl Failure {
 
     pub fn message(self) -> String {
         match self {
-            Self::Authorize(_) => "The server denied access. Check the token or sign in again.".into(),
+            Self::Authorize(_) => "The server denied access. Check the URL and sign in again.".into(),
             Self::Http(status) => format!("MCP server returned HTTP {status}"),
             Self::Rpc { code: Some(-32021), message } => format!(
                 "This server requires interactive client capabilities Lemon Studio does not support. {message}"
@@ -122,7 +122,7 @@ impl Client {
         let url = url.trim();
         let destination = uri(url)?;
         if !credentials.access.is_empty() && destination.scheme_str() != Some("https") && !loopback(&destination) {
-            return Err("Use HTTPS for a server that requires an access token".into());
+            return Err("Use HTTPS for a server that requires sign-in".into());
         }
         let mut client = Self {
             agent: agent(&destination, 120, 0),
@@ -432,7 +432,7 @@ fn is_sse(headers: &HeaderMap) -> bool {
 
 pub(super) fn network_error(error: ureq::Error) -> String {
     match error {
-        ureq::Error::StatusCode(401 | 403) => "The server denied access. Check the URL and access token.".into(),
+        ureq::Error::StatusCode(401 | 403) => "The server denied access. Check the URL and your account permissions.".into(),
         ureq::Error::StatusCode(code) => format!("Server returned HTTP {code}"),
         ureq::Error::Timeout(_) => "The server took too long to respond".into(),
         _ => "Could not connect. Check the URL, network connection, and TLS certificate.".into(),

@@ -63,7 +63,10 @@ pub const PLACED: [Placed; 14] = [
         rect: views::suno_mcp::rect,
         paint: views::suno_mcp::rect,
         bounds: views::suno_mcp::bounds,
-        pos: |s| s.suno.pos,
+        pos: |s| {
+            let frame = views::suno_mcp::rect(s);
+            (frame.x, frame.y)
+        },
         set_pos: |s, p| s.suno.pos = p,
     },
     Placed { win: Win::Strum, rect: views::strum::rect, paint: views::strum::bounds, bounds: views::strum::bounds, pos: |s| s.strum.pos, set_pos: |s, p| s.strum.pos = p },

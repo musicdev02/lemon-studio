@@ -349,6 +349,25 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+      - name: Verify Suno sign-in opens the Windows default browser
+        if: needs.plan.outputs.channel == 'beta' && runner.os == 'Windows'
+        run: |
+          set -euo pipefail
+          probe=$(mktemp -d)
+          smoke_source=$(cygpath -m "$GITHUB_WORKSPACE/tools/package/suno-browser-smoke.rs")
+          cat > "$probe/Cargo.toml" <<EOF
+          [package]
+          name = "suno-browser-smoke"
+          version = "0.0.0"
+          edition = "2024"
+          [[bin]]
+          name = "suno-browser-smoke"
+          path = '$smoke_source'
+          [dependencies]
+          windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+          EOF
+          cargo run --offline --manifest-path "$(cygpath -m "$probe/Cargo.toml")"
+
       - name: Upload application to the public preview
         if: inputs.branch_preview && inputs.preview_source_run != ''
         env:
@@ -398,7 +417,7 @@ jobs:
             select(.head_branch == "codex-dex" and .event == "workflow_dispatch" and
               .path == ".github/workflows/release.yml" and .status == "completed" and
               (if $overrides == {} then .head_sha == $sha and .conclusion == "success"
-               else .conclusion == "success" or .conclusion == "failure" end)) | .head_sha
+               else (.conclusion | IN("success", "failure", "cancelled")) end)) | .head_sha
           ')
           verified_jobs() {
             gh api "repos/$GITHUB_REPOSITORY/actions/runs/$1/jobs" | jq -e --argjson expected "$2" '

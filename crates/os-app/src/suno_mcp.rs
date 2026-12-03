@@ -12,6 +12,8 @@ use serde_json::{Map, Value};
 use crate::app::{App, State, Win};
 use crate::playlist::{self, EditTarget};
 
+#[cfg(not(test))]
+mod browser;
 mod client;
 mod media;
 mod oauth;
@@ -21,7 +23,6 @@ use media::ProviderTool;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Field {
     Url,
-    Token,
     Prompt,
     Arguments,
 }
@@ -31,6 +32,7 @@ pub enum Act {
     Edit(Field),
     Connect,
     SignIn,
+    CopySignInLink,
     Disconnect,
     Tool(usize),
     ToolsPage(i8),
@@ -51,7 +53,6 @@ pub(crate) const TOOLS_PER_PAGE: usize = 5;
 pub(crate) struct Panel {
     pub pos: (f32, f32),
     url: String,
-    token: String,
     pub arguments: String,
     pub tools: Vec<client::Tool>,
     pub selected: Option<usize>,
@@ -65,6 +66,7 @@ pub(crate) struct Panel {
     worker: Option<Worker>,
     challenge: Option<oauth::Challenge>,
     browser: Option<String>,
+    clipboard: Option<arboard::Clipboard>,
     job_id: Option<Value>,
     pub clips: Vec<media::Clip>,
     pub selected_clip: usize,
@@ -76,7 +78,6 @@ impl Default for Panel {
         Self {
             pos: (382.0, 106.0),
             url: String::new(),
-            token: String::new(),
             arguments: "{}".into(),
             tools: Vec::new(),
             selected: None,
@@ -90,6 +91,7 @@ impl Default for Panel {
             worker: None,
             challenge: None,
             browser: None,
+            clipboard: None,
             job_id: None,
             clips: Vec::new(),
             selected_clip: 0,
@@ -102,11 +104,11 @@ impl Panel {
     pub fn url(&self) -> &str {
         &self.url
     }
-    pub fn has_token(&self) -> bool {
-        !self.token.is_empty()
-    }
     pub fn needs_sign_in(&self) -> bool {
         self.challenge.is_some()
+    }
+    pub fn can_copy_sign_in_link(&self) -> bool {
+        self.browser.is_some()
     }
 
     pub fn call_label(&self) -> &str {
@@ -241,14 +243,30 @@ impl Panel {
 
     fn connect(&mut self, challenge: Option<oauth::Challenge>) {
         self.disconnect();
-        match Worker::spawn(self.url.clone(), self.token.clone(), challenge) {
+        match Worker::spawn(self.url.clone(), challenge.clone()) {
             Ok(worker) => {
                 self.worker = Some(worker);
-                self.status = "Connecting and discovering tools…".into();
+                self.status = if challenge.is_some() { "Preparing browser sign-in…" } else { "Connecting…" }.into();
                 self.busy = true;
             }
             Err(error) => self.status = error,
         }
+        self.challenge = challenge;
+    }
+
+    fn copy_sign_in_link(&mut self) {
+        let Some(url) = &self.browser else { return };
+        self.status = match arboard::Clipboard::new().and_then(|mut clipboard| {
+            clipboard.set_text(url.as_str())?;
+            Ok(clipboard)
+        }) {
+            Ok(clipboard) => {
+                // X11 clipboard ownership must outlive this click.
+                self.clipboard = Some(clipboard);
+                "Sign-in link copied. Paste it into your browser.".into()
+            }
+            Err(_) => "Could not copy the sign-in link.".into(),
+        };
     }
 
     fn action(&mut self, action: Request, status: &str) {
@@ -326,29 +344,43 @@ impl Panel {
                 return true;
             }
         };
-        self.busy = false;
+        let was_busy = std::mem::replace(&mut self.busy, false);
         match event {
             Event::Connected(Ok(tools)) => {
                 self.connected = true;
+                let status = if self.challenge.take().is_some() { "Signed in" } else { "Connected" };
                 self.status = match tools.len() {
-                    1 => "Connected. One tool available.".into(),
-                    count => format!("Connected. {count} tools available."),
+                    1 => format!("{status}. One tool available."),
+                    count => format!("{status}. {count} tools available."),
                 };
                 self.tools = tools;
                 self.select_tool(0);
             }
             Event::Connected(Err(error)) => {
+                let challenge = self.challenge.take();
                 self.disconnect();
+                self.challenge = challenge;
                 self.status = error;
             }
             Event::NeedsSignIn(challenge) => {
                 self.disconnect();
                 self.challenge = Some(challenge);
-                self.status = "This server requires sign-in or an access token.".into();
+                self.status = "Sign in with your web browser.".into();
             }
             Event::Browser(url) => {
                 self.browser = Some(url);
-                self.status = "Finish signing in in your browser…".into();
+                self.status = "Complete sign-in in your default browser…".into();
+                self.busy = true;
+            }
+            Event::BrowserFailed(error) => {
+                if self.browser.is_some() {
+                    self.status = error;
+                }
+                self.busy = was_busy;
+            }
+            Event::VerifyingSignIn => {
+                self.browser = None;
+                self.status = "Verifying sign-in and loading tools…".into();
                 self.busy = true;
             }
             Event::Result(tool, Ok(result)) => {
@@ -414,7 +446,6 @@ fn prompt_key(key: &str) -> bool {
 pub(crate) fn edit_text(panel: &Panel, field: Field) -> String {
     match field {
         Field::Url => panel.url.clone(),
-        Field::Token => panel.token.clone(),
         Field::Prompt => panel.prompt(),
         Field::Arguments => panel.arguments.clone(),
     }
@@ -423,7 +454,6 @@ pub(crate) fn edit_text(panel: &Panel, field: Field) -> String {
 pub(crate) fn set_text(panel: &mut Panel, field: Field, text: String) {
     let max = match field {
         Field::Url => 8_192,
-        Field::Token => 16_384,
         _ => 64 * 1024,
     };
     if text.len() > max {
@@ -434,13 +464,11 @@ pub(crate) fn set_text(panel: &mut Panel, field: Field, text: String) {
         Field::Url => {
             if !panel.url.trim().is_empty() && panel.url.trim() != text.trim() {
                 panel.disconnect();
-                panel.token.clear();
-                panel.status = "Enter the access token for this server if required, then connect.".into();
+                panel.status = "Connect to check whether this server requires sign-in.".into();
             }
             panel.url = text;
             panel.challenge = None;
         }
-        Field::Token => panel.token = text,
         Field::Arguments => {
             panel.cancel_export();
             panel.arguments = text;
@@ -474,12 +502,14 @@ enum Event {
     Connected(Result<Vec<client::Tool>, String>),
     NeedsSignIn(oauth::Challenge),
     Browser(String),
+    BrowserFailed(String),
+    VerifyingSignIn,
     Result(ProviderTool, Result<media::ResultInfo, String>),
     Downloaded(usize, Result<media::Download, String>),
 }
 
 impl Worker {
-    fn spawn(url: String, token: String, challenge: Option<oauth::Challenge>) -> Result<Self, String> {
+    fn spawn(url: String, challenge: Option<oauth::Challenge>) -> Result<Self, String> {
         let (send, commands) = mpsc::channel();
         let (events, recv) = mpsc::channel();
         std::thread::Builder::new()
@@ -489,11 +519,18 @@ impl Worker {
                     oauth::sign_in(
                         &url,
                         challenge,
-                        |url| events.send(Event::Browser(url)).is_ok(),
+                        |url| {
+                            if events.send(Event::Browser(url.clone())).is_err() {
+                                return false;
+                            }
+                            #[cfg(not(test))]
+                            launch_browser(url, &events);
+                            true
+                        },
                         || matches!(commands.try_recv(), Err(TryRecvError::Disconnected)),
                     )
                 } else {
-                    oauth::Credentials::manual(&token)
+                    Ok(oauth::Credentials::anonymous())
                 };
                 let credentials = match credentials {
                     Ok(credentials) => credentials,
@@ -503,6 +540,9 @@ impl Worker {
                     }
                 };
                 let anonymous = credentials.access.is_empty();
+                if !anonymous && events.send(Event::VerifyingSignIn).is_err() {
+                    return;
+                }
                 let mut client = match client::Client::connect(&url, credentials) {
                     Ok((client, tools)) => {
                         if events.send(Event::Connected(Ok(tools))).is_err() {
@@ -542,6 +582,19 @@ impl Worker {
     }
 }
 
+#[cfg(not(test))]
+fn launch_browser(url: String, events: &Sender<Event>) {
+    let notify = events.clone();
+    let launch = std::thread::Builder::new().name("Suno sign-in browser".into()).spawn(move || {
+        if let Err(error) = browser::open(&url) {
+            let _ = notify.send(Event::BrowserFailed(error));
+        }
+    });
+    if launch.is_err() {
+        let _ = events.send(Event::BrowserFailed("Could not start the default browser.".into()));
+    }
+}
+
 fn directory(s: &State) -> Option<PathBuf> {
     crate::data_folder::resolve(&s.session.project, s.session.path.as_deref())
         .or_else(crate::user_dir::theme_dir)
@@ -552,9 +605,6 @@ impl App {
     pub(crate) fn suno_tick(&mut self) {
         if self.state.suno.poll() && self.state.shown(Win::Suno) {
             self.invalidate();
-        }
-        if let Some(url) = self.state.suno.browser.take() {
-            crate::help_links::open(&url);
         }
     }
 
@@ -575,6 +625,7 @@ impl App {
                     panel.connect(Some(challenge));
                 }
             }
+            Act::CopySignInLink => panel.copy_sign_in_link(),
             Act::Disconnect => panel.disconnect(),
             Act::Tool(index) => panel.select_tool(index),
             Act::ToolsPage(shift) => {

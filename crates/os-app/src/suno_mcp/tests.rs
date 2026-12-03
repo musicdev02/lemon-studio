@@ -136,7 +136,7 @@ fn suno_panel_discovers_runs_downloads_and_writes_an_undoable_native_clip() {
     let server = thread::spawn(move || {
         let (stream, req) = receive(&listener);
         assert!(req.line.starts_with("POST /mcp "));
-        assert_eq!(req.headers["authorization"], "Bearer test-token");
+        assert!(!req.headers.contains_key("authorization"));
         assert_eq!(req.body["method"], "initialize");
         assert_eq!(req.body["params"]["clientInfo"]["name"], "Lemon Studio");
         write_value(
@@ -188,7 +188,6 @@ fn suno_panel_discovers_runs_downloads_and_writes_an_undoable_native_clip() {
     app.act(Action::ToggleWin(Win::Suno));
     assert!(app.state.shown(Win::Suno));
     enter(&mut app, Field::Url, &endpoint);
-    enter(&mut app, Field::Token, "test-token");
     app.act(Action::Suno(Act::Connect));
     wait_for(&mut app, |panel| panel.connected && panel.tools.len() == 2);
     assert_eq!(app.state.suno.prompt_field(), Some("prompt"));
@@ -228,14 +227,10 @@ fn suno_panel_discovers_runs_downloads_and_writes_an_undoable_native_clip() {
             .as_deref()
             .is_some_and(|sample| sample.ends_with(media_path.file_name().unwrap().to_str().unwrap()))
     }));
-    let document = std::fs::read(project_path).unwrap();
-    assert!(!document.windows(b"test-token".len()).any(|window| window == b"test-token"));
     server.join().unwrap();
 
     app.act(Action::Suno(Act::Disconnect));
-    assert!(app.state.suno.has_token());
     enter(&mut app, Field::Url, "http://127.0.0.1:1/alternate/mcp");
-    assert!(!app.state.suno.has_token());
     assert!(!app.state.suno.connected);
 }
 

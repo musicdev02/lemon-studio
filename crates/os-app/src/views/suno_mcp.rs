@@ -2,14 +2,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
-use os_ui::{Font, Rect};
+use os_ui::{Font, Rect, kit};
 
 use crate::app::{Action, State, Ui, Win};
 use crate::suno_mcp::{Act, Field, TOOLS_PER_PAGE};
 
 pub fn rect(s: &State) -> Rect {
     let (x, y) = s.suno.pos;
-    Rect::new(x, y, s.work_rect().w.clamp(340.0, 660.0), 488.0)
+    let mut work = s.work_rect();
+    if work.w < 340.0 {
+        work.w += work.x;
+        work.x = 0.0;
+    }
+    crate::win_clamp::inside(Rect::new(x, y, 660.0, 488.0), work, (work.w.min(340.0), 488.0))
 }
 
 pub fn bounds(s: &State) -> Rect {
@@ -20,7 +25,6 @@ pub(crate) fn field_rect(s: &State, field: Field) -> Rect {
     let win = rect(s);
     let y = match field {
         Field::Url => 41.0,
-        Field::Token => 68.0,
         Field::Prompt => 282.0,
         Field::Arguments => 310.0,
     };
@@ -47,8 +51,9 @@ pub fn paint(ui: &mut Ui, s: &State) {
     ui.c.stroke_rrect(win, 6.0, 1.0, t.s(0x151719));
     ui.hit(Rect::new(win.x + 4.0, win.y + 2.0, win.w - 38.0, 31.0), Action::WinDrag(Win::Suno), "Drag to move");
     ui.c.text_clip(Font::new(17), win.x + 15.0, win.y + 8.0, win.w - 60.0, t.text, "Suno MCP");
-    let close = Rect::new(win.right() - 27.0, win.y + 7.0, 18.0, 18.0);
-    super::close_button(ui, close.outset(2.0), close, Action::CloseWin(Win::Suno), "Close");
+    let close = Rect::new(win.right() - 33.0, win.y + 4.0, 27.0, 25.0);
+    let hovered = super::close_button(ui, close, close, Action::CloseWin(Win::Suno), "Close Suno MCP");
+    kit::cross(ui.c, close.inset(3.0), if hovered { t.text } else { t.glyph });
     let left = win.x + 14.0;
     let right = win.right() - 14.0;
     let usable = right - left;
@@ -56,12 +61,6 @@ pub fn paint(ui: &mut Ui, s: &State) {
     let url_hint = p.url().split_once('?').map_or_else(|| p.url().to_owned(), |(start, _)| format!("{start}?…"));
     for (field, label, value, enabled) in [
         (Field::Url, "Server URL", url_hint, !p.connected && !p.busy),
-        (
-            Field::Token,
-            "Access token",
-            if p.has_token() { "••••••••".into() } else { "Optional".into() },
-            !p.connected && !p.busy,
-        ),
         (Field::Prompt, "Prompt", p.prompt(), active && p.prompt_field().is_some()),
         (Field::Arguments, "Arguments", p.arguments.clone(), active && p.selected.is_some()),
     ] {
@@ -83,9 +82,12 @@ pub fn paint(ui: &mut Ui, s: &State) {
             !enabled || value.is_empty(),
         );
     }
+    if p.can_copy_sign_in_link() {
+        button(ui, Rect::new(left, win.y + 68.0, 126.0, 23.0), "Copy sign-in link", Act::CopySignInLink, true);
+    }
     if p.connected || p.busy {
         button(ui, Rect::new(left, win.y + 98.0, 93.0, 23.0), "Disconnect", Act::Disconnect, true);
-    } else if p.needs_sign_in() && !p.has_token() {
+    } else if p.needs_sign_in() {
         button(ui, Rect::new(left, win.y + 98.0, 93.0, 23.0), "Sign in", Act::SignIn, true);
     } else {
         button(ui, Rect::new(left, win.y + 98.0, 93.0, 23.0), "Connect", Act::Connect, !p.url().is_empty());

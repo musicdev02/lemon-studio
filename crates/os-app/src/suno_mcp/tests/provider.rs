@@ -59,7 +59,7 @@ fn provider_clip_ids_flow_through_status_confirmed_export_and_local_audio() {
 
         let (stream, request) = receive(&listener);
         observed.fetch_add(1, Ordering::Relaxed);
-        assert_eq!(request.headers["authorization"], "Bearer provider-fixture-token");
+        assert!(!request.headers.contains_key("authorization"));
         assert_eq!(request.body["params"], json!({"name":"audio-download","arguments":{"id":"take-b","confirm":true,"format":"wav"}}));
         write_value(stream, "", &request, json!({"structuredContent":{
             "data":{"url":format!("{origin}/signed/object?token=audio-fixture")}
@@ -76,7 +76,6 @@ fn provider_clip_ids_flow_through_status_confirmed_export_and_local_audio() {
     let mut app = App::new(None);
     app.act(Action::ToggleWin(Win::Suno));
     enter(&mut app, Field::Url, &endpoint);
-    enter(&mut app, Field::Token, "provider-fixture-token");
     app.act(Action::Suno(Act::Connect));
     wait_for(&mut app, |panel| panel.connected && panel.tools.len() == 3);
     assert_eq!(calls.load(Ordering::Relaxed), 0);

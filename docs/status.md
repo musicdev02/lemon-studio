@@ -888,7 +888,7 @@ and Touch controller. Kept with the program's settings, not the project. Which w
 
 ## 🚧 Scripting and assistants
 
-- [Suno MCP](suno-mcp.md) discovers tools from a user-configured server. Connect with browser OAuth or a Bearer token,
+- [Suno MCP](suno-mcp.md) discovers tools from a user-configured server. Connect with browser OAuth,
   run tools, and preview or place returned audio in the arranger.
 - [Piano Roll Python](piano-roll-scripting.md) supports edits to notes and supported markers. [MIDI controller scripts](midi-controller-scripting.md)
   can navigate playback, drive the mixer and send device feedback from an explicitly enabled port-scoped script.
