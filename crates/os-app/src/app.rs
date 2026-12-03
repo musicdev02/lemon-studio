@@ -2090,10 +2090,13 @@ impl App {
         self.export_reveal = job.options.reveal;
         // Hosted plugins must already accept the render's rate when the first offline block arrives.
         self.state.session.plugins.set_rate(rate);
-        self.state.session.plugins.set_offline(job.options.hq);
+        let effects = self.state.session.plugins.render_effects(&p, rate, &job.options);
+        if effects.is_ok() {
+            self.state.session.plugins.set_offline(job.options.hq);
+        }
         // Lemon Sampler voices playing from disk wait for their frames in every export, high quality or not.
         lemon_sampler::stream::export_started();
-        self.state.session.transport.export(&p, mode, rate, job);
+        self.state.session.transport.export_with_effects(&p, mode, rate, job, effects);
         self.state.session.export = Some((name, 0.0));
         self.invalidate();
     }
@@ -25576,6 +25579,153 @@ mod tests {
         let r = os_engine::sample::load(std::path::Path::new(&path)).expect("render file");
         assert!(loud(&r), "the consolidated file is not silent");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg(feature = "stock-balance")]
+    fn native_mixer_take_keeps_hosted_hold_automation_and_midi_in_mix_and_stem() {
+        use crate::control::command::{Command, PointIn};
+        use crate::midi_in::{Ev, parse};
+        use crate::playlist as pl;
+        use crate::record::Opt;
+        use os_engine::RecordTap;
+        use os_model::{AutoMode, AutoPoint, ClipSource, DataFolder, Id, SlotPlugin};
+        use std::time::{Duration, Instant};
+
+        let root = std::env::temp_dir().join(format!("lemon-beta-hosted-take-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("Session.lemon");
+        let mut app = App::new(None);
+        let mut project = test_project();
+        project.ppq = 96;
+        project.tempo = Some(120.0);
+        project.bar = None;
+        project.data_folder = Some(DataFolder { choice: DataFolder::RELATIVE, folder: String::new() });
+        project.mixer[1].armed = true;
+        project.mixer[1].slots[0] = Some(SlotPlugin {
+            id: Id::NONE, name: "Fruity Balance".into(),
+            state: os_engine::effects::balance::Settings::default().to_state(),
+        });
+        app.state.session.project = crate::locked::Locked::new(project);
+        app.state.session.path = Some(path.clone());
+        app.state.session.plugins.effects = crate::plugins::builtin_effects();
+        app.sync_effects();
+        app.state.set_song_mode(true);
+
+        // Feed the same stereo tap the mixer uses, without requiring a hardware device.
+        let s = &mut app.state.session;
+        if !Opt::Audio.on(&s.settings) {
+            Opt::Audio.toggle(&s.settings);
+        }
+        s.rec.armed = true;
+        crate::track_rec::prepare(s, 0);
+        let tap = s.track_rec.as_ref().unwrap().takes.clone();
+        let input = [0.25, 0.125].repeat(250);
+        for tick in 0..96 {
+            tap.push(1, tick, &input);
+        }
+        s.rec.armed = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while crate::track_rec::busy(s) {
+            assert!(Instant::now() < deadline, "the mixer writer did not finish");
+            crate::track_rec::tick_in(s, 96, None);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let take = pl::clips(s)[0];
+        assert_eq!((take.position, take.timeline_length), (0, Some(96)));
+        let ClipSource::Channel(take_channel) = take.source else { panic!("the writer placed an audio take"); };
+        let sample = s.project.channel(take_channel).unwrap().sample_path.clone().unwrap();
+        let recorded = os_engine::sample::load(std::path::Path::new(&sample)).unwrap();
+        assert_eq!(recorded.left.len(), 24_000);
+        assert_eq!((recorded.left[10], recorded.right[10]), (0.25, 0.125));
+
+        let fx = crate::plugins::fx_key(1, 0);
+        assert_eq!(s.plugins.descriptor(fx).unwrap().name, "Lemon Balance");
+        let balance = s.plugins.param_infos(fx).iter().position(|param| param.name == "Balance").unwrap();
+        let parameter = crate::params::target_of(s, fx, balance).unwrap();
+        let popup = crate::params_ui::param_menu(&app.state, fx, balance, 0.0, 0.0).unwrap();
+        let item = popup.items.iter().find(|item| item.label == "Create automation clip" && item.enabled).unwrap();
+        pl::run(&mut app, item.cmd.clone());
+        let ClipSource::Channel(curve) = app.state.playlist.source.unwrap() else { panic!("selected automation"); };
+        let owner = app.state.session.project.channel(curve).unwrap().id.0;
+        let hold = |beat, value| AutoPoint { mode: AutoMode::Hold, flag: 0, ..AutoPoint::new(beat, value) };
+        let points = [AutoPoint::new(0.0, 0.0), hold(0.5, 1.0), hold(1.0, 1.0)];
+        let command = Command::SetPoints { channel: owner, points: points.iter().map(PointIn::of).collect() };
+        crate::control_ui::command(&mut app.state, command.name(), None, vec![command]).unwrap();
+
+        let fader = crate::typein::Target::Fader(1);
+        for (device, port) in [("Beta Faders", 7), ("Beta Pads", 8)] {
+            crate::midi_cfg::set_input(&app.state.session.settings, device, crate::midi_cfg::InCfg { enabled: true, port: Some(port) });
+        }
+        let learn = crate::remote_ui::menu_items(&app.state, Some(fader)).into_iter()
+            .find(|item| item.label == "MIDI learn..." && item.enabled).unwrap();
+        let cc = |app: &mut App, device, value| {
+            app.midi_events(vec![Ev {
+                dev: std::sync::Arc::from(device), msg: parse(&[0xb2, 17, value]).unwrap(), at: Instant::now(),
+            }]);
+        };
+        pl::run(&mut app, learn.cmd);
+        cc(&mut app, "Beta Faders", 80);
+        assert!(app.state.link_box.is_none());
+        assert!(crate::remote::project_link_of(&app.state.session, fader).is_some());
+        assert!(app.save_to_result(path.clone()));
+        app.empty_project();
+        app.open(path);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.state.session.loading.is_some() {
+            assert!(Instant::now() < deadline, "the reopened take and mixer did not finish loading");
+            app.loading_tick();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(app.state.session.project.automation(curve).unwrap().targets, [parameter]);
+        assert_eq!(app.state.session.project.channel(curve).unwrap().id.0, owner);
+        assert_eq!(app.state.session.plugins.descriptor(fx).unwrap().name, "Lemon Balance");
+        assert!(crate::remote::project_link_of(&app.state.session, fader).is_some());
+        let live = app.state.session.plugins.hosted[&fx].plugin.clone();
+        let id = app.state.session.plugins.param_infos(fx)[balance].id;
+        let saved_balance = live.lock().unwrap().param_value(id).unwrap();
+        let knob = crate::knobs::KnobId::MixVol(1);
+        let original = app.state.knob(knob);
+        cc(&mut app, "Beta Pads", 0);
+        assert_eq!(app.state.knob(knob), original);
+        cc(&mut app, "Beta Faders", 96);
+        assert_eq!(app.state.knob(knob), 96.0 / 127.0);
+
+        app.state.set_song_mode(true);
+        app.open_export(false);
+        let Some(crate::dialog::Modal { body: crate::dialog::Body::Project(crate::project_forms::Form::Export(form)), .. }) = app.state.dialogs.last_mut()
+        else { panic!("the mixdown form is shown"); };
+        form.folder = root.clone();
+        form.name.set("Mix");
+        form.o = crate::export::Options { tail: crate::export::Tail::Cut, reveal: false, ..Default::default() };
+        app.dialog_click(crate::dialog::DHit::Form(crate::project_forms::FHit::Main));
+        assert!(app.state.session.export.is_some());
+        finish_playlist_render(&mut app);
+        let mix = os_engine::sample::load(&root.join("Mix.wav")).unwrap();
+
+        let take_row = pl::clips(&app.state.session).iter().find(|clip| clip.source == take.source).unwrap().track;
+        let take_name = pl::track_name(&app.state.session, take_row);
+        pl::run(&mut app, pl::Cmd::ExportTracks);
+        let message = finish_playlist_render(&mut app);
+        assert!(message.starts_with("Exported"), "{message}");
+        let stem_path = root.join("Rendered/Session tracks").join(format!("{:02} {take_name}.wav", take_row + 1));
+        let stem = os_engine::sample::load(&stem_path).unwrap();
+        assert_eq!(mix.rate, stem.rate);
+        assert_eq!(mix.left.len(), stem.left.len());
+        for (frame, (mix, stem)) in mix.left.iter().zip(&mix.right).zip(stem.left.iter().zip(&stem.right)).enumerate() {
+            assert_eq!(mix, stem, "mix and stem stereo samples at frame {frame}");
+        }
+        assert_eq!(mix.left.len(), mix.rate as usize / 2);
+        let eighth = mix.rate as usize / 8;
+        assert!(mix.left[eighth] > 0.05 && mix.right[eighth].abs() < 1e-6);
+        assert!(mix.left[eighth * 3].abs() < 1e-6 && mix.right[eighth * 3] > 0.05);
+        let onset = (eighth..eighth * 3).find(|&frame| mix.right[frame] > 0.001).unwrap();
+        let nominal = mix.rate as usize * 47 / 192; // The curve samples one tick ahead.
+        assert!(onset.abs_diff(nominal) <= mix.rate as usize / 192, "hold transition at frame {onset}");
+        let kept = &app.state.session.plugins.hosted[&fx].plugin;
+        assert!(std::sync::Arc::ptr_eq(&live, kept));
+        assert_eq!(kept.lock().unwrap().param_value(id), Some(saved_balance));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

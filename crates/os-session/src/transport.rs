@@ -665,7 +665,7 @@ enum Cmd {
     /// Stop; true: the hosted effects' tails ring out (`Transport::stop`), false: they are silenced too.
     Stop(bool),
     /// Render with the hosted plugins and write the files (FILE > Export): project, mode, sample rate, the export.
-    Export(Box<Project>, PlayMode, u32, Box<crate::export::Job>),
+    Export(Box<Project>, PlayMode, u32, Box<crate::export::Job>, RenderEffects),
     /// The audio settings changed: move the playback to a new stream, close the live and preview streams.
     Reopen,
     /// Auto close (`Transport::close_device`): every stream closes; the playback keeps its place for `Open`.
@@ -730,6 +730,9 @@ struct Hosts {
 
 type Instruments = Arc<Mutex<Hosts>>;
 
+/// Render-only replacements at mixer slots. Keep a UI-thread reference until the worker has dropped its hosts.
+pub type RenderEffects = Vec<(usize, usize, SharedEffect)>;
+
 /// Set by a render without a window (`crate::render`): the audio thread never opens an output device by itself.
 static HEADLESS: AtomicBool = AtomicBool::new(false);
 
@@ -780,6 +783,7 @@ pub struct Transport {
     /// How many times `update` was called (tests: an idle tick hands playback nothing).
     updates: std::sync::atomic::AtomicU64,
     instruments: Instruments,
+    render_effects: Mutex<RenderEffects>,
     shared: Arc<Shared>,
     /// The audio thread: joined when the transport goes (see `Drop`).
     thread: Option<std::thread::JoinHandle<()>>,
@@ -810,7 +814,7 @@ impl Transport {
                 }
             })
             .expect("spawn audio thread");
-        Transport { tx, latest, sent: Mutex::default(), updates: Default::default(), instruments, shared, thread: Some(thread), settings: Default::default() }
+        Transport { tx, latest, sent: Mutex::default(), updates: Default::default(), instruments, render_effects: Mutex::default(), shared, thread: Some(thread), settings: Default::default() }
     }
 
     /// Hosted generator plugins by rack row; playing engines pick them up at once.
@@ -895,13 +899,26 @@ impl Transport {
     /// the audio thread: playback, previews and live notes stop at once and nothing else processes the plugins
     /// meanwhile. Follow it with `export_status`.
     pub fn export(&self, project: &Project, mode: PlayMode, rate: u32, job: crate::export::Job) {
+        self.export_with_effects(project, mode, rate, job, Ok(Vec::new()));
+    }
+
+    /// Run an offline job with prepared slot instances, or report a preparation failure through its usual completion.
+    pub fn export_with_effects(&self, project: &Project, mode: PlayMode, rate: u32, job: crate::export::Job, prepared: Result<RenderEffects, String>) {
+        let effects = match prepared {
+            Ok(effects) => effects,
+            Err(error) => {
+                *self.shared.export_result.lock().unwrap() = Some(Err(error));
+                return;
+            }
+        };
+        *self.render_effects.lock().unwrap() = effects.clone();
         self.forget_sent();
         self.shared.generation.fetch_add(1, Ordering::AcqRel);
         self.shared.state.store(STOPPED, Ordering::Release);
         self.shared.export_cancel.reset();
         self.shared.export_permille.store(0, Ordering::Relaxed);
         self.shared.exporting.store(true, Ordering::Release);
-        if self.tx.send(Cmd::Export(Box::new(project.clone()), mode, rate, Box::new(job))).is_err() {
+        if self.tx.send(Cmd::Export(Box::new(project.clone()), mode, rate, Box::new(job), effects)).is_err() {
             if let Ok(mut result) = self.shared.export_result.lock() {
                 *result = Some(Err("The audio renderer stopped".into()));
             }
@@ -917,10 +934,12 @@ impl Transport {
     /// The running export's progress, or its outcome once (then `Idle` again).
     pub fn export_status(&self) -> Export {
         if let Some(r) = self.shared.export_result.lock().ok().and_then(|mut r| r.take()) {
+            self.render_effects.lock().unwrap().clear();
             return Export::Done(r);
         }
         if self.shared.exporting.load(Ordering::Acquire) {
             if self.thread.as_ref().is_some_and(std::thread::JoinHandle::is_finished) {
+                self.render_effects.lock().unwrap().clear();
                 self.shared.exporting.store(false, Ordering::Release);
                 return Export::Done(Err("The audio renderer stopped".into()));
             }
@@ -2563,7 +2582,7 @@ impl Audio {
             Cmd::Open => self.open(),
             #[cfg(any(test, feature = "test-util"))]
             Cmd::FailDevice => self.device.fail("test"),
-            Cmd::Export(project, mode, rate, job) => self.export(&project, mode, rate, &job),
+            Cmd::Export(project, mode, rate, job, effects) => self.export(&project, mode, rate, &job, effects),
         }
     }
 
@@ -2797,7 +2816,7 @@ impl Audio {
 
     /// Renders and writes the files of `job` here, with the hosted plugins: every engine that could process them goes
     /// at once, and they start from silence (the streams stay, silent).
-    fn export(&mut self, project: &Project, mode: PlayMode, rate: u32, job: &crate::export::Job) {
+    fn export(&mut self, project: &Project, mode: PlayMode, rate: u32, job: &crate::export::Job, effects: RenderEffects) {
         for s in [&self.main, &self.pre].into_iter().flatten() {
             drop(s.quiet());
         }
@@ -2805,11 +2824,22 @@ impl Audio {
         self.parked = None;
         self.held = None;
         self.preview_until = None;
-        reset_instruments(&self.inst);
+        let overrides = if effects.is_empty() {
+            None
+        } else {
+            let hosts = self.inst.lock().unwrap();
+            let mut fx = hosts.fx.clone();
+            fx.retain(|&(track, slot, _)| !effects.iter().any(|effect| (effect.0, effect.1) == (track, slot)));
+            fx.extend(effects);
+            Some(Arc::new(Mutex::new(Hosts { inst: hosts.inst.clone(), fx })))
+        };
+        let hosts = overrides.as_ref().unwrap_or(&self.inst);
+        reset_instruments(hosts);
         self.pend = 0;
         self.shared.rewind(0.0);
-        let result = export(project, mode, rate, job, &mut self.library, &self.inst, &self.shared);
-        reset_instruments(&self.inst);
+        let result = export(project, mode, rate, job, &mut self.library, hosts, &self.shared);
+        reset_instruments(hosts);
+        drop(overrides);
         self.dirty = false;
         if let Ok(mut slot) = self.shared.export_result.lock() {
             self.shared.exporting.store(false, Ordering::Release);

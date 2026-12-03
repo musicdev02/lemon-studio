@@ -869,6 +869,43 @@ impl Plugins {
             .collect()
     }
 
+    /// A render can automate a shared Balance instance to a different final value. Render the addressed stock slots
+    /// from independent copies so the next stem starts from the same live settings, even after an interrupted job.
+    pub fn render_effects(&self, project: &os_model::Project, rate: u32, options: &crate::export::Options) -> Result<crate::transport::RenderEffects, String> {
+        use os_model::target::{self, Target};
+
+        let mut effects = Vec::new();
+        let Some(executable) = std::env::current_exe().ok().filter(|_| options.insert_fx || options.master_fx) else { return Ok(effects) };
+        let targets = project.automations.iter().flat_map(|automation| automation.targets.iter().copied())
+            .chain(project.patterns.iter().flat_map(|pattern| pattern.controls.iter().map(|point| point.kind)))
+            .chain(project.controller_links.iter().map(|link| link.target()));
+        let slots: std::collections::BTreeSet<_> = targets.filter_map(|word| match target::decode(word) {
+            Target::SlotParam(track, slot, _) => Some((track, slot)),
+            _ => None,
+        }).collect();
+        for (track, slot) in slots {
+            if !(if track == 0 { options.master_fx } else { options.insert_fx }) {
+                continue;
+            }
+            let Some(live) = self.hosted.get(&fx_key(track, slot)).filter(|host| host.name == "Lemon Balance") else { continue };
+            let mut live = live.plugin.lock().map_err(|_| "Could not read Lemon Balance for rendering")?;
+            let desc = live.desc();
+            let Some(factory) = self.effects.iter().find(|effect| effect.desc == *desc && desc.path == executable) else { continue };
+            let state = live.save_state_now().ok_or("Could not read Lemon Balance settings for rendering")?;
+            drop(live);
+            let plugin = factory.lib.clone().create(&factory.desc.id)?;
+            {
+                let mut copy = plugin.lock().map_err(|_| "Could not open Lemon Balance for rendering")?;
+                if !copy.load_state(&state) || !copy.activate(rate) {
+                    return Err("Could not initialize Lemon Balance for rendering".into());
+                }
+                copy.set_offline(options.hq);
+            }
+            effects.push((usize::from(track), usize::from(slot), plugin as SharedEffect));
+        }
+        Ok(effects)
+    }
+
     /// Index of the available plugin called `name` (the built-in plugins come first).
     pub fn index_of(&self, name: &str) -> Option<usize> {
         self.available.iter().position(|a| a.desc.name == name)
