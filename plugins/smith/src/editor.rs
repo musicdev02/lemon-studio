@@ -143,6 +143,7 @@ pub enum Cmd {
     PastePreset,
     Random,
     RandomNumber,
+    AnalyzeCycle,
     Effect(Fx),
     About,
     Curve(CurveId, CurveCmd),
@@ -199,6 +200,7 @@ pub enum Act {
     Capture,
     Menu(MenuReq, f32, f32),
     TypeIn(TypeTarget, f32, f32),
+    OpenCycle,
     /// A key of the testing keyboard, down or up.
     Note(u8, bool),
     /// The keyboard was shown or hidden: the editor changes size.
@@ -748,9 +750,6 @@ impl Logic {
             let on = ctl::get(&self.st, Field::Flag(f)) != 0;
             m.add(MenuItem::item(l).mark(Mark::Check(on)), Cmd::Toggle(Field::Flag(f)));
         };
-        let off = |m: &mut MenuDef<Cmd>, l: &str| {
-            m.add(MenuItem::item(l).enabled(false), Cmd::None);
-        };
         let mut m = MenuDef::new(MenuStyle::Context);
         m.add(MenuItem::item("Copy preset"), Cmd::CopyPreset);
         let held = PRESET_CLIP.lock().map(|c| c.is_some()).unwrap_or(false);
@@ -792,7 +791,7 @@ impl Logic {
         check(&mut m, Flag::NaturalWeight, "Natural EQ mapping weighting");
         check(&mut m, Flag::AutoLoudness, "Auto loudness");
         m.sep(Cmd::None);
-        off(&mut m, "Resynthesis");
+        m.add(MenuItem::item("Resynthesize single-cycle audio…"), Cmd::AnalyzeCycle);
         m.add(MenuItem::item("About"), Cmd::About);
         m
     }
@@ -928,6 +927,7 @@ impl Logic {
                 }
             }
             Cmd::Random => self.random_preset(self.random.wrapping_add(1)),
+            Cmd::AnalyzeCycle => return vec![Act::OpenCycle],
             Cmd::RandomNumber => return vec![Act::TypeIn(TypeTarget::Random, x, y)],
             Cmd::Effect(fx) => self.effect(fx),
             Cmd::About => self.view.info = true,
@@ -935,6 +935,18 @@ impl Logic {
             Cmd::Curve(id, k) => self.curve_cmd(id, k),
         }
         vec![Act::Repaint]
+    }
+
+    fn load_cycle(&mut self, path: &std::path::Path) {
+        self.poll();
+        self.hint = match crate::resynthesis::load(&mut self.st, path) {
+            Ok(name) => {
+                self.view.target = ARTS + M_IMPULSE;
+                self.commit();
+                format!("Resynthesized {name}")
+            }
+            Err(reason) => reason,
+        };
     }
 
     pub fn value_text(&self, t: &TypeTarget) -> String {
@@ -1251,6 +1263,13 @@ mod win32 {
                         }
                         repaint = true;
                     }
+                    Act::OpenCycle => {
+                        use citrus::editor::{cycle_dialog, CycleFile};
+                        if let Some(path) = cycle_dialog(self.hwnd, CycleFile::Import) {
+                            self.logic.load_cycle(&path);
+                        }
+                        repaint = true;
+                    }
                     Act::Note(k, on) => {
                         let ans = os_hostlink::to_host(self.hwnd as isize, os_hostlink::Cmd::Note, os_hostlink::pack_note(k, 100, on));
                         if ans != 1 {
@@ -1476,6 +1495,13 @@ mod gui {
                         }
                         self.dirty = true;
                     }
+                    Act::OpenCycle => {
+                        use citrus::editor::{cycle_dialog, CycleFile};
+                        if let Some(path) = cycle_dialog(&self.win, CycleFile::Import) {
+                            self.logic.load_cycle(&path);
+                        }
+                        self.dirty = true;
+                    }
                     Act::Note(k, on) => {
                         if self.link.to_host(Cmd::Note, os_hostlink::pack_note(k, 100, on)) != 1 {
                             if let Ok(mut q) = self.logic.params.previews.lock() {
@@ -1535,6 +1561,70 @@ mod tests {
         l.up(Btn::Left);
         paint(l);
         acts
+    }
+
+    #[test]
+    fn resynthesis_menu_imports_a_portable_audible_spectrum() {
+        use crate::synth::{NoteOn, Smith};
+        use citrus::voice::Levels;
+        use std::f64::consts::TAU;
+
+        let mut editor = logic();
+        editor.st.ints[DEC] = 10_000;
+        editor.commit();
+        assert!(editor.take_edit());
+        let req = MenuReq::Options;
+        let command = editor.menu(&req).find("Resynthesize single-cycle audio…").unwrap();
+        assert_eq!(editor.pick(&req, command, 0.0, 0.0), [Act::OpenCycle]);
+        let path = std::env::temp_dir().join(format!("Smith cycle {}.wav", std::process::id()));
+        let mut wav = Vec::new();
+        let rate = 44_100;
+        let frames = 256;
+        os_engine::wav::write_f32_stereo_header(&mut wav, rate, frames).unwrap();
+        for frame in 0..frames {
+            let t = TAU * frame as f64 / frames as f64;
+            let value = (0.2 + 0.2 * t.sin() + 0.5 * (3.0 * t + 0.1).sin()) as f32;
+            wav.extend_from_slice(&value.to_le_bytes());
+            wav.extend_from_slice(&value.to_le_bytes());
+        }
+        std::fs::write(&path, &wav).unwrap();
+        editor.load_cycle(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert!(editor.hint.starts_with("Resynthesized"));
+        assert_eq!(editor.view.target, ARTS + M_IMPULSE);
+        assert!(editor.take_edit() && !editor.take_edit());
+        let stored = saved(&editor);
+        assert_eq!(stored.ints[DEC], 10_000);
+        let applied = editor.params.edit.lock().unwrap().as_ref().unwrap().1.st.clone();
+        assert_eq!(applied.to_bytes(), stored.to_bytes());
+        // A missing source cannot alter the resynthesized patch.
+        editor.load_cycle(&path);
+        assert!(!editor.take_edit());
+        assert_eq!(saved(&editor).to_bytes(), stored.to_bytes());
+
+        let mut synth = Smith::new(rate);
+        assert!(synth.load_state(&stored.to_bytes()));
+        synth.note_on(NoteOn { levels: Levels { vol: 1.0, ..Levels::default() }, velocity: 0.78 });
+        let (mut left, mut right) = (vec![0.0; 16_384], vec![0.0; 16_384]);
+        for (left, right) in left.chunks_mut(256).zip(right.chunks_mut(256)) {
+            synth.render(left, right);
+        }
+        let fundamental = 523.251_130_6;
+        let magnitude = |bin: u32| {
+            let mut cos = 0.0;
+            let mut sin = 0.0;
+            for (frame, &sample) in left[2048..].iter().enumerate() {
+                let phase = TAU * f64::from(bin) * fundamental * frame as f64 / f64::from(rate);
+                cos += f64::from(sample) * phase.cos();
+                sin += f64::from(sample) * phase.sin();
+            }
+            2.0 * cos.hypot(sin) / (left.len() - 2048) as f64
+        };
+        let bins = [magnitude(1), magnitude(2), magnitude(3), magnitude(4)];
+        eprintln!("Smith resynthesized first four partial magnitudes {bins:?}");
+        assert!(bins[2] > 0.03 && (bins[0] / bins[2] - 0.4).abs() < 0.02);
+        assert!(bins[1] < bins[2] * 0.005 && bins[3] < bins[2] * 0.005);
+        assert!(right.iter().all(|v| v.is_finite()));
     }
 
     /// Everything the editor shows lies inside it.

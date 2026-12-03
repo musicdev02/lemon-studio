@@ -423,11 +423,11 @@ pub fn convert_to_harmonics(op: &mut OpBlock, smooth: bool) {
     replace_harmonics(op, levels, phases);
 }
 
-/// Imports one period as additive harmonics. Sample playback parameters and the source file are outside the patch.
-pub fn import_cycle(op: &mut OpBlock, sample: &os_engine::sample::Sample) -> bool {
+/// Analyzes one period as normalized harmonic magnitudes and phases in cycles.
+pub fn sample_harmonics(sample: &os_engine::sample::Sample, harmonics: usize) -> Option<(Vec<f32>, Vec<f32>)> {
     let frames = sample.frames();
     if frames < 3 {
-        return false;
+        return None;
     }
     let n = frames.min(crate::wave::N);
     let mono = |i: usize| {
@@ -440,7 +440,14 @@ pub fn import_cycle(op: &mut OpBlock, sample: &os_engine::sample::Sample) -> boo
         let mix = (position - lo as f64) as f32;
         mono(lo) * (1.0 - mix) + mono((lo + 1) % frames) * mix
     }).collect();
-    let (levels, phases) = analyze_cycle(&cycle, op.levels.len());
+    Some(analyze_cycle(&cycle, harmonics))
+}
+
+/// Imports one period as additive harmonics. Sample playback parameters and the source file are outside the patch.
+pub fn import_cycle(op: &mut OpBlock, sample: &os_engine::sample::Sample) -> bool {
+    let Some((levels, phases)) = sample_harmonics(sample, op.levels.len()) else {
+        return false;
+    };
     op.shape[4] = 128; // The analyzed waveform supplies its own spectrum.
     replace_harmonics(op, levels, phases);
     true

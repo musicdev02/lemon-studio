@@ -232,6 +232,11 @@ pub enum CycleFile {
     Export,
 }
 
+#[cfg(windows)]
+pub use win32::cycle_dialog;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use gui::cycle_dialog;
+
 impl CycleFile {
     fn title(self) -> &'static str {
         match self {
@@ -1580,7 +1585,7 @@ mod win32 {
 
     const TIMER: usize = 1;
 
-    fn cycle_dialog(owner: HWND, action: CycleFile) -> Option<PathBuf> {
+    pub fn cycle_dialog(owner: HWND, action: CycleFile) -> Option<PathBuf> {
         if os_plugkit::no_modal() {
             return None;
         }
@@ -1999,6 +2004,19 @@ mod gui {
         Handle(thread)
     }
 
+    pub fn cycle_dialog(win: &Window, action: CycleFile) -> Option<std::path::PathBuf> {
+        if os_plugkit::no_modal() {
+            return None;
+        }
+        win.dialog(move || {
+            let dialog = rfd::FileDialog::new().set_title(action.title());
+            match action {
+                CycleFile::Import => dialog.add_filter("Audio files", &["wav", "aif", "aiff", "flac"]).pick_file(),
+                CycleFile::Export => dialog.add_filter("WAV files", &["wav"]).set_file_name("Waveform.wav").save_file(),
+            }
+        }).flatten()
+    }
+
     fn btn(b: Button) -> Btn {
         match b {
             Button::Left => Btn::Left,
@@ -2113,17 +2131,8 @@ mod gui {
                         self.dirty = true;
                     }
                     Act::CycleFile(module, action) => {
-                        if !os_plugkit::no_modal() {
-                            let path = self.win.dialog(move || {
-                                let dialog = rfd::FileDialog::new().set_title(action.title());
-                                match action {
-                                    CycleFile::Import => dialog.add_filter("Audio files", &["wav", "aif", "aiff", "flac"]).pick_file(),
-                                    CycleFile::Export => dialog.add_filter("WAV files", &["wav"]).set_file_name("Waveform.wav").save_file(),
-                                }
-                            });
-                            if let Some(path) = path.flatten() {
-                                self.logic.cycle_file(module, action, &path);
-                            }
+                        if let Some(path) = cycle_dialog(&self.win, action) {
+                            self.logic.cycle_file(module, action, &path);
                         }
                         self.dirty = true;
                     }

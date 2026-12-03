@@ -276,6 +276,16 @@ fn linear_x(k: f64) -> f32 {
     ((k - 1.0) / MAX_LINE as f64).clamp(0.0, 1.0) as f32
 }
 
+/// A harmonic's place on one of the final map scales.
+#[inline]
+pub(crate) fn line_position(k: f64, natural: bool) -> f32 {
+    if natural {
+        (k.max(1.0).log2() / 15.0).min(1.0) as f32
+    } else {
+        linear_x(k)
+    }
+}
+
 /// The first line past both EQ scales' right end: from here on a line reads the map's end.
 const LINE_END: usize = MAX_LINE + 2;
 
@@ -411,13 +421,7 @@ impl Patch {
     /// Where a harmonic between two lines reads the final maps.
     #[inline]
     fn line_x(&self, k: f64) -> f32 {
-        if k <= 1.0 {
-            0.0
-        } else if self.st.natural_scale {
-            (k.log2() / 15.0).min(1.0) as f32
-        } else {
-            linear_x(k)
-        }
+        line_position(k, self.st.natural_scale)
     }
 
     /// What the decay or release map makes of line `k`'s time, 1 on a line its comb skips. `shift` is the EQ shift in lines.

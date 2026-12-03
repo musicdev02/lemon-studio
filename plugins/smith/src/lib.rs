@@ -11,6 +11,8 @@
 pub mod ctl;
 #[cfg(feature = "editor")]
 pub mod editor;
+#[cfg(feature = "editor")]
+mod resynthesis;
 pub mod fft;
 pub mod seed_words;
 pub mod state;
