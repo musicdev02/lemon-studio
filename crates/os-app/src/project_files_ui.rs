@@ -272,6 +272,90 @@ mod tests {
         dir
     }
 
+    #[test]
+    fn save_as_cannot_retarget_a_missing_package_sample_to_another_file() {
+        use crate::app::Action;
+        use crate::dialog::{Body, DHit};
+        use crate::views::menus::{FILE_OPEN, FILE_SAVE_AS};
+
+        let dir = scratch("missing-copy-media");
+        let source_dir = dir.join("Original");
+        let output = dir.join("New location");
+        let library = dir.join("Recovered library");
+        for folder in [&source_dir, &output, &library] { std::fs::create_dir(folder).unwrap(); }
+        let source = source_dir.join("Song.lemon");
+        let copy = output.join("Copy.lemon");
+        let decoy = output.join("Take.wav");
+        let correct = library.join("Take.wav");
+        for (path, level) in [(&decoy, -0.25), (&correct, 0.25)] {
+            os_engine::wav::write_f32_stereo(&mut std::fs::File::create(path).unwrap(), 44_100, &[level; 512]).unwrap();
+        }
+        let decoy_bytes = std::fs::read(&decoy).unwrap();
+        let correct_bytes = std::fs::read(&correct).unwrap();
+        let mut seed = App::new(None);
+        seed.state.session.project.get_mut().channels[0].sample_path = Some("./Take.wav".into());
+        assert!(seed.save_to_result(source.clone()));
+        let source_bytes = std::fs::read(&source).unwrap();
+
+        let choose = |app: &mut App, path: &Path| {
+            let Body::File(file) = &mut app.state.dialogs.last_mut().unwrap().body else { panic!("file picker") };
+            file.name.set(path.to_str().unwrap());
+            app.dialog_click(DHit::Accept);
+        };
+        let resolved = |app: &App| {
+            let stored = app.state.session.project.channels[0].sample_path.as_deref().unwrap();
+            PathBuf::from(crate::plugins::resolve_sample(&app.state.session.settings, stored))
+        };
+        crate::dialog::fake::live(true);
+        let mut app = App::new(None);
+        app.act(Action::MenuItem(0, FILE_OPEN));
+        choose(&mut app, &source);
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.loading() {
+            assert!(std::time::Instant::now() < limit, "the original should finish opening");
+            app.tick();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(crate::missing_ui::missing_samples(&app.state).len(), 1);
+        app.dialog_click(DHit::Button(1));
+        assert!(!app.modal_open());
+        app.state.set_tempo(151.0);
+        let model = app.state.session.project.clone();
+        let history = app.state.session.history.changes();
+        app.act(Action::MenuItem(0, FILE_SAVE_AS));
+        choose(&mut app, &copy);
+        if copy.is_file() {
+            let reopened = App::new(Some(copy.clone()));
+            let wave = os_engine::sample::load_shared(&resolved(&reopened)).unwrap();
+            panic!("Save As published a project that substituted PCM {} for its missing sample", wave.left[0]);
+        }
+        assert!(app.state.message.as_deref().is_some_and(|m| m.contains("Take.wav") && m.starts_with("Save failed")));
+        assert_eq!(app.state.session.path.as_deref(), Some(source.as_path()));
+        assert_eq!(app.state.session.project, model);
+        assert_eq!(app.state.session.history.changes(), history);
+        assert!(app.unsaved());
+        assert!(std::fs::read(&source).unwrap() == source_bytes);
+        assert_eq!(std::fs::read(&decoy).unwrap(), decoy_bytes);
+
+        crate::rack::run(&mut app, crate::rack::RCmd::LoadSample(0));
+        choose(&mut app, &correct);
+        assert_eq!(app.state.session.history.changes(), history + 1);
+        app.act(Action::MenuItem(0, FILE_SAVE_AS));
+        choose(&mut app, &copy);
+        assert_eq!(app.state.session.path.as_deref(), Some(copy.as_path()));
+        assert!(!app.unsaved());
+        let reopened = App::new(Some(copy));
+        assert_eq!(reopened.state.tempo(), 151.0);
+        assert_eq!(resolved(&reopened), correct);
+        assert_eq!(os_engine::sample::load_shared(&resolved(&reopened)).unwrap().left[0], 0.25);
+        assert!(std::fs::read(source).unwrap() == source_bytes);
+        assert_eq!(std::fs::read(decoy).unwrap(), decoy_bytes);
+        assert_eq!(std::fs::read(correct).unwrap(), correct_bytes);
+        crate::dialog::fake::live(false);
+        os_engine::sample::set_thread_search_folders(Vec::new());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_project_file_link_uses_the_targets_media_on_open_and_save_as() {

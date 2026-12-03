@@ -618,7 +618,8 @@ fn by_name(path: &Path) -> Option<PathBuf> {
     in_search_folders(&search_folders(), Path::new(name))
 }
 
-fn in_search_folders(folders: &[PathBuf], path: &Path) -> Option<PathBuf> {
+/// Find the full relative path under one of the supplied folders, with case correction.
+pub fn in_search_folders(folders: &[PathBuf], path: &Path) -> Option<PathBuf> {
     folders.iter().filter(|d| reachable(d)).find_map(|d| {
         let p = d.join(path);
         if p.is_file() {
