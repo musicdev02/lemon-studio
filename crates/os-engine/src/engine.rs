@@ -5016,7 +5016,10 @@ fn render_voice(v: &mut Voice, channels: &[ChannelState], bus: &mut [Vec<f32>], 
 fn render_voice_into(v: &mut Voice, channels: &[ChannelState], out: &mut [f32], span: usize, offset: usize, end: usize, w: f64) -> bool {
     let ch = &channels[v.channel];
     let Some(s) = ch.buffer(v.buf) else { return false };
-    let n = v.source_end.unwrap_or_else(|| s.frames()).min(s.frames());
+    let n = s.frames();
+    // End playback at the clip's source window. Interpolation still needs the surrounding original samples
+    // so two adjoining slices produce the same waveform as their unsliced source.
+    let source_end = v.source_end.unwrap_or(n).min(n) as f64;
     let glide = ch.ramp.filter(|r| v.serial < r.id);
     // A layer's note: the layer's volume and crossfade gain multiply, its pan and pitch add (spec: audio/note-rules.md
     // "Layer channels").
@@ -5044,7 +5047,7 @@ fn render_voice_into(v: &mut Voice, channels: &[ChannelState], out: &mut [f32], 
     let pitch_env = ch.pitch_env.map(|p| p.with_release_scale(release_scale));
     let mut pos = v.pos;
     for f in offset..end {
-        if pos >= n as f64 {
+        if pos >= source_end {
             v.pos = pos;
             v.gain = (gl, gr);
             return false;
@@ -5123,7 +5126,7 @@ fn render_voice_into(v: &mut Voice, channels: &[ChannelState], out: &mut [f32], 
     v.pos = pos;
     v.gain = (gl, gr);
     v.ramp_left = left;
-    pos < n as f64
+    pos < source_end
 }
 
 fn sinc(x: f64) -> f64 {
