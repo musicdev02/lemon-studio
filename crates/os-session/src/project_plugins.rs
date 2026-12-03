@@ -907,7 +907,7 @@ mod tests {
         let inspect = |session: &crate::session::Session| {
             let p = &mut session.plugins.hosted[&key].plugin.lock().unwrap();
             let latency = p.reported_delay_fx();
-            assert!((1000..8000).contains(&latency), "reported CLAP latency: {latency}");
+            assert_eq!(latency, RATE / 50, "reported CLAP latency");
             p.reset_fx();
             let mut l: Vec<f32> = (0..RATE * 2)
                 .map(|i| 0.34 * (std::f64::consts::TAU * 429.0 * f64::from(i) / f64::from(RATE)).sin() as f32)

@@ -2,10 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
-//! Streaming monophonic pitch correction and one independently mixed harmony voice. Detection uses YIN and
-//! rendering uses the same formant-aware Signalsmith stretcher as Tesla.
+//! Live monophonic tuning with period-synchronous delay lines and one independently mixed harmony voice.
 
-use os_dsp::{pitch, stretch::Stream};
+use os_dsp::pitch;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Settings {
@@ -74,7 +73,7 @@ impl Detector {
         let (earlier, later) = self.ring.split_at(self.at);
         self.scratch[..later.len()].copy_from_slice(later);
         self.scratch[later.len()..].copy_from_slice(earlier);
-        pitch::yin(&self.scratch, self.rate).filter(|hz| (45.0..=1400.0).contains(hz)).map(pitch::semitones)
+        pitch::yin(&self.scratch, self.rate).filter(|hz| (55.0..=1400.0).contains(hz))
     }
 
     fn reset(&mut self) {
@@ -85,112 +84,130 @@ impl Detector {
     }
 }
 
+/// Two moving taps read adjacent periods of the voice. Each wraps at the zero of its own window so the
+/// delay can keep moving at the rate required to alter pitch without discontinuously jumping the waveform.
+#[derive(Default)]
+struct Voice {
+    phase: f64,
+}
+
+impl Voice {
+    fn read(&mut self, history: &[[f32; 2]], at: usize, delay: f64, period: f64, ratio: f64) -> [f32; 2] {
+        let sweep = 2.0 * period;
+        let tap = |phase: f64| {
+            let look_back = delay + (phase - 0.5) * sweep;
+            let pos = (at as f64 - look_back + history.len() as f64).rem_euclid(history.len() as f64);
+            let i = pos as usize;
+            let fraction = (pos - i as f64) as f32;
+            let a = history[i];
+            let b = history[(i + 1) % history.len()];
+            [a[0] + fraction * (b[0] - a[0]), a[1] + fraction * (b[1] - a[1])]
+        };
+        let a = tap(self.phase);
+        let b = tap((self.phase + 0.5).fract());
+        let mix = (0.5 - 0.5 * (self.phase * std::f64::consts::TAU).cos()) as f32;
+        self.phase = (self.phase + (1.0 - ratio) / sweep).rem_euclid(1.0);
+        [b[0] + (a[0] - b[0]) * mix, b[1] + (a[1] - b[1]) * mix]
+    }
+}
+
 pub(crate) struct VocalHarmony {
     pub settings: Settings,
     rate: u32,
-    block: usize,
-    lead: Stream,
-    harmony: Stream,
+    hop: usize,
+    until_analysis: usize,
+    delay: usize,
+    history: Vec<[f32; 2]>,
+    at: usize,
+    lead: Voice,
+    harmony: Voice,
     detector: Detector,
-    head: Vec<f32>,
-    input: Vec<f32>,
-    dry: Vec<[f32; 2]>,
-    dry_at: usize,
-    left: Vec<f32>,
-    right: Vec<f32>,
-    harmony_left: Vec<f32>,
-    harmony_right: Vec<f32>,
-    wet_at: usize,
-    opening: usize,
+    period: f64,
+    detected_period: f64,
     correction: f64,
+    target: f64,
     confidence: f32,
-    lead_mix: f32,
-    harmony_mix: f32,
+    voiced: bool,
 }
 
 impl VocalHarmony {
     pub fn new(rate: u32, settings: Settings) -> Self {
         let rate = rate.max(1000);
-        let block = (rate as usize / 100).max(32);
-        let mut lead = Stream::new(rate);
-        let mut harmony = Stream::new(rate);
-        lead.reserve_output(block);
-        harmony.reserve_output(block);
-        let wait = lead.lead() + lead.delay() + block;
-        let head = Vec::with_capacity(lead.lead() * 2);
+        let delay = (rate as usize / 50).max(4);
+        let period = f64::from(rate) / 220.0;
         Self {
-            settings, rate, block, lead, harmony, detector: Detector::new(rate),
-            head, input: Vec::with_capacity(block * 2), dry: vec![[0.0; 2]; wait], dry_at: 0,
-            left: vec![0.0; block], right: vec![0.0; block], harmony_left: vec![0.0; block],
-            harmony_right: vec![0.0; block], wet_at: block, opening: wait, correction: 0.0,
-            confidence: 0.0, lead_mix: 0.0, harmony_mix: 0.0,
+            settings, rate, hop: (rate as usize / 100).max(4), until_analysis: 0, delay,
+            history: vec![[0.0; 2]; 2 * delay + 4], at: 0, lead: Voice::default(), harmony: Voice::default(),
+            detector: Detector::new(rate), period, detected_period: period,
+            correction: 0.0, target: 0.0, confidence: 0.0, voiced: false,
         }
     }
 
     pub fn latency(&self) -> u32 {
-        self.dry.len() as u32
+        self.delay as u32
     }
 
     pub fn reset(&mut self) {
+        self.history.fill([0.0; 2]);
         self.detector.reset();
-        self.head.clear();
-        self.input.clear();
-        self.dry.fill([0.0, 0.0]);
-        self.dry_at = 0;
-        self.opening = self.dry.len();
-        self.wet_at = self.block;
-        (self.correction, self.confidence, self.lead_mix, self.harmony_mix) = (0.0, 0.0, 0.0, 0.0);
+        self.until_analysis = 0;
+        self.at = 0;
+        self.lead = Voice::default();
+        self.harmony = Voice::default();
+        self.period = f64::from(self.rate) / 220.0;
+        self.detected_period = self.period;
+        (self.correction, self.target, self.confidence, self.voiced) = (0.0, 0.0, 0.0, false);
     }
 
-    fn render(&mut self) {
-        let pitch = self.detector.pitch();
-        let correction = pitch.map_or(0.0, |measured| self.settings.strength * (self.settings.target(measured) - measured));
-        let dt = self.block as f64 / f64::from(self.rate);
-        let response = 1.0 - (-dt / (self.settings.response_ms * 0.001)).exp();
-        self.correction += (correction - self.correction) * response;
-        let voiced = if pitch.is_some() { 1.0 } else { 0.0 };
-        self.confidence += (voiced - self.confidence) * 0.35;
-        self.lead_mix = if self.settings.strength > 0.0 { self.confidence } else { 0.0 };
-        self.harmony_mix = self.confidence * self.settings.harmony;
-        self.lead.set_transpose(2.0f64.powf(self.correction / 12.0));
-        self.harmony.set_transpose(2.0f64.powf((self.correction + f64::from(self.settings.interval)) / 12.0));
-        self.lead.process(&self.input, &mut self.left, &mut self.right);
-        self.harmony.process(&self.input, &mut self.harmony_left, &mut self.harmony_right);
-        self.wet_at = 0;
-        self.input.clear();
+    fn analyze(&mut self) {
+        let estimate = self.detector.pitch();
+        self.voiced = estimate.is_some();
+        self.target = estimate.map_or(0.0, |hz| {
+            self.detected_period = (f64::from(self.rate) / hz).min(self.delay as f64 - 2.0);
+            let measured = pitch::semitones(hz);
+            self.settings.strength * (self.settings.target(measured) - measured)
+        });
     }
 
     pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
-        let prime = self.lead.lead() * 2;
+        let response = 1.0 - (-1000.0 / (f64::from(self.rate) * self.settings.response_ms)).exp();
+        let glide = 1.0 - (-1000.0 / (f64::from(self.rate) * 8.0)).exp();
+        let harmony_ratio = 2.0_f64.powf(f64::from(self.settings.interval) / 12.0);
         for (l, r) in left.iter_mut().zip(right) {
             let input = [*l, *r];
-            let dry = std::mem::replace(&mut self.dry[self.dry_at], input);
-            self.dry_at = (self.dry_at + 1) % self.dry.len();
-            if self.wet_at < self.block && self.opening == 0 {
-                let n = self.wet_at;
-                *l = dry[0] + (self.left[n] - dry[0]) * self.lead_mix + self.harmony_left[n] * self.harmony_mix;
-                *r = dry[1] + (self.right[n] - dry[1]) * self.lead_mix + self.harmony_right[n] * self.harmony_mix;
-            } else {
-                [*l, *r] = dry;
-            }
-            self.wet_at += 1;
-            self.opening = self.opening.saturating_sub(1);
             self.detector.push(input);
-            if self.head.len() < prime {
-                self.head.extend_from_slice(&input);
-                if self.head.len() == prime {
-                    self.lead.start(&self.head, 1.0);
-                    self.harmony.start(&self.head, 1.0);
-                    // Correct the lead's formants. Keep the harmony's natural transposed spectrum so a wide
-                    // interval does not suppress the new note when its partials move away from the input peaks.
-                    self.lead.preserve_formants();
-                }
-            } else {
-                self.input.extend_from_slice(&input);
-                if self.input.len() == 2 * self.block {
-                    self.render();
-                }
+            self.history[self.at] = input;
+            if self.until_analysis == 0 {
+                self.analyze();
+                self.until_analysis = self.hop;
             }
+            self.until_analysis -= 1;
+            self.correction += (self.target - self.correction) * response;
+            self.period += (self.detected_period - self.period) * glide;
+            let wanted = if self.voiced { 1.0 } else { 0.0 };
+            self.confidence += (wanted - self.confidence) * glide as f32;
+            let dry_at = (self.at + self.history.len() - self.delay) % self.history.len();
+            let mut output = self.history[dry_at];
+            if self.confidence >= 1e-4 {
+                let ratio = 2.0_f64.powf(self.correction / 12.0);
+                let (history, at, delay, period) = (&self.history[..], self.at, self.delay as f64, self.period);
+                if self.settings.strength > 0.0 {
+                    let voice = self.lead.read(history, at, delay, period, ratio);
+                    for (dry, wet) in output.iter_mut().zip(voice) {
+                        *dry += (wet - *dry) * self.confidence;
+                    }
+                }
+                if self.settings.harmony > 0.0 {
+                    let voice = self.harmony.read(history, at, delay, period, ratio * harmony_ratio);
+                    for (out, harmony) in output.iter_mut().zip(voice) {
+                        *out += harmony * self.settings.harmony * self.confidence;
+                    }
+                }
+            } else if !self.voiced {
+                self.confidence = 0.0;
+            }
+            [*l, *r] = output;
+            self.at = (self.at + 1) % self.history.len();
         }
     }
 }
@@ -226,26 +243,46 @@ mod tests {
     #[test]
     fn live_voice_is_corrected_and_harmonized_simultaneously() {
         let mut fx = VocalHarmony::new(RATE, BASE);
-        let mut l: Vec<f32> = (0..RATE * 2)
-            .map(|i| (std::f64::consts::TAU * 429.0 * f64::from(i) / f64::from(RATE)).sin() as f32 * 0.36)
-            .collect();
-        let mut r = l.clone();
-        for (l, r) in l.chunks_mut(189).zip(r.chunks_mut(189)) {
-            fx.process(l, r);
-        }
-        let level = |hz: f64| {
-            let (sine, cosine) = l[48_000..84_000].iter().enumerate().fold((0.0, 0.0), |(s, c), (i, &v)| {
-                let (sin, cos) = (std::f64::consts::TAU * hz * i as f64 / f64::from(RATE)).sin_cos();
-                (s + sin * f64::from(v), c + cos * f64::from(v))
+        assert_eq!(fx.latency(), 960);
+        let level = |data: &[f32], hz: f64| {
+            let (sine, cosine) = data.iter().enumerate().fold((0.0, 0.0), |(s, c), (i, &v)| {
+                let (sn, cs) = (std::f64::consts::TAU * hz * i as f64 / f64::from(RATE)).sin_cos();
+                (s + sn * f64::from(v), c + cs * f64::from(v))
             });
-            sine.hypot(cosine) * 2.0 / 36_000.0
+            sine.hypot(cosine) * 2.0 / data.len() as f64
         };
-        assert!(level(440.0) > 0.18, "corrected lead amplitude: {}", level(440.0));
-        assert!(level(659.255) > 0.07, "harmony amplitude: {}", level(659.255));
-        assert!(level(429.0) < 0.035, "uncorrected amplitude: {}", level(429.0));
-        let disparity = l.iter().zip(&r).map(|(l, r)| (l - r).abs()).fold(0.0f32, f32::max);
-        assert!(disparity < 0.001, "centered stereo disparity: {disparity}");
-        eprintln!("latency={}, lead={:.4}, harmony={:.4}, dry={:.4}", fx.latency(), level(440.0), level(659.255), level(429.0));
+        // A low, harmonically rich vowel, a higher note and a downward correction. Keep streaming between notes.
+        for (note, target) in [(105.0, 110.0), (429.0, 440.0), (548.0, 523.251)] {
+            let mut l: Vec<f32> = (0..RATE * 2).map(|i| {
+                let phase = std::f64::consts::TAU * note * f64::from(i) / f64::from(RATE);
+                (0.31 * phase.sin() + 0.1 * (2.0 * phase).sin() + 0.05 * (5.0 * phase).sin()) as f32
+            }).collect();
+            let mut r: Vec<_> = l.iter().map(|v| v * -0.5).collect();
+            for (l, r) in l.chunks_mut(189).zip(r.chunks_mut(189)) {
+                fx.process(l, r);
+            }
+            let settled = &l[48_000..84_000];
+            let lead = level(settled, target);
+            let harmony = level(settled, target * 2.0_f64.powf(7.0 / 12.0));
+            let old = level(settled, note);
+            assert!(lead > 0.20 && harmony > 0.08 && old < 0.04, "{note}→{target}: {lead:.4}, {harmony:.4}, {old:.4}");
+            let disparity = l.iter().zip(&r).map(|(l, r)| (r + 0.5 * l).abs()).fold(0.0f32, f32::max);
+            assert!(disparity < 1e-6, "stereo image disparity: {disparity}");
+            eprintln!("{note}→{target} Hz: lead={lead:.4}, harmony={harmony:.4}, old={old:.4}");
+        }
+        let mut bits = 0x3412_7856u32;
+        let noise: Vec<_> = (0..RATE).map(|_| {
+            bits ^= bits << 13;
+            bits ^= bits >> 17;
+            bits ^= bits << 5;
+            0.1 * (bits as i32 as f32 / i32::MAX as f32)
+        }).collect();
+        let mut left = noise.clone();
+        let mut right = noise.clone();
+        fx.process(&mut left, &mut right);
+        let offset = fx.latency() as usize;
+        // No corrected copy or harmony should persist into an unvoiced consonant.
+        assert_eq!(&left[12_000..], &noise[12_000 - offset..noise.len() - offset]);
     }
 
     #[test]
