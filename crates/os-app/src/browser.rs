@@ -217,7 +217,7 @@ impl App {
                 let (uid, name) = (e.uid.clone(), e.label.clone());
                 return Some(self.star_plugin(&uid, &name));
             }
-            Item::Sample(p) | Item::Preset(p) | Item::File(p) => p.clone(),
+            Item::Sample(p) | Item::Preset(p) | Item::Sound(p) | Item::File(p) => p.clone(),
             _ => return None,
         };
         let on = if let Some(i) = s.browser_favs.iter().position(|f| f.path == path) {
@@ -316,6 +316,11 @@ impl App {
                 if j == Jump::Sounds {
                     for &(category, _) in crate::presets_ui::SOUNDS {
                         s.browser_open.insert(format!("{key}/{category}"));
+                    }
+                    let user = format!("{key}/{}", view::MY_SOUNDS);
+                    s.browser_open.insert(user.clone());
+                    for plugin in crate::presets_ui::SOUND_INSTRUMENTS {
+                        s.browser_open.insert(format!("{user}/{plugin}"));
                     }
                 }
                 select(s, &key);
@@ -620,7 +625,7 @@ impl App {
                 Win::Mixer => slot(),
                 _ => grid.or(rack),
             },
-            Item::None | Item::File(_) | Item::History(_) | Item::Preset(_) => None,
+            Item::None | Item::File(_) | Item::History(_) | Item::Preset(_) | Item::Sound(_) => None,
         }?;
         Some((win, r))
     }
@@ -654,9 +659,16 @@ impl App {
             return;
         }
         // A preset goes into the plugin under the mouse, or a new instance of its plugin (spec: plugins/presets.md).
-        if let Item::Preset(path) = &item {
-            self.state.message = crate::presets_ui::dropped(self, std::path::Path::new(path));
-            return;
+        match &item {
+            Item::Preset(path) => {
+                self.state.message = crate::presets_ui::dropped(self, std::path::Path::new(path));
+                return;
+            }
+            Item::Sound(path) => {
+                self.state.message = crate::presets_ui::drop_sound(self, std::path::Path::new(path));
+                return;
+            }
+            _ => {}
         }
         // Plugin windows float above the main window: a sample released over one goes into that plugin.
         #[cfg(any(windows, target_os = "macos"))]
@@ -774,7 +786,7 @@ impl App {
                     self.state.message = Some(m);
                 }
             }
-            Item::None | Item::File(_) | Item::History(_) | Item::Preset(_) => {}
+            Item::None | Item::File(_) | Item::History(_) | Item::Preset(_) | Item::Sound(_) => {}
         }
     }
 
@@ -1194,8 +1206,8 @@ pub fn row_menu(s: &crate::app::State, row: &view::Row) -> Vec<PItem> {
         Item::Preset(ref p) if crate::channel_states::is_state_file(std::path::Path::new(p)) => {
             items.push(PItem::new("Add to channel rack", Cmd::ChannelState(crate::channel_states::CsCmd::Add(p.into()))));
         }
-        Item::Preset(_) if view::sound_at(row).is_some() => {
-            items.push(r("Load sound", RowCmd::LoadSound(false)));
+        Item::Sound(_) => {
+            items.push(r("Load sound", RowCmd::LoadSound(false)).key("Enter"));
             items.push(r("Add sound as new channel", RowCmd::LoadSound(true)));
         }
         Item::Preset(ref p) => {
@@ -1222,7 +1234,7 @@ pub fn row_menu(s: &crate::app::State, row: &view::Row) -> Vec<PItem> {
         }
     }
     // Files and plugins can be favorites (§10; folders cannot).
-    if matches!(row.item, Item::Sample(_) | Item::Preset(_) | Item::File(_) | Item::Generator(_) | Item::Effect(_)) {
+    if matches!(row.item, Item::Sample(_) | Item::Preset(_) | Item::Sound(_) | Item::File(_) | Item::Generator(_) | Item::Effect(_)) {
         sep(&mut items);
         items.push(r("Favorite", RowCmd::Favorite).mark(Mark::Check(view::is_favorite(s, row))));
     }

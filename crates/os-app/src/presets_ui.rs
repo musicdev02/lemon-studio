@@ -12,6 +12,8 @@ use crate::playlist::{Cmd, Mark, PItem, Popup};
 #[allow(unused_imports)]
 use crate::presets::*;
 
+pub(crate) const SOUND_INSTRUMENTS: &[&str] = &["Citrus", "Lemon Trio", "Smith"];
+
 /// Original presets organized by sound, using the same bundled files as each instrument's preset list.
 pub(crate) const SOUNDS: &[(&str, &[(&str, &str)])] = &[
     ("Bass", &[("Lemon Trio", "Copper Sub")]),
@@ -32,15 +34,76 @@ pub(crate) fn sound_index(s: &crate::app::State, plugin: &str) -> Option<usize> 
     })
 }
 
-/// Switch a matching rack instrument, or make the sound's stock instrument without opening its editor.
-pub(crate) fn load_sound(app: &mut App, path: &Path, new_channel: bool) -> Option<String> {
-    if !is_factory(path) {
+/// The engine offered by the sound's library folder. The stored UID must match it before loading.
+fn sound_engine(path: &Path) -> Option<&'static str> {
+    use std::path::Component;
+
+    if path.extension().is_none_or(|ext| !ext.eq_ignore_ascii_case(EXT)) {
         return None;
     }
-    let uid = uid_of(path)?;
+    if is_factory(path) {
+        return SOUNDS.iter().find_map(|(category, sounds)| {
+            sounds.iter().find(|(plugin, title)| sound_path(category, plugin, title) == path).map(|(plugin, _)| *plugin)
+        });
+    }
+    let root = root()?;
+    SOUND_INSTRUMENTS.iter().copied().find(|&plugin| {
+        path.strip_prefix(root.join(folder_name(plugin))).is_ok_and(|rest| {
+            let mut parts = rest.components();
+            matches!(parts.next(), Some(Component::Normal(_)))
+                && matches!(parts.next(), None | Some(Component::Normal(_)))
+                && parts.next().is_none()
+        })
+    })
+}
+
+fn valid_sound_state(plugin: &str, blob: &[u8]) -> bool {
+    let Ok(state) = serde_json::from_slice::<serde_json::Value>(crate::plugins::state_json(blob).1) else { return false };
+    if !state.get("version").is_some_and(serde_json::Value::is_string)
+        || !state.get("params").is_some_and(serde_json::Value::is_object)
+        || !state.get("fields").is_some_and(serde_json::Value::is_object)
+    {
+        return false;
+    }
+    match plugin {
+        #[cfg(feature = "stock-citrus")]
+        "Citrus" => citrus::fl_from_plugin_state(blob).is_some_and(|raw| raw.is_empty() || citrus::state::State::from_bytes(&raw).is_some()),
+        #[cfg(feature = "stock-smith")]
+        "Smith" => smith::fl_from_plugin_state(blob).is_some_and(|raw| raw.is_empty() || smith::state::State::from_bytes(&raw).is_some()),
+        #[cfg(feature = "stock-trio")]
+        "Lemon Trio" => lemon_3x_osc::params::fl_from_plugin_state(blob).is_some(),
+        _ => false,
+    }
+}
+
+/// Validates native catalog presets at activation, before touching the rack.
+fn sound_preset(s: &crate::app::State, path: &Path) -> Result<(usize, String), String> {
+    let name = shown_name(path);
+    let engine = sound_engine(path).ok_or_else(|| format!("{name} is outside the instrument sound library"))?;
+    let index = sound_index(s, engine).ok_or_else(|| format!("{engine} is unavailable"))?;
+    let desc = &s.session.plugins.available[index].desc;
+    let uid = desc.uid();
+    let (header, body) = load(path, &uid)?;
+    if header.id.is_empty() || !header.format.eq_ignore_ascii_case(desc.format.as_str()) {
+        return Err(format!("{name} needs a native {engine} preset identity"));
+    }
+    let valid = match body {
+        Body::Params(_) => header.body == PARAMS_BODY,
+        Body::State(blob) => header.body.is_empty() && valid_sound_state(engine, &blob),
+    };
+    if !valid {
+        return Err(format!("{name} has invalid {engine} preset data"));
+    }
+    Ok((index, uid))
+}
+
+/// Switch a matching rack instrument, or make the sound's stock instrument without opening its editor.
+pub(crate) fn load_sound(app: &mut App, path: &Path, new_channel: bool) -> Option<String> {
+    let (index, uid) = match sound_preset(&app.state, path) {
+        Ok(ready) => ready,
+        Err(reason) => return Some(reason),
+    };
     let title = shown_name(path);
-    let plugin = path.parent()?.parent()?.file_name()?.to_str()?;
-    let index = sound_index(&app.state, plugin)?;
     let same = |other: &str| crate::plugins::same_uid(other, &uid);
     let key = app.state.selected_channel;
     let plugins = &mut app.state.session.plugins;
@@ -261,6 +324,7 @@ pub fn save_chosen(app: &mut App, key: usize, target: PathBuf) -> Option<String>
     Some(match save(&target, &h, &state) {
         Ok(()) => {
             app.state.session.plugins.set_preset(key, Some(target.clone()));
+            refresh_preset_directory(app, &target);
             format!("Saved preset {}", shown_name(&target))
         }
         Err(e) => format!("Preset not saved: {e}"),
@@ -287,6 +351,7 @@ pub fn import_chosen(app: &mut App, key: usize, file: PathBuf) -> Option<String>
         if let Err(e) = save_body(&target, &h, body) {
             return Some(format!("Preset not imported: {e}"));
         }
+        refresh_preset_directory(app, &target);
         first.get_or_insert(target);
     }
     let loaded = load_into(app, key, first.as_deref()?);
@@ -304,6 +369,8 @@ pub fn rename_chosen(app: &mut App, key: usize, old: PathBuf, target: PathBuf) -
     }
     Some(match std::fs::rename(&old, &target) {
         Ok(()) => {
+            refresh_preset_directory(app, &old);
+            refresh_preset_directory(app, &target);
             if app.state.session.plugins.presets.get(&key) == Some(&old) {
                 app.state.session.plugins.set_preset(key, Some(target.clone()));
             }
@@ -317,6 +384,7 @@ pub fn rename_chosen(app: &mut App, key: usize, old: PathBuf, target: PathBuf) -
 pub fn delete_chosen(app: &mut App, key: usize, path: PathBuf) -> Option<String> {
     Some(match std::fs::remove_file(&path) {
         Ok(()) => {
+            refresh_preset_directory(app, &path);
             if app.state.session.plugins.presets.get(&key) == Some(&path) {
                 app.state.session.plugins.set_preset(key, None);
             }
@@ -324,6 +392,17 @@ pub fn delete_chosen(app: &mut App, key: usize, path: PathBuf) -> Option<String>
         }
         Err(e) => format!("Preset not deleted: {e}"),
     })
+}
+
+fn refresh_preset_directory(app: &mut App, path: &Path) {
+    if let Some(dir) = path.parent() {
+        let mut cache = app.state.browser_dirs.borrow_mut();
+        cache.remove(dir);
+        if let Some(parent) = dir.parent() {
+            cache.remove(parent);
+        }
+    }
+    app.state.browser_facts.borrow_mut().take();
 }
 
 /// Browse presets: the browser shows, on its All tab, Plugin presets opened at the plugin's folder.
@@ -340,6 +419,13 @@ fn browse(app: &mut App, key: usize) -> Option<String> {
     crate::browser::select(s, &k);
     crate::browser::reveal(s);
     None
+}
+
+pub(crate) fn drop_sound(app: &mut App, path: &Path) -> Option<String> {
+    match sound_preset(&app.state, path) {
+        Ok(_) => dropped(app, path),
+        Err(reason) => Some(reason),
+    }
 }
 
 /// A preset file dropped at the mouse (from the desktop or the browser): into the plugin window under it, the plugin of
@@ -534,6 +620,123 @@ mod tests {
         assert_eq!(reopened.state.session.project.channels[key].id, id);
         assert_eq!(render(&reopened.state.session, key), choir);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "stock-smith")]
+    #[test]
+    fn my_sounds_finds_and_reuses_native_presets_with_payload_validation() {
+        use crate::app::Action;
+        use crate::browser::{self, BCmd, Jump, RowCmd};
+        use crate::keys::Key;
+        use crate::views::browser as view;
+
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // SAFETY: PRESETS_ENV is held until this guard drops.
+                unsafe {
+                    match &self.0 {
+                        Some(value) => std::env::set_var("OPENSTUDIO_PRESETS", value),
+                        None => std::env::remove_var("OPENSTUDIO_PRESETS"),
+                    }
+                }
+            }
+        }
+        let _lock = PRESETS_ENV.lock().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let _restore = Restore(std::env::var_os("OPENSTUDIO_PRESETS"));
+        // SAFETY: every preset test changing this variable takes PRESETS_ENV.
+        unsafe { std::env::set_var("OPENSTUDIO_PRESETS", directory.path()) };
+
+        let setup = || {
+            let mut app = App::new(None);
+            app.state.session.plugins = crate::plugins::Plugins::builtins();
+            app.state.session.plugins.set_rate(44_100);
+            app.browser_jump(Jump::Sounds);
+            app
+        };
+        let mut author = setup();
+        assert!(!view::rows(&author.state).iter().any(|row| row.label == "Rehearsal Bells"));
+        let bell = sound_path("Bells", "Smith", "Lattice Bell");
+        assert!(load_sound(&mut author, &bell, false).unwrap().contains("new channel"));
+        author.host_commands();
+        pending_tick(&mut author);
+        let author_key = author.state.selected_channel;
+        let stored = author.state.session.plugins.state(author_key).unwrap();
+        let raw = smith::fl_from_plugin_state(&stored).unwrap();
+        let mut edited = smith::state::State::from_bytes(&raw).unwrap();
+        edited.ints[smith::state::LEVEL] = 107;
+        edited.comment = "Rehearsal Bells\rLemon Studio\r".into();
+        assert!(author.state.session.plugins.set_state(author_key, &smith::plugin_state_from_fl(&edited.to_bytes())));
+        let target = dir_for("Smith").unwrap().join("Sessions");
+        let saved = target.join("Rehearsal Bells.ospreset");
+        assert_eq!(save_chosen(&mut author, author_key, saved.clone()).as_deref(), Some("Saved preset Rehearsal Bells"));
+
+        let render = |app: &App, key| {
+            let mut plugin = app.state.session.plugins.hosted[&key].plugin.lock().unwrap();
+            plugin.reset();
+            plugin.note_on(0, 60, 0.8);
+            let (mut left, mut right) = (vec![0.0; 8192], vec![0.0; 8192]);
+            plugin.process(44_100, &mut left, &mut right);
+            assert!(left.iter().any(|sample| sample.abs() > 0.02));
+            assert!(left.iter().chain(&right).all(|sample| sample.is_finite()));
+            (left, right)
+        };
+        let expected = render(&author, author_key);
+
+        let search = |app: &mut App, text: &str| {
+            app.browser_jump(Jump::Sounds);
+            assert!(app.browser_act(&Action::BrowserSearch));
+            assert!(app.browser_key(&Key::Character(text.into()), false, false));
+        };
+        // A library already browsed before the save observes the write without a manual reread.
+        search(&mut author, "rehearsal bells");
+        assert!(view::rows(&author.state).iter().any(|row| view::sound_at(row) == Some(saved.as_path())));
+
+        let mut fresh = setup();
+        search(&mut fresh, "rehearsal bells");
+        let mut results = view::rows(&fresh.state).into_iter().filter(|row| row.label == "Rehearsal Bells");
+        let row = results.next().unwrap();
+        assert!(results.next().is_none(), "search offers the catalogue row once");
+        assert_eq!(view::sound_at(&row), Some(saved.as_path()));
+        assert!(row.key.contains("/My sounds/Smith/Sessions/"));
+        let load = BCmd::Row(RowCmd::LoadSound(false));
+        assert!(browser::row_menu(&fresh.state, &row).iter().any(|item| item.cmd == Cmd::Browser(load) && item.enabled));
+        browser::select(&mut fresh.state, &row.key);
+        let start = fresh.state.session.project.channels.len();
+        assert!(fresh.browser_cmd(load).unwrap().contains("new channel"));
+        fresh.host_commands();
+        pending_tick(&mut fresh);
+        let key = fresh.state.selected_channel;
+        let id = fresh.state.session.project.channels[key].id;
+        assert_eq!(render(&fresh, key), expected);
+        assert!(load_sound(&mut fresh, &sound_path("Pads", "Smith", "Glass Choir"), false).is_some());
+        assert_ne!(render(&fresh, key), expected);
+        assert_eq!(fresh.browser_cmd(load).as_deref(), Some("Preset: Rehearsal Bells"));
+        assert_eq!(fresh.state.session.project.channels.len(), start + 1);
+        assert_eq!(fresh.state.session.project.channels[key].id, id);
+        assert_eq!(render(&fresh, key), expected);
+
+        let title = header(&fresh, key).unwrap();
+        let broken = target.join("Broken.ospreset");
+        save(&broken, &title, br#"{"version":"0.0.1","params":{},"fields":{"ogun-state":"\"ff\""}}"#).unwrap();
+        let wrong = target.join("Wrong engine.ospreset");
+        save(&wrong, &Header { id: "clap:org.lemonstudio.citrus".into(), plugin: "Citrus".into(), ..title }, &stored).unwrap();
+        assert!(load_sound(&mut fresh, &broken, true).unwrap().contains("invalid Smith preset data"));
+        assert!(load_sound(&mut fresh, &wrong, true).unwrap().contains("belongs to Citrus"));
+        fresh.browser_drop(view::Item::Sound(broken.to_string_lossy().into_owned()), true);
+        assert!(fresh.state.message.as_deref().unwrap().contains("invalid Smith preset data"));
+        assert!(fresh.state.session.plugins.preset_waits.is_empty());
+        assert_eq!(fresh.state.session.project.channels.len(), start + 1);
+        assert_eq!(render(&fresh, key), expected);
+
+        let renamed = target.join("Rehearsal Finale.ospreset");
+        rename_chosen(&mut fresh, key, saved, renamed.clone()).unwrap();
+        assert!(view::rows(&fresh.state).iter().all(|row| view::sound_at(row).is_none() || row.label != "Rehearsal Bells"));
+        search(&mut fresh, "rehearsal finale");
+        assert!(view::rows(&fresh.state).iter().any(|row| view::sound_at(row) == Some(renamed.as_path())));
+        delete_chosen(&mut fresh, key, renamed).unwrap();
+        assert!(view::rows(&fresh.state).iter().all(|row| view::sound_at(row).is_none() || row.label != "Rehearsal Finale"));
     }
 
     /// A hosted Lemon Sampler on rack row 0, presets in a temp folder (`OPENSTUDIO_PRESETS`, kept while the guard is).

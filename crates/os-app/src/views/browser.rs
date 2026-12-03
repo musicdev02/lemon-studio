@@ -6,6 +6,7 @@
 //! Docked browser (left): four tabs, a tree of the project / plugin database / folders / favorites, drag sources.
 // spec: ui/main-window.md §4, ui/browser.md (§4 options menu, §5 search, §6 dropped folders, §10 favorites, §11 index)
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -47,6 +48,7 @@ pub const PLUGIN_PRESETS: &str = "Plugin presets";
 pub const CHANNEL_PRESETS: &str = "Channel presets";
 pub const MY_PROJECTS: &str = "My projects";
 pub const INSTRUMENT_SOUNDS: &str = "Instrument sounds";
+pub const MY_SOUNDS: &str = "My sounds";
 
 pub fn sound_root() -> String {
     format!("0:{INSTRUMENT_SOUNDS}")
@@ -131,6 +133,8 @@ pub enum Item {
     /// A plugin preset file (any `presets::IMPORT_EXTS` type) or factory preset path: dropped, it loads (spec:
     /// plugins/presets.md "Drag and drop").
     Preset(String),
+    /// A native instrument library preset, validated against its catalogue engine before use.
+    Sound(String),
     /// Lemon Studio's container (its Patcher, `crate::container`): dropped on a slot or channel with Shift, it wraps
     /// the plugin there; without, it puts an empty container there (spec: plugins/patcher/README.md §3.3 "Shift+drop").
     Container,
@@ -196,6 +200,12 @@ pub fn rows(s: &State) -> Vec<Row> {
         return all;
     }
     let q = s.browser_search.to_lowercase();
+    // A sound is also listed in Plugin presets. Search should offer the row with instrument-aware loading.
+    let preferred: HashSet<_> = all.iter().filter_map(|row| match &row.item {
+        Item::Sound(path) if matches(s, row, &q) => Some(path.clone()),
+        _ => None,
+    }).collect();
+    let all: Vec<_> = all.into_iter().filter(|row| !matches!(&row.item, Item::Preset(path) if preferred.contains(path))).collect();
     let hit: Vec<bool> = all.iter().map(|r| matches(s, r, &q)).collect();
     // "Expand folders" (§4): what a found folder holds is listed under it; `inside[i]` = the depth of the found folder
     // row i is in.
@@ -543,7 +553,7 @@ fn plugin_node(s: &State, out: &mut Vec<Row>, parent: &str, label: String, icon:
 /// The selected preset path when a row belongs to the instrument sound catalogue.
 pub fn sound_at(row: &Row) -> Option<&Path> {
     match &row.item {
-        Item::Preset(path) if row.key.starts_with(&format!("{}/", sound_root())) => Some(Path::new(path)),
+        Item::Sound(path) => Some(Path::new(path)),
         _ => None,
     }
 }
@@ -560,8 +570,59 @@ fn sound_rows(s: &State, root: &str, cat: u8, out: &mut Vec<Row>) {
             let active = s.session.plugins.presets.get(&s.selected_channel) == Some(&path);
             out.push(Row {
                 key: format!("{folder}/{label}"), depth: 2, label: label.into(), icon: Icon::FilePreset,
-                cat, open: None, bright: active, item: Item::Preset(path.to_string_lossy().into_owned()), path: None,
+                cat, open: None, bright: active, item: Item::Sound(path.to_string_lossy().into_owned()), path: None,
             });
+        }
+    }
+    user_sound_rows(s, root, cat, out);
+}
+
+fn user_sound_rows(s: &State, root: &str, cat: u8, out: &mut Vec<Row>) {
+    let Some(preset_root) = crate::presets::root() else { return };
+    if !section(s, root, MY_SOUNDS, Icon::Folder, cat, out) {
+        return;
+    }
+    let parent = format!("{root}/{MY_SOUNDS}");
+    let native_file = |entry: &Entry| !entry.dir && entry.path.extension().is_some_and(|e| e.eq_ignore_ascii_case(crate::presets::EXT));
+    let folder = |out: &mut Vec<Row>, key: &str, label: &str, depth: u8, path: &Path| {
+        let open = is_open(s, key);
+        let icon = if open { Icon::FolderOpen } else { Icon::Folder };
+        out.push(Row { key: key.into(), depth, label: label.into(), icon, cat: FOLDER, open: Some(open), bright: open, item: Item::None, path: Some(path.to_path_buf()) });
+        open
+    };
+    let sound = |out: &mut Vec<Row>, key: &str, depth: u8, entry: &Entry| {
+        let active = s.session.plugins.presets.get(&s.selected_channel) == Some(&entry.path);
+        out.push(Row {
+            key: format!("{key}/{}", entry.name), depth, label: crate::presets::shown_name(&entry.path),
+            icon: Icon::FilePreset, cat, open: None, bright: active,
+            item: Item::Sound(entry.path.to_string_lossy().into_owned()), path: Some(entry.path.clone()),
+        });
+    };
+    for &plugin in crate::presets_ui::SOUND_INSTRUMENTS {
+        if crate::presets_ui::sound_index(s, plugin).is_none() {
+            continue;
+        }
+        let path = preset_root.join(crate::presets::folder_name(plugin));
+        let entries = list_dir(s, &path);
+        if entries.is_empty() {
+            continue;
+        }
+        let key = format!("{parent}/{plugin}");
+        if !folder(out, &key, plugin, 2, &path) {
+            continue;
+        }
+        for entry in entries.iter() {
+            if native_file(entry) {
+                sound(out, &key, 3, entry);
+            } else if entry.dir {
+                let nested = list_dir(s, &entry.path);
+                let child_key = format!("{key}/{}", entry.name);
+                if nested.iter().any(native_file) && folder(out, &child_key, &entry.name, 3, &entry.path) {
+                    for entry in nested.iter().filter(|entry| native_file(entry)) {
+                        sound(out, &child_key, 4, entry);
+                    }
+                }
+            }
         }
     }
 }
@@ -701,7 +762,7 @@ pub fn is_favorite(s: &State, row: &Row) -> bool {
     match &row.item {
         Item::Generator(i) => s.plugdb.lists.gens.iter().any(|e| e.index == *i && e.favorite),
         Item::Effect(i) => s.plugdb.lists.fx.iter().any(|e| e.index == *i && e.favorite),
-        Item::Sample(p) | Item::Preset(p) | Item::File(p) => s.browser_favs.iter().any(|f| f.path == *p),
+        Item::Sample(p) | Item::Preset(p) | Item::Sound(p) | Item::File(p) => s.browser_favs.iter().any(|f| f.path == *p),
         _ => false,
     }
 }
