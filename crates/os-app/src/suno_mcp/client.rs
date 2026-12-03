@@ -4,7 +4,7 @@
 
 //! A blocking MCP client used only on the panel's network worker.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read};
 use std::time::{Duration, Instant};
 
@@ -15,6 +15,9 @@ use ureq::tls::{Certificate, RootCerts, TlsConfig, TlsProvider};
 
 use super::oauth::Credentials;
 
+mod headers;
+
+const STATELESS: &str = "2026-07-28";
 const PROTOCOLS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_RPC_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_TOOLS: usize = 256;
@@ -23,15 +26,23 @@ const MAX_PAGES: usize = 16;
 pub(super) enum Failure {
     Authorize(super::oauth::Challenge),
     Http(u16),
+    Rpc { code: Option<i64>, message: String },
     Other(String),
 }
 
 impl Failure {
+    fn can_try_discovery(&self) -> bool {
+        matches!(self, Self::Http(400 | 404 | 405) | Self::Rpc { code: Some(-32601 | -32020 | -32022), .. })
+    }
+
     pub fn message(self) -> String {
         match self {
             Self::Authorize(_) => "The server denied access. Check the token or sign in again.".into(),
             Self::Http(status) => format!("MCP server returned HTTP {status}"),
-            Self::Other(error) => error,
+            Self::Rpc { code: Some(-32021), message } => format!(
+                "This server requires interactive client capabilities Lemon Studio does not support. {message}"
+            ),
+            Self::Rpc { message, .. } | Self::Other(message) => message,
         }
     }
 }
@@ -64,6 +75,7 @@ pub(super) struct Client {
     version: Option<String>,
     session: Option<String>,
     next_id: u64,
+    tool_headers: BTreeMap<String, Vec<headers::Field>>,
     legacy_stream: Option<BufReader<ureq::BodyReader<'static>>>,
 }
 
@@ -119,6 +131,7 @@ impl Client {
             version: None,
             session: None,
             next_id: 1,
+            tool_headers: BTreeMap::new(),
             legacy_stream: None,
         };
         let initialize = |protocol| {
@@ -128,9 +141,20 @@ impl Client {
             })
         };
         let (result, headers) = match client.request("initialize", initialize(PROTOCOLS[0])) {
-            Err(Failure::Http(404 | 405)) => {
-                client.open_legacy_stream()?;
-                client.request("initialize", initialize(PROTOCOLS[3]))?
+            Err(initial) if initial.can_try_discovery() => {
+                client.version = Some(STATELESS.into());
+                match client.discover() {
+                    Ok(tools) => {
+                        let tools = if tools { client.list_tools()? } else { Vec::new() };
+                        return Ok((client, tools));
+                    }
+                    Err(Failure::Http(400 | 404 | 405)) if matches!(initial, Failure::Http(400 | 404 | 405)) => {
+                        client.version = None;
+                        client.open_legacy_stream()?;
+                        client.request("initialize", initialize(PROTOCOLS[3]))?
+                    }
+                    Err(error) => return Err(error),
+                }
             }
             other => other?,
         };
@@ -140,9 +164,22 @@ impl Client {
             .ok_or("The server returned an unsupported MCP version")?;
         client.version = Some(version.to_owned());
         client.session = headers.get("mcp-session-id").and_then(|s| s.to_str().ok()).map(str::to_owned);
-        client.send(&json!({"jsonrpc":"2.0", "method":"notifications/initialized"}))?;
+        check_http(&client.send(&json!({"jsonrpc":"2.0", "method":"notifications/initialized"}))?)?;
         let tools = client.list_tools()?;
         Ok((client, tools))
+    }
+
+    fn discover(&mut self) -> Result<bool, Failure> {
+        let (result, _) = self.request("server/discover", json!({}))?;
+        if !result["supportedVersions"].as_array().is_some_and(|versions| versions.iter().any(|v| v == STATELESS)) {
+            return Err("The server returned an unsupported MCP version".into());
+        }
+        let capabilities = result["capabilities"].as_object().ok_or("The server returned invalid MCP capabilities")?;
+        Ok(capabilities.contains_key("tools"))
+    }
+
+    fn stateless(&self) -> bool {
+        self.version.as_deref() == Some(STATELESS)
     }
 
     fn open_legacy_stream(&mut self) -> Result<(), Failure> {
@@ -190,14 +227,29 @@ impl Client {
         let mut tools = Vec::new();
         let mut cursor = None::<String>;
         let mut seen = BTreeSet::new();
+        let mut count = 0;
         for _ in 0..MAX_PAGES {
             let params = cursor.take().map_or_else(|| json!({}), |cursor| json!({"cursor": cursor}));
             let (result, _) = self.request("tools/list", params)?;
             let page: Vec<Tool> = serde_json::from_value(result["tools"].clone())
                 .map_err(|_| "The server returned an invalid tool list")?;
-            tools.extend(page.into_iter().filter(|tool| !tool.name.is_empty() && tool.name.len() <= 256));
-            if tools.len() > MAX_TOOLS {
+            count += page.len();
+            if count > MAX_TOOLS {
                 return Err("The server offers too many tools".into());
+            }
+            for tool in page.into_iter().filter(|tool| !tool.name.is_empty() && tool.name.len() <= 256) {
+                if self.stateless() {
+                    if self.tool_headers.contains_key(&tool.name) {
+                        continue;
+                    }
+                    let Ok(fields) = headers::fields(&tool.schema) else {
+                        // A malformed annotation invalidates this definition, not the other tools on the page.
+                        eprintln!("MCP tool {:?} has invalid x-mcp-header annotations", tool.name);
+                        continue;
+                    };
+                    self.tool_headers.insert(tool.name.clone(), fields);
+                }
+                tools.push(tool);
             }
             let Some(next) = result["nextCursor"].as_str().filter(|next| !next.is_empty()) else { return Ok(tools) };
             if next.len() > 4_096 || !seen.insert(next.to_owned()) {
@@ -209,6 +261,9 @@ impl Client {
     }
 
     pub fn call(&mut self, tool: &str, arguments: Value) -> Result<Value, String> {
+        if self.stateless() && !self.tool_headers.contains_key(tool) {
+            return Err("This tool is unavailable from the server's current list".into());
+        }
         self.request("tools/call", json!({"name": tool, "arguments": arguments}))
             .map(|(result, _)| result)
             .map_err(Failure::message)
@@ -243,6 +298,26 @@ impl Client {
         if let Some(version) = &self.version {
             request = request.header("MCP-Protocol-Version", version.as_str());
         }
+        if self.stateless() {
+            let method = data["method"].as_str().ok_or("The MCP request is missing its method")?;
+            let params = &data["params"];
+            request = request.header("Mcp-Method", method);
+            let name = match method {
+                "tools/call" | "prompts/get" => params["name"].as_str(),
+                "resources/read" => params["uri"].as_str(),
+                _ => None,
+            };
+            if let Some(name) = name {
+                request = request.header("Mcp-Name", headers::encode(name));
+                if method == "tools/call" && let Some(fields) = self.tool_headers.get(name) {
+                    for field in fields {
+                        if let Some(value) = field.value(&params["arguments"])? {
+                            request = request.header(field.name.clone(), value);
+                        }
+                    }
+                }
+            }
+        }
         if let Some(session) = &self.session {
             request = request.header("Mcp-Session-Id", session.as_str());
         }
@@ -251,44 +326,83 @@ impl Client {
         }
         let response =
             request.config().http_status_as_error(false).build().send(data.to_string()).map_err(network_error)?;
-        check_http(&response)?;
+        check_authorization(&response)?;
         Ok(response)
     }
 
-    fn request(&mut self, method: &str, params: Value) -> Result<(Value, HeaderMap), Failure> {
+    fn request(&mut self, method: &str, mut params: Value) -> Result<(Value, HeaderMap), Failure> {
         let id = self.next_id;
         self.next_id += 1;
+        if self.stateless() {
+            params["_meta"] = json!({
+                "io.modelcontextprotocol/protocolVersion": STATELESS,
+                "io.modelcontextprotocol/clientInfo": {"name": "Lemon Studio", "version": env!("CARGO_PKG_VERSION")},
+                "io.modelcontextprotocol/clientCapabilities": {}
+            });
+        }
         let response = self.send(&json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params}))?;
         let (parts, body) = response.into_parts();
+        if !parts.status.is_success() {
+            let status = parts.status.as_u16();
+            if matches!(status, 400 | 404 | 405) {
+                // Modern HTTP compatibility errors may carry a JSON-RPC error in a non-2xx response.
+                if let Ok(value) = read_json(body) && let Some(error) = rpc_error(&value, id) {
+                    return Err(error);
+                }
+            }
+            return Err(Failure::Http(status));
+        }
         let value = if let Some(stream) = &mut self.legacy_stream {
             sse_response(stream, id)?
         } else if is_sse(&parts.headers) {
             sse_response(&mut BufReader::new(body.into_reader()), id)?
         } else {
-            let mut bytes = Vec::new();
-            body.into_reader()
-                .take(MAX_RPC_BYTES + 1)
-                .read_to_end(&mut bytes)
-                .map_err(|_| "Could not read the MCP response")?;
-            if bytes.len() as u64 > MAX_RPC_BYTES {
-                return Err("The MCP response was too large".into());
-            }
-            serde_json::from_slice(&bytes).map_err(|_| "The server did not return a JSON-RPC response")?
+            read_json(body)?
         };
         if value["jsonrpc"] != "2.0" || value["id"].as_u64() != Some(id) {
             return Err("The server returned a response for a different request".into());
         }
-        if let Some(error) = value.get("error") {
-            let error = error["message"].as_str().unwrap_or("The server rejected the request");
-            return Err(Failure::Other(error.chars().filter(|c| !c.is_control()).take(500).collect()));
+        if let Some(error) = rpc_error(&value, id) {
+            return Err(error);
         }
         let Value::Object(mut object) = value else { return Err("The server returned an invalid response".into()) };
         let value = object.remove("result").ok_or("The server did not return an MCP result")?;
+        if self.stateless() {
+            let result = value.as_object().ok_or("The server returned an invalid MCP result")?;
+            match result.get("resultType") {
+                Some(kind) if kind == "input_required" => return Err(
+                    "The server requested additional interactive input. Lemon Studio cannot continue this request.".into()
+                ),
+                Some(kind) if kind != "complete" => return Err("The server returned an unsupported MCP result type".into()),
+                _ => {}
+            }
+        }
         Ok((value, parts.headers))
     }
 }
 
-fn check_http(response: &ureq::http::Response<ureq::Body>) -> Result<(), Failure> {
+fn read_json(body: ureq::Body) -> Result<Value, Failure> {
+    let mut bytes = Vec::new();
+    body.into_reader()
+        .take(MAX_RPC_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "Could not read the MCP response")?;
+    if bytes.len() as u64 > MAX_RPC_BYTES {
+        return Err("The MCP response was too large".into());
+    }
+    serde_json::from_slice(&bytes).map_err(|_| "The server did not return a JSON-RPC response".into())
+}
+
+fn rpc_error(value: &Value, id: u64) -> Option<Failure> {
+    if value["jsonrpc"] != "2.0" || value["id"].as_u64() != Some(id) {
+        return None;
+    }
+    let error = value.get("error")?;
+    let message = error["message"].as_str().unwrap_or("The server rejected the request");
+    Some(Failure::Rpc { code: error["code"].as_i64(), message: message.chars().filter(|c| !c.is_control()).take(500).collect() })
+}
+
+fn check_authorization(response: &ureq::http::Response<ureq::Body>) -> Result<(), Failure> {
     if response.status().as_u16() == 401 {
         let header = response
             .headers()
@@ -299,6 +413,11 @@ fn check_http(response: &ureq::http::Response<ureq::Body>) -> Result<(), Failure
             .unwrap_or_default();
         return Err(Failure::Authorize(super::oauth::Challenge::parse(header)));
     }
+    Ok(())
+}
+
+fn check_http(response: &ureq::http::Response<ureq::Body>) -> Result<(), Failure> {
+    check_authorization(response)?;
     if !response.status().is_success() {
         return Err(Failure::Http(response.status().as_u16()));
     }

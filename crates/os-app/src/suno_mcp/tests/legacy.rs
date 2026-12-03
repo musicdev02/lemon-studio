@@ -21,6 +21,11 @@ fn expect_old_server(listener: &TcpListener, endpoint: &str) -> TcpStream {
     respond(stream, "405 Method Not Allowed", "application/json", "", b"{}");
 
     let (stream, request) = receive(listener);
+    assert!(request.line.starts_with("POST /sse "));
+    assert_eq!(request.body["method"], "server/discover");
+    respond(stream, "405 Method Not Allowed", "application/json", "", b"{}");
+
+    let (stream, request) = receive(listener);
     assert!(request.line.starts_with("GET /sse "));
     assert_eq!(request.headers["authorization"], "Bearer legacy-token");
     events(stream, endpoint)

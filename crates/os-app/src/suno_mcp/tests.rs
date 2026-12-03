@@ -18,6 +18,8 @@ use crate::keys::{Key, NamedKey};
 mod auth;
 #[path = "tests/legacy.rs"]
 mod legacy;
+#[path = "tests/stateless.rs"]
+mod stateless;
 
 fn wav() -> Vec<u8> {
     const FRAMES: u32 = 4_096;
