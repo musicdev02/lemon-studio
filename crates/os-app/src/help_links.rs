@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -27,9 +28,8 @@ pub const TUTORIALS: [(&str, &str); 5] = [
 /// The wiki's overview of Lemon Studio's own plugins.
 pub const PLUGINS_URL: &str = "https://getlemonstudio.app/wiki/plugins/";
 
-/// The wiki's page on each of Lemon Studio's own plugins that can sit in a mixer slot, as (plugin, page under
-/// `PLUGINS_URL`).
-const PLUGIN_PAGES: [(&str, &str); 29] = [
+/// Plugin guides as paths relative to the wiki index or full URLs.
+const PLUGIN_PAGES: [(&str, &str); 30] = [
     ("Lemon Sampler", "instruments/lemon-sampler"),
     ("Lemon Trio", "instruments/lemon-trio"),
     ("Citrus", "instruments/citrus"),
@@ -55,16 +55,17 @@ const PLUGIN_PAGES: [(&str, &str); 29] = [
     ("Lemon Phaser", "effects/lemon-phaser"),
     ("Lemon Vocoder", "effects/lemon-vocoder"),
     ("Lemon Drop", "effects/lemon-drop"),
+    ("Lemon Step Gate", "https://github.com/ItsAlphaNeon/Lemon-Studio/blob/codex-dex/docs/plugins/lemon-step-gate.md"),
     ("Lemon Peak Controller", "controllers/lemon-peak-controller"),
     ("Lemon Formula Controller", "controllers/lemon-formula-controller"),
     ("Tesla", "tools/tesla"),
     ("Lemon Container", "tools/lemon-container"),
 ];
 
-/// A plugin menu's Help for Lemon Studio's own plugin `name`: its page in the wiki, or the wiki's overview of them if
-/// it has none.
+/// The plugin menu's guide for `name` or the wiki's plugin overview.
 pub fn plugin_page(name: &str) -> String {
     match PLUGIN_PAGES.iter().find(|&&(plugin, _)| plugin == name) {
+        Some((_, page)) if page.starts_with("https://") => (*page).to_owned(),
         Some((_, page)) => format!("{PLUGINS_URL}{page}/"),
         None => PLUGINS_URL.to_owned(),
     }
