@@ -70,7 +70,55 @@ pub fn loaded(app: &mut App) {
     if samples.is_empty() && plugins.is_empty() && unreadable.is_empty() {
         return;
     }
-    app.show_msg(missing_box(&samples, &plugins, &unreadable));
+    let slicex = crate::slicer::recoverable_slicex(&app.state.session).next().is_some();
+    app.show_msg(missing_box(&samples, &plugins, &unreadable, slicex));
+}
+
+pub fn pick_slicex(app: &mut App) {
+    use crate::playlist::{Cmd, PItem, Popup};
+    crate::control_ui::settle_ids(&mut app.state);
+    let choices: Vec<_> = crate::slicer::recoverable_slicex(&app.state.session)
+        .map(|(row, ch)| (ch.id.0, crate::edit::rack::channel_name(&app.state.session, row))).collect();
+    if let [(owner, _)] = choices.as_slice() {
+        return pick_slicex_loop(app, *owner);
+    }
+    if !choices.is_empty() {
+        let (x, y) = app.mouse;
+        let items = choices.into_iter().map(|(id, name)| PItem::new(name, Cmd::RecoverSlicex(id))).collect();
+        app.state.playlist.popup = Some(Popup { x, y, items, sub: None, scroll: [0; 2] });
+        app.invalidate();
+    }
+}
+
+pub fn pick_slicex_loop(app: &mut App, owner: u32) {
+    use crate::filedlg::{FileDlg, Mode};
+    let Some((row, _)) = crate::slicer::recoverable_slicex(&app.state.session).find(|(_, ch)| ch.id.0 == owner) else { return };
+    let name = crate::edit::rack::channel_name(&app.state.session, row);
+    let start = app.state.session.path.as_deref().and_then(Path::parent);
+    let dlg = FileDlg::new(Mode::Open, &format!("Choose marked WAV for {name}"), "marked loop", Then::RecoverSlicex(owner))
+        .filter("WAV audio", &["wav"]).start(start);
+    app.file_dialog(dlg);
+}
+
+pub fn recover_slicex(app: &mut App, owner: u32, path: &Path) {
+    #[cfg(feature = "stock-slicer")]
+    {
+        match crate::follow::around(&mut app.state, |s| crate::slicer::recover_slicex(&mut s.session, owner, path)) {
+            Ok(row) => {
+                app.state.selected_channel = row;
+                app.state.rack.select_only(row);
+                app.state.message = Some("Copied notes to Lemon Slicer. The original Slicex is muted and kept.".into());
+            }
+            Err(e) => {
+                let message = spans(&[&e]);
+                app.show_msg(Msg::new(Kind::Warning, "Could not recover Slicex", message,
+                    &[Answer::Yes, Answer::Cancel], Then::RecoverSlicex(owner)).labelled(&["Choose another WAV...", "Cancel"]));
+            }
+        }
+        app.invalidate();
+    }
+    #[cfg(not(feature = "stock-slicer"))]
+    let _ = (app, owner, path);
 }
 
 /// Find samples...: a folder picker, starting in the project's folder.
@@ -210,14 +258,77 @@ pub mod tests {
     fn the_box_lists_what_is_missing() {
         let s = vec!["b.wav".to_string(), "a.wav".into(), "b.wav".into()];
         let p = vec!["Serum".to_string()];
-        let m = missing_box(&s, &p, &[]);
+        let m = missing_box(&s, &p, &[], false);
         assert!(m.plain().contains("Samples (2): a.wav, b.wav"), "{}", m.plain());
         assert!(m.plain().contains("Plugins (1): Serum"));
         assert_eq!(m.label(0), "Find samples...");
-        let m = missing_box(&[], &p, &[]);
+        let m = missing_box(&[], &p, &[], false);
         assert_eq!(m.buttons, vec![Answer::Ok]);
         let many: Vec<String> = (0..12).map(|i| format!("s{i:02}.wav")).collect();
-        assert!(missing_box(&many, &[], &[]).plain().contains("s07.wav and 4 more"));
+        assert!(missing_box(&many, &[], &[], false).plain().contains("s07.wav and 4 more"));
+        let recovery = missing_box(&s, &["Slicex".into()], &[], true);
+        assert_eq!(recovery.label(1), "Recover Slicex...");
+        assert!(recovery.plain().contains("WAV cue markers"));
+        assert_eq!(recovery.escape(), Answer::Cancel);
+    }
+
+    #[cfg(feature = "stock-slicer")]
+    #[test]
+    fn missing_dialog_recovers_slicex_through_its_file_picker() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = crate::projects::test_project();
+        p.channels.truncate(1);
+        p.channels[0].kind = os_model::ChannelKind::Plugin;
+        p.channels[0].plugin = Some("Slicex".into());
+        p.channels[0].plugin_state = Some(vec![0xDE, 0xAD]);
+        p.patterns[0].notes = vec![os_model::Note::step(0, 0)];
+        let mut wave = wav(4096);
+        let unmarked = dir.path().join("Unmarked.wav");
+        std::fs::write(&unmarked, &wave).unwrap();
+        let marked = dir.path().join("Marked.wav");
+        wave.extend(b"cue ");
+        wave.extend(28u32.to_le_bytes());
+        wave.extend(1u32.to_le_bytes());
+        wave.extend(1u32.to_le_bytes());
+        wave.extend(0u32.to_le_bytes());
+        wave.extend(b"data");
+        wave.extend([0; 12]);
+        let size = (wave.len() - 8) as u32;
+        wave[4..8].copy_from_slice(&size.to_le_bytes());
+        std::fs::write(&marked, &wave).unwrap();
+        let path = dir.path().join("Opaque.flp");
+        std::fs::write(&path, os_flp::project::create(&p).unwrap().to_bytes().unwrap()).unwrap();
+
+        let mut app = App::new(None);
+        app.open(path);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.loading() {
+            assert!(Instant::now() < deadline);
+            app.plugin_tick();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(app.top_message().unwrap().1.contains("Recover Slicex..."));
+        crate::dialog::fake::live(true);
+        let pick = |app: &mut App, name: &str| {
+            use crate::dialog::{Body, DHit};
+            app.dialog_click(DHit::Button(0));
+            let Body::File(dialog) = &app.state.dialogs.last().unwrap().body else { panic!("expected WAV picker") };
+            assert_eq!(dialog.dir, dir.path());
+            let row = dialog.entries.iter().position(|entry| entry.name == name).unwrap();
+            app.dialog_click(DHit::Row(row));
+            app.dialog_click(DHit::Accept);
+        };
+        pick(&mut app, "Unmarked.wav");
+        assert!(app.top_message().unwrap().1.contains("cue markers"));
+        assert_eq!(app.state.session.history.done(), 0);
+        pick(&mut app, "Marked.wav");
+        crate::dialog::fake::live(false);
+        assert!(!app.modal_open());
+        assert_eq!(app.state.selected_channel, 1);
+        assert_eq!(app.state.session.history.done(), 1);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Recover Slicex notes"));
+        assert!(app.state.session.project.channels[0].enabled);
+        assert_eq!(app.state.session.project.channels[0].plugin_state.as_deref(), Some(&[0xDE, 0xAD][..]));
     }
 
     #[test]
@@ -567,7 +678,7 @@ pub mod tests {
 }
 
 /// The box: what is missing, that the project keeps it, and Find samples... when samples are missing.
-pub fn missing_box(samples: &[String], plugins: &[String], unreadable: &[String]) -> Msg {
+pub fn missing_box(samples: &[String], plugins: &[String], unreadable: &[String], slicex: bool) -> Msg {
     let count = |v: &[String]| v.iter().collect::<HashSet<_>>().len();
     let mut parts: Vec<String> = vec![if unreadable.is_empty() {
         "Some files this project uses were not found. The project keeps them: saving it does not remove them.\n".into()
@@ -589,11 +700,24 @@ pub fn missing_box(samples: &[String], plugins: &[String], unreadable: &[String]
     if !samples.is_empty() {
         parts.push("\n\nFind samples... searches a folder you choose and its subfolders for matching sample paths.".into());
     }
+    if slicex {
+        parts.push("\n\nRecover Slicex... copies notes and mixer routing to a Lemon Slicer using the WAV cue markers in a loop you choose. The original channel is muted with its Slicex edits kept there.".into());
+    }
     let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
     let text = spans(&parts);
-    if samples.is_empty() {
-        let title = if plugins.is_empty() && !unreadable.is_empty() { "Unreadable project samples" } else { "Missing project files" };
-        return Msg::new(Kind::Warning, title, text, &[Answer::Ok], Then::MissingFiles);
+    let mut buttons = Vec::new();
+    let mut labels = Vec::new();
+    if !samples.is_empty() {
+        buttons.push(Answer::Yes);
+        labels.push("Find samples...");
     }
-    Msg::new(Kind::Warning, "Missing project files", text, &[Answer::Yes, Answer::Ok], Then::MissingFiles).labelled(&["Find samples...", "OK"])
+    if slicex {
+        buttons.push(Answer::No);
+        labels.push("Recover Slicex...");
+    }
+    // Esc must dismiss the warning rather than invoke the action on its No button.
+    buttons.push(if slicex { Answer::Cancel } else { Answer::Ok });
+    labels.push("OK");
+    let title = if plugins.is_empty() && samples.is_empty() && !unreadable.is_empty() { "Unreadable project samples" } else { "Missing project files" };
+    Msg::new(Kind::Warning, title, text, &buttons, Then::MissingFiles).labelled(&labels)
 }

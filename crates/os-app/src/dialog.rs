@@ -79,10 +79,11 @@ pub enum Then {
     /// The Chop dialog's folder button (spec: ui/piano-chop.md §1).
     ChopPattern,
     PluginFolder,
-    /// The missing files box (`crate::missing`): Find samples... (Yes) or OK.
+    /// The missing files box: find samples (Yes), recover Slicex (No), or OK.
     MissingFiles,
     /// The folder the missing samples are looked for in.
     SampleFolder,
+    RecoverSlicex(u32),
     /// FILE ▸ Export ▸ Zipped loop package...: the zip file (`crate::zipped`).
     ExportZip,
     /// Save preset as... for the plugin with this key (`plugins::Plugins::hosted`).

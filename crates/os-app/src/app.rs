@@ -2467,6 +2467,15 @@ impl App {
             Then::MissingFiles => {
                 if reply == Reply::Button(Answer::Yes) {
                     crate::missing_ui::pick_folder(self);
+                } else if reply == Reply::Button(Answer::No) {
+                    crate::missing_ui::pick_slicex(self);
+                }
+            }
+            Then::RecoverSlicex(owner) => {
+                if let Some(path) = file {
+                    crate::missing_ui::recover_slicex(self, owner, &path);
+                } else if reply == Reply::Button(Answer::Yes) {
+                    crate::missing_ui::pick_slicex_loop(self, owner);
                 }
             }
             Then::SampleFolder => {

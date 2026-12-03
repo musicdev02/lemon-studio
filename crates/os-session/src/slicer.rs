@@ -33,6 +33,75 @@ pub fn is_slicer(ch: &Channel) -> bool {
     ch.kind == ChannelKind::Plugin && ch.plugin.as_deref().is_some_and(is_file_name)
 }
 
+/// Enabled Slicex channels for which no instrument is playing.
+pub fn recoverable_slicex(s: &crate::session::Session) -> impl Iterator<Item = (usize, &Channel)> {
+    let available = cfg!(feature = "stock-slicer") && !crate::project_plugins::native_first()
+        && recovery_slicer(&s.plugins).is_some();
+    s.project.channels.iter().enumerate().filter(move |(row, ch)| {
+        available && ch.enabled && ch.kind == ChannelKind::Plugin
+            && ch.plugin.as_deref().is_some_and(|name| name.eq_ignore_ascii_case("Slicex"))
+            && !s.hosted_rows.contains(row)
+    })
+}
+
+fn recovery_slicer(plugins: &Plugins) -> Option<usize> {
+    plugins.available.iter().position(|p| p.desc.name == LEMON_SLICER && crate::project_plugins::is_builtin(&p.desc))
+}
+
+/// Recover the notes with cuts from a user's marked loop. Preserve the original Slicex state on its muted channel.
+#[cfg(feature = "stock-slicer")]
+pub fn recover_slicex(s: &mut crate::session::Session, owner: u32, path: &std::path::Path) -> Result<usize, String> {
+    use crate::control::command::{Command, Region, Taken};
+    let (source, original) = recoverable_slicex(s).find(|(_, ch)| ch.id.0 == owner)
+        .ok_or("This Slicex channel is no longer available to recover")?;
+    let channel = original.index;
+    let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+    let path = path.to_str().filter(|path| path.len() <= u8::MAX as usize)
+        .ok_or("Choose a loop whose path fits in the Slicer preset")?;
+    let (state, _) = lemon_slicer::marked_file_state(path)?;
+    for note in s.project.patterns.iter().flat_map(|p| &p.notes).filter(|n| n.channel == channel) {
+        if note.key >= 128 || state.slice_for(i32::from(note.key)).is_none() {
+            return Err(format!("The loop has no marked slice on note key {}. The first slice maps to C5 (key 60).", note.key));
+        }
+    }
+    let raw = state.to_bytes();
+    let plugin_index = recovery_slicer(&s.plugins).ok_or("Lemon Slicer is not available")?;
+    let (plugin, _) = s.plugins.instantiate(plugin_index, Some(&plugin_state(&s.settings, &raw)))?;
+    let accepted = plugin.lock().ok().and_then(|p| p.save_state())
+        .and_then(|saved| lemon_slicer::params::fl_from_plugin_state(&saved));
+    if accepted.as_deref() != Some(&raw) {
+        return Err("Lemon Slicer could not load the marked loop".into());
+    }
+    crate::history::settle(s);
+    let before = Taken::of(s, Region::Project).ok_or("Could not start project edit")?;
+    s.link_moves.clear();
+    let row = crate::edit::rack::clone_channel_in(s, source, true);
+    let project = s.project.get_mut();
+    let destination = &mut project.channels[row];
+    destination.name = destination.name.take().map(|name| format!("{name} (Lemon Slicer)"));
+    destination.plugin = Some(FILE_NAME.into());
+    destination.plugin_state = Some(raw);
+    destination.sample_path = None;
+    let new_index = destination.index;
+    project.channels[source].enabled = false;
+    for pattern in &mut project.patterns {
+        let notes: Vec<_> = pattern.notes.iter().filter(|n| n.channel == channel)
+            .map(|n| os_model::Note { id: os_model::Id::NONE, channel: new_index, ..*n }).collect();
+        pattern.notes.extend(notes);
+    }
+    s.touched.notes = true;
+    s.plugins.hosted.insert(row, crate::plugins::Hosted::new(plugin));
+    s.hosted_rows.push(row);
+    s.transport.set_instruments(s.plugins.instruments());
+    s.dirty = true;
+    // Project edits preserve the current mute lights, so the original channel's mute has its own undo command.
+    crate::history::record(s, "Recover Slicex notes", crate::history::Snap::Commands(vec![
+        Command::Put(Box::new(before)), Command::Put(Box::new(Taken::Mutes(vec![(owner, true)]))),
+    ]));
+    crate::history::done_with(s);
+    Ok(row)
+}
+
 pub struct LoadedLoop {
     pub state: Vec<u8>,
     pub slices: usize,
@@ -194,6 +263,109 @@ mod tests {
     use super::*;
     use lemon_slicer::state::{Slice, State, H_BEATS, H_BPM};
     use os_engine::SharedInstrument;
+
+    #[test]
+    fn recover_slicex_copies_notes_to_marked_audio_and_preserves_the_original() {
+        use crate::{history, plugins::Plugins, project_io, session::Session, settings_file::SettingsStore, transport::Transport};
+        use os_engine::{Engine, PlayMode, SampleLibrary};
+        use os_model::{Id, Note, Pattern};
+
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("Slicex.flp");
+        let wave = dir.path().join("Marked.wav");
+        let unmarked = dir.path().join("No cues.wav");
+        let native = dir.path().join("Recovered.lemon");
+        let mut wav = Vec::new();
+        let pcm: Vec<_> = [0.4, 0.0].repeat(4000).into_iter().chain([0.0, -0.3].repeat(4000)).collect();
+        os_engine::wav::write_f32_stereo(&mut wav, 48000, &pcm).unwrap();
+        std::fs::write(&unmarked, &wav).unwrap();
+        wav.extend(b"cue ");
+        wav.extend(52u32.to_le_bytes());
+        wav.extend(2u32.to_le_bytes());
+        for (id, offset) in [(1u32, 0u32), (2, 4000)] {
+            wav.extend(id.to_le_bytes());
+            wav.extend(offset.to_le_bytes());
+            wav.extend(b"data");
+            wav.extend([0; 8]);
+            wav.extend(offset.to_le_bytes());
+        }
+        let riff_size = (wav.len() - 8) as u32;
+        wav[4..8].copy_from_slice(&riff_size.to_le_bytes());
+        std::fs::write(&wave, &wav).unwrap();
+
+        let mut p = crate::projects::test_project();
+        p.channels.truncate(1);
+        p.arrangements.push(os_flp::project::default_arrangement());
+        let opaque = vec![0xef, 0x00, 0x42, 0xec, 0x09];
+        p.channels[0].kind = ChannelKind::Plugin;
+        p.channels[0].plugin = Some("Slicex".into());
+        p.channels[0].plugin_state = Some(opaque.clone());
+        p.patterns = [60, 61].into_iter().enumerate().map(|(i, key)| Pattern {
+            number: i as u16 + 1, notes: vec![Note { key, length: 48, ..Note::step(0, 0) }],
+            ..Pattern::default()
+        }).collect();
+        let file = os_flp::project::create(&p).unwrap().to_bytes().unwrap();
+        std::fs::write(&input, &file).unwrap();
+        let open = |path: &std::path::Path| {
+            let mut s = Session::new(Project::default(), Transport::new(None), SettingsStore::memory());
+            s.plugins = Plugins::builtins();
+            s.plugins.set_rate(48000);
+            project_io::open_headless(&mut s, path).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while crate::loading::tick(&mut s, false) == Some(false) {
+                assert!(std::time::Instant::now() < deadline, "loading did not complete");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            s
+        };
+        let render = |s: &Session, pattern| Engine::with_instruments(
+            &s.project, &mut SampleLibrary::default(), 48000, PlayMode::Pattern(pattern), &s.plugins.instruments()
+        ).render_all(512);
+        let mut s = open(&input);
+        assert!(render(&s, 1).iter().all(|v| *v == 0.0));
+        let (row, channel) = recoverable_slicex(&s).next().unwrap();
+        assert_eq!(row, 0);
+        let owner = channel.id.0;
+        let before = s.project.clone();
+        assert!(recover_slicex(&mut s, owner, &unmarked).unwrap_err().contains("cue markers"));
+        s.project.get_mut().patterns[1].notes[0].key = 62;
+        assert!(recover_slicex(&mut s, owner, &wave).unwrap_err().contains("note key 62"));
+        s.project.get_mut().patterns[1].notes[0].key = 61;
+        assert!(s.project.clone() == before, "rejecting a source must leave the project untouched");
+        assert_eq!(s.history.done(), 0);
+        assert_eq!(recover_slicex(&mut s, owner, &wave).unwrap(), 1);
+        assert_eq!(s.history.done(), 1);
+        assert!(recoverable_slicex(&s).next().is_none());
+        let compare = |s: &Session| {
+            let original = &s.project.channels[0];
+            assert_eq!(original.plugin_state.as_ref(), Some(&opaque));
+            assert!(!original.enabled);
+            assert_eq!(s.project.channels[1].mixer_track, original.mixer_track);
+            for (i, pattern) in s.project.patterns.iter().enumerate() {
+                let source = *pattern.notes.iter().find(|n| n.channel == 0).unwrap();
+                let clone = *pattern.notes.iter().find(|n| n.channel == 1).unwrap();
+                assert_eq!(source, before.patterns[i].notes[0]);
+                assert_eq!(Note { id: source.id, channel: 0, ..clone }, source);
+                assert!(clone.id == Id::NONE || clone.id != source.id);
+            }
+        };
+        compare(&s);
+        let pcm = [render(&s, 1), render(&s, 2)];
+        assert!(pcm[0][400] > 0.05 && pcm[0][401].abs() < 1e-6);
+        assert!(pcm[1][400].abs() < 1e-6 && pcm[1][401] < -0.05);
+        assert_eq!(history::undo_in(&mut s).as_deref(), Some("Recover Slicex notes"));
+        assert!(s.project.clone() == before, "Undo must restore the original project and mute state");
+        assert_eq!(history::redo_in(&mut s).as_deref(), Some("Recover Slicex notes"));
+        sync_slicer(&mut s);
+        compare(&s);
+        let (saved, msg) = project_io::save(&mut s, &native);
+        assert!(saved.is_ok(), "{msg}");
+        let reopened = open(&native);
+        compare(&reopened);
+        assert_eq!([render(&reopened, 1), render(&reopened, 2)], pcm);
+        assert_eq!(std::fs::read(input).unwrap(), file);
+        assert!(std::fs::read(wave).unwrap() == wav, "recovery must preserve the chosen source bytes");
+    }
 
     #[test]
     fn two_sources_play_separate_keys_and_reopen_from_native_project() {

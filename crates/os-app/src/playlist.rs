@@ -387,6 +387,7 @@ pub enum Mark {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Cmd {
     Nothing,
+    RecoverSlicex(u32),
     /// The tempo display menu's own part (spec: ui/tempo-menu.md).
     Tempo(crate::tempo_menu::TCmd),
     /// A knob menu's Remote control part (spec: ui/remote-control.md §1).
@@ -4333,6 +4334,10 @@ pub fn run(app: &mut App, cmd: Cmd) -> Option<String> {
     let was = app.state.playlist.popup.take();
     // Commands that need the whole app.
     match cmd {
+        Cmd::RecoverSlicex(owner) => {
+            crate::missing_ui::pick_slicex_loop(app, owner);
+            return None;
+        }
         Cmd::Browser(b) => return app.browser_cmd(b),
         Cmd::Plugin(c) => return crate::plugin_menu::run(app, c),
         Cmd::Project(c) => return crate::project_picker::run(app, c),
@@ -5295,6 +5300,7 @@ pub fn run(app: &mut App, cmd: Cmd) -> Option<String> {
         }
         // Run above.
         Cmd::Pref(..) => None,
+        Cmd::RecoverSlicex(_) => None,
         Cmd::Genre(_) => None,
         Cmd::Theme(_) => None,
         Cmd::Template(_) | Cmd::NewTemplate(_) => None,
