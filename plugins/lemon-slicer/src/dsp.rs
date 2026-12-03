@@ -38,17 +38,29 @@ impl Span {
     }
 }
 
-/// Write the selected source interval in its playback direction at the source's sample rate.
+/// Write the selected source interval in playback direction, with the slice's mapped key as the WAV root note.
 pub fn write_slice_wav(out: &mut impl std::io::Write, sample: &Sample, state: &State, index: usize) -> std::io::Result<()> {
     let span = Span::for_slice(state, sample.frames(), index)
         .filter(|span| span.next > span.start)
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "The selected slice has no audio"))?;
     let frames = span.next - span.start;
-    os_engine::wav::write_f32_stereo_header(out, sample.rate, frames as u64)?;
+    const SMPL_SIZE: u32 = 36;
+    let root = u32::try_from(state.key_of(index)).ok().filter(|&key| key < 128);
+    let trailing = if root.is_some() { SMPL_SIZE + 8 } else { 0 };
+    os_engine::wav::write_f32_stereo_header_with_trailing_bytes(out, sample.rate, frames as u64, trailing)?;
     let read = SliceRead { sample, start: span.start, end: span.next, reversed: span.reversed };
     for frame in 0..frames {
         for sample in read.at(frame as f64) {
             out.write_all(&sample.to_le_bytes())?;
+        }
+    }
+    if let Some(root) = root {
+        out.write_all(b"smpl")?;
+        out.write_all(&SMPL_SIZE.to_le_bytes())?;
+        let period_ns = 1_000_000_000u32 / sample.rate.max(1);
+        // Manufacturer, product, period, MIDI unity note, pitch fraction, SMPTE format/offset, loops, sampler data.
+        for field in [0, 0, period_ns, root, 0, 0, 0, 0, 0] {
+            out.write_all(&field.to_le_bytes())?;
         }
     }
     Ok(())

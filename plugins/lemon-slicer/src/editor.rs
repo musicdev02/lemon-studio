@@ -1489,6 +1489,7 @@ mod tests {
         assert_eq!(exported.rate, 44100);
         assert_eq!(exported.left, sample.left[22050..44100]);
         assert_eq!(exported.right, sample.right[22050..44100]);
+        assert_eq!(os_engine::sample::wav_tags(&path).unity_note, Some(61));
 
         let complete = std::fs::read(&path).unwrap();
         l.save_slice(0, &path);

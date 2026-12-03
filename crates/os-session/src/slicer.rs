@@ -648,6 +648,79 @@ mod tests {
         assert_eq!(std::fs::read(wave).unwrap(), wav);
     }
 
+    #[test]
+    fn exported_slicer_slice_keeps_its_mapped_pitch_in_a_reopened_sampler() {
+        use crate::{control, control::command::Command, project_io, session::Session, settings_file::SettingsStore};
+        use lemon_slicer::state::{H_DECAY, T_AUTO_FIT, T_DECLICK};
+
+        let dir = tempfile::tempdir().unwrap();
+        let wave = dir.path().join("Mapped slice source.wav");
+        let stereo = |i| ((i as f32 + 1.0) / 128.0, -(i as f32 + 1.0) / 256.0);
+        let pcm: Vec<_> = (0..64).flat_map(|i| { let (l, r) = stereo(i); [l, r] }).collect();
+        let mut wav = Vec::new();
+        os_engine::wav::write_f32_stereo(&mut wav, 48000, &pcm).unwrap();
+        std::fs::write(&wave, &wav).unwrap();
+
+        let session = |project| {
+            let settings = SettingsStore::memory();
+            settings.set_check(&crate::prefs::READ_ROOT_NOTE, true);
+            let mut s = Session::new(project, crate::transport::Transport::new(None), settings);
+            s.plugins = Plugins::builtins();
+            s.plugins.set_rate(48000);
+            s
+        };
+        let mut original = session(crate::projects::test_project());
+        let mut state = State::default();
+        state.set_path(wave.to_str().unwrap());
+        state.slices = vec![Slice::at(0), Slice { root: 72, ..Slice::at(16) }];
+        state.set_switch(T_AUTO_FIT, false);
+        state.set_switch(T_DECLICK, false);
+        state.set_i32(H_DECAY, 0);
+        let row = crate::projects::add_plugin_channel_in(&mut original, FILE_NAME, "Mapped slice".into(), state.to_bytes());
+        sync_slicer(&mut original);
+        let data = original.plugins.slicer_file_state(row).unwrap();
+
+        let exported = dir.path().join("Mapped slice.wav");
+        let source = os_engine::sample::load_shared(&wave).unwrap();
+        lemon_slicer::dsp::write_slice_wav(&mut std::fs::File::create(&exported).unwrap(), &source, &State::parse(&data).unwrap(), 1).unwrap();
+        let tag = os_engine::sample::wav_tags(&exported).unity_note;
+        control::settle_in(&mut original);
+        let channel = original.project.channels[0].id.0;
+        let before = original.project.channels[0].clone();
+        control::apply_in(&mut original, &control::By::User, None, vec![Command::LoadSample {
+            channel, path: exported.to_string_lossy().into_owned(),
+        }]).unwrap();
+        assert_eq!(crate::history::undo_in(&mut original).as_deref(), Some(crate::history::LOAD_SAMPLE));
+        assert_eq!(original.project.channels[0], before);
+        assert_eq!(crate::history::redo_in(&mut original).as_deref(), Some(crate::history::LOAD_SAMPLE));
+
+        let native = dir.path().join("Slicer into Sampler.lemon");
+        let snapshot = original.project.clone();
+        project_io::write_in(&mut original, &native, snapshot, Vec::new(), project_io::WriteKind::Project, &mut |_| {}).0.unwrap();
+        let (_, model, _) = project_io::read(&native).unwrap();
+        let root = model.channels[0].misc.root;
+        let mut reopened = session(model);
+        sync_slicer(&mut reopened);
+        crate::loading::sync_samplers(&mut reopened, None);
+        assert_eq!(reopened.plugins.slicer_file_state(row).unwrap(), data);
+        let playback = |row, velocity| {
+            let mut player = reopened.plugins.hosted[&row].plugin.lock().unwrap();
+            let (mut left, mut right) = ([0.0; 8], [0.0; 8]);
+            player.scheduled_note_start(0, 72, velocity, 0.0, Default::default(), 1);
+            player.process(48000, &mut left, &mut right);
+            left.into_iter().zip(right).collect::<Vec<_>>()
+        };
+        let slicer = playback(row, 1.0);
+        let sampler = playback(0, 100.0 / 128.0);
+        drop(reopened);
+        drop(original);
+        crate::plugins::sweep_retired();
+        eprintln!("Exported Slicer tag {tag:?}, reopened Sampler root {root}, stereo Slicer/Sampler: {slicer:?}/{sampler:?}");
+        assert_eq!(slicer, (16..24).map(stereo).collect::<Vec<_>>());
+        assert_eq!((tag, root, sampler), (Some(72), 72, slicer));
+        assert_eq!(std::fs::read(wave).unwrap(), wav);
+    }
+
     /// `OS_SLICER_FLP=<a.flp>;<b.flp> cargo test -p os-session corpus_slicer -- --ignored`: every Fruity Slicer channel of
     /// the projects comes back byte for byte through Lemon Slicer, and its loop is found.
     #[test]
