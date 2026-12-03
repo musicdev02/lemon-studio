@@ -7123,15 +7123,12 @@ impl App {
             self.state.lane_menu = false;
             return;
         }
-        // Any click outside an open menu closes it. VIEW's window entries are window toggles: one clicked in the menu
-        // closes the menu and toggles its window. Its open submenu takes its own clicks.
+        // A click outside an open menu dismisses it. Entries stay visible until the release runs their action.
         if self.state.menu_open.is_some()
             && !matches!(action, Some(Action::MenuItem(..) | Action::MenuSub(..) | Action::Menu(_) | Action::PlPopup(_) | Action::PlPopupSub(_) | Action::Scrollbar(Scroll::Popup | Scroll::PopupSub)))
         {
             self.state.menu_open = None;
-            if !(matches!(action, Some(Action::ToggleWin(_))) && self.overlays.iter().any(|r| r.contains(x, y))) {
-                return;
-            }
+            return;
         }
         // A button that acts on its release brings its window to the front then too: raised at the press, the window
         // showed in front of what the button was about to change for as long as the button was held (the channel
@@ -10845,10 +10842,10 @@ impl App {
             // EDIT > Undo = Ctrl+Z, Redo = Ctrl+Alt+Z: the project's undo history (`undo_key`).
             MenuCmd::Undo => self.undo_key(false),
             MenuCmd::Redo => self.undo_key(true),
+            MenuCmd::Window(window) => self.act(Action::ToggleWin(window)),
             // spec: ui/browser-commands.md
             MenuCmd::Jump(j) if j.available() => self.browser_jump(j),
-            // VIEW's window entries are window toggles (`Action::ToggleWin`); ▸ entries open their submenu.
-            MenuCmd::Jump(_) | MenuCmd::Window(_) | MenuCmd::Sub(_) | MenuCmd::None => {
+            MenuCmd::Jump(_) | MenuCmd::Sub(_) | MenuCmd::None => {
                 self.state.message = Some(format!("{}: not available yet", entry.label));
             }
         }
@@ -13749,6 +13746,26 @@ mod tests {
         assert_eq!(app.state.menu_open, Some(0), "the entry's press keeps the menu");
         app.mouse_up();
         assert_eq!(app.state.menu_open, None, "the entry's release runs it and closes the menu");
+    }
+
+    #[test]
+    fn view_window_entry_survives_a_redraw_before_release() {
+        use crate::views::menus::{VIEW, item_at};
+        let Ok(mut canvas) = Canvas::new(1920, 1080, 1.0) else { return };
+        let mut app = App::new(None);
+        frame(&mut app, &mut canvas, None);
+        let view = hit_rect(&app, &Action::Menu(VIEW));
+        click(&mut app, &mut canvas, view);
+        let entry = (0..32).find(|&i| item_at(VIEW, i).is_some_and(|item| item.label == "Suno MCP")).unwrap();
+        let target = hit_rect(&app, &Action::MenuItem(VIEW, entry));
+        app.mouse_move(target.cx(), target.cy());
+        app.mouse_down();
+        frame(&mut app, &mut canvas, None);
+        assert_eq!(app.state.menu_open, Some(VIEW));
+        assert!(!app.state.shown(Win::Suno));
+        app.mouse_up();
+        assert!(app.state.shown(Win::Suno));
+        assert_eq!(app.state.menu_open, None);
     }
 
     /// A damage-region repaint must give the pixels of a full repaint (anti-aliased edges cut by
@@ -17137,14 +17154,15 @@ mod tests {
     #[test]
     fn tempo_tapper_window() {
         use crate::tapper::TapAct;
-        use views::menus::{bar_model, Mark, VIEW};
+        use views::menus::{bar_model, item_at, Mark, VIEW};
         use crate::keys::{Key, NamedKey};
         let Ok(mut c) = Canvas::new(1920, 1080, 1.0) else { return };
         let mut app = App::new(None);
         frame(&mut app, &mut c, None);
         let view = hit_rect(&app, &Action::Menu(VIEW));
         click(&mut app, &mut c, view);
-        let item = hit_rect(&app, &Action::ToggleWin(Win::Tapper));
+        let entry = (0..32).find(|&i| item_at(VIEW, i).is_some_and(|item| item.label == "Tap tempo")).unwrap();
+        let item = hit_rect(&app, &Action::MenuItem(VIEW, entry));
         click(&mut app, &mut c, item);
         assert!(app.state.shown(Win::Tapper) && app.state.in_front(Win::Tapper));
         assert_eq!(views::tapper::rect(&app.state), Rect::new(882.0, 393.0, 156.0, 294.0), "156 x 294, centred over the main window");

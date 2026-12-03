@@ -569,9 +569,6 @@ pub fn needs_file(menu: usize, label: &str) -> bool {
 }
 
 fn item_action(menu: usize, i: usize, item: &Item) -> Action {
-    if let MenuCmd::Window(w) = item.cmd {
-        return Action::ToggleWin(w);
-    }
     if opens_sub(menu, item) {
         return Action::MenuSub(menu, i);
     }
@@ -1128,7 +1125,7 @@ mod tests {
         let save = bar[0].rows.iter().find(|r| r.label == "Save").unwrap();
         assert_eq!((save.shortcut, save.pick), ("Ctrl+S", Some((0, FILE_SAVE))));
         let playlist = bar[VIEW].rows.iter().find(|r| r.label == "Arranger").unwrap();
-        assert_eq!(pick(VIEW, playlist.pick.unwrap().1), Action::ToggleWin(Win::Playlist));
+        assert_eq!(pick(VIEW, playlist.pick.unwrap().1), Action::MenuItem(VIEW, playlist.pick.unwrap().1));
         assert_eq!(playlist.mark, Mark::Check(app.state.shown(Win::Playlist)));
         // Patterns in use head PATTERNS, the current one marked.
         assert_eq!(bar[PATTERNS].rows[0].label, "New empty pattern...", "a new project uses no pattern yet");
