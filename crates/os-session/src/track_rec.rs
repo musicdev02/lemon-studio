@@ -43,8 +43,10 @@ struct TrackRing {
     loss: CaptureLoss,
     /// The last tick accepted by the tap (`u64::MAX`: none yet).
     last_tick: AtomicU64,
-    /// A producer in flight when Stop closes the tap.
-    writing: AtomicBool,
+    /// A producer in flight when Stop closes the tap. During a source or device change an older queued output may
+    /// briefly overlap a mixer producer; only one can write the ring.
+    producers: AtomicU64,
+    contested: AtomicU64,
 }
 
 pub(crate) struct Placement {
@@ -83,7 +85,8 @@ impl TrackRing {
             timing: Ring::new(TICK_RING),
             loss: CaptureLoss::new(),
             last_tick: AtomicU64::new(u64::MAX),
-            writing: AtomicBool::new(false),
+            producers: AtomicU64::new(0),
+            contested: AtomicU64::new(0),
         }
     }
 
@@ -126,6 +129,12 @@ impl TrackRing {
     }
 
     fn drain(&self, out: &mut Vec<f32>, starts: &mut Vec<TakeStart>, points: &mut Vec<TakeTick>, gaps: &mut Vec<CaptureGap>, last: bool) -> Option<u64> {
+        if last {
+            let gap = self.contested.swap(0, Ordering::Relaxed);
+            if gap != 0 {
+                self.loss.record(gap);
+            }
+        }
         self.ring.pop_into(out);
         let accepted = (self.ring.consumed() / 2) as u64;
         self.loss.drain(accepted, gaps, last);
@@ -149,11 +158,19 @@ impl os_engine::RecordTap for Takes {
             return;
         }
         let Some(r) = self.tracks.iter().find(|r| r.track == track) else { return };
-        r.writing.store(true, Ordering::SeqCst);
+        let competing = r.producers.fetch_add(1, Ordering::SeqCst) != 0;
         if self.on.load(Ordering::SeqCst) {
-            r.push_part(tick, continued, frames, self.looping, &self.punches);
+            if competing {
+                r.contested.fetch_add((frames.len() / 2) as u64, Ordering::Relaxed);
+            } else {
+                let gap = r.contested.swap(0, Ordering::Relaxed);
+                if gap != 0 {
+                    r.loss.record(gap);
+                }
+                r.push_part(tick, continued, frames, self.looping, &self.punches);
+            }
         }
-        r.writing.store(false, Ordering::SeqCst);
+        r.producers.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -262,7 +279,7 @@ fn begin(s: &mut Session, pos: u32) {
         match Recorder::start_from(dir.join(file_name(&project, now, name)), rate, ppq, move |out, starts, points, gaps, last| {
             let ring = &takes.tracks[i];
             if !takes.on.load(Ordering::SeqCst) {
-                while ring.writing.load(Ordering::SeqCst) {
+                while ring.producers.load(Ordering::SeqCst) != 0 {
                     std::thread::yield_now();
                 }
             }

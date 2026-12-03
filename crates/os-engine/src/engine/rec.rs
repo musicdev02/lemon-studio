@@ -7,6 +7,7 @@
 //! record source says (spec: audio/track-io.md §2.5).
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use os_model::MixerTrack;
 
@@ -51,6 +52,23 @@ pub trait RecordTap: Send + Sync {
     fn push_part(&self, track: usize, tick: u64, continued: bool, frames: &[f32]) {
         let _ = continued;
         self.push(track, tick, frames);
+    }
+}
+
+/// A compensated mixer tap fragment associated with the sampled output clock.
+pub struct RecordPart<'a> {
+    pub tap: &'a Arc<dyn RecordTap>,
+    pub track: usize,
+    pub tick: u64,
+    /// Frame offset from the start of the returned output.
+    pub offset: usize,
+    pub continued: bool,
+    pub audio: &'a [f32],
+}
+
+impl RecordPart<'_> {
+    pub fn push(self) {
+        self.tap.push_part(self.track, self.tick, self.continued, self.audio);
     }
 }
 
@@ -106,7 +124,7 @@ pub(super) struct Output {
 }
 
 impl Output {
-    pub fn send(&self, tap: &dyn RecordTap, tracks: &[super::MixTrack], output: Range<usize>) {
+    pub fn visit<'a>(&'a self, tap: &'a Arc<dyn RecordTap>, tracks: &'a [super::MixTrack], output: Range<usize>, mut send: impl FnMut(RecordPart<'a>)) {
         for span in &self.spans {
             let from = output.start.max(span.from);
             let to = output.end.min(span.to);
@@ -114,7 +132,10 @@ impl Output {
                 let samples = 2 * (self.skip + from)..2 * (self.skip + to);
                 for (track, mix) in tracks.iter().enumerate() {
                     if let Some(audio) = mix.record_audio.audio.get(samples.clone()) {
-                        tap.push_part(track, span.tick, span.continued || from > span.from, audio);
+                        send(RecordPart {
+                            tap, track, tick: span.tick, offset: from - output.start,
+                            continued: span.continued || from > span.from, audio,
+                        });
                     }
                 }
             }

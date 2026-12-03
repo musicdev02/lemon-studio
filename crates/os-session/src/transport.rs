@@ -51,6 +51,7 @@ use std::time::{Duration, Instant};
 use crate::device::{DeviceInfo, OutputDevice, Source};
 use os_engine::{Engine, PlayMode, SampleLibrary, SharedEffect, SharedInstrument};
 
+mod recording;
 mod surface;
 pub use surface::SurfaceFrame;
 
@@ -1055,9 +1056,9 @@ impl Transport {
     /// Replace the playing project, continuing from the current position.
     /// Disk recording into mixer tracks (spec: audio/track-io.md §2.5): the playback's armed tracks hand their takes to
     /// `tap` from now on (and any playback started later), or no longer (`None`).
-    pub fn record_tracks(&self, tap: Option<Arc<dyn os_engine::RecordTap>>) {
+    pub(crate) fn record_tracks(&self, tap: Option<Arc<crate::track_rec::Takes>>) {
         if let Ok(mut slot) = self.shared.record.lock() {
-            *slot = tap;
+            *slot = tap.map(|tap| tap as Arc<dyn os_engine::RecordTap>);
         }
         let _ = self.tx.send(Cmd::Record);
     }
@@ -1525,6 +1526,7 @@ struct Queue {
     /// position does not move through it).
     ticks: Box<[[AtomicU64; 6]]>,
     jumps: crate::capture::Ring<QueuedJump>,
+    recording: recording::Queue,
     ticks_written: AtomicU64,
     /// The tick record the reader is in.
     ticks_read: AtomicU64,
@@ -1551,6 +1553,7 @@ impl Queue {
             read: AtomicU64::new(0),
             ticks: (0..QUEUE_TICKS).map(|_| Default::default()).collect(),
             jumps: crate::capture::Ring::new(QUEUE_TICKS),
+            recording: recording::Queue::new(QUEUE_TICKS),
             ticks_written: AtomicU64::new(0),
             ticks_read: AtomicU64::new(0),
             ended: AtomicBool::new(false),
@@ -1680,6 +1683,8 @@ struct Feeder {
     rendered: u64,
     /// The engine's voices after the last fill (registered in `Shared::engine_voices`).
     voices: Arc<AtomicU32>,
+    /// Recycled recording blocks, allocated and normally reclaimed by the feeder.
+    record_pool: Vec<Box<recording::Block>>,
     /// The engine rendered (`Slot::epoch`), where in the queue it started, and whether it comes in from silence.
     epoch: u64,
     epoch_at: u64,
@@ -1699,7 +1704,7 @@ impl Feeder {
             v.retain(|w| w.strong_count() > 0);
             v.push(Arc::downgrade(&voices));
         }
-        Feeder { slot, queue, shared, ctl, hosts, meters: true, rate, busy: Duration::ZERO, rendered: 0, voices, epoch: 0, epoch_at: 0, fade_in: false }
+        Feeder { slot, queue, shared, ctl, hosts, meters: true, rate, busy: Duration::ZERO, rendered: 0, voices, record_pool: Vec::new(), epoch: 0, epoch_at: 0, fade_in: false }
     }
 
     /// Renders whole ticks until the queue holds one device block (`block` frames before the device has asked) and
@@ -1710,6 +1715,7 @@ impl Feeder {
         let slot = self.slot.clone();
         let Ok(mut slot) = slot.lock() else { return };
         let t0 = Instant::now();
+        self.queue.recording.recycle(|block| self.record_pool.push(block));
         let begun = slot.epoch != self.epoch;
         if begun {
             let bits = std::mem::take(&mut slot.reset);
@@ -1746,7 +1752,12 @@ impl Feeder {
         let mut frames = 0u64;
         let mut peak = 0.0f32;
         while queued(&self.queue) < want && self.queue.has_room() {
-            match e.next_tick_with_jumps() {
+            let at = self.queue.written.load(Ordering::Relaxed) / w;
+            let mut recorded = None;
+            match e.next_tick_with_recording(|part| {
+                let block = recorded.get_or_insert_with(|| self.record_pool.pop().unwrap_or_default());
+                block.append(at, part);
+            }) {
                 None => {
                     self.queue.ended.store(true, Ordering::Release);
                     break;
@@ -1754,7 +1765,10 @@ impl Feeder {
                 Some((s, tick, frame, held, tick_frames, jumps)) => {
                     frames += s.len() as u64 / w;
                     peak = s.iter().fold(peak, |m, x| m.max(x.abs()));
-                    let at = self.queue.written.load(Ordering::Relaxed) / w;
+                    if let Some(block) = recorded {
+                        self.queue.recording.push(block);
+                    }
+                    // Publish the tap before the corresponding output becomes visible to the callback.
                     self.queue.push_with_jumps(s, tick, frame, held, tick_frames, jumps);
                     if let Some(generation) = generation.filter(|_| self.ctl.report.load(Ordering::Relaxed)) {
                         self.shared.surfaces.capture(e, generation, self.queue.id, at);
@@ -3338,6 +3352,7 @@ struct Renderer {
     /// The peak of the last block it handed the device: a gap after a silent one is not heard.
     peak: f32,
     audible_jumps: Vec<AudibleJump>,
+    record_pending: Option<Box<recording::Block>>,
 }
 
 #[derive(Default)]
@@ -3370,7 +3385,7 @@ impl Renderer {
     fn new(queue: Arc<Queue>, ctl: Arc<Ctl>, shared: Arc<Shared>, rate: u32) -> Renderer {
         let step = (1.0 / (f64::from(rate.max(1)) * FADE_SECONDS)) as f32;
         let other = Vec::with_capacity(queue.w * 2 * 8192);
-        Renderer { queue, wake: None, inline: None, ctl, shared, epoch: 0, device_frames: 0, loop_cursor: LoopCursor::default(), gain: 1.0, step, tap: false, detach: Arc::new(AtomicBool::new(false)), asked: None, other, peak: 0.0, audible_jumps: Vec::with_capacity(8) }
+        Renderer { queue, wake: None, inline: None, ctl, shared, epoch: 0, device_frames: 0, loop_cursor: LoopCursor::default(), gain: 1.0, step, tap: false, detach: Arc::new(AtomicBool::new(false)), asked: None, other, peak: 0.0, audible_jumps: Vec::with_capacity(8), record_pending: None }
     }
 
     /// Renders one block (see `render_block`) and copies it to the monitor tap, unless it played nothing.
@@ -3445,6 +3460,9 @@ impl Renderer {
         // Fading out, it stops where the next engine's ticks start; carried on, it reads on into them.
         let until = if switching && !follow { self.queue.start_of(want) } else { None };
         let got = self.queue.pop(stereo, until);
+        let record = self.ctl.report.load(Ordering::Acquire) && !self.detach.load(Ordering::Acquire)
+            && self.shared.state.load(Ordering::Acquire) == PLAYING;
+        self.queue.recording.read(&mut self.record_pending, read..read + (got / w) as u64, record);
         if follow && self.queue.start_of(want).is_some_and(|at| self.queue.read.load(Ordering::Acquire) >= at) {
             self.queue.playing.store(want, Ordering::Release);
             self.epoch = want;
@@ -3866,8 +3884,11 @@ mod tests {
     }
 
     fn renderer_with(e: Option<Engine>, hosts: Instruments) -> (Renderer, Arc<Ctl>, Arc<Shared>) {
+        renderer_on(e, hosts, Arc::new(Shared::default()))
+    }
+
+    fn renderer_on(e: Option<Engine>, hosts: Instruments, shared: Arc<Shared>) -> (Renderer, Arc<Ctl>, Arc<Shared>) {
         let ctl = Arc::new(Ctl { report: AtomicBool::new(true), ..Ctl::default() });
-        let shared = Arc::new(Shared::default());
         let queue = Arc::new(Queue::new(2));
         let slot = Arc::new(Mutex::new(Slot { engine: e, generation: Some(0), epoch: 0, fade_in: false, reset: 0 }));
         let mut r = Renderer::new(queue.clone(), ctl.clone(), shared.clone(), 48000);
@@ -3897,6 +3918,90 @@ mod tests {
     /// The engine in a test renderer's slot.
     fn with_engine<R>(r: &Renderer, f: impl FnOnce(&mut Engine) -> R) -> R {
         f(r.inline.as_ref().unwrap().slot.lock().unwrap().engine.as_mut().unwrap())
+    }
+
+    #[test]
+    fn mixer_recording_stops_at_the_consumed_device_frame() {
+        use os_engine::HostedEffect;
+        use os_model::{ClipSource, DataFolder};
+        use crate::record::Opt;
+        use std::collections::VecDeque;
+
+        const DELAY: usize = 613;
+        const STOP: usize = 4_003;
+        struct Delay(VecDeque<[f32; 2]>);
+        impl HostedEffect for Delay {
+            fn process_fx(&mut self, _: u32, left: &mut [f32], right: &mut [f32]) {
+                for (l, r) in left.iter_mut().zip(right) {
+                    self.0.push_back([*l, *r]);
+                    [*l, *r] = self.0.pop_front().unwrap();
+                }
+            }
+            fn reported_delay_fx(&self) -> u32 { DELAY as u32 }
+        }
+        let dir = std::env::temp_dir().join(format!("lemon-mixer-device-stop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = crate::settings_file::SettingsStore::memory();
+        if !Opt::Audio.on(&settings) {
+            Opt::Audio.toggle(&settings);
+        }
+        let mut project = crate::projects::test_project();
+        project.ppq = 96;
+        project.tempo = Some(120.0);
+        project.data_folder = Some(DataFolder { choice: DataFolder::RELATIVE, folder: String::new() });
+        project.mixer[1].armed = true;
+        project.mixer[1].rec_source = os_model::REC_POST_EQ;
+        project.channels[0].mixer_track = 1;
+        project.patterns[0].notes = vec![os_model::Note { length: 96, ..os_model::Note::step(0, 1) }];
+        let mut session = crate::session::Session::new(project, Transport::new(None), settings);
+        let path = dir.join("Mixer Stop.lemon");
+        session.path = Some(path.clone());
+        session.rec.armed = true;
+        crate::track_rec::prepare(&mut session, 0);
+        let mut engine = Engine::new(&session.project, &mut SampleLibrary::default(), 48000, PlayMode::Pattern(1));
+        engine.set_effect(1, 0, Arc::new(Mutex::new(Delay(vec![[0.0; 2]; DELAY].into()))));
+        engine.set_record_tap(Some(session.track_rec.as_ref().unwrap().takes.clone()));
+        let (mut r, _, shared) = renderer_on(Some(engine), Instruments::default(), session.transport.shared.clone());
+        // The inline device exercises the production queue with a deterministic callback schedule.
+        shared.state.store(PLAYING, Ordering::Release);
+        let mut heard = vec![0.0; 2 * STOP];
+        for block in heard.chunks_mut(742) {
+            r.render(block);
+        }
+        assert_eq!(heard.chunks_exact(2).position(|f| f[0].abs() > 1e-5), Some(251));
+        assert!(r.queue.queued() > 0, "there is speculative mixer audio queued when Stop is pressed");
+        session.transport.stop();
+        crate::track_rec::finish_in(&mut session);
+        r.render(&mut [0.0; 742]);
+        wait_for(|| {
+            crate::track_rec::tick_in(&mut session, 0, None);
+            !crate::track_rec::busy(&session)
+        });
+        assert!(!crate::track_rec::busy(&session));
+        let verify = |session: &crate::session::Session| {
+            let clip = crate::edit::playlist::clips(session).last().unwrap();
+            assert_eq!(clip.position, 0);
+            let ClipSource::Channel(channel) = clip.source else { panic!("recorded clip") };
+            let sample = session.project.channel(channel).unwrap().sample_path.as_deref().unwrap();
+            let audio = os_engine::sample::load(std::path::Path::new(sample)).unwrap();
+            assert_eq!(audio.frames(), STOP, "renderer read-ahead must not enter the recorded file");
+            let difference = audio.left.iter().zip(&audio.right).zip(heard.chunks_exact(2))
+                .position(|((&l, &r), expected)| [l, r] != [expected[0], expected[1]]);
+            assert_eq!(difference, None, "the recorded PCM differs from audible playback");
+        };
+        verify(&session);
+        crate::project_io::save(&mut session, &path).0.unwrap();
+        let settings = crate::settings_file::SettingsStore::memory();
+        let reopened = crate::projects::default_project(&settings);
+        let mut reopened = crate::session::Session::new(reopened, Transport::new(None), settings);
+        crate::project_io::open_headless(&mut reopened, &path).unwrap();
+        wait_for(|| {
+            crate::project_io::host_tick(&mut reopened);
+            reopened.loading.is_none()
+        });
+        assert!(reopened.loading.is_none());
+        verify(&reopened);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Device tests: waits up to 3 s for `ready`, as a device opening for the first time may take a while. Wait on

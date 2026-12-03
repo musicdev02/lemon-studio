@@ -46,7 +46,7 @@ mod pdc;
 mod rec;
 pub use layers::Mt19937;
 pub use param_auto::PARAM_STEP;
-pub use rec::{Point as RecordPoint, RecordTap};
+pub use rec::{Point as RecordPoint, RecordPart, RecordTap};
 
 /// What to play.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3709,7 +3709,7 @@ impl Engine {
                 self.render_tick();
             }
             let n = (self.out.len() - self.out_pos).min(out.len() - at);
-            self.record_portion(self.out_pos, self.out_pos + n);
+            self.record_portion(self.out_pos, self.out_pos + n, |part| part.push());
             out[at..at + n].copy_from_slice(&self.out[self.out_pos..self.out_pos + n]);
             self.out_pos += n;
             at += n;
@@ -3728,6 +3728,11 @@ impl Engine {
 
     /// The audio and any tagged changes of position that become audible within it.
     pub fn next_tick_with_jumps(&mut self) -> Option<(&[f32], f64, u64, bool, u64, &[OutputJump])> {
+        self.next_tick_with_recording(|part| part.push())
+    }
+
+    /// A queued consumer can retain mixer tap fragments until these audio frames actually leave its output queue.
+    pub fn next_tick_with_recording(&mut self, record: impl FnMut(RecordPart<'_>)) -> Option<(&[f32], f64, u64, bool, u64, &[OutputJump])> {
         self.exporting = false;
         // A tick wholly inside the head of the stream that delay compensation skips hands out nothing: on to the next.
         while self.out_pos >= self.out.len() {
@@ -3737,7 +3742,7 @@ impl Engine {
             self.render_tick();
         }
         let (from, w) = (self.out_pos, self.width());
-        self.record_portion(from, self.out.len());
+        self.record_portion(from, self.out.len(), record);
         self.out_pos = self.out.len();
         let (tick, frame) = match self.out_held {
             true => (self.out_tick, self.out_frame),
@@ -3746,10 +3751,10 @@ impl Engine {
         Some((&self.out[from..], tick, frame, self.out_held, self.out_len, &self.out_jumps))
     }
 
-    fn record_portion(&self, from: usize, end: usize) {
-        if let Some(tap) = self.record.as_deref().filter(|_| !self.record_output.spans.is_empty()) {
+    fn record_portion(&self, from: usize, end: usize, record: impl FnMut(RecordPart<'_>)) {
+        if let Some(tap) = self.record.as_ref().filter(|_| !self.record_output.spans.is_empty()) {
             let width = self.width();
-            self.record_output.send(tap, &self.tracks, from / width..end / width);
+            self.record_output.visit(tap, &self.tracks, from / width..end / width, record);
         }
     }
 
