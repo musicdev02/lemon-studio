@@ -1397,14 +1397,16 @@ pub fn turn_into_clip(s: &mut State) -> Option<String> {
     let (min, max) = range;
     let ppq = u32::from(s.session.project.ppq.max(4));
     let tolerance = f64::from(s.events.conversion_sensitivity) / 100.0;
-    let (clip, tempo_range) = if let Some(&(tick, value)) =
-        points.iter().find(|point| !(min..=max).contains(&f64::from(point.1)))
+    let outside = points.iter().find(|point| !(min..=max).contains(&f64::from(point.1)));
+    if let Some(&(tick, value)) = outside
+        && decoded != os_model::target::Target::Tempo
     {
-        if decoded != os_model::target::Target::Tempo {
-            return Some(format!("Event at tick {tick} has value {value}. Automation clips for this control support {min}–{max}."));
-        }
+        return Some(format!("Event at tick {tick} has value {value}. Automation clips for this control support {min}–{max}."));
+    }
+    let exact_tempo = decoded == os_model::target::Target::Tempo && (tolerance == 0.0 || outside.is_some());
+    let (clip, tempo_range) = if exact_tempo {
         let start = (s.session.tempo() * 1000.0).round() as i32;
-        match natural_tempo_clip(&points, ppq, start) {
+        match held_tempo_clip(&points, ppq, start) {
             Ok(converted) => converted,
             Err(message) => return Some(message),
         }
@@ -1421,9 +1423,9 @@ pub fn turn_into_clip(s: &mut State) -> Option<String> {
     Some(format!("Created automation clip \"{name}\""))
 }
 
-/// Keep raw Tempo events as held levels when the legacy range cannot encode them. The automation
-/// walk reads one tick ahead, so each transition sits between the last old sample and the first new one.
-fn natural_tempo_clip(
+/// Convert Tempo events to held levels, widening the range when their values require it.
+/// The walk reads one tick ahead, so each onset sits between the last old sample and the first new one.
+fn held_tempo_clip(
     points: &[(u32, i32)], ppq: u32, start: i32,
 ) -> Result<(Vec<AutoPoint>, os_model::TempoRange), String> {
     use os_model::TempoRange;
@@ -2436,6 +2438,74 @@ mod tests {
         let at: Vec<(f64, f64)> = c.iter().map(|p| (p.beat, p.value)).collect();
         assert_eq!(at, vec![(0.0, 0.5), (95.0 / 96.0, 0.5), (1.0, 0.0), (2.0, 1.0)]);
         assert!(clip_points(&[], (0.0, 1.0), 96, 0.5, CLIP_TOLERANCE).is_empty());
+    }
+
+    #[test]
+    fn exact_tempo_conversion_preserves_in_range_events_and_pcm() {
+        use crate::playlist::{self as pl, PGeom, PlTool};
+        use os_model::target::TEMPO;
+        use os_model::{Clip, ClipSource, TempoRange};
+
+        let mut app = App::new(None);
+        app.state.session.project = crate::locked::Locked::new(test_project());
+        let dir = std::env::temp_dir().join(format!("lemon-exact-tempo-conversion-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wave = dir.join("Constant.wav");
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&wave).unwrap(), 48_000, &vec![0.25; 192_000]).unwrap();
+        pl::add_audio_clip(&mut app.state, wave.to_str().unwrap(), 0, 0).unwrap();
+        pl::arr_mut(&mut app.state.session).clips.push(Clip::new(0, 192, 1, ClipSource::Pattern(1)));
+        app.edit_events(TEMPO, "Tempo", pl::tempo_value(130.0), None);
+        let original = [(12, 240_000), (24, 300_123), (36, 200_000)];
+        for (tick, value) in original {
+            set_value(&mut app.state, tick, value);
+        }
+        let render = |p: &os_model::Project| {
+            let mut e = os_engine::Engine::new(p, &mut os_engine::SampleLibrary::default(), 48_000, os_engine::PlayMode::Song);
+            (0..52).map(|_| {
+                let (audio, _, start, _, length) = e.next_tick().unwrap();
+                let samples = audio.to_vec();
+                (start, length, e.tempo(), samples)
+            }).collect::<Vec<_>>()
+        };
+        let before = render(&app.state.session.project);
+        assert_eq!((before[11].2, before[12].2, before[13].1), (130.0, 240.0, 125));
+        assert!(before[40].3.iter().any(|&sample| sample != 0.0));
+
+        choose(&mut app, Some("Conversion sensitivity"), "Exact");
+        choose(&mut app, None, "Turn into automation clip");
+        assert!(points_of(&app.state, TEMPO).is_empty());
+        let auto = &app.state.session.project.automations[0];
+        assert_eq!(auto.tempo_range, TempoRange::LEGACY);
+        let source = ClipSource::Channel(auto.channel);
+        assert_eq!(app.state.playlist.source, Some(source));
+
+        app.state.z = vec![Win::Playlist];
+        app.state.playlist_bar_w = 384.0;
+        app.state.playlist.snap = crate::snap::EditorSnap::Grid(pl::Snap::Beat);
+        let mut canvas = Canvas::new(1920, 1080, 1.0).unwrap();
+        app.paint(&mut canvas, None);
+        app.act(Action::PlTool(PlTool::Draw));
+        let g = PGeom::new(&app.state, app.pl_grid().unwrap());
+        app.mouse_move(g.x_of(0.0) + 1.0, g.y_of(2) + 10.0);
+        app.mouse_down();
+        app.mouse_up();
+        assert!(pl::clips(&app.state.session).iter().any(|clip| clip.source == source && clip.position == 0));
+        let after = render(&app.state.session.project);
+        assert_eq!((after[11].2, after[12].2, after[13].1), (130.0, 240.0, 125));
+        assert_eq!(after, before);
+        assert!(crate::history_ui::undo(&mut app.state).is_some()); // Placement.
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(TURN_INTO_CLIP));
+        assert_eq!(points_of(&app.state, TEMPO), original);
+        assert_eq!(render(&app.state.session.project), before);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(TURN_INTO_CLIP));
+        assert!(crate::history_ui::redo(&mut app.state).is_some());
+
+        let path = dir.join("Exact Tempo.lemon");
+        assert!(app.save_to_result(path.clone()));
+        app.open(path);
+        assert_eq!(app.state.session.project.automations[0].tempo_range, TempoRange::LEGACY);
+        assert_eq!(render(&app.state.session.project), before);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
