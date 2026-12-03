@@ -29,7 +29,7 @@ pub const TUTORIALS: [(&str, &str); 5] = [
 pub const PLUGINS_URL: &str = "https://getlemonstudio.app/wiki/plugins/";
 
 /// Plugin guides as paths relative to the wiki index or full URLs.
-const PLUGIN_PAGES: [(&str, &str); 31] = [
+const PLUGIN_PAGES: &[(&str, &str)] = &[
     ("Lemon Sampler", "instruments/lemon-sampler"),
     ("Lemon Trio", "instruments/lemon-trio"),
     ("Citrus", "instruments/citrus"),
@@ -55,9 +55,9 @@ const PLUGIN_PAGES: [(&str, &str); 31] = [
     ("Lemon Phaser", "effects/lemon-phaser"),
     ("Lemon Vocoder", "effects/lemon-vocoder"),
     ("Lemon Drop", "effects/lemon-drop"),
-    ("Lemon Step Gate", "https://github.com/ItsAlphaNeon/Lemon-Studio/blob/codex-dex/docs/plugins/lemon-step-gate.md"),
-    ("Lemon Vocal Harmony", "https://github.com/ItsAlphaNeon/Lemon-Studio/blob/codex-dex/docs/plugins/lemon-vocal-harmony.md"),
-    ("Lemon Step Repeat", "https://github.com/ItsAlphaNeon/Lemon-Studio/blob/codex-dex/docs/plugins/lemon-step-repeat.md"),
+    ("Lemon Step Gate", "https://github.com/tomasedisonn80/LM-STUDIO/blob/codex-dex/docs/plugins/lemon-step-gate.md"),
+    ("Lemon Vocal Harmony", "https://github.com/tomasedisonn80/LM-STUDIO/blob/codex-dex/docs/plugins/lemon-vocal-harmony.md"),
+    ("Lemon Step Repeat", "https://github.com/tomasedisonn80/LM-STUDIO/blob/codex-dex/docs/plugins/lemon-step-repeat.md"),
     ("Lemon Peak Controller", "controllers/lemon-peak-controller"),
     ("Lemon Formula Controller", "controllers/lemon-formula-controller"),
     ("Tesla", "tools/tesla"),
