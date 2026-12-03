@@ -80,7 +80,7 @@ loads your CLAP, VST3 and VST2 plugins.
 ### Built-in plugins
 
 Lemon Studio has 34 built-in plugins. Many are also available as free VST3 and CLAP plugins for other DAWs. Use
-**Add > Browse instrument sounds** to browse and load factory presets. [Instrument Sounds guide](docs/plugins/instrument-sounds.md)
+**Add > Browse instrument sounds** to find factory and saved presets. [Instrument Sounds guide](docs/plugins/instrument-sounds.md)
 
 | Kind | Plugins |
 |---|---|

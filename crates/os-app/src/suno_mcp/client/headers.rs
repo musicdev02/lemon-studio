@@ -27,6 +27,9 @@ impl Field {
         let Some(value) = self.path.iter().try_fold(arguments, |parent, key| parent.get(key)) else {
             return Ok(None);
         };
+        if value.is_null() {
+            return Ok(None);
+        }
         let text = match self.kind {
             Kind::Text => value.as_str().map(str::to_owned),
             Kind::Integer => value

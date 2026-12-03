@@ -105,7 +105,7 @@ fn stateless_discovery_mirrors_safe_fields_and_does_not_replay_interactive_calls
     assert!(
         client.call("音楽", json!({"track":{"count":9_007_199_254_740_992u64}})).unwrap_err().contains("header type")
     );
-    let args = json!({"track":{"prompt":" hind\\\nme ", "count":7, "instrumental":false}});
+    let args = json!({"track":{"prompt":" hind\\\nme ", "count":7, "instrumental":false}, "optional":null});
     assert_eq!(client.call("音楽", args).unwrap()["structuredContent"]["status"], "ready");
     assert!(client.call("pause", json!({})).unwrap_err().contains("interactive input"));
     assert!(client.resource("suno://audio/id").unwrap_err().contains("interactive client capabilities"));

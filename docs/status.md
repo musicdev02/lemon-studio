@@ -581,7 +581,8 @@ and Touch controller. Kept with the program's settings, not the project. Which w
 ## ✅ Built-in instruments and effects
 
 - **Add > Browse instrument sounds** groups original Citrus, Smith and Lemon Trio presets by category. Load a sound
-  into the selected compatible channel or open it on a new channel. [Instrument Sounds guide](plugins/instrument-sounds.md)
+  into the selected compatible channel or open it on a new channel. **My sounds** finds presets you saved for those
+  instruments. [Instrument Sounds guide](plugins/instrument-sounds.md)
 - [Lemon Step Gate](plugins/lemon-step-gate.md) provides a tempo-synchronized 16-step stereo volume pattern.
   [Lemon Step Repeat](plugins/lemon-step-repeat.md) repeats or reverses the previous beat division using a 16-step pattern.
   [Lemon Vocal Harmony](plugins/lemon-vocal-harmony.md) provides monophonic key and scale correction plus pitched harmony.
