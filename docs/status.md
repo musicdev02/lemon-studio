@@ -305,6 +305,7 @@ limits. Disabled controls show their availability in the hint panel. [Project ro
   meets in time
 - An export starts late by the whole delay, so the file shows none and keeps its length; live playback skips the
   same amount, and the playhead follows what is heard
+- Mixer disk recording after effects can retain the insert's plugin latency while playback is compensated
 - The mixer tracks' input and output latency settings are read from projects, count as FL Studio counts them, and
   are saved back
 - Automation of a mixer track or slot behind late audio waits for it, as in FL Studio
