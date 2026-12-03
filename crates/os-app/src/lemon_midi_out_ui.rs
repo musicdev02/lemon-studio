@@ -340,7 +340,9 @@ mod tests {
         for _ in 0..4 {
             a.plugin_tick();
         }
-        assert!(a.state.session.hosted_rows.contains(&0) && a.state.session.hosted_rows.contains(&trio), "{:?}", a.state.session.hosted_rows);
+        let hosted_before = a.state.session.hosted_rows.clone();
+        assert!(hosted_before.contains(&0), "{hosted_before:?}");
+        assert_eq!(hosted_before.contains(&trio), cfg!(feature = "stock-trio"));
         let before = a.state.session.project.channels.clone();
 
         a.ask_midi_export();
@@ -372,7 +374,7 @@ mod tests {
         for (i, ch) in a.state.session.project.channels.iter().enumerate() {
             assert_eq!(ch, &before[i], "row {i} back");
         }
-        assert!(a.state.session.hosted_rows.contains(&0) && a.state.session.hosted_rows.contains(&trio), "the instruments back: {:?}", a.state.session.hosted_rows);
+        assert_eq!(a.state.session.hosted_rows, hosted_before, "the same instruments are back");
         assert!(a.state.session.plugins.midi_outs.is_empty());
     }
 
