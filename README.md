@@ -148,8 +148,8 @@ You need [Rust](https://rustup.rs/) (stable, 1.89 or newer) and a few system pac
 to install Lemon Studio with its icon and menu entry.
 
 ```bash
-git clone https://github.com/ItsAlphaNeon/Lemon-Studio.git
-cd Lemon-Studio
+git clone --branch codex-dex https://github.com/tomasedisonn80/LM-STUDIO.git
+cd LM-STUDIO
 cargo run -p lemonstudio --release
 ```
 
@@ -164,30 +164,13 @@ it from `crates/os-app` before it moved, add `--force` once to replace that copy
 Start with the [getting started guide](https://getlemonstudio.app/wiki/getting-started/), or look something up in the
 [wiki](https://getlemonstudio.app/wiki/).
 
-## Plans
+## Beta roadmap
 
-### The first upstream alpha
+- Improve playback fidelity when importing FL Studio projects, including plugin state and routing.
+- Extend stock instruments and effects, vocal and timing tools, and hardware controller workflows.
+- Exercise large projects and audio-device recovery across more interfaces and platforms.
 
-✅ done · 🚧 in progress · ⏳ not started
-
-| Step | Status |
-|---|:---:|
-| Self-updating builds, and nightly builds with their own name and icon | ✅ |
-| HELP menu that opens the website and wiki | ✅ |
-| Stop plugin crashes from closing Lemon Studio on macOS and Linux (done on Windows) | 🚧 |
-| Review remaining compatibility gaps for the first alpha | 🚧 |
-| Publish the first nightly builds | ⏳ |
-| Tag `v0.1.0`, the first alpha | ⏳ |
-
-Nightly builds come first. Tagged releases follow once the [alpha checklist](docs/alpha-checklist.md) is done. Every
-upstream `0.x` release is an alpha, and `v1.0.0` will be the first stable release.
-
-### After the alpha
-
-- Glides for plugin instruments, and more automation targets.
-- Free routing between the plugins inside a Lemon Container.
-
-The item-by-item roadmap is on the [Discord server](https://discord.gg/yC2uCuGs3M).
+See [feature status](docs/status.md) for supported workflows and current limits.
 
 ## Community and contributing
 

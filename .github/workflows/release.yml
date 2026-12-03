@@ -147,7 +147,7 @@ jobs:
     strategy:
       fail-fast: ${{ !inputs.branch_preview }}
       matrix:
-        include: ${{ fromJSON(inputs.preview_source_run != '' && inputs.preview_platforms == 'macos' && '[{"name":"macOS","os":"macos-15-intel","platform":"macos-aarch64"}]' || inputs.preview_source_run != '' && '[{"name":"Windows","os":"windows-latest","platform":"windows-x86_64"},{"name":"Linux","os":"ubuntu-22.04","platform":"linux-x86_64"}]' || '[{"name":"Windows","os":"windows-latest","platform":"windows-x86_64"},{"name":"Linux","os":"ubuntu-22.04","platform":"linux-x86_64"},{"name":"macOS","os":"macos-latest","platform":"macos-aarch64"}]') }}
+        include: ${{ fromJSON(needs.plan.outputs.channel == 'beta' && '[{"name":"Windows","os":"windows-latest","platform":"windows-x86_64"},{"name":"Linux","os":"ubuntu-22.04","platform":"linux-x86_64"},{"name":"macOS Apple silicon","os":"macos-latest","platform":"macos-aarch64"},{"name":"macOS Intel","os":"macos-15-intel","platform":"macos-x86_64"}]' || inputs.preview_source_run != '' && inputs.preview_platforms == 'macos' && '[{"name":"macOS","os":"macos-15-intel","platform":"macos-aarch64"}]' || inputs.preview_source_run != '' && '[{"name":"Windows","os":"windows-latest","platform":"windows-x86_64"},{"name":"Linux","os":"ubuntu-22.04","platform":"linux-x86_64"}]' || '[{"name":"Windows","os":"windows-latest","platform":"windows-x86_64"},{"name":"Linux","os":"ubuntu-22.04","platform":"linux-x86_64"},{"name":"macOS","os":"macos-latest","platform":"macos-aarch64"}]') }}
     env:
       LEMON_CHANNEL: ${{ needs.plan.outputs.channel }}
       LEMON_VERSION: ${{ needs.plan.outputs.version }}
@@ -297,7 +297,12 @@ jobs:
               app="$check/Lemon Studio.app"
               codesign --verify "$app"
               executable="$app/Contents/MacOS/lemonstudio"
-              test "$(lipo -archs "$executable")" = arm64
+              case "$PLATFORM" in
+                macos-aarch64) arch=arm64 ;;
+                macos-x86_64) arch=x86_64 ;;
+                *) exit 1 ;;
+              esac
+              test "$(lipo -archs "$executable")" = "$arch"
               test "$("$executable" --version)" = "$expected"
               ;;
           esac
@@ -354,20 +359,21 @@ jobs:
           gh api "$source/jobs" | jq -e '
             [.jobs[] | select(.conclusion == "success" and
               any(.steps[]; .name == "Verify the packaged beta executable" and .conclusion == "success")) | .name]
-            | sort == ["Linux", "Windows", "macOS"]
+            | sort == ["Linux", "Windows", "macOS Apple silicon", "macOS Intel"]
           ' >/dev/null
           tag="codex-dex-beta-${CANDIDATE:0:8}"
           gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,targetCommitish |
             jq -e --arg sha "$CANDIDATE" '.isDraft and .isPrerelease and .targetCommitish == $sha' >/dev/null
 
           dist=$(mktemp -d)
-          for platform in linux-x86_64 windows-x86_64 macos-aarch64; do
+          for platform in linux-x86_64 windows-x86_64 macos-aarch64 macos-x86_64; do
             gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" --name "$platform" --dir "$dist"
           done
           cd "$dist"
-          mac=(LemonStudio-*-macos-aarch64.zip)
-          test "${#mac[@]}" -eq 1
-          packages=(LemonStudio.AppImage LemonStudio.exe "${mac[0]}")
+          arm=(LemonStudio-*-macos-aarch64.zip)
+          intel=(LemonStudio-*-macos-x86_64.zip)
+          test "${#arm[@]}" -eq 1 && test "${#intel[@]}" -eq 1
+          packages=(LemonStudio.AppImage LemonStudio.exe "${arm[0]}" "${intel[0]}")
           for package in "${packages[@]}"; do test -s "$package"; done
           sha256sum "${packages[@]}" > SHA256SUMS
           gh release upload "$tag" "${packages[@]}" SHA256SUMS --repo "$GITHUB_REPOSITORY"
