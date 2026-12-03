@@ -126,7 +126,9 @@ fn suno_panel_signs_in_by_url_with_oauth_pkce_and_bound_callback() {
         );
 
         let (stream, req) = receive(&listener);
-        assert_eq!(req.body, original_call);
+        assert_eq!(req.body["method"], original_call["method"]);
+        assert_eq!(req.body["params"], original_call["params"]);
+        assert_ne!(req.body["id"], original_call["id"]);
         assert_eq!(req.headers["authorization"], "Bearer renewed-oauth-token");
         assert_eq!(req.headers["mcp-session-id"], "authorized");
         write_value(stream, "", &req, json!({"content":[{"type":"text","text":"Renewed generation"}]}));
@@ -163,6 +165,9 @@ fn suno_panel_signs_in_by_url_with_oauth_pkce_and_bound_callback() {
     );
     wait_for(&mut app, |panel| panel.connected && panel.tools.len() == 1);
     assert!(!app.state.suno.has_token());
+    app.act(Action::Suno(Act::Call));
+    wait_for(&mut app, |panel| !panel.busy && panel.status.starts_with("Sign-in renewed"));
+    assert!(app.state.suno.result.is_none());
     app.act(Action::Suno(Act::Call));
     wait_for(&mut app, |panel| panel.result.as_ref().is_some_and(|r| r.text == "Renewed generation"));
     server.join().unwrap();

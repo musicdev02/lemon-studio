@@ -221,7 +221,15 @@ impl Client {
     fn send(&mut self, data: &Value) -> Result<ureq::http::Response<ureq::Body>, Failure> {
         let refreshed = self.credentials.refresh_if_due()?;
         match self.send_once(data) {
-            Err(Failure::Authorize(_)) if !refreshed && self.credentials.refresh()? => self.send_once(data),
+            Err(error @ Failure::Authorize(_)) if !refreshed => {
+                if !self.credentials.refresh()? {
+                    return Err(error);
+                }
+                if data["method"] == "tools/call" {
+                    return Err("Sign-in renewed. Select Run tool to try again.".into());
+                }
+                self.send_once(data)
+            }
             result => result,
         }
     }
