@@ -583,6 +583,50 @@ mod tests {
     }
 
     #[test]
+    fn restore_uses_the_latest_version_overwritten_in_the_same_minute() {
+        let dir = scratch("revert-save-sequence");
+        let backups = dir.join("backups");
+        crate::backup::TEST_DIR.with(|value| *value.borrow_mut() = Some(backups.clone()));
+        crate::backup::TEST_OVERWRITE_TIME.set(Some(at(12, 3, 10, 55)));
+        let source = dir.join("Song.lemon");
+        let mut app = App::new(None);
+        crate::rack::set_step(&mut app.state, 0, 0, true);
+        let mut versions = Vec::new();
+        for (name, level, tempo) in [("First", -0.25, 120.0), ("Second", 0.25, 130.0), ("Third", -0.5, 140.0)] {
+            let path = dir.join(format!("{name}.wav"));
+            os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&path).unwrap(), 44_100, &[level; 512]).unwrap();
+            crate::data_folder_ui::put_sample_path(&mut app.state, 0, &format!("./{name}.wav"));
+            app.state.set_tempo(tempo);
+            if versions.is_empty() {
+                assert!(app.save_to_result(source.clone()));
+            } else {
+                app.act(crate::app::Action::MenuItem(0, crate::views::menus::FILE_SAVE));
+                assert!(!app.unsaved());
+            }
+            versions.push(std::fs::read(&source).unwrap());
+        }
+        app.revert_to_backup();
+        let project = &app.state.session.project;
+        let mut library = os_engine::sample::SampleLibrary::default();
+        let mut engine = os_engine::Engine::new(project, &mut library, 44_100, os_engine::PlayMode::Pattern(project.patterns[0].number));
+        let audio = engine.render_all(256);
+        let peak = audio.iter().copied().fold(0.0_f32, f32::max);
+        assert!(peak > 0.01, "Restore should play the immediately previous +0.25 PCM at 130 BPM, got peak {peak} at {} BPM", app.state.tempo());
+        assert_eq!(app.state.tempo(), 130.0);
+        assert_eq!(app.state.session.path.as_deref(), Some(source.as_path()));
+        assert!(app.unsaved());
+        assert!(std::fs::read(&source).unwrap() == versions[2]);
+        let paths = backup_candidates(&[crate::backup::project_folder(&backups, &source)], "Song");
+        assert_eq!(paths.len(), 2);
+        assert!(std::fs::read(&paths[0]).unwrap() == versions[1]);
+        assert!(std::fs::read(&paths[1]).unwrap() == versions[0]);
+        crate::backup::TEST_OVERWRITE_TIME.set(None);
+        crate::backup::TEST_DIR.with(|value| *value.borrow_mut() = None);
+        os_engine::sample::set_thread_search_folders(Vec::new());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn older_flat_flp_backups_can_be_restored_explicitly() {
         let dir = scratch("revert-legacy");
         let base = dir.join("backups");
