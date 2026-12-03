@@ -247,7 +247,9 @@ jobs:
             if ! CARGO_TERM_COLOR=never cargo build --release --locked -p lemonstudio > "$log" 2>&1; then
               tail -70 "$log"
               diagnostics=$(tail -65 "$log")
-              diagnostics=${diagnostics: -10000}
+              if [ "${#diagnostics}" -gt 10000 ]; then
+                diagnostics=${diagnostics: -10000}
+              fi
               diagnostics=${diagnostics//%/%25}
               diagnostics=${diagnostics//$'\r'/%0D}
               diagnostics=${diagnostics//$'\n'/%0A}
