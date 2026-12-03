@@ -99,6 +99,7 @@ pub enum Target {
     Dump,
     /// The well: a click chooses the slice under it and plays it.
     Well,
+    Marker(usize),
     /// The chosen slice's key (a menu) and reverse switch.
     Key,
     Rev,
@@ -302,6 +303,7 @@ fn button(ui: &mut Ui, r: Rect, t: Target, label: &str, disabled: bool) {
 /// The loop in its well: the waveform, the slices' lines (the chosen slice lit), their numbers along the top.
 fn well(ui: &mut Ui, look: &Look, hint: &str) {
     lemon::plug_well(ui.c, WELL, 8.0);
+    ui.hit(WAVE, Target::Well);
     let st = look.state;
     if look.frames == 0 || look.peaks.is_empty() {
         let msg = if st.path.is_empty() { "No loop: LOAD opens one".to_string() } else { unread(ui.c, &st.path()) };
@@ -327,11 +329,21 @@ fn well(ui: &mut Ui, look: &Look, hint: &str) {
             let x = x_of(s.start, look.frames).min(WAVE.right() - 1.0);
             let col = if i == chosen { brand::MAIN } else { plug::FAINT };
             ui.c.fill_rect(Rect::new(x, WAVE.y, 1.0, WAVE.h), col);
+            if st.marker_bounds(i, look.frames).is_some() {
+                let target = Target::Marker(i);
+                let left = (x - 4.0).max(WAVE.x);
+                let right = (x + 5.0).min(WAVE.right());
+                let handle = edges(left, right, WAVE.y, WAVE.y + 10.0);
+                let state = ui.state(handle, &target);
+                let ink = if state.hover || state.pressed { brand::TEXT } else { col };
+                ui.c.fill_polygon(&[(left, WAVE.y), (right, WAVE.y), (x + 0.5, WAVE.y + 7.0)], ink);
+                ui.hit(handle, target);
+            }
             let label = (i + 1).to_string();
             let w = ui.c.text_width(SMALL, &label);
-            if x + 3.0 > last_label + 4.0 && x + 3.0 + w < WAVE.right() {
-                ui.c.text(SMALL, x + 3.0, WAVE.y + 1.0, if i == chosen { brand::MAIN } else { plug::FAINT }, &label);
-                last_label = x + 3.0 + w;
+            if x + 6.0 > last_label + 4.0 && x + 6.0 + w < WAVE.right() {
+                ui.c.text(SMALL, x + 6.0, WAVE.y + 1.0, if i == chosen { brand::MAIN } else { plug::FAINT }, &label);
+                last_label = x + 6.0 + w;
             }
         }
     }
@@ -345,7 +357,6 @@ fn well(ui: &mut Ui, look: &Look, hint: &str) {
         ui.c.fill_rrect(Rect::new(WAVE.x + 1.0, y - 2.0, tw + 10.0, lh + 4.0), 4.0, Color::rgb(0x1a1a1a).with_alpha(170));
         ui.c.text_clip(SMALL, WAVE.x + 6.0, y, WAVE.w - 12.0, brand::TEXT, &s);
     }
-    ui.hit(WAVE, Target::Well);
 }
 
 /// The chosen slice: its number and name, its key and its reverse switch.

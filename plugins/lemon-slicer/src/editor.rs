@@ -198,10 +198,9 @@ pub enum Btn {
     Middle,
 }
 
-#[derive(Clone, Debug)]
-struct Drag {
-    id: String,
-    v: f32,
+enum Drag {
+    Knob { id: String, v: f32 },
+    Marker { index: usize, frame: f64, limits: (u32, u32), kit_version: u64 },
 }
 
 pub struct Logic {
@@ -295,6 +294,13 @@ impl Logic {
                     None => "No slices".into(),
                 }
             }
+            Some(Target::Marker(i)) => {
+                let frame = match self.drag {
+                    Some(Drag::Marker { frame, .. }) => frame.round() as u32,
+                    _ => st.slices.get(*i).map_or(0, |slice| slice.start),
+                };
+                format!("Drag slice {} start\tFrame {frame}", i + 1)
+            }
             Some(Target::Key) => {
                 let i = self.chosen(&st);
                 match st.slices.get(i) {
@@ -330,7 +336,10 @@ impl Logic {
 
     pub fn down(&mut self, x: f32, y: f32, btn: Btn, m: Mods, _dbl: bool) -> Vec<Act> {
         self.view.mouse = Some((x, y));
-        let Some(t) = self.hit(x, y) else { return vec![] };
+        let Some(mut t) = self.hit(x, y) else { return vec![] };
+        if btn == Btn::Right && matches!(t, Target::Marker(_)) {
+            t = Target::Well;
+        }
         let mut acts = vec![Act::Repaint];
         let has = self.frames() > 0;
         match (&t, btn) {
@@ -338,7 +347,7 @@ impl Logic {
             (Target::Knob(id) | Target::Switch(id), Btn::Middle) => self.reset(id),
             (Target::Knob(id), Btn::Left) => {
                 self.vals.begin(id);
-                self.drag = Some(Drag { id: id.clone(), v: self.vals.norm(id) });
+                self.drag = Some(Drag::Knob { id: id.clone(), v: self.vals.norm(id) });
                 self.view.pressed = Some(t.clone());
                 acts.push(Act::Lock);
             }
@@ -353,6 +362,20 @@ impl Logic {
             (Target::Slicing, Btn::Left | Btn::Right) if has => acts.push(Act::Menu(MenuReq::Slicing, view::SLICE.x, view::SLICE.bottom())),
             (Target::Method, Btn::Left | Btn::Right) => acts.push(Act::Menu(MenuReq::Method, view::METHOD.x, view::METHOD.bottom())),
             (Target::Dump, Btn::Left | Btn::Right) => acts.push(Act::Menu(MenuReq::Dump, view::DUMP.x, view::DUMP.bottom())),
+            (Target::Marker(index), Btn::Left) => {
+                let st = self.state();
+                if let Some(limits) = st.marker_bounds(*index, self.frames()) {
+                    self.view.chosen = *index;
+                    self.view.pressed = Some(t.clone());
+                    self.drag = Some(Drag::Marker {
+                        index: *index,
+                        frame: f64::from(st.slices[*index].start),
+                        limits,
+                        kit_version: self.shared.kit_version.load(Ordering::Acquire),
+                    });
+                    acts.push(Act::Lock);
+                }
+            }
             (Target::Well, Btn::Left | Btn::Right) if has => {
                 let st = self.state();
                 let frame = view::frame_at(x, self.frames());
@@ -385,21 +408,42 @@ impl Logic {
     }
 
     /// Mouse movement during a locked drag (logical px since the last event).
-    pub fn delta(&mut self, _dx: f32, dy: f32, m: Mods) -> Vec<Act> {
-        let Some(Drag { id, v }) = self.drag.clone() else { return vec![] };
-        let f = if m.ctrl { FINE } else { 1.0 };
-        let v = (v - dy * f / KNOB_PX).clamp(0.0, 1.0);
-        self.vals.set(&id, v);
-        self.drag = Some(Drag { id, v });
-        let t = self.view.pressed.clone();
-        self.hint = self.hint_for(t.as_ref());
+    pub fn delta(&mut self, dx: f32, dy: f32, m: Mods) -> Vec<Act> {
+        match self.drag.as_mut() {
+            Some(Drag::Knob { id, v }) => {
+                let f = if m.ctrl { FINE } else { 1.0 };
+                *v = (*v - dy * f / KNOB_PX).clamp(0.0, 1.0);
+                self.vals.set(id, *v);
+            }
+            Some(Drag::Marker { frame, limits: (min, max), .. }) => {
+                let scale = if m.ctrl {
+                    1.0
+                } else {
+                    self.shared.sample().map_or(0, |sample| sample.frames()) as f64 / f64::from(view::WAVE.w)
+                };
+                *frame = (*frame + f64::from(dx) * scale).clamp(f64::from(*min), f64::from(*max));
+            }
+            None => return vec![],
+        }
+        self.hint = self.hint_for(self.view.pressed.as_ref());
         vec![Act::Repaint]
     }
 
     pub fn up(&mut self, _btn: Btn) -> Vec<Act> {
         self.play(None);
-        if let Some(d) = self.drag.take() {
-            self.vals.end(&d.id);
+        match self.drag.take() {
+            Some(Drag::Knob { id, .. }) => self.vals.end(&id),
+            Some(Drag::Marker { index, frame, kit_version, .. })
+                if kit_version == self.shared.kit_version.load(Ordering::Acquire) =>
+            {
+                let mut st = self.state();
+                let frame = frame.round() as u32;
+                if let Some(slice) = st.slices.get_mut(index).filter(|slice| slice.start != frame) {
+                    slice.start = frame;
+                    self.commit(&st);
+                }
+            }
+            _ => {}
         }
         self.view.pressed = None;
         vec![Act::Repaint]
@@ -792,7 +836,13 @@ impl Logic {
 
     /// Paints the editor; `hint` is drawn when the host does not show it.
     pub fn paint(&mut self, c: &mut os_ui::Canvas, palette: &os_theme::Palette) {
-        let st = self.state();
+        let mut st = self.state();
+        if let Some(Drag::Marker { index, frame, kit_version, .. }) = self.drag
+            && kit_version == self.shared.kit_version.load(Ordering::Acquire)
+            && let Some(slice) = st.slices.get_mut(index)
+        {
+            slice.start = frame.round() as u32;
+        }
         let frames = self.frames();
         let can_dump = self.hosted;
         self.view.chosen = self.chosen(&st);
@@ -1562,6 +1612,50 @@ mod tests {
         assert_eq!((state.slices[0].start, state.slices[0].name().as_str()), (0, "Kick"));
         assert_eq!((state.slices[1].start, state.slices[1].name().as_str()), (32, "Tone"));
         assert_eq!(std::fs::read(path).unwrap(), wav);
+    }
+
+    #[test]
+    fn marker_drag_moves_the_slice_without_remapping_its_key() {
+        let (mut editor, source) = loaded("move-marker");
+        let mut original = editor.state();
+        original.slices[1].name = b"Movable".to_vec();
+        original.slices[1].root = 75;
+        original.slices[1].flags = 0xa0;
+        editor.commit(&original);
+        paint(&mut editor);
+        assert!(editor.take_edit());
+        let start = original.slices[1].start;
+        let (x, y) = centre(&editor, &Target::Marker(1));
+        let mods = Mods { ctrl: true, ..Default::default() };
+        assert!(editor.down(x, y, Btn::Left, mods, false).contains(&Act::Lock));
+        editor.delta(1.0, 0.0, mods);
+        editor.delta(2.0, 0.0, mods);
+        paint(&mut editor);
+        assert_eq!(editor.state().to_bytes(), original.to_bytes());
+        assert!(!editor.take_edit());
+        assert!(editor.hint.ends_with(&format!("Frame {}", start + 3)));
+        editor.up(Btn::Left);
+        assert!(editor.take_edit() && !editor.take_edit());
+
+        let mut expected = original;
+        expected.slices[1].start = start + 3;
+        assert_eq!(editor.state().to_bytes(), expected.to_bytes());
+        let kit = editor.shared.kit.lock().unwrap().clone().unwrap();
+        assert_eq!(kit.keys[75], Some(1));
+        assert_eq!(kit.spans[1].start, start as usize + 3);
+        assert_eq!(kit.spans[0].next, kit.spans[1].start);
+
+        paint(&mut editor);
+        let (x, y) = centre(&editor, &Target::Marker(1));
+        assert!(editor.down(x, y, Btn::Left, mods, false).contains(&Act::Lock));
+        editor.delta(-100_000.0, 0.0, mods);
+        assert!(editor.hint.ends_with("Frame 1"));
+        // A restored kit invalidates the in-progress drag, even if its boundaries match.
+        editor.shared.rebuild(&editor.params);
+        editor.up(Btn::Left);
+        assert!(!editor.take_edit());
+        assert_eq!(editor.state().to_bytes(), expected.to_bytes());
+        std::fs::remove_file(source).unwrap();
     }
 
     #[test]

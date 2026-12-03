@@ -201,6 +201,19 @@ impl State {
         self.path = p.as_bytes().to_vec();
     }
 
+    /// The range a non-first marker can move within, keeping neighboring slices nonempty.
+    pub(crate) fn marker_bounds(&self, index: usize, frames: usize) -> Option<(u32, u32)> {
+        let previous = self.slices.get(index.checked_sub(1)?)?;
+        let current = self.slices.get(index)?.start;
+        let min = previous.start.checked_add(1)?;
+        let last = u32::try_from(frames.checked_sub(1)?).unwrap_or(u32::MAX);
+        let max = match self.slices.get(index + 1) {
+            Some(next) => last.min(next.start.checked_sub(1)?),
+            None => last,
+        };
+        (min <= current && current <= max && min < max).then_some((min, max))
+    }
+
     /// The key slice `i` plays on: its root key when one is set, else C5 (60) + its index.
     pub fn key_of(&self, i: usize) -> i32 {
         match self.slices.get(i) {
