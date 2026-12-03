@@ -846,6 +846,7 @@ pub enum EditTarget {
     TypeIn(crate::typein::Target, bool),
     NoteProperty(crate::note_properties::Field),
     ScriptNumber(u8),
+    Suno(crate::suno_mcp::Field),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -4140,6 +4141,7 @@ pub fn start_edit(s: &mut State, target: EditTarget, at: (f32, f32)) {
         EditTarget::TypeIn(t, norm) => crate::typein_ui::text(s, t, norm),
         EditTarget::NoteProperty(field) => crate::note_properties::field_text(s, field),
         EditTarget::ScriptNumber(field) => crate::piano_script::number(s, field),
+        EditTarget::Suno(field) => crate::suno_mcp::edit_text(&s.suno, field),
     };
     s.playlist.edit = Some(TextEdit { target, text, at, sel: false });
 }
@@ -4167,6 +4169,10 @@ pub fn commit_edit_app(app: &mut App) {
 /// Enter in the text box.
 pub fn commit_edit(s: &mut State) {
     let Some(e) = s.playlist.edit.take() else { return };
+    if let EditTarget::Suno(field) = e.target {
+        crate::suno_mcp::set_text(&mut s.suno, field, e.text.trim().to_string());
+        return;
+    }
     // The name of an arrangement just added or cloned joins that step (`PlaylistState::arr_added`).
     let added = s.playlist.arr_added.take();
     if e.target == EditTarget::ArrangementName {
@@ -4300,6 +4306,7 @@ pub fn commit_edit(s: &mut State) {
             crate::mixer::create_group(s, n, &text);
         }
         EditTarget::Chords => s.message = Some(crate::chord_tool::write(s, &text)),
+        EditTarget::Suno(_) => unreachable!("Suno fields are handled before project text fields"),
         // A pattern number the project holds no pattern for gets one, named.
         EditTarget::PatternName(n) => {
             if s.session.project.patterns.iter().any(|p| p.id.is_none()) {
@@ -5867,7 +5874,17 @@ pub fn key(app: &mut App, key: &crate::keys::Key, ctrl: bool, alt: bool) -> bool
                 }
                 e.text.push_str(if let Key::Character(c) = key { c } else { " " });
             }
-            Key::Character(c) if c.eq_ignore_ascii_case("a") && matches!(e.target, EditTarget::TypeIn(..) | EditTarget::InternalMapping(_) | EditTarget::PointValue(_) | EditTarget::AutomationTempoRange(_)) => e.sel = !e.text.is_empty(),
+            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("v") && matches!(e.target, EditTarget::Suno(_)) => {
+                match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_text()) {
+                    Ok(text) if text.len() <= 64 * 1024 => {
+                        if std::mem::take(&mut e.sel) { e.text.clear(); }
+                        if e.text.len() + text.len() <= 64 * 1024 { e.text.push_str(&text); }
+                    }
+                    Ok(_) => app.state.suno.status = "The clipboard text is too long".into(),
+                    Err(_) => app.state.suno.status = "Could not read text from the clipboard".into(),
+                }
+            }
+            Key::Character(c) if c.eq_ignore_ascii_case("a") && matches!(e.target, EditTarget::TypeIn(..) | EditTarget::InternalMapping(_) | EditTarget::PointValue(_) | EditTarget::AutomationTempoRange(_) | EditTarget::Suno(_)) => e.sel = !e.text.is_empty(),
             _ => {}
         }
         app.invalidate();

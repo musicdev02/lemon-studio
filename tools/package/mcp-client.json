@@ -1,0 +1,9 @@
+{
+  "client_id": "https://raw.githubusercontent.com/tomasedisonn80/LM-STUDIO/refs/heads/codex-dex/tools/package/mcp-client.json",
+  "client_name": "Lemon Studio",
+  "client_uri": "https://github.com/tomasedisonn80/LM-STUDIO/tree/codex-dex",
+  "redirect_uris": ["http://127.0.0.1:53682/suno-mcp/oauth/callback"],
+  "grant_types": ["authorization_code"],
+  "response_types": ["code"],
+  "token_endpoint_auth_method": "none"
+}

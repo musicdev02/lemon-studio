@@ -57,6 +57,7 @@ pub enum Win {
     Events,
     /// Output from scripts run in this application session.
     ScriptOutput,
+    Suno,
     /// A container's window: its effects with their wet and dry knobs (Lemon Studio's design: spec
     /// plugins/patcher/README.md §4.3).
     Container,
@@ -202,6 +203,7 @@ pub enum Action {
     ScriptOutputClear,
     ScriptOutputLatest,
     ScriptOutputSave,
+    Suno(crate::suno_mcp::Act),
     /// The event editor's buttons and areas (spec: ui/event-editor.md).
     Events(crate::events::EvAct),
     /// Monitor debug panel: a slider (index into `monitor::PARAMS`), Reset, Save, Close.
@@ -1175,6 +1177,7 @@ pub struct State {
     /// The piano roll's Flam, Flip and Scale levels dialogs: where each was, their settings, the preview session.
     pub piano_dlg: crate::piano_dlg::Ui,
     pub(crate) script_output: crate::script_output::Log,
+    pub(crate) suno: crate::suno_mcp::Panel,
     pub(crate) midi_controller_page: Option<(u32, u8)>,
     /// Mixer selection, slot requests, meters (spec: ui/mixer.md).
     pub mixer: crate::mixer::MixerUi,
@@ -1786,6 +1789,7 @@ impl App {
                 arp: Default::default(),
                 piano_dlg: Default::default(),
                 script_output: Default::default(),
+                suno: Default::default(),
                 midi_controller_page: None,
                 toggles: vec!["typing"],
                 clock: crate::clock::Clock::load(),
@@ -4580,6 +4584,7 @@ impl App {
         let edited = s.session.dirty || s.session.project.written_at().is_some();
         s.session.control.settle_tick(&mut s.session.project, edited);
         self.control_tick();
+        self.suno_tick();
         self.plugin_tick();
         // Playback loops over the time selection, as it is now (spec: ui/recording.md §5).
         self.sync_loop_range();
@@ -8796,6 +8801,10 @@ impl App {
         if self.modal_open() {
             return self.dialog_key(key, ctrl, alt);
         }
+        if self.state.playlist.edit.as_ref().is_some_and(|e| matches!(e.target, crate::playlist::EditTarget::Suno(_))) {
+            crate::playlist::key(self, key, ctrl, alt);
+            return;
+        }
         // So does a box of the settings window's Info page while it is edited, and a cell of File ▸ Browser extra
         // search folders.
         if self.info_key(key, ctrl, alt) || self.folder_cell_key(key, ctrl, alt) || self.name_key(key, ctrl, alt) {
@@ -9846,6 +9855,7 @@ impl App {
             Action::ScriptOutputClear => s.script_output.clear(),
             Action::ScriptOutputLatest => s.script_output.latest(),
             Action::ScriptOutputSave => self.save_script_output(),
+            Action::Suno(action) => self.suno_act(action),
             Action::Events(a) => self.events_act(a),
             Action::Placeholder(name) => s.message = Some(off_text(name)),
             Action::Monitor => {

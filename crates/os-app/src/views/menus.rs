@@ -341,6 +341,7 @@ const VIEW_ITEMS: &[Item] = &[
     it("Tap tempo", "Ctrl+F5").tick().cmd(MenuCmd::Window(Win::Tapper)),
     it("Touch controller", "Alt+F7").tick().cmd(MenuCmd::Window(Win::Touch)),
     it("Script output", "").on().tick().cmd(MenuCmd::Window(Win::ScriptOutput)),
+    it("Suno MCP", "").on().tick().cmd(MenuCmd::Window(Win::Suno)),
     it("Toolbars", "").sub().cmd(MenuCmd::Sub(Sub::Toolbars)),
     it("Plugin performance monitor", "").cmd(MenuCmd::Window(Win::Perf)),
     head("Layout"),

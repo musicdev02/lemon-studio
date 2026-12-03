@@ -152,6 +152,7 @@ pub mod params_ui;
 pub mod piano;
 pub mod piano_script;
 mod script_output;
+mod suno_mcp;
 mod piano_score;
 pub mod piano_snap;
 pub use os_session::piano_split;

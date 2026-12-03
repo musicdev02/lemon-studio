@@ -140,10 +140,10 @@ check that each one offers it, installs it and starts again.
 
 After the Linux verification passes, dispatch Release on `codex-dex` with **Branch preview** enabled and
 **Beta candidate** set to the full SHA that passed. The plan requires that exact checkout. One run
-produces the Windows executable, Linux AppImage, and Apple silicon app ZIP. The packaging jobs check
-that the packaged executables start, and the macOS job verifies the bundle signature and architecture.
+produces the Windows x64 executable, Linux x64 AppImage, and separate Apple silicon and Intel Mac ZIPs.
+The packaging jobs check that each packaged executable starts. Both Mac jobs verify the bundle signature and architecture.
 
-Review all three artifacts before publishing the GitHub prerelease named `codex-dex-beta-<short SHA>`.
+Review all four artifacts before publishing the GitHub prerelease named `codex-dex-beta-<short SHA>`.
 Set the tag to the verified source commit. Beta packages are installed and updated manually.
 
 If the local network blocks Actions artifact downloads, create the draft prerelease first. Dispatch Release on
