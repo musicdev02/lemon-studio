@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 
 use os_model::target::Target;
 
-use super::{lock_busy, Engine, Fx, OutputJump, SongJump};
+use super::{lock_busy, rec, Engine, Fx, OutputJump, SongJump};
 
 /// A plain delay line of whole stereo frames, empty at the start; one of length 0 is none (spec: "Pads").
 #[derive(Debug, Default, Clone)]
@@ -482,6 +482,23 @@ impl Engine {
             (self.pdc.lag, self.pdc.head) = (l.start, if self.pdc.follows { 0 } else { l.start });
             self.pdc.cap_skip = l.leaving.iter().map(|&v| (v.max(0) as u64).min(l.start)).collect();
         }
+        for (t, m) in self.tracks.iter_mut().enumerate() {
+            // Manual track output offsets and the Current utility are downstream of the insert's recording tap.
+            let padding = m.rec.filter(|arm| arm.internal()).and_then(|arm| {
+                let before_slots = m.pad.len() as u64;
+                let after_slots = if runs[t] && arm.point != rec::Point::WithMixer {
+                    m.effects.iter().filter(|f| f.on).map(|f| u64::from(f.delay)).sum()
+                } else {
+                    0
+                };
+                // An insert outside the master's delay horizon cannot use this output clock.
+                self.pdc.lag.checked_sub(before_slots.saturating_add(after_slots)).map(|lag| lag as usize)
+            });
+            if m.record_audio.padding != padding {
+                m.record_audio.padding = padding;
+                m.record_audio.pad.clear();
+            }
+        }
         self.pdc.leaving = l.leaving;
         self.pdc.any_on = on;
         (self.pdc.due, self.pdc.first, self.pdc.fresh) = (false, false, false);
@@ -507,6 +524,10 @@ impl Engine {
             *f -= keep;
         }
         let frames = (self.out.len() / w) as u64;
+        self.record_output.spans.clear();
+        self.record_output.skip = skip as usize;
+        let recording = self.record.is_some() && !self.exporting
+            && self.tracks.iter().any(|m| !m.record_audio.audio.is_empty());
         self.out_jumps.clear();
         if let Some(jump) = jump {
             self.pdc.jumps.push_back((at + self.pdc.lag, jump));
@@ -525,6 +546,9 @@ impl Engine {
         }
         self.out_pos = 0;
         if self.pdc.lag == 0 {
+            if recording && !held && frames > 0 {
+                self.record_output.spans.push(rec::Span { tick, from: 0, to: frames as usize, continued: false });
+            }
             (self.out_tick, self.out_frame, self.out_held, self.out_len) = (tick as f64, frame, held, n);
             return;
         }
@@ -533,6 +557,23 @@ impl Engine {
         let heard = (at + skip).saturating_sub(self.pdc.lag);
         while marks.len() > 1 && marks[1].at <= heard {
             marks.pop_front();
+        }
+        if recording && frames > 0 {
+            let begin = first.max(self.pdc.lag) - self.pdc.lag;
+            let end = (first + frames).saturating_sub(self.pdc.lag);
+            let initial = first.max(self.pdc.lag) - first;
+            for m in marks.iter().take_while(|m| m.at < end).filter(|m| !m.held) {
+                let from = m.at.max(begin);
+                let to = (m.at + m.len).min(end);
+                if from < to {
+                    self.record_output.spans.push(rec::Span {
+                        tick: m.tick,
+                        from: (initial + from - begin) as usize,
+                        to: (initial + to - begin) as usize,
+                        continued: from > m.at,
+                    });
+                }
+            }
         }
         let m = marks[0];
         let into = heard.saturating_sub(m.at).min(m.len);

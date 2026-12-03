@@ -962,6 +962,7 @@ struct MixTrack {
     output: i32,
     /// Armed for disk recording: where the take is tapped and the input it records (spec: audio/track-io.md §2.5).
     rec: Option<rec::Arm>,
+    record_audio: rec::Track,
 }
 
 /// The utility track's processing for the selected output. It is taken out of the normal routing
@@ -1177,6 +1178,7 @@ impl MixTrack {
             input: -1,
             output: -1,
             rec: None,
+            record_audio: rec::Track::default(),
         }
     }
 
@@ -1494,6 +1496,7 @@ pub struct Engine {
     capture: Option<Vec<Vec<f32>>>,
     /// Disk recording: what the armed tracks take while the song plays goes here (`set_record_tap`).
     record: Option<std::sync::Arc<dyn RecordTap>>,
+    record_output: rec::Output,
     /// Plugin delay compensation: the pads not kept with the tracks, the head of the stream skipped, the values
     /// waiting for late audio (spec: audio/delay-compensation.md).
     pdc: pdc::Pdc,
@@ -2048,6 +2051,7 @@ impl Engine {
             master_fx: true,
             capture: None,
             record: None,
+            record_output: rec::Output::default(),
             pdc,
             main_unity: main_volume == os_model::Project::MAIN_VOLUME_DEFAULT,
             multicore: multicore::Multicore::new(crate::parallel::global()),
@@ -2345,6 +2349,13 @@ impl Engine {
     /// Hands the armed tracks' takes to `tap` from now on, tick after tick while the song plays (not in a count-in or
     /// while paused), each taken where its record source says (spec: audio/track-io.md §2.5). `None` stops it.
     pub fn set_record_tap(&mut self, tap: Option<std::sync::Arc<dyn RecordTap>>) {
+        if self.record.as_ref().zip(tap.as_ref()).is_none_or(|(old, new)| !Arc::ptr_eq(old, new)) {
+            self.record_output.spans.clear();
+            for track in &mut self.tracks {
+                track.record_audio.audio.clear();
+                track.record_audio.pad.clear();
+            }
+        }
         self.record = tap;
     }
 
@@ -2811,8 +2822,11 @@ impl Engine {
         // Delay compensation starts afresh: empty pads, the head of the stream skipped again (spec:
         // audio/delay-compensation.md "Lemon Studio").
         self.pdc.restart();
+        self.record_output.spans.clear();
         for t in &mut self.tracks {
             t.pad.clear();
+            t.record_audio.pad.clear();
+            t.record_audio.audio.clear();
             for r in &mut t.routes {
                 r.pad.clear();
             }
@@ -3127,6 +3141,7 @@ impl Engine {
             self.out_held = old.out_held;
             self.out_len = old.out_len;
             self.out_jumps = std::mem::take(&mut old.out_jumps);
+            self.record_output = std::mem::take(&mut old.record_output);
             // Delay compensation goes on: no new head is skipped; the delays are read again on the first tick.
             self.pdc.take_over(&mut old.pdc);
         } else {
@@ -3293,6 +3308,9 @@ impl Engine {
         if self.rate == old.rate && self.tracks.len() == old.tracks.len() {
             for (new, o) in self.tracks.iter_mut().zip(&mut old.tracks) {
                 new.gains = o.gains;
+                if new.rec == o.rec {
+                    new.record_audio = std::mem::take(&mut o.record_audio);
+                }
                 // The pads keep what they hold while the mixer is laid out as before.
                 new.pad = std::mem::take(&mut o.pad);
                 // Sends and slot mix levels glide on from where they were.
@@ -3691,6 +3709,7 @@ impl Engine {
                 self.render_tick();
             }
             let n = (self.out.len() - self.out_pos).min(out.len() - at);
+            self.record_portion(self.out_pos, self.out_pos + n);
             out[at..at + n].copy_from_slice(&self.out[self.out_pos..self.out_pos + n]);
             self.out_pos += n;
             at += n;
@@ -3718,12 +3737,20 @@ impl Engine {
             self.render_tick();
         }
         let (from, w) = (self.out_pos, self.width());
+        self.record_portion(from, self.out.len());
         self.out_pos = self.out.len();
         let (tick, frame) = match self.out_held {
             true => (self.out_tick, self.out_frame),
             false => (self.out_tick + (from / w) as f64 / self.out_len as f64, self.out_frame + (from / w) as u64),
         };
         Some((&self.out[from..], tick, frame, self.out_held, self.out_len, &self.out_jumps))
+    }
+
+    fn record_portion(&self, from: usize, end: usize) {
+        if let Some(tap) = self.record.as_deref().filter(|_| !self.record_output.spans.is_empty()) {
+            let width = self.width();
+            self.record_output.send(tap, &self.tracks, from / width..end / width);
+        }
     }
 
     /// Takes a project edit in place (see [`LiveEdit`]), as a new engine for the edited project would have it.
@@ -4778,8 +4805,7 @@ impl Engine {
             keys: multicore::Keys::of(&mut self.key_out),
             export: self.exporting,
             wait: self.busy_wait,
-            // The tick being mixed is the one before `tick`.
-            record: self.record.as_deref().filter(|_| song.playing).map(|r| (r, self.tick.saturating_sub(1))),
+            record: self.record.as_deref().filter(|_| !self.exporting),
             tick: (self.tick.saturating_sub(1), self.ppq),
             current: current_pair.zip(current.as_ref()).map(|((source, _), mix)| (source, mix)),
         };
@@ -5180,10 +5206,26 @@ fn mix_track(lane: Lane, cx: &multicore::MixCx, s: &mut multicore::MixScratch) {
         }
     }
     // Disk recording, while the song plays (spec: audio/track-io.md §2.5).
-    let tap = cx.record.and_then(|(r, at)| Some((r, at, track.rec?)));
-    if let Some((r, at, arm)) = tap.filter(|(_, _, a)| matches!(a.point, RecordPoint::External | RecordPoint::WithMixer)) {
-        rec_input(r, t, at, arm, track.input, cx.io, buf, &mut s.rec);
+    let tap = cx.record.zip(track.rec);
+    let at = cx.tick.0;
+    let aligned = track.record_audio.padding.is_some();
+    track.record_audio.audio.clear();
+    if let Some((r, arm)) = tap.filter(|(_, a)| matches!(a.point, RecordPoint::External | RecordPoint::WithMixer)) {
+        if aligned {
+            track.record_audio.render(buf);
+        } else if cx.song.playing {
+            rec_input(r, t, at, arm, track.input, cx.io, buf, &mut s.rec);
+        }
     }
+    let record_at = |audio: &mut rec::Track, point, buf: &[f32]| {
+        if let Some((r, _)) = tap.filter(|(_, arm)| arm.point == point) {
+            if aligned {
+                audio.render(buf);
+            } else if cx.song.playing {
+                r.push(t, at, buf);
+            }
+        }
+    };
     // A slot runs when its own switch is on and the track's slots are enabled (spec: audio/mixer.md).
     if track.slots_enabled && if t == 0 { cx.master_fx } else { cx.insert_fx } {
         let (dry, l, r, key_buf, main_buf) = (&mut s.dry, &mut s.l, &mut s.r, &mut s.key, &mut s.main);
@@ -5212,13 +5254,9 @@ fn mix_track(lane: Lane, cx: &multicore::MixCx, s: &mut multicore::MixScratch) {
             output.clear();
         }
     }
-    if let Some((r, at, rec::Arm { point: RecordPoint::PostFx, .. })) = tap {
-        r.push(t, at, buf);
-    }
+    record_at(&mut track.record_audio, RecordPoint::PostFx, buf);
     track.eq.process(buf);
-    if let Some((r, at, rec::Arm { point: RecordPoint::PostEq, .. })) = tap {
-        r.push(t, at, buf);
-    }
+    record_at(&mut track.record_audio, RecordPoint::PostEq, buf);
     // The four gains glide to their targets: a per-sample step for this tick, at most `limit`, applied as a running
     // sum (spec: audio/mixer.md "Gains ramp").
     let to = track.matrix;
@@ -5241,9 +5279,7 @@ fn mix_track(lane: Lane, cx: &multicore::MixCx, s: &mut multicore::MixScratch) {
             f[1] = rr * r + rl * l;
         }
     }
-    if let Some((r, at, rec::Arm { point: RecordPoint::PostLevel, .. })) = tap {
-        r.push(t, at, buf);
-    }
+    record_at(&mut track.record_audio, RecordPoint::PostLevel, buf);
     if let Some((_, current)) = cx.current.filter(|(source, _)| *source == t && track.on) {
         // This worker is the only consumer of the Current processor during this mix.
         let mut current = current.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

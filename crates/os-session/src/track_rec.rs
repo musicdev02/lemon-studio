@@ -87,13 +87,19 @@ impl TrackRing {
         }
     }
 
+    #[cfg(test)]
     fn push(&self, tick: u64, frames: &[f32], looping: bool, punches: &PunchRanges) {
+        self.push_part(tick, false, frames, looping, punches);
+    }
+
+    fn push_part(&self, tick: u64, continued: bool, frames: &[f32], looping: bool, punches: &PunchRanges) {
         let last_tick = self.last_tick.load(Ordering::Relaxed);
         let last = (last_tick != u64::MAX).then_some(last_tick);
         let region = punches.at(tick);
         let accepted = (self.ring.written() / 2) as u64;
         let frame = accepted + self.loss.count();
-        if punches.starts_take(last, tick, region, looping) {
+        let new_tick = !continued || last != Some(tick);
+        if new_tick && punches.starts_take(last, tick, region, looping) {
             let start = TakeStart {
                 frame,
                 tick: Some(tick),
@@ -105,8 +111,10 @@ impl TrackRing {
                 return;
             }
         }
-        self.last_tick.store(tick, Ordering::Relaxed);
-        self.timing.push_with(1, |_| TakeTick { frame, tick });
+        if new_tick {
+            self.last_tick.store(tick, Ordering::Relaxed);
+            self.timing.push_with(1, |_| TakeTick { frame, tick });
+        }
         let went = if self.loss.before_audio(accepted) {
             self.ring.push_with(frames.len(), |k| frames[k])
         } else {
@@ -133,13 +141,17 @@ impl TrackRing {
 
 impl os_engine::RecordTap for Takes {
     fn push(&self, track: usize, tick: u64, frames: &[f32]) {
+        self.push_part(track, tick, false, frames);
+    }
+
+    fn push_part(&self, track: usize, tick: u64, continued: bool, frames: &[f32]) {
         if frames.is_empty() || !self.on.load(Ordering::Acquire) {
             return;
         }
         let Some(r) = self.tracks.iter().find(|r| r.track == track) else { return };
         r.writing.store(true, Ordering::SeqCst);
         if self.on.load(Ordering::SeqCst) {
-            r.push(tick, frames, self.looping, &self.punches);
+            r.push_part(tick, continued, frames, self.looping, &self.punches);
         }
         r.writing.store(false, Ordering::SeqCst);
     }
@@ -954,6 +966,102 @@ mod tests {
         let measured = (clips[0].position, clips[0].end(), clips[0].timeline_length);
         std::fs::remove_dir_all(dir).unwrap();
         assert_eq!(measured, (73, 74, Some(1)));
+    }
+
+    #[test]
+    fn mixer_recording_aligns_pre_and_post_effect_audio_to_playback() {
+        use os_engine::{Engine, HostedEffect, PlayMode, SampleLibrary};
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+
+        const RATE: u32 = 48_000;
+        const DELAY: usize = 613;
+        const STOP: usize = 4003;
+        struct Delay(VecDeque<[f32; 2]>);
+        impl HostedEffect for Delay {
+            fn process_fx(&mut self, _: u32, left: &mut [f32], right: &mut [f32]) {
+                for (l, r) in left.iter_mut().zip(right) {
+                    self.0.push_back([*l, *r]);
+                    [*l, *r] = self.0.pop_front().unwrap();
+                }
+            }
+            fn reported_delay_fx(&self) -> u32 { DELAY as u32 }
+        }
+
+        let dir = std::env::temp_dir().join(format!("lemon-mixer-pdc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("Dry pulse.wav");
+        let pcm = (0..RATE).flat_map(|frame| match frame {
+            250..330 => [0.2, 0.1],
+            3932..4007 => [0.3, -0.2],
+            _ => [0.0; 2],
+        }).collect::<Vec<_>>();
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&source).unwrap(), RATE, &pcm).unwrap();
+
+        let record = |name: &str, point, punch, source_track: u16| {
+            let settings = crate::settings_file::SettingsStore::memory();
+            let mut project = crate::projects::default_project(&settings);
+            project.ppq = 96;
+            project.tempo = Some(120.0);
+            project.data_folder = Some(os_model::DataFolder { choice: os_model::DataFolder::RELATIVE, folder: String::new() });
+            project.mixer[1].armed = true;
+            project.mixer[1].rec_source = point;
+            if source_track != 1 {
+                project.mixer[usize::from(source_track)].routes = vec![1];
+            }
+            let mut session = Session::new(project, crate::transport::Transport::new(None), settings);
+            session.path = Some(dir.join(name));
+            session.set_song_mode(true);
+            assert!(playlist::add_audio_clip_on(&mut session, source.to_str().unwrap(), 0, 0, Some(source_track), None).is_some());
+            if punch {
+                use os_model::TimeMarker;
+                playlist::arr_mut(&mut session).markers = vec![
+                    TimeMarker { kind: TimeMarker::PUNCH_OUT, ..TimeMarker::new(4, "Stop recording") },
+                    TimeMarker { kind: TimeMarker::PUNCH_IN, ..TimeMarker::new(8, "Start recording") },
+                ];
+            }
+            begin(&mut session, 0);
+            let tap = session.track_rec.as_ref().unwrap().takes.clone();
+            let mut engine = Engine::new(&session.project, &mut SampleLibrary::default(), RATE, PlayMode::Song);
+            engine.set_effect(usize::from(source_track), 0, Arc::new(Mutex::new(Delay(VecDeque::from(vec![[0.0; 2]; DELAY])))));
+            engine.set_record_tap(Some(tap));
+            let mut played = vec![0.0; STOP * 2];
+            for block in played.chunks_mut(742) {
+                engine.process(block);
+            }
+            let heard = played.chunks_exact(2).position(|f| f[0] > 0.1);
+            assert_eq!(heard, Some(250), "the player compensates the inserted effect");
+            assert!(played[2 * (STOP - 1)] > 0.2, "the delay tail is still audible at Stop");
+            finish_in(&mut session);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while busy(&session) && Instant::now() < deadline {
+                tick_in(&mut session, 0, None);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(!busy(&session));
+            let mut takes = playlist::clips(&session)[1..].to_vec();
+            takes.sort_by_key(|c| c.position);
+            let expected = if punch { vec![(0, 0..1000), (8, 2000..STOP)] } else { vec![(0, 0..STOP)] };
+            assert_eq!(takes.len(), expected.len());
+            for (clip, (tick, range)) in takes.iter().zip(expected) {
+                assert_eq!(clip.position, tick);
+                let ClipSource::Channel(channel) = clip.source else { panic!("audio clip") };
+                let wav = session.project.channel(channel).unwrap().sample_path.as_ref().unwrap();
+                let audio = os_engine::sample::load(std::path::Path::new(wav)).unwrap();
+                assert_eq!(audio.frames(), range.len(), "{name}: exact physical WAV duration");
+                let difference = audio.left.iter().zip(&audio.right).zip(played[2 * range.start..2 * range.end].chunks_exact(2))
+                    .position(|((&l, &r), expected)| [l, r] != [expected[0], expected[1]]);
+                assert_eq!(difference, None, "{name}: recorded stereo PCM differs from the heard range {range:?}");
+            }
+            assert!(crate::history::undo_in(&mut session).is_some());
+            assert_eq!(playlist::clips(&session).len(), 1);
+        };
+        record("Pre effects.lemon", 1, false, 1);
+        record("Post effects.lemon", os_model::REC_POST_EQ, false, 1);
+        record("Punch points.lemon", os_model::REC_POST_EQ, true, 1);
+        record("Routed mixer input.lemon", 1, false, 2);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
