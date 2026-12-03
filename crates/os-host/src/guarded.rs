@@ -213,6 +213,9 @@ impl<P: Plugin> Instrument for Guarded<P> {
     fn midi(&mut self, offset: u32, bytes: [u8; 3]) {
         self.run((), |p| p.midi(offset, bytes))
     }
+    fn note_output_ports(&self) -> Vec<os_engine::NoteOutputPort> {
+        self.look(Vec::new(), |p| p.note_output_ports())
+    }
     fn capture_note_output(&mut self, enabled: bool) -> bool {
         self.run(false, |p| p.capture_note_output(enabled))
     }

@@ -12,6 +12,8 @@ use crate::{MidiOutput, NoteLevels, NoteOutput};
 pub struct NoteRoute {
     pub from: u32,
     pub to: u32,
+    /// Stable output ID, or all ports when absent.
+    pub source_port: Option<u32>,
 }
 
 /// The top bit separates the patch's generated notes from the engine's channel voices.
@@ -42,6 +44,7 @@ impl Output {
 #[derive(Default)]
 pub(super) struct Events {
     routes: Vec<NoteRoute>,
+    port_indices: Vec<Option<u32>>,
     sources: Vec<u32>,
     output: Output,
     held: Vec<Voice>,
@@ -70,6 +73,8 @@ impl Events {
             self.held.reserve(MAX_HELD - self.held.len());
         }
         self.sources.clear();
+        self.port_indices.clear();
+        self.port_indices.resize(routes.len(), None);
         for member in members {
             let source = routes.iter().any(|r| r.from == member.id);
             let was_source = self.routes.iter().any(|r| r.from == member.id);
@@ -82,6 +87,12 @@ impl Events {
                 && source
             {
                 self.sources.push(member.id);
+                let ports = inst.note_output_ports();
+                for (route, index) in routes.iter().zip(&mut self.port_indices) {
+                    if route.from == member.id && let Some(id) = route.source_port {
+                        *index = ports.iter().find(|port| port.id == id).map(|port| port.index);
+                    }
+                }
             }
         }
         for voice in &mut self.held {
@@ -102,16 +113,20 @@ impl Events {
         if frames == 0 || (self.output.notes.is_empty() && self.output.midi.is_empty()) {
             return;
         }
-        for &route in self.routes.iter().filter(|r| r.from == from) {
+        for (&route, &index) in self.routes.iter().zip(&self.port_indices).filter(|(route, _)| route.from == from) {
+            if route.source_port.is_some() && index.is_none() {
+                continue;
+            }
+            let accepts = |port| index.is_none_or(|index| port == index);
             let Some(receiver) = Self::instrument(members, route.to) else { continue };
             let mut receiver = receiver.try_lock().ok();
             if let Some(receiver) = &mut receiver {
-                for event in self.output.midi.iter().filter(|event| (event.offset as usize) < frames) {
+                for event in self.output.midi.iter().filter(|event| (event.offset as usize) < frames && accepts(event.port)) {
                     receiver.midi(event.offset, event.bytes);
                 }
             }
             for e in &self.output.notes {
-                if e.offset as usize >= frames || e.key > 127 || e.channel > 15 || !e.velocity.is_finite() {
+                if !accepts(e.port) || e.offset as usize >= frames || e.key > 127 || e.channel > 15 || !e.velocity.is_finite() {
                     continue;
                 }
                 if e.on && e.velocity > 0.0 {

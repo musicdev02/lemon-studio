@@ -206,18 +206,29 @@ pub fn note_routes(s: &crate::session::Session, row: u16) -> Vec<NoteRoute> {
 pub fn set_note_route(s: &mut crate::session::Session, row: u16, route: NoteRoute, connected: bool) -> Result<(), String> {
     let bytes = state_in(&s.project, row, CHANNEL).ok_or("Channel container not found")?;
     let (list, mut wiring) = decode_routed(bytes).ok_or("Unable to read this container")?;
-    match (wiring.note_routes.iter().position(|r| *r == route), connected) {
-        (None, true) => {
-            if !sends_notes(s, row, route.from) {
-                return Err("This member has no available note output".into());
-            }
+    let existing = wiring.note_routes.iter().position(|r| (r.from, r.to) == (route.from, route.to));
+    if connected {
+        if existing.is_some_and(|index| wiring.note_routes[index] == route) {
+            return Ok(());
+        }
+        if !sends_notes(s, row, route.from) {
+            return Err("This member has no available event output".into());
+        }
+        if route.source_port.is_some_and(|id| !note_output_ports(s, row, route.from).iter().any(|port| port.id == id)) {
+            return Err("This member no longer has that event output".into());
+        }
+        if let Some(index) = existing {
+            wiring.note_routes[index] = route;
+        } else {
             if wiring.audio.is_none() {
                 wiring.audio = Some(serial_without_note_processors(s, row, &list));
             }
             wiring.note_routes.push(route);
         }
-        (Some(index), false) => { wiring.note_routes.remove(index); }
-        _ => return Ok(()),
+    } else if let Some(index) = existing {
+        wiring.note_routes.remove(index);
+    } else {
+        return Ok(());
     }
     validate_wiring(&list, &wiring)?;
     let bytes = state_in_mut(s.project.get_mut(), row, CHANNEL).ok_or("Channel container not found")?;

@@ -842,6 +842,7 @@ pub struct Plugin {
     midi_out: Vec<os_engine::MidiOutput>,
     /// It declares a note output port (`os_host::Plugin::puts_out_notes`).
     note_outputs: bool,
+    note_output_ports: Vec<os_engine::NoteOutputPort>,
     _lib: Arc<Library>,
 }
 
@@ -922,7 +923,7 @@ unsafe extern "C" fn push_out(l: *const clap_output_events, e: *const clap_event
             let d = midi.data;
             if v.len() < MAX_OUT + MAX_ENDS {
                 match d[0] & 0xF0 {
-                    0xA0..=0xE0 => v.push(OutEv::Midi(os_engine::MidiOutput { offset: (*e).time, bytes: d })),
+                    0xA0..=0xE0 => v.push(OutEv::Midi(os_engine::MidiOutput { offset: (*e).time, port: u32::from(midi.port_index), bytes: d })),
                     s @ (0x80 | 0x90) => {
                         let on = s == 0x90 && d[2] & 0x7F > 0;
                         v.push(OutEv::Note(os_host::NoteOut {
@@ -978,6 +979,39 @@ unsafe fn takes_clap_notes(ports: *const clap_plugin_note_ports, plugin: *const 
             let mut info: clap_note_port_info = std::mem::zeroed();
             get(plugin, i, true, &mut info) && info.supported_dialects & CLAP_NOTE_DIALECT_CLAP != 0
         })
+    }
+}
+
+/// Collect the named, stable identities of event outputs after plugin initialization.
+unsafe fn note_output_ports(
+    ports: *const clap_plugin_note_ports,
+    plugin: *const clap_plugin,
+) -> (bool, Vec<os_engine::NoteOutputPort>) {
+    unsafe {
+        let Some(ports) = ports.as_ref() else { return (false, Vec::new()) };
+        let Some(count) = ports.count else { return (false, Vec::new()) };
+        let count = count(plugin, false);
+        let mut outputs = Vec::new();
+        if let Some(get) = ports.get {
+            for index in 0..count.min(u32::from(i16::MAX as u16) + 1) {
+                let mut info: clap_note_port_info = std::mem::zeroed();
+                if !get(plugin, index, false, &mut info) || info.id == clap_sys::id::CLAP_INVALID_ID {
+                    continue;
+                }
+                let bytes = info.name.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect::<Vec<_>>();
+                let name = if bytes.is_empty() { format!("Event output {}", index + 1) }
+                    else { String::from_utf8_lossy(&bytes).into_owned() };
+                outputs.push(os_engine::NoteOutputPort { id: info.id, index, name });
+            }
+            // An invalid plugin can report one ID twice. Neither index then has a stable name.
+            let mut ids = std::collections::HashMap::new();
+            for port in &outputs {
+                let count = ids.entry(port.id).or_insert(0u8);
+                *count = count.saturating_add(1);
+            }
+            outputs.retain(|port| ids[&port.id] == 1);
+        }
+        (count > 0, outputs)
     }
 }
 
@@ -1071,7 +1105,7 @@ impl Plugin {
             let audio_ports = ext(CLAP_EXT_AUDIO_PORTS) as *const clap_plugin_audio_ports;
             let note_ports = ext(CLAP_EXT_NOTE_PORTS) as *const clap_plugin_note_ports;
             let bend = (!takes_clap_notes(note_ports, plugin)).then(os_engine::TuningBend::default);
-            let note_outputs = note_ports.as_ref().and_then(|n| n.count).is_some_and(|count| count(plugin, false) > 0);
+            let (note_outputs, note_output_ports) = note_output_ports(note_ports, plugin);
             let ranges = params::read_ranges(params, plugin);
             #[cfg(all(unix, not(target_os = "macos")))]
             std::mem::forget(run_guard);
@@ -1167,6 +1201,7 @@ impl Plugin {
                 capture_routed_midi: false,
                 midi_out: Vec::new(),
                 note_outputs,
+                note_output_ports,
                 _lib: lib.clone(),
             })
         }
@@ -2483,6 +2518,10 @@ impl os_engine::Instrument for Plugin {
         self.queue.push(Ev { voice, levels, ..Ev::new(offset, kind, key, f32::from(velocity) / 127.0) });
     }
 
+    fn note_output_ports(&self) -> Vec<os_engine::NoteOutputPort> {
+        self.note_output_ports.clone()
+    }
+
     fn capture_note_output(&mut self, enabled: bool) -> bool {
         let capture = enabled && self.note_outputs;
         if capture {
@@ -3768,7 +3807,7 @@ mod tests {
         let mut p = Plugin::new(&lib, &lib.plugins[0].id).unwrap();
         assert_eq!(p.control_fx(1), None);
         p.param_out.push(OutEv::Value(3, 0.5));
-        let midi = |bytes| OutEv::Midi(os_engine::MidiOutput { offset: 0, bytes });
+        let midi = |bytes| OutEv::Midi(os_engine::MidiOutput { offset: 0, port: 0, bytes });
         p.param_out.extend([midi([0xe1, 0, 64]), midi([0xe2, 127, 127]), midi([0xb2, CONTROL_FINE_CC, 127])]);
         p.take_note_ends(0, Some(0));
         assert_eq!(p.control_fx(1), Some((8192.0 / 16383.0) as f32));
@@ -3890,6 +3929,7 @@ mod tests {
         push(&mut plugin, Some(128));
         plugin.drain_midi_output(&mut events);
         let expected = messages.into_iter().enumerate().map(|(index, bytes)| MidiOutput {
+            port: 1,
             offset: 138 + index as u32, bytes,
         }).collect::<Vec<_>>();
         assert_eq!(events, expected);

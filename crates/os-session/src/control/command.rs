@@ -749,7 +749,14 @@ pub enum Command {
     /// Instruments receiving this channel's notes. Null restores the default fan-out.
     SetContainerNoteInputs { container: u32, members: Option<Vec<u32>> },
     /// Connect or disconnect notes between two members of a rack Container.
-    SetContainerNoteRoute { container: u32, from: u32, to: u32, connected: bool },
+    SetContainerNoteRoute {
+        container: u32,
+        from: u32,
+        to: u32,
+        connected: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_port: Option<u32>,
+    },
     /// Edit a macro control or one of its mapped member parameters.
     EditContainerMacros { container: u32, edit: crate::edit::container::MacroEdit },
     /// Plugin `plugin` (its identity, else its name; an instrument with `instrument`, in a channel's container only)
@@ -3865,12 +3872,12 @@ impl Command {
                 s.touched.repaint = true;
                 none
             }
-            Command::SetContainerNoteRoute { container, from, to, connected } => {
+            Command::SetContainerNoteRoute { container, from, to, connected, source_port } => {
                 let (row, place) = crate::edit::container::id_place(s, container).ok_or_else(|| format!("no container {container}"))?;
                 if place != crate::container::CHANNEL {
                     return Err("Note routing belongs to a channel Container".into());
                 }
-                crate::edit::container::set_note_route(s, row, crate::container::NoteRoute { from, to }, connected)?;
+                crate::edit::container::set_note_route(s, row, crate::container::NoteRoute { from, to, source_port }, connected)?;
                 s.touched.repaint = true;
                 none
             }

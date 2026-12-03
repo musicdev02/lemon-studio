@@ -42,7 +42,16 @@ impl NoteOutput {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MidiOutput {
     pub offset: u32,
+    pub port: u32,
     pub bytes: [u8; 3],
+}
+
+/// An instrument's named event output. Files store the stable ID, while events carry the current index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoteOutputPort {
+    pub id: u32,
+    pub index: u32,
+    pub name: String,
 }
 
 /// A short message on a virtual MIDI port, timed within the generator block.
@@ -279,6 +288,10 @@ pub trait Instrument: Send {
     fn capture_midi_ports(&mut self, _enabled: bool) {}
     /// Append captured messages and keep the source's storage for subsequent blocks.
     fn drain_midi_ports(&mut self, _events: &mut Vec<MidiPortEvent>) {}
+    /// Discover named output ports on the control thread.
+    fn note_output_ports(&self) -> Vec<NoteOutputPort> {
+        Vec::new()
+    }
     /// Prepare the output collector on the control thread. Returns whether this instrument has note outputs.
     fn capture_note_output(&mut self, _enabled: bool) -> bool {
         false

@@ -41,7 +41,7 @@ pub fn slot_input_ports(project: &Project, track: usize, slot: usize) -> (usize,
         return (0, Limiter::sidechain_input(&s.state).min(inputs), Vec::new());
     }
     if s.name == crate::container::CONTAINER
-        && crate::container::version(&s.state) == Some(crate::container::VERSION)
+        && crate::container::version(&s.state).is_some_and(|version| version >= crate::container::AUX_INPUTS)
         && let Ok(track) = u16::try_from(track)
         && let Some((_, wiring)) = crate::container::decode_routed(&s.state)
         && !wiring.slot_inputs.is_empty()

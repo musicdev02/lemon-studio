@@ -119,9 +119,9 @@ pub(crate) fn edit_channel_output(s: &mut State, container: u32, bus: u8, track:
     member_edit(s, "Container output track", None, false, Command::SetContainerOutputTrack { container, bus, track })
 }
 
-pub(crate) fn edit_note_route(s: &mut State, container: u32, from: u32, to: u32, connected: bool) -> Option<String> {
+pub(crate) fn edit_note_route(s: &mut State, container: u32, from: u32, to: u32, connected: bool, source_port: Option<u32>) -> Option<String> {
     use crate::control::command::Command;
-    member_edit(s, "Container note routing", None, false, Command::SetContainerNoteRoute { container, from, to, connected })
+    member_edit(s, "Container note routing", None, false, Command::SetContainerNoteRoute { container, from, to, connected, source_port })
 }
 
 /// What a member's level knob shows: the level the chain plays while the window shows its container, else the list's.
@@ -775,12 +775,29 @@ impl App {
         let Some(list) = members(ses, row, slot) else { return };
         let routes = note_routes(ses, row);
         let available = sends_notes(ses, row, from);
+        let ports = note_output_ports(ses, row, from);
         let mut items = vec![PItem::head("Send events to")];
         for member in list.iter().filter(|m| m.instrument && m.id != from) {
-            let connected = routes.contains(&NoteRoute { from, to: member.id });
-            let item = PItem::new(member.shown().to_owned(),
-                Cmd::Mixer(MCmd::ContainerNoteRoute(container, from, member.id, !connected))).mark(Mark::Check(connected));
-            items.push(if available || connected { item } else { item.off() });
+            let route = routes.iter().find(|route| route.from == from && route.to == member.id);
+            let command = |connected, source_port| Cmd::Mixer(MCmd::ContainerNoteRoute(container, from, member.id, connected, source_port));
+            let label = member.shown().to_owned();
+            if ports.len() > 1 || route.is_some_and(|route| route.source_port.is_some()) {
+                let selected = route.map(|route| route.source_port);
+                let mut choices = vec![PItem::new("Disconnected", command(false, None)).mark(Mark::Check(selected.is_none()))];
+                let all = PItem::new("All outputs", command(true, None)).mark(Mark::Check(selected == Some(None)));
+                choices.push(if available { all } else { all.off() });
+                for port in ports {
+                    choices.push(PItem::new(port.name.clone(), command(true, Some(port.id)))
+                        .mark(Mark::Check(selected == Some(Some(port.id)))));
+                }
+                if let Some(Some(id)) = selected && !ports.iter().any(|port| port.id == id) {
+                    choices.push(PItem::head("Saved output unavailable"));
+                }
+                items.push(PItem::sub(label, choices).mark(Mark::Check(route.is_some())));
+            } else {
+                let item = PItem::new(label, command(route.is_none(), None)).mark(Mark::Check(route.is_some()));
+                items.push(if available || route.is_some() { item } else { item.off() });
+            }
         }
         if items.len() == 1 {
             items.push(PItem::head("Add an instrument to receive events"));
@@ -1985,7 +2002,7 @@ mod tests {
                 assert!(crate::playlist::run(app, item.cmd.clone()).is_none());
                 ticks(app);
             };
-            let cables = [NoteRoute { from: 2, to: 1 }];
+            let cables = [NoteRoute { from: 2, to: 1, source_port: None }];
             toggle(&mut a, &mut canvas, false);
             assert_eq!(a.state.session.history.len(), 1);
             assert_eq!(note_routes(&a.state.session, 0), cables);
@@ -2578,9 +2595,9 @@ mod tests {
         assert_eq!(note_inputs(&app.state.session, 0), Some(vec![1]));
 
         let expected = [
-            MidiOutput { offset: 3, bytes: [0xb3, 17, 0] },
-            MidiOutput { offset: 3, bytes: [0xb7, 64, 127] },
-            MidiOutput { offset: 31, bytes: [0xe4, 0, 0] },
+            MidiOutput { port: 0, offset: 3, bytes: [0xb3, 17, 0] },
+            MidiOutput { port: 0, offset: 3, bytes: [0xb7, 64, 127] },
+            MidiOutput { port: 0, offset: 31, bytes: [0xe4, 0, 0] },
         ];
         let hear = |app: &App| {
             let plugins = &app.state.session.plugins;
@@ -2605,7 +2622,7 @@ mod tests {
         let item = app.state.playlist.popup.as_ref().unwrap().items.iter().position(|item| item.label == "Receiver").unwrap();
         app.act(crate::app::Action::PlPopup(item));
         ticks(&mut app);
-        assert_eq!(note_routes(&app.state.session, 0), [NoteRoute { from: 1, to: 2 }]);
+        assert_eq!(note_routes(&app.state.session, 0), [NoteRoute { from: 1, to: 2, source_port: None }]);
         assert_eq!(hear(&app), expected, "two hosted processors invert the original channel/value twice");
         assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Container note routing"));
         ticks(&mut app);
@@ -2618,9 +2635,113 @@ mod tests {
         setup(&mut reopened);
         reopened.open(path.clone());
         ticks(&mut reopened);
-        assert_eq!(note_routes(&reopened.state.session, 0), [NoteRoute { from: 1, to: 2 }]);
+        assert_eq!(note_routes(&reopened.state.session, 0), [NoteRoute { from: 1, to: 2, source_port: None }]);
         assert_eq!(hear(&reopened), expected);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires the compiled OS_CLAP_EVENT_PORT_FIXTURE from os-clap/tests/fixtures/event_ports.rs"]
+    fn named_event_outputs_route_only_their_midi_and_held_notes_with_undo_and_reopen() {
+        use crate::control::command::Command;
+        use os_engine::{Instrument, MidiOutput};
+        use os_host::Format;
+        use os_model::ChannelKind;
+        use os_session::plugin_db::{Cache, FileScan, Status};
+
+        let path = std::path::PathBuf::from(std::env::var_os("OS_CLAP_EVENT_PORT_FIXTURE").unwrap());
+        let scan = os_session::plugin_scan::scan_here(&path, Format::Clap);
+        assert_eq!(scan.status, Status::Ok, "{}", scan.error);
+        let uid = format!("clap:{}", scan.plugins[0].id);
+        let cache = Cache { version: 1, files: vec![FileScan {
+            path: path.to_string_lossy().into_owned(), format: "clap".into(), size: 0, modified: 0,
+            status: scan.status, error: scan.error, plugins: scan.plugins,
+        }] };
+        let setup = |app: &mut App| {
+            app.state.session.plugins.merge(&cache);
+            app.state.session.plugins.set_rate(48_000);
+        };
+        let (mut app, mut project) = (App::new(None), crate::projects::test_project());
+        setup(&mut app);
+        let members = [(1, "Router"), (2, "Speaker")].map(|(id, label)| Member {
+            id, uid: uid.clone(), name: "Event Output Fixture".into(), label: Some(label.into()),
+            instrument: true, wet: 1.0, dry: 0.0, ..Member::default()
+        });
+        project.channels[0].kind = ChannelKind::Plugin;
+        project.channels[0].plugin = Some(CONTAINER.into());
+        let layout = [AudioRoute { from: AudioEndpoint::Member(2), to: AudioEndpoint::Output, gain: 1.0 }];
+        project.channels[0].plugin_state = Some(encode(&members));
+        app.state.session.project = crate::locked::Locked::new(project);
+        ticks(&mut app);
+        let container = container_id(&mut app.state, 0, CHANNEL).unwrap();
+        let run = |app: &mut App, command: Command| {
+            crate::control_ui::command(&mut app.state, command.name(), None, vec![command]).unwrap();
+            ticks(app);
+        };
+        let routes = layout.into_iter().map(Into::into).collect();
+        run(&mut app, Command::SetContainerAudioRoutes { container, routes: Some(routes) });
+        run(&mut app, Command::SetContainerNoteInputs { container, members: Some(vec![1]) });
+        run(&mut app, Command::SetContainerNoteRoute { container, from: 1, to: 2, connected: true, source_port: None });
+
+        let select = |app: &mut App, name| {
+            show(&mut app.state, 0, CHANNEL);
+            app.container_act(CAct::NoteRouteMenu(1));
+            let popup = app.state.playlist.popup.as_ref().unwrap();
+            let parent = popup.items.iter().position(|item| item.label == "Speaker").unwrap();
+            let item = popup.items[parent].children.iter().position(|item| item.label == name).unwrap();
+            app.act(crate::app::Action::PlPopup(parent));
+            app.act(crate::app::Action::PlPopupSub(item));
+            ticks(app);
+        };
+        let heard = |app: &App, notes| {
+            let plugins = &app.state.session.plugins;
+            let rack = &plugins.containers[&0];
+            let receiver = &plugins.hosted[&rack.keys[1].unwrap()].plugin;
+            let mut graph = rack.fx.lock().unwrap();
+            let mut observed = Vec::new();
+            if notes {
+                assert!(receiver.lock().unwrap().capture_note_output(true));
+                graph.midi(3, [0xb2, 17, 32]);
+                graph.midi(5, [0xb2, 23, 1]);
+                graph.midi(11, [0xb3, 17, 64]);
+                graph.midi(13, [0xb3, 23, 2]);
+            }
+            let (mut left, mut right) = ([0.; 32], [0.; 32]);
+            graph.process(48_000, &mut left, &mut right);
+            receiver.lock().unwrap().drain_midi_output(&mut observed);
+            assert_eq!(left, right);
+            (left, observed)
+        };
+        let even = MidiOutput { offset: 5, port: 0, bytes: [0xb2, 23, 1] };
+        let odd = MidiOutput { offset: 13, port: 1, bytes: [0xb3, 23, 2] };
+        let expected = |early, late| std::array::from_fn(|frame|
+            if frame < 3 { 0.0 } else if frame < 11 { early } else { late });
+        assert_eq!(heard(&app, true), (expected(0.25, 0.75), vec![even, odd]), "old all-port state plays both streams");
+        select(&mut app, "Odd channels");
+        assert_eq!(note_routes(&app.state.session, 0), [NoteRoute { from: 1, to: 2, source_port: Some(41) }]);
+        assert_eq!(heard(&app, false), ([0.; 32], vec![]), "changing the selector releases all voices on the previous cable");
+        assert_eq!(heard(&app, true), (expected(0., 0.5), vec![odd]));
+        select(&mut app, "Even channels");
+        assert_eq!(heard(&app, false), ([0.; 32], vec![]));
+        assert_eq!(heard(&app, true), (expected(0.25, 0.25), vec![even]));
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Container note routing"));
+        ticks(&mut app);
+        assert_eq!(heard(&app, false), ([0.; 32], vec![]));
+        assert_eq!(heard(&app, true), (expected(0., 0.5), vec![odd]));
+        select(&mut app, "Disconnected");
+        assert_eq!(heard(&app, false), ([0.; 32], vec![]), "disconnect releases the selected port's held voice");
+        assert_eq!(heard(&app, true), ([0.; 32], vec![]));
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Container note routing"));
+
+        let file = std::env::temp_dir().join(format!("lemon-named-event-output-{}.lemon", std::process::id()));
+        assert!(app.save_to_result(file.clone()));
+        let mut reopened = App::new(None);
+        setup(&mut reopened);
+        reopened.open(file.clone());
+        ticks(&mut reopened);
+        assert_eq!(note_routes(&reopened.state.session, 0), [NoteRoute { from: 1, to: 2, source_port: Some(41) }]);
+        assert_eq!(heard(&reopened, true), (expected(0., 0.5), vec![odd]));
+        std::fs::remove_file(file).unwrap();
     }
 
     #[cfg(feature = "stock-balance")]

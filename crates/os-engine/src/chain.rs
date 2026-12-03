@@ -1158,7 +1158,7 @@ mod tests {
     #[test]
     fn generated_notes_follow_the_graph_in_the_same_block_and_own_their_releases() {
         use std::collections::BTreeMap;
-        use crate::NoteOutput;
+        use crate::{NoteOutput, NoteOutputPort};
 
         #[derive(Default)]
         struct Transpose {
@@ -1190,6 +1190,9 @@ mod tests {
             fn process(&mut self, _: u32, left: &mut [f32], right: &mut [f32]) {
                 left.fill(0.0);
                 right.fill(0.0);
+            }
+            fn note_output_ports(&self) -> Vec<NoteOutputPort> {
+                vec![NoteOutputPort { id: 102, index: 1, name: "Second output".into() }]
             }
             fn capture_note_output(&mut self, enabled: bool) -> bool {
                 self.capture = enabled;
@@ -1239,7 +1242,7 @@ mod tests {
             Member::instrument(1, source.clone(), 1.0, 0.0),
         ]);
         chain.set_note_inputs(Some(&[1]));
-        let note = NoteRoute { from: 1, to: 2 };
+        let note = NoteRoute { from: 1, to: 2, source_port: None };
         let bus = AudioRoute { from: AudioEndpoint::Member(2), to: AudioEndpoint::Output, gain: 1.0 };
         assert!(chain.set_graph(None, &[note]).is_err(), "the reverse serial audio connection creates feedback");
         chain.set_graph(Some(&[bus]), &[note]).unwrap();
@@ -1279,6 +1282,18 @@ mod tests {
         assert_eq!(block(&mut chain), [0.0, 0.25, 0.25, 0.75, 0.75, 0.25, 0.25, 0.25]);
         chain.retire_note_routes();
         assert_eq!(block(&mut chain), [0.0; 8]);
+
+        let selected = NoteRoute { source_port: Some(102), ..note };
+        chain.set_graph(Some(&[bus]), &[selected]).unwrap();
+        chain.note_on(0, 60, 1.0); // port zero
+        chain.scheduled_note_start(2, 62, 0.5, 0.0, NoteLevels::default(), 13); // port one
+        assert_eq!(block(&mut chain), [0.0, 0.0, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]);
+        let missing = NoteRoute { source_port: Some(1), ..note };
+        let busy = receiver.lock().unwrap();
+        chain.set_graph(Some(&[bus]), &[missing]).unwrap();
+        drop(busy);
+        chain.scheduled_note_start(2, 62, 0.5, 0.0, NoteLevels::default(), 14);
+        assert_eq!(block(&mut chain), [0.0; 8], "missing ID stays silent and releases the former port");
     }
 
     impl Tone {
