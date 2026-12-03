@@ -17,7 +17,7 @@
 
 <p>
   <a href="https://getlemonstudio.app/"><b>Website</b></a> ·
-  <a href="https://github.com/tomasedisonn80/LM-STUDIO/releases/tag/codex-dex-beta-1835fc5a"><b>Download</b></a> ·
+  <a href="https://github.com/tomasedisonn80/LM-STUDIO/releases/tag/codex-dex-beta-8108229b"><b>Download</b></a> ·
   <a href="https://getlemonstudio.app/wiki/"><b>Wiki</b></a> ·
   <a href="https://discord.gg/yC2uCuGs3M"><b>Discord</b></a>
 </p>
@@ -55,7 +55,8 @@ loads your CLAP, VST3 and VST2 plugins.
   [Suno MCP guide](docs/suno-mcp.md)
 - **Time stretching.** Fit samples and audio clips to the project's tempo.
 - **Export.** Render the song, a pattern or stems to WAV, FLAC, MP3 and OGG at once. MIDI files import and export too.
-- **MIDI controllers.** Link knobs, faders and plugin controls to your hardware with MIDI learn.
+- **MIDI controllers.** Link knobs, faders and plugin controls with MIDI Learn. Trusted Python scripts can control
+  the transport and mixer and send feedback to compatible controllers.
 - **Themes.** Pick from 25 built-in themes or make your own.
 
 <table>
@@ -105,16 +106,16 @@ unsupported FL plugins and files it cannot open. Keep the source project and its
 | Instrument rack | ✅ | Step sequencing, channel loops, arpeggio, echo, gate, time shift, tracking, layers and pattern groups |
 | Piano roll | ✅ | Note colors and properties, scales, chords, note tools and release velocity on compatible instruments |
 | Arranger | ✅ | Variable meter, per-clip pitch, pan and reverse, track heights and plugin-aware consolidation and stems |
-| Mixer and routing | ✅ | Up to 500 inserts, eight layouts, sends, sidechains and parallel stereo Containers |
+| Mixer and routing | ✅ | Up to 500 inserts, eight layouts, sends, sidechains, parallel stereo Containers and named MIDI output bindings |
 | Plugin hosting | ✅ | CLAP, VST3 and VST2 with multi-output instruments |
 | Built-in plugins | ✅ | Dual-source slicing, step gating and repeats, vocal harmony, drum pad buses and SoundFont sends |
-| Automation | ✅ | Editable clip targets, Control Surface, controller links, recorded gestures and an event editor |
+| Automation | ✅ | Editable clip targets, Control Surface, Control Builder, controller links, recorded gestures and an event editor |
 | Recording | ✅ | Mixer and Quick Record audio, loop takes, range comping and playlist punch markers |
 | Audio editing (Tesla) | ✅ | Waveform editing, warp markers, monophonic note tuning and aligned source estimates |
 | Time stretching | ✅ | |
 | Audio and MIDI export | ✅ | |
-| MIDI controllers and sync | ✅ | |
-| Project files | ✅ | Native saves and FLP conversion with import diagnostics |
+| MIDI controllers and sync | ✅ | MIDI Learn, clock sync, trusted Python scripts and hardware feedback |
+| Project files | ✅ | Native saves, FLP conversion, sample relinking and import diagnostics |
 | Undo | ✅ | Project-wide history, grouped step graph edits and recording file restoration |
 | Settings and themes | ✅ | Live theme controls, sampler quality, display and browser settings and external audio editor integration |
 
@@ -126,22 +127,24 @@ See the supported formats, plugin capabilities and platform limits in [docs/stat
 |---|---|---|
 | Windows | Windows 10 or 11, x64 | WASAPI, ASIO |
 | Linux | x64, on X11, or on Wayland through XWayland | PulseAudio or PipeWire, ALSA, JACK |
-| macOS | macOS 11 or newer. Downloads are for Apple silicon | Core Audio |
+| macOS | macOS 11 or newer, Apple silicon or Intel | Core Audio |
 
 The CI workflow covers Windows, Linux and macOS.
 
 ### Download
 
-Install Lemon Studio 0.0.1 beta manually from the `codex-dex` release. The Linux build passed recording,
-recovery, and export checks. The Windows and Apple silicon macOS packages passed platform startup checks.
+Install Lemon Studio 0.0.1 beta manually from the `codex-dex` release. The Linux package passed recording,
+recovery, and export checks. Windows and Intel macOS passed native startup checks. The Apple silicon bundle passed
+architecture, signature, and version checks after a cross-build on Intel macOS.
 
 | Platform | Download |
 |---|---|
-| Windows x64 | [LemonStudio.exe](https://github.com/tomasedisonn80/LM-STUDIO/releases/download/codex-dex-beta-1835fc5a/LemonStudio.exe) |
-| macOS Apple silicon | [App ZIP](https://github.com/tomasedisonn80/LM-STUDIO/releases/download/codex-dex-beta-1835fc5a/LemonStudio-0.0.1-macos-aarch64.zip) |
-| Linux x64 | [LemonStudio.AppImage](https://github.com/tomasedisonn80/LM-STUDIO/releases/download/codex-dex-beta-1835fc5a/LemonStudio.AppImage) |
+| Windows x64 | [LemonStudio.exe](https://github.com/tomasedisonn80/LM-STUDIO/releases/download/codex-dex-beta-8108229b/LemonStudio.exe) |
+| macOS Apple silicon | [App ZIP](https://github.com/tomasedisonn80/LM-STUDIO/releases/download/codex-dex-beta-8108229b/LemonStudio-0.0.1-macos-aarch64.zip) |
+| macOS Intel | [App ZIP](https://github.com/tomasedisonn80/LM-STUDIO/releases/download/codex-dex-beta-8108229b/LemonStudio-0.0.1-macos-x86_64.zip) |
+| Linux x64 | [LemonStudio.AppImage](https://github.com/tomasedisonn80/LM-STUDIO/releases/download/codex-dex-beta-8108229b/LemonStudio.AppImage) |
 
-[SHA-256 checksums](https://github.com/tomasedisonn80/LM-STUDIO/releases/download/codex-dex-beta-1835fc5a/SHA256SUMS)
+[SHA-256 checksums](https://github.com/tomasedisonn80/LM-STUDIO/releases/download/codex-dex-beta-8108229b/SHA256SUMS)
 
 ### Build from source
 
