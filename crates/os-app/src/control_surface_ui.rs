@@ -1368,6 +1368,68 @@ mod tests {
     }
 
     #[test]
+    fn source_routing_uses_the_tweaked_slot_switch_after_a_move_and_track_change() {
+        use os_model::{Clip, ClipSource, Id, SlotPlugin, target};
+
+        let dir = std::env::temp_dir().join(format!("lemon-surface-slot-switch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let audio = dir.join("Input.wav");
+        os_engine::wav::write_f32_stereo(&mut std::fs::File::create(&audio).unwrap(), 48_000, &[0.15, 0.2].repeat(48_000)).unwrap();
+        let mut app = App::new(None);
+        let mut project = test_project();
+        project.channels[0].sample_path = Some(audio.to_string_lossy().into_owned());
+        project.mixer[1].slots[0] = Some(SlotPlugin {
+            id: Id::NONE, name: "Fruity Balance".into(),
+            state: os_engine::effects::balance::Settings { v: [0, 0] }.to_state(),
+        });
+        let mut arrangement = os_flp::project::default_arrangement();
+        arrangement.clips.push(Clip::new(0, 96, 0, ClipSource::Pattern(1)));
+        project.arrangements = vec![arrangement];
+        app.state.session.project = crate::locked::Locked::new(project);
+        app.state.selected_mixer = 2;
+        assert_eq!(add(&mut app.state), None);
+        let owner = app.state.control_surface.owner;
+        accept(&mut app.state, owner, 0, Field::Level, "100%").unwrap();
+
+        app.state.selected_mixer = 1;
+        app.act(Action::Mix(MHit::SlotLed(0)));
+        assert!(!app.state.session.project.mixer[1].slot_on[0]);
+        let track = app.state.session.project.mixer[1].id.0;
+        let move_slot = Command::MoveEffect { track, slot: 0, to: 1 };
+        crate::control_ui::command(&mut app.state, move_slot.name(), None, vec![move_slot]).unwrap();
+        app.state.selected_mixer = 2;
+        app.act(Action::Mix(MHit::SlotName(0)));
+
+        let peak = |app: &App| {
+            let mut engine = os_engine::Engine::new(&app.state.session.project, &mut os_engine::SampleLibrary::default(), 48_000, os_engine::PlayMode::Song);
+            engine.note_on(0, 60, 100);
+            let mut samples = Vec::new();
+            engine.render_ticks(8, &mut samples);
+            samples.iter().fold(0.0f32, |peak, sample| peak.max(sample.abs()))
+        };
+        assert!(peak(&app) > 0.01);
+        app.act(Action::ControlSurface(Act::Menu(owner, 0)));
+        let menu = app.state.playlist.popup.as_ref().unwrap();
+        let header = menu.items.iter().position(|item| item.label == "Output routing").unwrap();
+        let link = menu.items[header].children.iter().position(|item| item.label.starts_with("Link last tweaked")).unwrap();
+        app.act(Action::PlPopup(header));
+        app.act(Action::PlPopupSub(link));
+        let expected = target::slot(1, 1, target::SLOT_ON);
+        assert_eq!(app.state.session.project.controller_links[0].target(), expected);
+        assert_eq!(peak(&app), 0.0);
+
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some("Internal controller link"));
+        assert!(peak(&app) > 0.01);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some("Internal controller link"));
+        let native = dir.join("Switch.lemon");
+        assert!(app.save_to_result(native.clone()));
+        app.open(native);
+        assert_eq!(app.state.session.project.controller_links[0].target(), expected);
+        assert_eq!(peak(&app), 0.0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn surface_parameters_drive_audio_from_clips_events_and_reopened_midi_links() {
         use os_model::target::{MIXER_VOLUME, mixer, slot_param};
         use os_model::{Clip, ClipSource};

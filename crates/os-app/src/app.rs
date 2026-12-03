@@ -6185,12 +6185,7 @@ impl App {
             // Main volume automation follows the monitor output level, using the same scale as the knob.
             Action::Knob(k @ crate::knobs::KnobId::MasterVol) => (target::MAIN_VOLUME, "Main volume".into(), f64::from(s.knob(k))),
             Action::Knob(k @ crate::knobs::KnobId::MasterPitch) => (target::MAIN_PITCH, "Master pitch".into(), f64::from(s.knob(k))),
-            Action::Mix(crate::mixer::MHit::SlotLed(slot)) => {
-                let t = s.selected_mixer;
-                let on = *crate::mixer::track(&s.session, t)?.slot_on.get(usize::from(slot))?;
-                let id = target::slot(t, slot, target::SLOT_ON);
-                (id, crate::init_ui::name(s, id), if on { 1.0 } else { 0.0 })
-            }
+            Action::Mix(crate::mixer::MHit::SlotLed(slot)) => return crate::params_ui::slot_switch_automation(s, s.selected_mixer, slot),
             Action::Fader(t) => {
                 let v = s.session.project.mixer.iter().find(|m| m.index == t).and_then(|m| m.volume).unwrap_or(0.8);
                 (target::mixer(t, target::MIXER_VOLUME), format!("{} - Volume", mix_name(t)), v)

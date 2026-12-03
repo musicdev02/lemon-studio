@@ -264,8 +264,12 @@ impl App {
 
     /// A press on a host control: it becomes the last tweaked parameter when it has an automation target.
     pub fn note_host_tweak(&mut self, a: &Action) {
-        if self.automation_target(a).is_some() {
-            note(&mut self.state.tweaks, Tweak::Host(a.clone()));
+        let tweak = match *a {
+            Action::Mix(crate::mixer::MHit::SlotLed(slot)) => Tweak::SlotSwitch { track: self.state.selected_mixer, slot },
+            _ => Tweak::Host(a.clone()),
+        };
+        if self.tweak_automation(&tweak).is_some() {
+            note(&mut self.state.tweaks, tweak);
         }
     }
 
@@ -274,6 +278,7 @@ impl App {
         match t {
             Tweak::Plugin { key, index } => automation(&self.state, *key, *index),
             Tweak::Host(a) => self.automation_target(a),
+            Tweak::SlotSwitch { track, slot } => slot_switch_automation(&self.state, *track, *slot),
         }
     }
 
@@ -406,6 +411,12 @@ impl App {
     }
 }
 
+pub(crate) fn slot_switch_automation(s: &State, track: u16, slot: u8) -> Option<(u32, String, f64)> {
+    let enabled = *crate::mixer::track(&s.session, track)?.slot_on.get(usize::from(slot))?;
+    let target = os_model::target::slot(track, slot, os_model::target::SLOT_ON);
+    Some((target, crate::init_ui::name(s, target), if enabled { 1.0 } else { 0.0 }))
+}
+
 /// Something the user moved last (spec §5).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Tweak {
@@ -413,6 +424,8 @@ pub enum Tweak {
     Plugin { key: usize, index: usize },
     /// A host control with an automation target (knob, fader, tempo).
     Host(Action),
+    /// The mixer switch is struck on the selected track. Keep that location with the tweak.
+    SlotSwitch { track: u16, slot: u8 },
 }
 
 /// The hosted instances moved (`m(old key) = new key`, `None`: gone): "Most recent" and "Second most recent" follow
@@ -420,6 +433,8 @@ pub enum Tweak {
 pub fn remap(last: &mut Vec<Tweak>, m: impl Fn(usize) -> Option<usize>) {
     last.retain_mut(|t| match t {
         Tweak::Plugin { key, .. } => m(*key).map(|k| *key = k).is_some(),
+        Tweak::SlotSwitch { track, slot } => m(fx_key(*track, *slot)).and_then(fx_of)
+            .map(|(t, k)| { (*track, *slot) = (t, k); }).is_some(),
         Tweak::Host(_) => true,
     });
 }
