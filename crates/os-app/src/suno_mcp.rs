@@ -190,6 +190,9 @@ impl Panel {
     }
 
     fn call(&mut self) {
+        if self.busy || !self.connected {
+            return;
+        }
         let Some(tool) = self.selected.and_then(|i| self.tools.get(i)) else { return };
         self.result = None;
         self.downloaded.clear();
@@ -215,7 +218,10 @@ impl Panel {
         match event {
             Event::Connected(Ok(tools)) => {
                 self.connected = true;
-                self.status = format!("Connected. {} tools available.", tools.len());
+                self.status = match tools.len() {
+                    1 => "Connected. One tool available.".into(),
+                    count => format!("Connected. {count} tools available."),
+                };
                 self.tools = tools;
                 self.select_tool(0);
             }
@@ -240,7 +246,10 @@ impl Panel {
                 self.status = if result.error {
                     "The server reported a tool error".into()
                 } else {
-                    format!("Tool finished. {} audio results.", result.audio.len())
+                    match result.audio.len() {
+                        1 => "Tool finished with one audio result.".into(),
+                        count => format!("Tool finished with {count} audio results."),
+                    }
                 };
                 self.downloaded = std::iter::repeat_with(|| None).take(result.audio.len()).collect();
                 self.result = Some(result);

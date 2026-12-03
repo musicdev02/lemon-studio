@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
-use std::io::{Read, Write};
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 
 use super::client;
 
-const MAX_MEDIA_BYTES: usize = 96 * 1024 * 1024;
+const MAX_MEDIA_BYTES: usize = 256 * 1024 * 1024;
 const MAX_AUDIO_ITEMS: usize = 32;
 
 #[derive(Clone, PartialEq)]
@@ -176,9 +176,10 @@ impl Audio {
     }
 
     pub fn download(self, directory: &Path) -> Result<Download, String> {
-        let bytes = match self.source {
+        let mut input: Box<dyn Read> = match self.source {
             Source::Inline(data) if data.len() <= MAX_MEDIA_BYTES * 4 / 3 + 4 => {
-                STANDARD.decode(data.as_bytes()).map_err(|_| "The server returned invalid inline audio")?
+                let bytes = STANDARD.decode(data.as_bytes()).map_err(|_| "The server returned invalid inline audio")?;
+                Box::new(Cursor::new(bytes))
             }
             Source::Inline(_) => return Err("The audio is too large".into()),
             Source::Resource(_) => return Err("This audio first needs to be read from the MCP server".into()),
@@ -187,34 +188,23 @@ impl Audio {
                 // Audio URLs are independently signed or public. Never forward the MCP access token.
                 let agent = client::agent(&uri, 180, 5);
                 let response = agent.get(url.as_ref()).call().map_err(client::network_error)?;
-                let mut bytes = Vec::new();
-                response
-                    .into_body()
-                    .into_reader()
-                    .take(MAX_MEDIA_BYTES as u64 + 1)
-                    .read_to_end(&mut bytes)
-                    .map_err(|_| "Could not read the downloaded audio")?;
-                bytes
+                Box::new(response.into_body().into_reader())
             }
         };
-        if bytes.len() > MAX_MEDIA_BYTES {
-            return Err("The audio is too large".into());
-        }
-        let ext = audio_extension(&bytes).ok_or("The response is not a supported audio file")?;
-        let hash = format!("{:x}", Sha256::digest(&bytes));
-        let stem: String =
-            self.title.chars().filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ' ')).take(60).collect();
-        let path = directory.join(format!("{}-{}.{ext}", stem.trim().trim_matches(['-', '_']), &hash[..16]));
+        let mut header = [0u8; 12];
+        input.read_exact(&mut header).map_err(|_| "The response is too short to contain audio")?;
+        let ext = audio_extension(&header).ok_or("The response is not a supported audio file")?;
         std::fs::create_dir_all(directory).map_err(|e| format!("Could not prepare the audio folder: {e}"))?;
         let mut staged = tempfile::Builder::new()
             .prefix(".suno-")
             .suffix(&format!(".{ext}"))
             .tempfile_in(directory)
             .map_err(|e| format!("Could not open a download file: {e}"))?;
-        staged
-            .write_all(&bytes)
-            .and_then(|_| staged.as_file().sync_all())
-            .map_err(|e| format!("Could not write the audio: {e}"))?;
+        let (size, hash) = stage_audio(Cursor::new(header).chain(input), staged.as_file_mut())?;
+        staged.as_file().sync_all().map_err(|e| format!("Could not write the audio: {e}"))?;
+        let stem: String =
+            self.title.chars().filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ' ')).take(60).collect();
+        let path = directory.join(format!("{}-{}.{ext}", stem.trim().trim_matches(['-', '_']), &hash[..16]));
         let sample = os_engine::sample::load(staged.path()).map_err(|_| "The downloaded audio could not be decoded")?;
         if sample.frames() == 0 || sample.rate == 0 {
             return Err("The downloaded audio is empty".into());
@@ -222,13 +212,34 @@ impl Audio {
         if let Err(error) = staged.persist_noclobber(&path) {
             if error.error.kind() != std::io::ErrorKind::AlreadyExists
                 || path.is_symlink()
-                || !std::fs::metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() == bytes.len() as u64)
-                || !std::fs::read(&path).is_ok_and(|data| data == bytes)
+                || !std::fs::metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() == size as u64)
+                || !std::fs::File::open(&path).is_ok_and(|file| {
+                    stage_audio(file, std::io::sink()).is_ok_and(|candidate| candidate == (size, hash))
+                })
             {
                 return Err(format!("Could not save the audio: {}", error.error));
             }
         }
         Ok(Download { path, sample: Arc::new(sample) })
+    }
+}
+
+fn stage_audio(mut input: impl Read, mut output: impl Write) -> Result<(usize, String), String> {
+    let mut digest = Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    let mut size = 0;
+    loop {
+        let count = input.read(&mut buffer).map_err(|_| "Could not read the downloaded audio")?;
+        if count == 0 {
+            return Ok((size, format!("{:x}", digest.finalize())));
+        }
+        size += count;
+        if size > MAX_MEDIA_BYTES {
+            return Err("The audio is too large".into());
+        }
+        let chunk = &buffer[..count];
+        output.write_all(chunk).map_err(|e| format!("Could not write the audio: {e}"))?;
+        digest.update(chunk);
     }
 }
 
