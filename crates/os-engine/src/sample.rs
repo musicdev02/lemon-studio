@@ -112,10 +112,19 @@ pub fn load_shared(path: &Path) -> Result<Arc<Sample>, SampleError> {
 
 /// Decodes a WAV (PCM or Vorbis-in-WAV) / FLAC / Ogg Vorbis / WavPack / MP3 / AIFF / M4A (AAC or ALAC) file.
 pub fn load(path: &Path) -> Result<Sample, SampleError> {
+    load_inner(path, DecodeLimit::Unbounded)
+}
+
+/// Decode a file in full, rejecting it before PCM buffers grow beyond `max_frames`.
+pub fn load_bounded(path: &Path, max_frames: usize) -> Result<Sample, SampleError> {
+    load_inner(path, DecodeLimit::Frames(max_frames))
+}
+
+fn load_inner(path: &Path, limit: DecodeLimit) -> Result<Sample, SampleError> {
     let bytes = std::fs::read(path).map_err(|source| SampleError::Io { path: path.to_owned(), source })?;
     let decode_err = |message: String| SampleError::Decode { path: path.to_owned(), message };
     if let Some(vw) = vorbis_in_wav(&bytes) {
-        let mut s = decode(vw.ogg.to_vec(), Some("ogg")).map_err(decode_err)?;
+        let mut s = decode(vw.ogg.to_vec(), Some("ogg"), limit).map_err(decode_err)?;
         if let Some(frames) = vw.fact_frames {
             s.left.truncate(frames);
             s.right.truncate(frames);
@@ -123,10 +132,10 @@ pub fn load(path: &Path) -> Result<Sample, SampleError> {
         return Ok(s);
     }
     if let Some(audio) = wavpack_audio_first(&bytes) {
-        return decode(audio.to_vec(), Some("wv")).map_err(decode_err);
+        return decode(audio.to_vec(), Some("wv"), limit).map_err(decode_err);
     }
     let ext = path.extension().and_then(|e| e.to_str());
-    decode(bytes, ext).map_err(decode_err)
+    decode(bytes, ext, limit).map_err(decode_err)
 }
 
 /// The frames of a WavPack packet whose blocks all have magnitude 0 (flag bits 18 to 22): digital silence, which
@@ -409,13 +418,29 @@ fn mp4_trim(moov: &[u8], rate: u32) -> Option<(usize, Option<usize>)> {
     Some((usize::try_from(*words.get(1)?).ok()?, usize::try_from(*words.get(3)?).ok().filter(|&n| n > 0)))
 }
 
-fn decode(bytes: Vec<u8>, ext: Option<&str>) -> Result<Sample, String> {
+#[derive(Clone, Copy)]
+enum DecodeLimit {
+    Unbounded,
+    Prefix(Duration),
+    Frames(usize),
+}
+
+impl DecodeLimit {
+    fn check_frames(self, decoded: usize, incoming: usize) -> Result<(), String> {
+        if matches!(self, Self::Frames(max) if incoming > max.saturating_sub(decoded)) {
+            return Err("The audio exceeds the decoded frame limit".into());
+        }
+        Ok(())
+    }
+}
+
+fn decode(bytes: Vec<u8>, ext: Option<&str>, limit: DecodeLimit) -> Result<Sample, String> {
     // MP3 plays every decoded frame, the encoder's info frame as silence in front (spec: audio/sampler.md, the table
     // of formats; audio/sample-formats.md).
     let info_frame = mp3_info_frame(&bytes);
     let moov = mp4_moov(Cursor::new(&bytes));
     let mss = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
-    decode_stream(mss, ext, info_frame, moov.as_deref(), None)
+    decode_stream(mss, ext, info_frame, moov.as_deref(), limit)
 }
 
 /// Decode the beginning of a file directly from disk for a time-limited preview.
@@ -427,7 +452,7 @@ fn load_prefix(path: &Path, limit: Duration) -> Option<Sample> {
     }
     let file = std::fs::File::open(path).ok()?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
-    decode_stream(mss, Some(ext), None, None, Some(limit)).ok()
+    decode_stream(mss, Some(ext), None, None, DecodeLimit::Prefix(limit)).ok()
 }
 
 fn decode_stream(
@@ -435,7 +460,7 @@ fn decode_stream(
     ext: Option<&str>,
     info_frame: Option<usize>,
     moov: Option<&[u8]>,
-    limit: Option<Duration>,
+    limit: DecodeLimit,
 ) -> Result<Sample, String> {
     let mut hint = Hint::new();
     if let Some(ext) = ext {
@@ -452,7 +477,7 @@ fn decode_stream(
         .and_then(|p| p.audio())
         .ok_or("no audio codec parameters")?;
     let kind = format.format_info().short_name;
-    if limit.is_some() && !matches!(kind, "wave" | "flac" | "ogg" | "aiff") {
+    if matches!(limit, DecodeLimit::Prefix(_)) && !matches!(kind, "wave" | "flac" | "ogg" | "aiff") {
         return Err("format needs the regular sample decoder".into());
     }
     let mp3 = kind == "mp3";
@@ -463,6 +488,7 @@ fn decode_stream(
 
     let mut rate = 0;
     let silence = if mp3 { info_frame.unwrap_or(0) } else { 0 };
+    limit.check_frames(0, silence)?;
     let (mut left, mut right) = (vec![0.0; silence], vec![0.0; silence]);
     let mut buf: Vec<f32> = Vec::new();
     loop {
@@ -479,6 +505,7 @@ fn decode_stream(
             Ok(a) => a,
             Err(SymError::DecodeError(_)) => {
                 if let Some(n) = wavpack.then(|| wavpack_quiet_frames(&packet.data)).flatten() {
+                    limit.check_frames(left.len(), n)?;
                     left.resize(left.len() + n, 0.0);
                     right.resize(right.len() + n, 0.0);
                 }
@@ -488,9 +515,13 @@ fn decode_stream(
         };
         rate = audio.spec().rate();
         let ch = audio.spec().channels().count().max(1);
+        limit.check_frames(left.len(), audio.samples_interleaved() / ch)?;
         buf.resize(audio.samples_interleaved(), 0.0);
         audio.copy_to_slice_interleaved(&mut buf);
-        let max_frames = limit.map_or(usize::MAX, |secs| (secs.as_secs_f64() * f64::from(rate)).ceil() as usize);
+        let max_frames = match limit {
+            DecodeLimit::Prefix(duration) => (duration.as_secs_f64() * f64::from(rate)).ceil() as usize,
+            _ => usize::MAX,
+        };
         for frame in buf.chunks_exact(ch).take(max_frames.saturating_sub(left.len())) {
             left.push(frame[0]);
             right.push(if ch > 1 { frame[1] } else { frame[0] });
@@ -1150,6 +1181,8 @@ mod tests {
         assert_eq!(full.frames(), 4);
         assert_eq!(short.left, full.left[..2]);
         assert_eq!(short.right, full.right[..2]);
+        assert_eq!(load_bounded(&path, 4).unwrap(), *full);
+        assert!(matches!(load_bounded(&path, 3), Err(SampleError::Decode { .. })));
         std::fs::remove_file(path).unwrap();
     }
 

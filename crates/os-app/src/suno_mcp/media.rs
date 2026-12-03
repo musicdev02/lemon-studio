@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use super::client;
 
 const MAX_MEDIA_BYTES: usize = 256 * 1024 * 1024;
+const MAX_PCM_FRAMES: usize = 32 * 1024 * 1024;
 const MAX_AUDIO_ITEMS: usize = 32;
 
 #[derive(Clone, PartialEq)]
@@ -37,7 +38,7 @@ pub(crate) struct ResultInfo {
 
 pub(crate) struct Download {
     pub path: PathBuf,
-    pub sample: Arc<os_engine::Sample>,
+    pub seconds: f64,
 }
 
 impl ResultInfo {
@@ -205,10 +206,17 @@ impl Audio {
         let stem: String =
             self.title.chars().filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ' ')).take(60).collect();
         let path = directory.join(format!("{}-{}.{ext}", stem.trim().trim_matches(['-', '_']), &hash[..16]));
-        let sample = os_engine::sample::load(staged.path()).map_err(|_| "The downloaded audio could not be decoded")?;
-        if sample.frames() == 0 || sample.rate == 0 {
-            return Err("The downloaded audio is empty".into());
-        }
+        let seconds = {
+            use os_engine::sample::{SampleError, load_bounded};
+            let sample = load_bounded(staged.path(), MAX_PCM_FRAMES).map_err(|error| match error {
+                SampleError::Decode { message, .. } => format!("Could not decode the downloaded audio. {message}"),
+                SampleError::Io { source, .. } => format!("Could not read the downloaded audio. {source}"),
+            })?;
+            if sample.frames() == 0 || sample.rate == 0 {
+                return Err("The downloaded audio is empty".into());
+            }
+            sample.frames() as f64 / f64::from(sample.rate)
+        };
         if let Err(error) = staged.persist_noclobber(&path) {
             if error.error.kind() != std::io::ErrorKind::AlreadyExists
                 || path.is_symlink()
@@ -220,7 +228,7 @@ impl Audio {
                 return Err(format!("Could not save the audio: {}", error.error));
             }
         }
-        Ok(Download { path, sample: Arc::new(sample) })
+        Ok(Download { path, seconds })
     }
 }
 

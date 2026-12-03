@@ -470,7 +470,7 @@ impl App {
             Act::StopPreview => s.session.transport.stop_preview(),
             Act::Insert => {
                 if let Some(audio) = panel.downloaded.get(panel.selected_audio).and_then(Option::as_ref) {
-                    let secs = audio.sample.frames() as f64 / f64::from(audio.sample.rate);
+                    let secs = audio.seconds;
                     let path = audio.path.to_string_lossy().into_owned();
                     let start = s.session.song_pos;
                     let tempo = s.session.project.tick_tempo(s.tempo().max(1.0));
