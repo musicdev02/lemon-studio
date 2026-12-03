@@ -56,7 +56,7 @@ impl Draft {
             .map(|(l, r)| l.iter().zip(r).map(|(&l, &r)| 0.5 * (l + r)).sum::<f32>() / stride as f32)
             .collect();
         let rate = sample.rate / stride as u32;
-        let mut regions: Vec<_> = os_dsp::pitch::measured_regions(&analysis, &analysis, rate).into_iter()
+        let mut regions: Vec<_> = os_dsp::pitch::tuning_regions(&analysis, rate).into_iter()
             .map(|(at, len, measured)| Region { start: start + at * stride, end: start + (at + len) * stride, measured, target: None })
             .collect();
         // Adjacent detector windows can overlap at a change of pitch. Give each frame a single owner.

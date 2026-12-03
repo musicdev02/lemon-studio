@@ -5319,6 +5319,177 @@ mod tests {
         assert_eq!(editor.shared.saved(), saved);
     }
 
+    const VOCAL_RATE: u32 = 48_000;
+    const VOCAL_START: usize = 3500;
+    const VOCAL_END: usize = 76_500;
+    const VOCAL_CONSONANT: usize = 38_000;
+
+    fn vocal_phrase() -> Sample {
+        let rate = f64::from(VOCAL_RATE);
+        let mut left = vec![0.0; 80_000];
+        let mut right = left.clone();
+        let mut noise = 0x7a33_1d5cu32;
+        // A short aspirated consonant followed by a high-crest attack. Keep its stereo image asymmetric.
+        for i in 36_000..40_000 {
+            noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let env = ((i - 36_000) as f64 * std::f64::consts::PI / 4000.0).sin();
+            left[i] = (env * 0.15 * (noise as i32 as f64 / f64::from(i32::MAX))) as f32;
+            right[i] = left[i] * -0.68;
+        }
+        left[VOCAL_CONSONANT] = 0.81;
+        right[VOCAL_CONSONANT] = -0.57;
+        left[1400] = -0.27;
+        right[1400] = 0.19;
+        left[78_000] = 0.31;
+        right[78_000] = 0.15;
+        for (start, end, frequency, formants) in [
+            (6000, 34_000, 215.0, [670.0, 1130.0, 2440.0]),
+            (42_000, 74_000, 333.8, [305.0, 2100.0, 3000.0]),
+        ] {
+            let (mut phase, tau) = (0.0f64, std::f64::consts::TAU);
+            let partials: Vec<_> = (1..=16).map(|harmonic| {
+                let k = f64::from(harmonic);
+                let peak = formants.iter().enumerate().map(|(i, peak)| {
+                    let band = (k * frequency - peak) / [160.0, 250.0, 360.0][i];
+                    (-0.5 * band * band).exp() * [1.0, 0.66, 0.37][i]
+                }).sum::<f64>();
+                (k, (peak + if harmonic == 1 { 0.43 } else { 0.0 }) / k.sqrt())
+            }).collect();
+            for i in start..end {
+                let t = (i - start) as f64 / rate;
+                let vibrato = 0.64 * (t * 15.0).min(1.0) * (tau * 5.35 * t).sin();
+                phase += tau / rate * frequency * 2.0_f64.powf(vibrato / 12.0);
+                let envelope = (t * 22.0).min(1.0) * ((end - i) as f64 / 4400.0).min(1.0);
+                let dynamics = 0.66 + 0.19 * (tau * 2.8 * t + 0.9).sin();
+                let vowel = partials.iter().map(|(k, amp)| amp * (k * phase + k * k * 0.07).sin()).sum::<f64>();
+                left[i] = (0.28 * envelope * dynamics * vowel) as f32;
+                right[i] = (0.84 * f64::from(left[i]) + 0.019 * envelope * (phase * 2.0 + 0.8).cos()) as f32;
+            }
+        }
+        let mut sample = Sample::from_channels(VOCAL_RATE, vec![left, right], Format::Float32);
+        sample.add_cue("Consonant", VOCAL_CONSONANT, Some(2000));
+        sample
+    }
+
+    fn vocal_pitch_trace(audio: &Sample, range: std::ops::Range<usize>) -> Vec<f64> {
+        range.step_by(512).map(|start| {
+            let hz = os_dsp::pitch::yin(&audio.ch[0][start..start + 2048], VOCAL_RATE)
+                .unwrap_or_else(|| panic!("voiced vowel at frame {start}"));
+            os_dsp::pitch::semitones(hz)
+        }).collect()
+    }
+
+    fn vocal_pitch_summary(trace: &[f64]) -> (f64, f64) {
+        let mut pitches = trace.to_vec();
+        pitches.sort_by(f64::total_cmp);
+        (pitches.iter().sum::<f64>() / pitches.len() as f64, pitches[pitches.len() - 1] - pitches[0])
+    }
+
+    #[test]
+    fn tune_notes_keeps_each_vibrato_vowel_in_one_editable_region() {
+        let sample = vocal_phrase();
+        let mut editor = logic();
+        load(&mut editor, sample.clone());
+        editor.doc(|doc| doc.select(VOCAL_START, VOCAL_END - 1));
+        let menu = MenuReq::Main(MenuId::Tools);
+        let tune = editor.menu(&menu).find("Tune notes…").unwrap();
+        editor.pick(&menu, tune, 0.0, 0.0);
+        paint(&mut editor);
+        let draft = editor.view.tune.as_ref().unwrap();
+        let regions: Vec<_> = draft.regions.iter().map(|r| (r.start, r.end, r.measured)).collect();
+        assert_eq!(regions.len(), 2, "{regions:?}");
+        assert!(regions[0].0 < 8500 && regions[0].1 > 31_000
+            && regions[1].0 < 44_500 && regions[1].1 > 70_000, "{regions:?}");
+        let click = |editor: &mut Logic, control| {
+            let (x, y) = centre(editor, Target::Tune(control));
+            editor.down(x, y, Btn::Left, Mods::default(), false);
+            editor.up(Btn::Left);
+            paint(editor);
+        };
+        click(&mut editor, TuneCtl::Snap);
+        assert_eq!(editor.view.tune.as_ref().unwrap().regions.iter().map(|r| r.target).collect::<Vec<_>>(),
+            [Some(57), Some(64)]);
+        click(&mut editor, TuneCtl::Preview);
+        let preview = editor.shared.audition.lock().unwrap().as_ref().unwrap().sample.clone();
+        // Compare two full vibrato periods per vowel so the phase at either edge does not bias the center.
+        let two_periods = (2.0 * f64::from(VOCAL_RATE) / 5.35).round() as usize;
+        for ((start, note), (_, _, measured)) in [(9500, 57.0), (48_000, 64.0)].into_iter().zip(&regions) {
+            let range = start..start + two_periods;
+            let (source, vibrato) = vocal_pitch_summary(&vocal_pitch_trace(&sample, range.clone()));
+            let (tuned, remaining) = vocal_pitch_summary(&vocal_pitch_trace(&preview, range));
+            eprintln!("vocal pitch {source:.3} → {tuned:.3}, extent {vibrato:.3} → {remaining:.3} semitones");
+            assert!((tuned - note).abs() < 0.16 && (tuned - note).abs() < (source - note).abs(),
+                "expected {note}, got {tuned}, original {source}");
+            assert!((tuned - source - (note - measured)).abs() < 0.06);
+            assert!(remaining > vibrato * 0.67 && remaining < vibrato * 1.3);
+        }
+        assert_eq!(preview.frames(), sample.frames());
+        for (tuned, original) in preview.ch.iter().zip(&sample.ch) {
+            assert!(tuned[..VOCAL_START] == original[..VOCAL_START] && tuned[VOCAL_END..] == original[VOCAL_END..]);
+            assert!(tuned[36_500..39_500] == original[36_500..39_500]);
+        }
+        click(&mut editor, TuneCtl::Apply);
+        let saved = editor.shared.saved();
+        assert_eq!(saved.sample, preview);
+        editor.key(Key::Char('Z'), Mods { ctrl: true, ..Mods::default() });
+        assert_eq!(editor.shared.saved().sample, sample);
+        let mut reopened = logic();
+        reopened.shared.restore(state::from_plugin_state(&state::plugin_state(&saved)).unwrap());
+        reopened.poll();
+        assert_eq!(reopened.shared.saved(), saved);
+    }
+
+    #[test]
+    fn warp_moves_a_vocal_consonant_without_transposing_the_vowels() {
+        const DEST: usize = 46_000;
+        let sample = vocal_phrase();
+        let mut editor = logic();
+        load(&mut editor, sample.clone());
+        editor.doc(|doc| doc.select(VOCAL_START, VOCAL_END - 1));
+        let menu = MenuReq::Main(MenuId::Tools);
+        let warp = editor.menu(&menu).find("Warp markers…").unwrap();
+        editor.pick(&menu, warp, 0.0, 0.0);
+        paint(&mut editor);
+        let (_, source, dest) = view::warp_parts(&editor.layout());
+        let x = |r: Rect, frame: usize| r.x + r.w * (frame - VOCAL_START) as f32 / (VOCAL_END - VOCAL_START) as f32;
+        editor.down(x(source, VOCAL_CONSONANT), source.cy(), Btn::Left, Mods::default(), false);
+        editor.up(Btn::Left);
+        paint(&mut editor);
+        let (pin, y) = centre(&editor, Target::Warp(WarpCtl::Pin(1)));
+        editor.down(pin, y, Btn::Left, Mods::default(), false);
+        editor.moved(x(dest, DEST), y, Mods::default());
+        editor.up(Btn::Left);
+        paint(&mut editor);
+        let click = |editor: &mut Logic, command| {
+            let (x, y) = centre(editor, Target::Warp(command));
+            editor.down(x, y, Btn::Left, Mods::default(), false);
+            editor.up(Btn::Left);
+            paint(editor);
+        };
+        click(&mut editor, WarpCtl::Preview);
+        let warped = editor.shared.audition.lock().unwrap().as_ref().unwrap().sample.clone();
+        assert_eq!(warped.cues[0].pos, DEST);
+        for (warped, original) in warped.ch.iter().zip(&sample.ch) {
+            assert_eq!(warped[DEST], original[VOCAL_CONSONANT]);
+            assert!(warped[..VOCAL_START] == original[..VOCAL_START] && warped[VOCAL_END..] == original[VOCAL_END..]);
+        }
+        for (original, result) in [(11_000..28_000, 14_000..34_000), (47_000..67_000, 53_000..67_000)] {
+            let (a, wide) = vocal_pitch_summary(&vocal_pitch_trace(&sample, original));
+            let (b, changed) = vocal_pitch_summary(&vocal_pitch_trace(&warped, result));
+            eprintln!("warped pitch {a:.3} → {b:.3}, extent {wide:.3} → {changed:.3} semitones");
+            assert!((b - a).abs() < 0.28 && changed > wide * 0.5, "{a}→{b}; {wide}→{changed}");
+        }
+        click(&mut editor, WarpCtl::Apply);
+        let saved = editor.shared.saved();
+        assert_eq!(saved.sample, warped);
+        editor.key(Key::Char('Z'), Mods { ctrl: true, ..Mods::default() });
+        assert_eq!(editor.shared.saved().sample, sample);
+        let mut reopened = logic();
+        reopened.shared.restore(state::from_plugin_state(&state::plugin_state(&saved)).unwrap());
+        reopened.poll();
+        assert_eq!(reopened.shared.saved(), saved);
+    }
+
     #[test]
     fn spectral_undo_mix_previews_and_commits_only_the_selected_band_and_range() {
         const RATE: u32 = 16_000;

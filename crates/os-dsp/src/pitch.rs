@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 OpenAI
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -82,15 +83,8 @@ pub fn regions(left: &[f32], right: &[f32], rate: u32) -> Vec<(usize, usize, i32
 
 /// As `regions`, keeping the median measured pitch within each run on the fractional MIDI note scale.
 pub fn measured_regions(left: &[f32], right: &[f32], rate: u32) -> Vec<(usize, usize, f64)> {
-    let n = left.len().min(right.len());
-    let frame = ((f64::from(rate) * FRAME_S).round() as usize).max(8);
-    let hop = ((f64::from(rate) * HOP_S).round() as usize).max(1);
-    let mono: Vec<f32> = (0..n).map(|i| 0.5 * (left[i] + right[i])).collect();
-    let mut pitches: Vec<Option<f64>> = (0..)
-        .map(|k| k * hop)
-        .take_while(|&a| a + frame <= n)
-        .map(|a| yin(&mono[a..a + frame], rate).map(semitones))
-        .collect();
+    let mono: Vec<f32> = left.iter().zip(right).map(|(l, r)| 0.5 * (l + r)).collect();
+    let (frame, hop, mut pitches) = pitch_frames(&mono, rate);
     let mut out = Vec::new();
     let mut k = 0;
     while k < pitches.len() {
@@ -102,17 +96,108 @@ pub fn measured_regions(left: &[f32], right: &[f32], rate: u32) -> Vec<(usize, u
         while j < pitches.len() && pitches[j].map(f64::round) == Some(m) {
             j += 1;
         }
-        if j - k >= MIN_FRAMES {
+        if let Some(pitch) = median_pitch(&mut pitches[k..j]) {
             let a = k * hop;
-            let b = ((j - 1) * hop + frame).min(n);
-            let run = &mut pitches[k..j];
-            let middle = run.len() / 2;
-            let (_, median, _) = run.select_nth_unstable_by(middle, |a, b| a.unwrap().total_cmp(&b.unwrap()));
-            out.push((a, b - a, median.unwrap()));
+            out.push((a, (j - 1) * hop + frame - a, pitch));
         }
         k = j;
     }
     out
+}
+
+/// Note-shaped regions for tuning, where regular vibrato should remain in the same editable region.
+/// Unvoiced frames always break a region. The guide detects sustained movements and the returned pitch is the
+/// unfiltered median, so the amount of tuning does not depend on the amount of smoothing.
+pub fn tuning_regions(mono: &[f32], rate: u32) -> Vec<(usize, usize, f64)> {
+    let (frame, hop, mut pitches) = pitch_frames(mono, rate);
+    let mut out = Vec::new();
+    let mut offset = 0;
+    for voiced in pitches.split_mut(Option::is_none) {
+        if voiced.len() >= MIN_FRAMES {
+            let splits = tuning_splits(voiced);
+            let mut a = 0;
+            for b in splits.into_iter().chain(std::iter::once(voiced.len())) {
+                if let Some(pitch) = median_pitch(&mut voiced[a..b]) {
+                    let start = (offset + a) * hop;
+                    out.push((start, (offset + b - 1) * hop + frame - start, pitch));
+                }
+                a = b;
+            }
+        }
+        offset += voiced.len() + 1;
+    }
+    out
+}
+
+fn pitch_frames(mono: &[f32], rate: u32) -> (usize, usize, Vec<Option<f64>>) {
+    let frame = ((f64::from(rate) * FRAME_S).round() as usize).max(8);
+    let hop = ((f64::from(rate) * HOP_S).round() as usize).max(1);
+    let pitches = mono.windows(frame).step_by(hop).map(|frames| yin(frames, rate).map(semitones)).collect();
+    (frame, hop, pitches)
+}
+
+fn median_pitch(voiced: &mut [Option<f64>]) -> Option<f64> {
+    if voiced.len() < MIN_FRAMES {
+        return None;
+    }
+    let (_, median, _) = voiced.select_nth_unstable_by(voiced.len() / 2, |a, b| a.unwrap().total_cmp(&b.unwrap()));
+    *median
+}
+
+fn tuning_splits(voiced: &[Option<f64>]) -> Vec<usize> {
+    let flat_near = |window: &[Option<f64>], center: f64| {
+        window.iter().all(|value| (value.unwrap() - center).abs() <= 0.24)
+    };
+    let abrupt = (MIN_FRAMES..=voiced.len() - MIN_FRAMES).filter(|&i| {
+        let (before, after) = (voiced[i - 1].unwrap(), voiced[i].unwrap());
+        // Preserve a short clear pitch step even when smoothing would absorb it. A steep part of a vibrato
+        // cycle does not have stable pitch readings immediately on both sides of the change.
+        (after - before).abs() >= 0.55 && flat_near(&voiced[i - MIN_FRAMES..i], before)
+            && flat_near(&voiced[i..i + MIN_FRAMES], after)
+    });
+    let mut out = Vec::new();
+    let mut start = 0;
+    for boundary in abrupt.chain(std::iter::once(voiced.len())) {
+        if boundary - start < MIN_FRAMES {
+            continue;
+        }
+        out.extend(sustained_splits(&voiced[start..boundary]).into_iter().map(|i| start + i));
+        if boundary < voiced.len() {
+            out.push(boundary);
+        }
+        start = boundary;
+    }
+    out
+}
+
+fn sustained_splits(voiced: &[Option<f64>]) -> Vec<usize> {
+    // About one period of sung vibrato. Shorter windows at the edges never borrow from an unvoiced section.
+    const HALF_WINDOW: usize = 4;
+    const MOVE: f64 = 0.65;
+    const STAY: f64 = 0.60;
+    let guide: Vec<_> = (0..voiced.len()).map(|i| {
+        let window = &voiced[i.saturating_sub(HALF_WINDOW)..(i + HALF_WINDOW + 1).min(voiced.len())];
+        window.iter().map(|p| p.unwrap()).sum::<f64>() / window.len() as f64
+    }).collect();
+    let mut splits = Vec::new();
+    let mut start = 0;
+    let mut center = guide[0];
+    for i in MIN_FRAMES..=guide.len().saturating_sub(MIN_FRAMES) {
+        if i < start + MIN_FRAMES {
+            continue;
+        }
+        let shift = guide[i] - center;
+        if shift.abs() < MOVE || !guide[i..i + MIN_FRAMES].iter().all(|p| (p - center) * shift.signum() >= STAY) {
+            continue;
+        }
+        // Place the boundary at the start of the transition, before its new center was confirmed.
+        let split = (start + MIN_FRAMES..=i).rev()
+            .find(|&j| (guide[j - 1] - center) * shift.signum() < shift.abs() * 0.65).unwrap_or(i);
+        splits.push(split);
+        start = split;
+        center = guide[(i + HALF_WINDOW).min(guide.len() - 1)];
+    }
+    splits
 }
 
 #[cfg(test)]
@@ -121,6 +206,23 @@ mod tests {
 
     fn sine(hz: f64, n: usize) -> Vec<f32> {
         (0..n).map(|i| (0.5 * (std::f64::consts::TAU * hz * i as f64 / 44100.0).sin()) as f32).collect()
+    }
+
+    #[test]
+    fn tuning_preserves_a_short_adjacent_semitone_without_a_gap() {
+        let rate = 12_000;
+        let start = 4200;
+        let end = start + 840;
+        let mut phase = 0.0f64;
+        let voiced: Vec<_> = (0..9250).map(|i| {
+            let hz = if (start..end).contains(&i) { 233.082 } else { 220.0 };
+            phase += hz * std::f64::consts::TAU / f64::from(rate);
+            (0.25 * phase.sin() + 0.12 * (2.0 * phase + 0.25).sin()) as f32
+        }).collect();
+        let regions = tuning_regions(&voiced, rate);
+        assert_eq!(regions.iter().map(|r| r.2.round() as i32).collect::<Vec<_>>(), [57, 58, 57]);
+        let hop = 278;
+        assert!(regions[1].0.abs_diff(start) < hop && regions[2].0.abs_diff(end) < hop, "{regions:?}");
     }
 
     #[test]

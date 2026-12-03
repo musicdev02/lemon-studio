@@ -10,7 +10,7 @@ Open **Tools → Time → Warp markers** and click the source waveform to pin a 
 
 ## Tune notes
 
-Open **Tools → Time → Tune notes** on a monophonic recording. The editor shows regions of held pitch measured with YIN. Drag a region up or down to choose a target note, or choose **Snap all** to target the nearest semitones. Right-click an individual region to reset its target.
+Open **Tools → Time → Tune notes** on a monophonic recording. The editor shows regions of held pitch measured with YIN. Regular vibrato stays within a single region, so one drag can shift the whole held note. Drag a region up or down to choose a target note, or choose **Snap all** to target the nearest semitones. Right-click an individual region to reset its target.
 
 **Preview** auditions your changes. **Apply** renders the individually shifted regions with formant preservation and keeps the original sample length. Unvoiced sections and unedited notes keep their original samples. Tuning applies a constant shift to each edited region, so the recorded movements within a note remain audible.
 
