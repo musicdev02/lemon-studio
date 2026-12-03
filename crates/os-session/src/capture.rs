@@ -575,8 +575,10 @@ impl Recorder {
             std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
         }
         let part = file.with_extension("part");
-        let (part, raw) = create_unique(|collision| suffixed(&part, &format!("{collision}.wav")))
-            .map_err(|e| format!("{}: {e}", file.display()))?;
+        let (part, raw) = create_unique(
+            |collision| suffixed(&part, &format!("{collision}.wav")),
+            |path| File::options().write(true).create_new(true).open(path),
+        ).map_err(|e| format!("{}: {e}", file.display()))?;
         let stop = Arc::new(AtomicBool::new(false));
         let head = Arc::new(AtomicI64::new(0));
         let rate = Arc::new(AtomicU32::new(rate));
@@ -633,7 +635,9 @@ impl Recorder {
                     // Seeking over a gap leaves it zero-filled, including a gap just before Stop.
                     raw.set_len(frames * 8).map_err(|e| format!("{}: {e}", raw_path.display()))?;
                 }
+                raw.sync_all().map_err(|e| format!("{}: {e}", raw_path.display()))?;
                 drop(raw);
+                crate::replace_file::sync_parent(&raw_path);
                 let timing = CaptureTiming { ppq, points: &points, losses: &losses };
                 let takes = finish_takes(&raw_path, &file, r.load(Ordering::Acquire), h.load(Ordering::Acquire), frames, &starts, timeline_end, timing)
                     .map_err(|e| format!("{}: {e}. Captured audio remains in {}", file.display(), raw_path.display()))?;
@@ -690,12 +694,18 @@ impl Drop for Recorder {
     }
 }
 
-/// Acquire the file atomically, including when two tracks or successive recordings use the same base name.
-fn create_unique(candidate: impl Fn(&str) -> PathBuf) -> io::Result<(PathBuf, File)> {
+/// Try the available names until the caller's exclusive creation succeeds.
+fn create_unique<T>(
+    candidate: impl Fn(&str) -> PathBuf,
+    mut create: impl FnMut(&Path) -> io::Result<T>,
+) -> io::Result<(PathBuf, T)> {
     for n in 1.. {
         let collision = if n == 1 { String::new() } else { format!(" ({n})") };
         let candidate = candidate(&collision);
-        match File::options().write(true).create_new(true).open(&candidate) {
+        if candidate.symlink_metadata().is_ok() {
+            continue;
+        }
+        match create(&candidate) {
             Ok(file) => return Ok((candidate, file)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
@@ -783,12 +793,11 @@ fn finish_takes(
         }
         let number = takes.len() + 1;
         let take = if number == 1 { String::new() } else { format!(" - Take {number}") };
-        let (path, out) = create_unique(|collision| suffixed(name, &format!("{take}{collision}")))?;
         let clock = start.tick.zip(timeline_ticks).and_then(|(tick, len)| TakeTiming::of(rate, timing.ppq, start.frame, tick, len, n, timing.points));
-        if let Err(e) = write_take(&mut raw, BufWriter::new(out), rate, from, to.max(from), clock.as_ref()) {
-            let _ = std::fs::remove_file(&path);
-            return Err(e);
-        }
+        let (path, ()) = create_unique(
+            |collision| suffixed(name, &format!("{take}{collision}")),
+            |path| crate::replace_file::write_new(path, |out| write_take(&mut raw, BufWriter::new(out), rate, from, to.max(from), clock.as_ref())),
+        )?;
         let lost_frames = timing.lost_frames(from, to);
         takes.push(RecordedTake { path, frames: n, lost_frames, tick: start.tick, region, timeline_ticks });
     }
@@ -803,7 +812,10 @@ fn write_take(raw: &mut File, mut out: impl Write, rate: u32, from: i64, to: i64
     let pad = to.min(0) - from.min(0);
     io::copy(&mut io::repeat(0).take(pad as u64 * 8), &mut out)?;
     raw.seek(SeekFrom::Start(from.max(0) as u64 * 8))?;
-    io::copy(&mut raw.take((to.max(0) - from.max(0)) as u64 * 8), &mut out)?;
+    let bytes = (to.max(0) - from.max(0)) as u64 * 8;
+    if io::copy(&mut raw.take(bytes), &mut out)? != bytes {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "recorded PCM ended before the last frame"));
+    }
     if let Some(clock) = clock {
         clock.write(&mut out)?;
     }
@@ -936,6 +948,41 @@ mod tests {
         assert_eq!(b.len(), 44 + 5 * 8);
         assert_eq!(&b[44..52], &[0u8; 8]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_short_capture_does_not_publish_over_or_beside_existing_audio() {
+        let dir = tempfile_for_recording("short_capture_publication");
+        let wav = dir.join("Take.wav");
+        let part = dir.join("Take.part");
+        os_engine::wav::write_f32_stereo(&mut File::create(&wav).unwrap(), 48_000, &[0.875, -0.875]).unwrap();
+        let old = std::fs::read(&wav).unwrap();
+        let pcm = [0.25_f32, -0.25, 0.5, -0.5, 0.75, -0.75, 1.0, -1.0];
+        let raw = pcm.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>();
+        std::fs::write(&part, &raw[..16]).unwrap();
+
+        let error = match finish_takes(&part, &wav, 48_000, 0, 4, &[], None, CaptureTiming::default()) {
+            Err(error) => error,
+            Ok(incomplete) => panic!("published a {}-byte WAV for four frames instead of reporting a short capture", std::fs::metadata(&incomplete[0].path).unwrap().len()),
+        };
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(std::fs::read(&part).unwrap(), &raw[..16]);
+        assert_eq!(std::fs::read(&wav).unwrap(), old);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "a failed take leaves no published WAV or temporary output");
+
+        std::fs::write(&part, &raw).unwrap();
+        let actual = finish_takes(&part, &wav, 48_000, 0, 4, &[], None, CaptureTiming::default()).unwrap().remove(0);
+        assert_eq!(actual.path, dir.join("Take (2).wav"));
+        assert_eq!(actual.frames, 4);
+        let completed = std::fs::read(&actual.path).unwrap();
+        assert_eq!(&completed[44..], &raw);
+        let wave = os_engine::sample::load(&actual.path).unwrap();
+        assert_eq!(wave.frames(), 4);
+        assert_eq!(&wave.left[..], &[0.25, 0.5, 0.75, 1.0]);
+        assert_eq!(&wave.right[..], &[-0.25, -0.5, -0.75, -1.0]);
+        assert_eq!(std::fs::read(&wav).unwrap(), old);
+        assert_eq!(std::fs::read(&part).unwrap(), raw);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
