@@ -13,17 +13,20 @@ from types import ModuleType, SimpleNamespace
 
 
 class Daw:
-    def __init__(self, has_output, playing, state):
+    def __init__(self, has_output, playing, state, feedback_only):
         self._commands = []
         self.has_output = has_output
         self._playing = playing
         self._state = state
+        self._feedback_only = feedback_only
 
     @property
     def state(self):
         return self._state
 
     def _add(self, **command):
+        if self._feedback_only and command["action"] != "send_message":
+            raise ValueError("OnRefresh supports feedback and script state only")
         if len(self._commands) >= 128:
             raise ValueError("A controller callback batch may return up to 128 commands")
         self._commands.append(command)
@@ -131,6 +134,9 @@ def install_public_modules(daw, input_name, transport_snapshot):
     midi.MIDI_PITCHBEND = 0xE0
     midi.PIM_None = 0
     midi.SONGLENGTH_ABSTICKS = 2
+    midi.HW_Dirty_Mixer_Sel = 1
+    midi.HW_Dirty_Mixer_Controls = 4
+    midi.HW_Dirty_LEDs = 256
     sys.modules.update(transport=transport, device=device, midi=midi)
 
 
@@ -238,7 +244,8 @@ def run(payload):
     console = Console()
     try:
         scope = {"__name__": "__main__", "__file__": payload["filename"]}
-        daw = Daw(payload["has_output"], payload["playing"], payload["state"])
+        flags = payload["refresh"]
+        daw = Daw(payload["has_output"], payload["playing"], payload["state"], bool(flags))
         install_public_modules(daw, payload["input_name"], payload["transport"])
         install_mixer(daw, payload["mixer"])
         handled = []
@@ -246,15 +253,19 @@ def run(payload):
             exec(compile(payload["source"], payload["filename"], "exec"), scope)
             handler = scope.get("on_midi")
             public_handler = scope.get("OnMidiMsg")
-            if not callable(handler) and not callable(public_handler):
-                raise TypeError("Define on_midi(event, daw) or OnMidiMsg(event)")
+            refresh = scope.get("OnRefresh")
+            callbacks = {"midi": callable(handler) or callable(public_handler), "refresh": callable(refresh)}
+            if not any(callbacks.values()):
+                raise TypeError("Define on_midi(event, daw), OnMidiMsg(event) or OnRefresh(flags)")
             if payload["initial"] and "OnInit" in scope:
                 scope["OnInit"]()
+            if flags and callable(refresh):
+                refresh(flags)
             for fields in payload["events"]:
                 event = make_event(fields)
                 if callable(handler):
                     handler(event, daw)
-                else:
+                elif callable(public_handler):
                     public_handler(event)
                 handled.append(bool(event.handled))
         check_state(daw.state)
@@ -263,6 +274,7 @@ def run(payload):
             raise ValueError("Controller state must be at most 4096 bytes")
         return json.dumps({
             "commands": daw._commands, "handled": handled, "state": daw.state, "output": console.output(),
+            "callbacks": callbacks,
         }, allow_nan=False)
     except BaseException:
         return json.dumps({"error": traceback.format_exc(limit=3)[-2048:], "output": console.output()})

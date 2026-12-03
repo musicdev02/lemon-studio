@@ -26,6 +26,7 @@ use crate::{
 };
 
 mod mixer;
+mod refresh;
 mod transport;
 
 const MAX_WAITING: usize = 64;
@@ -45,6 +46,8 @@ pub(crate) struct Controller {
     source: Option<Arc<str>>,
     ports: Ports,
     ready: bool,
+    receives_midi: bool,
+    refresh: Option<refresh::Watch>,
     pending: Option<Batch>,
     waiting: VecDeque<Callback>,
     consume_cc: bool,
@@ -59,6 +62,7 @@ struct Batch {
     deferred: Vec<Option<Ev>>,
     mixer: Arc<mixer::Snapshot>,
     transport: transport::Snapshot,
+    refresh_flags: u16,
 }
 
 struct Callback {
@@ -106,6 +110,13 @@ struct Report {
     state: Option<serde_json::Map<String, serde_json::Value>>,
     output: String,
     error: Option<String>,
+    callbacks: Option<Callbacks>,
+}
+
+#[derive(Deserialize)]
+struct Callbacks {
+    midi: bool,
+    refresh: bool,
 }
 
 #[derive(Deserialize)]
@@ -185,13 +196,13 @@ pub(crate) fn start(app: &mut App, ports: Ports, path: PathBuf) {
     }
     let port = crate::midi_cfg::input(&app.state.session.settings, &ports.input).port.map_or(-1, i16::from);
     let mut controller = Controller {
-        path, source: None, ports, ready: false,
+        path, source: None, ports, ready: false, receives_midi: false, refresh: None,
         pending: None, waiting: VecDeque::new(), cancelled: Arc::default(),
         consume_cc: false, state: Default::default(), port, opened: Instant::now(),
     };
     let mixer = mixer::Snapshot::take(&mut app.state);
     let transport = transport::Snapshot::take(&app.state);
-    controller.launch(Vec::new(), output_enabled(app), playing(app), mixer, transport);
+    controller.launch(Vec::new(), output_enabled(app), playing(app), mixer, transport, 0);
     app.state.midi.script_label = Some("Checking script…".into());
     app.midi_script = Some(controller);
     app.invalidate();
@@ -248,7 +259,7 @@ fn playing(app: &App) -> bool {
 /// An opted-in script can defer selected CCs while retaining original driver timestamps. Playback, device switching,
 /// hold pedals and channel-mode messages never wait for Python.
 pub(crate) fn observe(app: &mut App, evs: Vec<Ev>) -> Vec<Ev> {
-    let Some(controller) = app.midi_script.as_mut().filter(|c| c.ready) else { return evs };
+    let Some(controller) = app.midi_script.as_mut().filter(|c| c.ready && c.receives_midi) else { return evs };
     let mut ordinary = Vec::with_capacity(evs.len());
     let mut overflow = false;
     let mut events = evs.into_iter();
@@ -292,7 +303,11 @@ pub(crate) fn tick(app: &mut App) {
     }
     if app.loading() || app.modal_open() || app.drag.is_some() { return; }
     let has_output = output(app).is_some();
+    let now = Instant::now();
     let controller = app.midi_script.as_mut().expect("checked");
+    if let Some(refresh) = &mut controller.refresh {
+        refresh.observe(&app.state, has_output, now);
+    }
     if let Some(batch) = &controller.pending {
         let (report, source) = match batch.result.try_recv() {
             Ok(Ok(result)) => result,
@@ -318,6 +333,16 @@ pub(crate) fn tick(app: &mut App) {
             Ok(effects) => effects,
             Err(error) => return fail(app, error, &report.output),
         };
+        let Some(callbacks) = report.callbacks else {
+            return fail(app, "Invalid MIDI controller callback list".into(), &report.output);
+        };
+        if batch.refresh_flags != 0 && effects.iter().any(|effect| !matches!(effect, Effect::Send(_))) {
+            return fail(app, "OnRefresh supports feedback and script state only".into(), &report.output);
+        }
+        let changed_mixer = effects.iter().any(|effect| matches!(effect, Effect::Mixer(_)));
+        let changed_transport = effects.iter().any(|effect| matches!(
+            effect, Effect::Play | Effect::Stop | Effect::TogglePlay | Effect::Navigation(_)
+        ));
         let navigation = effects.iter().filter_map(|effect| match effect {
             Effect::Navigation(edit) => Some(edit),
             _ => None,
@@ -334,11 +359,16 @@ pub(crate) fn tick(app: &mut App) {
             return fail(app, error, &report.output);
         }
         let controller = app.midi_script.as_mut().expect("mixer commands leave the script enabled");
+        if changed_mixer && let Some(refresh) = &mut controller.refresh {
+            refresh.rebase_mixer(&app.state);
+        }
         controller.state = state;
+        let setup_refresh = !controller.ready && callbacks.refresh;
         let batch = controller.pending.take().expect("checked");
         if !controller.ready {
             controller.source = Some(source);
             controller.ready = true;
+            controller.receives_midi = callbacks.midi;
             let filename = leaf(&controller.path);
             let input = &controller.ports.input;
             let route = controller.ports.output.as_deref().map_or_else(
@@ -351,18 +381,35 @@ pub(crate) fn tick(app: &mut App) {
         let ordinary = batch.deferred.into_iter().zip(handled)
             .filter_map(|(event, handled)| if handled { None } else { event }).collect();
         app.midi_ordinary(ordinary);
+        if let Some(refresh) = app.midi_script.as_mut().and_then(|c| c.refresh.as_mut()) {
+            refresh.observe(&app.state, has_output, now);
+        }
         apply(app, effects);
+        if let Some(controller) = &mut app.midi_script {
+            if setup_refresh {
+                controller.refresh = Some(refresh::Watch::start(&app.state, has_output, now));
+            } else if changed_transport && let Some(refresh) = &mut controller.refresh {
+                refresh.rebase_transport(&app.state);
+            }
+        }
         if !report.output.trim().is_empty() {
             app.append_script_output(LOG, &report.output);
         }
     }
     let playing = playing(app);
     let Some(controller) = &mut app.midi_script else { return };
-    if controller.pending.is_none() && !controller.waiting.is_empty() {
-        let events = controller.waiting.drain(..).collect();
-        let mixer = mixer::Snapshot::take(&mut app.state);
-        let transport = transport::Snapshot::take(&app.state);
-        controller.launch(events, has_output, playing, mixer, transport);
+    if controller.pending.is_none() {
+        let flags = if controller.waiting.is_empty() {
+            controller.refresh.as_mut().map_or(0, |refresh| refresh.take(now))
+        } else {
+            0
+        };
+        if flags != 0 || !controller.waiting.is_empty() {
+            let events = controller.waiting.drain(..).collect();
+            let mixer = mixer::Snapshot::take(&mut app.state);
+            let transport = transport::Snapshot::take(&app.state);
+            controller.launch(events, has_output, playing, mixer, transport, flags);
+        }
     }
 }
 
@@ -396,7 +443,7 @@ fn apply(app: &mut App, effects: Vec<Effect>) {
 impl Controller {
     fn launch(
         &mut self, callbacks: Vec<Callback>, has_output: bool, playing: bool,
-        mixer: mixer::Snapshot, transport: transport::Snapshot,
+        mixer: mixer::Snapshot, transport: transport::Snapshot, refresh_flags: u16,
     ) {
         let (tx, rx) = mpsc::channel();
         let path = self.path.clone();
@@ -408,7 +455,7 @@ impl Controller {
         let (events, deferred): (Vec<_>, Vec<_>) = callbacks.into_iter().map(|call| (call.event, call.defer)).unzip();
         let initial = self.source.is_none();
         let mixer = Arc::new(mixer);
-        self.pending = Some(Batch { result: rx, deferred, mixer: Arc::clone(&mixer), transport });
+        self.pending = Some(Batch { result: rx, deferred, mixer: Arc::clone(&mixer), transport, refresh_flags });
         let _ = std::thread::spawn(move || {
             let reply = (|| {
                 let source = source.map_or_else(|| script_python::load(&path), Ok)?;
@@ -423,6 +470,7 @@ impl Controller {
                     "state": state,
                     "mixer": &*mixer,
                     "transport": transport,
+                    "refresh": refresh_flags,
                 });
                 let report = script_python::run(include_str!("midi_script.py"), &input, 64 * 1024, RUN_LIMIT, &cancelled, LOG)?;
                 Ok((report, source))
@@ -999,6 +1047,81 @@ def OnMidiMsg(event):
         assert!(app.state.script_output.page(25).any(|line| line.contains("Playback position must be finite")));
     }
 
+    const REFRESH_RIG: &str = r#"
+import device
+import midi
+import mixer
+import transport
+
+def OnRefresh(flags):
+    device.state["calls"] = device.state.get("calls", 0) + 1
+    device.state["flags"] = flags
+    if flags & midi.HW_Dirty_Mixer_Sel:
+        device.midiOutMsg(0xB0, 0, 40, mixer.trackNumber())
+    if flags & midi.HW_Dirty_Mixer_Controls:
+        device.midiOutMsg(0xB0, 0, 41, int(mixer.isTrackMuted(2)))
+    if flags & midi.HW_Dirty_LEDs:
+        device.midiOutMsg(0xB0, 0, 42, 2 * transport.getLoopMode() + int(transport.isPlaying()))
+
+def OnMidiMsg(event):
+    if event.midiId == 0xB0 and event.data1 == 39:
+        mixer.muteTrack(2, 0)
+        device.state["script_changed_mute"] = True
+"#;
+
+    fn refresh_calls(app: &App) -> u64 {
+        app.midi_script.as_ref().and_then(|c| c.state.get("calls"))
+            .and_then(serde_json::Value::as_u64).unwrap_or_default()
+    }
+
+    #[test]
+    fn controller_refresh_coalesces_user_changes_without_echoing_script_edits() {
+        if !have_python() { return; }
+        let fixture = Fixture::new(REFRESH_RIG);
+        let mut app = simulated_app();
+        app.act(Action::PatSong(false));
+        selected_fixture(&mut app, &fixture);
+        wait(&mut app, tick, |app| refresh_calls(app) == 1);
+        assert_eq!(app.midi_script.as_ref().unwrap().state["flags"], 261);
+
+        app.act(Action::Mix(crate::mixer::MHit::Led(2)));
+        tick(&mut app);
+        app.act(Action::PatSong(true));
+        wait(&mut app, tick, |app| refresh_calls(app) == 2);
+        assert_eq!(app.midi_script.as_ref().unwrap().state["flags"], 261);
+
+        message(&mut app, "Controls", [0xb1, 39, 1]);
+        wait(&mut app, tick, |app| app.midi_script.as_ref().is_some_and(|c| c.state.contains_key("script_changed_mute")));
+        assert!(crate::mixer::track(&app.state.session, 2).unwrap().enabled);
+        assert_eq!(refresh_calls(&app), 2);
+
+        // A later genuine mouse edit still gives one refresh, with no pending flag from the script's edit.
+        app.act(Action::PatSong(false));
+        wait(&mut app, tick, |app| refresh_calls(app) == 3);
+        assert_eq!(app.midi_script.as_ref().unwrap().state["flags"], 256);
+        assert!(app.midi_script.as_ref().unwrap().pending.is_none());
+    }
+
+    #[test]
+    fn refresh_only_controller_observes_midi_without_queuing_and_cannot_edit_daw() {
+        if !have_python() { return; }
+        let read = Fixture::new("import device\ndef OnRefresh(flags):\n    device.state['calls'] = 1\n");
+        let mut app = simulated_app();
+        selected_fixture(&mut app, &read);
+        wait(&mut app, tick, |app| refresh_calls(app) == 1);
+        message(&mut app, "Controls", [0x91, 57, 100]);
+        assert_eq!(app.state.session.midi_play.held.len(), 1);
+        assert!(app.midi_script.as_ref().unwrap().waiting.is_empty());
+        Fixture::press(&mut app, MAct::Script);
+
+        let invalid = Fixture::new("import transport\ndef OnRefresh(flags):\n    transport.start()\n");
+        selected_fixture(&mut app, &invalid);
+        let initial = generation(&app);
+        wait(&mut app, tick, |app| app.midi_script.is_none());
+        assert_eq!(generation(&app), initial);
+        assert!(app.state.script_output.page(25).any(|line| line.contains("OnRefresh supports feedback and script state only")));
+    }
+
     #[cfg(all(feature = "midi-io", unix))]
     #[test]
     #[ignore = "needs system MIDI virtual ports (ALSA sequencer or JACK)"]
@@ -1055,5 +1178,29 @@ def OnMidiMsg(event):
             assert_eq!(feedback.as_deref(), Some(packet));
             assert_eq!(generation(&app), want_generation);
         }
+
+        Fixture::press(&mut app, MAct::Script);
+        app.act(Action::PatSong(false));
+        crate::mixer::select(&mut app.state, 1, false);
+        let refresh = Fixture::new(REFRESH_RIG);
+        refresh.choose(&mut app);
+        wait(&mut app, App::midi_tick, |app| refresh_calls(app) == 1);
+        for packet in [[0xb0, 40, 1], [0xb0, 41, 0], [0xb0, 42, 0]] {
+            assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), packet);
+        }
+
+        app.act(Action::Mix(crate::mixer::MHit::Led(2)));
+        app.act(Action::PatSong(true));
+        wait(&mut app, App::midi_tick, |app| refresh_calls(app) == 2);
+        for packet in [[0xb0, 40, 2], [0xb0, 41, 1], [0xb0, 42, 2]] {
+            assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), packet);
+        }
+        controls.send(&[0xb1, 39, 1]).unwrap();
+        wait(&mut app, App::midi_tick, |app| app.midi_script.as_ref().is_some_and(|c| c.state.contains_key("script_changed_mute")));
+        app.act(Action::PatSong(false));
+        wait(&mut app, App::midi_tick, |app| refresh_calls(app) == 3);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), [0xb0, 42, 0]);
+        assert!(rx.try_recv().is_err(), "the script's own mixer edit did not generate feedback");
+
     }
 }

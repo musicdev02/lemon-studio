@@ -82,6 +82,28 @@ def OnMidiMsg(event):
             device.midiOutMsg(midi.MIDI_CONTROLCHANGE, event.midiChan, 20, event.data2)
 ```
 
+### Refreshing controller lights
+
+Define `OnRefresh(flags)` to update hardware after a change in Lemon Studio. A script can use this callback alone or alongside its MIDI input callback. Lemon Studio sends all supported flags on activation and when the selected feedback output becomes available. Changes are combined for 50 milliseconds, and each refresh reads the latest mixer and transport snapshot available when its worker starts. A refresh waits for any active MIDI callback batch.
+
+| Flag | Change |
+| --- | --- |
+| `midi.HW_Dirty_Mixer_Sel` (1) | Selected mixer track |
+| `midi.HW_Dirty_Mixer_Controls` (4) | Visible mixer tracks or their fader, pan, or mute |
+| `midi.HW_Dirty_LEDs` (256) | PAT/SONG mode or the transport playing, paused, or stopped |
+
+```python
+import device
+import midi
+import mixer
+
+def OnRefresh(flags):
+    if device.isAssigned() and flags & midi.HW_Dirty_Mixer_Controls:
+        device.midiOutMsg(midi.MIDI_CONTROLCHANGE, 0, 41, 127 if mixer.isTrackMuted(2) else 0)
+```
+
+Refresh callbacks can read state, send feedback, print diagnostics, and update script-local JSON. Keep mixer and transport edits in the MIDI input callback. Those scripted edits do not schedule another refresh. Regular app and MIDI-link changes still do. The moving playhead and audio meters do not schedule refreshes.
+
 ### Transport navigation
 
 The transport module also reads and moves the song-position slider. Its range ends at the current pattern's end in PAT mode or at the last clip's end in SONG mode.
