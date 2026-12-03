@@ -791,11 +791,15 @@ impl EditorHost {
                 }
                 process::Status::Open => {}
                 process::Status::Closed | process::Status::Failed(_) => {
-                    edits.extend(isolated.gestures.iter().copied().map(os_host::ParamEvent::End));
-                    if let process::Status::Failed(message) = status {
-                        warnings.push(message);
+                    edits.extend(std::mem::take(&mut isolated.gestures).into_iter().map(os_host::ParamEvent::End));
+                    // Keep the terminal editor until its final edits and gesture endings have been applied. Undo
+                    // and a new editor can then use the finished state as soon as closure becomes observable.
+                    if edits.is_empty() {
+                        if let process::Status::Failed(message) = status {
+                            warnings.push(message);
+                        }
+                        editor.isolated = None;
                     }
-                    editor.isolated = None;
                 }
             }
             session.params.queue_editor_events(hosted, edits);
