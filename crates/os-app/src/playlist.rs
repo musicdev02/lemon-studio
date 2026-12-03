@@ -7608,6 +7608,94 @@ mod tests {
     }
 
     #[test]
+    fn restoring_trimmed_recording_edges_after_ppq_rounding_keeps_the_partial_ticks() {
+        const RATE: u32 = 48_000;
+        let dir = std::env::temp_dir().join(format!("lemon-take-trim-retime-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("193 ticks.wav");
+        write_measured_take_span(&source, RATE, 193);
+        let mut app = app();
+        app.state.set_tempo(120.0);
+        app.state.session.project.get_mut().ppq = 96;
+        app.state.playlist_bar_w = 384.0;
+        let index = add_audio_clip(&mut app.state, source.to_str().unwrap(), 0, 0).unwrap();
+        assert!(preserve_timeline_length(&mut app.state.session, index, 193));
+        arr_mut(&mut app.state.session).clips[index].recording = Some(os_model::RecordingTake { group: 1, lane: 1 });
+        crate::control_ui::settle_ids(&mut app.state);
+
+        let grid = Rect::new(150.0, 100.0, 850.0, 360.0);
+        let trim = |app: &mut App, left: bool, tick: u32| {
+            app.state.playlist.last_clip = None;
+            app.alt = true;
+            let geom = PGeom::new(&app.state, grid);
+            let clip = clips(&app.state.session)[index];
+            let rect = geom.clip_rect(&clip);
+            let edge = if left { rect.x } else { rect.right() };
+            let inset = if left { 1.0 } else { -1.0 };
+            app.mouse = (edge + inset, rect.y + rect.h * 0.6);
+            press_grid(app, grid, false);
+            let Drag::Pl(drag) = app.drag.take().unwrap() else { panic!("take edge") };
+            assert!(matches!(drag, PlDrag::ResizeL { .. } | PlDrag::ResizeR { .. }));
+            app.mouse.0 = geom.x_of(tick as f32) + inset;
+            drag_move(app, drag.clone(), grid);
+            drag_end(app, drag, grid);
+            app.alt = false;
+        };
+        trim(&mut app, true, 1);
+        trim(&mut app, false, 192);
+        let trimmed = clips(&app.state.session)[index];
+        assert_eq!((trimmed.position, trimmed.end(), trimmed.window), (1, 192, Some((250.0 * 1000.0 / 48_000.0, 750.0))));
+        assert_eq!(run(&mut app, Cmd::Timebase(72)).as_deref(), Some("Timebase: 72 PPQ"));
+        let before = clips(&app.state.session)[index];
+        assert_eq!((before.position, before.end(), before.timeline_length), (1, 144, Some(143)));
+
+        let play = |app: &App| {
+            let mut engine = os_engine::Engine::new(&crate::rack::play_project(&app.state),
+                &mut os_engine::SampleLibrary::default(), RATE, os_engine::PlayMode::Song);
+            engine.set_span(0, 145);
+            engine.render_all(512)
+        };
+        let prior = play(&app);
+        assert_eq!(prior[0], 0.0);
+        let steps = app.state.session.history.done();
+        trim(&mut app, true, 0);
+        let left = clips(&app.state.session)[index];
+        let left_audio = play(&app);
+        trim(&mut app, false, 145);
+        let restored = clips(&app.state.session)[index];
+        let audio = play(&app);
+        assert!((audio[0] - 0.1).abs() < 1e-5 && (audio[2 * 36050] - 0.46050).abs() < 1e-5,
+            "expected both recovered ends, heard first {} and tail {}", audio[0], audio[2 * 36050]);
+        assert_eq!(audio[2 * 36125], 0.0);
+        assert_eq!((restored.id, restored.position, restored.length, restored.timeline_length, restored.recording),
+            (before.id, 0, 145, Some(145), before.recording));
+        assert_eq!(restored.window, Some((0.0, 36125.0 * 1000.0 / 48000.0)));
+        assert_eq!(app.state.session.history.done(), steps + 2);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(ARRANGER_EDIT));
+        assert_eq!(clips(&app.state.session)[index], left);
+        assert_eq!(play(&app), left_audio);
+        assert_eq!(crate::history_ui::undo(&mut app.state).as_deref(), Some(ARRANGER_EDIT));
+        assert_eq!(clips(&app.state.session)[index], before);
+        assert_eq!(play(&app), prior);
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(ARRANGER_EDIT));
+        assert_eq!(crate::history_ui::redo(&mut app.state).as_deref(), Some(ARRANGER_EDIT));
+        assert_eq!(play(&app), audio);
+
+        let path = dir.join("Restored take.lemon");
+        crate::project_io::save(&mut app.state.session, &path).0.unwrap();
+        let mut reopened = self::app();
+        crate::project_io::open_headless(&mut reopened.state.session, &path).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while reopened.state.session.loading.is_some() && std::time::Instant::now() < deadline {
+            crate::project_io::host_tick(&mut reopened.state.session);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(reopened.state.session.loading.is_none());
+        assert_eq!(play(&reopened), audio);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn trimming_a_recording_keeps_its_measured_source_and_playlist_span() {
         use crate::app::Win;
 

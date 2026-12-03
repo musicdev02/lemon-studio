@@ -172,8 +172,9 @@ impl TakeTiming {
         let tick = if reversed { last - self.tick_at_ms(duration - edge_ms) } else { self.tick_at_ms(edge_ms) };
         let stride = f64::from(self.ppq) / f64::from(project_ppq.max(1));
         let remaining = if delta < 0 { tick } else { last - tick };
-        // A mathematically exact boundary can land just below an integer after converting timebases.
-        let available = (remaining / stride + 1e-8).floor() as u64;
+        // A retimed clip can have a partial project tick of audio left. Allow that last tick,
+        // with the source still clamped at the file edge by ms_at_tick.
+        let available = (remaining / stride - 1e-8).ceil() as u64;
         let applied = delta.unsigned_abs().min(available) as i64 * delta.signum();
         if applied == 0 {
             return Some((0, edge_ms));
