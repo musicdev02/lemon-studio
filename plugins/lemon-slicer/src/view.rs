@@ -100,6 +100,7 @@ pub enum Target {
     /// The well: a click chooses the slice under it and plays it.
     Well,
     Marker(usize),
+    Name,
     /// The chosen slice's key (a menu) and reverse switch.
     Key,
     Rev,
@@ -367,7 +368,10 @@ fn slice_card(ui: &mut Ui, look: &Look) {
     let title = if n == 0 { "SLICE".to_string() } else { format!("SLICE {} OF {n}", chosen + 1) };
     titled(ui, SLICE_CARD, &title);
     let slice = st.slices.get(chosen);
-    lemon::field(ui.c, NAME, Kst { disabled: slice.is_none(), ..Kst::NORMAL });
+    let mut name_state = ui.state(NAME, &Target::Name);
+    name_state.disabled = slice.is_none();
+    lemon::field(ui.c, NAME, name_state);
+    ui.hit(NAME, Target::Name);
     let name = slice.map(|s| s.name()).filter(|s| !s.is_empty()).unwrap_or_else(|| if slice.is_some() { "(no name)".into() } else { String::new() });
     // A long name ends in "…" inside the field.
     let name = elide(ui.c, LABEL, &name, NAME.w - 12.0);

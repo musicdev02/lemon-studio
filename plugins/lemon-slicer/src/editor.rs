@@ -166,6 +166,7 @@ pub enum MenuReq {
 /// The type-in ids of the loop's tempo and length (not parameters).
 pub const BPM_ID: &str = "bpm";
 pub const BEATS_ID: &str = "beats";
+const NAME_ID: &str = "slice-name";
 
 /// Something the window has to do after an event.
 #[derive(Clone, Debug, PartialEq)]
@@ -301,6 +302,7 @@ impl Logic {
                 };
                 format!("Drag slice {} start\tFrame {frame}", i + 1)
             }
+            Some(Target::Name) => "Rename the selected slice".into(),
             Some(Target::Key) => {
                 let i = self.chosen(&st);
                 match st.slices.get(i) {
@@ -390,6 +392,9 @@ impl Logic {
                         self.play(key);
                     }
                 }
+            }
+            (Target::Name, Btn::Left) if !self.state().slices.is_empty() => {
+                acts.push(Act::TypeIn(NAME_ID.into(), view::NAME.x, view::NAME.y));
             }
             (Target::Key, Btn::Left | Btn::Right) if !self.state().slices.is_empty() => acts.push(Act::Menu(MenuReq::Key, view::KEY_BOX.x, view::KEY_BOX.bottom())),
             (Target::Rev, Btn::Left) => {
@@ -731,6 +736,7 @@ impl Logic {
         match id {
             BPM_ID => format!("{:.3}", st.bpm()),
             BEATS_ID => format!("{:.2}", st.beats()),
+            NAME_ID => st.slices.get(self.chosen(&st)).map_or_else(String::new, Slice::name),
             _ => self.vals.text(id),
         }
     }
@@ -741,6 +747,22 @@ impl Logic {
         match id {
             BPM_ID => return self.set_tempo(num(), None),
             BEATS_ID => return self.set_tempo(None, num()),
+            NAME_ID => {
+                let mut st = self.state();
+                let index = self.chosen(&st);
+                let Some(slice) = st.slices.get_mut(index) else { return None };
+                if slice.name() == text {
+                    return None;
+                }
+                if text.len() > u8::MAX as usize || text.contains(['\r', '\n', '\0']) {
+                    self.hint = "Slice names must fit within 255 bytes on one line".into();
+                    return Some(Act::Repaint);
+                }
+                slice.name = text.as_bytes().to_vec();
+                // Names are saved metadata. Keep the active kit and its voices playing.
+                self.raw().set_raw(st.to_bytes());
+                return Some(Act::Repaint);
+            }
             params::STRETCH_ID => {
                 if let Some(v) = params::parse_stretch(text) {
                     self.vals.edit_plain(id, v as f32);
@@ -1612,6 +1634,30 @@ mod tests {
         assert_eq!((state.slices[0].start, state.slices[0].name().as_str()), (0, "Kick"));
         assert_eq!((state.slices[1].start, state.slices[1].name().as_str()), (32, "Tone"));
         assert_eq!(std::fs::read(path).unwrap(), wav);
+    }
+
+    #[test]
+    fn renaming_a_slice_preserves_playback_and_unedited_label_bytes() {
+        let (mut editor, source) = loaded("rename-slice");
+        let mut before = editor.state();
+        before.slices[0].name = vec![0xff, b'A'];
+        editor.commit(&before);
+        assert!(editor.take_edit());
+        let version = editor.shared.kit_version.load(Ordering::Acquire);
+        let (x, y) = centre(&editor, &Target::Name);
+        assert!(editor.down(x, y, Btn::Left, Mods::default(), false)
+            .contains(&Act::TypeIn(NAME_ID.into(), view::NAME.x, view::NAME.y)));
+        let display = editor.value_text(NAME_ID);
+        editor.typed(NAME_ID, &display);
+        editor.typed(NAME_ID, &"é".repeat(128));
+        assert!(!editor.take_edit());
+        assert_eq!(editor.state().to_bytes(), before.to_bytes());
+        editor.typed(NAME_ID, "Départ");
+        before.slices[0].name = "Départ".as_bytes().to_vec();
+        assert!(editor.take_edit() && !editor.take_edit());
+        assert_eq!(editor.state().to_bytes(), before.to_bytes());
+        assert_eq!(editor.shared.kit_version.load(Ordering::Acquire), version);
+        std::fs::remove_file(source).unwrap();
     }
 
     #[test]
