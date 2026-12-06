@@ -866,6 +866,7 @@ mod tests {
             true, // Lemon Vocal Harmony
             true, // Lemon Step Repeat
             true, // Lemon Gross Beat
+            true, // Lemon Convolver
         ];
         let want: Vec<_> = FILE_MAPPED.into_iter().chain(LINKED_EFFECTS).zip(enabled)
             .filter_map(|(name, enabled)| enabled.then_some(name)).collect();
@@ -1121,6 +1122,77 @@ mod tests {
         assert_eq!(reopened.plugins.descriptor(key).map(|d| d.name), Some(name.into()));
         assert_eq!(render(&reopened), audio, "reopened Gross Beat matches audio bit-for-bit");
     }
+
+    #[test]
+    fn convolver_applies_zero_latency_ir_reverb_and_reopens() {
+        use crate::{control::command::Command, plugins, project_io, session::Session, settings_file::SettingsStore, transport::Transport};
+
+        const RATE: u32 = 48_000;
+        let name = lemon_small_fx::convolver::NAME;
+        let new = |project| {
+            let mut ses = Session::new(project, Transport::new(None), SettingsStore::memory());
+            ses.plugins = plugins::Plugins::builtins();
+            ses.plugins.set_rate(RATE);
+            ses
+        };
+        let mut session = new(crate::projects::test_project());
+        session.control.settle(session.project.get_mut());
+        let track = session.project.mixer[1].id.0;
+        Command::AddEffect { track, slot: Some(0), plugin: name.into() }.apply(&mut session).unwrap();
+        project_io::host_tick(&mut session);
+        let key = plugins::fx_key(1, 0);
+        {
+            let mut plugin = session.plugins.hosted[&key].plugin.lock().unwrap();
+            for (pname, displayed, steps) in [
+                ("IR space", "Studio Plate", 9),
+                ("Pre-delay", "0 ms", 250),
+                ("Dry", "0%", 100),
+                ("Wet", "100%", 100),
+            ] {
+                let param = (0..plugin.param_count())
+                    .filter_map(|i| plugin.param_info(i))
+                    .find(|p| p.name == pname)
+                    .unwrap();
+                let value = (0..=steps)
+                    .map(|i| f64::from(i) / f64::from(steps))
+                    .find(|&v| plugin.param_text(param.id, v).as_deref() == Some(displayed))
+                    .unwrap_or_else(|| panic!("{pname} cannot display {displayed}"));
+                assert!(plugin.set_param(param.id, value));
+            }
+            plugin.idle();
+        }
+
+        let render = |ses: &Session| {
+            let mut plugin = ses.plugins.hosted[&key].plugin.lock().unwrap();
+            assert_eq!(plugin.reported_delay_fx(), 0, "zero-latency partitioned convolver");
+            plugin.reset_fx();
+            let mut left = vec![0.0_f32; 16_000];
+            let mut right = vec![0.0_f32; 16_000];
+            left[0] = 1.0;
+            right[0] = 1.0;
+            for (l, r) in left.chunks_mut(256).zip(right.chunks_mut(256)) {
+                plugin.process_fx(RATE, l, r);
+            }
+            (left, right)
+        };
+
+        let audio = render(&session);
+        let tail_l: f32 = audio.0[512..].iter().map(|&v| v * v).sum();
+        let tail_r: f32 = audio.1[512..].iter().map(|&v| v * v).sum();
+        assert!(tail_l > 0.05 && tail_r > 0.05, "convolver reverb tail active: L={tail_l}, R={tail_r}");
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("Convolver.lemon");
+        let (saved, notice) = project_io::save(&mut session, &path);
+        assert!(saved.is_ok(), "{notice}");
+        let mut reopened = new(Project::default());
+        project_io::open_headless(&mut reopened, &path).unwrap();
+        sync_wrapped(&mut reopened);
+        reopened.plugins.set_offline(true);
+        assert_eq!(reopened.plugins.descriptor(key).map(|d| d.name), Some(name.into()));
+        assert_eq!(render(&reopened), audio, "reopened Convolver matches audio bit-for-bit");
+    }
+
 
 
     /// A wrapped plugin is found by class id, else by file and name, else by name.

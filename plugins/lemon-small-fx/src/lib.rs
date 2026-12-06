@@ -35,6 +35,8 @@ pub mod stereo_enhancer;
 pub mod stereo_shaper;
 pub mod step_gate;
 mod step_gate_dsp;
+pub mod convolver;
+mod convolver_dsp;
 pub mod gross_beat;
 mod gross_beat_dsp;
 pub mod step_repeat;
@@ -377,7 +379,7 @@ impl<K: Kind> Vst3Plugin for SmallFx<K> {
 mod tests {
     use super::*;
 
-    pub const SPECS: [&Spec; 16] = [
+    pub const SPECS: [&Spec; 17] = [
         soft_clipper::SPEC,
         fast_distortion::SPEC,
         balance::SPEC,
@@ -394,6 +396,7 @@ mod tests {
         step_gate::SPEC,
         step_repeat::SPEC,
         gross_beat::SPEC,
+        convolver::SPEC,
     ];
 
     /// Every effect: ids unique, starts inside the ranges, a control per setting, the plugin ids distinct.
@@ -431,6 +434,7 @@ mod tests {
             <step_gate::LemonStepGate as ClapPlugin>::CLAP_ID,
             <step_repeat::LemonStepRepeat as ClapPlugin>::CLAP_ID,
             <gross_beat::LemonGrossBeat as ClapPlugin>::CLAP_ID,
+            <convolver::LemonConvolver as ClapPlugin>::CLAP_ID,
         ];
         let classes = [
             <soft_clipper::LemonSoftClipper as Vst3Plugin>::VST3_CLASS_ID,
@@ -446,6 +450,7 @@ mod tests {
             <step_gate::LemonStepGate as Vst3Plugin>::VST3_CLASS_ID,
             <step_repeat::LemonStepRepeat as Vst3Plugin>::VST3_CLASS_ID,
             <gross_beat::LemonGrossBeat as Vst3Plugin>::VST3_CLASS_ID,
+            <convolver::LemonConvolver as Vst3Plugin>::VST3_CLASS_ID,
         ];
         for i in 0..ids.len() {
             for j in i + 1..ids.len() {

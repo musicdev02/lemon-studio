@@ -1,0 +1,13 @@
+OSPRESET 1
+plugin=Lemon Convolver	id=clap:org.lemonstudio.lemon-convolver	format=clap	body=params
+# Factory preset for Lemon Convolver (0-based parameter step offsets).
+IR space = 9
+Stretch = 75
+Decay = 90
+Direction = 0
+Pre-delay = 0
+Low cut = 120
+High cut = 9000
+Width = 120
+Dry = 100
+Wet = 48
