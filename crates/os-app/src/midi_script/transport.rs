@@ -10,6 +10,8 @@ use crate::{app::State, song_pos_ui};
 pub(super) struct Snapshot {
     song: bool,
     ppq: u16,
+    recording: bool,
+    metronome: bool,
     pattern: Timeline,
     arrangement: Timeline,
 }
@@ -27,6 +29,13 @@ struct Timeline {
 pub(super) enum Edit {
     Mode(bool),
     Position { song: bool, ticks: u32 },
+    Record,
+    Metronome,
+    StepEdit,
+    Overdub,
+    LoopRecord,
+    CountDown,
+    WaitForInput,
 }
 
 impl Snapshot {
@@ -48,6 +57,8 @@ impl Snapshot {
         Self {
             song,
             ppq: project.ppq,
+            recording: s.session.rec.armed,
+            metronome: crate::metronome::on(),
             pattern: timeline(false, Some((s.pattern(), project.pattern(s.pattern()).map_or(0, |p| p.id.0))), session.pat_pos),
             arrangement: timeline(true, project.arrangement().map(|a| (a.number, a.id.0)), session.song_pos),
         }
@@ -57,13 +68,21 @@ impl Snapshot {
         let Some(first) = edits.next() else { return Ok(()) };
         let now = Self::take(s);
         let mut song = self.song;
-        if song != now.song {
-            return Err("Playback mode changed while the MIDI script ran".into());
-        }
+        let mut checked_mode = false;
         for edit in std::iter::once(first).chain(edits) {
             match *edit {
-                Edit::Mode(next) => song = next,
+                Edit::Mode(next) => {
+                    if !checked_mode && song != now.song {
+                        return Err("Playback mode changed while the MIDI script ran".into());
+                    }
+                    checked_mode = true;
+                    song = next;
+                }
                 Edit::Position { song: target, ticks } => {
+                    if !checked_mode && song != now.song {
+                        return Err("Playback mode changed while the MIDI script ran".into());
+                    }
+                    checked_mode = true;
                     let (old, current) = if song { (self.arrangement, now.arrangement) } else { (self.pattern, now.pattern) };
                     if target != song || self.ppq != now.ppq || old.id != current.id
                         || old.length != current.length || old.stored != current.stored {
@@ -73,6 +92,13 @@ impl Snapshot {
                         return Err("MIDI script playback position is outside the current timeline".into());
                     }
                 }
+                Edit::Record
+                | Edit::Metronome
+                | Edit::StepEdit
+                | Edit::Overdub
+                | Edit::LoopRecord
+                | Edit::CountDown
+                | Edit::WaitForInput => {}
             }
         }
         Ok(())

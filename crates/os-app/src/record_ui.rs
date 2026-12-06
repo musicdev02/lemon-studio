@@ -45,7 +45,7 @@ impl App {
     }
 
     /// Arms; while stopped this starts playback when "Recording starts playback" is on.
-    fn arm(&mut self) {
+    pub(crate) fn arm(&mut self) {
         self.state.session.rec.armed = true;
         if !self.state.session.transport.playing() && !self.state.session.rec.waiting && Opt::StartsPlayback.on(&self.state.session.settings) {
             self.play_from_stop();

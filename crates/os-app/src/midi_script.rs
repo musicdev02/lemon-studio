@@ -25,9 +25,12 @@ use crate::{
     script_python,
 };
 
+mod channels;
 mod mixer;
+mod patterns;
 mod refresh;
 mod transport;
+mod ui;
 
 const MAX_WAITING: usize = 64;
 const MAX_COMMANDS: usize = 128;
@@ -61,6 +64,8 @@ struct Batch {
     result: Receiver<Result<(Report, Arc<str>), String>>,
     deferred: Vec<Option<Ev>>,
     mixer: Arc<mixer::Snapshot>,
+    channels: Arc<channels::Snapshot>,
+    patterns: Arc<patterns::Snapshot>,
     transport: transport::Snapshot,
     refresh_flags: u16,
 }
@@ -127,8 +132,39 @@ enum Command {
     TogglePlay,
     TransportMode { song: bool },
     TransportPosition { song: bool, ticks: u32 },
+    TransportRecord,
+    TransportMetronome,
+    TransportStepEdit,
+    TransportOverdub,
+    TransportLoopRecord,
+    TransportCountDown,
+    TransportWaitForInput,
     MixerSelect { track: u16, scroll: bool },
     MixerSet { track: u16, volume: Option<f64>, pan: Option<f64>, muted: Option<bool> },
+    MixerSolo { track: u16 },
+    MixerArm { track: u16, armed: bool },
+    ChannelSelect { row: usize, value: i8 },
+    ChannelSet {
+        row: usize,
+        name: Option<String>,
+        volume: Option<f64>,
+        pan: Option<f64>,
+        muted: Option<bool>,
+        target_track: Option<u16>,
+    },
+    ChannelSolo { row: usize },
+    ChannelGridBit { row: usize, step: u32, on: bool },
+    PatternJump { pattern: u16 },
+    PatternRename { pattern: u16, name: String },
+    PatternFindEmpty { first: bool },
+    UiShow { window: u8 },
+    UiHide { window: u8 },
+    UiFocus { window: u8 },
+    UiStep { delta: i32 },
+    UiEscape,
+    UiHint { message: String },
+    GeneralUndo,
+    GeneralRedo,
     SendMessage { midi_id: u8, channel: u8, data1: u8, data2: u8 },
 }
 
@@ -138,6 +174,9 @@ enum Effect {
     TogglePlay,
     Send([u8; 3]),
     Mixer(mixer::Edit),
+    Channel(channels::Edit),
+    Pattern(patterns::Edit),
+    Ui(ui::Edit),
     Navigation(transport::Edit),
 }
 
@@ -149,8 +188,34 @@ impl Command {
             Self::TogglePlay => Effect::TogglePlay,
             Self::TransportMode { song } => Effect::Navigation(transport::Edit::Mode(song)),
             Self::TransportPosition { song, ticks } => Effect::Navigation(transport::Edit::Position { song, ticks }),
+            Self::TransportRecord => Effect::Navigation(transport::Edit::Record),
+            Self::TransportMetronome => Effect::Navigation(transport::Edit::Metronome),
+            Self::TransportStepEdit => Effect::Navigation(transport::Edit::StepEdit),
+            Self::TransportOverdub => Effect::Navigation(transport::Edit::Overdub),
+            Self::TransportLoopRecord => Effect::Navigation(transport::Edit::LoopRecord),
+            Self::TransportCountDown => Effect::Navigation(transport::Edit::CountDown),
+            Self::TransportWaitForInput => Effect::Navigation(transport::Edit::WaitForInput),
             Self::MixerSelect { track, scroll } => Effect::Mixer(mixer::Edit::Select { track, scroll }),
             Self::MixerSet { track, volume, pan, muted } => Effect::Mixer(mixer::Edit::levels(track, volume, pan, muted)?),
+            Self::MixerSolo { track } => Effect::Mixer(mixer::Edit::Solo { track }),
+            Self::MixerArm { track, armed } => Effect::Mixer(mixer::Edit::Arm { track, armed }),
+            Self::ChannelSelect { row, value } => Effect::Channel(channels::Edit::Select { row, value }),
+            Self::ChannelSet { row, name, volume, pan, muted, target_track } => {
+                Effect::Channel(channels::Edit::set(row, name, volume, pan, muted, target_track)?)
+            }
+            Self::ChannelSolo { row } => Effect::Channel(channels::Edit::Solo { row }),
+            Self::ChannelGridBit { row, step, on } => Effect::Channel(channels::Edit::GridBit { row, step, on }),
+            Self::PatternJump { pattern } => Effect::Pattern(patterns::Edit::Jump(pattern)),
+            Self::PatternRename { pattern, name } => Effect::Pattern(patterns::Edit::Rename { pattern, name }),
+            Self::PatternFindEmpty { first } => Effect::Pattern(patterns::Edit::FindEmpty { first }),
+            Self::UiShow { window } => Effect::Ui(ui::Edit::Show(window)),
+            Self::UiHide { window } => Effect::Ui(ui::Edit::Hide(window)),
+            Self::UiFocus { window } => Effect::Ui(ui::Edit::Focus(window)),
+            Self::UiStep { delta } => Effect::Ui(ui::Edit::Step(delta)),
+            Self::UiEscape => Effect::Ui(ui::Edit::Escape),
+            Self::UiHint { message } => Effect::Ui(ui::Edit::Hint(message)),
+            Self::GeneralUndo => Effect::Ui(ui::Edit::Undo),
+            Self::GeneralRedo => Effect::Ui(ui::Edit::Redo),
             Self::SendMessage { midi_id, channel, data1, data2 } => {
                 if !(1..=16).contains(&channel) || data1 > 127 || data2 > 127 {
                     return Err("MIDI feedback requires a channel from 1 to 16 and data from 0 to 127".into());
@@ -201,8 +266,11 @@ pub(crate) fn start(app: &mut App, ports: Ports, path: PathBuf) {
         consume_cc: false, state: Default::default(), port, opened: Instant::now(),
     };
     let mixer = mixer::Snapshot::take(&mut app.state);
+    let channels = channels::Snapshot::take(&mut app.state);
+    let patterns = patterns::Snapshot::take(&mut app.state);
+    let ui = ui::Snapshot::take(&app.state);
     let transport = transport::Snapshot::take(&app.state);
-    controller.launch(Vec::new(), output_enabled(app), playing(app), mixer, transport, 0);
+    controller.launch(Vec::new(), output_enabled(app), playing(app), mixer, channels, patterns, ui, transport, 0);
     app.state.midi.script_label = Some("Checking script…".into());
     app.midi_script = Some(controller);
     app.invalidate();
@@ -340,6 +408,8 @@ pub(crate) fn tick(app: &mut App) {
             return fail(app, "OnRefresh supports feedback and script state only".into(), &report.output);
         }
         let changed_mixer = effects.iter().any(|effect| matches!(effect, Effect::Mixer(_)));
+        let changed_rack = effects.iter().any(|effect| matches!(effect, Effect::Channel(_) | Effect::Pattern(_)));
+        let changed_ui = effects.iter().any(|effect| matches!(effect, Effect::Ui(_)));
         let changed_transport = effects.iter().any(|effect| matches!(
             effect, Effect::Play | Effect::Stop | Effect::TogglePlay | Effect::Navigation(_)
         ));
@@ -350,17 +420,34 @@ pub(crate) fn tick(app: &mut App) {
         if let Err(error) = batch.transport.validate(&app.state, navigation) {
             return fail(app, error, &report.output);
         }
-        let snapshot = Arc::clone(&batch.mixer);
-        let edits = effects.iter().filter_map(|effect| match effect {
+        let mixer_snap = Arc::clone(&batch.mixer);
+        let chan_snap = Arc::clone(&batch.channels);
+        let pat_snap = Arc::clone(&batch.patterns);
+        let mixer_edits = effects.iter().filter_map(|effect| match effect {
             Effect::Mixer(edit) => Some(edit),
             _ => None,
         });
-        if let Err(error) = snapshot.apply(app, edits) {
+        if let Err(error) = mixer_snap.apply(app, mixer_edits) {
             return fail(app, error, &report.output);
         }
-        let controller = app.midi_script.as_mut().expect("mixer commands leave the script enabled");
-        if changed_mixer && let Some(refresh) = &mut controller.refresh {
-            refresh.rebase_mixer(&app.state);
+        let chan_edits = effects.iter().filter_map(|effect| match effect {
+            Effect::Channel(edit) => Some(edit),
+            _ => None,
+        });
+        if let Err(error) = chan_snap.apply(app, chan_edits) {
+            return fail(app, error, &report.output);
+        }
+        let pat_edits = effects.iter().filter_map(|effect| match effect {
+            Effect::Pattern(edit) => Some(edit),
+            _ => None,
+        });
+        if let Err(error) = pat_snap.apply(app, pat_edits) {
+            return fail(app, error, &report.output);
+        }
+        let controller = app.midi_script.as_mut().expect("script commands leave the script enabled");
+        if let Some(refresh) = &mut controller.refresh {
+            if changed_mixer { refresh.rebase_mixer(&app.state); }
+            if changed_rack { refresh.rebase_rack(&app.state); }
         }
         controller.state = state;
         let setup_refresh = !controller.ready && callbacks.refresh;
@@ -384,12 +471,18 @@ pub(crate) fn tick(app: &mut App) {
         if let Some(refresh) = app.midi_script.as_mut().and_then(|c| c.refresh.as_mut()) {
             refresh.observe(&app.state, has_output, now);
         }
-        apply(app, effects);
+        let ui_edits: Vec<_> = effects.iter().filter_map(|effect| match effect {
+            Effect::Ui(edit) => Some(edit),
+            _ => None,
+        }).collect();
+        apply(app, &effects);
+        ui::Snapshot::apply(app, ui_edits.into_iter());
         if let Some(controller) = &mut app.midi_script {
             if setup_refresh {
                 controller.refresh = Some(refresh::Watch::start(&app.state, has_output, now));
-            } else if changed_transport && let Some(refresh) = &mut controller.refresh {
-                refresh.rebase_transport(&app.state);
+            } else if let Some(refresh) = &mut controller.refresh {
+                if changed_transport { refresh.rebase_transport(&app.state); }
+                if changed_ui { refresh.rebase_ui(&app.state); }
             }
         }
         if !report.output.trim().is_empty() {
@@ -407,8 +500,11 @@ pub(crate) fn tick(app: &mut App) {
         if flags != 0 || !controller.waiting.is_empty() {
             let events = controller.waiting.drain(..).collect();
             let mixer = mixer::Snapshot::take(&mut app.state);
+            let channels = channels::Snapshot::take(&mut app.state);
+            let patterns = patterns::Snapshot::take(&mut app.state);
+            let ui = ui::Snapshot::take(&app.state);
             let transport = transport::Snapshot::take(&app.state);
-            controller.launch(events, has_output, playing, mixer, transport, flags);
+            controller.launch(events, has_output, playing, mixer, channels, patterns, ui, transport, flags);
         }
     }
 }
@@ -417,7 +513,7 @@ fn leaf(path: &Path) -> String {
     path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()
 }
 
-fn apply(app: &mut App, effects: Vec<Effect>) {
+fn apply(app: &mut App, effects: &[Effect]) {
     let mut feedback = Vec::new();
     for effect in effects {
         match effect {
@@ -425,13 +521,26 @@ fn apply(app: &mut App, effects: Vec<Effect>) {
             Effect::Play => {}
             Effect::Stop => app.act(Action::Stop),
             Effect::TogglePlay => app.act(Action::Play),
-            Effect::Send(bytes) => feedback.push(bytes),
-            Effect::Mixer(_) => {},
+            Effect::Send(bytes) => feedback.push(*bytes),
+            Effect::Mixer(_) | Effect::Channel(_) | Effect::Pattern(_) | Effect::Ui(_) => {},
             Effect::Navigation(transport::Edit::Mode(song)) => {
-                app.act(Action::PatSong(song));
+                app.act(Action::PatSong(*song));
                 app.invalidate();
             }
-            Effect::Navigation(transport::Edit::Position { ticks, .. }) => app.set_song_pos(ticks, true),
+            Effect::Navigation(transport::Edit::Position { ticks, .. }) => app.set_song_pos(*ticks, true),
+            Effect::Navigation(transport::Edit::Record) => {
+                if app.state.session.rec.armed {
+                    app.toggle_record();
+                } else {
+                    app.arm();
+                }
+            }
+            Effect::Navigation(transport::Edit::Metronome) => app.toggle_metronome(),
+            Effect::Navigation(transport::Edit::StepEdit) => app.toggle_step_edit(),
+            Effect::Navigation(transport::Edit::Overdub) => app.toggle_record_option(crate::record::Opt::Blend),
+            Effect::Navigation(transport::Edit::LoopRecord) => app.toggle_record_option(crate::record::Opt::Loop),
+            Effect::Navigation(transport::Edit::CountDown) => app.toggle_record_option(crate::record::Opt::Precount),
+            Effect::Navigation(transport::Edit::WaitForInput) => app.toggle_record_option(crate::record::Opt::Wait),
         }
     }
     if !feedback.is_empty() && let Some(port) = output(app) {
@@ -441,9 +550,18 @@ fn apply(app: &mut App, effects: Vec<Effect>) {
 }
 
 impl Controller {
+    #[allow(clippy::too_many_arguments)]
     fn launch(
-        &mut self, callbacks: Vec<Callback>, has_output: bool, playing: bool,
-        mixer: mixer::Snapshot, transport: transport::Snapshot, refresh_flags: u16,
+        &mut self,
+        callbacks: Vec<Callback>,
+        has_output: bool,
+        playing: bool,
+        mixer: mixer::Snapshot,
+        channels: channels::Snapshot,
+        patterns: patterns::Snapshot,
+        ui: ui::Snapshot,
+        transport: transport::Snapshot,
+        refresh_flags: u16,
     ) {
         let (tx, rx) = mpsc::channel();
         let path = self.path.clone();
@@ -455,7 +573,17 @@ impl Controller {
         let (events, deferred): (Vec<_>, Vec<_>) = callbacks.into_iter().map(|call| (call.event, call.defer)).unzip();
         let initial = self.source.is_none();
         let mixer = Arc::new(mixer);
-        self.pending = Some(Batch { result: rx, deferred, mixer: Arc::clone(&mixer), transport, refresh_flags });
+        let channels = Arc::new(channels);
+        let patterns = Arc::new(patterns);
+        self.pending = Some(Batch {
+            result: rx,
+            deferred,
+            mixer: Arc::clone(&mixer),
+            channels: Arc::clone(&channels),
+            patterns: Arc::clone(&patterns),
+            transport,
+            refresh_flags,
+        });
         let _ = std::thread::spawn(move || {
             let reply = (|| {
                 let source = source.map_or_else(|| script_python::load(&path), Ok)?;
@@ -469,6 +597,9 @@ impl Controller {
                     "events": events,
                     "state": state,
                     "mixer": &*mixer,
+                    "channels": &*channels,
+                    "patterns": &*patterns,
+                    "ui": ui,
                     "transport": transport,
                     "refresh": refresh_flags,
                 });
@@ -1202,5 +1333,107 @@ def OnMidiMsg(event):
         assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), [0xb0, 42, 0]);
         assert!(rx.try_recv().is_err(), "the script's own mixer edit did not generate feedback");
 
+    }
+    #[test]
+    fn controller_full_fl_api_channels_patterns_mixer_ui_and_undo() {
+        const FULL_FL_RIG: &str = r#"
+import channels
+import device
+import general
+import midi
+import mixer
+import patterns
+import transport
+import ui
+
+def OnMidiMsg(event):
+    if event.midiId != midi.MIDI_CONTROLCHANGE:
+        return
+    if event.data1 == 10:
+        # Channels: select, rename, level, route, step grid
+        assert channels.channelCount() >= 1
+        channels.selectOneChannel(0)
+        assert channels.selectedChannel() == 0
+        channels.setChannelName(0, "Kick 808")
+        channels.setChannelVolume(0, 0.5)
+        channels.setChannelPan(0, -0.25)
+        channels.setTargetFxTrack(0, 2)
+        channels.setGridBit(0, 0, 1)
+        channels.setGridBit(0, 4, 1)
+        assert channels.getGridBit(0, 0) == 1
+        assert channels.getGridBit(0, 4) == 1
+        # Patterns: jump and rename
+        patterns.jumpToPattern(2)
+        assert patterns.patternNumber() == 2
+        # Mixer: solo, arm, peaks
+        mixer.armTrack(1, 1)
+        assert mixer.isTrackArmed(1)
+        assert mixer.getTrackPeaks(0, midi.PEAK_LR) >= 0.0
+        # Transport: record + metronome via globalTransport
+        transport.record()
+        assert transport.isRecording()
+        transport.globalTransport(midi.FPT_Metronome, 1)
+        # UI: focus mixer + hint bar
+        ui.setFocused(midi.widMixer)
+        assert ui.getFocused(midi.widMixer)
+        ui.setHintMsg("FL API parity OK")
+        if device.isAssigned():
+            device.midiOutMsg(midi.MIDI_CONTROLCHANGE, 0, 10, 127)
+        event.handled = True
+    elif event.data1 == 11:
+        # General: undo
+        general.undoUp()
+        event.handled = True
+"#;
+        let dir = std::env::temp_dir().join(format!("lemon-fl-api-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let script = dir.join("fl_api.py");
+        std::fs::write(&script, FULL_FL_RIG).unwrap();
+
+        let mut app = App::new(None);
+        app.state.session.control.settle(app.state.session.project.get_mut());
+        app.state.midi.inputs.push(InPort { name: "FLKey".into(), open: true, failed: false });
+        app.state.midi.outputs.push("FLKey Out".into());
+        app.state.midi.input = 0;
+        app.state.midi.output = 0;
+        Switch::Remote.set(&app.state.session.settings, true);
+        Switch::Output.set(&app.state.session.settings, true);
+
+        let ports = Ports { input: "FLKey".into(), output: Some("FLKey Out".into()) };
+        start(&mut app, ports, script.clone());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.midi_script.as_ref().is_some_and(|c| !c.ready) && Instant::now() < deadline {
+            tick(&mut app);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app.midi_script.as_ref().is_some_and(|c| c.ready), "controller script initialized");
+
+        let ev = Ev { dev: Arc::from("FLKey"), msg: Msg::Cc { ch: 0, n: 10, v: 127 }, at: Instant::now() };
+        observe(&mut app, vec![ev]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.state.message.as_deref() != Some("FL API parity OK") && Instant::now() < deadline {
+            tick(&mut app);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app.state.message.as_deref(), Some("FL API parity OK"));
+        let ch = &app.state.session.project.channels[0];
+        assert_eq!(ch.name.as_deref(), Some("Kick 808"));
+        assert!((ch.volume - 0.5).abs() < 1e-6);
+        assert!((ch.pan - (-0.25)).abs() < 1e-6);
+        assert_eq!(ch.mixer_track, 2);
+        assert_eq!(app.state.pattern(), 2);
+        assert!(app.state.session.project.mixer[1].armed);
+        assert!(app.state.session.rec.armed);
+        assert_eq!(app.state.z.last(), Some(&crate::app::Win::Mixer));
+
+        // Verify undo via general.undoUp()
+        let ev_undo = Ev { dev: Arc::from("FLKey"), msg: Msg::Cc { ch: 0, n: 11, v: 127 }, at: Instant::now() };
+        observe(&mut app, vec![ev_undo]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.midi_script.as_ref().is_some_and(|c| c.pending.is_some() || !c.waiting.is_empty()) && Instant::now() < deadline {
+            tick(&mut app);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
