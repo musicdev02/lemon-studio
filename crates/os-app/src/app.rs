@@ -989,6 +989,8 @@ pub enum Drag {
     PatternBox { y0: f32, p0: u16 },
     /// Move a floating window (offset of the mouse from its top-left).
     Window { win: Win, dx: f32, dy: f32 },
+    /// Drag a node inside the Patcher / Container 2D visual graph canvas.
+    ContainerNode { endpoint: crate::container::AudioEndpoint, dx: f32, dy: f32 },
     /// The toolbar editor: a panel, a palette tile, the logo or a row carried (spec: ui/toolbar-menu.md §8).
     Bar(crate::toolbar::BarDrag),
     /// Resize a Playlist / Mixer / Piano roll window (`r0` = its rect when the drag began).
@@ -1563,6 +1565,8 @@ pub struct App {
     pub title_click: Option<(Win, std::time::Instant, (f32, f32))>,
     /// Last channel-rack press (action, time), for double clicks on slots and mixer boxes (§8, §12).
     rack_click: Option<(Action, std::time::Instant)>,
+    /// Last Patcher graph-node press (endpoint, time), for double-click to open member editor.
+    pub(crate) graph_click: Option<(crate::container::AudioEndpoint, std::time::Instant)>,
     /// When the wheel last turned (`wheel_pause`).
     wheel_at: Option<std::time::Instant>,
     /// Last press on the CPU panel, for its double click (the Plugin performance monitor).
@@ -1853,6 +1857,7 @@ impl App {
             step_chord: crate::step_edit::Chord::default(),
             title_click: None,
             rack_click: None,
+            graph_click: None,
             wheel_at: None,
             cpu_click: None,
             hint: Cow::Borrowed(""),
@@ -6550,6 +6555,14 @@ impl App {
                     crate::win_clamp::drag_to(&mut self.state, win, (x - dx, y - dy));
                     let new = self.win_bounds(win);
                     self.damage_rect(old.union(&new));
+                }
+                Drag::ContainerNode { endpoint, dx, dy } => {
+                    self.graph_click = None;
+                    let win = crate::views::container::rect(&self.state);
+                    let canvas = crate::views::container::graph_canvas(win);
+                    let next = crate::views::container::clamp_node_pos(canvas, (x - canvas.x - dx, y - canvas.y - dy));
+                    self.state.container.node_pos.insert(endpoint, next);
+                    self.damage_rect(win);
                 }
                 Drag::WinResize { win, edges, m0, r0 } => {
                     let old = self.win_bounds(win);

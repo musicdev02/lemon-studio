@@ -26,6 +26,7 @@ pub fn show(s: &mut State, t: u16, slot: u8) {
         s.container.live.clear();
         s.container.panel = Panel::Members;
         s.container.route_from = None;
+        s.container.node_pos.clear();
     }
     s.container.at = (t, slot);
     s.raise(Win::Container);
@@ -558,6 +559,33 @@ impl App {
                 self.invalidate();
                 return;
             }
+            CAct::AutoLayout => {
+                self.state.container.node_pos.clear();
+                self.invalidate();
+                return;
+            }
+            CAct::GraphNode(endpoint) => {
+                let now = crate::anim::now();
+                let double = matches!(self.graph_click, Some((ep, at)) if ep == endpoint && now.duration_since(at).as_millis() < 400);
+                self.graph_click = if double { None } else { Some((endpoint, now)) };
+                if double
+                    && let AudioEndpoint::Member(id) = endpoint
+                    && let Some(i) = list.iter().position(|m| m.id == id)
+                {
+                    self.container_act(CAct::Open(i));
+                    return;
+                }
+                let win = crate::views::container::rect(&self.state);
+                let canvas = crate::views::container::graph_canvas(win);
+                let routes = shown_audio_routes(&self.state, t, k, &list);
+                let positions = crate::views::container::node_positions(&self.state, canvas, &list, &routes);
+                if let Some(&(rx, ry)) = positions.get(&endpoint) {
+                    let dx = self.mouse.0 - (canvas.x + rx);
+                    let dy = self.mouse.1 - (canvas.y + ry);
+                    self.drag = Some(crate::app::Drag::ContainerNode { endpoint, dx, dy });
+                }
+                return;
+            }
             CAct::AddMacro => {
                 let existing = macros(&s.session, t, k);
                 let name = (1..=MACRO_COUNT + 1).map(|i| format!("Macro {i}"))
@@ -628,6 +656,12 @@ impl App {
         let (x, y) = self.mouse;
         match *a {
             Action::Container(CAct::Open(i) | CAct::Menu(i)) => self.container_act(CAct::Menu(i)),
+            Action::Container(CAct::GraphNode(AudioEndpoint::Member(id))) => {
+                let (t, k) = self.state.container.at;
+                if let Some(i) = members(&self.state.session, t, k).and_then(|list| list.iter().position(|m| m.id == id)) {
+                    self.container_act(CAct::Menu(i));
+                }
+            }
             Action::Container(CAct::AudioDestination(to)) => self.container_audio_menu(to),
             Action::Container(CAct::AuxiliaryAudioPorts(id, output)) => self.container_auxiliary_audio_menu(id, output),
             Action::Container(CAct::ContainerAudioInputs) => self.container_boundary_audio_menu(true),
@@ -3460,4 +3494,69 @@ mod tests_moved {
     // spec: plugins/patcher/state.md "7. What slice 5 can do with this"; plugins/patcher/README.md "4. Implementation slices (proposed, smallest first)" (slice 5)
 
     // spec: plugins/patcher/README.md "3.3 Patcherize (slot menu, channel menu)" (Shift+drop), "2.8 Presets and Patcherize"
+    #[test]
+    fn patcher_visual_graph_editor_layouts_drags_nodes_and_resets() {
+        use crate::app::Action;
+        use crate::container::AudioEndpoint::{Input, Member, Output};
+        let mut a = App::new(None);
+        a.state.session.plugins.available = crate::plugins::builtin();
+        a.state.session.plugins.effects = crate::plugins::builtin_effects();
+        a.state.session.plugins.set_rate(48000);
+        let mut canvas = os_ui::Canvas::new(1920, 1080, 1.0).unwrap();
+        let eq = a.state.session.plugins.effects.iter().position(|e| e.desc.name.contains("EQ")).unwrap();
+        crate::mixer::select(&mut a.state, 2, false);
+        crate::mixer::run(&mut a, crate::mixer::MCmd::AddEffect(0, eq));
+        crate::mixer::run(&mut a, crate::mixer::MCmd::AddEffect(1, eq));
+        a.plugin_tick();
+        crate::mixer::run(&mut a, crate::mixer::MCmd::Wrap(0, true));
+        a.plugin_tick();
+
+        show(&mut a.state, 2, 0);
+        a.container_act(CAct::Panel(Panel::Audio));
+        a.paint(&mut canvas, None);
+
+        // Verify topological left-to-right layout: Input.x < Member(1).x < Member(2).x < Output.x
+        let hit = |app: &App, ep| app.hits.iter().rev().find(|h| h.action == Action::Container(CAct::GraphNode(ep))).unwrap().rect;
+        let r_in = hit(&a, Input);
+        let r_m1 = hit(&a, Member(1));
+        let r_m2 = hit(&a, Member(2));
+        let r_out = hit(&a, Output);
+        assert!(r_in.x < r_m1.x && r_m1.x < r_m2.x && r_m2.x < r_out.x, "serial chain flows left to right");
+
+        // Drag Member(1) downward and to the right on the 2D canvas.
+        a.mouse_move(r_m1.cx(), r_m1.cy());
+        a.mouse_down();
+        a.mouse_move(r_m1.cx() + 30.0, r_m1.cy() + 55.0);
+        a.mouse_up();
+        a.paint(&mut canvas, None);
+        let moved = hit(&a, Member(1));
+        assert!((moved.x - (r_m1.x + 30.0)).abs() < 2.0, "node X moved freely");
+        assert!((moved.y - (r_m1.y + 55.0)).abs() < 2.0, "node Y moved freely");
+
+        // Right-clicking a member node on the graph opens its member context menu.
+        assert!(a.container_right(&Action::Container(CAct::GraphNode(Member(1)))));
+        let popup = a.state.playlist.popup.take().expect("member menu from graph node");
+        assert!(popup.items.iter().any(|i| i.label == "Open editor"));
+
+        // Double-clicking a member node on the graph opens its plugin editor (clears graph_click, does not start a drag).
+        a.drag = None;
+        a.container_act(CAct::GraphNode(Member(1)));
+        a.drag = None;
+        a.container_act(CAct::GraphNode(Member(1)));
+        assert!(a.drag.is_none() && a.graph_click.is_none(), "double-click dispatched open instead of drag");
+        #[cfg(plugin_windows)]
+        {
+            let mk = member_key(&a.state.session, place_key(2, 0), 1).expect("member 1 hosted");
+            assert!(
+                a.state.z.last() == Some(&crate::app::Win::Hosted(mk)) || a.state.message.is_some(),
+                "double-click attempted to open member editor"
+            );
+        }
+
+        // Auto layout snaps nodes back to clean topological defaults.
+        a.container_act(CAct::AutoLayout);
+        a.paint(&mut canvas, None);
+        let reset = hit(&a, Member(1));
+        assert!((reset.x - r_m1.x).abs() < 1.0 && (reset.y - r_m1.y).abs() < 1.0, "Auto layout restored node position");
+    }
 }

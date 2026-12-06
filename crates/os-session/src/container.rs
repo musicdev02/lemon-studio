@@ -770,11 +770,20 @@ pub struct ContainerUi {
     pub live: BTreeMap<u32, (f32, f32)>,
     pub panel: Panel,
     pub route_from: Option<AudioEndpoint>,
+    /// Custom 2D node positions in the Patcher visual graph canvas (relative to canvas top-left).
+    pub node_pos: BTreeMap<AudioEndpoint, (f32, f32)>,
 }
 
 impl Default for ContainerUi {
     fn default() -> Self {
-        ContainerUi { pos: (420.0, 160.0), at: (0, 0), live: BTreeMap::new(), panel: Panel::Members, route_from: None }
+        ContainerUi {
+            pos: (420.0, 160.0),
+            at: (0, 0),
+            live: BTreeMap::new(),
+            panel: Panel::Members,
+            route_from: None,
+            node_pos: BTreeMap::new(),
+        }
     }
 }
 
@@ -807,6 +816,8 @@ pub enum CAct {
     ContainerAudioOutputs,
     ChannelOutputTracks,
     RestoreSerial,
+    GraphNode(AudioEndpoint),
+    AutoLayout,
     AddMacro,
     MacroMenu(u8),
 }

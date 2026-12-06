@@ -220,7 +220,7 @@ Left out of the alpha on 2026-11-02; each stays open here until it is done.
   and send events play in the engine.
 - [ ] **Remaining engine roadmap.** Expand glide support across hosted instrument formats, arpeggiator chord templates,
   and the remaining mixer summing and engine roadmap cases.
-- [ ] **Patcher's graph editor.** Free routing between a container's members
+- [x] **Patcher's graph editor.** Interactive 2D node-graph canvas with topological auto-layout, draggable nodes, curved Bézier audio and event cables, and drag-to-connect port wiring
 - [ ] **Greyed channel rack entries.** Loop starter and its 3 playlist-track options (the original's is built on its
   online loop library), Auto fill (what it does is unknown), Create instrument (no multi-sample instrument yet),
   Override global mapping... on the knob, mixer box and LED menus (what the original's override does is not

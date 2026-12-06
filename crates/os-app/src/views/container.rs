@@ -3,18 +3,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
-//! The container's window (Lemon Studio's design, the plain list window of the Patcher's slice 1): the effects (and
-//! a channel's container's instruments) in order, each with its name (a click opens its window), its wet and dry knobs
-//! and its menu button; Add effect (Add plugin on a channel) under them. A member's own colour and icon are drawn as a
-//! slot's are: a bar at the row's left, the icon before the name.
+//! The container's window: the member list, the 2D Patcher visual node-graph editor (draggable nodes, curved audio
+//! and event cables, port-to-port wiring, auxiliary ports), event inputs, and Macros.
 // spec: plugins/patcher/README.md §4 slice 1, §4.3, §4.4
+
+use std::collections::BTreeMap;
 
 use os_ui::kit::lemon as lk;
 use os_ui::{Font, Rect};
 
 use super::{FrameInfo, Look};
 use crate::app::{Action, State, Ui, Win};
-use crate::container::{level_text, member_count, members, AudioEndpoint, CAct, Member, Panel};
+use crate::container::{level_text, member_count, members, AudioEndpoint, AudioRoute, CAct, Member, Panel};
 use crate::icons::{self, Icon};
 use crate::knobs::KnobId;
 
@@ -32,6 +32,14 @@ const MENU_X: f32 = 34.0;
 const ROUTING_W: f32 = 464.0;
 const NODE_H: f32 = 28.0;
 
+/// Visual Patcher 2D node-graph canvas dimensions.
+pub const GRAPH_W: f32 = 640.0;
+pub const GRAPH_H: f32 = 390.0;
+pub const CARD_W: f32 = 120.0;
+pub const CARD_H: f32 = 36.0;
+const PORT_OFFSET: f32 = 8.0;
+const CANVAS_PAD: f32 = 10.0;
+
 /// The window's height for `n` members (an empty list keeps one row for "(empty)").
 fn height(n: usize) -> f32 {
     TOP + ROW_H * n.max(1) as f32 + FOOT
@@ -40,14 +48,89 @@ fn height(n: usize) -> f32 {
 pub fn rect(s: &State) -> Rect {
     let (t, k) = s.container.at;
     let n = member_count(&s.session, t, k).unwrap_or(0);
-    if s.container.panel == Panel::Macros {
-        let count = crate::container::macros(&s.session, t, k).len();
-        return Rect::new(s.container.pos.0, s.container.pos.1, ROUTING_W, TOP + ROW_H * count.div_ceil(2).max(1) as f32 + FOOT);
+    match s.container.panel {
+        Panel::Macros => {
+            let count = crate::container::macros(&s.session, t, k).len();
+            Rect::new(s.container.pos.0, s.container.pos.1, ROUTING_W, TOP + ROW_H * count.div_ceil(2).max(1) as f32 + FOOT)
+        }
+        Panel::Audio => Rect::new(s.container.pos.0, s.container.pos.1, GRAPH_W, GRAPH_H),
+        Panel::Notes => Rect::new(s.container.pos.0, s.container.pos.1, ROUTING_W, TOP + NODE_H * (n + 2) as f32 + FOOT),
+        Panel::Members => Rect::new(s.container.pos.0, s.container.pos.1, W, height(n)),
     }
-    if s.container.panel != Panel::Members {
-        return Rect::new(s.container.pos.0, s.container.pos.1, ROUTING_W, TOP + NODE_H * (n + 2) as f32 + FOOT);
+}
+
+pub fn graph_canvas(win: Rect) -> Rect {
+    Rect::new(win.x + CANVAS_PAD, win.y + TOP, win.w - CANVAS_PAD * 2.0, win.h - TOP - FOOT)
+}
+
+pub fn clamp_node_pos(canvas: Rect, pos: (f32, f32)) -> (f32, f32) {
+    let max_x = (canvas.w - CARD_W - 14.0).max(14.0);
+    let max_y = (canvas.h - CARD_H - 20.0).max(8.0);
+    (pos.0.clamp(14.0, max_x), pos.1.clamp(8.0, max_y))
+}
+
+/// Computes a clean left-to-right topological layout for Input, members, and Output on `canvas`.
+pub fn auto_layout(canvas: Rect, list: &[Member], routes: &[AudioRoute]) -> BTreeMap<AudioEndpoint, (f32, f32)> {
+    use AudioEndpoint::{Input, Member as Port, Output};
+
+    let mut depth: BTreeMap<u32, usize> = BTreeMap::new();
+    for m in list {
+        depth.insert(m.id, 1);
     }
-    Rect::new(s.container.pos.0, s.container.pos.1, W, height(n))
+    // Relax topological column depths along forward audio routes (bounded by member count to stay cycle-safe).
+    for _ in 0..list.len().max(1) {
+        let mut changed = false;
+        for r in routes {
+            let src_d = match r.from.member() {
+                None => 0,
+                Some(id) => *depth.get(&id).unwrap_or(&1),
+            };
+            if let Some(dst_id) = r.to.member()
+                && let Some(d) = depth.get_mut(&dst_id)
+                && *d < src_d + 1
+            {
+                *d = (src_d + 1).min(list.len().max(1));
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let max_col = depth.values().copied().max().unwrap_or(0) + 1;
+    let mut columns: BTreeMap<usize, Vec<AudioEndpoint>> = BTreeMap::new();
+    columns.entry(0).or_default().push(Input);
+    for m in list {
+        let col = *depth.get(&m.id).unwrap_or(&1);
+        columns.entry(col).or_default().push(Port(m.id));
+    }
+    columns.entry(max_col).or_default().push(Output);
+
+    let usable_w = (canvas.w - CARD_W - 36.0).max(1.0);
+    let mut out = BTreeMap::new();
+    for (col, nodes) in columns {
+        let x = 18.0 + if max_col == 0 { 0.0 } else { usable_w * col as f32 / max_col as f32 };
+        let count = nodes.len();
+        let spacing = (CARD_H + 22.0).min((canvas.h - 24.0) / count.max(1) as f32);
+        let total_h = spacing * count.saturating_sub(1) as f32 + CARD_H;
+        let y0 = ((canvas.h - total_h) * 0.5).max(10.0);
+        for (i, ep) in nodes.into_iter().enumerate() {
+            out.insert(ep, clamp_node_pos(canvas, (x, y0 + i as f32 * spacing)));
+        }
+    }
+    out
+}
+
+/// Returns the current 2D canvas position for every node (user-dragged override or topological default).
+pub fn node_positions(s: &State, canvas: Rect, list: &[Member], routes: &[AudioRoute]) -> BTreeMap<AudioEndpoint, (f32, f32)> {
+    let mut pos = auto_layout(canvas, list, routes);
+    for (&ep, &custom) in &s.container.node_pos {
+        if pos.contains_key(&ep) {
+            pos.insert(ep, clamp_node_pos(canvas, custom));
+        }
+    }
+    pos
 }
 
 pub fn bounds(s: &State) -> Rect {
@@ -71,12 +154,13 @@ pub fn paint(ui: &mut Ui, s: &State, _f: &FrameInfo) {
     let title = crate::container::title(&s.session, track, slot).unwrap_or_else(|| "Container".into());
     let presets = Rect::new(win.right() - 105.0, y0 + 4.0, 72.0, 22.0);
     let macro_button = Rect::new(presets.x - 72.0, y0 + 4.0, 66.0, 22.0);
-    let title_end = if s.container.panel == Panel::Members { macro_button.x } else { presets.x };
+    let show_macros = matches!(s.container.panel, Panel::Members | Panel::Audio);
+    let title_end = if show_macros { macro_button.x } else { presets.x };
     ui.hit(Rect::new(x0 + 1.0, y0 + 1.0, title_end - x0 - 3.0, TITLE_H - 4.0), Action::WinDrag(Win::Container), "");
     let title_font = Font::new(17);
     let title_y = (y0 + TITLE_H / 2.0 - ui.c.line_height(title_font) / 2.0).round();
     ui.c.text_clip(title_font, x0 + 9.0, title_y, title_end - x0 - 14.0, t.text, &title);
-    if s.container.panel == Panel::Members {
+    if show_macros {
         routing_button(ui, macro_button, CAct::Panel(Panel::Macros), "Macros", true);
     }
     routing_button(ui, presets, CAct::Presets, "Presets", true);
@@ -106,15 +190,12 @@ pub fn paint(ui: &mut Ui, s: &State, _f: &FrameInfo) {
         if i > 0 {
             ui.c.fill_rect(Rect::new(row.x, row.y, row.w, 1.0), t.s(0x272a2c));
         }
-        // The name (the one typed for it, else its plugin's), after its colour and icon: a click opens the effect's
-        // window; a member whose plugin was not found is greyed.
         let name = m.shown();
         let found = crate::container::member_key(&s.session, crate::container::place_key(track, slot), m.id).is_some();
         let name_r = Rect::new(row.x, row.y, row.w - WET_X - 18.0, row.h);
         let hint = if found { format!("Open {name}'s window (right-click: its menu)") } else { format!("{name} was not found (right-click: its menu)") };
         let hov = ui.hit(name_r, Action::Container(CAct::Open(i)), hint);
         let ink = if !found { t.text_faint } else if hov { t.tx(0xffffff) } else { t.text };
-        // A coloured member: a 3 px bar of its colour at the row's left edge, as a coloured slot's.
         if let Some(c) = m.color {
             ui.c.fill_rect(Rect::new(row.x, row.y + 6.0, 3.0, row.h - 12.0), super::rgb(c));
         }
@@ -126,20 +207,17 @@ pub fn paint(ui: &mut Ui, s: &State, _f: &FrameInfo) {
         }
         let ty = (row.cy() - ui.c.line_height(lf) / 2.0).round();
         ui.c.text_clip(lf, nx, ty, name_r.right() - nx - 2.0, ink, name);
-        // The wet and dry knobs, at the levels the chain plays.
         for (cx, wet) in [(wx, true), (dx, false)] {
             let id = KnobId::Member(track, slot, m.id, wet);
             let v = s.knob(id);
             ui.hit(Rect::new(cx - 15.0, row.cy() - 15.0, 30.0, 30.0), Action::Knob(id), level_text(name, wet, v));
             super::knob(ui, cx, row.cy(), 11.0, s.knob_at(id, cx, row.cy(), 13.0), false, t.text, t.text_dim);
         }
-        // Its menu: Open editor, the levels' parameter menus, Move up, Move down, Remove.
         let b = Rect::new(mx - 12.0, row.cy() - 11.0, 24.0, 22.0);
         let hov = ui.hit(b, Action::Container(CAct::Menu(i)), "Menu: open, levels, move, remove");
         super::button_face(ui, b, if hov { Look::Hover } else { Look::Off });
         icons::draw(ui.c, Icon::ArrowRight, b.inset(5.0), if hov { t.tx(0xffffff) } else { t.glyph });
     }
-    // Add effect: the effect list of an empty slot.
     let add = Rect::new(x0 + 10.0, win.bottom() - FOOT + 8.0, 112.0, 24.0);
     let full = list.len() >= crate::container::MAX_MEMBERS;
     let channel = slot == crate::container::CHANNEL;
@@ -154,7 +232,7 @@ pub fn paint(ui: &mut Ui, s: &State, _f: &FrameInfo) {
     icons::draw(ui.c, Icon::Plus, Rect::new(add.x + 6.0, add.cy() - 6.0, 12.0, 12.0), ink);
     super::strum::label(ui, lf, add.x + 22.0, add.cy(), -1, ink, if channel { "Add plugin" } else { "Add effect" });
     let audio = Rect::new(add.right() + 8.0, add.y, 98.0, add.h);
-    routing_button(ui, audio, CAct::Panel(Panel::Audio), "Audio routing", true);
+    routing_button(ui, audio, CAct::Panel(Panel::Audio), "Map / Graph", true);
     if channel {
         routing_button(ui, Rect::new(audio.right() + 8.0, add.y, 82.0, add.h), CAct::Panel(Panel::Notes), "Event inputs", true);
     }
@@ -194,12 +272,31 @@ fn macros(ui: &mut Ui, s: &State, win: Rect) {
     }
     let y = win.bottom() - 30.0;
     routing_button(ui, Rect::new(win.x + 10.0, y, 90.0, 24.0), CAct::Panel(Panel::Members), "Members", true);
+    routing_button(ui, Rect::new(win.x + 108.0, y, 90.0, 24.0), CAct::Panel(Panel::Audio), "Map / Graph", true);
     routing_button(ui, Rect::new(win.right() - 112.0, y, 102.0, 24.0), CAct::AddMacro, "Add macro", controls.len() < crate::container::MACRO_COUNT);
 }
 
-fn auxiliary_port_button(row: Rect, output: bool) -> Rect {
-    let x = if output { row.right() + 21.0 } else { row.x - 89.0 };
-    Rect::new(x, row.y, 68.0, row.h)
+fn draw_bezier(ui: &mut Ui, from: (f32, f32), to: (f32, f32), width: f32, color: os_ui::Color) {
+    let dx = ((to.0 - from.0).abs() * 0.5).clamp(28.0, 120.0);
+    let p1 = (from.0 + dx, from.1);
+    let p2 = (to.0 - dx, to.1);
+    const STEPS: usize = 16;
+    let mut pts = [(0.0f32, 0.0f32); STEPS + 1];
+    for (i, slot) in pts.iter_mut().enumerate() {
+        let t = i as f32 / STEPS as f32;
+        let u = 1.0 - t;
+        let x = u * u * u * from.0 + 3.0 * u * u * t * p1.0 + 3.0 * u * t * t * p2.0 + t * t * t * to.0;
+        let y = u * u * u * from.1 + 3.0 * u * u * t * p1.1 + 3.0 * u * t * t * p2.1 + t * t * t * to.1;
+        *slot = (x, y);
+    }
+    ui.c.polyline(&pts, width, color);
+}
+
+fn aux_pill(card: Rect, output: bool) -> Rect {
+    let w = 48.0;
+    let h = 15.0;
+    let x = if output { card.right() - w } else { card.x };
+    Rect::new(x, card.bottom() + 2.0, w, h)
 }
 
 fn routing(ui: &mut Ui, s: &State, win: Rect, list: &[Member]) {
@@ -207,66 +304,142 @@ fn routing(ui: &mut Ui, s: &State, win: Rect, list: &[Member]) {
 
     let (t, k) = s.container.at;
     let routes = crate::container_ui::shown_audio_routes(s, t, k, list);
-    let nodes: Vec<_> = [(Input, "Input")].into_iter()
-        .chain(list.iter().map(|member| (Port(member.id), member.shown())))
-        .chain([(Output, "Output")])
-        .enumerate()
-        .map(|(i, (endpoint, name))| {
-            (endpoint, name, Rect::new(win.x + 132.0, win.y + TOP + i as f32 * NODE_H, win.w - 264.0, NODE_H - 6.0))
-        })
-        .collect();
+    let canvas = graph_canvas(win);
+    let positions = node_positions(s, canvas, list, &routes);
 
-    let note = "Connect an output to an input. Right-click an input to edit cables.";
-    ui.c.text_clip(Font::new(13), win.x + 9.0, win.y + TITLE_H, win.w - 18.0, ui.t.text_dim, note);
-    let point = |endpoint: AudioEndpoint, output: bool| {
-        let row = match endpoint {
+    let hint = "Drag nodes to arrange · Drag output dot to input dot to connect · Double-click node to open · Right-click input for gain/disconnect";
+    ui.c.text_clip(Font::new(12), win.x + 10.0, win.y + TITLE_H + 1.0, win.w - 20.0, ui.t.text_dim, hint);
+
+    // Recessed 2D Patcher canvas with subtle dot grid.
+    ui.c.fill_rrect(canvas, 4.0, ui.t.s(0x202325));
+    let dot = ui.t.s(0x32373a);
+    let mut gx = canvas.x + 16.0;
+    while gx < canvas.right() - 8.0 {
+        let mut gy = canvas.y + 16.0;
+        while gy < canvas.bottom() - 8.0 {
+            ui.c.fill_rect(Rect::new(gx, gy, 1.5, 1.5), dot);
+            gy += 20.0;
+        }
+        gx += 20.0;
+    }
+
+    let card_of = |ep: AudioEndpoint| -> Option<Rect> {
+        let base = match ep {
             InputAux(_) => Input,
             OutputAux(_) => Output,
-            _ => endpoint.member().map_or(endpoint, Port),
+            _ => ep.member().map_or(ep, Port),
         };
-        let rect = nodes.iter().find(|(id, _, _)| *id == row)?.2;
-        let x = if matches!(endpoint, Aux(..) | InputAux(_) | OutputAux(_)) {
-            let button = auxiliary_port_button(rect, output);
-            if output { button.right() + 2.0 } else { button.x - 2.0 }
-        } else if output { rect.right() + 10.0 } else { rect.x - 10.0 };
-        Some((x, rect.cy()))
+        let &(rx, ry) = positions.get(&base)?;
+        Some(Rect::new(canvas.x + rx, canvas.y + ry, CARD_W, CARD_H))
     };
-    for (i, route) in routes.iter().enumerate() {
-        let (Some(from), Some(to)) = (point(route.from, true), point(route.to, false)) else { continue };
-        let lane = (i % 12) as f32 * 6.0;
-        let (right, left) = (win.right() - 18.0 - lane, win.x + 18.0 + lane);
-        let crossover = if from.1 < to.1 { to.1 - NODE_H / 2.0 } else { to.1 + NODE_H / 2.0 };
-        let ink = ui.t.text_faint.mix(ui.t.accent, 0.15 + route.gain * 0.85);
-        ui.c.polyline(&[from, (right, from.1), (right, crossover), (left, crossover), (left, to.1), to], 1.5, ink);
+
+    let port_point = |ep: AudioEndpoint, output: bool| -> Option<(f32, f32)> {
+        let card = card_of(ep)?;
+        if matches!(ep, Aux(..) | InputAux(_) | OutputAux(_)) {
+            let pill = aux_pill(card, output);
+            Some((if output { pill.right() + 3.0 } else { pill.x - 3.0 }, pill.cy()))
+        } else {
+            Some((if output { card.right() + PORT_OFFSET } else { card.x - PORT_OFFSET }, card.cy()))
+        }
+    };
+
+    // Draw MIDI/event routes on instrument containers in distinct cyan/mint so audio + note flow are both visible.
+    if k == crate::container::CHANNEL {
+        let note_color = ui.t.s(0x4bc0c8);
+        let selected = crate::container::note_inputs(&s.session, t);
+        if let Some(in_card) = card_of(Input) {
+            let from = (in_card.right() + PORT_OFFSET, in_card.y + 9.0);
+            for m in list.iter().filter(|m| m.instrument) {
+                if selected.as_ref().is_none_or(|ids| ids.contains(&m.id))
+                    && let Some(m_card) = card_of(Port(m.id))
+                {
+                    let to = (m_card.x - PORT_OFFSET, m_card.y + 9.0);
+                    draw_bezier(ui, from, to, 1.3, note_color);
+                }
+            }
+        }
+        for route in crate::container::note_routes(&s.session, t) {
+            if let (Some(a), Some(b)) = (card_of(Port(route.from)), card_of(Port(route.to))) {
+                draw_bezier(ui, (a.right() + PORT_OFFSET, a.y + 9.0), (b.x - PORT_OFFSET, b.y + 9.0), 1.5, note_color);
+            }
+        }
     }
+
+    // Draw curved cubic Bézier audio cables with gain shading and midpoint badge when gain != 100%.
+    for route in &routes {
+        let (Some(from), Some(to)) = (port_point(route.from, true), port_point(route.to, false)) else { continue };
+        let ink = ui.t.text_faint.mix(ui.t.accent, 0.25 + route.gain.clamp(0.0, 1.0) * 0.75);
+        draw_bezier(ui, from, to, 2.0, ink);
+        let pct = (route.gain * 100.0).round() as i32;
+        if pct != 100 {
+            let mid = ((from.0 + to.0) * 0.5, (from.1 + to.1) * 0.5);
+            let badge = Rect::new(mid.0 - 15.0, mid.1 - 7.0, 30.0, 14.0);
+            ui.c.fill_rrect(badge, 3.0, ui.t.s(0x1b1e20));
+            ui.c.text_center(Font::new(10), badge, ink, &format!("{pct}%"));
+        }
+    }
+
+    // Live drag-to-connect cable preview.
     if let Some(source) = s.container.route_from
-        && let Some(from) = point(source, true)
+        && let Some(from) = port_point(source, true)
         && win.contains(ui.mouse.0, ui.mouse.1)
     {
-        let to = ui.mouse;
-        ui.c.polyline(&[from, (from.0 + 13.0, from.1), (to.0 - 10.0, to.1), to], 1.5, ui.t.accent);
+        draw_bezier(ui, from, ui.mouse, 2.0, ui.t.accent);
     }
-    for (endpoint, name, rect) in nodes {
-        ui.c.fill_rrect(rect, 4.0, ui.t.button_hi);
-        ui.c.text_clip(Font::new(15), rect.x + 7.0, rect.y + 2.0, rect.w - 14.0, ui.t.text, name);
+
+    // Render all 2D node cards (Input, members, Output).
+    let mut node_list: Vec<(AudioEndpoint, &str, Option<os_model::Rgb>, Option<Icon>, bool)> = Vec::with_capacity(list.len() + 2);
+    node_list.push((Input, "From Lemon Studio", Some(os_model::Rgb::new(82, 168, 120)), None, true));
+    for m in list {
+        let found = crate::container::member_key(&s.session, crate::container::place_key(t, k), m.id).is_some();
+        node_list.push((Port(m.id), m.shown(), m.color, m.icon, found));
+    }
+    node_list.push((Output, "To Lemon Studio", Some(os_model::Rgb::new(220, 140, 72)), None, true));
+
+    for (endpoint, label, color, icon, found) in node_list {
+        let Some(card) = card_of(endpoint) else { continue };
+        let body_hint = match endpoint {
+            Port(_) => format!("Drag {label} · Double-click to open editor · Right-click for menu"),
+            _ => format!("Drag {label} on the map"),
+        };
+        let body_hov = ui.hit(card, Action::Container(CAct::GraphNode(endpoint)), body_hint);
+        let fill = if body_hov { ui.t.button_hi } else { ui.t.button };
+        ui.c.fill_rrect(card, 5.0, fill);
+        let bar_color = color.map(super::rgb).unwrap_or(ui.t.accent);
+        ui.c.fill_rect(Rect::new(card.x + 2.0, card.y + 4.0, 3.0, card.h - 8.0), bar_color);
+
+        let ink = if !found { ui.t.text_faint } else if body_hov { ui.t.tx(0xffffff) } else { ui.t.text };
+        let mut tx = card.x + 9.0;
+        if let Some(ic) = icon {
+            icons::draw(ui.c, ic, Rect::new(tx, card.cy() - 6.0, 12.0, 12.0), ink);
+            tx += 15.0;
+        }
+        let lf = Font::new(13);
+        let ty = (card.cy() - ui.c.line_height(lf) / 2.0).round();
+        ui.c.text_clip(lf, tx, ty, card.right() - tx - 5.0, ink, label);
+
+        // Input port dot (left side).
         if endpoint != Input {
-            let (x, y) = (rect.x - 10.0, rect.cy());
-            let area = Rect::new(x - 8.0, y - 8.0, 16.0, 16.0);
-            let hovered = ui.hit(area, Action::Container(CAct::AudioDestination(endpoint)), format!("Audio input: {name}"));
-            ui.c.fill_circle(x, y, 4.0, if hovered { ui.t.text } else { ui.t.text_dim });
+            let (px, py) = (card.x - PORT_OFFSET, card.cy());
+            let area = Rect::new(px - 8.0, py - 8.0, 16.0, 16.0);
+            let hovered = ui.hit(area, Action::Container(CAct::AudioDestination(endpoint)), format!("Audio input: {label} (right-click: edit cables)"));
+            ui.c.fill_circle(px, py, if hovered { 5.0 } else { 4.0 }, if hovered { ui.t.accent } else { ui.t.text_dim });
         }
+        // Output port dot (right side).
         if endpoint != Output {
-            let (x, y) = (rect.right() + 10.0, rect.cy());
-            let area = Rect::new(x - 8.0, y - 8.0, 16.0, 16.0);
-            let hovered = ui.hit(area, Action::Container(CAct::AudioSource(endpoint)), format!("Audio output: {name}"));
+            let (px, py) = (card.right() + PORT_OFFSET, card.cy());
+            let area = Rect::new(px - 8.0, py - 8.0, 16.0, 16.0);
+            let hovered = ui.hit(area, Action::Container(CAct::AudioSource(endpoint)), format!("Audio output: {label} (drag to an input)"));
             let selected = s.container.route_from == Some(endpoint);
-            ui.c.fill_circle(x, y, 4.0, if hovered || selected { ui.t.accent } else { ui.t.text_dim });
+            ui.c.fill_circle(px, py, if hovered || selected { 5.0 } else { 4.0 }, if hovered || selected { ui.t.accent } else { ui.t.text_dim });
         }
+
+        // Auxiliary port pills (preserving exact CAct targets).
         if endpoint == Input && k != crate::container::CHANNEL {
-            routing_button(ui, auxiliary_port_button(rect, true), CAct::ContainerAudioInputs, "Aux in", true);
+            routing_button(ui, aux_pill(card, true), CAct::ContainerAudioInputs, "Aux in", true);
         }
         if endpoint == Output {
-            routing_button(ui, auxiliary_port_button(rect, false), CAct::ContainerAudioOutputs, "Aux out", true);
+            routing_button(ui, aux_pill(card, false), CAct::ContainerAudioOutputs, "Aux out", true);
         }
         if let Port(id) = endpoint {
             for output in [false, true] {
@@ -275,17 +448,21 @@ fn routing(ui: &mut Ui, s: &State, win: Rect, list: &[Member]) {
                     matches!(if output { route.from } else { route.to }, Aux(owner, _) if owner == id)
                 );
                 if advertised || connected {
-                    routing_button(ui, auxiliary_port_button(rect, output), CAct::AuxiliaryAudioPorts(id, output),
+                    routing_button(ui, aux_pill(card, output), CAct::AuxiliaryAudioPorts(id, output),
                         if output { "Aux out" } else { "Aux in" }, true);
                 }
             }
         }
     }
+
+    // Graph footer controls.
     let y = win.bottom() - 30.0;
-    routing_button(ui, Rect::new(win.x + 10.0, y, 90.0, 24.0), CAct::Panel(Panel::Members), "Members", true);
-    if k == crate::container::CHANNEL {
-        let outputs = Rect::new(win.x + 108.0, y, 108.0, 24.0);
-        routing_button(ui, outputs, CAct::ChannelOutputTracks, "Mixer outputs", true);
+    let channel = k == crate::container::CHANNEL;
+    routing_button(ui, Rect::new(win.x + 10.0, y, 76.0, 24.0), CAct::Panel(Panel::Members), "Members", true);
+    routing_button(ui, Rect::new(win.x + 92.0, y, 88.0, 24.0), CAct::Add, if channel { "Add plugin" } else { "Add effect" }, list.len() < crate::container::MAX_MEMBERS);
+    routing_button(ui, Rect::new(win.x + 186.0, y, 84.0, 24.0), CAct::AutoLayout, "Auto layout", true);
+    if channel {
+        routing_button(ui, Rect::new(win.x + 276.0, y, 102.0, 24.0), CAct::ChannelOutputTracks, "Mixer outputs", true);
     }
     let explicit = crate::container::audio_routes(&s.session, t, k).is_some();
     routing_button(ui, Rect::new(win.right() - 145.0, y, 135.0, 24.0), CAct::RestoreSerial, "Restore serial chain", explicit);
@@ -326,5 +503,6 @@ fn note_inputs(ui: &mut Ui, s: &State, win: Rect, list: &[Member]) {
     }
     let y = win.bottom() - 30.0;
     routing_button(ui, Rect::new(win.x + 10.0, y, 90.0, 24.0), CAct::Panel(Panel::Members), "Members", true);
+    routing_button(ui, Rect::new(win.x + 108.0, y, 90.0, 24.0), CAct::Panel(Panel::Audio), "Map / Graph", true);
     routing_button(ui, Rect::new(win.right() - 145.0, y, 135.0, 24.0), CAct::RestoreNoteInputs, "All instruments", selected.is_some());
 }

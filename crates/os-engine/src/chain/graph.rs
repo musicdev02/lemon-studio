@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use super::{Member, NoteRoute, events::Events};
 use crate::{EffectInput, MAX_HOSTED_AUX_INPUTS};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AudioEndpoint {
     Input,
     /// An auxiliary stereo pair entering the container, numbered from zero after its main pair.
