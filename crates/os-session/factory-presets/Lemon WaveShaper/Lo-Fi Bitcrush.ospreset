@@ -1,0 +1,11 @@
+OSPRESET 1
+plugin=Lemon WaveShaper	id=clap:org.lemonstudio.lemon-waveshaper	format=clap	body=params
+# Factory preset for Lemon WaveShaper (0-based parameter step offsets).
+Curve = 6
+Pre-amp = 6
+Tension = 145
+Bias = 100
+Oversampling = 0
+Polarity = 0
+Post gain = 24
+Mix = 100

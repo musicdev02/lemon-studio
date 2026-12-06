@@ -867,6 +867,7 @@ mod tests {
             true, // Lemon Step Repeat
             true, // Lemon Gross Beat
             true, // Lemon Convolver
+            true, // Lemon WaveShaper
         ];
         let want: Vec<_> = FILE_MAPPED.into_iter().chain(LINKED_EFFECTS).zip(enabled)
             .filter_map(|(name, enabled)| enabled.then_some(name)).collect();
@@ -1192,6 +1193,84 @@ mod tests {
         assert_eq!(reopened.plugins.descriptor(key).map(|d| d.name), Some(name.into()));
         assert_eq!(render(&reopened), audio, "reopened Convolver matches audio bit-for-bit");
     }
+
+    #[test]
+    fn waveshaper_saturates_removes_dc_and_reopens() {
+        use crate::{control::command::Command, plugins, project_io, session::Session, settings_file::SettingsStore, transport::Transport};
+
+        const RATE: u32 = 48_000;
+        let name = lemon_small_fx::waveshaper::NAME;
+        let new = |project| {
+            let mut ses = Session::new(project, Transport::new(None), SettingsStore::memory());
+            ses.plugins = plugins::Plugins::builtins();
+            ses.plugins.set_rate(RATE);
+            ses
+        };
+        let mut session = new(crate::projects::test_project());
+        session.control.settle(session.project.get_mut());
+        let track = session.project.mixer[1].id.0;
+        Command::AddEffect { track, slot: Some(0), plugin: name.into() }.apply(&mut session).unwrap();
+        project_io::host_tick(&mut session);
+        let key = plugins::fx_key(1, 0);
+        {
+            let mut plugin = session.plugins.hosted[&key].plugin.lock().unwrap();
+            for (pname, displayed, steps) in [
+                ("Curve", "Warm Tube", 7),
+                ("Pre-amp", "+18 dB", 24),
+                ("Oversampling", "4x", 2),
+                ("Mix", "100%", 100),
+            ] {
+                let param = (0..plugin.param_count())
+                    .filter_map(|i| plugin.param_info(i))
+                    .find(|p| p.name == pname)
+                    .unwrap();
+                let value = (0..=steps)
+                    .map(|i| f64::from(i) / f64::from(steps))
+                    .find(|&v| plugin.param_text(param.id, v).as_deref() == Some(displayed))
+                    .unwrap_or_else(|| panic!("{pname} cannot display {displayed}"));
+                assert!(plugin.set_param(param.id, value));
+            }
+            plugin.idle();
+        }
+
+        let render = |ses: &Session| {
+            let mut plugin = ses.plugins.hosted[&key].plugin.lock().unwrap();
+            plugin.reset_fx();
+            let mut left: Vec<f32> = (0..24_000)
+                .map(|i| 0.5 * (std::f64::consts::TAU * 440.0 * i as f64 / f64::from(RATE)).sin() as f32)
+                .collect();
+            let mut right = left.clone();
+            for (l, r) in left.chunks_mut(256).zip(right.chunks_mut(256)) {
+                plugin.process_fx(RATE, l, r);
+            }
+            (left, right)
+        };
+
+        let audio = render(&session);
+        let energy = |hz: f64| {
+            let slice = &audio.0[8_000..22_000];
+            let (s, c) = slice.iter().enumerate().fold((0.0, 0.0), |(s, c), (i, &v)| {
+                let (sn, cs) = (std::f64::consts::TAU * hz * i as f64 / f64::from(RATE)).sin_cos();
+                (s + sn * f64::from(v), c + cs * f64::from(v))
+            });
+            s.hypot(c) * 2.0 / slice.len() as f64
+        };
+        assert!(energy(880.0) > 0.05 && energy(1320.0) > 0.05, "Warm Tube generates even + odd harmonics");
+        let dc: f32 = audio.0[12_000..].iter().sum::<f32>() / 12_000.0;
+        assert!(dc.abs() < 0.02, "DC blocker keeps output centered: dc={dc}");
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("WaveShaper.lemon");
+        let (saved, notice) = project_io::save(&mut session, &path);
+        assert!(saved.is_ok(), "{notice}");
+        let mut reopened = new(Project::default());
+        project_io::open_headless(&mut reopened, &path).unwrap();
+        sync_wrapped(&mut reopened);
+        reopened.plugins.set_offline(true);
+        assert_eq!(reopened.plugins.descriptor(key).map(|d| d.name), Some(name.into()));
+        assert_eq!(render(&reopened), audio, "reopened WaveShaper matches audio bit-for-bit");
+    }
+
 
 
 
