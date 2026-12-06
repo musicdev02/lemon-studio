@@ -245,7 +245,25 @@ pub fn events_in(s: &crate::session::Session, plugins: &Plugins, looks: &Looks) 
     v.push(lemon::pattern_groups_event(&s.project));
     v.push(soundfont_quality(s));
     v.push(vocoder_contour(s));
+    v.push(mixer_pdc(s));
     v
+}
+
+/// [`lemon::MIXER_PDC`]: per-track PDC flags (bit 0: !adjust_recorded, bit 1: !delay_output, bits 2..4: bypass mode).
+fn mixer_pdc(s: &crate::session::Session) -> Event {
+    let entries: Vec<(u16, u8)> = s.project.mixer.iter().filter_map(|m| {
+        let mut flags = 0u8;
+        if !m.pdc_adjust_recorded { flags |= 1; }
+        if !m.pdc_delay_output { flags |= 2; }
+        flags |= (m.pdc_bypass.min(os_model::PDC_BYPASS_REC_OR_STOP) & 0x03) << 2;
+        (flags != 0).then_some((m.index, flags))
+    }).collect();
+    let mut b = start(entries.len());
+    for (t, flags) in entries {
+        b.extend_from_slice(&t.to_le_bytes());
+        b.push(flags);
+    }
+    Event::new(lemon::MIXER_PDC, Value::var(b))
 }
 
 /// `saved_form` on the session, with the interface's choices `looks`.
@@ -375,6 +393,17 @@ pub fn apply_session(s: &mut crate::session::Session, file: &FlpFile) {
     }
     if let Some(&flags) = read(lemon::MIXER).as_deref().and_then(|d| d.get(1)) {
         s.project.get_mut().pdc_off = flags & PDC_AUTO == 0;
+    }
+    if let Some(d) = read(lemon::MIXER_PDC) {
+        let mut r = Reader(&d[1..]);
+        for _ in 0..r.u32().unwrap_or(0) {
+            let (Some(t), Some(flags)) = (r.u16(), r.u8()) else { break };
+            if let Some(m) = s.project.get_mut().mixer.iter_mut().find(|m| m.index == t) {
+                m.pdc_adjust_recorded = flags & 1 == 0;
+                m.pdc_delay_output = flags & 2 == 0;
+                m.pdc_bypass = ((flags >> 2) & 0x03).min(os_model::PDC_BYPASS_REC_OR_STOP);
+            }
+        }
     }
     if let Some(d) = read(lemon::SCALING) {
         let mut r = Reader(&d[1..]);

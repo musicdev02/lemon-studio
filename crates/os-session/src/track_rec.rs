@@ -363,12 +363,28 @@ pub fn finish_in(s: &mut Session) {
     refresh_input_delay(&s.transport, tempo, r);
     r.rate = r.takes.rate().unwrap_or(r.rate);
     let delay = r.input_delay as i64;
-    for (t, w) in &r.recs {
+    let post_fx_delays: Vec<(u16, i64)> = r.recs.iter().map(|(t, _)| {
+        let m = p.mixer.iter().find(|m| m.index == *t);
+        let post_fx = m.filter(|m| m.pdc_adjust_recorded && m.rec_source >= 2)
+            .map_or(0, |_| s.plugins.track_plugin_latency(p, *t) as i64);
+        (*t, post_fx)
+    }).collect();
+    let p = &s.project;
+    let Some(r) = s.track_rec.as_mut() else { return };
+    for ((t, w), (_, post_fx)) in r.recs.iter().zip(post_fx_delays) {
         let Some(w) = w else { continue };
         w.set_rate(r.rate);
         let m = p.mixer.iter().find(|m| m.index == *t);
-        // The track's input latency setting moves the take on top of that ("Adjust position of recorded audio").
-        let head = m.filter(|m| m.audio_in >= 0).map_or(0, |m| delay + (f64::from(m.latency_in) * f64::from(r.rate) / 1000.0).round() as i64);
+        // "Adjust position of recorded audio": compensate hardware input delay, manual input latency, and
+        // active insert plugin latency when recording post-FX/EQ/fader.
+        let head = m.filter(|m| m.pdc_adjust_recorded).map_or(0, |m| {
+            let ext = if m.audio_in >= 0 {
+                delay + (f64::from(m.latency_in) * f64::from(r.rate) / 1000.0).round() as i64
+            } else {
+                0
+            };
+            ext + post_fx
+        });
         w.set_head(head);
         w.finish();
     }

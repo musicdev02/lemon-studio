@@ -956,6 +956,13 @@ struct MixTrack {
     /// What the engine itself plays into the track (sampler voices, the metronome) waits here for the latest path
     /// into it (delay compensation).
     pad: pdc::Pad,
+    /// Delay compensation pad for a non-master track's direct hardware output (`output >= 0`) when `pdc_delay_output`
+    /// is enabled and the track's PDC is not bypassed.
+    direct_out_pad: pdc::Pad,
+    /// Per-track PDC options copied from `MixerTrack`.
+    pdc_delay_output: bool,
+    pdc_bypass: u8,
+    armed: bool,
     /// The device input the track hears (-1: none, or not monitored) and the output pair it plays on directly (-1:
     /// none), numbered as stored (spec: audio/track-io.md §2.1, §2.2).
     input: i32,
@@ -1198,6 +1205,10 @@ impl MixTrack {
             },
             latency: (0.0, 0.0),
             pad: pdc::Pad::default(),
+            direct_out_pad: pdc::Pad::default(),
+            pdc_delay_output: true,
+            pdc_bypass: os_model::PDC_BYPASS_NEVER,
+            armed: false,
             input: -1,
             output: -1,
             rec: None,
@@ -1471,6 +1482,12 @@ pub struct Engine {
     busy_wait: Duration,
     /// Ticks hosted plugins missed since `take_missed` (each heard as a gap on its channel or track).
     missed: u64,
+    /// Reusable per-tick scratch buffers so live audio rendering avoids heap allocations in `start_notes`.
+    slides_scratch: Vec<Trigger>,
+    late_scratch: Vec<Trigger>,
+    /// True while transport is playing/exporting; false on a stopped live-monitor engine (used by
+    /// `PDC_BYPASS_REC_OR_STOP`).
+    transport_playing: bool,
     /// Per track, this tick's output when a slot listens to it as its sidechain input.
     key_out: Vec<Option<Vec<f32>>>,
     /// Frames instruments keep being processed after their last held note (their release / tail is not known).
@@ -1778,6 +1795,9 @@ impl Engine {
                         slot_smart: m.slot_cpu.map(|c| c.smart_disable),
                         routes,
                         latency: m.latency(),
+                        pdc_delay_output: m.pdc_delay_output,
+                        pdc_bypass: m.pdc_bypass,
+                        armed: m.armed,
                         input: if m.monitored() { m.audio_in } else { -1 },
                         output: m.audio_out,
                         rec: rec::Arm::of(m),
@@ -2061,6 +2081,9 @@ impl Engine {
             busy_until: None,
             busy_wait: BUSY_WAIT,
             missed: 0,
+            slides_scratch: Vec::with_capacity(16),
+            late_scratch: Vec::with_capacity(16),
+            transport_playing: true,
             key_out: Vec::new(),
             inst_tail: 0,
             inst_active: false,
@@ -2101,6 +2124,32 @@ impl Engine {
     /// While `flag` is set, a looping playback runs on past its end (spec: ui/recording.md §4); it is read every tick.
     pub fn set_run_on(&mut self, flag: std::sync::Arc<std::sync::atomic::AtomicBool>) {
         self.run_on = Some(flag);
+    }
+
+    /// Marks whether transport playback is active (false for a stopped live-monitor stream).
+    pub fn set_transport_playing(&mut self, playing: bool) {
+        if self.transport_playing != playing {
+            self.transport_playing = playing;
+            self.pdc.due = true;
+        }
+    }
+
+    /// Active plugin delay reported by track `track`'s running insert slots, in samples.
+    pub fn track_plugin_latency(&self, track: u16) -> u64 {
+        let t = usize::from(track);
+        let Some(m) = self.tracks.get(t) else { return 0 };
+        if !m.slots_enabled || self.pdc.manual {
+            return 0;
+        }
+        m.effects.iter().filter(|f| f.on).map(|f| u64::from(f.delay)).sum()
+    }
+
+    /// Total outgoing latency for track `track` in milliseconds (active plugin slots + manual output latency).
+    pub fn track_total_latency_ms(&self, track: u16) -> f32 {
+        let t = usize::from(track);
+        let Some(m) = self.tracks.get(t) else { return 0.0 };
+        let plugin_ms = pdc::ms(self.track_plugin_latency(track) as i64, self.rate) as f32;
+        (plugin_ms + m.latency.0).max(0.0)
     }
 
     /// The Tempo tapper's nudge buttons (spec: ui/tempo-tapper.md §6): while `flag` is -1 (+1), playback runs 2 % slower
@@ -3846,6 +3895,18 @@ impl Engine {
                     self.pdc.switched = true;
                 }
             }
+            LiveEdit::MixerPdcDelayOutput(t, on) => {
+                if let Some(m) = self.tracks.get_mut(t) {
+                    m.pdc_delay_output = on;
+                    self.pdc.due = true;
+                }
+            }
+            LiveEdit::MixerPdcBypass(t, mode) => {
+                if let Some(m) = self.tracks.get_mut(t) {
+                    m.pdc_bypass = mode;
+                    self.pdc.due = true;
+                }
+            }
             LiveEdit::SlotOn(t, k, on) => {
                 if let Some(m) = self.tracks.get_mut(t).filter(|_| k < 10) {
                     m.set_slot_on(k, on);
@@ -4308,7 +4369,9 @@ impl Engine {
     fn start_notes(&mut self, tick: u64) {
         // A plain step lights its key for one step; it sounds on until the song's end (`release_notes`).
         let step = u64::from(self.ppq / 4).max(1);
-        for t in std::mem::take(&mut self.late) {
+        std::mem::swap(&mut self.late, &mut self.late_scratch);
+        for i in 0..self.late_scratch.len() {
+            let t = self.late_scratch[i];
             if t.tick != tick {
                 continue;
             }
@@ -4319,7 +4382,8 @@ impl Engine {
                 self.start_trigger(t, step);
             }
         }
-        let mut slides = Vec::new();
+        self.late_scratch.clear();
+        self.slides_scratch.clear();
         while let Some(t) = self.triggers.get(self.next_trigger).copied() {
             if t.tick > tick {
                 break;
@@ -4329,7 +4393,7 @@ impl Engine {
                 continue;
             }
             if t.slide {
-                slides.push(t);
+                self.slides_scratch.push(t);
             } else if self.channels[t.channel].layer.is_some() {
                 self.hand_on(t, step);
             } else {
@@ -4337,7 +4401,8 @@ impl Engine {
             }
         }
         // Slide notes take effect after the tick's note starts (spec: audio/timing.md "What a tick does").
-        for t in slides {
+        for i in 0..self.slides_scratch.len() {
+            let t = self.slides_scratch[i];
             self.start_slide(t);
         }
         self.step_slides();
@@ -5341,7 +5406,11 @@ fn mix_track(lane: Lane, cx: &multicore::MixCx, s: &mut multicore::MixScratch) {
     // The direct output, after the fader matrix, besides the sends (the master's goes out in `route_out`).
     if let (Some((_, _, pairs)), true) = (cx.io, t != 0) {
         if let Some(p) = usize::try_from(track.output).ok().filter(|&p| p < pairs) {
-            out.put(multicore::Dest::Pair(p)).extend_from_slice(buf);
+            let dst = out.put(multicore::Dest::Pair(p));
+            dst.extend_from_slice(buf);
+            if track.direct_out_pad.len() > 0 {
+                track.direct_out_pad.run(dst);
+            }
         }
     }
     if let Some(c) = capture {
@@ -5990,13 +6059,24 @@ fn send_note(inst: &mut dyn Instrument, off: u32, note: notes::Note, fines: &mut
 /// real-time thread that yields keeps the CPU, so a UI thread holding the plugin on the same core could not run until
 /// the wait ran out, and the plugin missed the tick.
 const BUSY_RETRY: Duration = Duration::from_micros(50);
+const BUSY_SPINS: u32 = 16;
 
-/// Locks a hosted plugin the UI thread also uses. While it is busy there the tick waits, until `until` (set at the
-/// tick's first wait, `wait` from then); `None` once that has passed. An export waits as long as it takes.
+/// Locks a hosted plugin with real-time-friendly adaptive backoff: fast uncontended `try_lock`, a short spin loop to
+/// avoid kernel sleeps on micro-contention, a single `yield_now`, and finally bounded sleep up to `wait` so a
+/// real-time audio thread on a single core never starves a lower-priority UI thread holding the lock. An export waits
+/// as long as it takes.
 fn lock_busy<'a, T: ?Sized>(m: &'a Mutex<T>, until: &mut Option<Instant>, wait: Duration, export: bool) -> Option<MutexGuard<'a, T>> {
     if export {
         return m.lock().ok();
     }
+    for _ in 0..BUSY_SPINS {
+        match m.try_lock() {
+            Ok(g) => return Some(g),
+            Err(TryLockError::Poisoned(_)) => return None,
+            Err(TryLockError::WouldBlock) => std::hint::spin_loop(),
+        }
+    }
+    std::thread::yield_now();
     loop {
         match m.try_lock() {
             Ok(g) => return Some(g),
@@ -6039,6 +6119,10 @@ pub enum LiveEdit {
     SurfaceLevel(usize, usize, u32, usize, u16),
     /// Track, the track number it sends to (a route both projects have), level 0..1.
     Send(usize, u16, f64),
+    /// Track, whether its direct hardware output is delayed to align with master.
+    MixerPdcDelayOutput(usize, bool),
+    /// Track, per-track PDC bypass mode (`os_model::PDC_BYPASS_*`).
+    MixerPdcBypass(usize, u8),
 }
 
 impl LiveEdit {
@@ -6072,6 +6156,16 @@ impl LiveEdit {
             LiveEdit::MixerSlots(t, on) => {
                 if let Some(m) = project.mixer.get_mut(t) {
                     m.slots_enabled = on;
+                }
+            }
+            LiveEdit::MixerPdcDelayOutput(t, on) => {
+                if let Some(m) = project.mixer.get_mut(t) {
+                    m.pdc_delay_output = on;
+                }
+            }
+            LiveEdit::MixerPdcBypass(t, mode) => {
+                if let Some(m) = project.mixer.get_mut(t) {
+                    m.pdc_bypass = mode;
                 }
             }
             LiveEdit::SlotOn(t, k, on) => {
@@ -6168,6 +6262,12 @@ pub fn live_edits(sent: &mut Project, new: &Project) -> Option<Vec<LiveEdit>> {
         }
         if a.slots_enabled != b.slots_enabled {
             edits.push(LiveEdit::MixerSlots(t, b.slots_enabled));
+        }
+        if a.pdc_delay_output != b.pdc_delay_output {
+            edits.push(LiveEdit::MixerPdcDelayOutput(t, b.pdc_delay_output));
+        }
+        if a.pdc_bypass != b.pdc_bypass {
+            edits.push(LiveEdit::MixerPdcBypass(t, b.pdc_bypass));
         }
         for k in 0..a.slot_on.len().min(b.slot_on.len()) {
             if a.slot_on[k] != b.slot_on[k] {

@@ -11074,6 +11074,7 @@ fn pattern_shortcut(key: &crate::keys::Key, ctrl: bool, shift: bool) -> Option<c
     let k = match key {
         // spec: ui/browser-commands.md §4
         Key::Character(c) if ctrl && shift && c.eq_ignore_ascii_case("p") => return Some(Cmd::OpenInBrowser),
+        Key::Character(c) if ctrl && shift && c.eq_ignore_ascii_case("c") => return Some(Cmd::Clone),
         Key::Named(k) => k,
         _ => return None,
     };

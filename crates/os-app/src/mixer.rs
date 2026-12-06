@@ -217,6 +217,14 @@ pub enum MCmd {
     AutoClips,
     /// A track's input (true) or output latency setting: Reset (`None`), or Set in ms / samples / beats (the value box).
     Latency(u16, bool, Option<crate::typein::LatUnit>),
+    /// Copy another track's latency (in ms) into track `t`'s output latency.
+    LatencyFrom(u16, f32),
+    /// Toggle "Adjust position of recorded audio" on track `t`.
+    PdcAdjustRecorded(u16),
+    /// Toggle "Delay audio output" on track `t`.
+    PdcDelayOutput(u16),
+    /// Set "Bypass track latency compensation" mode (`os_model::PDC_BYPASS_*`) on track `t`.
+    PdcBypass(u16, u8),
     /// The track menu's Group entries (spec: ui/mixer.md §6.1 "Group, Layout and CPU entries"): Separator on or off for
     /// the target tracks, Create group... (its name box, then `create_group`), Auto color group, Select ▸ Group.
     Separator(u16),
@@ -1824,6 +1832,45 @@ fn run_now(app: &mut App, c: MCmd) -> Option<String> {
             crate::typein_ui::open(s, crate::typein::Target::Latency(t, input, u), at);
             None
         }
+        MCmd::LatencyFrom(t, ms) => {
+            set_latency(s, t, false, ms);
+            None
+        }
+        MCmd::PdcAdjustRecorded(t) => {
+            track_ids(s);
+            let Some(cur) = track(&s.session, t).map(|m| m.pdc_adjust_recorded) else { return None };
+            let next = !cur;
+            if let Some(e) = set_track!(s, t, pdc_adjust_recorded: next).and_then(|c| apply(s, "Adjust position of recorded audio", vec![c])) {
+                return Some(e);
+            }
+            Some(format!("{} - Adjust position of recorded audio: {}", name(&s.session, t), if next { "on" } else { "off" }))
+        }
+        MCmd::PdcDelayOutput(t) => {
+            track_ids(s);
+            let Some(cur) = track(&s.session, t).map(|m| m.pdc_delay_output) else { return None };
+            let next = !cur;
+            if let Some(e) = set_track!(s, t, pdc_delay_output: next).and_then(|c| apply(s, "Delay audio output", vec![c])) {
+                return Some(e);
+            }
+            Some(format!("{} - Delay audio output: {}", name(&s.session, t), if next { "on" } else { "off" }))
+        }
+        MCmd::PdcBypass(t, mode) => {
+            track_ids(s);
+            let mode = mode.min(os_model::PDC_BYPASS_REC_OR_STOP);
+            let Some(cur) = track(&s.session, t).map(|m| m.pdc_bypass) else { return None };
+            if cur == mode {
+                return None;
+            }
+            if let Some(e) = set_track!(s, t, pdc_bypass: mode).and_then(|c| apply(s, "Bypass track latency compensation", vec![c])) {
+                return Some(e);
+            }
+            let label = match mode {
+                os_model::PDC_BYPASS_ALWAYS => "Always",
+                os_model::PDC_BYPASS_REC_OR_STOP => "When recording or not playing",
+                _ => "Never",
+            };
+            Some(format!("{} - Bypass track latency compensation: {label}", name(&s.session, t)))
+        }
         MCmd::CreateGroup(n) => {
             crate::playlist::start_edit(s, EditTarget::MixerGroup(n), at);
             None
@@ -2108,6 +2155,7 @@ pub fn key(app: &mut App, key: &crate::keys::Key, ctrl: bool, alt: bool) -> bool
                 run(app, MCmd::RouteChannels { dst: n, spread })
             }
             Key::Character(c) if letter(c, "a") && !alt => run(app, MCmd::SelectAll),
+            Key::Character(c) if letter(c, "e") && !alt && !app.shift => run(app, MCmd::AudioEditor(n)),
             _ => return false,
         };
         if msg.is_some() {
@@ -2137,6 +2185,7 @@ pub fn key(app: &mut App, key: &crate::keys::Key, ctrl: bool, alt: bool) -> bool
             None
         }
         Key::Character(c) if c.eq_ignore_ascii_case("s") && !alt => run(app, MCmd::Solo(n)),
+        Key::Character(c) if c.eq_ignore_ascii_case("e") && !alt && app.shift => run(app, MCmd::AudioEditorRecord(n)),
         _ => return false,
     };
     if msg.is_some() {
@@ -2457,17 +2506,39 @@ pub fn latency_menu(s: &crate::session::Session, t: u16, input: bool, x: f32, y:
         set("Set in samples...", LatUnit::Samples),
         set("Set in beats...", LatUnit::Beats),
     ];
+    let (adj_rec, delay_out, bypass) = track(s, t)
+        .map_or((true, true, os_model::PDC_BYPASS_NEVER), |m| (m.pdc_adjust_recorded, m.pdc_delay_output, m.pdc_bypass));
     if input {
-        items.extend([PItem::sep(), PItem::not_yet("Adjust position of recorded audio").mark(Mark::Check(true))]);
-    } else {
         items.extend([
-            PItem::sub("Set from", vec![PItem::not_yet("(nothing to set it from)")]),
             PItem::sep(),
-            PItem::not_yet("Delay audio output").mark(Mark::Check(true)),
+            PItem::new("Adjust position of recorded audio", Cmd::Mixer(MCmd::PdcAdjustRecorded(t))).mark(Mark::Check(adj_rec)),
+        ]);
+    } else {
+        let rate = s.transport.opened().map_or(48_000, |d| d.rate);
+        let mut sources: Vec<PItem> = s.project.mixer.iter()
+            .filter(|m| m.index != t)
+            .filter_map(|m| {
+                let ms = s.plugins.track_latency_ms(&s.project, m.index, rate);
+                (ms > 0.0).then(|| {
+                    let label = format!("{} ({})", name(s, m.index), latency_text(ms));
+                    PItem::new(label, Cmd::Mixer(MCmd::LatencyFrom(t, ms)))
+                })
+            })
+            .collect();
+        if sources.is_empty() {
+            sources.push(PItem::new("(nothing to set it from)", Cmd::Nothing).off());
+        }
+        items.extend([
+            PItem::sub("Set from", sources),
+            PItem::sep(),
+            PItem::new("Delay audio output", Cmd::Mixer(MCmd::PdcDelayOutput(t))).mark(Mark::Check(delay_out)),
             PItem::head("Bypass track latency compensation"),
-            PItem::not_yet("Never").mark(Mark::Radio(true)),
-            PItem::not_yet("Always").mark(Mark::Radio(false)),
-            PItem::not_yet("When recording or not playing").mark(Mark::Radio(false)),
+            PItem::new("Never", Cmd::Mixer(MCmd::PdcBypass(t, os_model::PDC_BYPASS_NEVER)))
+                .mark(Mark::Radio(bypass == os_model::PDC_BYPASS_NEVER)),
+            PItem::new("Always", Cmd::Mixer(MCmd::PdcBypass(t, os_model::PDC_BYPASS_ALWAYS)))
+                .mark(Mark::Radio(bypass == os_model::PDC_BYPASS_ALWAYS)),
+            PItem::new("When recording or not playing", Cmd::Mixer(MCmd::PdcBypass(t, os_model::PDC_BYPASS_REC_OR_STOP)))
+                .mark(Mark::Radio(bypass == os_model::PDC_BYPASS_REC_OR_STOP)),
         ]);
     }
     Popup { x, y, items, sub: None, scroll: [0; 2] }
@@ -2840,7 +2911,20 @@ mod tests {
         assert_eq!(out[0].0, "Track latency: (none)");
         assert_eq!(out[1], ("Reset".to_string(), false), "nothing to reset");
         assert!(out[2..5].iter().all(|(_, on)| *on));
-        assert!(out.iter().any(|(l, on)| l == "Delay audio output" && !on));
+        assert!(out.iter().any(|(l, on)| l == "Delay audio output" && *on));
+        // Toggle per-track PDC options and verify undo/redo.
+        run(&mut a, MCmd::PdcAdjustRecorded(2));
+        assert!(!track(&a.state.session, 2).unwrap().pdc_adjust_recorded);
+        run(&mut a, MCmd::PdcDelayOutput(2));
+        assert!(!track(&a.state.session, 2).unwrap().pdc_delay_output);
+        run(&mut a, MCmd::PdcBypass(2, os_model::PDC_BYPASS_ALWAYS));
+        assert_eq!(track(&a.state.session, 2).unwrap().pdc_bypass, os_model::PDC_BYPASS_ALWAYS);
+        crate::history_ui::undo(&mut a.state);
+        assert_eq!(track(&a.state.session, 2).unwrap().pdc_bypass, os_model::PDC_BYPASS_NEVER);
+        crate::history_ui::undo(&mut a.state);
+        assert!(track(&a.state.session, 2).unwrap().pdc_delay_output);
+        crate::history_ui::undo(&mut a.state);
+        assert!(track(&a.state.session, 2).unwrap().pdc_adjust_recorded);
         let input = labels(&latency_menu(&a.state.session, 2, true, 0.0, 0.0));
         assert_eq!(input[0].0, "Input latency: (none)");
         assert_eq!(input.last().unwrap().0, "Adjust position of recorded audio");

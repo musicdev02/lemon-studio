@@ -2263,6 +2263,7 @@ impl Audio {
         if song && at.count_in > 0 {
             e.set_count_in(at.count_in);
         }
+        e.set_transport_playing(song);
         if song {
             e.set_run_on(run_on_flag());
             e.set_nudge(nudge_flag());

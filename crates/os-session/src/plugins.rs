@@ -936,6 +936,40 @@ impl Plugins {
         self.effects.iter().position(|a| same_uid(&a.desc.uid(), uid))
     }
 
+    /// Active hosted plugin latency on mixer track `track`, in samples.
+    pub fn track_plugin_latency(&self, project: &os_model::Project, track: u16) -> u64 {
+        if project.pdc_off {
+            return 0;
+        }
+        let Some(m) = project.mixer.iter().find(|m| m.index == track) else { return 0 };
+        if !m.slots_enabled {
+            return 0;
+        }
+        let mut total = 0u64;
+        for (k, slot) in m.slots.iter().enumerate() {
+            if slot.is_none() || !m.slot_on[k] {
+                continue;
+            }
+            if let Some(h) = self.hosted.get(&fx_key(track, k as u8)) {
+                if let Ok(inst) = h.plugin.try_lock() {
+                    total += u64::from(inst.reported_delay_fx());
+                }
+            }
+        }
+        total
+    }
+
+    /// Total outgoing latency on mixer track `track` in milliseconds (active plugin delay + manual output latency).
+    pub fn track_latency_ms(&self, project: &os_model::Project, track: u16, rate: u32) -> f32 {
+        let Some(m) = project.mixer.iter().find(|m| m.index == track) else { return 0.0 };
+        let plugin_ms = if rate > 0 {
+            self.track_plugin_latency(project, track) as f64 * 1000.0 / f64::from(rate)
+        } else {
+            0.0
+        };
+        (plugin_ms as f32 + m.latency().0).max(0.0)
+    }
+
     /// What the instance under `key` (rack row or `fx_key`) is: format, id, name, file (for project files).
     pub fn descriptor(&self, key: usize) -> Option<Descriptor> {
         Some(self.hosted.get(&key)?.plugin.lock().ok()?.desc().clone())

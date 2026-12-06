@@ -205,8 +205,8 @@ the alpha; the larger gaps it found are on the roadmap.
 - [x] **Consolidate and Export all playlist tracks include hosted plugins.** Both use the hosted mix graph.
   Consolidate reads back the new WAV before it mutes the source clips.
 - [x] **Playlist meter and bar snapping.** The ruler and Bar snap follow the project meter and time signature markers.
-- [ ] **Menus show keys that do something else.** The playlist's ▸ Select menu (Ctrl+Enter, Shift+C), the mixer track
-  menu (Ctrl+E, Shift+E) and PATTERNS Clone (Shift+Ctrl+C, which has no handler)
+- [x] **Menus show keys that do something else.** The playlist's ▸ Select menu (Ctrl+Enter, Shift+C), the mixer track
+  menu (Ctrl+E, Shift+E) and PATTERNS Clone (Shift+Ctrl+C) now match their handlers
 - [x] **New and cloned rack channels join the active editable filter group.**
 - [x] **Standalone automation clips can assign and edit their target controls.**
 - [x] **Import diagnostics report unavailable native and wrapped plugins.**

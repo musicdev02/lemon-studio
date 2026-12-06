@@ -401,12 +401,33 @@ impl Engine {
         let l = lateness(&ins, &self.order, self.rate);
         let runs: Vec<bool> = (0..n).map(|t| self.slots_run(t) && !self.pdc.manual).collect();
         let on: Vec<bool> = (0..n).map(|t| self.slots_on(t)).collect();
+        let bypassed: Vec<bool> = (0..n)
+            .map(|t| {
+                if self.exporting {
+                    return false;
+                }
+                let m = &self.tracks[t];
+                match m.pdc_bypass {
+                    os_model::PDC_BYPASS_ALWAYS => true,
+                    os_model::PDC_BYPASS_REC_OR_STOP => m.armed || m.rec.is_some() || !self.transport_playing,
+                    _ => false,
+                }
+            })
+            .collect();
         self.pdc.slot_late = vec![[0; 10]; n];
+        let master_leaving = l.leaving.first().copied().unwrap_or(0);
         for (t, m) in self.tracks.iter_mut().enumerate() {
             // What the engine plays into the track itself (sampler voices, the metronome) reports no delay.
-            m.pad.set_len(l.channel_pad(t, 0));
+            m.pad.set_len(if bypassed[t] { 0 } else { l.channel_pad(t, 0) });
+            // Non-master direct hardware output: align with master when `pdc_delay_output` is on and not bypassed.
+            let direct_len = if t != 0 && m.output >= 0 && m.pdc_delay_output && !bypassed[t] {
+                (master_leaving - l.leaving[t]).max(0) as usize
+            } else {
+                0
+            };
+            m.direct_out_pad.set_len(direct_len);
             for r in &mut m.routes {
-                r.pad.set_len(l.send_pad(t, r.dest));
+                r.pad.set_len(if bypassed[t] || bypassed[r.dest] { 0 } else { l.send_pad(t, r.dest) });
             }
             let mut late = l.arriving[t];
             for k in 0..10 {
@@ -479,7 +500,7 @@ impl Engine {
         }
         for (c, ch) in self.channels.iter().enumerate() {
             let delay = if self.pdc.manual { 0 } else { self.pdc.chan_delay.get(c).copied().unwrap_or(0) };
-            let len = if ch.instrument.0.is_some() { l.channel_pad(ch.insert, delay) } else { 0 };
+            let len = if ch.instrument.0.is_some() && !bypassed[ch.insert] { l.channel_pad(ch.insert, delay) } else { 0 };
             if let Some(p) = self.pdc.chan_pad.get_mut(c) {
                 p.set_len(len);
             }
@@ -489,7 +510,10 @@ impl Engine {
             let pads = &mut self.pdc.out_pads[c];
             pads.resize_with(ch.outputs.len(), Pad::default);
             for (k, p) in pads.iter_mut().enumerate() {
-                let len = match ch.instrument.0.is_some() { true => ch.output_track(k, n).map_or(0, |t| l.channel_pad(t, delay)), false => 0 };
+                let len = match ch.instrument.0.is_some() {
+                    true => ch.output_track(k, n).map_or(0, |t| if bypassed[t] { 0 } else { l.channel_pad(t, delay) }),
+                    false => 0,
+                };
                 p.set_len(len);
             }
         }
@@ -1155,5 +1179,40 @@ mod tests {
             assert!(e.slot_bypassed(1, 0));
             assert_eq!(effect.lock().unwrap().calls, before + 1);
         }
+    }
+    #[test]
+    fn track_pdc_bypass_always_and_rec_or_stop_zero_pads() {
+        let mut p = project(&[1, 2], 3);
+        p.mixer[2].pdc_bypass = os_model::PDC_BYPASS_ALWAYS;
+        let mut e = engine(&p, vec![(1, 0, Late::new(128))], false);
+        e.first_plan();
+        assert_eq!(e.tracks[2].pad.len(), 0, "bypassed track has zero channel pad");
+        assert_eq!(e.tracks[2].routes[0].pad.len(), 0, "bypassed track has zero send pad");
+
+        // Rec-or-stop bypass: active when armed or stopped, inactive during normal playback.
+        p.mixer[2].pdc_bypass = os_model::PDC_BYPASS_REC_OR_STOP;
+        p.mixer[2].armed = false;
+        let mut e2 = engine(&p, vec![(1, 0, Late::new(128))], false);
+        e2.first_plan();
+        assert_eq!(e2.tracks[2].routes[0].pad.len(), 128, "normal playback compensates track 2");
+        e2.set_transport_playing(false);
+        e2.plan_delays();
+        assert_eq!(e2.tracks[2].routes[0].pad.len(), 0, "stopped transport bypasses track 2 PDC");
+    }
+
+    #[test]
+    fn direct_output_delay_follows_pdc_delay_output_flag() {
+        let mut p = project(&[1, 2], 3);
+        p.mixer[2].audio_out = 1;
+        p.mixer[2].pdc_delay_output = true;
+        let mut e = engine(&p, vec![(1, 0, Late::new(200))], false);
+        e.first_plan();
+        assert_eq!(e.tracks[2].direct_out_pad.len(), 200, "direct hardware output aligns with master");
+        assert_eq!(e.track_plugin_latency(1), 200);
+        assert!((e.track_total_latency_ms(1) - (200.0 * 1000.0 / e.rate as f32)).abs() < 0.01);
+
+        e.apply_edit(crate::LiveEdit::MixerPdcDelayOutput(2, false));
+        e.plan_delays();
+        assert_eq!(e.tracks[2].direct_out_pad.len(), 0, "disabling Delay audio output clears direct output pad");
     }
 }

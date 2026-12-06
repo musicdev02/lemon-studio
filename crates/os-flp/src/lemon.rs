@@ -153,6 +153,8 @@ pub const CHANNEL_PITCH_RANGES: u8 = 218;
 pub const MIDI_OUT_CONTROLLERS: u8 = 219;
 /// Native automation LFO continuation in project ticks, keyed by stable Playlist clip ID.
 pub const AUTOMATION_LFO_CONTINUATION: u8 = 220;
+/// `LMex` event: per-track PDC options (adjust recorded audio, delay direct output, bypass mode).
+pub const MIXER_PDC: u8 = 221;
 
 
 pub fn midi_out_controllers_event(project: &os_model::Project) -> Event {

@@ -1591,6 +1591,12 @@ pub struct MixerTrack {
     /// flp/layouts.md "A mixer track's record", audio/delay-compensation.md "Settings").
     pub latency_out: f32,
     pub latency_in: f32,
+    /// Per-track PDC options (Lemon Studio `.lemon` state; defaults match FL Studio):
+    /// adjust recorded audio clip position by input + insert latency, delay direct hardware output to align with
+    /// master, and track PDC bypass mode (`PDC_BYPASS_*`).
+    pub pdc_adjust_recorded: bool,
+    pub pdc_delay_output: bool,
+    pub pdc_bypass: u8,
     /// The track's icon (event 95) as the file numbers it; `None` = no icon (spec: flp/events/mixer.md "Track blocks",
     /// flp/engine-events.md "The mixer"). It stays with its track; Lemon Studio does not draw it.
     pub icon: Option<u16>,
@@ -1648,6 +1654,9 @@ impl PartialEq for MixerTrack {
             eq,
             latency_out,
             latency_in,
+            pdc_adjust_recorded,
+            pdc_delay_output,
+            pdc_bypass,
             icon,
             audio_in,
             audio_out,
@@ -1682,6 +1691,9 @@ impl PartialEq for MixerTrack {
             && *eq == o.eq
             && *latency_out == o.latency_out
             && *latency_in == o.latency_in
+            && *pdc_adjust_recorded == o.pdc_adjust_recorded
+            && *pdc_delay_output == o.pdc_delay_output
+            && *pdc_bypass == o.pdc_bypass
             && *icon == o.icon
             && *audio_in == o.audio_in
             && *audio_out == o.audio_out
@@ -1715,6 +1727,11 @@ pub const EQ_DEFAULT: [[i32; 3]; 3] = [[0, 5777, 17500], [0, 33145, 17500], [0, 
 
 /// The range a track's latency setting takes, in ms, either sign (spec: audio/delay-compensation.md "Settings").
 pub const LATENCY_MAX_MS: f64 = 1000.0;
+
+/// Per-track PDC bypass modes ([`MixerTrack::pdc_bypass`]).
+pub const PDC_BYPASS_NEVER: u8 = 0;
+pub const PDC_BYPASS_ALWAYS: u8 = 1;
+pub const PDC_BYPASS_REC_OR_STOP: u8 = 2;
 
 impl MixerTrack {
     /// The output and input latency settings in their range: a file can hold any value (an infinite one, a NaN), and
@@ -1750,6 +1767,9 @@ impl MixerTrack {
             eq: EQ_DEFAULT,
             latency_out: 0.0,
             latency_in: 0.0,
+            pdc_adjust_recorded: true,
+            pdc_delay_output: true,
+            pdc_bypass: PDC_BYPASS_NEVER,
             icon: None,
             audio_in: -1,
             audio_out: if index == 0 { 0 } else { -1 },
