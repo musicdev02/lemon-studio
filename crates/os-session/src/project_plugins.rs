@@ -865,6 +865,7 @@ mod tests {
             cfg!(feature = "stock-step-gate"),
             true, // Lemon Vocal Harmony
             true, // Lemon Step Repeat
+            true, // Lemon Gross Beat
         ];
         let want: Vec<_> = FILE_MAPPED.into_iter().chain(LINKED_EFFECTS).zip(enabled)
             .filter_map(|(name, enabled)| enabled.then_some(name)).collect();
@@ -1031,6 +1032,96 @@ mod tests {
         reopened.plugins.set_offline(true);
         assert!(render(&reopened) == audio, "reopened direction, wet mix and dry signal");
     }
+
+    #[test]
+    fn gross_beat_shapes_time_and_volume_and_reopens() {
+        use crate::{control::command::Command, plugins, project_io, session::Session, settings_file::SettingsStore, transport::Transport};
+        use os_engine::TransportInfo;
+
+        const RATE: u32 = 48_000;
+        let name = lemon_small_fx::gross_beat::NAME;
+        let new = |project| {
+            let mut ses = Session::new(project, Transport::new(None), SettingsStore::memory());
+            ses.plugins = plugins::Plugins::builtins();
+            ses.plugins.set_rate(RATE);
+            ses
+        };
+        let mut session = new(crate::projects::test_project());
+        session.control.settle(session.project.get_mut());
+        let track = session.project.mixer[1].id.0;
+        Command::AddEffect { track, slot: Some(0), plugin: name.into() }.apply(&mut session).unwrap();
+        project_io::host_tick(&mut session);
+        let key = plugins::fx_key(1, 0);
+        {
+            let mut plugin = session.plugins.hosted[&key].plugin.lock().unwrap();
+            // Select Half Speed (1/2x) (index 1 of 0..=11) + Sidechain (1/4) (index 1 of 0..=9).
+            for (pname, displayed, steps) in [
+                ("Time slot", "Half Speed (1/2x)", 11),
+                ("Volume slot", "Sidechain (1/4)", 9),
+                ("De-click", "1 ms", 29),
+            ] {
+                let param = (0..plugin.param_count())
+                    .filter_map(|i| plugin.param_info(i))
+                    .find(|p| p.name == pname)
+                    .unwrap();
+                let value = (0..=steps)
+                    .map(|i| f64::from(i) / f64::from(steps))
+                    .find(|&v| plugin.param_text(param.id, v).as_deref() == Some(displayed))
+                    .unwrap_or_else(|| panic!("{pname} cannot display {displayed}"));
+                assert!(plugin.set_param(param.id, value));
+            }
+            plugin.idle();
+        }
+
+        let render = |ses: &Session| {
+            let mut plugin = ses.plugins.hosted[&key].plugin.lock().unwrap();
+            assert_eq!(plugin.reported_delay_fx(), 0);
+            assert!(plugin.process_requested_fx(), "Gross Beat is a clocked effect");
+            plugin.reset_fx();
+            let source = TransportInfo {
+                playing: true, tempo: 120.0, frame: 0, beats: 0.0, bar_start: 0.0, bar: 0,
+                numerator: 4, denominator: 4, looping: None,
+            };
+            let mut left: Vec<f32> = (0..24_000)
+                .map(|i| (std::f64::consts::TAU * 440.0 * i as f64 / f64::from(RATE)).sin() as f32)
+                .collect();
+            let mut right = left.clone();
+            for (chunk, (l, r)) in left.chunks_mut(256).zip(right.chunks_mut(256)).enumerate() {
+                let at = (chunk * 256) as u64;
+                plugin.transport_fx(&source.advanced(at, RATE));
+                plugin.process_fx(RATE, l, r);
+            }
+            (left, right)
+        };
+
+        let audio = render(&session);
+        // Sidechain ducks the downbeat and recovers toward end of beat.
+        let rms = |slice: &[f32]| (slice.iter().map(|&v| v * v).sum::<f32>() / slice.len() as f32).sqrt();
+        assert!(rms(&audio.0[200..1_200]) < rms(&audio.0[18_000..22_000]) * 0.5, "sidechain ducking active");
+        // Half Speed shifts 440 Hz down to 220 Hz.
+        let energy = |hz: f64| {
+            let slice = &audio.0[8_000..22_000];
+            let (s, c) = slice.iter().enumerate().fold((0.0, 0.0), |(s, c), (i, &v)| {
+                let (sn, cs) = (std::f64::consts::TAU * hz * i as f64 / f64::from(RATE)).sin_cos();
+                (s + sn * f64::from(v), c + cs * f64::from(v))
+            });
+            s.hypot(c) * 2.0 / slice.len() as f64
+        };
+        assert!(energy(220.0) > energy(440.0) * 5.0, "Half Speed should shift 440 Hz -> 220 Hz");
+
+        // Save and reopen project, verifying bit-exact state & audio restoration.
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("GrossBeat.lemon");
+        let (saved, notice) = project_io::save(&mut session, &path);
+        assert!(saved.is_ok(), "{notice}");
+        let mut reopened = new(Project::default());
+        project_io::open_headless(&mut reopened, &path).unwrap();
+        sync_wrapped(&mut reopened);
+        reopened.plugins.set_offline(true);
+        assert_eq!(reopened.plugins.descriptor(key).map(|d| d.name), Some(name.into()));
+        assert_eq!(render(&reopened), audio, "reopened Gross Beat matches audio bit-for-bit");
+    }
+
 
     /// A wrapped plugin is found by class id, else by file and name, else by name.
     #[test]

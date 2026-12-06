@@ -1,0 +1,13 @@
+OSPRESET 1
+plugin=Lemon Gross Beat	id=clap:org.lemonstudio.lemon-gross-beat	format=clap	body=params
+# Factory preset for Lemon Gross Beat.
+Time slot = 0
+Volume slot = 5
+Time mix = 100
+Volume mix = 100
+Attack = 3
+Release = 6
+De-click = 5
+Tension = 0
+Length = 2
+Mix = 100

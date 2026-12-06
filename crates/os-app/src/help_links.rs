@@ -58,6 +58,7 @@ const PLUGIN_PAGES: &[(&str, &str)] = &[
     ("Lemon Step Gate", "https://github.com/tomasedisonn80/LM-STUDIO/blob/codex-dex/docs/plugins/lemon-step-gate.md"),
     ("Lemon Vocal Harmony", "https://github.com/tomasedisonn80/LM-STUDIO/blob/codex-dex/docs/plugins/lemon-vocal-harmony.md"),
     ("Lemon Step Repeat", "https://github.com/tomasedisonn80/LM-STUDIO/blob/codex-dex/docs/plugins/lemon-step-repeat.md"),
+    ("Lemon Gross Beat", "https://github.com/musicdev02/lemon-studio/blob/codex-dex/docs/plugins/lemon-gross-beat.md"),
     ("Lemon Peak Controller", "controllers/lemon-peak-controller"),
     ("Lemon Formula Controller", "controllers/lemon-formula-controller"),
     ("Tesla", "tools/tesla"),
