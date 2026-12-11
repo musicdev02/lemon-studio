@@ -16,6 +16,8 @@
 #![cfg_attr(test, allow(deprecated))]
 
 pub mod anim;
+#[cfg(target_os = "android")]
+mod text_clipboard;
 pub mod app;
 pub mod arrange;
 pub mod audio_clipboard;

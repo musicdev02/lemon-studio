@@ -9,6 +9,8 @@
 
 mod render_context;
 
+#[cfg(target_os = "android")]
+use crate::text_clipboard as arboard;
 use std::borrow::Cow;
 use std::collections::HashMap;
 pub use crate::edit::playlist::*;

@@ -9,6 +9,14 @@ license.workspace = true
 name = "lemonstudio"
 path = "src/main.rs"
 
+# Android: the program as the native library the activity loads (`src/lib.rs`, empty elsewhere; `android/`).
+[lib]
+name = "lemonstudio_android"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
 [features]
 default = [
     "vst3", "vst2", "export-flac", "export-mp3", "export-ogg", "midi-io", "device", "fl-native", "rpc", "plugin-windows",
@@ -100,6 +108,11 @@ citrus = { path = "../../plugins/citrus", default-features = false, features = [
 smith = { path = "../../plugins/smith", default-features = false, features = ["linked"] }
 os-vst3.workspace = true
 os-flp.workspace = true
+
+# Android: winit's NativeActivity backend (`android_main`).
+[target.'cfg(target_os = "android")'.dependencies]
+winit = { version = "0.30", features = ["android-native-activity"] }
+libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb = { version = "0.13", features = ["randr", "resource_manager", "shape"] }

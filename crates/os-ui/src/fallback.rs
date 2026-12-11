@@ -20,7 +20,7 @@ pub type Source = (&'static [u8], u32);
 const MAX_BYTES: u64 = 64 << 20;
 
 /// Fonts usually installed, in the order they are tried: broad sans-serif faces, then CJK faces, then symbols.
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
 const KNOWN: &[&str] = &[
     "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
     "/usr/share/fonts/noto/NotoSans-Regular.ttf",
@@ -38,6 +38,13 @@ const KNOWN: &[&str] = &[
     "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
     "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc",
     "/usr/share/fonts/truetype/unifont/unifont.ttf",
+];
+#[cfg(target_os = "android")]
+const KNOWN: &[&str] = &[
+    "/system/fonts/Roboto-Regular.ttf",
+    "/system/fonts/NotoSansCJK-Regular.ttc",
+    "/system/fonts/NotoSansSymbols-Regular-Subsetted.ttf",
+    "/system/fonts/DroidSansFallback.ttf",
 ];
 #[cfg(target_os = "macos")]
 const KNOWN: &[&str] = &[

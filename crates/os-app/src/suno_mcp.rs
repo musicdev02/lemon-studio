@@ -4,6 +4,8 @@
 
 //! The floating panel is an explicit client of a user-configured remote music server.
 
+#[cfg(target_os = "android")]
+use crate::text_clipboard as arboard;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 

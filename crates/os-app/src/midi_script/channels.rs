@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
+// The snapshot settles the control ids by writing the project directly (`os_session::locked`).
+#![allow(deprecated)]
 use std::collections::BTreeMap;
 
 use serde::Serialize;

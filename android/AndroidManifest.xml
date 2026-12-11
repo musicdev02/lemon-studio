@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Lemon Studio for Android: the program (liblemonstudio_android.so, crates/lemonstudio/src/lib.rs) runs in a
+     NativeActivity, so the APK has no Java code. Built by android/build-apk.sh. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="app.getlemonstudio.lemonstudio"
+    android:versionCode="1"
+    android:versionName="0.0.1">
+
+    <!-- AAudio, which the audio devices play through (cpal), needs Android 8. -->
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
+
+    <!-- Recording audio from the microphone. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- The update check and Suno MCP. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <uses-feature android:glEsVersion="0x00020000" android:required="false" />
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
+    <uses-feature android:name="android.hardware.audio.low_latency" android:required="false" />
+
+    <application
+        android:label="Lemon Studio"
+        android:icon="@mipmap/ic_launcher"
+        android:hasCode="false"
+        android:extractNativeLibs="false"
+        android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen">
+        <!-- Landscape: the layouts need at least 1024 x 600 logical pixels. The configuration changes are the
+             program's to follow (winit resizes the window), so the activity is not restarted for them. -->
+        <activity
+            android:name="android.app.NativeActivity"
+            android:exported="true"
+            android:screenOrientation="sensorLandscape"
+            android:resizeableActivity="true"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density"
+            android:windowSoftInputMode="adjustResize">
+            <meta-data android:name="android.app.lib_name" android:value="lemonstudio_android" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
