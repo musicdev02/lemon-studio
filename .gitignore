@@ -13,3 +13,6 @@ CLAUDE.md
 
 # macOS Finder metadata
 .DS_Store
+
+# Downloaded Android builds (published on the android-latest release)
+/dist/
