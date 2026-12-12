@@ -144,8 +144,13 @@ bundle passed architecture, signature, and version checks after a cross-build on
 | macOS Apple silicon | [App ZIP](https://github.com/tomasedisonn80/LM-STUDIO/releases/download/codex-dex-beta-2d4c9b30/LemonStudio-0.0.1-macos-aarch64.zip) |
 | macOS Intel | [App ZIP](https://github.com/tomasedisonn80/LM-STUDIO/releases/download/codex-dex-beta-2d4c9b30/LemonStudio-0.0.1-macos-x86_64.zip) |
 | Linux x64 | [LemonStudio.AppImage](https://github.com/tomasedisonn80/LM-STUDIO/releases/download/codex-dex-beta-2d4c9b30/LemonStudio.AppImage) |
+| Android arm64 (8 and later) | [lemonstudio.apk](https://github.com/musicdev02/lemon-studio/releases/download/android-latest/lemonstudio.apk) |
 
 [SHA-256 checksums](https://github.com/tomasedisonn80/LM-STUDIO/releases/download/codex-dex-beta-2d4c9b30/SHA256SUMS)
+
+The Android APK is the latest build of the `android` branch, untested on devices and signed with a debug key (allow
+installs from unknown sources). It leaves out VST and FL Studio plugins, plugin windows, MIDI devices and MP3 and Ogg
+export, and the checksums above do not cover it.
 
 ### Build from source
 
